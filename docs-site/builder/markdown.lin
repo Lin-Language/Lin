@@ -92,9 +92,25 @@ val processInlineCode = (text: String): String =>
     )
     out
 
-// Apply all inline formatting: code spans, bold, italic, then links. Code spans are
-// rendered first and swapped out for placeholder tokens while bold/italic/links run, so
-// emphasis markers inside code (e.g. the underscores in `LIN_TEST_JSON`) stay literal.
+// Index of the first bare URL (`http://` or `https://`) in `s`, or -1.
+val urlStart = (s: String): Int32 =>
+  val a = indexOf(s, "https://")
+  val b = indexOf(s, "http://")
+  if a == -1 then b else if b == -1 then a else if a < b then a else b
+
+// End (exclusive) of the URL starting at `i`: the first space, `)` or `<` (so a URL inside a
+// markdown link's `(…)` stops at the closing paren), or the end of the string.
+val urlEnd = (s: String, i: Int32): Int32 =>
+  if i >= length(s) then
+    i
+  else
+    val c = substring(s, i, i + 1)
+    if c == " " || c == ")" || c == "<" then i else urlEnd(s, i + 1)
+
+// Apply all inline formatting: code spans, bold, italic, then links. Code spans and bare URLs
+// are swapped out for placeholder tokens while bold/italic/links run, so emphasis markers
+// inside them (e.g. the underscores in `LIN_TEST_JSON` or `.../date_algorithms.html`) stay
+// literal. An unclosed `<code>` stops the masking and the rest is left as-is.
 val inline = (text: String): String =>
   val code = processInlineCode(text)
   val spans: String[] = []
@@ -106,10 +122,27 @@ val inline = (text: String): String =>
       false
     else
       val close = indexOf(rest, "</code>")
-      masked = "${masked}${substring(rest, 0, open)}@@LINCODE${length(spans)}@@"
-      spans.push(substring(rest, open, close + 7))
-      rest = substring(rest, close + 7, length(rest))
-      open = indexOf(rest, "<code>")
+      if close == -1 then
+        false
+      else
+        masked = "${masked}${substring(rest, 0, open)}@@LINCODE${length(spans)}@@"
+        spans.push(substring(rest, open, close + 7))
+        rest = substring(rest, close + 7, length(rest))
+        open = indexOf(rest, "<code>")
+        true
+  )
+  rest = "${masked}${rest}"
+  masked = ""
+  var u = urlStart(rest)
+  while(() =>
+    if u == -1 then
+      false
+    else
+      val e = urlEnd(rest, u)
+      masked = "${masked}${substring(rest, 0, u)}@@LINCODE${length(spans)}@@"
+      spans.push(substring(rest, u, e))
+      rest = substring(rest, e, length(rest))
+      u = urlStart(rest)
       true
   )
   masked = "${masked}${rest}"
@@ -369,6 +402,11 @@ val addListItem = (st: AnyVal, text: String, ordered: Boolean): AnyVal =>
     "ordered": ordered
   }
 
+// Does this (trimmed) line open its own block — a list item, table row or quote? Such a line
+// is never folded into the list item above it as continuation text.
+val startsBlock = (t: String): Boolean =>
+  startsWith(t, "- ") || startsWith(t, "* ") || isOrderedItem(t) || startsWith(t, "|") || startsWith(t, ">")
+
 // An indented line directly under a list item is a lazy continuation of that item's text
 // (a wrapped `@param`/`@returns` line), not a new paragraph.
 val addListContinuation = (st: AnyVal, text: String): AnyVal =>
@@ -448,7 +486,7 @@ val parseLine = (st: AnyVal, line: String): AnyVal =>
     addListItem(st, line.substring(2), false)
   else if isOrderedItem(line) then
     addListItem(st, substring(line, indexOf(line, ". ") + 2, length(line)), true)
-  else if startsWith(line, "  ") && length(st["items"]) > 0 then
+  else if startsWith(line, "  ") && length(st["items"]) > 0 && !startsBlock(trimmed) then
     addListContinuation(st, trimmed)
   else if isTableRow(line) then
     addTableRow(st, line)
