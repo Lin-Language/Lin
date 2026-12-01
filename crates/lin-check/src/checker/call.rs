@@ -1563,20 +1563,19 @@ impl Checker {
                 let extra_args: Vec<&Expr> = args.as_ref().map(|a| a.as_slice()).unwrap_or(&[]).iter().collect();
                 let all_arg_exprs: Vec<&Expr> = tuple_exprs.iter().chain(extra_args).collect();
                 // Build a synthetic call: method(tuple_exprs[0], tuple_exprs[1], ..., extra_args)
-                let dummy_call = Expr::Call {
-                    func: Box::new(Expr::Ident(method.to_string(), span)),
-                    args: all_arg_exprs.into_iter().cloned().collect(),
-                    partial,
-                    span,
-                    full_span: span,
-                };
+                // Inferred via `infer_call` directly (not `infer_expr` on a synthesized `Expr::Call`):
+                // a synthetic node has no real source extent, so it must not be recorded as an
+                // expression in `expr_types`. (`infer_expr`'s Call arm only adds
+                // `clear_index_narrowings_after_call`, which our DotCall caller runs anyway.)
+                let synthetic_func = Expr::Ident(method.to_string(), span);
+                let synthetic_args: Vec<Expr> = all_arg_exprs.into_iter().cloned().collect();
                 // Record the method-name span for semantic colouring before desugaring.
                 if let Some(ty) = self.env.effective_type(method) {
                     if let Some(info) = self.env.lookup(method) {
                         self.span_type_map.push((method_span, ty.to_string(), info.def_span));
                     }
                 }
-                return self.infer_expr(&dummy_call);
+                return self.infer_call(&synthetic_func, &synthetic_args, partial, span);
             }
         }
 
