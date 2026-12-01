@@ -1221,7 +1221,6 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(mrg);
     }
 
-    /// Normalise an index value (raw int or boxed TaggedVal*) to an i64.
     /// Build the `TaggedVal*` a map-literal entry value is inserted with (`lin_map_set[_int]`
     /// retains the inner, so the literal's own temp keeps its +1):
     /// - flat-scalar `V`: a stack TaggedVal carrying `V`'s tag/payload, widening a narrower value
@@ -1259,6 +1258,7 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Normalise an index value (raw int or boxed TaggedVal*) to an i64.
     pub(crate) fn index_value_to_i64(&mut self, key: BasicValueEnum<'ctx>) -> inkwell::values::IntValue<'ctx> {
         if key.is_int_value() {
             self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_idx64")

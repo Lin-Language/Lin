@@ -366,8 +366,13 @@ val freq = nums.reduce(empty, (acc, x) => { ...acc, [x]: (acc[x] ?? 0) + 1 })
   `{ String: V }` spreads) → `{ String: V }`; all integer-typed → an integer-keyed map. With an
   integer-keyed spread, `K` is that spread's key type — every spread map must have the same key
   type, and every other key must fit it. Without one, `K` is the widening of the keys' integer
-  types (`Int32` and `Int64` keys → `Int64`), or `Int32` for integer literals alone. `V` is the join
-  of all value types (including spread maps' value types).
+  types (`Int32` and `Int64` keys → `Int64`), or `Int32` for integer literals alone (`Int64` if a
+  literal does not fit). Integer-literal keys must be in range for `K` (`300` or `-1` in a `UInt8`
+  map is an error). `V` is the join of all value types, including spread maps' value types and the
+  field types of spread records (or of every record in a spread union); a spread whose fields are
+  not statically known (`AnyVal`, a generic `T`) makes `V` `AnyVal`. A spread whose type is the
+  empty record `{}` or is not yet inferred (an unannotated accumulator) cannot fix the key kind —
+  annotate it, e.g. `xs.reduce({}, (acc: { Int32: Int32 }, x) => { ...acc, [x]: 1 })`.
 - **Key domain.** The key domain is that of index signatures (§5.1.1): a computed key of type
   `Float`, `Boolean`, a record, `AnyVal`, etc. is a compile-time error, as is mixing string keys and
   integer keys in one literal (including via a spread) and integer keys with no common integer

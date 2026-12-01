@@ -2149,8 +2149,8 @@ impl Checker {
                              binding (a Stream is an affine resource; v1 confines it to local bindings)",
                         ));
                     }
-                    if let Expr::StringLit(key, _) = key_expr {
-                        entries.push(MapLitEntry::Str(key.clone(), typed_val));
+                    if let Expr::StringLit(key, key_span) = key_expr {
+                        entries.push(MapLitEntry::Str(key.clone(), typed_val, *key_span));
                     } else {
                         return Err(unsupported_record_key(key_expr));
                     }
@@ -2167,7 +2167,7 @@ impl Checker {
         // key kinds are checked (an `{ Int32: V }` spread can't be merged with an `{ Int64: V }`
         // or string-keyed source) — the record path would type it as `{}` and merge blindly.
         if entries.iter().any(|e| matches!(e, MapLitEntry::Spread(s, _) if matches!(strip_null(&s.ty()), Type::Map { .. }))) {
-            return finish_map_literal(entries, span);
+            return self.finish_map_literal(entries, span);
         }
         let mut typed_fields = Vec::new();
         let mut spreads = Vec::new();
@@ -2175,7 +2175,7 @@ impl Checker {
         let mut obj_type = IndexMap::new();
         for entry in entries {
             match entry {
-                MapLitEntry::Str(key, typed_val) => {
+                MapLitEntry::Str(key, typed_val, _) => {
                     // Source order (ADR-089): a later field/spread overrides an earlier one, in the
                     // type as at runtime.
                     obj_type.insert(key.clone(), typed_val.ty());
@@ -2235,7 +2235,9 @@ impl Checker {
         }
         self.in_tail_position = saved_tail;
         let value_ty = unify_types(&value_types);
-        let key_ty = Type::Int32;
+        // `Int32` (the integer-literal default), or `Int64` when a key does not fit `Int32` — the
+        // same rule as `infer_computed_map_key_type` (a 3000000000 key must not be truncated).
+        let key_ty = if typed_fields.iter().all(|(k, _)| k.parse::<i32>().is_ok()) { Type::Int32 } else { Type::Int64 };
         Ok(TypedExpr::MakeObject {
             fields: typed_fields,
             spreads: Vec::new(),
@@ -2276,8 +2278,8 @@ impl Checker {
                              binding (a Stream is an affine resource; v1 confines it to local bindings)",
                         ));
                     }
-                    if let Expr::StringLit(key, _) = key_expr {
-                        entries.push(MapLitEntry::Str(key.clone(), typed_val));
+                    if let Expr::StringLit(key, key_span) = key_expr {
+                        entries.push(MapLitEntry::Str(key.clone(), typed_val, *key_span));
                     } else if let Some(n) = extract_int_key(key_expr) {
                         entries.push(MapLitEntry::Int(n, typed_val, key_expr.span()));
                     } else if let Some(inner_key) = extract_computed_key(key_expr) {
@@ -2294,7 +2296,7 @@ impl Checker {
             }
         }
         self.in_tail_position = saved_tail;
-        finish_map_literal(entries, span)
+        self.finish_map_literal(entries, span)
     }
 
     /// Bidirectional refinement for an object literal against an expected type (ADR-034).
@@ -2456,6 +2458,12 @@ impl Checker {
                         match field {
                             ObjectField::Pair(key_expr, val_expr) => {
                                 if let Some(key_int) = extract_int_key(key_expr) {
+                                    check_int_literal_fits(key_int, map_key_ty, key_expr.span()).map_err(|_| {
+                                        Diagnostic::error(
+                                            key_expr.span(),
+                                            format!("integer key {key_int} is out of range for this map's key type `{map_key_ty}`"),
+                                        )
+                                    })?;
                                     let typed_val = self.check_expr(val_expr, val_ty)?;
                                     order.push(ObjEntry::Field(typed_fields.len()));
                                     typed_fields.push((key_int.to_string(), typed_val));
@@ -3290,8 +3298,8 @@ fn unsupported_record_key(key_expr: &Expr) -> Diagnostic {
 
 /// One inferred entry of an object literal, in source order (see `finish_map_literal`).
 enum MapLitEntry {
-    /// A quoted-string key.
-    Str(String, TypedExpr),
+    /// A quoted-string key with the key's span.
+    Str(String, TypedExpr, Span),
     /// An integer-literal key (`3:` / `-1:`) with the key's span.
     Int(i64, TypedExpr, Span),
     /// A computed key `[k]: v` — (typed key, typed value, key span).
@@ -3311,60 +3319,110 @@ fn strip_null(ty: &Type) -> Type {
     }
 }
 
-/// Build a `{ K: V }` map-literal `MakeObject` from its inferred entries: infer `K` from the keys
-/// and spread sources (`infer_computed_map_key_type`), join every value type into `V`, and record
-/// the entries' source order (ADR-089) so later entries override earlier ones at runtime.
-fn finish_map_literal(entries: Vec<MapLitEntry>, span: Span) -> Result<TypedExpr, Diagnostic> {
-    let mut keys: Vec<(Type, Span, bool)> = Vec::new();
-    let mut val_types: Vec<Type> = Vec::new();
-    for e in &entries {
-        match e {
-            MapLitEntry::Str(_, v) => { keys.push((Type::Str, span, false)); val_types.push(v.ty()); }
-            MapLitEntry::Int(n, v, s) => { keys.push((Type::IntLit(*n), *s, false)); val_types.push(v.ty()); }
-            MapLitEntry::Computed(k, v, s) => { keys.push((k.ty(), *s, false)); val_types.push(v.ty()); }
-            MapLitEntry::Spread(src, s) => match strip_null(&src.ty()) {
-                Type::Null => {}
-                Type::Map { key, value, .. } => { keys.push((*key, *s, true)); val_types.push(*value); }
-                Type::Object { fields, .. } => {
-                    // A record spread contributes string keys and its field types.
-                    keys.push((Type::Str, *s, true));
-                    val_types.push(unify_types(&fields.values().cloned().collect::<Vec<_>>()));
+impl Checker {
+    /// Build a `{ K: V }` map-literal `MakeObject` from its inferred entries: infer `K` from the keys
+    /// and spread sources (`infer_computed_map_key_type`), join every value type into `V`, and record
+    /// the entries' source order (ADR-089) so later entries override earlier ones at runtime.
+    fn finish_map_literal(&self, entries: Vec<MapLitEntry>, span: Span) -> Result<TypedExpr, Diagnostic> {
+        let mut keys: Vec<(Type, Span, bool)> = Vec::new();
+        let mut val_types: Vec<Type> = Vec::new();
+        for e in &entries {
+            match e {
+                MapLitEntry::Str(_, v, s) => { keys.push((Type::Str, *s, false)); val_types.push(v.ty()); }
+                MapLitEntry::Int(n, v, s) => { keys.push((Type::IntLit(*n), *s, false)); val_types.push(v.ty()); }
+                MapLitEntry::Computed(k, v, s) => { keys.push((k.ty(), *s, false)); val_types.push(v.ty()); }
+                MapLitEntry::Spread(src, s) => {
+                    self.map_spread_contribution(&src.ty(), *s, &mut keys, &mut val_types, 0)?;
                 }
-                other => {
-                    // Any other source (a dynamic `AnyVal` object, a named record, …) is
-                    // string-keyed at runtime: it constrains `K` to String, so mixing it with
-                    // integer keys is an error rather than a garbage-key merge.
-                    keys.push((Type::Str, *s, true));
-                    if other.is_any_val() {
-                        val_types.push(other);
+            }
+        }
+        let key_ty = infer_computed_map_key_type(&keys, span)?;
+        // A dynamic `AnyVal` contribution makes the whole value type `AnyVal` (sound: every value is
+        // then read back as a dynamic value), rather than a union that hides it.
+        let value_ty = if val_types.iter().any(|t| t.is_any_val()) {
+            Type::TypeVar(u32::MAX)
+        } else {
+            unify_types(&val_types)
+        };
+        let mut fields = Vec::new();
+        let mut spreads = Vec::new();
+        let mut computed = Vec::new();
+        let mut order = Vec::new();
+        for e in entries {
+            match e {
+                MapLitEntry::Str(k, v, _) => { order.push(ObjEntry::Field(fields.len())); fields.push((k, v)); }
+                // Integer keys are stored as their decimal string (int-map IR convention).
+                MapLitEntry::Int(n, v, _) => { order.push(ObjEntry::Field(fields.len())); fields.push((n.to_string(), v)); }
+                MapLitEntry::Computed(k, v, _) => { order.push(ObjEntry::Computed(computed.len())); computed.push((k, v)); }
+                MapLitEntry::Spread(s, _) => { order.push(ObjEntry::Spread(spreads.len())); spreads.push(s); }
+            }
+        }
+        Ok(TypedExpr::MakeObject {
+            fields,
+            spreads,
+            computed_fields: computed,
+            order,
+            ty: Type::Map { key: Box::new(key_ty), value: Box::new(value_ty), name: None },
+            span,
+        })
+    }
+
+    /// Record what a spread source `...e` (of type `ty`) contributes to a map literal: its key type
+    /// (tagged `from_spread`) and its value type(s). Sound for every source shape:
+    /// - `null` / the `Null` arm of a union: nothing (a null spread is a no-op, §3.3);
+    /// - a typed map `{ K: V }`: key `K`, value `V`;
+    /// - a record (incl. a non-generic named record): String keys, the join of its field types;
+    /// - a union (e.g. of records): each member's contribution;
+    /// - a dynamic `AnyVal` object, or any other source whose fields are not statically known
+    ///   (e.g. a generic `T`): String keys and an `AnyVal` value type, so reads are dynamic rather
+    ///   than mis-typed;
+    /// - an unresolved inference variable: an error asking for an annotation (its key kind is
+    ///   unknown, so neither a String nor an integer map would be sound).
+    fn map_spread_contribution(
+        &self,
+        ty: &Type,
+        span: Span,
+        keys: &mut Vec<(Type, Span, bool)>,
+        vals: &mut Vec<Type>,
+        depth: u32,
+    ) -> Result<(), Diagnostic> {
+        match ty {
+            Type::Null => {}
+            Type::Map { key, value, .. } => { keys.push(((**key).clone(), span, true)); vals.push((**value).clone()); }
+            Type::Object { fields, .. } => {
+                // An EMPTY record type `{}` (e.g. an unannotated `reduce` accumulator seeded with
+                // `{}`) says nothing about its runtime keys: pass it through as-is so the key
+                // inference can ask for an annotation if the other keys are integers.
+                keys.push((if fields.is_empty() { ty.clone() } else { Type::Str }, span, true));
+                if !fields.is_empty() {
+                    vals.push(unify_types(&fields.values().cloned().collect::<Vec<_>>()));
+                }
+            }
+            Type::Union(vs) => {
+                for v in vs {
+                    self.map_spread_contribution(v, span, keys, vals, depth)?;
+                }
+            }
+            Type::Named(n) if depth < 8 => {
+                let body = self.env.lookup_type(n).filter(|d| d.params.is_empty()).map(|d| d.body.clone());
+                match body {
+                    Some(b) if !matches!(&b, Type::Named(bn) if bn == n) => {
+                        self.map_spread_contribution(&b, span, keys, vals, depth + 1)?;
                     }
+                    _ => { keys.push((Type::Str, span, true)); vals.push(Type::TypeVar(u32::MAX)); }
                 }
-            },
+            }
+            Type::TypeVar(id) if !ty.is_any_val() && !(9001..u32::MAX).contains(id) => {
+                return Err(Diagnostic::error(
+                    span,
+                    "cannot infer the type of this spread source — annotate it, e.g. \
+                     `(acc: { Int32: V }, x) => { ...acc, [x]: … }`",
+                ));
+            }
+            _ => { keys.push((Type::Str, span, true)); vals.push(Type::TypeVar(u32::MAX)); }
         }
+        Ok(())
     }
-    let key_ty = infer_computed_map_key_type(&keys, span)?;
-    let value_ty = unify_types(&val_types);
-    let mut fields = Vec::new();
-    let mut spreads = Vec::new();
-    let mut computed = Vec::new();
-    let mut order = Vec::new();
-    for e in entries {
-        match e {
-            MapLitEntry::Str(k, v) => { order.push(ObjEntry::Field(fields.len())); fields.push((k, v)); }
-            // Integer keys are stored as their decimal string (int-map IR convention).
-            MapLitEntry::Int(n, v, _) => { order.push(ObjEntry::Field(fields.len())); fields.push((n.to_string(), v)); }
-            MapLitEntry::Computed(k, v, _) => { order.push(ObjEntry::Computed(computed.len())); computed.push((k, v)); }
-            MapLitEntry::Spread(s, _) => { order.push(ObjEntry::Spread(spreads.len())); spreads.push(s); }
-        }
-    }
-    Ok(TypedExpr::MakeObject {
-        fields,
-        spreads,
-        computed_fields: computed,
-        order,
-        ty: Type::Map { key: Box::new(key_ty), value: Box::new(value_ty), name: None },
-        span,
-    })
 }
 
 /// Classification of a map-literal key's type, for inferring a computed-key map's key type.
@@ -3377,6 +3435,9 @@ enum MapKeyClass {
     Generic(Type),
     /// An unresolved inference variable.
     Unknown,
+    /// An empty record type `{}` (only from a spread source): String-keyed if anything, but its
+    /// key kind is really unknown.
+    EmptyRecord,
     Bad,
 }
 
@@ -3389,7 +3450,10 @@ fn classify_map_key(ty: &Type) -> MapKeyClass {
         Type::Union(vs) if !vs.is_empty() && vs.iter().all(|v| v.is_int_map_key()) => {
             let mut members: Vec<Type> = Vec::new();
             for v in vs {
-                if let MapKeyClass::Int(ms) = classify_map_key(v) {
+                if let Type::IntLit(_) = v {
+                    // Literal members are range-checked against the inferred key type.
+                    if !members.contains(v) { members.push(v.clone()); }
+                } else if let MapKeyClass::Int(ms) = classify_map_key(v) {
                     for m in ms {
                         if !members.contains(&m) { members.push(m); }
                     }
@@ -3400,6 +3464,7 @@ fn classify_map_key(ty: &Type) -> MapKeyClass {
         t if t.is_any_val() => MapKeyClass::Bad,
         Type::TypeVar(id) if (9001..u32::MAX).contains(id) => MapKeyClass::Generic(ty.clone()),
         Type::TypeVar(_) => MapKeyClass::Unknown,
+        Type::Object { fields, .. } if fields.is_empty() => MapKeyClass::EmptyRecord,
         _ => MapKeyClass::Bad,
     }
 }
@@ -3421,13 +3486,20 @@ fn infer_computed_map_key_type(keys: &[(Type, Span, bool)], span: Span) -> Resul
     let mut saw_int = false;
     let mut spread_key: Option<(Type, Span)> = None;
     let mut generic: Option<Type> = None;
+    let mut empty_record_spread: Option<Span> = None;
+    let mut conflict_span: Option<Span> = None;
     // Integer keys that must fit `K`: (concrete member types, span, is-literal-value).
     let mut int_keys: Vec<(Type, Span)> = Vec::new();
     for (ty, key_span, from_spread) in keys {
         match classify_map_key(ty) {
-            MapKeyClass::Str => saw_str = true,
+            MapKeyClass::Str => {
+                saw_str = true;
+                // The first key whose kind conflicts with an earlier key is where we report.
+                if saw_int { conflict_span.get_or_insert(*key_span); }
+            }
             MapKeyClass::Int(members) => {
                 saw_int = true;
+                if saw_str { conflict_span.get_or_insert(*key_span); }
                 if *from_spread {
                     if let Some((prev, _)) = &spread_key {
                         if prev != ty {
@@ -3461,6 +3533,9 @@ fn infer_computed_map_key_type(keys: &[(Type, Span, bool)], span: Span) -> Resul
                 }
                 generic = Some(t);
             }
+            MapKeyClass::EmptyRecord => {
+                empty_record_spread.get_or_insert(*key_span);
+            }
             MapKeyClass::Unknown => {
                 return Err(Diagnostic::error(
                     *key_span,
@@ -3487,9 +3562,16 @@ fn infer_computed_map_key_type(keys: &[(Type, Span, bool)], span: Span) -> Resul
     }
     if (saw_str && saw_int) || (generic.is_some() && (saw_str || saw_int)) {
         return Err(Diagnostic::error(
-            span,
+            conflict_span.unwrap_or(span),
             "mixed key types in object literal: cannot mix integer keys and string keys \
              (a map literal's keys — including spread sources — must all be Strings or all be integers)",
+        ));
+    }
+    if let (Some(es), true) = (empty_record_spread, saw_int || generic.is_some()) {
+        return Err(Diagnostic::error(
+            es,
+            "this spread source has the empty record type `{}`, so its keys are unknown — annotate \
+             it with a map type, e.g. `(acc: { Int32: V }, x) => { ...acc, [x]: … }`",
         ));
     }
     if let Some(g) = generic {
@@ -3531,6 +3613,18 @@ fn infer_computed_map_key_type(keys: &[(Type, Span, bool)], span: Span) -> Resul
         })
     };
     for (t, s) in &int_keys {
+        // An integer-literal key must be in range for the key type's width and signedness
+        // (`compat` accepts any `IntLit` → integer, so `300` / `-1` into `{ UInt8: V }` would
+        // otherwise be silently truncated at runtime).
+        if let Type::IntLit(n) = t {
+            check_int_literal_fits(*n, &key_ty, *s).map_err(|_| {
+                Diagnostic::error(
+                    *s,
+                    format!("integer key {n} is out of range for this map's key type `{key_ty}`"),
+                )
+            })?;
+            continue;
+        }
         if !crate::compat::is_compatible(t, &key_ty) {
             return Err(Diagnostic::error(
                 *s,
