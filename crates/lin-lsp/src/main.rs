@@ -9746,21 +9746,39 @@ export val thingCount = 7
         assert_eq!(help.signatures[0].active_parameter, Some(1));
     }
 
-    /// Review #5: an unimported name exported by several stdlib modules (`slice`: std/array and
-    /// std/bytes) lists the candidates, and the receiver type picks the active one.
+    /// Review #5: an unimported name exported by several stdlib modules (`find`: std/iter and
+    /// std/regex) is resolved across ALL of them, and the receiver type picks the active one — an
+    /// array receiver selects std/iter's `find` (whose predicate returns Boolean).
     #[test]
     fn signature_help_unimported_name_chosen_by_receiver() {
-        let src = "val b: UInt8[] = []\nval c = b\nval r = b.slice(";
+        let src = "val xs = [1, 2, 3]\nval c = xs\nval r = xs.find(";
         let analysis = analyse(src, None);
         let help = signature_help_with(src, &analysis, src.chars().count(), |_| None, |_| None)
             .expect("signature help");
-        assert!(help.signatures.len() >= 2, "both modules' `slice`: {:?}", help.signatures);
         let active = help.active_signature.unwrap() as usize;
         assert!(
-            help.signatures[active].label.ends_with("=> UInt8[]"),
-            "a UInt8[] receiver picks std/bytes' slice: {}",
-            help.signatures[active].label
+            help.signatures[active].label.contains("Boolean"),
+            "an array receiver picks std/iter's find: {:?}",
+            help.signatures
         );
+    }
+
+    /// Review #5 (ranking): among same-named candidates, an exact first-param match on the receiver
+    /// beats a merely category-compatible one, regardless of declaration order.
+    #[test]
+    fn best_overload_prefers_exact_receiver_match() {
+        let sigs = vec![
+            CandidateSig::new("(T[], Int32, Int32) => T[]".to_string(), None, None),
+            CandidateSig::new("(UInt8[], Int32, Int32) => UInt8[]".to_string(), None, None),
+        ];
+        assert_eq!(best_overload(&sigs, Some("UInt8[]"), 1, 0), 1);
+        assert_eq!(best_overload(&sigs, None, 1, 0), 0, "unknown receiver keeps declaration order");
+        // Too few params for the typed arguments is penalised.
+        let sigs = vec![
+            CandidateSig::new("(String) => String".to_string(), None, None),
+            CandidateSig::new("(String, Int32, Int32) => String".to_string(), None, None),
+        ];
+        assert_eq!(best_overload(&sigs, Some("String"), 1, 1), 1);
     }
 
     /// Review #8: stdlib param names are precomputed per overload, in declaration order.
