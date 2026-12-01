@@ -1933,6 +1933,27 @@ their `(AnyVal, …)` signatures for now.
 pre-existing escaping-object bug, and NOT `{ String: T }`, which switches to the hashed `LinMap`
 backing and changes `toString`/`keys` behavior.
 
+**Amendment — an annotated callback parameter is contextual evidence.** In a generic call, an
+explicitly-annotated parameter of a lambda argument now counts as contextual evidence for an empty
+`{}` / `[]` sibling argument. `nums.reduce({}, (acc: { String: Int32 }, id) => …)` previously
+failed (`init: U` was an unresolved generic when the `{}` was checked, so it was inferred bottom-up
+as an empty record and then clashed with the callback); now `U` is pinned from the annotation and
+the `{}` is checked against `{ String: Int32 }`. Mechanism (`checker/call.rs`,
+`lambda_annotation_hint_subs`): before the first argument pass, the checker resolves each lambda
+argument's explicit parameter annotations and unifies them positionally against the callee's
+function-typed parameter (`(U, T, Int32) => U`), collecting fully-determined bindings into a
+**separate** hint map. That map is consulted only for an empty-literal argument whose (substituted)
+parameter still mentions a free generic, and only when the hint fully determines it with the
+matching shape — `{}` into a `{ K: V }` map, `[]` into an array; the literal is then checked
+(speculatively, falling back to plain inference) against the hinted type. The hints never enter the
+call's main substitution, so the general argument-driven inference order is unchanged. It is
+callee-agnostic (any generic whose function-typed param shares a type variable with an empty-literal
+param), skips a generic lambda's own `<T>` params, `Number` annotations, and sentinel / numeric-
+bounded slots. Side effect: an `[]` seed with an annotated scalar accumulator (`reduce([], (acc:
+Int64[], x) => …)`) previously type-checked but carried an `Array(Never)` seed representation that
+disagreed with the flat `Int64[]` accumulator (wrong element reads at runtime); it is now typed
+`Int64[]` at the call site.
+
 ## ADR-059: Generic `push`/`append`/`prepend` (`<T>(arr: T[], item: T)`) — Phase 2 delivered
 
 **Status**: Accepted. (Delivers Phase 2 deferred by ADR-058; depends on ADR-058's empty-literal
