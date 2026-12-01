@@ -3384,6 +3384,34 @@ print(size({}))
 }
 
 #[test]
+fn test_empty_object_literal_rejects_non_key_k_and_supports_partial_application() {
+    // ADR-090 review regression: with `{}` no longer pinning `K`, another argument must not bind
+    // it to a non-key type (these used to panic codegen or build silently).
+    for (call, key) in [
+        ("h({}, 1.5, 1)", "Float64"),
+        ("h({}, true, 1)", "Boolean"),
+        ("put({}, [1, 2], 2)", "Int32[]"),
+    ] {
+        let err = run_expect_err(&format!(
+            "val h = <K, V>(m: {{ K: V }}, k: K, d: V): V | Null => m[k]\nval put = <K, V>(m: {{ K: V }}, k: K, v: V): Null => m[k] = v\nval x = {call}\n"
+        ));
+        assert!(
+            err.contains("a map key must be String or an integer type") && err.contains(key),
+            "expected non-key rejection for {call}, got: {err}"
+        );
+    }
+    // Partial application over a `{}` falls back to `K = String, V = AnyVal`.
+    let out = run(r#"import { print } from "std/io"
+val put = <K, V>(m: { K: V }, k: K, v: V): Int32 =>
+  m[k] = v
+  0
+val p = put({},)
+print(p("x", 4))
+"#);
+    assert_eq!(out, vec!["0"]);
+}
+
+#[test]
 fn test_generic_map_key_never_binds_a_non_key_type() {
     // ADR-090 review: the tagged-key runtime path faults on a non-key (Null/Bool/Float) key, which
     // must be unreachable from well-typed code — a nullable key argument is rejected statically.

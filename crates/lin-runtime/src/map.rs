@@ -1157,17 +1157,13 @@ pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const 
 pub unsafe extern "C" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
     if map.is_null() { return; }
     // Re-committing the kind is only safe before any storage exists: the String / Int SwissTable
-    // and the Dense bitmap use incompatible slot layouts. `len == 0` IMPLIES no storage: ctrl/slots
-    // are allocated lazily on the FIRST insert (`ensure_capacity` / `dense_init_first`, never at
-    // `lin_map_alloc` whatever the size hint), and a LinMap has no delete / clear operation, so a
-    // map never returns to `len == 0` once it has storage (`dense_spill_to_swiss` resets `len`
-    // only transiently, with ctrl/slots nulled first). The storage test is kept as a belt-and-braces
-    // guard rather than relied on.
-    let recommittable = (*map).len == 0;
-    debug_assert!(
-        !recommittable || ((*map).ctrl.is_null() && (*map).slots.is_null()),
-        "an empty LinMap must have no backing storage"
-    );
+    // and the Dense bitmap use incompatible slot layouts, so require BOTH `len == 0` and no
+    // ctrl/slots storage (checked in release builds too — it is two pointer compares). In the
+    // runtime as it stands, ctrl/slots are allocated lazily on the first insert and there is no
+    // map delete/clear, so an empty map normally has no storage; if some path ever leaves an
+    // empty map WITH storage, a different-kind write faults below rather than reinterpreting it.
+    let recommittable =
+        (*map).len == 0 && (*map).ctrl.is_null() && (*map).slots.is_null();
     let is_int_map = (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE;
     match tagged_map_key(key) {
         Some(Ok(i)) => {
@@ -1188,11 +1184,11 @@ pub unsafe extern "C" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const Ta
             }
             lin_map_set(map, s, val);
         }
-        // UNREACHABLE for well-typed code: a map key type must be `String`, an integer, or a
-        // string-literal union (resolve.rs rejects `Boolean` / `Float64` / `T | Null` keys), and a
-        // generic `K` only ever binds to a concrete map's key type, so a K-typed value is never Null
-        // / Bool / Float. A fault (not a silent drop) is the right response if a dynamic `AnyVal`
-        // smuggles one in.
+        // Not a String / integer key (Null, Bool, Float, …). A declared map key type must be
+        // String, an integer, or a string-literal union (resolve.rs), and when a generic `K` is
+        // bound from a non-map argument the checker applies the same rule at the call (ADR-090,
+        // `{}` fallback in `infer_call`). A dynamic `AnyVal` value can still carry any tag at
+        // runtime, so this is a fault rather than a silent drop.
         None => crate::fault::runtime_fault("map key must be a String or an integer"),
     }
 }

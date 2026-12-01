@@ -974,31 +974,54 @@ impl Checker {
                 // Deferred EMPTY `{}` literals into a generic `{ K: V }` param (ADR-090): fall back to
                 // `K = String, V = AnyVal` only for a type parameter NO other argument bound, then
                 // re-type the literal AS the resolved map, so it is allocated with the right key kind
-                // (an `{ Int32: V }` param gets an Int map, not a String one).
-                if !partial {
-                    for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
-                        if i >= typed_args.len() { break; }
-                        let is_empty_obj = matches!(
-                            empty_literal_kind(arg),
-                            Some(super::helpers::EmptyLiteralKind::Object)
-                        );
-                        if !is_empty_obj || !super::helpers::is_generic_keyed_map(param_ty) {
-                            continue;
+                // (an `{ Int32: V }` param gets an Int map, not a String one). Runs for a partial
+                // application too (`put({},)`), over the supplied prefix.
+                for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+                    if i >= typed_args.len() { break; }
+                    let is_empty_obj = matches!(
+                        empty_literal_kind(arg),
+                        Some(super::helpers::EmptyLiteralKind::Object)
+                    );
+                    if !is_empty_obj || !super::helpers::is_generic_keyed_map(param_ty) {
+                        continue;
+                    }
+                    if let Type::Map { key, value, .. } = param_ty {
+                        if let Type::TypeVar(kid) = key.as_ref() {
+                            subs.entry(*kid).or_insert(Type::Str);
                         }
-                        if let Type::Map { key, value, .. } = param_ty {
-                            if let Type::TypeVar(kid) = key.as_ref() {
-                                subs.entry(*kid).or_insert(Type::Str);
-                            }
-                            if let Type::TypeVar(vid) = value.as_ref() {
-                                if *vid != u32::MAX {
-                                    subs.entry(*vid).or_insert(Type::TypeVar(u32::MAX));
-                                }
+                        if let Type::TypeVar(vid) = value.as_ref() {
+                            if *vid != u32::MAX {
+                                subs.entry(*vid).or_insert(Type::TypeVar(u32::MAX));
                             }
                         }
-                        let resolved = apply_type_subs(param_ty, &subs);
-                        if !super::expr::type_mentions_generic_tv(&resolved) {
-                            if let Ok(rechecked) = self.check_expr(arg, &resolved) {
-                                typed_args[i] = rechecked;
+                    }
+                    let resolved = apply_type_subs(param_ty, &subs);
+                    // With `{}` no longer pinning `K`, another argument may bind it to a type that
+                    // is not a map key (`h({}, 1.5, …)`, `put({}, [1, 2], …)`). Enforce resolve.rs's
+                    // index-signature key rule: String (or a string literal) or an integer type.
+                    if let Type::Map { key, .. } = &resolved {
+                        let key_ok = key.is_string_ish()
+                            || key.is_integer()
+                            || matches!(key.as_ref(), Type::IntLit(_))
+                            || matches!(key.as_ref(), Type::TypeVar(_));
+                        if !key_ok {
+                            return Err(Diagnostic::error(
+                                args[i].span(),
+                                format!(
+                                    "Argument {} `{{}}` would be a map keyed by {}, but a map key must be String or an integer type",
+                                    i + 1,
+                                    key
+                                ),
+                            ));
+                        }
+                    }
+                    if !super::expr::type_mentions_generic_tv(&resolved) {
+                        let snap = self.checker_state_snapshot();
+                        match self.check_expr(arg, &resolved) {
+                            Ok(rechecked) => typed_args[i] = rechecked,
+                            Err(e) => {
+                                self.restore_checker_state(snap);
+                                return Err(e);
                             }
                         }
                     }
