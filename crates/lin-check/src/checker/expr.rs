@@ -643,7 +643,23 @@ impl Checker {
         }
     }
 
+    /// Infer `expr`'s type. When `record_expr_types` is on (the LSP sets it; build/check/test
+    /// leave it off, so they pay nothing), every successfully-inferred expression's type is also
+    /// recorded against the node's identity — its `span()` + `full_span()` pair — and rendered
+    /// (zonked) at the end of `check_module` into `expr_types`. The LSP uses it to type any dot
+    /// receiver it locates in the AST (`f(x).▮`, `xs[0].▮`, `(a ?? b).▮`), whose type is otherwise
+    /// recorded nowhere: `span_type_map` holds identifier uses (and binary operations) only.
     pub(crate) fn infer_expr(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
+        let r = self.infer_expr_node(expr);
+        if self.record_expr_types {
+            if let Ok(typed) = &r {
+                self.expr_type_records.push((expr.span(), expr.full_span(), typed.ty()));
+            }
+        }
+        r
+    }
+
+    fn infer_expr_node(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
         match expr {
             // Integer literal with no surrounding context. An explicit suffix pins the type
             // (spec §2.6). Otherwise the literal defaults to Int32 (spec §21) when it fits,
