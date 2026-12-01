@@ -63,6 +63,19 @@ jobs:
         # Lin; exclude it from the fmt gate until it parses.
         run: cargo run -p lin -- fmt --check stdlib/ examples/ crates/lin/tests/ benchmarks/ docs-site/builder/ --exclude '**/lin-manually-typed/**'
 
+      - name: Check stdlib reference pages are up to date
+        if: runner.os == 'Linux'
+        # docs-site/content/stdlib/*.md is generated from the doc comments in stdlib/*.lin.
+        # Regenerate and fail if the committed pages drift; fix by running the same command
+        # and committing the result.
+        run: |
+          ./target/debug/lin run docs-site/builder/gen-stdlib.lin
+          git add -N docs-site/content/stdlib
+          git diff --exit-code docs-site/content/stdlib || {
+            echo "::error::docs-site/content/stdlib is stale. Run './target/debug/lin run docs-site/builder/gen-stdlib.lin' and commit the result."
+            exit 1
+          }
+
       - name: Test
         run: cargo test --workspace
 
