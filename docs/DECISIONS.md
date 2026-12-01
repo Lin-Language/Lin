@@ -1940,11 +1940,13 @@ callback parameter).** `nums.reduce({}, (acc: { String: Int32 }, id) => …)` pr
 deliberately a *last resort* (`retype_degenerate_empty_literal_args` in `checker/call.rs`): after
 ALL other inference for the call — sibling arguments, int-literal defaults, the expected-result
 seed (ADR-085), and every callback argument — an empty `{}` / `[]` argument of a GENERIC parameter
-that still carries its degenerate bottom-up type (`Array(Never)`, or an empty record that does not
-fit the param) is re-checked against the parameter's now fully-resolved type. It never retargets or
+whose type disagrees with the settled one (a `[]` whose element type differs — its degenerate
+`Array(Never)`, or a width an earlier pass gave it before a callback rebound the type parameter; a
+`{}` whose empty-record typing does not fit the param) is re-checked against the parameter's now fully-resolved type. It never retargets or
 overrides a binding; it only adopts the type the call already settled on. The target is that type
 when it has the literal's shape (`{ K: V }` map for `{}`, array for `[]`), or the single such arm
-of a resolved union — when several arms match, the unique arm whose declared form mentions a type
+of a union (the declared union's arms, and a type parameter's resolved union's arms, e.g.
+`U = { String: Int32 } | Null`) — when several arms match, the unique arm whose declared form mentions a type
 parameter (`a: T[] | String[]` → the `T[]` arm). No unique fully-determined target → the literal is
 left as is and the usual diagnostics apply. Consequences: a genuinely incompatible sibling (a
 record, or an `AnyVal`, flowing into a param the callback made a map) is now reported as the

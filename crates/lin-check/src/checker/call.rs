@@ -470,9 +470,15 @@ impl Checker {
 
     /// See the call site in `infer_call` ("Last-resort typing for an EMPTY …"). The target is the
     /// resolved param itself when it has the literal's shape (`{ K: V }` map for `{}`, array for
-    /// `[]`), or the single such arm of a resolved union — preferring, when several arms match, the
-    /// unique one whose DECLARED form mentions a type parameter (`a: T[] | String[]` targets the
-    /// `T[]` arm). No unique fully-determined target → the literal is left as is.
+    /// `[]`), or the single such arm of a union — the declared union's arms and, for a type
+    /// parameter that resolved to a union (`U = { String: Int32 } | Null`), the resolved union's
+    /// arms. When several arms match, the unique one whose DECLARED form mentions a type parameter
+    /// wins (`a: T[] | String[]` targets the `T[]` arm). No unique fully-determined target → the
+    /// literal is left as is.
+    ///
+    /// Re-checked: a `[]` whose element type differs from the target's (its degenerate
+    /// `Array(Never)`, or a width an earlier pass gave it before a callback rebound the type
+    /// parameter); a `{}` only when its empty-record typing does not fit the param.
     fn retype_degenerate_empty_literal_args(
         &mut self,
         args: &[Expr],
@@ -491,19 +497,6 @@ impl Checker {
             {
                 continue;
             }
-            let arg_ty = typed_args[i].ty();
-            let degenerate = match kind {
-                EmptyLiteralKind::Array => {
-                    matches!(&arg_ty, Type::Array(e) if matches!(**e, Type::Never))
-                }
-                EmptyLiteralKind::Object => {
-                    matches!(&arg_ty, Type::Object { fields, .. } if fields.is_empty())
-                        && !self.arg_compatible(&arg_ty, concrete)
-                }
-            };
-            if !degenerate {
-                continue;
-            }
             let shape_ok = |t: &Type| match kind {
                 EmptyLiteralKind::Array => matches!(t, Type::Array(_)),
                 EmptyLiteralKind::Object => matches!(t, Type::Map { .. }),
@@ -512,13 +505,17 @@ impl Checker {
                 Type::Union(arms) => arms.iter().collect(),
                 t => vec![t],
             };
-            let candidates: Vec<(bool, Type)> = declared_arms
-                .into_iter()
-                .map(|arm| {
-                    (super::expr::type_mentions_generic_tv(arm), self.expand_named_aliases(&apply_type_subs(arm, subs)))
-                })
-                .filter(|(_, t)| shape_ok(t) && !super::expr::type_mentions_generic_tv(t))
-                .collect();
+            let mut candidates: Vec<(bool, Type)> = Vec::new();
+            for arm in declared_arms {
+                let generic = super::expr::type_mentions_generic_tv(arm);
+                match self.expand_named_aliases(&apply_type_subs(arm, subs)) {
+                    Type::Union(resolved_arms) => {
+                        candidates.extend(resolved_arms.into_iter().map(|t| (generic, t)))
+                    }
+                    t => candidates.push((generic, t)),
+                }
+            }
+            candidates.retain(|(_, t)| shape_ok(t) && !super::expr::type_mentions_generic_tv(t));
             let target = match candidates.as_slice() {
                 [(_, t)] => Some(t.clone()),
                 many => {
@@ -531,6 +528,17 @@ impl Checker {
                 }
             };
             let Some(target) = target else { continue };
+            let arg_ty = typed_args[i].ty();
+            let needs_retype = match kind {
+                EmptyLiteralKind::Array => arg_ty != target,
+                EmptyLiteralKind::Object => {
+                    matches!(&arg_ty, Type::Object { fields, .. } if fields.is_empty())
+                        && !self.arg_compatible(&arg_ty, concrete)
+                }
+            };
+            if !needs_retype {
+                continue;
+            }
             let snap = self.checker_state_snapshot();
             match self.check_expr(&args[i], &target) {
                 Ok(t) => typed_args[i] = t,
@@ -775,8 +783,12 @@ impl Checker {
                             self.check_expr(arg, param_ty)?
                         } else if let Some(target) = &tuple_lit_target {
                             let snap = self.checker_state_snapshot();
-                            let inferred = self.infer_expr(arg)?;
-                            if self.arg_compatible(&inferred.ty(), &substituted_param) {
+                            // Speculative: a bottom-up failure (e.g. an unannotated lambda element
+                            // `["click", (e) => e + 1]`) falls through to the tuple-directed check.
+                            let inferred = self.infer_expr(arg).ok();
+                            if let Some(inferred) = inferred
+                                .filter(|t| self.arg_compatible(&t.ty(), &substituted_param))
+                            {
                                 inferred
                             } else {
                                 self.restore_checker_state(snap);
