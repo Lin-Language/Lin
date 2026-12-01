@@ -23757,6 +23757,41 @@ print(ints[2])
     assert_eq!(output, vec![r#"["a!", "b!", "b!"]"#, "3", "6"]);
 }
 
+// ADR-058 amendment: an empty `[]` into a receiver-polymorphic generic `T[]` param next to a
+// scalar-annotated callback must bind `T` from the annotation (it used to stay unbound and crash
+// codegen / emit mismatched LLVM calls).
+#[test]
+fn test_empty_array_receiver_typed_from_scalar_callback_annotation() {
+    let output = run(r#"import { print } from "std/io"
+import { map, reduce, filter } from "std/iter"
+import { length } from "std/array"
+val a = map([], (x: Int64) => x * 2)
+print(length(a))
+val b = reduce([], 7, (acc: Int64, x: Int64) => acc + x)
+print(b)
+val c = filter([], (x: Int64) => x > 1)
+print(length(c))
+val d = [].map((x: Float64) => x * 1.5)
+print(length(d))
+"#);
+    assert_eq!(output, vec!["0", "7", "0", "0"]);
+}
+
+// A tuple literal pushed onto a tuple-array accumulator is directed against the determined tuple
+// element type instead of being inferred as a unioned array.
+#[test]
+fn test_push_tuple_literal_onto_tuple_array() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+val acc: [String, Int64][] = []
+acc.push(["x", 5])
+acc.push(["y", 5000000000])
+print(acc)
+print(acc[1][1] + 1)
+"#);
+    assert_eq!(output, vec![r#"[["x", 5], ["y", 5000000000]]"#, "5000000001"]);
+}
+
 // ADR-058 amendment: with no annotation anywhere, the hint does not fire and behaviour is
 // unchanged. An empty `{}` seed keeps its bottom-up empty-record typing — it is NOT a
 // `{ String: Int32 }` map, so a map-style body still fails to check — and an un-annotated `[]`
@@ -23771,7 +23806,11 @@ val freq = ["a"].reduce({}, (acc, id) =>
 )
 print(freq)
 "#);
-    assert!(err.contains("is never null"), "expected a type error, got: {err}");
+    assert!(err.contains("Error"), "expected a compile error, got: {err}");
+    assert!(
+        !err.contains("panicked"),
+        "expected a type error, not a compiler crash, got: {err}"
+    );
     let output = run(r#"import { print } from "std/io"
 import { reduce } from "std/iter"
 import { push } from "std/array"

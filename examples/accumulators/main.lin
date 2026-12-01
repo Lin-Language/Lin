@@ -1,0 +1,38 @@
+import { print } from "std/io"
+import { reduce } from "std/iter"
+import { push, length } from "std/array"
+
+// Empty-seed accumulators (ADR-058 amendment): an empty `{}` / `[]` seed takes its type from
+// the annotated accumulator parameter of the callback, so the seed itself needs no annotation.
+
+val words = [
+  "apple",
+  "banana",
+  "apple",
+  "cherry",
+  "banana",
+  "apple"
+]
+
+// A `{ String: Int32 }` frequency map built from an empty `{}` seed.
+val freq = words.reduce({}, (acc: { String: Int32 }, w) =>
+  acc[w] = (acc[w] ?? 0) + 1
+  acc
+)
+print(freq)
+
+val base: Int64 = 5000000000
+
+// A flat scalar `Int64[]` built from an empty `[]` seed.
+val lengths = words.reduce([], (acc: Int64[], w) =>
+  acc.push(base + w.length)
+  acc
+)
+print(lengths)
+
+// A `String[]` built from an empty `[]` seed.
+val shouted = words.reduce([], (acc: String[], w) =>
+  acc.push("${w}!")
+  acc
+)
+print(shouted)

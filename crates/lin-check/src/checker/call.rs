@@ -479,13 +479,15 @@ impl Checker {
     /// Conservative: only fully-determined bindings are kept (no free generic var, no `Never`),
     /// sentinel / numeric-bounded slots are skipped, an annotation that fails to resolve (e.g. a
     /// generic lambda's own type parameter) is ignored, and the first annotation to bind a slot
-    /// wins.
+    /// wins. Alongside the bindings, returns the span of each contributing annotation so a failed
+    /// directed check can point the user at it.
     fn lambda_annotation_hint_subs(
         &self,
         args: &[Expr],
         params: &[Type],
-    ) -> std::collections::HashMap<u32, Type> {
+    ) -> (std::collections::HashMap<u32, Type>, Vec<Span>) {
         let mut hints = std::collections::HashMap::new();
+        let mut spans: Vec<Span> = Vec::new();
         for (arg, param_ty) in args.iter().zip(params.iter()) {
             let Expr::Function { params: lam_params, type_params, .. } = arg else { continue };
             if !type_params.is_empty() {
@@ -508,11 +510,16 @@ impl Checker {
                     if ty.contains_type_var() || type_contains_never(&ty) {
                         continue;
                     }
-                    hints.entry(id).or_insert(ty);
+                    if let std::collections::hash_map::Entry::Vacant(slot) = hints.entry(id) {
+                        slot.insert(ty);
+                        if !spans.contains(&ann.span()) {
+                            spans.push(ann.span());
+                        }
+                    }
                 }
             }
         }
-        hints
+        (hints, spans)
     }
 
     pub(crate) fn infer_call(
@@ -618,11 +625,12 @@ impl Checker {
                 let mut partially_typed: Vec<Option<TypedExpr>> = vec![None; args.len()];
                 // Callback-annotation hints (ADR-058 amendment): only computed when some argument is
                 // an empty `{}` / `[]` literal that could use them.
-                let lambda_hints = if args.iter().any(|a| empty_literal_kind(a).is_some()) {
-                    self.lambda_annotation_hint_subs(args, params)
-                } else {
-                    std::collections::HashMap::new()
-                };
+                let (lambda_hints, lambda_hint_spans) =
+                    if args.iter().any(|a| empty_literal_kind(a).is_some()) {
+                        self.lambda_annotation_hint_subs(args, params)
+                    } else {
+                        (std::collections::HashMap::new(), Vec::new())
+                    };
                 for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if !matches!(arg, Expr::Function { .. }) {
                         // An array-literal argument must adopt the parameter's element
@@ -703,6 +711,15 @@ impl Checker {
                         let call_arg_against_determined_param =
                             matches!(arg, Expr::Call { .. } | Expr::DotCall { .. })
                                 && !super::expr::type_mentions_generic_tv(&substituted_param);
+                        // Tuple counterpart: an ARRAY LITERAL into a param already determined to a
+                        // tuple (`push(acc, ["x", 5])` with `acc: [String, Int64][]` binding
+                        // `T = [String, Int64]`). Bottom-up it would infer the unioned
+                        // `(String | Int32)[]` and clobber `T`; directed, it forms the tuple (and
+                        // re-types its literals at the tuple's widths).
+                        let array_lit_against_determined_tuple =
+                            matches!(arg, Expr::Array(elems, _, _) if !elems.is_empty())
+                                && matches!(&substituted_param, Type::FixedArray(_))
+                                && !super::expr::type_mentions_generic_tv(&substituted_param);
                         let object_lit_against_determined_union_or_record =
                             matches!(arg, Expr::Object(..))
                                 && matches!(&substituted_param, Type::Union(_) | Type::Object { .. } | Type::Named(_) | Type::Map { .. })
@@ -731,25 +748,40 @@ impl Checker {
                                 && super::expr::type_mentions_generic_tv(&substituted_param) =>
                             {
                                 let hinted = apply_type_subs(&substituted_param, &lambda_hints);
-                                let shape_ok = match arg {
-                                    Expr::Object(..) => matches!(hinted, Type::Map { .. }),
-                                    Expr::Array(..) => matches!(hinted, Type::Array(_)),
+                                let shape_ok = |t: &Type| match arg {
+                                    Expr::Object(..) => matches!(t, Type::Map { .. }),
+                                    Expr::Array(..) => matches!(t, Type::Array(_)),
                                     _ => false,
                                 };
-                                (shape_ok && !super::expr::type_mentions_generic_tv(&hinted))
-                                    .then_some(hinted)
+                                // A receiver-polymorphic param (`arr: T[] | Iterator | Stream`, the
+                                // std/iter combinators) is a union: target its single matching arm.
+                                let target = match &hinted {
+                                    Type::Union(arms) => {
+                                        let mut m = arms.iter().filter(|t| shape_ok(t));
+                                        match (m.next(), m.next()) {
+                                            (Some(t), None) => Some(t.clone()),
+                                            _ => None,
+                                        }
+                                    }
+                                    t if shape_ok(t) => Some(t.clone()),
+                                    _ => None,
+                                };
+                                target.filter(|t| !super::expr::type_mentions_generic_tv(t))
                             }
                             _ => None,
                         };
                         let typed = if let Some(hinted) = &empty_lit_hinted {
-                            let snap = self.checker_state_snapshot();
-                            match self.check_expr(arg, hinted) {
-                                Ok(t) => t,
-                                Err(_) => {
-                                    self.restore_checker_state(snap);
-                                    self.infer_expr(arg)?
-                                }
-                            }
+                            // The user annotated the callback, so a failure here is the real error
+                            // — report it (pointing at the annotation) rather than falling back to
+                            // inference and the misleading ADR-058 "add a type annotation" error.
+                            self.check_expr(arg, hinted).map_err(|e| {
+                                lambda_hint_spans.iter().fold(e, |e, sp| {
+                                    e.with_note(
+                                        *sp,
+                                        format!("expected type `{}` comes from this callback parameter annotation", hinted),
+                                    )
+                                })
+                            })?
                         } else if array_lit_against_concrete_array
                             || object_lit_against_concrete_record
                             || array_lit_against_tuple_array
@@ -758,6 +790,7 @@ impl Checker {
                         } else if call_arg_against_determined_param
                             || object_lit_against_determined_union_or_record
                             || empty_array_lit_against_determined_array
+                            || array_lit_against_determined_tuple
                         {
                             let snap = self.checker_state_snapshot();
                             match self.check_expr(arg, &substituted_param) {
@@ -786,7 +819,13 @@ impl Checker {
                         // "expected Never". The deferred pass binds `T` from the sibling, then the
                         // empty literal is RE-CHECKED against the resolved `T[]` so its element type
                         // is concrete at codegen.
-                        let defer_empty_array_sub = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
+                        //
+                        // NOT deferred when the literal was directed by a callback-annotation hint
+                        // (`map([], (x: Int64) => …)`): it already carries the concrete `Int64[]`,
+                        // so its type must bind `T` now — otherwise `T` stays unbound and the
+                        // monomorphized callee disagrees with the flat `Int64[]` representation.
+                        let defer_empty_array_sub = empty_lit_hinted.is_none()
+                            && matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                             && matches!(param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX));
                         if !defer_literal_sub && !defer_empty_array_sub {
                             // First arg establishes the canonical TypeVar binding; later args must not

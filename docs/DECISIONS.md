@@ -1944,8 +1944,12 @@ argument's explicit parameter annotations and unifies them positionally against 
 function-typed parameter (`(U, T, Int32) => U`), collecting fully-determined bindings into a
 **separate** hint map. That map is consulted only for an empty-literal argument whose (substituted)
 parameter still mentions a free generic, and only when the hint fully determines it with the
-matching shape — `{}` into a `{ K: V }` map, `[]` into an array; the literal is then checked
-(speculatively, falling back to plain inference) against the hinted type. The hints never enter the
+matching shape — `{}` into a `{ K: V }` map, `[]` into an array (or the single matching arm of a
+receiver-polymorphic union param such as `arr: T[] | Iterator | Stream`, so `map([], (x: Int64) =>
+…)` binds `T = Int64`); the literal is then checked against the hinted type, a failure being
+reported with a note at the callback annotation (the user did annotate, so the generic "add a type
+annotation" error would mislead). A hinted `[]` is never deferred by the empty-array sub-collection
+deferral: it binds its type parameter immediately. The hints never enter the
 call's main substitution, so the general argument-driven inference order is unchanged. It is
 callee-agnostic (any generic whose function-typed param shares a type variable with an empty-literal
 param), skips a generic lambda's own `<T>` params, `Number` annotations, and sentinel / numeric-
