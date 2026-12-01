@@ -2613,19 +2613,20 @@ fn g_name(state: &MonoState<'_>, gslot: usize) -> String {
     state.generics[&gslot].name.clone()
 }
 
-/// True when the generic / anon-layout function at `slot` has an OVERLOAD SIBLING — another such
-/// function with the same source name AND the same origin module (ADR-074 overloads are
-/// same-module, same-name bindings). Its specialization names must then be disambiguated by slot,
-/// or two overloads specialized at the same types would mint the same symbol. Same-named functions
-/// from DIFFERENT modules are not siblings and keep their plain names.
+/// True when the generic / anon-layout function at `slot` SHARES ITS NAME with any other generic or
+/// anon-layout function in this module's view — a same-module overload sibling (ADR-074), an import
+/// from another module, or a local definition shadowing an imported name. Specialization names are
+/// built from the source name plus the type args, so two such functions specialized at the same
+/// types would mint the same symbol; disambiguate by slot whenever the name is shared, whatever the
+/// origin (a cross-module pair collides just as an overload pair does).
 fn has_overload_sibling(state: &MonoState<'_>, slot: usize) -> bool {
-    let (name, origin) = match (state.generics.get(&slot), state.anon_fns.get(&slot)) {
-        (Some(g), _) => (&g.name, &g.origin),
-        (None, Some(a)) => (&a.name, &a.origin),
+    let name = match (state.generics.get(&slot), state.anon_fns.get(&slot)) {
+        (Some(g), _) => &g.name,
+        (None, Some(a)) => &a.name,
         _ => return false,
     };
-    state.generics.iter().any(|(s, g)| *s != slot && &g.name == name && &g.origin == origin)
-        || state.anon_fns.iter().any(|(s, a)| *s != slot && &a.name == name && &a.origin == origin)
+    state.generics.iter().any(|(s, g)| *s != slot && &g.name == name)
+        || state.anon_fns.iter().any(|(s, a)| *s != slot && &a.name == name)
 }
 
 /// Mint (or look up) a native specialization for `gslot` at `subs`, returning its slot. New specs

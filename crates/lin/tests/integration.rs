@@ -3326,6 +3326,55 @@ print(r)
 }
 
 #[test]
+fn test_record_gate_resolves_the_import_binding_not_the_name() {
+    // ADR-090 review regression: the record admission is keyed on the callee's BINDING, not its
+    // name. A nested generic named `values` that shadows the std/object import must not admit a
+    // record (it would read the `String` field as the `Int32` `V` bound from `d`).
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { values } from "std/object"
+val f = (): Int32 =>
+  val values = <K, V>(m: { K: V }, d: V): V => d
+  val r = { "a": "str" }
+  val x: Int32 = values(r, 5)
+  x
+print(f())
+"#);
+    assert!(err.contains("expected a map `{ K: V }`"), "expected record rejection, got: {err}");
+    assert!(!err.contains("?T"), "diagnostic must not leak raw TypeVar ids: {err}");
+
+    // Only a DIRECT call of the import admits a record; an alias does not (documented).
+    let err = run_expect_err(r#"import { keys } from "std/object"
+val ks = keys
+val x = ks({ "a": 1 })
+"#);
+    assert!(err.contains("expected a map"), "expected alias rejection, got: {err}");
+
+    // A bare `{}` literal into a user generic `{ K: V }` keeps compiling (an empty map).
+    let out = run(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { length } from "std/array"
+val size = <K, V>(m: { K: V }): Int32 => keys(m).length()
+print(size({}))
+"#);
+    assert_eq!(out, vec!["0"]);
+}
+
+#[test]
+fn test_same_named_generics_across_modules_get_distinct_specializations() {
+    // ADR-090 review regression: an imported generic (`values as ov`) and a LOCAL generic of the
+    // same source name, specialized at the same type, must not mint the same symbol.
+    let out = run(r#"import { print } from "std/io"
+import { values as ov } from "std/object"
+import { toString } from "std/string"
+val values = <K, V>(m: { K: V }): Int32 => 42
+var s: { String: Int32 } = {}
+s["a"] = 7
+print(toString(ov(s)[0] + values(s)))
+"#);
+    assert_eq!(out, vec!["49"]);
+}
+
+#[test]
 fn test_entries_callback_non_inlinable_over_int_keyed_map() {
     // ADR-090 review regression: a NON-inlinable callback (a closure returned by a call) sends
     // `entries(m, f)` through the type-erased generic body, which must dispatch the map lookup on

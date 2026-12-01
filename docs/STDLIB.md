@@ -2542,7 +2542,8 @@ import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, 
 >   value types (`<K, V>(obj: { K: V })`) and return them in their **native** types (`K[]`, `V[]`,
 >   `[K, V][]`), for a typed map of any key type. They also accept a plain `{}` record or an `AnyVal`
 >   object — the way to introspect *any* object — for which `K = String` and `V = AnyVal`
->   (ADR-086, ADR-090). `length` and `isEmpty` take `AnyVal`. Over a typed map results are in
+>   (ADR-086, ADR-090). Only a *direct* call of these imports accepts a record (not an alias such
+>   as `val ks = keys`, nor a user generic over `{ K: V }`). `length` and `isEmpty` take `AnyVal`. Over a typed map results are in
 >   **hash order**, not insertion order; over a plain `{}` record they preserve insertion order.
 > - **Typed map producers** — `merge`, `pick`, `omit`, `mapValues` are generic over `{ String: T }`
 >   and *return* a typed map, so the element type flows through statically. They accept a typed map

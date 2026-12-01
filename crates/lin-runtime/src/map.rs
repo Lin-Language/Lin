@@ -1148,31 +1148,38 @@ pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const 
 }
 
 /// Insert / overwrite with a BOXED generic key (ADR-090; the set twin of `lin_map_get_tagged_key`).
-/// A type-erased `var m: { K: V } = {}` is allocated String-keyed; while it is still EMPTY it is
-/// re-committed to the kind of the first key stored, so an int-keyed `fromEntries` builds a real
-/// Int map. A key of the wrong kind for a non-empty map is ignored (unreachable for well-typed code).
+/// A type-erased `var m: { K: V } = {}` is allocated String-keyed; while it is still EMPTY (no
+/// entries and no backing storage yet) it is re-committed to the kind of the first key stored, so an
+/// int-keyed `fromEntries` builds a real Int map (and a String key re-commits an empty Int / Dense
+/// map). A key whose kind does not match a NON-empty map is a runtime fault — never silently
+/// dropped (unreachable for well-typed code).
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
     if map.is_null() { return; }
-    let empty = (*map).len == 0 && (*map).ctrl.is_null();
+    // Re-committing the kind is only safe before any storage exists: the String / Int SwissTable
+    // and the Dense bitmap use incompatible slot layouts.
+    let recommittable = (*map).len == 0 && (*map).ctrl.is_null() && (*map).slots.is_null();
+    let is_int_map = (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE;
     match tagged_map_key(key) {
         Some(Ok(i)) => {
-            if (*map).key_kind == KEY_KIND_STRING && empty {
+            if !is_int_map {
+                if !recommittable {
+                    crate::fault::runtime_fault("map key kind mismatch: Int key stored into a String-keyed map");
+                }
                 (*map).key_kind = KEY_KIND_INT;
             }
-            if (*map).key_kind != KEY_KIND_STRING {
-                lin_map_set_int(map, i, val);
-            }
+            lin_map_set_int(map, i, val);
         }
         Some(Err(s)) => {
-            if (*map).key_kind == KEY_KIND_INT && empty {
+            if is_int_map {
+                if !recommittable {
+                    crate::fault::runtime_fault("map key kind mismatch: String key stored into an Int-keyed map");
+                }
                 (*map).key_kind = KEY_KIND_STRING;
             }
-            if (*map).key_kind == KEY_KIND_STRING {
-                lin_map_set(map, s, val);
-            }
+            lin_map_set(map, s, val);
         }
-        None => {}
+        None => crate::fault::runtime_fault("map key must be a String or an integer"),
     }
 }
 
@@ -1962,6 +1969,34 @@ mod tests {
             assert_eq!(crate::array::lin_flat_array_get_u8(keys, 1), 10);
             crate::array::lin_array_release(keys);
             lin_map_release(m);
+        }
+    }
+
+    #[test]
+    fn test_tagged_key_set_recommits_empty_map_and_reads_back() {
+        // ADR-090: a type-erased `{ K: V }` map is allocated String-keyed; the first int key
+        // re-commits it (empty, no storage) to an Int map, and the tagged-key read finds it.
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_STRING);
+            let k = TaggedVal { tag: TAG_INT64, _pad: [0; 7], payload: 7 };
+            lin_map_set_tagged_key(m, &k, &int_val(70));
+            assert_eq!((*m).key_kind, KEY_KIND_INT);
+            let r = lin_map_get_tagged_key(m, &k);
+            assert!(!r.is_null());
+            assert_eq!((*r).payload as u32 as i32, 70);
+            // A String key against the now non-empty Int map reads as absent (the get side).
+            let s = crate::string::lin_string_from_bytes(b"x".as_ptr(), 1);
+            let sk = TaggedVal { tag: crate::tagged::TAG_STR, _pad: [0; 7], payload: s as u64 };
+            assert!(lin_map_get_tagged_key(m, &sk).is_null());
+            lin_map_release(m);
+
+            // An empty Dense map re-commits to String on a String key.
+            let d = lin_map_alloc(0, KEY_KIND_DENSE);
+            lin_map_set_tagged_key(d, &sk, &int_val(1));
+            assert_eq!((*d).key_kind, KEY_KIND_STRING);
+            assert!(!lin_map_get_tagged_key(d, &sk).is_null());
+            lin_map_release(d);
+            crate::string::lin_string_release(s);
         }
     }
 

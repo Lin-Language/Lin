@@ -365,15 +365,12 @@ impl Checker {
     /// stream receiver, and the genuine std/stream stream-specific ops. The actual consumption is
     /// then applied PER ARGUMENT to every definitely-stream argument (mirroring the IR's
     /// `move_streamish_arg`), which handles `concat`'s two stream args automatically.
-    fn callee_reads_object_as_map(&self, func: &Expr) -> bool {
+    fn callee_reads_object_as_map(&self, typed_func: &TypedExpr) -> bool {
         // ADR-090: the read-only std/object wrappers that admit a record / `AnyVal` object into
-        // their generic `{ K: V }` param. Keyed on the IMPORT ORIGIN, so a user generic of the same
-        // name is never admitted.
-        let Expr::Ident(name, _) = func else { return false };
-        matches!(
-            self.import_origins.get(name.as_str()),
-            Some((m, e)) if m == "std/object" && matches!(e.as_str(), "keys" | "values" | "entries")
-        )
+        // their generic `{ K: V }` param. Keyed on the callee's resolved BINDING SLOT — the import
+        // binding itself — so a user generic of the same name, a shadowing local, or an alias
+        // (`val ks = keys`) is never admitted: only a DIRECT call of the imported wrapper is.
+        matches!(typed_func, TypedExpr::LocalGet { slot, .. } if self.object_map_reader_slots.contains(slot))
     }
 
     fn callee_routes_to_stream_op(&self, local_name: &str) -> bool {
@@ -1099,23 +1096,26 @@ impl Checker {
                     // `String`-keyed copy (`lin_to_map`) with `K = String, V = AnyVal`. A user generic
                     // could bind `V` from another argument (`<K, V>(m: { K: V }, d: V)`) and read a
                     // record field at the wrong type, so it is rejected — a record is not a map.
+                    // A bare empty `{}` literal is an empty map (no fields to misread) and keeps
+                    // its pre-ADR-090 acceptance.
                     if super::helpers::is_generic_keyed_map(&params[i])
                         && (matches!(arg_ty, Type::Object { .. }) || arg_ty.is_any_val())
                     {
-                        if self.callee_reads_object_as_map(func) {
+                        if self.callee_reads_object_as_map(&typed_func)
+                            || matches!(empty_literal_kind(&args[i]), Some(_) if matches!(arg_ty, Type::Object { .. }))
+                        {
                             continue;
                         }
                         return Err(Diagnostic::error(
                             args[i].span(),
                             format!(
-                                "Argument {} has type {}, expected a map {}",
+                                "Argument {} has type {}, expected a map `{{ K: V }}`",
                                 i + 1,
-                                arg_ty,
-                                params[i]
+                                arg_ty
                             ),
                         )
                         .with_help(
-                            "a record / AnyVal value is not a map; only std/object's keys/values/entries accept one — annotate a `{ String: T }` map instead".to_string(),
+                            "a record / AnyVal value is not a map; only a direct call of std/object's keys/values/entries accepts one — pass a typed `{ String: T }` map instead".to_string(),
                         ));
                     }
                     if !self.arg_compatible(&arg_ty, param_ty) {
