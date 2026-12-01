@@ -495,7 +495,9 @@ key alias from one to the other changes the type. See ADR-055.
   (and `T | Null` when the default is omitted); a same-typed default collapses `T | D` to a bare `T`.
 - `m[k] = v` requires `v : T` and `k : String`.
 - An empty `{}` literal infers `{ String: T }` from its context (the annotated binding / return
-  type). An **evidence-free** empty `{}` — no annotation, no contextual type, no contents — is a
+  type, or — in a generic call — an explicitly annotated parameter of a lambda argument that shares
+  the same type parameter, e.g. `nums.reduce({}, (acc: { String: Int32 }, id) => …)`). An
+  **evidence-free** empty `{}` — no annotation, no contextual type, no contents — is a
   **compile error** (it cannot infer a value type); annotate it, e.g. `val m: { String: Int32 } =
   {}` or `val m: {} = {}` for a dynamic record. See ADR-058.
 - A **non-empty** record literal `{ "k1": v1, "k2": v2, … }` (string-literal keys) likewise widens
@@ -530,8 +532,9 @@ A non-empty array literal infers `T` from its contents (`[1, 2, 3] : Int32[]`). 
 empty array literal — a bare `[]` with no annotation, no contextual type, and no elements — cannot
 infer its element type and is a **compile error**: annotate it, e.g. `val xs: Int32[] = []`. An
 empty `[]` still works wherever context supplies the element type (an annotated binding, a typed
-function parameter in argument position, a declared return type, a typed array element). See
-ADR-058.
+function parameter in argument position, a declared return type, a typed array element, or an
+explicitly annotated parameter of a lambda argument in the same generic call, e.g.
+`xs.reduce([], (acc: String[], x) => …)`). See ADR-058.
 
 ### 5.3 Fixed-Length Array Types
 

@@ -468,6 +468,53 @@ impl Checker {
         seeded_ids
     }
 
+    /// Callback-annotation hints for empty-literal arguments (ADR-058 amendment). Harvest type-
+    /// parameter bindings from the EXPLICIT parameter annotations of lambda arguments in the same
+    /// call: for an argument `(acc: { String: Int32 }, id) => …` flowing into a param typed
+    /// `(U, T, Int32) => U`, the annotation pins `U = { String: Int32 }`. The result is a SEPARATE
+    /// substitution map, consulted only to give an otherwise evidence-free empty `{}` / `[]`
+    /// sibling argument (e.g. `reduce`'s seed) a contextual type — it never enters the call's main
+    /// `subs`, so no call that type-checks without it changes behaviour.
+    ///
+    /// Conservative: only fully-determined bindings are kept (no free generic var, no `Never`),
+    /// sentinel / numeric-bounded slots are skipped, an annotation that fails to resolve (e.g. a
+    /// generic lambda's own type parameter) is ignored, and the first annotation to bind a slot
+    /// wins.
+    fn lambda_annotation_hint_subs(
+        &self,
+        args: &[Expr],
+        params: &[Type],
+    ) -> std::collections::HashMap<u32, Type> {
+        let mut hints = std::collections::HashMap::new();
+        for (arg, param_ty) in args.iter().zip(params.iter()) {
+            let Expr::Function { params: lam_params, type_params, .. } = arg else { continue };
+            if !type_params.is_empty() {
+                continue;
+            }
+            let Type::Function { params: fn_params, .. } = param_ty else { continue };
+            for (lam_param, fn_param) in lam_params.iter().zip(fn_params.iter()) {
+                let Some(ann) = &lam_param.type_ann else { continue };
+                if Self::is_bare_number(ann) {
+                    continue;
+                }
+                let Ok(ann_ty) = crate::resolve::resolve_type(ann, &self.env) else { continue };
+                let ann_ty = self.expand_named_aliases(&ann_ty);
+                let mut found = std::collections::HashMap::new();
+                super::helpers::collect_type_subs(fn_param, &ann_ty, &mut found);
+                for (id, ty) in found {
+                    if id == u32::MAX || self.numeric_tvs.contains(&id) {
+                        continue;
+                    }
+                    if ty.contains_type_var() || type_contains_never(&ty) {
+                        continue;
+                    }
+                    hints.entry(id).or_insert(ty);
+                }
+            }
+        }
+        hints
+    }
+
     pub(crate) fn infer_call(
         &mut self,
         func: &Expr,
@@ -569,6 +616,13 @@ impl Checker {
                 // still refine/override entries — when nothing seeds, behaviour is unchanged.
                 self.seed_subs_from_expected_result(expected_result.as_ref(), ret, &mut subs);
                 let mut partially_typed: Vec<Option<TypedExpr>> = vec![None; args.len()];
+                // Callback-annotation hints (ADR-058 amendment): only computed when some argument is
+                // an empty `{}` / `[]` literal that could use them.
+                let lambda_hints = if args.iter().any(|a| empty_literal_kind(a).is_some()) {
+                    self.lambda_annotation_hint_subs(args, params)
+                } else {
+                    std::collections::HashMap::new()
+                };
                 for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if !matches!(arg, Expr::Function { .. }) {
                         // An array-literal argument must adopt the parameter's element
@@ -665,7 +719,38 @@ impl Checker {
                             matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                                 && matches!(&substituted_param, Type::Array(_))
                                 && !super::expr::type_mentions_generic_tv(&substituted_param);
-                        let typed = if array_lit_against_concrete_array
+                        // An EMPTY `{}` / `[]` literal whose param is still an unresolved generic
+                        // (e.g. `reduce`'s `init: U`) but which an explicitly-annotated lambda
+                        // argument in the same call pins (`(acc: { String: Int32 }, x) => …` binds
+                        // `U`): direct the literal against the annotation-derived type. Shape-gated
+                        // (`{}` only into a `{ K: V }` map, `[]` only into an array) and only when
+                        // the hint fully determines the param, so it fires solely where the literal
+                        // would otherwise be an evidence-free ADR-058 error.
+                        let empty_lit_hinted: Option<Type> = match empty_literal_kind(arg) {
+                            Some(_) if !lambda_hints.is_empty()
+                                && super::expr::type_mentions_generic_tv(&substituted_param) =>
+                            {
+                                let hinted = apply_type_subs(&substituted_param, &lambda_hints);
+                                let shape_ok = match arg {
+                                    Expr::Object(..) => matches!(hinted, Type::Map { .. }),
+                                    Expr::Array(..) => matches!(hinted, Type::Array(_)),
+                                    _ => false,
+                                };
+                                (shape_ok && !super::expr::type_mentions_generic_tv(&hinted))
+                                    .then_some(hinted)
+                            }
+                            _ => None,
+                        };
+                        let typed = if let Some(hinted) = &empty_lit_hinted {
+                            let snap = self.checker_state_snapshot();
+                            match self.check_expr(arg, hinted) {
+                                Ok(t) => t,
+                                Err(_) => {
+                                    self.restore_checker_state(snap);
+                                    self.infer_expr(arg)?
+                                }
+                            }
+                        } else if array_lit_against_concrete_array
                             || object_lit_against_concrete_record
                             || array_lit_against_tuple_array
                         {
