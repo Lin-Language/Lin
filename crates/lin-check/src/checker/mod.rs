@@ -33,6 +33,11 @@ pub struct Checker {
     /// (use_span, display_type, def_span) — collected for every identifier use.
     /// Used by the LSP for hover and go-to-definition.
     pub span_type_map: Vec<(Span, String, Option<Span>)>,
+    /// (call full_span, display result type) — one entry per successfully-inferred `Call` /
+    /// `DotCall`, keyed by its full source extent (callee/receiver start .. closing `)`). Used by
+    /// the LSP to type a call expression used as a dot-completion receiver (`f(x).▮`). Separate
+    /// from `span_type_map` so hover / semantic tokens / references don't see these wide spans.
+    pub call_result_types: Vec<(Span, String)>,
     /// Pre-resolved import types: (module_path, export_name) -> Type.
     /// When set, used instead of fresh TypeVars for import bindings.
     pub import_types: std::collections::HashMap<(String, String), Type>,
@@ -183,6 +188,7 @@ impl Checker {
             capture_stack: Vec::new(),
             function_scope_depths: Vec::new(),
             span_type_map: Vec::new(),
+            call_result_types: Vec::new(),
             import_types: std::collections::HashMap::new(),
             import_overloads: std::collections::HashMap::new(),
             stdlib_export_index: std::collections::HashMap::new(),

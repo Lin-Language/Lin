@@ -365,7 +365,12 @@ impl LanguageServer for Backend {
         // category (e.g. "array", "string", "object") AND, when the receiver type-checked, its
         // PRECISE cleaned type-string — used by the type-accurate `first_param_accepts` dot gate.
         let (in_dot_context, mut receiver_category, mut receiver_precise) =
-            dot_receiver_category(&source, offset, &analysis.span_type_map);
+            dot_receiver_category(
+                &source,
+                offset,
+                &analysis.span_type_map,
+                &analysis.call_result_types,
+            );
 
         // A half-typed member access (`xs.len`, `(a / b).to`) does not type-check, and a statement
         // that fails to check contributes NOTHING to `span_type_map` — including the receiver's own
@@ -1313,6 +1318,9 @@ impl Backend {
 struct Analysis {
     diagnostics: Vec<Diagnostic>,
     span_type_map: Vec<(lin_common::Span, String, Option<lin_common::Span>)>,
+    /// Result type of every call that type-checked, at the call's full extent (see
+    /// `Checker::call_result_types`). Used only to type a call used as a dot receiver (`f(x).▮`).
+    call_result_types: Vec<(lin_common::Span, String)>,
     /// Names this file imports (local name as it appears in scope), each with its module
     /// path and resolved type signature when known. Derived from the file's `import` statements
     /// + the resolved exports of those modules — never a hardcoded list, so it can't go stale.
@@ -1435,6 +1443,7 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     Analysis {
         diagnostics: diags,
         span_type_map: checker.span_type_map,
+        call_result_types: checker.call_result_types,
         imported_names,
         module,
         typed,
@@ -1949,6 +1958,7 @@ fn dot_receiver_category(
     source: &str,
     offset: usize,
     span_type_map: &[(lin_common::Span, String, Option<lin_common::Span>)],
+    call_result_types: &[(lin_common::Span, String)],
 ) -> (bool, Option<String>, Option<String>) {
     // `offset` and the offsets derived from it here are CHAR offsets. The prefix word is ASCII
     // (`[A-Za-z0-9_]`), so its byte length equals its char count — usable directly in char space.
@@ -1969,7 +1979,8 @@ fn dot_receiver_category(
         Some(o) => o,
         None => return (true, None, None),
     };
-    let Some(ty_str) = receiver_type_at(source, receiver_offset, span_type_map) else {
+    let Some(ty_str) = receiver_type_at(source, receiver_offset, span_type_map, call_result_types)
+    else {
         // In dot context but type unknown — show all stdlib items.
         return (true, None, None);
     };
@@ -1999,7 +2010,12 @@ fn repaired_receiver_type(source: &str, offset: usize, base_dir: Option<&Path>) 
     repaired.push_str(&source[cursor_byte..]);
 
     let analysis = analyse(&repaired, base_dir);
-    receiver_type_at(&repaired, dot_offset.checked_sub(1)?, &analysis.span_type_map)
+    receiver_type_at(
+        &repaired,
+        dot_offset.checked_sub(1)?,
+        &analysis.span_type_map,
+        &analysis.call_result_types,
+    )
 }
 
 /// The rendered type of the dot-completion receiver whose LAST character sits at `receiver_offset`
@@ -2010,34 +2026,92 @@ fn repaired_receiver_type(source: &str, offset: usize, base_dir: Option<&Path>) 
 /// transparent in the AST (there is no `Expr::Paren`), so no span covers them and the tightest-span
 /// lookup finds nothing at all. Handle that by matching the paren pair and taking the WIDEST span
 /// enclosed by it, which is the parenthesised expression itself.
+///
+/// A CALL receiver — `expect(x).▮`, `suite(…).▮`, `xs.f(y).▮` — also ends on a `)`, but that `)`
+/// closes the call's argument list: the only `span_type_map` span ending there is the LAST
+/// ARGUMENT's (`x`), so the paren-pair lookup alone reported the argument's type as the receiver's.
+/// The checker records each call's result type at its full extent (`call_result_types`), so a call
+/// whose extent ends exactly on this `)` is the receiver and wins.
 fn receiver_type_at(
     source: &str,
     receiver_offset: usize,
     span_type_map: &[(lin_common::Span, String, Option<lin_common::Span>)],
+    call_result_types: &[(lin_common::Span, String)],
 ) -> Option<String> {
-    if source.as_bytes().get(char_offset_to_byte(source, receiver_offset)) == Some(&b')') {
+    let receiver_byte = char_offset_to_byte(source, receiver_offset);
+    if source.as_bytes().get(receiver_byte) == Some(&b')') {
+        // Call receiver: a call whose full extent ends just past this `)`. A grouping paren never
+        // ends a call, so this can't misfire on `(a + b).`. Narrowest wins (the innermost call — in
+        // practice there is only one); among identical spans the LAST recorded wins, since an
+        // argument re-inferred under a later expected type supersedes the earlier attempt.
+        let call = call_result_types
+            .iter()
+            .rev()
+            .filter(|(span, ty)| span.end as usize == receiver_offset + 1 && !ty.is_empty())
+            .min_by_key(|(span, _)| span.end - span.start);
+        if let Some((_, ty)) = call {
+            return Some(ty.clone());
+        }
         if let Some(open) = matching_open_paren(source, receiver_offset) {
+            // The `)` closes a call's ARGUMENT LIST (the `(` directly follows a callee: an
+            // identifier, `)` or `]`) but no call result was recorded — the call itself didn't
+            // type-check. Every span inside belongs to an argument, so neither the paren-pair
+            // lookup nor `tightest_span` (which would land on the last argument) can be trusted:
+            // report no type and let the gate fall back to its unfiltered "unknown receiver" path.
+            if paren_opens_call_args(source, open) {
+                return None;
+            }
             // The span of the parenthesised expression itself: it starts after the `(` and ends
             // exactly at the `)`. Requiring the exact end is what keeps this honest — a span that
             // merely sits inside the parens belongs to some sub-expression (`length` in
             // `(xs.length() / 2)`), and reporting ITS type as the receiver's would be worse than
-            // reporting none, since the dot gate would then filter against the wrong type.
+            // reporting none, since the dot gate would then filter against the wrong type. Both
+            // recorded identifier/operator spans and call extents (`(xs.length()).▮`) qualify; the
+            // WIDEST is the parenthesised expression (`(f(x) + g(y))` ends on `g(y)`'s extent too,
+            // but the binary expression is wider).
             let inner = span_type_map
                 .iter()
-                .filter(|(span, _, _)| {
-                    span.start as usize > open && span.end as usize == receiver_offset
+                .map(|(span, ty, _)| (span, ty))
+                .chain(call_result_types.iter().map(|(span, ty)| (span, ty)))
+                .filter(|(span, ty)| {
+                    span.start as usize > open
+                        && span.end as usize == receiver_offset
+                        && !ty.is_empty()
                 })
-                .max_by_key(|(span, _, _)| span.end - span.start);
-            if let Some((_, ty, _)) = inner {
-                if !ty.is_empty() {
-                    return Some(ty.clone());
-                }
+                .max_by_key(|(span, _)| span.end - span.start);
+            if let Some((_, ty)) = inner {
+                return Some(ty.clone());
             }
         }
     }
     tightest_span(span_type_map, receiver_offset)
         .map(|(_, ty, _)| ty.clone())
         .filter(|ty| !ty.is_empty())
+}
+
+/// Whether the `(` at char offset `open` opens a CALL's argument list rather than a grouping paren:
+/// it directly follows a callee — an identifier (not a keyword like `then`/`else`), a `)` (curried
+/// call) or a `]` (indexed callee).
+fn paren_opens_call_args(source: &str, open: usize) -> bool {
+    let head = &source[..char_offset_to_byte(source, open)];
+    match head.chars().next_back() {
+        Some(')') | Some(']') => true,
+        Some(c) if c.is_alphanumeric() || c == '_' => {
+            let word_start = head
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+                .last()
+                .map(|(i, _)| i)
+                .unwrap_or(head.len());
+            !matches!(
+                &head[word_start..],
+                "if" | "then" | "else" | "match" | "is" | "has" | "when" | "and" | "or" | "not"
+                    | "return" | "in"
+            )
+        }
+        _ => false,
+    }
 }
 
 /// Char offset of the `(` matching the `)` at char offset `close`, or `None` if unbalanced.
@@ -2454,6 +2528,62 @@ fn dot_candidate_gate(
         // Single receiver: original first-param gate (unchanged N == 1 path).
         None => dot_first_param_gate(receiver_cat, receiver_precise, first_param_type(sig).as_deref()),
     }
+}
+
+/// The dot gate for a `DOT_STRICT_MODULES` candidate. With the receiver's precise type known, the
+/// candidate's first param must SPECIFICALLY fit it (`strict_param_accepts`): an `AnyVal` param
+/// only on an `AnyVal` receiver (the `expect(…)` asserter), a named type only on that same named
+/// type (`Suite`, `Suite[]`). With the receiver type unknown (the half-typed / erroring file
+/// state), it is offered — exactly like every other candidate on an unknown receiver. A tuple
+/// receiver never fits.
+fn dot_strict_gate(
+    receiver_cat: &str,
+    receiver_precise: Option<&str>,
+    receiver_elems: Option<&[String]>,
+    sig: &str,
+) -> bool {
+    if receiver_elems.is_some() {
+        return false;
+    }
+    match (receiver_precise, first_param_type(sig)) {
+        (Some(recv), Some(param)) => strict_param_accepts(recv, &param),
+        (Some(_), None) => false,
+        // Receiver type unknown: offered, like everything else on an unknown receiver. (A known
+        // category without a precise type doesn't arise in `completion`; treat it as no fit.)
+        (None, _) => receiver_cat == "any",
+    }
+}
+
+/// Specific (non-wildcard) receiver/first-param fit for `dot_strict_gate`. A union param accepts
+/// when any member does. `AnyVal`/`Json` match only each other. Otherwise both must be the SAME
+/// user-named type (`Suite`), with equal array depth — primitive params (`String`, numbers, …) and
+/// function params never match, since nothing in a strict module is dot-applied to those.
+fn strict_param_accepts(receiver_ty: &str, param_ty: &str) -> bool {
+    let recv = receiver_ty.trim();
+    let param = param_ty.trim();
+    if let Some(members) = split_top_level_union(param) {
+        return members.iter().any(|m| strict_param_accepts(recv, m));
+    }
+    let is_dynamic = |t: &str| t == "AnyVal" || t == "Json";
+    if is_dynamic(param) || is_dynamic(recv) {
+        return is_dynamic(param) && is_dynamic(recv);
+    }
+    let (mut r, mut p) = (recv, param);
+    while let (Some(ri), Some(pi)) = (r.strip_suffix("[]"), p.strip_suffix("[]")) {
+        r = ri.trim_end();
+        p = pi.trim_end();
+    }
+    const BUILTIN: &[&str] = &[
+        "String", "Boolean", "Null", "Number", "Error", "Int8", "Int16", "Int32", "Int64", "UInt8",
+        "UInt16", "UInt32", "UInt64", "Float32", "Float64", "Iterator", "Iterable", "Function",
+    ];
+    let is_named = |t: &str| {
+        t.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && t.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && !BUILTIN.contains(&t)
+            && !is_generic_type_var(t)
+    };
+    r == p && (is_named(p) || p.starts_with('{'))
 }
 
 // ── completion-context classification (scope/position awareness) ──────────────
@@ -2956,11 +3086,22 @@ struct StdlibCandidate {
 /// modules a user reaches for via `xs.method(...)` — receiver-polymorphic iterable combinators
 /// (`std/iter`: map/filter/reduce/for/range…), array ops (`std/array`: push/length/slice/sort…),
 /// string ops (`std/string`), object ops (`std/object`: keys), and the numeric conversions and
-/// maths a user reaches for on a number receiver (`std/number`: toInt32/toFloat64…, `std/math`).
+/// maths a user reaches for on a number receiver (`std/number`: toInt32/toFloat64…, `std/math`),
+/// and the test DSL's dot-applied matchers/runners (`std/test`: `expect(x).toBe(…)`,
+/// `suite(…).run()` — gated strictly, see `DOT_STRICT_MODULES`).
 /// Each candidate is still gated by `dot_item_applies` against the receiver category at offer time,
 /// so only relevant ones appear.
-const DOT_CANDIDATE_MODULES: &[&str] =
-    &["std/iter", "std/array", "std/string", "std/object", "std/number", "std/math"];
+const DOT_CANDIDATE_MODULES: &[&str] = &[
+    "std/iter", "std/array", "std/string", "std/object", "std/number", "std/math", "std/test",
+];
+
+/// Candidate modules whose exports are offered after a dot ONLY on a receiver they specifically
+/// fit (`dot_strict_gate`), not via the usual wildcard acceptance. `std/test`'s dot-applied API is
+/// the matchers on an `expect(…)` asserter (`toBe`, `toFail`, …: first param `AnyVal`) and the
+/// runners on a `Suite` (`run`, `report`). Under the normal gate an `AnyVal` first param accepts
+/// EVERY receiver, so `"s".▮` / `xs.▮` would list six matchers that only make sense on an
+/// asserter, and `test`/`suite` (first param `String`) would show up on every string.
+const DOT_STRICT_MODULES: &[&str] = &["std/test"];
 
 /// All offered stdlib dot-completion candidates, computed ONCE from the embedded stdlib sources
 /// (which are static, so this never goes stale) and memoised. Type-checks each candidate module via
@@ -3015,6 +3156,7 @@ fn stdlib_dot_completion_items<'a>(
     next_char_is_paren: bool,
 ) -> Vec<CompletionItem> {
     let mut out = Vec::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for cand in candidates {
         if !cand.name.starts_with(prefix) || already.contains(&cand.name) {
             continue;
@@ -3027,7 +3169,18 @@ fn stdlib_dot_completion_items<'a>(
         // SHARED `dot_candidate_gate` matches a tuple receiver's N elements against the leading N
         // params, or falls back to the single first-param check for an ordinary receiver.
         let cleaned = clean_type_string(&cand.ty);
-        if !dot_candidate_gate(receiver_cat, receiver_precise, receiver_elems, &cleaned) {
+        let applies = if DOT_STRICT_MODULES.contains(&cand.module.as_str()) {
+            dot_strict_gate(receiver_cat, receiver_precise, receiver_elems, &cleaned)
+        } else {
+            dot_candidate_gate(receiver_cat, receiver_precise, receiver_elems, &cleaned)
+        };
+        if !applies {
+            continue;
+        }
+        // Overloads (ADR-074) export the same name more than once (`run(Suite)` / `run(Suite[])`);
+        // offer it once per module — the first arm that fits the receiver. The import edit is
+        // per-name anyway. (Same-named exports of DIFFERENT modules are left as they were.)
+        if !seen.insert((cand.module.as_str(), cand.name.as_str())) {
             continue;
         }
         let mut item = CompletionItem {
@@ -10327,7 +10480,12 @@ export val thingCount = 7
         let module = parse(src);
         let mut checker = Checker::new();
         let _ = checker.check_module(&module);
-        let (in_dot, _, precise) = dot_receiver_category(src, offset, &checker.span_type_map);
+        let (in_dot, _, precise) = dot_receiver_category(
+            src,
+            offset,
+            &checker.span_type_map,
+            &checker.call_result_types,
+        );
         assert!(in_dot, "expected a dot context after {:?}", cursor_after);
         precise.or_else(|| {
             repaired_receiver_type(src, offset, None).map(|t| clean_type_string(&t))
@@ -10377,6 +10535,205 @@ export val thingCount = 7
     fn receiver_type_survives_an_unrelated_type_error() {
         let src = "import { length } from \"std/array\"\nval bad: String = 42\nval f = (xs: Int32[]) =>\n  xs.len\n";
         assert_eq!(receiver_type_for_completion(src, "xs.len").as_deref(), Some("Int32[]"));
+    }
+
+    /// A CALL receiver (`expect(n).▮`) ends on the `)` of its argument list. The only identifier
+    /// span ending there is the last ARGUMENT's, so the receiver used to be reported as `n`'s type
+    /// (`Int32`). The checker now records call results at the call's extent.
+    #[test]
+    fn call_receiver_is_typed_by_the_call_result_not_its_last_argument() {
+        let src = concat!(
+            "val expect = (value: AnyVal): AnyVal => { \"value\": value }\n",
+            "val f = (n: Int32) =>\n",
+            "  expect(n).to\n",
+        );
+        assert_eq!(receiver_type_for_completion(src, "expect(n).to").as_deref(), Some("AnyVal"));
+    }
+
+    /// A call returning a named record is typed by that record's name (`suite(…).▮` is a `Suite`).
+    #[test]
+    fn call_receiver_returning_a_named_record_is_typed_by_its_name() {
+        let src = concat!(
+            "type Suite = { \"name\": String, \"tests\": AnyVal[] }\n",
+            "val suite = (name: String, tests: AnyVal[]): Suite => { \"name\": name, \"tests\": tests }\n",
+            "suite(\"s\", []).ru\n",
+        );
+        assert_eq!(receiver_type_for_completion(src, "suite(\"s\", []).ru").as_deref(), Some("Suite"));
+    }
+
+    /// A grouping paren is not a call: `(a + b).▮` is still typed by the binary expression.
+    #[test]
+    fn grouping_paren_receiver_is_not_mistaken_for_a_call() {
+        assert!(!paren_opens_call_args("x = (a + b)", 4));
+        assert!(!paren_opens_call_args("if(a)", 2));
+        assert!(!paren_opens_call_args("else(a)", 4));
+        assert!(paren_opens_call_args("expect(a)", 6));
+        assert!(paren_opens_call_args("f(a)(b)", 4));
+    }
+
+    // ── std/test dot completion (toBe / run) ──────────────────────────────────────
+
+    /// Run the `completion` handler's DOT path over the real analysis of `src` (cursor right after
+    /// `cursor_after`), returning the unimported stdlib candidates it offers.
+    fn stdlib_dot_items_at(src: &str, cursor_after: &str) -> Vec<CompletionItem> {
+        let byte_off = src.find(cursor_after).expect("cursor not found") + cursor_after.len();
+        let offset = byte_offset_to_char(src, byte_off);
+        let analysis = analyse(src, None);
+        let (in_dot, mut cat, mut precise) = dot_receiver_category(
+            src,
+            offset,
+            &analysis.span_type_map,
+            &analysis.call_result_types,
+        );
+        assert!(in_dot, "expected a dot context after {:?}", cursor_after);
+        if precise.is_none() {
+            if let Some(ty) = repaired_receiver_type(src, offset, None) {
+                cat = Some(type_to_category(&ty).to_string());
+                precise = Some(clean_type_string(&ty));
+            }
+        }
+        let already: HashSet<String> =
+            analysis.imported_names.iter().map(|i| i.name.clone()).collect();
+        stdlib_dot_completion_items(
+            STDLIB_DOT_CANDIDATES.iter(),
+            cat.as_deref().unwrap_or("any"),
+            precise.as_deref(),
+            None,
+            word_before(src, offset),
+            &already,
+            &fixb_uri(),
+            false,
+            false,
+        )
+    }
+
+    /// The user's report: in a test file, `expect(answer).to▮` offered no `toBe`, so it could not
+    /// be completed or auto-imported. `std/test` was not a dot-candidate module at all.
+    #[test]
+    fn std_test_matcher_is_offered_and_imported_on_expect_receiver() {
+        let src = concat!(
+            "import { test, suite, expect } from \"std/test\"\n",
+            "\n",
+            "suite(\"day 1\", [\n",
+            "  test(\"totals up numbers\", () =>\n",
+            "    val answer = 186276\n",
+            "    [\n",
+            "      expect(answer).to\n",
+            "    ]\n",
+            "  )\n",
+            "])\n",
+        );
+        let items = stdlib_dot_items_at(src, "expect(answer).to");
+        let hit = item_named(&items, "toBe")
+            .unwrap_or_else(|| panic!("expected toBe, got {:?}", labels(&items)));
+        assert_eq!(parse_completion_resolve_module(hit.data.as_ref()).as_deref(), Some("std/test"));
+        let edit = auto_import_edit(src, "toBe", "std/test").expect("import edit");
+        assert!(
+            apply_text_edit(src, &edit)
+                .starts_with("import { test, suite, expect, toBe } from \"std/test\"\n"),
+            "toBe must merge into the existing std/test import"
+        );
+    }
+
+    /// `suite(…).ru▮` offers the (overloaded) `run` from std/test — once.
+    #[test]
+    fn std_test_run_is_offered_once_on_suite_receiver() {
+        let src = concat!(
+            "import { test, suite, expect, toBe } from \"std/test\"\n",
+            "\n",
+            "suite(\"day 1\", [\n",
+            "  test(\"totals up numbers\", () =>\n",
+            "    val answer = 186276\n",
+            "    [\n",
+            "      expect(answer).toBe(186276)\n",
+            "    ]\n",
+            "  )\n",
+            "]).ru\n",
+        );
+        let items = stdlib_dot_items_at(src, "]).ru");
+        assert_eq!(
+            items.iter().filter(|i| i.label == "run").count(),
+            1,
+            "expected exactly one `run`, got {:?}",
+            labels(&items)
+        );
+        let run = item_named(&items, "run").unwrap();
+        assert_eq!(parse_completion_resolve_module(run.data.as_ref()).as_deref(), Some("std/test"));
+    }
+
+    /// std/test candidates are receiver-STRICT: matchers only on an `AnyVal` asserter, runners only
+    /// on a `Suite`, and nothing from std/test on ordinary String / array receivers (where the
+    /// `AnyVal`-first-param wildcard would otherwise dump every matcher).
+    #[test]
+    fn std_test_dot_candidates_are_gated_to_their_receivers() {
+        let offered = |cat: &str, precise: Option<&str>| -> Vec<String> {
+            stdlib_dot_completion_items(
+                STDLIB_DOT_CANDIDATES.iter(),
+                cat,
+                precise,
+                None,
+                "",
+                &HashSet::new(),
+                &fixb_uri(),
+                false,
+                false,
+            )
+            .into_iter()
+            .filter(|i| parse_completion_resolve_module(i.data.as_ref()).as_deref() == Some("std/test"))
+            .map(|i| i.label)
+            .collect()
+        };
+        let on_anyval = offered("any", Some("AnyVal"));
+        for name in ["toBe", "toBeNull", "toFail", "toSucceed"] {
+            assert!(on_anyval.iter().any(|n| n == name), "{name} on AnyVal: {:?}", on_anyval);
+        }
+        for name in ["run", "report", "test", "suite"] {
+            assert!(!on_anyval.iter().any(|n| n == name), "{name} on AnyVal: {:?}", on_anyval);
+        }
+        let on_suite = offered("any", Some("Suite"));
+        assert!(on_suite.iter().any(|n| n == "run"), "run on Suite: {:?}", on_suite);
+        assert!(on_suite.iter().any(|n| n == "report"), "report on Suite: {:?}", on_suite);
+        assert!(!on_suite.iter().any(|n| n == "toBe"), "toBe on Suite: {:?}", on_suite);
+        let on_suites = offered("array", Some("Suite[]"));
+        assert!(on_suites.iter().any(|n| n == "run"), "run on Suite[]: {:?}", on_suites);
+        assert!(offered("string", Some("String")).is_empty(), "{:?}", offered("string", Some("String")));
+        assert!(offered("array", Some("Int32[]")).is_empty(), "{:?}", offered("array", Some("Int32[]")));
+        // Unknown receiver (the file doesn't type-check yet): offered, like everything else.
+        assert!(offered("any", None).iter().any(|n| n == "toBe"));
+    }
+
+    #[test]
+    fn strict_param_accepts_requires_a_specific_fit() {
+        assert!(strict_param_accepts("AnyVal", "AnyVal"));
+        assert!(!strict_param_accepts("String", "AnyVal"));
+        assert!(!strict_param_accepts("AnyVal", "Suite"));
+        assert!(strict_param_accepts("Suite", "Suite"));
+        assert!(!strict_param_accepts("Suite", "Suite[]"));
+        assert!(strict_param_accepts("Suite[]", "Suite[]"));
+        assert!(!strict_param_accepts("String", "String"));
+        assert!(!strict_param_accepts("T", "T"));
+        assert!(strict_param_accepts("Suite", "Suite | Null"));
+    }
+
+    /// Identifier position: the std/test names complete (and so auto-import) too.
+    #[test]
+    fn std_test_names_complete_in_identifier_position() {
+        for (prefix, name) in [("toB", "toBe"), ("ru", "run"), ("expe", "expect"), ("sui", "suite")] {
+            let items = stdlib_identifier_completion_items(
+                STDLIB_ALL_CANDIDATES.iter(),
+                prefix,
+                &HashSet::new(),
+                &fixb_uri(),
+                false,
+                false,
+            );
+            let hits: Vec<_> = items.iter().filter(|i| i.label == name).collect();
+            assert_eq!(hits.len(), 1, "{name} for prefix {prefix}: {:?}", labels(&items));
+            assert_eq!(
+                parse_completion_resolve_module(hits[0].data.as_ref()).as_deref(),
+                Some("std/test")
+            );
+        }
     }
 
     // ── stdlib completion in identifier position ──────────────────────────────────

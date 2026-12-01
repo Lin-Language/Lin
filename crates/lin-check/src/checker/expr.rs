@@ -643,6 +643,21 @@ impl Checker {
         }
     }
 
+    /// Record a successfully-inferred call's RESULT type at the call's full source extent
+    /// (callee start .. closing `)`) in `call_result_types`. LSP metadata only: it lets dot
+    /// completion type a call receiver like `expect(x).▮` / `suite(…).▮`, whose result type is
+    /// otherwise recorded nowhere (`span_type_map` holds identifier uses, so the only span ending
+    /// at the `)` is the last argument's — the wrong type). Kept out of `span_type_map` so hover,
+    /// semantic tokens and references are unaffected.
+    fn record_call_result_type(&mut self, full_span: Span, r: &Result<TypedExpr, Diagnostic>) {
+        if let Ok(typed) = r {
+            if full_span.end > full_span.start {
+                let ty = crate::zonk::zonk_type(&typed.ty(), &self.solved_type_vars);
+                self.call_result_types.push((full_span, ty.to_string()));
+            }
+        }
+    }
+
     pub(crate) fn infer_expr(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
         match expr {
             // Integer literal with no surrounding context. An explicit suffix pins the type
@@ -681,14 +696,16 @@ impl Checker {
             Expr::BinaryOp { left, op, right, span } => self.infer_binary_op(left, *op, right, *span),
             Expr::Coalesce { left, right, span } => self.infer_coalesce(left, right, *span),
             Expr::UnaryOp { op, operand, span } => self.infer_unary_op(*op, operand, *span),
-            Expr::Call { func, args, partial, span, .. }  => {
+            Expr::Call { func, args, partial, span, full_span }  => {
                 let r = self.infer_call(func, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
+                self.record_call_result_type(*full_span, &r);
                 r
             }
-            Expr::DotCall { receiver, method, method_span, args, partial, span, .. } => {
+            Expr::DotCall { receiver, method, method_span, args, partial, span, full_span } => {
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
+                self.record_call_result_type(*full_span, &r);
                 r
             }
             Expr::Index { object, key, span, .. }         => self.infer_index(object, key, *span),
