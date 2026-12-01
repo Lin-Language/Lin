@@ -26213,8 +26213,8 @@ print(pairs.sort(([a, x], [b, y]) => toWide(y) - toWide(x)))
 #[test]
 fn test_numeric_widening_at_every_value_position() {
     // Narrow signed/unsigned ints flowing into wider declared slots: call args, annotated
-    // returns, a lambda bound under a function-type annotation (unannotated params), a lambda
-    // passed to a user HOF, array/tuple/record/map literal elements, `if` and `match` arms.
+    // returns, a lambda passed to a user HOF (callback return widening), array/tuple/record/map
+    // literal elements, `if` and `match` arms.
     let output = run(r#"import { print } from "std/io"
 val u: UInt8 = 200
 val s: Int8 = -100
@@ -26225,10 +26225,6 @@ val retU = (x: UInt8): Int32 => x
 val retS = (x: Int8): Int64 => x
 print(retU(u))
 print(retS(s))
-val f1: (UInt8) => Int32 = (x) => x
-val f2: (Int8) => Int64 = (x) => x
-print(f1(u))
-print(f2(s))
 val apply = (g: (UInt8) => Int32, v: UInt8): Int32 => g(v)
 print(apply(x => x, u))
 val arr: Int64[] = [u, s]
@@ -26249,7 +26245,7 @@ print(m2(0))
 print(m2(1))
 "#);
     assert_eq!(output, vec![
-        "400", "-200", "200", "-100", "200", "-100", "200", "[200, -100]", "[200, -100]",
+        "400", "-200", "200", "-100", "200", "[200, -100]", "[200, -100]",
         r#"{"a": 200, "b": -100}"#, r#"{"a": 200, "b": -100}"#, "200", "-100", "-100", "200",
     ]);
 }
@@ -26268,139 +26264,6 @@ val o64: { "b": Int64 } = { "b": s }
 print(o64["b"])
 "#);
     assert_eq!(output, vec![r#"{"b": -100, "c": -100}"#, "-100", "-100"]);
-}
-
-#[test]
-fn test_function_type_annotated_val_infers_params_from_annotation() {
-    // `val f: (T) => R = (x) => …` takes the unannotated params / return from the annotation —
-    // including for forward references (mutual recursion) and self-recursive TCO. These used
-    // to compile the literal with a boxed (free type var) ABI while call sites used the
-    // annotation's unboxed signature: a codegen panic / invalid LLVM.
-    let output = run(r#"import { print } from "std/io"
-val inc: (Int32) => Int32 = (x) => x + 1
-print(inc(3))
-val loop: (Int32, Int64) => Int64 = (n, acc) => if n == 0 then acc else loop(n - 1, acc + n)
-print(loop(1000000, 0))
-val isEven: (Int32) => Boolean = (n) => if n == 0 then true else isOdd(n - 1)
-val isOdd: (Int32) => Boolean = (n) => if n == 0 then false else isEven(n - 1)
-print(isEven(10))
-val fw: (Float32) => Float64 = (x) => x
-val h: Float32 = 1.5
-print(fw(h))
-"#);
-    assert_eq!(output, vec!["4", "500000500000", "true", "1.5"]);
-}
-
-#[test]
-fn test_fully_annotated_fn_val_narrower_return_widens_at_use() {
-    // A literal whose own concrete types differ (compatibly) from the binding's annotation is
-    // emitted at the ANNOTATION's signature: a narrower return is recorded as the annotated one
-    // and widened on the return path, a wider param is received at the annotated type and
-    // widened on entry (ADR-091). `k(200)` printed -56 (the i8 read as an i32); `w(b)` failed
-    // LLVM verification. Same for `var`; recursion through the binding still works.
-    let output = run(r#"import { print } from "std/io"
-val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x
-print(k(200))
-val kk: Int32 = k(200)
-print(kk)
-val apply = (g: (UInt8) => Int32, v: UInt8): Int32 => g(v)
-print(apply(k, 200))
-val w: (Int8) => Int32 = (x: Int32): Int32 => x + 1
-val b: Int8 = -5
-print(w(b))
-var vk: (UInt8) => Int32 = (x: UInt8): UInt8 => x
-print(vk(200))
-val fact: (Int64) => Int64 = (n: Int64): Int64 => if n <= 1 then 1 else n * fact(n - 1)
-print(fact(20))
-val wide: (Int32) => Int32 | Null = (x) => x
-print(wide(3))
-"#);
-    assert_eq!(output, vec!["200", "200", "200", "-4", "200", "2432902008176640000", "3"]);
-}
-
-#[test]
-fn test_fn_val_param_widening_keeps_tco() {
-    // The entry-param widening is an ordinary `val` prologue inside the body, so a self tail call
-    // still loops (10M iterations would overflow the stack otherwise), unoptimised included.
-    let output = run(r#"import { print } from "std/io"
-import { toInt32 } from "std/number"
-val lp: (Int32, Int64) => Int64 = (n: Int64, acc: Int64): Int64 => if n <= 0 then acc else lp(toInt32(n - 1), acc + n)
-print(lp(10000000, 0))
-"#);
-    assert_eq!(output, vec!["50000005000000"]);
-}
-
-#[test]
-fn test_fn_val_annotation_stays_the_binding_type() {
-    // The binding is typed by its annotation, not the literal: a literal with a wider param
-    // (`Int32`) under `(Int8) => Int32` still rejects an `Int32` argument at the call site.
-    let err = run_expect_err("import { print } from \"std/io\"\nval w: (Int8) => Int32 = (x: Int32): Int32 => x + 1\nprint(w(100000))\n");
-    assert!(err.contains("Argument 1 has type Int32, expected Int8"), "{err}");
-    // A literal param NARROWER than the annotation's is a narrowing — a clean error at the param
-    // (it failed LLVM verification).
-    let err = run_expect_err("import { print } from \"std/io\"\nval f: (Int32) => Boolean = (n: UInt8) => true\nprint(f(1))\n");
-    assert!(err.contains("parameter `n` has type UInt8, but the annotation passes Int32"), "{err}");
-}
-
-#[test]
-fn test_hinted_lambda_body_must_fit_expected_return() {
-    // A body that cannot flow into the annotated return is a clean error at the body. These
-    // returned 1000 from an `Int8` function / panicked codegen for a `String` body.
-    let err = run_expect_err("import { print } from \"std/io\"\nval h: (Int32) => Int8 = (x) => x\nprint(h(1000))\n");
-    assert!(err.contains("Function body has type Int32, but the annotation expects return type Int8"), "{err}");
-    let err = run_expect_err("import { print } from \"std/io\"\nval f: (Int32) => Int32 = (x) => \"s\"\nprint(f(1))\n");
-    assert!(err.contains("Function body has type String, but the annotation expects return type Int32"), "{err}");
-    assert!(!err.contains("panicked"), "{err}");
-    let err = run_expect_err("import { print } from \"std/io\"\nval s: (Int32) => Int32 = (x: Int32): String => \"a\"\nprint(s(1))\n");
-    assert!(err.contains("Function body has type String, but the annotation expects return type Int32"), "{err}");
-    assert!(!err.contains("panicked"), "{err}");
-    // A GENERIC literal under a concrete annotation is compared too (it returned a String typed
-    // as Int32).
-    let err = run_expect_err("import { print } from \"std/io\"\nval g: (Int32) => Int32 = <T>(a: T): String => \"s\"\nprint(g(1))\n");
-    assert!(err.contains("Function body has type String, but the annotation expects return type Int32"), "{err}");
-}
-
-#[test]
-fn test_fn_val_shorter_literal_and_defaults() {
-    // A literal with FEWER params than its annotation is accepted (the structural callback rule)
-    // for `val`, `var` and an alias annotation; extra args are ignored. (The `val` forms panicked
-    // codegen on master.) A literal with EXTRA defaulted params is a clean error (it crashed
-    // codegen on master; under a `Null` annotation it also segfaulted through the adapter).
-    let output = run(r#"import { print } from "std/io"
-val k: (Int32, Int32) => Int32 = (x) => x
-print(k(1, 2))
-var h: (Int32, Int32) => Null = (x) => print(x)
-h(3, 4)
-val h2: (Int32, Int32) => Null = (x) => print(x)
-h2(5, 6)
-type H = (Int32, Int32) => Int32
-val add: H = (x, y) => x + y
-print(add(1, 2))
-"#);
-    assert_eq!(output, vec!["1", "3", "5", "3"]);
-    let err = run_expect_err("import { print } from \"std/io\"\nval loop: (Int64) => Null = (n: Int64, step: Int64 = 1): Null => if n <= 0 then print(\"done\") else loop(n - step)\nloop(200000000)\n");
-    assert!(err.contains("Expected type (Int64) => Null, got (Int64, Int64?) => Null"), "{err}");
-    assert!(err.contains("parameters beyond the annotation"), "{err}");
-}
-
-#[test]
-fn test_fn_val_annotation_number_opaque_and_null_return() {
-    // `Number` params keep master's (monomorphised) behaviour; the opaque `Function` annotation
-    // types the binding by the literal itself so a call works (it emitted invalid LLVM on
-    // master); a `Null` annotated return discards a non-null literal return.
-    let output = run(r#"import { print } from "std/io"
-val dbl: (Int32) => Int32 = (x: Number) => x * 2
-print(dbl(21))
-val f: Function = (a: Int32): Int32 => a + 1
-print(f(1))
-val two: Function = (a: Int32, b: Int32): Int32 => a + b
-val z: Function = () => 1
-print("opaque ok")
-val d: (Int32) => Null = (x: Int32): Int32 => x
-val r: Null = d(1)
-print(r)
-"#);
-    assert_eq!(output, vec!["42", "2", "opaque ok", "null"]);
 }
 
 #[test]

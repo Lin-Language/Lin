@@ -275,14 +275,6 @@ impl TypeEnv {
         self.next_slot
     }
 
-    /// Allocate a fresh slot WITHOUT binding a name (a compiler-introduced local, e.g. the
-    /// annotation-typed entry param of an adapted function literal, ADR-091).
-    pub fn alloc_slot(&mut self) -> usize {
-        let slot = self.next_slot;
-        self.next_slot += 1;
-        slot
-    }
-
     /// Returns how many scopes are currently on the stack.
     pub fn scope_depth(&self) -> usize {
         self.scopes.len()

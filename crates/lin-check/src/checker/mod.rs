@@ -650,24 +650,8 @@ impl Checker {
     /// hoisting of inner function literals within a closure or function body.
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
         for stmt in stmts {
-            if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
+            if let Stmt::Val { pattern, value, .. } = stmt {
                 if let Expr::Function { type_params, params, return_type, .. } = value {
-                    // A FUNCTION-TYPE annotation on the binding (`val f: (Int32) => Int32 =
-                    // (n) => …`) supplies the types of any unannotated params / return, exactly as
-                    // `check_stmt` checks the literal against it (`infer_function_with_hints`).
-                    // Forward-declaring those as free vars instead gave forward references (mutual
-                    // recursion) a boxed signature that disagreed with the emitted function.
-                    // Only a CONCRETE, non-generic annotation is used (the opaque `Function` and
-                    // type-variable annotations keep master's literal-driven declaration).
-                    let ann_fn: Option<(Vec<Type>, Type)> = if type_params.is_empty() {
-                        type_ann
-                            .as_ref()
-                            .and_then(|t| resolve_type_spanned(t, &self.env).ok())
-                            .and_then(|t| self.fn_literal_annotation(value, &t))
-                            .filter(|(ap, ar)| !Self::is_opaque_fn_annotation(ap, ar))
-                    } else {
-                        None
-                    };
                     let name_and_span = match pattern {
                         lin_parse::ast::Pattern::Ident(n, sp) => Some((n.clone(), *sp)),
                         _ => None,
@@ -689,52 +673,27 @@ impl Checker {
                         if !param_assign.is_empty() {
                             self.generic_fn_params.insert(name.clone(), param_assign);
                         }
-                        // Predict the signature `reconcile_fn_literal_with_annotation` emits (ADR-091):
-                        // a position the literal leaves unannotated takes the annotation's type; an
-                        // annotated CONCRETE position the annotation also fixes is adapted to it
-                        // (a param with a default, a `Number`/type-variable position, or a
-                        // `Null`/`Never` annotated return keeps the literal's). Self/forward calls
-                        // then agree with the emitted function.
-                        let concrete = |t: &Type| !t.contains_type_var();
                         let mut param_types: Vec<Type> = Vec::with_capacity(params.len());
-                        for (i, p) in params.iter().enumerate() {
-                            let ann_p = ann_fn.as_ref().and_then(|(ap, _)| ap.get(i)).filter(|t| concrete(t));
-                            let ty = match (&p.type_ann, ann_p) {
-                                (Some(t), ann_p) => {
-                                    let lit = self
-                                        .resolve_type_with_number_in(t, &env_for_resolve)
-                                        .unwrap_or(Type::TypeVar(self.env.next_slot() as u32));
-                                    match ann_p {
-                                        Some(a) if concrete(&lit) && p.default.is_none() => a.clone(),
-                                        _ => lit,
-                                    }
-                                }
-                                (None, Some(a)) => a.clone(),
-                                (None, None) => Type::TypeVar(self.env.next_slot() as u32),
+                        for p in params {
+                            let ty = match &p.type_ann {
+                                Some(t) => self
+                                    .resolve_type_with_number_in(t, &env_for_resolve)
+                                    .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
+                                None => Type::TypeVar(self.env.next_slot() as u32),
                             };
                             param_types.push(ty);
                         }
-                        let ann_ret = ann_fn
-                            .as_ref()
-                            .map(|(_, r)| r)
-                            .filter(|r| concrete(r) && !matches!(r, Type::Null | Type::Never));
-                        let ret_type = match (return_type, ann_ret) {
-                            (Some(t), ann_r) if !Self::is_bare_number(t) => {
-                                let lit = self
-                                    .resolve_type_with_number_in(t, &env_for_resolve)
-                                    .unwrap_or(Type::TypeVar(self.env.next_slot() as u32));
-                                match ann_r {
-                                    Some(a) if concrete(&lit) => a.clone(),
-                                    _ => lit,
-                                }
-                            }
-                            (None, Some(a)) => a.clone(),
+                        let ret_type = match return_type {
+                            Some(t) if !Self::is_bare_number(t) => self
+                                .resolve_type_with_number_in(t, &env_for_resolve)
+                                .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
                             _ => Type::TypeVar(self.env.next_slot() as u32),
                         };
+                        let required = params.iter().filter(|p| p.default.is_none()).count();
                         let fn_type = Type::Function {
                             params: param_types,
                             ret: Box::new(ret_type),
-                            required: params.iter().filter(|p| p.default.is_none()).count(),
+                            required,
                             lset: crate::types::LambdaSet::Top,
                         };
                         // ADR-074: register as a function overload. A name with several function
