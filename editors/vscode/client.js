@@ -9,7 +9,7 @@ const {
   tests, TestRunRequest, TestRunProfileKind, TestMessage, Position,
   FileCoverage, StatementCoverage, CancellationTokenSource,
   tasks, Task, ShellExecution, ShellQuoting, TaskScope,
-  debug, extensions,
+  debug, extensions, MarkdownString, ConfigurationTarget,
 } = require("vscode");
 const { LanguageClient, TransportKind } = require("vscode-languageclient/node");
 
@@ -1198,6 +1198,195 @@ function makeDebugConfigProvider(linBin, context) {
   };
 }
 
+// ── inlay-hint hover: hide / toggle type hints ──────────────────────────────────
+//
+// VS Code has no context menu on inlay hints, so each Lin hint gets a hover tooltip with command
+// links that switch the hints off. The server tags every hint with `data.linHintKind`
+// ("variable" | "parameter") and emits no tooltip of its own (so non-VS Code clients never see
+// `command:` text); the tooltip is built here, as a MarkdownString trusted ONLY for the three
+// commands below (`isTrusted.enabledCommands`), because vscode-languageclient converts server
+// MarkupContent untrusted and command links in it would be inert.
+
+const INLAY_HIDE_CMDS = {
+  variable: "lin.hideVariableTypeHints",
+  parameter: "lin.hideParameterTypeHints",
+  all: "lin.hideAllTypeHints",
+};
+const INLAY_TOOLTIP_TRUSTED_COMMANDS = Object.values(INLAY_HIDE_CMDS);
+
+// The `editor.inlayHints.enabled` values the "all" toggle flips between, written to the `[lin]`
+// language scope only. `offUnlessPressed` keeps Ctrl+Alt (Ctrl+Option on macOS) as a peek.
+const INLAY_ALL_ON = "onUnlessPressed";
+const INLAY_ALL_OFF = "offUnlessPressed";
+
+function inlayPeekKeys(platform = process.platform) {
+  return platform === "darwin" ? "Ctrl+Option" : "Ctrl+Alt";
+}
+
+// Pure: the tooltip markdown for a hint of `kind` ("variable" | "parameter" | anything else). The
+// link matching the hint's kind comes first; "Hide all" is always last.
+function inlayHintTooltipMarkdown(kind, platform = process.platform) {
+  const links = {
+    variable:
+      `[Hide variable type hints](command:${INLAY_HIDE_CMDS.variable} ` +
+      `"Turn off lin.inlayHints.variableTypes")`,
+    parameter:
+      `[Hide parameter type hints](command:${INLAY_HIDE_CMDS.parameter} ` +
+      `"Turn off lin.inlayHints.parameterTypes")`,
+  };
+  const order = kind === "parameter" ? ["parameter", "variable"] : ["variable", "parameter"];
+  const all =
+    `[Hide all type hints](command:${INLAY_HIDE_CMDS.all} ` +
+    `"Hide all Lin inlay hints (hold ${inlayPeekKeys(platform)} to show them temporarily)")`;
+  const heading =
+    kind === "variable" ? "*Inferred variable type*\n\n"
+    : kind === "parameter" ? "*Inferred parameter type*\n\n"
+    : "";
+  return heading + [...order.map((k) => links[k]), all].join(" · ");
+}
+
+// Attach the trusted hide-links tooltip to a (vscode) InlayHint, keeping any server tooltip text
+// above the links. The label (the `: Type` text) is left untouched.
+function decorateInlayHint(hint) {
+  const kind = hint.data && typeof hint.data === "object" ? hint.data.linHintKind : undefined;
+  const md = new MarkdownString();
+  const prior = hint.tooltip;
+  if (typeof prior === "string" && prior) {
+    md.appendText(prior);
+    md.appendMarkdown("\n\n");
+  } else if (prior && typeof prior.value === "string" && prior.value) {
+    md.appendMarkdown(prior.value + "\n\n");
+  }
+  md.appendMarkdown(inlayHintTooltipMarkdown(kind));
+  md.isTrusted = { enabledCommands: INLAY_TOOLTIP_TRUSTED_COMMANDS };
+  hint.tooltip = md;
+  return hint;
+}
+
+// VS Code setting precedence, highest first (language-specific values beat plain ones; within each
+// group folder > workspace > user). Policy/remote/defaults aren't writable targets.
+const SETTING_SCOPE_PRECEDENCE = [
+  ["workspaceFolderLanguageValue", "WorkspaceFolder", true],
+  ["workspaceLanguageValue", "Workspace", true],
+  ["globalLanguageValue", "Global", true],
+  ["workspaceFolderValue", "WorkspaceFolder", false],
+  ["workspaceValue", "Workspace", false],
+  ["globalValue", "Global", false],
+];
+
+// Pure: given `WorkspaceConfiguration.inspect(key)`, pick where to write so the new value actually
+// takes effect — the scope that currently wins, else the user (Global) scope. With
+// `languageScoped`, the write always lands in a `[lin]` language scope: a plain (non-language)
+// value is outranked by any language value, so the user-level `[lin]` write already wins over it.
+// Returns `{ target: "Global" | "Workspace" | "WorkspaceFolder", overrideInLanguage }`.
+function pickSettingScope(inspected, languageScoped = false) {
+  for (const [field, target, lang] of SETTING_SCOPE_PRECEDENCE) {
+    if (inspected && inspected[field] !== undefined) {
+      if (languageScoped && !lang) break;
+      return { target, overrideInLanguage: lang };
+    }
+  }
+  return { target: "Global", overrideInLanguage: languageScoped };
+}
+
+// Pure: the next `editor.inlayHints.enabled` value for "Toggle All Inlay Hints".
+function nextInlayHintsEnabled(current) {
+  return current === "off" || current === INLAY_ALL_OFF ? INLAY_ALL_ON : INLAY_ALL_OFF;
+}
+
+// Configuration scope for reads/writes: the `lin` language plus the active Lin document's URI (so
+// workspace-folder values are visible and writable in multi-root workspaces).
+function linConfigScope() {
+  const ed = window.activeTextEditor;
+  const uri = ed && ed.document.languageId === "lin" ? ed.document.uri : undefined;
+  return uri ? { uri, languageId: "lin" } : { languageId: "lin" };
+}
+
+async function writeSetting(section, key, value, languageScoped) {
+  const cfg = workspace.getConfiguration(section, linConfigScope());
+  const { target, overrideInLanguage } = pickSettingScope(cfg.inspect(key), languageScoped);
+  await cfg.update(key, value, ConfigurationTarget[target], overrideInLanguage);
+}
+
+function readSetting(section, key, fallback) {
+  return workspace.getConfiguration(section, linConfigScope()).get(key, fallback);
+}
+
+// Register the hover-link `lin.hide*TypeHints` commands and the palette toggles. Refresh: the
+// `lin.inlayHints.*` toggles reach the server via `workspace/didChangeConfiguration`, and the
+// server answers with `workspace/inlayHint/refresh`; `editor.inlayHints.enabled` is handled by VS
+// Code itself, which re-renders on its own.
+function registerInlayHintCommands(context) {
+  const KINDS = {
+    variable: { key: "inlayHints.variableTypes", label: "variable type hints", toggle: "Lin: Toggle Variable Type Hints" },
+    parameter: { key: "inlayHints.parameterTypes", label: "parameter type hints", toggle: "Lin: Toggle Parameter Type Hints" },
+  };
+  const failed = (err) => window.showErrorMessage(`Lin: could not update setting: ${err.message || err}`);
+
+  const setKind = async (kind, on) => {
+    await writeSetting("lin", KINDS[kind].key, on, false);
+  };
+  const setAll = async (value) => {
+    await writeSetting("editor", "inlayHints.enabled", value, true);
+  };
+
+  const hideKind = async (kind) => {
+    try {
+      await setKind(kind, false);
+    } catch (err) {
+      return failed(err);
+    }
+    const choice = await window.showInformationMessage(
+      `Lin: ${KINDS[kind].label} hidden. Run "${KINDS[kind].toggle}" to show them again.`,
+      "Undo"
+    );
+    if (choice === "Undo") setKind(kind, true).catch(failed);
+  };
+
+  const toggleKind = async (kind) => {
+    const on = !readSetting("lin", KINDS[kind].key, true);
+    try {
+      await setKind(kind, on);
+    } catch (err) {
+      return failed(err);
+    }
+    window.setStatusBarMessage(`Lin: ${KINDS[kind].label} ${on ? "shown" : "hidden"}`, 4000);
+  };
+
+  context.subscriptions.push(
+    commands.registerCommand(INLAY_HIDE_CMDS.variable, () => hideKind("variable")),
+    commands.registerCommand(INLAY_HIDE_CMDS.parameter, () => hideKind("parameter")),
+    commands.registerCommand(INLAY_HIDE_CMDS.all, async () => {
+      const prev = readSetting("editor", "inlayHints.enabled", INLAY_ALL_ON);
+      try {
+        await setAll(INLAY_ALL_OFF);
+      } catch (err) {
+        return failed(err);
+      }
+      const choice = await window.showInformationMessage(
+        `Lin: inlay hints hidden (hold ${inlayPeekKeys()} to peek). ` +
+        `Run "Lin: Toggle All Inlay Hints" to show them again.`,
+        "Undo"
+      );
+      if (choice === "Undo") setAll(prev).catch(failed);
+    }),
+    commands.registerCommand("lin.toggleVariableTypeHints", () => toggleKind("variable")),
+    commands.registerCommand("lin.toggleParameterTypeHints", () => toggleKind("parameter")),
+    commands.registerCommand("lin.toggleInlayHints", async () => {
+      const next = nextInlayHintsEnabled(readSetting("editor", "inlayHints.enabled", INLAY_ALL_ON));
+      try {
+        await setAll(next);
+      } catch (err) {
+        return failed(err);
+      }
+      window.setStatusBarMessage(
+        `Lin: inlay hints ${next === INLAY_ALL_ON ? "shown" : `hidden (hold ${inlayPeekKeys()} to peek)`}`,
+        4000
+      );
+    }),
+  );
+}
+
 function activate(context) {
   const lspBin = resolveBin(context, "lin-lsp");
   const linBin = resolveBin(context, "lin");
@@ -1245,16 +1434,25 @@ function activate(context) {
     // already gated correctly (before any config-change notification arrives).
     initializationOptions: { inlayHints: inlayCfg() },
     outputChannelName: "Lin Language Server",
+    middleware: {
+      // Give every hint a trusted hover tooltip with "Hide …" command links (see decorateInlayHint).
+      provideInlayHints: async (document, viewPort, token, next) => {
+        const hints = await next(document, viewPort, token);
+        if (Array.isArray(hints)) hints.forEach(decorateInlayHint);
+        return hints;
+      },
+    },
   };
 
   client = new LanguageClient("lin-lsp", "Lin Language Server", serverOptions, clientOptions);
 
   // The toggles reach the server two ways: `initializationOptions` at startup, and — on any later
   // change — the `workspace/didChangeConfiguration` notification the LanguageClient sends
-  // automatically because of `synchronize.configurationSection: "lin"` above. VSCode itself
-  // re-requests inlay hints after a configuration change settles, so the new gating takes effect
-  // without an edit or scroll; no manual refresh call is needed (and `workspace/inlayHint/refresh`
-  // is a server→client request, not something the client may send).
+  // automatically because of `synchronize.configurationSection: "lin"` above. VS Code only
+  // re-requests hints by itself for `editor.inlayHints.*` changes, so when a `lin.inlayHints.*`
+  // toggle flips the server sends `workspace/inlayHint/refresh` (a server→client request the
+  // LanguageClient advertises support for) and the visible hints redraw immediately.
+  registerInlayHintCommands(context);
 
   client.start().catch((err) => {
     window.showErrorMessage(
@@ -1427,5 +1625,5 @@ module.exports = {
   deactivate,
   // Exposed for the standalone discovery/unescape unit test (test/discovery.test.js).
   // These are pure (no VS Code API) and safe to call directly.
-  _test: { discoverLine, unescapeLinString, stripLineComment, isInsideString, firstStringArg, discoverFileStructure, findDescendantById, fileRecordNeedsReporting, findTestFiles },
+  _test: { inlayHintTooltipMarkdown, pickSettingScope, nextInlayHintsEnabled, INLAY_TOOLTIP_TRUSTED_COMMANDS, discoverLine, unescapeLinString, stripLineComment, isInsideString, firstStringArg, discoverFileStructure, findDescendantById, fileRecordNeedsReporting, findTestFiles },
 };

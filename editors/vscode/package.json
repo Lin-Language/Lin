@@ -39,7 +39,7 @@
     "vscode:prepublish": "npm run compile -- --production",
     "compile": "node esbuild.js",
     "watch": "node esbuild.js --watch",
-    "test": "node test/discovery.test.js && node test/indent.test.js"
+    "test": "node test/discovery.test.js && node test/indent.test.js && node test/inlayHints.test.js"
   },
   "contributes": {
     "configuration": {
@@ -137,6 +137,36 @@
         "command": "lin.installOnPath",
         "title": "Install `lin` on PATH (all terminals)",
         "category": "Lin"
+      },
+      {
+        "command": "lin.toggleVariableTypeHints",
+        "title": "Toggle Variable Type Hints",
+        "category": "Lin"
+      },
+      {
+        "command": "lin.toggleParameterTypeHints",
+        "title": "Toggle Parameter Type Hints",
+        "category": "Lin"
+      },
+      {
+        "command": "lin.toggleInlayHints",
+        "title": "Toggle All Inlay Hints",
+        "category": "Lin"
+      },
+      {
+        "command": "lin.hideVariableTypeHints",
+        "title": "Hide Variable Type Hints",
+        "category": "Lin"
+      },
+      {
+        "command": "lin.hideParameterTypeHints",
+        "title": "Hide Parameter Type Hints",
+        "category": "Lin"
+      },
+      {
+        "command": "lin.hideAllTypeHints",
+        "title": "Hide All Type Hints",
+        "category": "Lin"
       }
     ],
     "submenus": [
@@ -153,6 +183,18 @@
         },
         {
           "command": "lin.runSuite",
+          "when": "false"
+        },
+        {
+          "command": "lin.hideVariableTypeHints",
+          "when": "false"
+        },
+        {
+          "command": "lin.hideParameterTypeHints",
+          "when": "false"
+        },
+        {
+          "command": "lin.hideAllTypeHints",
           "when": "false"
         }
       ],
