@@ -798,7 +798,14 @@ impl Checker {
                             {
                                 match &substituted_param {
                                     t if is_tuple_shaped(t) => Some(t.clone()),
-                                    Type::Union(arms) => {
+                                    // Only prefer the tuple arm when no plain (non-tuple) array arm
+                                    // could take the literal (`[Int32, Int32] | Int32[]` keeps its
+                                    // bottom-up `Int32[]` typing).
+                                    Type::Union(arms)
+                                        if !arms.iter().any(|t| {
+                                            matches!(t, Type::Array(_)) && !is_tuple_shaped(t)
+                                        }) =>
+                                    {
                                         let mut m = arms.iter().filter(|t| is_tuple_shaped(t));
                                         match (m.next(), m.next()) {
                                             (Some(t), None) => Some(t.clone()),
@@ -915,29 +922,16 @@ impl Checker {
                         partially_typed[i] = Some(typed);
                     }
                 }
-                // Second sub-pass: collect substitutions from the deferred integer-literal and empty
-                // array-literal args, but ONLY for TypeVars that a non-literal arg did NOT already
-                // bind (so a literal's Int32/Never default never clobbers a concrete binding — it
-                // only supplies a binding when the TypeVar is otherwise unconstrained, e.g.
-                // `push(emptyAcc, 1)` with no width evidence elsewhere).
-                for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
-                    if matches!(arg, Expr::IntLit(_, None, _)) {
-                        if let Type::TypeVar(id) = param_ty {
-                            if *id != u32::MAX && !subs.contains_key(id) {
-                                if let Some(typed) = &partially_typed[i] {
-                                    self.collect_and_save_subs(param_ty, &typed.ty(), &mut subs);
-                                }
-                            }
-                        }
-                    }
-                }
-                // Hint-directed empty literals (ADR-058 amendment). If a concrete sibling has since
-                // determined the param (`f([], someUInt8, (x: Int64) => …)` binds `T = UInt8`),
-                // re-check the literal against that sibling-derived type instead — the hint only
-                // fills gaps. Otherwise collect its (hinted) substitutions, binding ONLY TypeVars
-                // nothing else bound (e.g. `map([], (x: Int64) => …)` binds `T = Int64`, which
-                // would otherwise stay unbound and split the monomorphized callee from the flat
-                // `Int64[]` representation).
+                // Hint-directed empty literals (ADR-058 amendment). If a concrete (non-literal) sibling
+                // has since determined the param (`f([], someUInt8, (x: Int64) => …)` binds
+                // `T = UInt8`), the hint yields: re-check the literal against the sibling-derived
+                // type, or — when no single arm fits / that check fails — fall back to plain
+                // inference exactly as without the hint. Otherwise collect its (hinted)
+                // substitutions, binding ONLY TypeVars nothing else bound (e.g. `map([], (x: Int64)
+                // => …)` binds `T = Int64`, which would otherwise stay unbound and split the
+                // monomorphized callee from the flat `Int64[]` representation). Runs BEFORE the
+                // deferred int-literal pass: a suffixless literal's `Int32` default is not concrete
+                // evidence and must not beat an explicit annotation (`f([], 5, (x: Int64) => …)`).
                 for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if !matches!(&hint_info[i], Some((_, _, true))) {
                         continue;
@@ -952,21 +946,55 @@ impl Checker {
                             Expr::Object(..) => matches!(t, Type::Map { .. }),
                             _ => matches!(t, Type::Array(_)),
                         });
-                        if let (Some(target), None) = (matching.next(), matching.next()) {
-                            let target = target.clone();
-                            let snap = self.checker_state_snapshot();
-                            match self.check_expr(arg, &target) {
-                                Ok(t) => partially_typed[i] = Some(t),
-                                Err(_) => self.restore_checker_state(snap),
+                        let target = match (matching.next(), matching.next()) {
+                            (Some(t), None) => Some(t.clone()),
+                            _ => None,
+                        };
+                        let snap = self.checker_state_snapshot();
+                        let rechecked = match &target {
+                            Some(t) => self.check_expr(arg, t).ok(),
+                            None => None,
+                        };
+                        partially_typed[i] = Some(match rechecked {
+                            Some(t) => t,
+                            None => {
+                                self.restore_checker_state(snap);
+                                self.infer_expr(arg)?
                             }
-                        }
+                        });
+                        // The sibling, not the hint, supplied this literal's type — no hint note.
+                        hint_info[i] = None;
                         continue;
                     }
                     if let Some(typed) = &partially_typed[i] {
+                        // Collect WITHOUT saving, then save (module-wide) only the bindings this
+                        // literal actually supplies — never one `subs` already holds (e.g. an
+                        // ADR-085 expected-result seed).
                         let mut fresh = std::collections::HashMap::new();
-                        self.collect_and_save_subs(param_ty, &typed.ty(), &mut fresh);
+                        super::helpers::collect_type_subs(param_ty, &typed.ty(), &mut fresh);
                         for (id, ty) in fresh {
-                            subs.entry(id).or_insert(ty);
+                            if subs.contains_key(&id) {
+                                continue;
+                            }
+                            let mut one = std::collections::HashMap::new();
+                            self.collect_and_save_subs(&Type::TypeVar(id), &ty, &mut one);
+                            subs.insert(id, ty);
+                        }
+                    }
+                }
+                // Second sub-pass: collect substitutions from the deferred integer-literal and empty
+                // array-literal args, but ONLY for TypeVars that a non-literal arg did NOT already
+                // bind (so a literal's Int32/Never default never clobbers a concrete binding — it
+                // only supplies a binding when the TypeVar is otherwise unconstrained, e.g.
+                // `push(emptyAcc, 1)` with no width evidence elsewhere).
+                for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+                    if matches!(arg, Expr::IntLit(_, None, _)) {
+                        if let Type::TypeVar(id) = param_ty {
+                            if *id != u32::MAX && !subs.contains_key(id) {
+                                if let Some(typed) = &partially_typed[i] {
+                                    self.collect_and_save_subs(param_ty, &typed.ty(), &mut subs);
+                                }
+                            }
                         }
                     }
                 }
@@ -1244,14 +1272,20 @@ impl Checker {
                         // a generic argument-mismatch error pointing at an unrelated enclosing call.
                         // A hint-directed literal that still ends up incompatible: point at the
                         // callback annotation(s) its expected type came from (ADR-058 amendment).
+                        // Only when the hint actually supplied the final param type — not when a
+                        // sibling argument fixed it to something else.
+                        let hint_supplied = |hinted: &Type| {
+                            param_ty == hinted
+                                || matches!(param_ty, Type::Union(arms) if arms.contains(hinted))
+                        };
                         let with_hint_notes = |d: Diagnostic| match &hint_info[i] {
-                            Some((hinted, spans, _)) => spans.iter().fold(d, |d, sp| {
+                            Some((hinted, spans, _)) if hint_supplied(hinted) => spans.iter().fold(d, |d, sp| {
                                 d.with_note(
                                     *sp,
                                     format!("expected type `{}` comes from this callback parameter annotation", hinted),
                                 )
                             }),
-                            None => d,
+                            _ => d,
                         };
                         if let Some(kind) = empty_literal_kind(&args[i]) {
                             return Err(with_hint_notes(Diagnostic::error(args[i].span(), kind.message())));

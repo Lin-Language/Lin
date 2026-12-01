@@ -187,7 +187,7 @@ val sorted = people.sortBy(p => p["name"])
 `push` appends to an array in place (one of the few mutating operations):
 
 ```lin
-val xs = []
+val xs: Int32[] = []
 xs.push(1)
 xs.push(2)
 xs.push(3)

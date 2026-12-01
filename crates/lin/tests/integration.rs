@@ -23838,6 +23838,56 @@ print(s)
     assert_eq!(output, vec!["[200]", "1", "[200]"]);
 }
 
+// ADR-058 amendment: a suffixless integer literal's `Int32` default is not concrete evidence —
+// the explicit `Int64` callback annotation binds `T`, and the literal is re-typed to `Int64`.
+#[test]
+fn test_hinted_empty_array_beats_int_literal_default() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
+  if g(item) then arr.push(item)
+  arr
+val r = f([], 5, (x: Int64) => x > 1)
+val big: Int64 = 5000000000
+r.push(big)
+print(r)
+"#);
+    assert_eq!(output, vec!["[5, 5000000000]"]);
+}
+
+// ADR-058 amendment: when a sibling argument (a record) fixes `T`, the hint yields entirely —
+// the `{}` falls back to plain inference (as on master) instead of keeping its annotation-derived
+// map type, and the diagnostic does not claim the expected type came from the annotation.
+#[test]
+fn test_hinted_empty_object_yields_to_sibling() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = <T>(a: T, b: T, g: (T) => Boolean): Boolean => g(b)
+val rec = { "k": 1 }
+print(f({}, rec, (x: { String: Int32 }) => true))
+"#);
+    assert!(
+        err.contains("cannot infer the value type of an empty map/object literal"),
+        "expected the plain-inference ADR-058 diagnostic, got: {err}"
+    );
+    assert!(
+        !err.contains("comes from this callback parameter annotation"),
+        "the note must not blame the annotation when a sibling fixed the type, got: {err}"
+    );
+}
+
+// An array literal into a union param with BOTH a tuple arm and a plain array arm keeps its
+// bottom-up array typing (the tuple arm is only preferred when no plain array arm could take it).
+#[test]
+fn test_array_literal_into_tuple_or_array_union_param() {
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+val f = <T>(a: T, b: [Int32, Int32] | Int32[]): Int32 => length(b)
+print(f(1, [1, 2]))
+print(f(1, [1, 2, 3]))
+"#);
+    assert_eq!(output, vec!["2", "3"]);
+}
+
 // ADR-058 amendment: with no annotation anywhere, the hint does not fire and behaviour is
 // unchanged. An empty `{}` seed keeps its bottom-up empty-record typing — it is NOT a
 // `{ String: Int32 }` map, so a map-style body still fails to check — and an un-annotated `[]`

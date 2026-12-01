@@ -1950,7 +1950,9 @@ receiver-polymorphic union param such as `arr: T[] | Iterator | Stream`, so `map
 checked SPECULATIVELY against the hinted type (on failure: restore and fall back to plain
 inference). Its substitutions are collected only after every other first-pass argument, and bind
 only TypeVars still free — a concrete sibling always wins, and when a sibling has determined the
-param the literal is re-checked against that instead. A TypeVar two annotations bind differently is
+param the literal is re-checked against that instead (or, if no arm fits, re-inferred exactly as
+without the hint). A suffixless integer literal's `Int32` default is NOT concrete evidence: the hint
+pass runs before the deferred int-literal pass, so `f([], 5, (x: Int64) => …)` binds `T = Int64`. A TypeVar two annotations bind differently is
 dropped from the hints. If the literal still ends up incompatible, the error carries a note at the
 annotation(s) the hinted type came from. The general argument-driven inference order is unchanged. It is
 callee-agnostic (any generic whose function-typed param shares a type variable with an empty-literal
