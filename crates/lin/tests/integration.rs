@@ -23714,6 +23714,78 @@ print("unreachable")
     );
 }
 
+// ADR-058 amendment: an empty `{}` seed takes its type from an explicitly-annotated lambda
+// parameter in the same call (`reduce`'s `U` is pinned by `acc: { String: Int32 }`).
+#[test]
+fn test_empty_map_seed_typed_from_callback_annotation() {
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val nums = ["a", "b", "b"]
+val freq = nums.reduce({}, (acc: { String: Int32 }, id) =>
+  acc[id] = (acc[id] ?? 0) + 1
+  acc
+)
+print(freq)
+val freq2 = reduce(nums, {}, (acc: { String: Int32 }, id) =>
+  acc[id] = (acc[id] ?? 0) + 10
+  acc
+)
+print(freq2["b"])
+"#);
+    assert_eq!(output, vec![r#"{"a": 1, "b": 2}"#, "20"]);
+}
+
+// ADR-058 amendment: same for an empty `[]` seed.
+#[test]
+fn test_empty_array_seed_typed_from_callback_annotation() {
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+import { push, length } from "std/array"
+val nums = ["a", "b", "b"]
+val out = nums.reduce([], (acc: String[], x) =>
+  acc.push("${x}!")
+  acc
+)
+print(out)
+val ints = [1, 2, 3].reduce([], (acc: Int64[], x) =>
+  acc.push(x * 2)
+  acc
+)
+print(length(ints))
+print(ints[2])
+"#);
+    assert_eq!(output, vec![r#"["a!", "b!", "b!"]"#, "3", "6"]);
+}
+
+// ADR-058 amendment: with no annotation anywhere, the hint does not fire and behaviour is
+// unchanged. An empty `{}` seed keeps its bottom-up empty-record typing — it is NOT a
+// `{ String: Int32 }` map, so a map-style body still fails to check — and an un-annotated `[]`
+// seed keeps being solved from the callback body as before.
+#[test]
+fn test_empty_seed_without_callback_annotation_unchanged() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val freq = ["a"].reduce({}, (acc, id) =>
+  acc[id] = (acc[id] ?? 0) + 1
+  acc
+)
+print(freq)
+"#);
+    assert!(err.contains("is never null"), "expected a type error, got: {err}");
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+import { push } from "std/array"
+val rec = ["a"].reduce({}, (acc, id) => acc)
+print(rec)
+val out = ["a"].reduce([], (acc, x) =>
+  acc.push(x)
+  acc
+)
+print(out)
+"#);
+    assert_eq!(output, vec!["{}", r#"["a"]"#]);
+}
+
 // ---------------------------------------------------------------------------
 // Destructuring lambda parameters (ADR-079) — bare + parenthesized, array + object.
 // ---------------------------------------------------------------------------
