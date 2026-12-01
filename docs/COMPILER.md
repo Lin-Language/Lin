@@ -98,7 +98,9 @@ TypedExpr::IntLit(i64, Type, Span)
          | Match { scrutinee, arms, result_type, span }
          | Block { stmts, expr, ty, span }
          | Function { params, body, ret_type, captures, span }
-         | MakeObject { fields, spreads, ty, span }
+         | MakeObject { fields, spreads, computed_fields, order, ty, span }
+                                                         -- computed_fields: `[k]: v` entries (maps only);
+                                                         -- order: entries in source order (ADR-089)
          | MakeArray { elements, ty, span }
          | Index { object, key, result_type, span }
          | IndexSet { object, key, value, span }          -- arr[i] = v / obj[k] = v
@@ -107,6 +109,8 @@ TypedExpr::IntLit(i64, Type, Span)
          | Is { expr, pattern, span }
          | Has { expr, pattern, span }
 ```
+
+An object literal's entries live in three vectors — static `fields`, `spreads`, and runtime `computed_fields` — and `order: Vec<ObjEntry>` (`Field(i)` / `Spread(i)` / `Computed(i)`) records their **source order**. Lowering evaluates the entries and codegen inserts/merges them in that order, so a later entry overrides an earlier one (spec §3.3). An empty `order` (a literal synthesized by the compiler) means the legacy spreads → fields → computed order.
 
 Variables are **slot-indexed** rather than name-indexed. `LocalGet { slot }` refers to the binding at slot `slot`; closures record the `outer_slot` of each captured variable. This eliminates name-lookup overhead in codegen.
 
@@ -138,6 +142,8 @@ For undefined variables, the checker computes the Wagner-Fischer edit distance b
   <sha256(source)>.typed    -- bincode-serialised TypedModule
   <sha256(source)>.sig      -- bincode-serialised ModuleSignature
 ```
+
+Every cache file starts with a stamp (magic + `CACHE_FORMAT_VERSION` + compiler version); a mismatched stamp is a cache miss. `CACHE_FORMAT_VERSION` is bumped whenever a serialised type changes shape (bincode is not self-describing) — it is currently 7 (`MakeObject.order`).
 
 A `ModuleSignature` is just the exported `name → Type` map. Dependents only need the signature to verify their own usage; if the signature is unchanged after a source edit, dependents are not re-checked even if the implementation changed (analogous to Haskell `.hi` files).
 
@@ -174,7 +180,7 @@ Coerce { dst, src, from_ty, to_ty }
 Call { dst, callee: CallTarget, args, ret_ty }
 CallIntrinsic { dst, intrinsic: Intrinsic, args, ret_ty }
 MakeClosure { dst, func: FuncId, captures, ret_ty }
-MakeObject { dst, fields, spreads, ty }
+MakeObject { dst, fields, spreads, computed_fields, order, ty, stack }   -- entries emitted in `order` (source order)
 MakeArray { dst, elements, elem_ty }
 Index { dst, object, key, result_ty }
 IndexSet { object, key, value, ... }               -- arr[i] = v / obj[k] = v

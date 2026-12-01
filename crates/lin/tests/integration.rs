@@ -24847,6 +24847,116 @@ print(wc)
 }
 
 #[test]
+fn test_int_key_literal_against_map_or_record_union_picks_map() {
+    // A non-string-keyed literal against `{ Int32: V } | Record` is checked against the Map
+    // variant — never directed at the (all-optional) record variant, which rejects int keys.
+    let output = run(r#"import { print } from "std/io"
+type Opts = { "name": String | Null }
+val o: { Int32: String } | Opts = { 1: "a" }
+print(o)
+val p: Opts | { Int32: String } = { 2: "b" }
+print(p)
+val f = (x: { Int32: String } | Opts) => x
+print(f({ 3: "c" }))
+"#);
+    assert_eq!(output, vec![r#"{"1": "a"}"#, r#"{"2": "b"}"#, r#"{"3": "c"}"#]);
+}
+
+#[test]
+fn test_nullable_map_spread_under_expected_map_type() {
+    // A `{ K: V } | Null` spread source is a no-op when null (§3.3), also when the literal is
+    // checked against an annotated map type (integer and string keyed).
+    let output = run(r#"import { print } from "std/io"
+val mm: { Int32: String } | Null = null
+val m: { Int32: String } = { ...mm, 3: "x" }
+print(m)
+val sm: { String: Int32 } | Null = null
+val s: { String: Int32 } = { ...sm, "b": 2 }
+print(s)
+val k = "c"
+val s2: { String: Int32 } = { ...sm, [k]: 2 }
+print(s2)
+val full: { Int32: String } | Null = { 1: "one" }
+val m2: { Int32: String } = { ...full, 3: "x" }
+print(m2)
+"#);
+    assert_eq!(output, vec![r#"{"3": "x"}"#, r#"{"b": 2}"#, r#"{"c": 2}"#, r#"{"1": "one", "3": "x"}"#]);
+}
+
+#[test]
+fn test_computed_key_against_open_record_uses_compat() {
+    // A computed-key literal against `{}` (or an all-optional record) is no longer a hard
+    // "computed key builds a map" error: it defers to inference + structural compatibility —
+    // and a map is not assignable to a record type at all (same as passing a map variable).
+    let err = run_expect_err(r#"val take = (o: {}) => o
+val k = "x"
+val r = take({ [k]: 1 })
+"#);
+    assert!(err.contains("{ String: Int32 }") && err.contains("{}") && !err.contains("builds a map"), "got: {err}");
+    let err = run_expect_err(r#"val take = (o: {}) => o
+val m: { String: Int32 } = { "a": 1 }
+val r = take(m)
+"#);
+    assert!(err.contains("{ String: Int32 }") && err.contains("expected {}"), "got: {err}");
+}
+
+#[test]
+fn test_spread_of_int_map_through_generic_or_anyval_converts_keys() {
+    // A generic `T` spread is String-keyed statically; if it is an int-keyed map at runtime the
+    // merge converts its keys to decimal strings (was: int keys stored as string pointers).
+    let output = run(r#"import { print } from "std/io"
+val f = <T>(t: T, k: String) => { ...t, [k]: 1 }
+val im: { Int32: Int32 } = { 1: 10, -2: 20 }
+print(f(im, "x"))
+val big: UInt64 = 18446744073709551615
+val um = { [big]: 5 }
+print(f(um, "y"))
+"#);
+    assert_eq!(output, vec![
+        r#"{"1": 10, "-2": 20, "x": 1}"#,
+        r#"{"18446744073709551615": 5, "y": 1}"#,
+    ]);
+}
+
+#[test]
+fn test_computed_key_sealed_record_value_is_boxed() {
+    // A sealed (packed) record stored under a computed key is materialized like a static field
+    // value (was stored as raw packed bytes → crash on read/print).
+    let output = run(r#"import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val k = "a"
+val m = { [k]: p }
+print(m)
+val q = m["a"]
+if q != null then print(q["y"])
+"#);
+    assert_eq!(output, vec![r#"{"a": {"x": 1, "y": 2}}"#, "2"]);
+}
+
+#[test]
+fn test_uint64_map_keys_display_unsigned() {
+    // Unsigned map keys ≥ 2^63 are formatted as u64 by display / JSON / toString (were negative).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val w: UInt64 = 18446744073709551615
+val m = { [w]: 1 }
+print(m)
+print(m[w] ?? 0)
+print(toString(m))
+val e: { UInt64: String } = {}
+e[w] = "max"
+print(e)
+"#);
+    assert_eq!(output, vec![
+        r#"{"18446744073709551615": 1}"#,
+        "1",
+        r#"{"18446744073709551615": 1}"#,
+        r#"{"18446744073709551615": "max"}"#,
+    ]);
+}
+
+#[test]
 fn test_map_literal_string_key_diagnostic_points_at_key() {
     // A string key mixed into an integer map literal is reported at the key, not the whole literal.
     let err = run_expect_err(r#"val m: { Int32: String } = { 1: "a" }

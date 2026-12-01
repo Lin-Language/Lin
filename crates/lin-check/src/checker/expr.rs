@@ -2349,6 +2349,14 @@ impl Checker {
                 // A computed key `[expr]:` builds a `{ K: V }` map whose keys are only known at
                 // runtime — it can never satisfy a fixed record type. Reject it explicitly rather
                 // than letting directed field checking silently drop the computed entry.
+                let has_required_field = expected_fields
+                    .values()
+                    .any(|ft| !crate::compat::is_compatible(&Type::Null, ft));
+                if has_computed && !has_required_field {
+                    // `{}` (or a record of only optional fields) — a map may satisfy it: defer to
+                    // ordinary inference + structural compatibility, as before ADR-089.
+                    return Ok(None);
+                }
                 if has_computed {
                     let key_span = fields.iter().find_map(|f| match f {
                         ObjectField::Pair(k, _) if extract_computed_key(k).is_some() => Some(k.span()),
@@ -2485,11 +2493,11 @@ impl Checker {
                                 }
                             }
                             ObjectField::Spread(expr) => {
-                                let typed_spread = self.check_expr(expr, &Type::Map {
-                                    key: map_key_ty.clone(),
-                                    value: val_ty.clone(),
-                                    name: None,
-                                })?;
+                                // A `null` spread source is a no-op (§3.3): accept `{ K: V } | Null`.
+                                let typed_spread = self.check_expr(expr, &Type::flatten_union(vec![
+                                    Type::Map { key: map_key_ty.clone(), value: val_ty.clone(), name: None },
+                                    Type::Null,
+                                ]))?;
                                 order.push(ObjEntry::Spread(spreads.len()));
                                 spreads.push(typed_spread);
                             }
@@ -2513,11 +2521,11 @@ impl Checker {
                                 computed_fields.push((typed_key, typed_val));
                             }
                             ObjectField::Spread(expr) => {
-                                let typed_spread = self.check_expr(expr, &Type::Map {
-                                    key: map_key_ty.clone(),
-                                    value: val_ty.clone(),
-                                    name: None,
-                                })?;
+                                // A `null` spread source is a no-op (§3.3): accept `{ K: V } | Null`.
+                                let typed_spread = self.check_expr(expr, &Type::flatten_union(vec![
+                                    Type::Map { key: map_key_ty.clone(), value: val_ty.clone(), name: None },
+                                    Type::Null,
+                                ]))?;
                                 order.push(ObjEntry::Spread(spreads.len()));
                                 spreads.push(typed_spread);
                             }
@@ -2534,6 +2542,31 @@ impl Checker {
                 }))
             }
             Type::Union(variants) => {
+                // A literal with a non-string key (`{ 1: "a" }`) can only be a map: never direct it
+                // against a record variant (that path rejects non-string keys). Check it against the
+                // union's single Map variant if there is one, otherwise defer to inference.
+                let has_non_string_key = fields.iter().any(|f| {
+                    matches!(f, ObjectField::Pair(k, _) if !matches!(k, Expr::StringLit(..)))
+                });
+                if has_non_string_key {
+                    let map_variants: Vec<Type> = variants
+                        .iter()
+                        .filter_map(|v| {
+                            let resolved = match v {
+                                Type::Named(n) => self.env.lookup_type(n)
+                                    .filter(|d| d.params.is_empty())
+                                    .map(|d| d.body.clone())
+                                    .unwrap_or_else(|| v.clone()),
+                                other => other.clone(),
+                            };
+                            matches!(resolved, Type::Map { .. }).then_some(resolved)
+                        })
+                        .collect();
+                    if map_variants.len() == 1 {
+                        return self.check_object_against(fields, &map_variants[0], span);
+                    }
+                    return Ok(None);
+                }
                 // Discriminant selection: find the variant whose literal-typed field matches a
                 // matching literal field in the object. Only consider variants that have a
                 // discriminant (a StrLit field) — these are the tagged-union cases.

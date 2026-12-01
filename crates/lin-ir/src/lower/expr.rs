@@ -1222,6 +1222,24 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let (key_expr, val_expr) = &computed_fields[ci];
                         let kt = lower_expr(key_expr, builder, ctx);
                         let vt = lower_expr(val_expr, builder, ctx);
+                        // Like a static field value: a SEALED scalar record value is a packed
+                        // struct, not a LinMap — materialize it (sealed→Json Coerce) before it is
+                        // stored in the map slot, or the slot holds raw packed bytes.
+                        let vty = val_expr.ty();
+                        let vt = if is_sealed_scalar_repr(&vty) {
+                            let to = Type::object(match &vty {
+                                Type::Object { fields, .. } => fields.clone(),
+                                _ => unreachable!(),
+                            });
+                            let dst = builder.alloc_temp(to.clone());
+                            builder.emit(Instruction::Coerce {
+                                dst, src: vt, from_ty: vty.clone(), to_ty: to.clone(),
+                            });
+                            builder.register_owned(dst, to);
+                            dst
+                        } else {
+                            vt
+                        };
                         lowered_computed_opt[ci] = Some((kt, vt));
                     }
                 }

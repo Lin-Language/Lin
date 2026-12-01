@@ -82,6 +82,73 @@ var counts: { String: Int32 } = {}
 counts["apple"] = 3          // ok: key is String, value is Int32
 ```
 
+## Building a map with computed keys: `{ [k]: v }`
+
+An object literal key written in square brackets is a **computed key**: it is
+evaluated at runtime (spec §3.3, ADR-089). A literal with a computed key always
+builds a map `{ K: V }`, never a record — its key set is not known statically.
+Combined with a spread it gives an expression-style "copy with one entry
+changed":
+
+```lin
+val id = "apple"
+val one = { [id]: 1 }                           // { String: Int32 }
+
+val counts: { String: Int32 } = { "apple": 3 }
+val bumped = { ...counts, [id]: (counts[id] ?? 0) + 1 }   // { String: Int32 }
+```
+
+**Key type.** When the literal has an expected map type (an annotation, a
+parameter or a return type), each computed key is checked against that map's key
+type `K`, each value against `V`, and each spread against `{ K: V }` (a
+`{ K: V } | Null` spread is fine — a `null` spread adds nothing). Otherwise `K` is
+inferred from the keys and the spread sources:
+
+- all string keys (or record / `{ String: V }` spreads) give `{ String: V }`;
+- all integer keys give an integer-keyed map. If an integer-keyed map is spread,
+  `K` is that map's key type, every spread map must have the same key type, and
+  every other key must fit it. Without one, `K` is the widening of the keys'
+  integer types (`Int32` and `Int64` keys give `Int64`), or `Int32` for integer
+  literals alone (`Int64` if a literal does not fit).
+
+```lin
+val n: Int32 = 7
+val byNum = { [n]: "seven", 8: "eight" }        // { Int32: String }
+
+val small: { UInt8: String } = { 1: "one" }
+val more = { ...small, 2: "two" }               // { UInt8: String }
+// { ...small, 300: "big" }  — error: integer key 300 is out of range for `UInt8`
+```
+
+Integer-literal keys are **range-checked** against the key type's width and
+signedness, so `300` or `-1` in a `{ UInt8: V }` map is a compile error rather
+than a silently truncated key. As with any map, you cannot mix string keys and
+integer keys in one literal, and a `Float`, `Boolean`, record or `AnyVal` key is
+rejected. A key whose type is not yet known (an unannotated lambda parameter) is
+an error — annotate it.
+
+**Value type.** `V` is the join of every value: the explicit and computed
+values, a spread map's `V`, and the field types of a spread record (or of every
+record in a spread union). A spread whose fields are not statically known — an
+`AnyVal` object or a generic `T` — makes `V` `AnyVal`.
+
+**Order.** Entries apply left to right, so a later entry wins:
+`{ ...defaults, [k]: v }` overrides `defaults[k]`, while
+`{ [k]: v, ...defaults }` keeps the value from `defaults`.
+
+**With `reduce`.** A computed key plus a spread is the natural accumulator step
+for a fold. Annotate the accumulator parameter so its `{}` seed gets a map type:
+
+```lin
+import { reduce } from "std/iter"
+
+val nums: Int32[] = [1, 2, 2, 3]
+val freq = nums.reduce({}, (acc: { Int32: Int32 }, x) => { ...acc, [x]: (acc[x] ?? 0) + 1 })
+```
+
+Each step copies the accumulator. For a large fold, an in-place `m[k] = v` on a
+`var` map is cheaper.
+
 ## Nested-write auto-vivification
 
 A nested index-assignment **auto-vivifies absent intermediate map levels** (spec

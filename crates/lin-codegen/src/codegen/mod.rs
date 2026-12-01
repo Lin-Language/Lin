@@ -2186,9 +2186,11 @@ impl<'ctx> Codegen<'ctx> {
                             if let Type::Map { key: map_key_ty, value: elem_ty, .. } = ty {
                                 let cap = i32_ty.const_int((fields.len() + computed_fields.len()).max(1) as u64, false);
                                 let key_kind_val = i32_ty.const_int(
-                                    if map_key_ty.is_dense_int_key() { 2 }
+                                    (if map_key_ty.is_dense_int_key() { 2 }
                                     else if map_key_ty.is_int_map_key() { 1 }
-                                    else { 0 },
+                                    else { 0 })
+                                    // KEY_FLAG_UNSIGNED (0x100): the runtime formats an unsigned key as u64.
+                                    | (if map_key_ty.is_unsigned() { 0x100 } else { 0 }),
                                     false,
                                 );
                                 let map_ptr = self.builder

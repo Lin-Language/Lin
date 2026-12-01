@@ -1198,8 +1198,7 @@ unsafe fn push_display_map(out: &mut String, map: *const crate::map::LinMap) {
             out.push('"');
             let raw = *(*map).order.add(i);
             let val_ptr: *const TaggedVal = if is_int {
-                use std::fmt::Write;
-                let _ = write!(out, "{}", raw as i64);
+                out.push_str(&crate::map::fmt_int_map_key(map, raw));
                 crate::map::lin_map_get_int(map, raw as i64)
             } else {
                 let key_ptr = raw as *const crate::string::LinString;
@@ -1332,7 +1331,7 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
             let mut pairs: Vec<(String, String)> = Vec::new();
             crate::map::map_for_each_slot(map, |key_bits, val| {
                 let key_str = if is_int {
-                    format!("{}", key_bits as i64)
+                    crate::map::fmt_int_map_key(map, key_bits)
                 } else {
                     let key_ptr = key_bits as *const crate::string::LinString;
                     if key_ptr.is_null() { String::new() } else { (*key_ptr).as_str().to_string() }
@@ -1643,7 +1642,7 @@ unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
                 // into `out` wrapped in quotes, avoiding a per-entry heap allocation.
                 use std::fmt::Write as _;
                 out.push('"');
-                let _ = write!(out, "{}", raw as i64);
+                if (*map).key_unsigned != 0 { let _ = write!(out, "{}", raw); } else { let _ = write!(out, "{}", raw as i64); }
                 out.push('"');
                 crate::map::lin_map_get_int(map, raw as i64)
             } else {

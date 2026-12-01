@@ -196,6 +196,26 @@ pub struct LinMap {
     pub cap_order: u32,  // +32  allocated capacity of `order` array
     pub value_kind: u32, // +36  VKIND_UNINIT / VKIND_MIXED / a real value tag  ← codegen-visible
     pub ctrl: *mut u8,   // +40  `cap` control bytes (SwissTable); null before first insert
+    /// +48  1 when the map's static key type is UNSIGNED (`UInt*`): integer keys are then
+    /// formatted as `u64` (display / JSON / key strings / merges into a String map), so a
+    /// `UInt64` key ≥ 2^63 is not shown negative. Set from `KEY_FLAG_UNSIGNED` in `lin_map_alloc`.
+    /// Runtime-only (codegen never reads it; it only reads `value_kind` at +36).
+    pub key_unsigned: u32,
+}
+
+/// OR-ed into `lin_map_alloc`'s `key_kind` argument by codegen for an unsigned-keyed map
+/// (`{ UInt64: V }` etc.); stripped into `LinMap::key_unsigned`.
+pub const KEY_FLAG_UNSIGNED: u32 = 0x100;
+
+/// True for an integer-keyed map (SwissTable `KEY_KIND_INT` or flat `KEY_KIND_DENSE`).
+#[inline]
+pub(crate) unsafe fn map_is_int_keyed(map: *const LinMap) -> bool {
+    !map.is_null() && ((*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE)
+}
+
+/// Format an integer map key's raw 64 bits per the map's key signedness.
+pub(crate) unsafe fn fmt_int_map_key(map: *const LinMap, raw: u64) -> String {
+    if !map.is_null() && (*map).key_unsigned != 0 { format!("{}", raw) } else { format!("{}", raw as i64) }
 }
 
 const INITIAL_CAP: u32 = 8; // must be power of two; bumped from 4 for SwissTable probe efficiency
@@ -981,7 +1001,8 @@ pub unsafe extern "C" fn lin_map_alloc(hint: u32, key_kind: u32) -> *mut LinMap 
     (*ptr).refcount = 1;
     (*ptr).len = 0;
     (*ptr).cap = cap;
-    (*ptr).key_kind = key_kind;
+    (*ptr).key_kind = key_kind & !KEY_FLAG_UNSIGNED;
+    (*ptr).key_unsigned = ((key_kind & KEY_FLAG_UNSIGNED) != 0) as u32;
     (*ptr).slots = std::ptr::null_mut();
     (*ptr).ctrl = std::ptr::null_mut();
     (*ptr).order = alloc_order(cap);
@@ -1753,14 +1774,40 @@ pub unsafe extern "C" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -> u8 {
 pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinMap) {
     if src.is_null() || dst.is_null() { return; }
     let len = (*src).len as usize;
-    let is_int = (*src).key_kind == KEY_KIND_INT || (*src).key_kind == KEY_KIND_DENSE;
+    let is_int = map_is_int_keyed(src);
+    let dst_int = map_is_int_keyed(dst);
     if (*src).order.is_null() || len == 0 { return; }
     for i in 0..len {
         let key = *(*src).order.add(i);
         if is_int {
             let p = lin_map_get_int(src, key as i64);
             let v = if p.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p };
-            lin_map_set_int(dst, key as i64, &v);
+            if dst_int {
+                lin_map_set_int(dst, key as i64, &v);
+            } else {
+                // Key-kind mismatch (an int-keyed map spread into a String-keyed map — reachable
+                // when the source is statically a generic `T` / `AnyVal`): convert the integer key
+                // to its decimal string, as display/JSON do, instead of reinterpreting it as a
+                // string pointer.
+                let s = fmt_int_map_key(src, key);
+                let ks = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+                lin_map_set(dst, ks, &v);
+                crate::string::lin_string_release(ks);
+            }
+        } else if dst_int {
+            // A String-keyed source into an int-keyed map: only decimal-integer keys convert.
+            let key_ptr = key as *const LinString;
+            let p = lin_map_get(src, key_ptr);
+            let v = if p.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p };
+            let ks = if key_ptr.is_null() { "" } else { (*key_ptr).as_str() };
+            let parsed = ks.parse::<i64>().ok().or_else(|| ks.parse::<u64>().ok().map(|u| u as i64));
+            match parsed {
+                Some(n) => lin_map_set_int(dst, n, &v),
+                None => {
+                    eprintln!("runtime error: cannot spread String key {:?} into an integer-keyed map", ks);
+                    std::process::exit(1);
+                }
+            }
         } else {
             let p = lin_map_get(src, key as *const LinString);
             let v = if p.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p };
