@@ -128,6 +128,22 @@ impl Checker {
                 };
 
                 let mut typed_value = match (value, binding_name) {
+                    // A function literal bound under a FUNCTION-TYPE annotation that leaves some of
+                    // its params (or its return) unannotated — `val f: (UInt8) => Int32 = (x) => x`.
+                    // Check it bidirectionally against the annotation (as at any other expected-type
+                    // site) so the unannotated params take the declared types and a narrower numeric
+                    // body is widened to the declared return. Inferring it unguided left the params
+                    // as free vars (a boxed closure ABI) while every call site used the annotation's
+                    // unboxed signature — a codegen panic / invalid LLVM.
+                    (Expr::Function { type_params, params, return_type, body, span, .. }, Some(name))
+                        if type_params.is_empty()
+                            && (params.iter().any(|p| p.type_ann.is_none()) || return_type.is_none())
+                            && matches!(&expected, Some(Type::Function { params: ep, .. }) if ep.len() == params.len()) =>
+                    {
+                        let Some(Type::Function { params: ep, ret: er, .. }) = &expected else { unreachable!() };
+                        let (ep, er) = (ep.clone(), (**er).clone());
+                        self.infer_function_with_hints(type_params, params, return_type, body, *span, Some(name), &ep, &er)?
+                    }
                     (Expr::Function { type_params, params, return_type, body, span, .. }, Some(name)) => {
                         self.infer_function(type_params, params, return_type, body, *span, Some(name))?
                     }

@@ -1137,6 +1137,19 @@ impl Checker {
             // consistent tagged calling convention when the closure is called through a
             // polymorphic slot.
             expected_ret.clone()
+        } else if expected_ret.is_numeric()
+            && body_ty.is_numeric()
+            && body_ty != *expected_ret
+            && self.types_compatible(&body_ty, expected_ret)
+        {
+            // Implicit numeric WIDENING at the lambda's return (spec §21.4): the expected function
+            // type declares a wider numeric return (`([Int32, UInt8], …) => Int32` comparator whose
+            // body is a `UInt8` subtraction, `val f: (UInt8) => Int32 = (x) => x`). Record the
+            // EXPECTED type as the lambda's return so its signature matches the slot it flows
+            // into; lowering then materialises the zext/sext/fpext on the return path
+            // (`lower_function_expr_with_id`'s return coercion). Recording the narrower body type
+            // left the closure returning e.g. an `i8` where every caller reads an `i32`.
+            expected_ret.clone()
         } else {
             body_ty
         };

@@ -2784,6 +2784,11 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::SealedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
+                                // Unsigned index → zero-extend (the helper's own widening is signed).
+                                let idx_v = match func.temp_types.get(index) {
+                                    Some(t) if t.is_unsigned() && idx_v.is_int_value() => self.array_index_to_i64(idx_v, t).into(),
+                                    _ => idx_v,
+                                };
                                 let arr_repr = func.repr_of(*array);
                                 let result = self.compile_ir_sealed_array_field_get(arr_v, idx_v, field, arr_ty, result_ty, &arr_repr);
                                 temp_map.insert(*dst, result);
@@ -2791,6 +2796,11 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::BoxedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
+                                // Unsigned index → zero-extend (the helper's own widening is signed).
+                                let idx_v = match func.temp_types.get(index) {
+                                    Some(t) if t.is_unsigned() && idx_v.is_int_value() => self.array_index_to_i64(idx_v, t).into(),
+                                    _ => idx_v,
+                                };
                                 let result = self.compile_ir_boxed_array_field_get(arr_v, idx_v, field, arr_ty, result_ty);
                                 temp_map.insert(*dst, result);
                             }

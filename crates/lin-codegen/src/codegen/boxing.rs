@@ -361,9 +361,17 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.int_z_extend(val.into_int_value(), i64_ty, "bext")
                 } else { i64_ty.const_zero() }
             }
-            Type::Int8 | Type::Int16 | Type::Int32 | Type::IntLit(_) | Type::UInt8 | Type::UInt16 | Type::UInt32 => {
+            // Signed narrow ints are tagged `TAG_INT32` (`type_tag`) and the runtime stores that
+            // payload SIGN-extended (`lin_box_int32`: `v as i64`). Zero-extending here turned an
+            // `Int8` -100 (0x9C) into 156 for every reader that takes the low 32 bits.
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::IntLit(_) => {
                 if val.is_int_value() {
-                    self.builder.int_z_extend_or_bit_cast(val.into_int_value(), i64_ty, "iext")
+                    self.builder.int_s_extend_or_bit_cast(val.into_int_value(), i64_ty, "iext")
+                } else { i64_ty.const_zero() }
+            }
+            Type::UInt8 | Type::UInt16 | Type::UInt32 => {
+                if val.is_int_value() {
+                    self.builder.int_z_extend_or_bit_cast(val.into_int_value(), i64_ty, "uext")
                 } else { i64_ty.const_zero() }
             }
             Type::Int64 | Type::UInt64 => {

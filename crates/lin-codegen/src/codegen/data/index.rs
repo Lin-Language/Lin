@@ -379,14 +379,10 @@ impl<'ctx> Codegen<'ctx> {
             || (key.is_int_value() && key.get_type() != self.context.bool_type().into());
         if is_array_access {
             // Key may arrive as a raw int or a boxed TaggedVal* — unbox to i64.
-            let idx = if key.is_int_value() {
-                self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_idx")
-            } else if key.is_pointer_value() {
-                let unboxed = self.unbox_value(key, &Type::Int64);
-                unboxed.into_int_value()
-            } else {
+            if !key.is_int_value() && !key.is_pointer_value() {
                 return ptr_ty.const_null().into();
-            };
+            }
+            let idx = self.array_index_to_i64(key, key_ty);
             // Sealed-record array element (Stage 3): `arr[i]` yields a whole sealed-record value.
             // Materialize a FRESH standalone sealed struct (header + payload copied) so the result
             // is an ownable +1 value the standard retain/release/field-read machinery handles. The
@@ -1057,7 +1053,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
             Type::Array(elem) => {
-                let idx = self.index_value_to_i64(key);
+                let idx = self.array_index_to_i64(key, key_ty);
                 // Sealed-record array element (Stage 3): copy the element struct's payload into the
                 // slot (`lin_sealed_array_set` releases the old element's heap fields and retains the
                 // new ones; a scalar-only record is a straight overwrite). `value` is a sealed
@@ -1104,7 +1100,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
             Type::FixedArray(_) => {
-                let idx = self.index_value_to_i64(key);
+                let idx = self.array_index_to_i64(key, key_ty);
                 self.emit_array_set(obj, idx, value, val_ty);
             }
             Type::TypeVar(_) | Type::Union(_) => {
@@ -1139,7 +1135,7 @@ impl<'ctx> Codegen<'ctx> {
                             self.context.void_type().fn_type(&[self.context.ptr_type(AddressSpace::default()).into()], false));
                         self.builder.call(retain_fn, &[value.into()], "");
                     }
-                    let idx = self.index_value_to_i64(key);
+                    let idx = self.array_index_to_i64(key, key_ty);
                     self.emit_array_set(container, idx, value, val_ty);
                     self.builder.unconditional_branch(mrg);
                     self.builder.position_at_end(str_b);
@@ -1174,7 +1170,7 @@ impl<'ctx> Codegen<'ctx> {
                         };
                         self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
                     } else {
-                        let idx = self.index_value_to_i64(key);
+                        let idx = self.array_index_to_i64(key, key_ty);
                         self.emit_array_set(container, idx, value, val_ty);
                     }
                 }
@@ -1250,6 +1246,27 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.int_s_extend(i32_key, self.context.i64_type(), "ir_skey_i64")
         } else {
             self.context.i64_type().const_zero()
+        }
+    }
+
+    /// Widen an ARRAY INDEX to i64, honouring the index's static signedness (the array twin of
+    /// `int_map_key_to_i64`): an unsigned index (`UInt8`/`UInt16`/`UInt32`) is ZERO-extended, so
+    /// `arr[b]` with `b: UInt8 = 200` reads element 200 rather than going out of bounds at -56. A
+    /// boxed index (pointer) is unboxed as an Int64 payload — never through `lin_unbox_int32`,
+    /// which truncated a boxed `UInt32` index >= 2^31 (unsigned scalars box as `TAG_INT64`).
+    pub(crate) fn array_index_to_i64(&mut self, key: BasicValueEnum<'ctx>, key_ty: &Type) -> inkwell::values::IntValue<'ctx> {
+        let i64_ty = self.context.i64_type();
+        if key.is_int_value() {
+            let iv = key.into_int_value();
+            if key_ty.is_unsigned() {
+                self.builder.int_z_extend_or_bit_cast(iv, i64_ty, "ir_aidx_u64")
+            } else {
+                self.builder.int_s_extend_or_bit_cast(iv, i64_ty, "ir_aidx_i64")
+            }
+        } else if key.is_pointer_value() {
+            self.unbox_value(key, &Type::Int64).into_int_value()
+        } else {
+            i64_ty.const_zero()
         }
     }
 

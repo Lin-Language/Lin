@@ -60,6 +60,16 @@ val n = counts["apple"]      // Int32 | Null
 val miss = counts["pear"]    // Null
 ```
 
+This is the same for every key type, including integer and compact unsigned-key maps such as
+`{ UInt8: V }`. A missing key is a real `Null`, never `0`, even when `V` is a narrow scalar:
+
+```lin
+val bytes: { UInt8: UInt8 } = { 1: 0 }
+val k: UInt8 = 2
+val hit = bytes[1]           // UInt8 | Null  →  0
+val gone = bytes[k]          // UInt8 | Null  →  null
+```
+
 For a defaulted read, use the null-coalescing operator `??` (see
 [Error Handling](/reference/error-handling.html)), which collapses the result to
 the bare value type:

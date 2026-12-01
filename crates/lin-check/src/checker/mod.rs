@@ -650,8 +650,26 @@ impl Checker {
     /// hoisting of inner function literals within a closure or function body.
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
         for stmt in stmts {
-            if let Stmt::Val { pattern, value, .. } = stmt {
+            if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
                 if let Expr::Function { type_params, params, return_type, .. } = value {
+                    // A FUNCTION-TYPE annotation on the binding (`val f: (Int32) => Int32 =
+                    // (n) => …`) supplies the types of any unannotated params / return, exactly as
+                    // `check_stmt` checks the literal against it (`infer_function_with_hints`).
+                    // Forward-declaring those as free vars instead gave forward references (mutual
+                    // recursion) a boxed signature that disagreed with the emitted function.
+                    let ann_fn: Option<(Vec<Type>, Type)> = if type_params.is_empty() {
+                        type_ann
+                            .as_ref()
+                            .and_then(|t| resolve_type_spanned(t, &self.env).ok())
+                            .and_then(|t| match t {
+                                Type::Function { params: ap, ret, .. } if ap.len() == params.len() => {
+                                    Some((ap, *ret))
+                                }
+                                _ => None,
+                            })
+                    } else {
+                        None
+                    };
                     let name_and_span = match pattern {
                         lin_parse::ast::Pattern::Ident(n, sp) => Some((n.clone(), *sp)),
                         _ => None,
@@ -674,12 +692,15 @@ impl Checker {
                             self.generic_fn_params.insert(name.clone(), param_assign);
                         }
                         let mut param_types: Vec<Type> = Vec::with_capacity(params.len());
-                        for p in params {
+                        for (i, p) in params.iter().enumerate() {
                             let ty = match &p.type_ann {
                                 Some(t) => self
                                     .resolve_type_with_number_in(t, &env_for_resolve)
                                     .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
-                                None => Type::TypeVar(self.env.next_slot() as u32),
+                                None => match &ann_fn {
+                                    Some((ap, _)) => ap[i].clone(),
+                                    None => Type::TypeVar(self.env.next_slot() as u32),
+                                },
                             };
                             param_types.push(ty);
                         }
@@ -687,6 +708,7 @@ impl Checker {
                             Some(t) if !Self::is_bare_number(t) => self
                                 .resolve_type_with_number_in(t, &env_for_resolve)
                                 .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
+                            None if ann_fn.is_some() => ann_fn.as_ref().unwrap().1.clone(),
                             _ => Type::TypeVar(self.env.next_slot() as u32),
                         };
                         let required = params.iter().filter(|p| p.default.is_none()).count();
