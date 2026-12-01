@@ -33,6 +33,17 @@ pub struct Checker {
     /// (use_span, display_type, def_span) — collected for every identifier use.
     /// Used by the LSP for hover and go-to-definition.
     pub span_type_map: Vec<(Span, String, Option<Span>)>,
+    /// When true, `infer_expr` records every successfully-inferred expression's type (see
+    /// `expr_types`). Set by the LSP only; off for build/check/test so they pay nothing.
+    pub record_expr_types: bool,
+    /// Raw (unzonked) records behind `expr_types`: (node `span()`, node `full_span()`, type).
+    /// Rolled back with discarded speculative checks (`checker_state_snapshot`).
+    expr_type_records: Vec<(Span, Span, Type)>,
+    /// (node `span()`, node `full_span()`, zonked display type) for every expression inferred
+    /// while `record_expr_types` was set — rendered at the end of `check_module` (on success AND
+    /// failure, so a half-typed file still yields the types of what did check). The span pair
+    /// identifies the AST node; the LSP uses it to type a dot-completion receiver.
+    pub expr_types: Vec<(Span, Span, String)>,
     /// Pre-resolved import types: (module_path, export_name) -> Type.
     /// When set, used instead of fresh TypeVars for import bindings.
     pub import_types: std::collections::HashMap<(String, String), Type>,
@@ -183,6 +194,9 @@ impl Checker {
             capture_stack: Vec::new(),
             function_scope_depths: Vec::new(),
             span_type_map: Vec::new(),
+            record_expr_types: false,
+            expr_type_records: Vec::new(),
+            expr_types: Vec::new(),
             import_types: std::collections::HashMap::new(),
             import_overloads: std::collections::HashMap::new(),
             stdlib_export_index: std::collections::HashMap::new(),
@@ -317,6 +331,14 @@ impl Checker {
             self.env.truncate_scopes(module_scope_depth);
             self.function_scope_depths.truncate(module_fsd);
             self.capture_stack.truncate(module_cap);
+        }
+
+        // Render the recorded expression types (LSP only) with the FINAL solved substitutions, so
+        // a type var solved after the expression was inferred renders concretely. Done before the
+        // error check: a file with errors still reports the types of what did check.
+        for (span, full_span, ty) in std::mem::take(&mut self.expr_type_records) {
+            let rendered = crate::zonk::zonk_type(&ty, &self.solved_type_vars).to_string();
+            self.expr_types.push((span, full_span, rendered));
         }
 
         if self.diagnostics.iter().any(|d| d.severity == lin_common::Severity::Error) {
@@ -456,7 +478,7 @@ impl Checker {
     /// phantom capture set (which would give a top-level function a spurious closure env and break
     /// its call ABI). Restore only ever TRUNCATES (never grows) — a clean attempt leaves the lengths
     /// unchanged, so this is a no-op on the success path.
-    pub(crate) fn checker_state_snapshot(&self) -> (usize, usize, usize, Option<String>, bool, usize, usize) {
+    pub(crate) fn checker_state_snapshot(&self) -> (usize, usize, usize, Option<String>, bool, usize, usize, usize) {
         (
             self.function_scope_depths.len(),
             self.capture_stack.len(),
@@ -472,11 +494,13 @@ impl Checker {
             // a site marked as "reported" prevents a re-checked site from emitting the diagnostic
             // a second time on the committed path, but rolling it back would allow double-reporting.
             self.diagnostics.len(),
+            // Drop expression-type records from the discarded attempt (LSP metadata).
+            self.expr_type_records.len(),
         )
     }
 
-    pub(crate) fn restore_checker_state(&mut self, snap: (usize, usize, usize, Option<String>, bool, usize, usize)) {
-        let (fsd_len, cap_len, scope_len, cur_fn, tail, param_types_len, diag_len) = snap;
+    pub(crate) fn restore_checker_state(&mut self, snap: (usize, usize, usize, Option<String>, bool, usize, usize, usize)) {
+        let (fsd_len, cap_len, scope_len, cur_fn, tail, param_types_len, diag_len, expr_types_len) = snap;
         self.function_scope_depths.truncate(fsd_len);
         self.capture_stack.truncate(cap_len);
         self.env.truncate_scopes(scope_len);
@@ -484,6 +508,7 @@ impl Checker {
         self.in_tail_position = tail;
         self.param_def_span_types.truncate(param_types_len);
         self.diagnostics.truncate(diag_len);
+        self.expr_type_records.truncate(expr_types_len);
     }
 
     pub(crate) fn types_compatible(&self, value: &Type, target: &Type) -> bool {
