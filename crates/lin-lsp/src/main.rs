@@ -972,14 +972,15 @@ impl LanguageServer for Backend {
 
         // Only emit hints whose anchor falls inside the requested range — clients re-request as the
         // viewport scrolls, so honouring the range keeps the response small.
-        let range = params.range;
         let var_hints = self.inlay_variable_types.load(Ordering::Relaxed);
         let param_hints = self.inlay_parameter_types.load(Ordering::Relaxed);
-        let hints: Vec<InlayHint> = inlay_hints(&source, &analysis, var_hints, param_hints)
-            .into_iter()
-            .filter(|h| position_in_range(h.position, range))
-            .collect();
-        Ok(Some(hints))
+        Ok(Some(inlay_hints_in_range(
+            &source,
+            &analysis,
+            var_hints,
+            param_hints,
+            Some(params.range),
+        )))
     }
 
     async fn semantic_tokens_full(
@@ -6250,21 +6251,34 @@ fn parse_inlay_hints_object(inlay: Option<&serde_json::Value>) -> (bool, bool) {
 /// `val`/`var` bindings; `parameter_types` gates the inferred-type hints on unannotated
 /// function/lambda parameters. With both `false` the result is empty. The two hint kinds anchor at
 /// disjoint spans (binder identifier vs. param identifier), so they never collide.
+#[cfg(test)]
 fn inlay_hints(
     source: &str,
     analysis: &Analysis,
     variable_types: bool,
     parameter_types: bool,
 ) -> Vec<InlayHint> {
+    inlay_hints_in_range(source, analysis, variable_types, parameter_types, None)
+}
+
+/// As `inlay_hints`, keeping only hints anchored inside `range` (when given). The range filter
+/// runs before any per-hint allocation (label, `data` tag), so a viewport request over a large
+/// document only pays for the hints it returns.
+fn inlay_hints_in_range(
+    source: &str,
+    analysis: &Analysis,
+    variable_types: bool,
+    parameter_types: bool,
+    range: Option<Range>,
+) -> Vec<InlayHint> {
     let Some(typed) = analysis.typed.as_ref() else {
         return Vec::new();
     };
 
-    // Each anchor is `(identifier_name_span, inferred_type_string)`; we emit a `: <Type>` hint at
-    // the end of the identifier. Variable and parameter anchors are gathered separately (so each
-    // hint can be tagged with its kind) and rendered uniformly below.
-    let mut anchors: Vec<(lin_common::Span, String)> = Vec::new();
-    let mut param_anchors: Vec<(lin_common::Span, String)> = Vec::new();
+    // Each anchor is `(identifier_name_span, inferred_type_string, hint_kind)`; we emit a
+    // `: <Type>` hint at the end of the identifier, tagged with the toggle that governs it.
+    let mut anchors: Vec<(lin_common::Span, String, &'static str)> = Vec::new();
+    let mut scratch: Vec<(lin_common::Span, String)> = Vec::new();
 
     if variable_types {
         // Map every `val`/`var` binding's STATEMENT span to its inferred type. The AST and typed
@@ -6272,28 +6286,27 @@ fn inlay_hints(
         let mut ty_by_stmt: HashMap<(u32, u32), String> = HashMap::new();
         collect_binding_types(&typed.statements, &mut ty_by_stmt);
         // Walk the AST for unannotated `val`/`var` bindings and pair each with the inferred type.
-        collect_unannotated_bindings(&analysis.module.statements, &ty_by_stmt, &mut anchors);
+        collect_unannotated_bindings(&analysis.module.statements, &ty_by_stmt, &mut scratch);
+        anchors.extend(scratch.drain(..).map(|(sp, ty)| (sp, ty, INLAY_KIND_VARIABLE)));
     }
 
     if parameter_types {
         // Walk the AST for unannotated function/lambda params and resolve each param's inferred
         // type from its def-site `span_type_map` entry (recorded by the checker at the name span).
-        collect_unannotated_params(&analysis.module.statements, &analysis.span_type_map, &mut param_anchors);
+        collect_unannotated_params(&analysis.module.statements, &analysis.span_type_map, &mut scratch);
+        anchors.extend(scratch.drain(..).map(|(sp, ty)| (sp, ty, INLAY_KIND_PARAMETER)));
     }
 
-    // Tag each anchor with the toggle that governs it, so the hint can say which kind it is.
-    let tagged = anchors
-        .into_iter()
-        .map(|a| (a, INLAY_KIND_VARIABLE))
-        .chain(param_anchors.into_iter().map(|a| (a, INLAY_KIND_PARAMETER)));
-
     let mut hints = Vec::new();
-    for ((name_span, ty_str), hint_kind) in tagged {
+    for (name_span, ty_str, hint_kind) in anchors {
+        let position = offset_to_position(source, name_span.end as usize);
+        if range.is_some_and(|r| !position_in_range(position, r)) {
+            continue;
+        }
         // Render raw solver type-var ids into readable generic names (`?T9004` → `T`, the `Json`
         // marker → `Json`) so an inferred generic/Json binding shows a clean hint instead of being
         // suppressed. `clean_type_string` is a no-op on already-concrete types.
         let ty_str = clean_type_string(&ty_str);
-        let position = offset_to_position(source, name_span.end as usize);
         hints.push(InlayHint {
             position,
             label: InlayHintLabel::String(format!(": {}", ty_str)),
@@ -8973,6 +8986,15 @@ export val thingCount = 7
         };
         assert_eq!(kind_at(param_pos).as_deref(), Some("parameter"), "{:?}", hints);
         assert_eq!(kind_at(var_pos).as_deref(), Some("variable"), "{:?}", hints);
+
+        // The range filter (applied before tagging) keeps only hints inside the viewport.
+        let line0 = Range {
+            start: Position { line: 0, character: 0 },
+            end: Position { line: 0, character: 100 },
+        };
+        let ranged = inlay_hints_in_range(src, &analysis, true, true, Some(line0));
+        assert!(ranged.iter().any(|h| h.position == param_pos), "{:?}", ranged);
+        assert!(ranged.iter().all(|h| h.position.line == 0), "{:?}", ranged);
         for h in &hints {
             assert!(h.tooltip.is_none(), "server must not emit a tooltip: {:?}", h);
             assert!(

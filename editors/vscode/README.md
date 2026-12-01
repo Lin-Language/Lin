@@ -41,9 +41,9 @@ Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and search for "Lin":
 | **Lin: Format** | Format the active `.lin` file. |
 | **Lin: Install `lin` on PATH** | Symlink the bundled `lin` into `~/.local/bin` for use in any terminal. |
 | **Lin: Toggle Variable Type Hints** / **Lin: Toggle Parameter Type Hints** | Flip `lin.inlayHints.variableTypes` / `lin.inlayHints.parameterTypes`. |
-| **Lin: Toggle All Inlay Hints** | Flip `editor.inlayHints.enabled` for Lin files between `onUnlessPressed` and `offUnlessPressed` (hold `Ctrl`+`Alt` to peek while off). |
+| **Lin: Toggle All Inlay Hints** | Flip `editor.inlayHints.enabled` for Lin files only: the default `onUnlessPressed` ↔ `offUnlessPressed` (hold `Ctrl`+`Alt` to peek while off), or `on` ↔ `off` if you use those. |
 
-Settings are written to your user settings, unless a workspace (or folder) value currently overrides them — then that scope is updated so the change takes effect.
+Settings are written to your user settings, unless a workspace (or folder) value currently overrides them — then that scope is updated so the change takes effect. The hover's **Undo** button restores exactly what was there before.
 
 A **Get Started with Lin** walkthrough (Help → Welcome) guides you through installing `lin`, writing a first program, and running it.
 
