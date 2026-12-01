@@ -361,19 +361,27 @@ val freq = nums.reduce(empty, (acc, x) => { ...acc, [x]: (acc[x] ?? 0) + 1 })
 
 - **Key type.** When the literal is checked against an expected map type (an annotation, a
   parameter, a return type), each computed key expression is checked against that map's key type
-  `K` and each value against `V`. Otherwise `K` is inferred from the keys: all `String`-typed →
-  `{ String: V }`; all integer-typed (computed integer expressions, integer-literal keys, or the key
-  type of a spread map) → an integer-keyed map (the spread source's key type if there is one, else
-  the keys' common integer width, defaulting to `Int32` for literals). `V` is the join of all value
-  types (including spread maps' value types).
+  `K`, each value against `V`, and each spread against `{ K: V }`. Otherwise `K` is inferred from
+  the keys and spread sources: all `String`-typed (string keys, record or `AnyVal` spreads,
+  `{ String: V }` spreads) → `{ String: V }`; all integer-typed → an integer-keyed map. With an
+  integer-keyed spread, `K` is that spread's key type — every spread map must have the same key
+  type, and every other key must fit it. Without one, `K` is the widening of the keys' integer
+  types (`Int32` and `Int64` keys → `Int64`), or `Int32` for integer literals alone. `V` is the join
+  of all value types (including spread maps' value types).
 - **Key domain.** The key domain is that of index signatures (§5.1.1): a computed key of type
   `Float`, `Boolean`, a record, `AnyVal`, etc. is a compile-time error, as is mixing string keys and
-  integer keys in one literal.
+  integer keys in one literal (including via a spread) and integer keys with no common integer
+  type. A key whose type cannot be inferred (an unannotated lambda parameter) is an error —
+  annotate it.
+- **Order.** Like every object literal entry (rule 5 above), keys, computed keys and spreads apply
+  left to right: `{ ...defaults, [k]: v }` overrides `defaults[k]`, while `{ [k]: v, ...defaults }`
+  lets `defaults` win.
 - **Records.** Because a computed key always produces a map, a literal with a computed key checked
   against a fixed record type (`{ "x": Int32 }`, a named record) is a compile-time error — use quoted
-  keys for a record.
+  keys for a record. Likewise, spreading a typed map (`{ ...m, "x": 1 }` with `m: { String: Int32 }`)
+  produces a map, not a record.
 - **Syntax.** `[expr]` in key position is distinct from an array literal: the brackets must contain
-  exactly one expression.
+  exactly one expression. Any other key form (an interpolated string, `["a", "b"]`) is an error.
 
 ### 3.4 Arrays
 

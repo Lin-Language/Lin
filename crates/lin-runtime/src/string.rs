@@ -1190,7 +1190,7 @@ unsafe fn push_display_map(out: &mut String, map: *const crate::map::LinMap) {
     // field-declaration order, matching the legacy LinObject behaviour. (Was: collect slots + sort
     // alphabetically — a Phase-3 key-order regression for records.)
     let len = (*map).len as usize;
-    let is_int = (*map).key_kind == crate::map::KEY_KIND_INT;
+    let is_int = (*map).key_kind == crate::map::KEY_KIND_INT || (*map).key_kind == crate::map::KEY_KIND_DENSE;
     out.push('{');
     if !(*map).order.is_null() {
         for i in 0..len {
@@ -1632,7 +1632,7 @@ unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
         return;
     }
     let len = (*map).len as usize;
-    let is_int = (*map).key_kind == crate::map::KEY_KIND_INT;
+    let is_int = (*map).key_kind == crate::map::KEY_KIND_INT || (*map).key_kind == crate::map::KEY_KIND_DENSE;
     out.push('{');
     if !(*map).order.is_null() {
         for i in 0..len {

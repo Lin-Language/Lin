@@ -24561,6 +24561,136 @@ val p: { "x": Int32, "y": Int32 } = { [k]: 1, "y": 2 }
 }
 
 #[test]
+fn test_computed_key_unsigned_keys_zero_extend() {
+    // Unsigned map keys are widened to the runtime's i64 key slot by ZERO-extension in every
+    // path (computed-key insert, `m[k] = v`, `m[k]`, `keys`) — a `UInt8` 200 was `-56`.
+    // Also covers printing a dense (`UInt*`-keyed) map, which used to read keys as strings.
+    let output = run(r#"import { print } from "std/io"
+import { keys } from "std/object"
+val b: UInt8 = 200
+print({ [b]: "x" })
+val u: { UInt8: String } = {}
+u[b] = "set"
+print(u[b])
+print(u[200])
+print(u.keys())
+val w: UInt32 = 4000000000
+val wm = { [w]: 1 }
+print(wm[w])
+print(wm)
+val small: { UInt8: Int32 } = {}
+small[5] = 7
+print(small)
+"#);
+    assert_eq!(output, vec![
+        r#"{"200": "x"}"#, "set", "set", "[200]", "1", r#"{"4000000000": 1}"#, r#"{"5": 7}"#,
+    ]);
+}
+
+#[test]
+fn test_object_literal_entries_apply_in_source_order() {
+    // Spec §3.3: fields, computed keys and spreads apply left-to-right; a later entry replaces
+    // an earlier one and the key keeps its first position. Maps and records alike.
+    let output = run(r#"import { print } from "std/io"
+val m: { Int32: String } = { 3: "old" }
+print({ 3: "new", ...m })
+print({ ...m, 3: "new" })
+val i: Int32 = 3
+print({ [i]: 1, 3: 2 })
+print({ 3: 2, [i]: 1 })
+val o = { "a": 2, "b": 3 }
+print({ "a": 1, ...o })
+print({ ...o, "a": 1 })
+val sk = "k"
+print({ "z": 0, [sk]: 1, "a": 2 })
+val sm: { String: Int32 } = { "k": 9 }
+print({ [sk]: 1, ...sm })
+"#);
+    assert_eq!(output, vec![
+        r#"{"3": "old"}"#,
+        r#"{"3": "new"}"#,
+        r#"{"3": 2}"#,
+        r#"{"3": 1}"#,
+        r#"{"a": 2, "b": 3}"#,
+        r#"{"a": 1, "b": 3}"#,
+        r#"{"z": 0, "k": 1, "a": 2}"#,
+        r#"{"k": 9}"#,
+    ]);
+}
+
+#[test]
+fn test_computed_key_spread_key_kinds_must_agree() {
+    // An AnyVal (string-keyed) spread can't be mixed with integer computed keys.
+    let err = run_expect_err(r#"val j: AnyVal = { "a": 1 }
+val i: Int32 = 4
+val x = { ...j, [i]: 2 }
+"#);
+    assert!(err.contains("mixed key types"), "got: {err}");
+    // …but with a String key it is fine.
+    let output = run(r#"import { print } from "std/io"
+val j: AnyVal = { "a": 1 }
+val s = "b"
+print({ ...j, [s]: 2 })
+"#);
+    assert_eq!(output, vec![r#"{"a": 1, "b": 2}"#]);
+    // A key wider than the spread map's key type is rejected (was silently `{ Int32: V }`).
+    let err = run_expect_err(r#"val a: { Int32: String } = { 1: "a" }
+val k: Int64 = 5000000000
+val x = { ...a, [k]: "big" }
+"#);
+    assert!(err.contains("does not fit this map's key type `Int32`"), "got: {err}");
+    // Spreads of maps with different integer key types are rejected (was a runtime abort).
+    let err = run_expect_err(r#"val a: { Int32: String } = { 1: "a" }
+val b2: { Int64: String } = { 2: "b" }
+val x = { ...a, ...b2 }
+"#);
+    assert!(err.contains("spread maps have different key types"), "got: {err}");
+    // Mixed integer widths without a spread widen consistently (Int32 + Int64 → Int64)…
+    let output = run(r#"import { print } from "std/io"
+val p: Int32 = 1
+val q: Int64 = 5000000000
+val x = { [p]: "p", [q]: "q" }
+val y: { Int64: String } = x
+print(y[5000000000] ?? "none")
+print(y[1] ?? "none")
+"#);
+    assert_eq!(output, vec!["q", "p"]);
+    // …and widths with no common integer type are rejected.
+    let err = run_expect_err(r#"val u: UInt64 = 1
+val q: Int64 = 2
+val z = { [u]: 1, [q]: 2 }
+"#);
+    assert!(err.contains("does not fit") || err.contains("no common integer key type"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_unresolved_key_type_is_error() {
+    // An unannotated key parameter used to default to `{ String: V }` and insert garbage.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = (x) => { [x]: 1 }
+val n: Int32 = 5
+print(f(n))
+"#);
+    assert!(err.contains("cannot infer the type of this computed key"), "got: {err}");
+}
+
+#[test]
+fn test_map_spreads_without_computed_keys_build_a_map() {
+    // `{ ...a, ...b }` over typed maps is a map literal (key kinds checked), not a `{}` record.
+    let output = run(r#"import { print } from "std/io"
+val a: { Int32: String } = { 1: "a" }
+val b: { Int32: String } = { 2: "b", 1: "z" }
+val c = { ...a, ...b }
+print(c[1] ?? "none")
+print(c[2] ?? "none")
+val s: { String: Int32 } = { "q": 1 }
+val r = { "x": 1, ...s }
+print(r["q"] ?? 0)
+"#);
+    assert_eq!(output, vec!["z", "b", "1"]);
+}
+
+#[test]
 fn test_unsupported_object_keys_are_errors_not_dropped() {
     // Keys that are neither quoted strings, integer literals, nor `[expr]` used to be silently
     // dropped from the literal (yielding `{}`); they are now reported.
