@@ -26182,7 +26182,7 @@ import { toUpper } from "std/string"
 val words = ["the", "quick", "brown", "fox"]
 print(words.map(w => w.toUpper()))
 print([1, 2, 3, 4, 5, 6].filter(n => n % 2 == 0).reduce(0, (acc, n) => acc + n))
-val obj = { name: "lin", version: 2 }
+val obj = { "name": "lin", "version": 2 }
 print(obj.name)
 print(obj)
 print(1.5 * 4.0)
