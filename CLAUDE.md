@@ -31,6 +31,7 @@ Environment variables for `lin build`:
 - `LIN_EMIT_IR=1` — write the LLVM IR (`.ll`) alongside the binary
 - `LIN_NO_OPT=1` — skip LLVM optimisation passes (faster builds, slower output)
 - `LIN_LINKER=auto|bundled|system` — link with the bundled lld + static-musl toolchain or the system `cc` (default `auto`: bundled when present on Linux, except for `import foreign`/coverage builds). ADR-089.
+- `LIN_LINK_VERBOSE=1` — print the exact link command and the linker's raw status/stdout/stderr (the user-facing link error is deliberately jargon-free)
 - `LIN_TOOLCHAIN_DIR=<dir>` — location of the bundled toolchain (default `<dir of lin>/toolchain`). Assemble one with `scripts/build-toolchain.sh` (→ `target/lin-toolchain`; needs rustup's musl target, ideally `musl-tools`). Dev builds don't have one next to `target/debug/lin`, so the test suite links with `cc`; the bundled-toolchain integration tests skip unless `target/lin-toolchain` exists.
 
 CI runs on GitHub Actions (`.github/workflows/ci.yml`): `cargo build`, `cargo test --workspace`, `lin fmt --check` over `stdlib/`/`examples/`/`benchmarks/`, and all non-network `examples/*.lin` on every push.

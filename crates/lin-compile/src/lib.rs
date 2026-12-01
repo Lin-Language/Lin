@@ -1887,6 +1887,7 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     // user-facing message by `classify_link_failure` (no `ld`/`collect2`/`linker` wording leaks to
     // the user). A successful link normally writes nothing, so capturing doesn't change observable
     // behaviour on success.
+    log_link_command(&cmd);
     let output = cmd.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CompileError::Link(toolchain::missing_system_toolchain_message(&driver, system_reason))
@@ -1898,11 +1899,9 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
         }
     })?;
 
+    log_link_output(&output);
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let combined = format!("{}\n{}", stderr, stdout);
-        return Err(CompileError::Link(classify_link_failure(&combined)));
+        return Err(CompileError::Link(classify_link_failure(&link_failure_text(&output))));
     }
 
     // macOS-only, best-effort: rewrite the executable's load commands for each vendored dylib to
@@ -1919,6 +1918,7 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
 /// HOST (glibc) runtime for the system-`cc` path and are deliberately not consulted here.
 fn link_bundled(tc: &toolchain::BundledToolchain, obj_path: &Path, output_path: &Path) -> Result<(), CompileError> {
     let mut cmd = tc.link_command(obj_path, output_path);
+    log_link_command(&cmd);
     let output = cmd.output().map_err(|e| {
         CompileError::Link(format!(
             "could not build your program: Lin's bundled build toolchain at {} could not be run ({}). \
@@ -1927,13 +1927,64 @@ Reinstall Lin, or set LIN_LINKER=system to use an installed gcc/clang instead",
             e
         ))
     })?;
+    log_link_output(&output);
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let combined = format!("{}\n{}", stderr, stdout);
-        return Err(CompileError::Link(classify_link_failure(&combined)));
+        return Err(CompileError::Link(classify_link_failure(&link_failure_text(&output))));
     }
     Ok(())
+}
+
+/// `LIN_LINK_VERBOSE=1`: print the exact link command (and, via `log_link_output`, the linker's
+/// raw status/stdout/stderr) to stderr. The user-facing failure message is deliberately
+/// jargon-free (`classify_link_failure`), so this is the escape hatch for diagnosing link problems.
+fn link_verbose() -> bool {
+    std::env::var_os("LIN_LINK_VERBOSE").map_or(false, |v| !v.is_empty() && v != "0")
+}
+
+fn log_link_command(cmd: &Command) {
+    if !link_verbose() {
+        return;
+    }
+    let envs: Vec<String> = cmd
+        .get_envs()
+        .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default()))
+        .collect();
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    eprintln!(
+        "[lin link] {}{} {}",
+        if envs.is_empty() { String::new() } else { format!("{} ", envs.join(" ")) },
+        cmd.get_program().to_string_lossy(),
+        args.join(" ")
+    );
+}
+
+fn log_link_output(output: &std::process::Output) {
+    if !link_verbose() {
+        return;
+    }
+    eprintln!("[lin link] status: {}", output.status);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.trim().is_empty() {
+        eprintln!("[lin link] stdout:\n{}", stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        eprintln!("[lin link] stderr:\n{}", stderr.trim_end());
+    }
+}
+
+/// The text `classify_link_failure` sees: the linker's stderr + stdout, or — when it printed
+/// nothing (e.g. it was killed by a signal) — its exit status, so the `(details: …)` line is never
+/// empty.
+fn link_failure_text(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let combined = format!("{}\n{}", stderr, stdout);
+    if combined.trim().is_empty() {
+        format!("linker exited without output ({})", output.status)
+    } else {
+        combined
+    }
 }
 
 /// macOS post-link fixup (best-effort, no-op on every other OS).

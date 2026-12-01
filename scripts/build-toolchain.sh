@@ -116,12 +116,17 @@ for f in crt1.o crti.o crtn.o crtbegin.o crtend.o libc.a libunwind.a; do
 done
 cp "$RUNTIME" "$OUT/sysroot/liblin_runtime.a"
 
-# Trim size: the runtime's DWARF is ~2/3 of its archive; the linker and its libs need no symbols.
+# Trim size: drop the runtime archive's DWARF. The linker and its libraries are NOT stripped:
+# rustup already ships them stripped, and an older binutils `strip` can corrupt binaries built with
+# newer ELF features.
 if command -v strip >/dev/null 2>&1; then
   strip --strip-debug "$OUT/sysroot/liblin_runtime.a" || warn "could not strip the runtime archive"
-  strip --strip-unneeded "$OUT/bin/ld.lld" 2>/dev/null || true
-  for so in "$OUT"/lib/*; do [ -f "$so" ] && { strip --strip-unneeded "$so" 2>/dev/null || true; }; done
 fi
+
+# The bundled linker must run from its new home (with `lin`'s LD_LIBRARY_PATH convention).
+run_lld() { LD_LIBRARY_PATH="$OUT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$OUT/bin/ld.lld" -flavor gnu "$@"; }
+LLD_VERSION="$(run_lld --version 2>&1)" || die "bundled ld.lld does not run: $LLD_VERSION"
+say "bundled linker: $LLD_VERSION"
 
 # ---- 5. licences -------------------------------------------------------------------------------
 cp scripts/toolchain-NOTICE.txt "$OUT/LICENSES/NOTICE.txt"
@@ -134,7 +139,7 @@ fi
 {
   echo "target: $TARGET"
   echo "rustc: $(rustc -V)"
-  echo "linker: $("$OUT/bin/ld.lld" -flavor gnu --version 2>/dev/null || echo unknown)"
+  echo "linker: $LLD_VERSION"
   echo "lin: $(git describe --always --dirty 2>/dev/null || echo unknown)"
 } > "$OUT/VERSION"
 
@@ -153,7 +158,7 @@ else
   printf 'import { print } from "std/io"\nprint("hello from a static lin binary")\n' > "$tmp/hello.lin"
   LIN_ABS="$(cd "$(dirname "$LIN")" && pwd)/$(basename "$LIN")"
   ( cd "$tmp" && env PATH="$tmp/empty-path" LIN_TOOLCHAIN_DIR="$OUT" LIN_LINKER=bundled \
-      "$LIN_ABS" build hello.lin -o hello ) || die "smoke test: lin build failed"
+      LIN_LINK_VERBOSE=1 "$LIN_ABS" build hello.lin -o hello ) || die "smoke test: lin build failed"
   out="$("$tmp/hello")" || die "smoke test: built program failed to run"
   [ "$out" = "hello from a static lin binary" ] || die "smoke test: unexpected output: $out"
   if command -v readelf >/dev/null 2>&1 && readelf -l "$tmp/hello" | grep -q INTERP; then
@@ -163,3 +168,4 @@ else
 fi
 
 say "done: $(du -sh "$OUT" | cut -f1) in $OUT"
+du -sh "$OUT"/bin/* "$OUT"/lib/* "$OUT"/sysroot/* 2>/dev/null || true
