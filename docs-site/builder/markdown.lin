@@ -7,8 +7,8 @@
 // markdownToHtml composes the two. Keeping the JSON model in the middle means the
 // parser and the renderer stay independent and each block is a plain data record.
 import { split, join, startsWith, endsWith, contains, replaceAll, trim, substring, indexOf, toLower } from "std/string"
-import { append, length, slice } from "std/array"
-import { for, concat } from "std/iter"
+import { append, length, slice, push } from "std/array"
+import { for, concat, while } from "std/iter"
 
 // ---------------------------------------------------------------------------
 // Inline formatting (applied at render time to heading/paragraph/list/quote text)
@@ -92,12 +92,36 @@ val processInlineCode = (text: String): String =>
     )
     out
 
-// Apply all inline formatting: code spans, bold, italic, then links.
+// Apply all inline formatting: code spans, bold, italic, then links. Code spans are
+// rendered first and swapped out for placeholder tokens while bold/italic/links run, so
+// emphasis markers inside code (e.g. the underscores in `LIN_TEST_JSON`) stay literal.
 val inline = (text: String): String =>
   val code = processInlineCode(text)
-  val bold = wrapAlternating(code, "**", "<strong>", "</strong>")
+  val spans: String[] = []
+  var masked = ""
+  var rest = code
+  var open = indexOf(rest, "<code>")
+  while(() =>
+    if open == -1 then
+      false
+    else
+      val close = indexOf(rest, "</code>")
+      masked = "${masked}${substring(rest, 0, open)}@@LINCODE${length(spans)}@@"
+      spans.push(substring(rest, open, close + 7))
+      rest = substring(rest, close + 7, length(rest))
+      open = indexOf(rest, "<code>")
+      true
+  )
+  masked = "${masked}${rest}"
+  val bold = wrapAlternating(masked, "**", "<strong>", "</strong>")
   val italic = wrapAlternating(bold, "_", "<em>", "</em>")
-  processLinks(italic)
+  var out = processLinks(italic)
+  var j = 0
+  spans.for(span =>
+    out = replaceAll(out, "@@LINCODE${j}@@", span)
+    j = j + 1
+  )
+  out
 
 // ---------------------------------------------------------------------------
 // Phase 1: parse markdown source into a JSON array of block records
@@ -345,6 +369,14 @@ val addListItem = (st: AnyVal, text: String, ordered: Boolean): AnyVal =>
     "ordered": ordered
   }
 
+// An indented line directly under a list item is a lazy continuation of that item's text
+// (a wrapped `@param`/`@returns` line), not a new paragraph.
+val addListContinuation = (st: AnyVal, text: String): AnyVal =>
+  val items = st["items"]
+  val last = length(items) - 1
+  val merged = slice(items, 0, last).append("${items[last]} ${text}")
+  { ...st, "items": merged }
+
 val addParagraphLine = (st: AnyVal, line: String): AnyVal =>
   val blocks = withTableFlushed(withListFlushed(withQuoteFlushed(st["blocks"], st), st), st)
   {
@@ -416,6 +448,8 @@ val parseLine = (st: AnyVal, line: String): AnyVal =>
     addListItem(st, line.substring(2), false)
   else if isOrderedItem(line) then
     addListItem(st, substring(line, indexOf(line, ". ") + 2, length(line)), true)
+  else if startsWith(line, "  ") && length(st["items"]) > 0 then
+    addListContinuation(st, trimmed)
   else if isTableRow(line) then
     addTableRow(st, line)
   else
