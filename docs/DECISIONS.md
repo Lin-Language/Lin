@@ -1933,34 +1933,32 @@ their `(AnyVal, …)` signatures for now.
 pre-existing escaping-object bug, and NOT `{ String: T }`, which switches to the hashed `LinMap`
 backing and changes `toString`/`keys` behavior.
 
-**Amendment — an annotated callback parameter is contextual evidence.** In a generic call, an
-explicitly-annotated parameter of a lambda argument now counts as contextual evidence for an empty
-`{}` / `[]` sibling argument. `nums.reduce({}, (acc: { String: Int32 }, id) => …)` previously
-failed (`init: U` was an unresolved generic when the `{}` was checked, so it was inferred bottom-up
-as an empty record and then clashed with the callback); now `U` is pinned from the annotation and
-the `{}` is checked against `{ String: Int32 }`. Mechanism (`checker/call.rs`,
-`lambda_annotation_hint_subs`): before the first argument pass, the checker resolves each lambda
-argument's explicit parameter annotations and unifies them positionally against the callee's
-function-typed parameter (`(U, T, Int32) => U`), collecting fully-determined bindings into a
-**separate** hint map. That map is consulted only for an empty-literal argument whose (substituted)
-parameter still mentions a free generic, and only when the hint fully determines it with the
-matching shape — `{}` into a `{ K: V }` map, `[]` into an array (or the single matching arm of a
-receiver-polymorphic union param such as `arr: T[] | Iterator | Stream`, so `map([], (x: Int64) =>
-…)` binds `T = Int64`; only an arm the hints actually change is targeted). The literal is then
-checked SPECULATIVELY against the hinted type (on failure: restore and fall back to plain
-inference). Its substitutions are collected only after every other first-pass argument, and bind
-only TypeVars still free — a concrete sibling always wins, and when a sibling has determined the
-param the literal is re-checked against that instead (or, if no arm fits, re-inferred exactly as
-without the hint). A suffixless integer literal's `Int32` default is NOT concrete evidence: the hint
-pass runs before the deferred int-literal pass, so `f([], 5, (x: Int64) => …)` binds `T = Int64`. A TypeVar two annotations bind differently is
-dropped from the hints. If the literal still ends up incompatible, the error carries a note at the
-annotation(s) the hinted type came from. The general argument-driven inference order is unchanged. It is
-callee-agnostic (any generic whose function-typed param shares a type variable with an empty-literal
-param), skips a generic lambda's own `<T>` params, `Number` annotations, and sentinel / numeric-
-bounded slots. Side effect: an `[]` seed with an annotated scalar accumulator (`reduce([], (acc:
-Int64[], x) => …)`) previously type-checked but carried an `Array(Never)` seed representation that
-disagreed with the flat `Int64[]` accumulator (wrong element reads at runtime); it is now typed
-`Int64[]` at the call site.
+**Amendment — an empty literal adopts its generic param's resolved type (e.g. from an annotated
+callback parameter).** `nums.reduce({}, (acc: { String: Int32 }, id) => …)` previously failed: the
+`{}` was inferred bottom-up as an empty record and bound `reduce`'s `U` to it, so the
+`{ String: Int32 }` the callback then established for `U` no longer matched the seed. The rule is
+deliberately a *last resort* (`retype_degenerate_empty_literal_args` in `checker/call.rs`): after
+ALL other inference for the call — sibling arguments, int-literal defaults, the expected-result
+seed (ADR-085), and every callback argument — an empty `{}` / `[]` argument of a GENERIC parameter
+that still carries its degenerate bottom-up type (`Array(Never)`, or an empty record that does not
+fit the param) is re-checked against the parameter's now fully-resolved type. It never retargets or
+overrides a binding; it only adopts the type the call already settled on. The target is that type
+when it has the literal's shape (`{ K: V }` map for `{}`, array for `[]`), or the single such arm
+of a resolved union — when several arms match, the unique arm whose declared form mentions a type
+parameter (`a: T[] | String[]` → the `T[]` arm). No unique fully-determined target → the literal is
+left as is and the usual diagnostics apply. Consequences: a genuinely incompatible sibling (a
+record, or an `AnyVal`, flowing into a param the callback made a map) is now reported as the
+sibling's mismatch rather than as "add a type annotation" at the `{}`; and a suffixless integer
+literal's `Int32` default still binds `T` before the callback is checked (`f([], 5, (x: Int64) =>
+…)` remains an error — annotate the literal, e.g. `5i64`). Side effect: an `[]` seed whose
+accumulator is a flat scalar array (`reduce([], (acc: Int64[], x) => …)`, `map([], (x: Int64) =>
+…)`) previously type-checked with an `Array(Never)` seed whose representation disagreed with the
+flat `Int64[]` the callee uses (wrong element reads / codegen panics); it is now typed `Int64[]`.
+
+This replaced an earlier design that harvested lambda-annotation bindings into a separate hint map
+and directed the literal *before* sibling inference; that required an accumulating set of special
+cases (sibling precedence, union-arm retargeting, conflicting annotations, solved-var pollution) and
+was dropped in favour of the single "adopt the settled type" rule above.
 
 ## ADR-059: Generic `push`/`append`/`prepend` (`<T>(arr: T[], item: T)`) — Phase 2 delivered
 

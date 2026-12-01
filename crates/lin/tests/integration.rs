@@ -23818,11 +23818,10 @@ print(catU(acc, [["z", 6]]))
     );
 }
 
-// ADR-058 amendment: a hint-directed empty `[]` defers its substitution collection until the
-// other first-pass arguments are in, binding only TypeVars they left free — a concrete sibling
-// (`u: UInt8`) is collected first, and the result is the same as without the hint.
+// ADR-058 amendment: the empty literal only ADOPTS the type the call settled on — with a concrete
+// sibling (`u: UInt8`) present the result is the same as with no annotation on the callback.
 #[test]
-fn test_hinted_empty_array_with_concrete_sibling() {
+fn test_empty_array_arg_with_concrete_sibling() {
     let output = run(r#"import { print } from "std/io"
 import { push, length } from "std/array"
 val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
@@ -23838,45 +23837,44 @@ print(s)
     assert_eq!(output, vec!["[200]", "1", "[200]"]);
 }
 
-// ADR-058 amendment: a suffixless integer literal's `Int32` default is not concrete evidence —
-// the explicit `Int64` callback annotation binds `T`, and the literal is re-typed to `Int64`.
+// ADR-058 amendment: when the call settles a generic param to a map, an empty `{}` adopts it, so a
+// genuinely incompatible SIBLING is what gets reported — a record (records are never maps,
+// ADR-088) or an `AnyVal` (no implicit `AnyVal → { String: T }` coercion, spec §5.1.1) — rather
+// than a misleading "add a type annotation" at the annotated `{}`.
 #[test]
-fn test_hinted_empty_array_beats_int_literal_default() {
-    let output = run(r#"import { print } from "std/io"
-import { push } from "std/array"
-val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
-  if g(item) then arr.push(item)
-  arr
-val r = f([], 5, (x: Int64) => x > 1)
-val big: Int64 = 5000000000
-r.push(big)
-print(r)
-"#);
-    assert_eq!(output, vec!["[5, 5000000000]"]);
-}
-
-// ADR-058 amendment: when a sibling argument (a record) fixes `T`, the hint yields entirely —
-// the `{}` falls back to plain inference (as on master) instead of keeping its annotation-derived
-// map type, and the diagnostic does not claim the expected type came from the annotation.
-#[test]
-fn test_hinted_empty_object_yields_to_sibling() {
+fn test_empty_object_arg_reports_real_sibling_mismatch() {
     let err = run_expect_err(r#"import { print } from "std/io"
 val f = <T>(a: T, b: T, g: (T) => Boolean): Boolean => g(b)
 val rec = { "k": 1 }
 print(f({}, rec, (x: { String: Int32 }) => true))
 "#);
-    assert!(
-        err.contains("cannot infer the value type of an empty map/object literal"),
-        "expected the plain-inference ADR-058 diagnostic, got: {err}"
-    );
-    assert!(
-        !err.contains("comes from this callback parameter annotation"),
-        "the note must not blame the annotation when a sibling fixed the type, got: {err}"
-    );
+    assert!(err.contains("Argument 2 has type"), "expected the sibling mismatch, got: {err}");
+    assert!(!err.contains("cannot infer the value type"), "got: {err}");
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = <T>(a: T, b: T, g: (T) => Boolean): Boolean => g(b)
+val j: AnyVal = { "k": 1 }
+print(f({}, j, (x: { String: Int32 }) => true))
+"#);
+    assert!(err.contains("Argument 2 has type AnyVal"), "expected the sibling mismatch, got: {err}");
+    assert!(!err.contains("cannot infer the value type"), "got: {err}");
+}
+
+// ADR-058 amendment: when the resolved param is a union with several array arms, an empty `[]`
+// adopts the arm whose declared form mentions the type parameter (`T[]`, not `String[]`).
+#[test]
+fn test_empty_array_arg_into_multi_array_union_param() {
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+val h = <T>(a: T[] | String[], b: T[], g: (T) => Boolean): Int32 => length(a) + length(b)
+val u: UInt8[] = [1, 2]
+print(h([], u, (x: Int64) => x > 1))
+"#);
+    assert_eq!(output, vec!["2"]);
 }
 
 // An array literal into a union param with BOTH a tuple arm and a plain array arm keeps its
-// bottom-up array typing (the tuple arm is only preferred when no plain array arm could take it).
+// bottom-up array typing when that fits; the tuple arm is used only when the bottom-up typing fits
+// no arm (`["x", 5]` into `[String, Int64] | Int64[]`, `[1, 5]` into `[Int64, Int64] | String[]`).
 #[test]
 fn test_array_literal_into_tuple_or_array_union_param() {
     let output = run(r#"import { print } from "std/io"
@@ -23884,8 +23882,12 @@ import { length } from "std/array"
 val f = <T>(a: T, b: [Int32, Int32] | Int32[]): Int32 => length(b)
 print(f(1, [1, 2]))
 print(f(1, [1, 2, 3]))
+val g = <T>(a: T, b: [String, Int64] | Int64[]): T => a
+print(g(1, ["x", 5]))
+val k = <T>(a: T, b: [Int64, Int64] | String[]): T => a
+print(k(2, [1, 5]))
 "#);
-    assert_eq!(output, vec!["2", "3"]);
+    assert_eq!(output, vec!["2", "3", "1", "2"]);
 }
 
 // ADR-058 amendment: with no annotation anywhere, the hint does not fire and behaviour is
