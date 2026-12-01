@@ -113,6 +113,73 @@ jobs:
           LIN_VERIFY_RC: strict
         run: cargo run -p lin --quiet -- test benchmarks/compare/raptor/lin-manually-typed/ --timeout 30
 
+  # Bundled link toolchain leg (ADR-089): assembles the lld + static-musl toolchain that release
+  # builds ship next to `lin` on Linux, then links the stdlib + example suites with it as fully
+  # static binaries — the configuration a user with no C compiler gets.
+  bundled-toolchain:
+    name: Bundled toolchain (static musl, Linux)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 22 + musl-tools
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          # musl-tools provides musl-gcc, used to build the runtime's C deps (ring, mimalloc) for
+          # the musl target. Only the BUILD machine needs it; end users need nothing.
+          sudo apt-get install -y --no-install-recommends \
+            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev musl-tools
+          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: bundled-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: bundled-cargo-
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Assemble bundled toolchain (+ smoke test with an empty PATH)
+        run: |
+          scripts/build-toolchain.sh target/lin-toolchain
+          du -sh target/lin-toolchain target/lin-toolchain/*
+
+      - name: Bundled-toolchain integration tests
+        env:
+          LIN_TOOLCHAIN_DIR: ${{ github.workspace }}/target/lin-toolchain
+        run: |
+          cargo test -p lin --test integration -- \
+            bundled_toolchain missing_c_compiler forced_bundled_linker
+
+      - name: Run stdlib and example tests linked with the bundled toolchain
+        env:
+          LIN_LINKER: bundled
+          LIN_TOOLCHAIN_DIR: ${{ github.workspace }}/target/lin-toolchain
+          LIN_VERIFY_RC: strict
+        run: |
+          # examples/sdl links `import foreign` C libraries, which need the system toolchain
+          # (LIN_LINKER=bundled rejects them by design), so it is excluded here.
+          dirs=""
+          for d in examples/*/; do
+            case "$d" in examples/sdl/) continue ;; esac
+            dirs="$dirs $d"
+          done
+          ./target/debug/lin test stdlib/ $dirs --timeout 120
+
   # AddressSanitizer leg: builds an instrumented lin-runtime and links the compiled
   # test programs against it on the LinIR path, then runs the stdlib suite under ASan.
   # This is the standing guard for loop-body / projection / container refcounting on

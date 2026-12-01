@@ -50,8 +50,10 @@ jobs:
           echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-22 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-22.list
           sudo apt-get update
+          # musl-tools (musl-gcc) builds the runtime's C deps for the musl target used by the
+          # bundled link toolchain (ADR-089).
           sudo apt-get install -y --no-install-recommends \
-            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev
+            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev musl-tools
           echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
 
       - name: Install LLVM 22 (macOS)
@@ -83,6 +85,15 @@ jobs:
           cargo build --release -p lin-lsp --target ${{ matrix.target }}
           cargo build --release -p lin-runtime --target ${{ matrix.target }}
 
+      - name: Assemble bundled link toolchain (Linux)
+        # lld + static musl sysroot + musl liblin_runtime.a, so `lin build` works with no C
+        # compiler installed (ADR-089). The script adds the musl Rust target, builds the musl
+        # runtime, and smoke-tests a build with an empty PATH using the release `lin`.
+        if: runner.os == 'Linux'
+        run: |
+          LIN_BIN=target/${{ matrix.target }}/release/lin scripts/build-toolchain.sh target/lin-toolchain
+          du -sh target/lin-toolchain
+
       - name: Strip binaries
         run: |
           strip target/${{ matrix.target }}/release/lin
@@ -94,7 +105,13 @@ jobs:
           cp target/${{ matrix.target }}/release/lin dist/lin
           cp target/${{ matrix.target }}/release/lin-lsp dist/lin-lsp
           cp target/${{ matrix.target }}/release/liblin_runtime.a dist/liblin_runtime.a
-          cd dist && tar -czf ../${{ matrix.artifact }}.tar.gz lin lin-lsp liblin_runtime.a
+          files="lin lin-lsp liblin_runtime.a"
+          if [ -d target/lin-toolchain ]; then
+            cp -R target/lin-toolchain dist/toolchain
+            files="$files toolchain"
+          fi
+          cd dist && tar -czf ../${{ matrix.artifact }}.tar.gz $files
+          ls -l ../${{ matrix.artifact }}.tar.gz
 
       - name: Package platform-specific VSIX
         env:
@@ -104,6 +121,10 @@ jobs:
           cp target/${{ matrix.target }}/release/lin              editors/vscode/bin/${{ matrix.vsix_platform }}/lin
           cp target/${{ matrix.target }}/release/lin-lsp          editors/vscode/bin/${{ matrix.vsix_platform }}/lin-lsp
           cp target/${{ matrix.target }}/release/liblin_runtime.a editors/vscode/bin/${{ matrix.vsix_platform }}/liblin_runtime.a
+          if [ -d target/lin-toolchain ]; then
+            rm -rf editors/vscode/bin/${{ matrix.vsix_platform }}/toolchain
+            cp -R target/lin-toolchain editors/vscode/bin/${{ matrix.vsix_platform }}/toolchain
+          fi
           cp logo.png editors/vscode/icon.png
           cd editors/vscode
           npm install

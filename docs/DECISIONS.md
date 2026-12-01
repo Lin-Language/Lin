@@ -3133,3 +3133,30 @@ The representation-reset campaign (Stages 1–6) dissolved this fusion. Records 
 **Supersedes**: the materialization-on-read approach used before Stage 4c, and any prior guidance to call `materialize_*_to_map` on a sealed record.
 
 **Related**: ADR-069 (NullableRecord repr), ADR-063 (sealed-record arrays), ADR-083 (packed record at union static type), ADR-057 (sealed records design).
+
+## ADR-089: Bundled lld + static-musl link toolchain on Linux
+
+**Status**: Accepted.
+
+**Context**: `lin build` (and therefore `lin run` / `lin test`) linked every program by shelling out to the system `cc`. A user who installed Lin via the VS Code extension on a Linux machine without gcc/clang got `could not build your program: the build toolchain could not be run (No such file or directory (os error 2))`. The `lin` binary itself is self-contained (LLVM is statically linked), so the C compiler was the only external requirement — and Lin only needs it as a *link driver*, never to compile C.
+
+**Decision**: Ship a self-contained link toolchain next to `lin` on Linux and link user programs as **fully static musl executables** with it.
+
+- **Contents** (`<dir of lin>/toolchain/`, assembled by `scripts/build-toolchain.sh` from rustup — the same script CI and developers run):
+  - `bin/ld.lld` — rustup's `rust-lld` (the LLD multi-call binary, driven with `-flavor gnu`). `lib/` holds any non-system shared library it depends on (rustc's `libLLVM.so` on current toolchains); `lin` prepends `lib/` to `LD_LIBRARY_PATH` for the linker process only.
+  - `sysroot/` — `crt1.o crti.o crtn.o crtbegin.o crtend.o libc.a libunwind.a` from the `<arch>-unknown-linux-musl` target's `self-contained/` directory, plus `liblin_runtime.a` built for that musl target (debug info stripped).
+  - `LICENSES/` — notice for musl (MIT) and LLVM (Apache-2.0 WITH LLVM-exception; the exception covers the crt/libunwind/compiler-rt code embedded into user binaries), plus Rust's licence files.
+- **Link line**: `ld.lld -flavor gnu -static --no-pie --eh-frame-hdr -z noexecstack --build-id --gc-sections -o out crt1.o crti.o crtbegin.o prog.o --start-group liblin_runtime.a libunwind.a libc.a --end-group crtend.o crtn.o`. `--eh-frame-hdr` + `libunwind.a` keep Rust panics/backtraces working; the archive group lets musl's libc reference compiler-builtins inside the runtime archive.
+- **Codegen triple is unchanged** (`x86_64-unknown-linux-gnu`, PIC). The emitted object only references `lin_*` runtime symbols plus a handful of plain C/libm functions (`memcpy`, `exit`, LLVM libcalls) whose C ABI is identical on glibc and musl; everything libc-specific lives in the runtime, which *is* built for musl. Switching triples would need the link decision to happen before codegen for no ABI benefit.
+- **Why lld + musl** rather than bundling a glibc sysroot: a static glibc binary is unsupported territory (NSS, `dlopen`), and dynamically linking against the host glibc would need the host's crt files/`libc.so` linker scripts — i.e. the `libc6-dev` package we are trying not to require. musl is designed for static linking, rustup already distributes a complete self-contained musl sysroot and lld, so there is nothing to build from C source and the toolchain tracks the Rust toolchain that builds `lin`. Static output is also a user-visible win: the binary runs on any Linux of the same architecture (including Alpine/older glibc).
+- **Selection** (`crates/lin-compile/src/toolchain.rs`, `choose_linker`): `LIN_LINKER=auto` (default) uses the bundled toolchain when one is found (`$LIN_TOOLCHAIN_DIR`, else `<exe dir>/toolchain`) on Linux, otherwise the system `cc` — today's behaviour, and always the behaviour on macOS. The system toolchain is used regardless in `auto` for (a) `--coverage`/PGO builds, which need clang's profile runtime, and (b) programs with user `import foreign` libraries, because a static musl executable cannot link glibc shared libraries and host `.a` archives are typically built against glibc headers. `LIN_LINKER=bundled` is strict (errors instead of falling back, e.g. for foreign libraries); `LIN_LINKER=system` always uses `cc`.
+- **Errors**: if `cc` is needed but absent the user now gets `no C compiler was found (… is not installed or not on your PATH). To fix this, install gcc or clang (e.g. sudo apt install build-essential …)`, with the reason when it was forced by `import foreign`/coverage. lld's `undefined symbol:` wording is classified like GNU ld's `undefined reference to`.
+- **Dev flow**: the script writes to `target/lin-toolchain`, deliberately *not* next to `target/debug/lin`, so `cargo test --workspace` keeps linking with the system `cc` and the stripped glibc runtime. Bundled-toolchain integration tests run when `target/lin-toolchain` (or `$LIN_TOOLCHAIN_DIR`) exists and skip otherwise; CI's `bundled-toolchain` job assembles it and also runs the stdlib + example suites with `LIN_LINKER=bundled`.
+
+**Consequences**:
+- Linux release tarball / VSIX grow by the toolchain (dominated by rust-lld's `libLLVM.so` and the musl runtime archive).
+- `LIN_RUNTIME_LIB` / `find_runtime_lib()` only apply to the system-`cc` path; the bundled path always uses `toolchain/sysroot/liblin_runtime.a`, which must be built from the same source as `lin`.
+- `--debug` builds link statically too; DWARF is preserved (lld does not strip).
+- linux-arm64 is not built in CI; the script supports `aarch64` hosts, so adding that matrix entry is a packaging change only.
+
+**Related**: ADR-017 (runtime as a static archive), ADR-021 (`import foreign`).

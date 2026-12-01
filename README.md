@@ -45,14 +45,19 @@ curl -fsSL https://raw.githubusercontent.com/Lin-Language/Lin/master/install.sh 
   | LIN_LIB_DIR="$HOME/.local/lib/lin" LIN_BIN_DIR="$HOME/.local/bin" sh
 ```
 
-The binary is self-contained — no LLVM installation required. A C linker (`cc`)
-must be on your `$PATH` to link compiled programs; on macOS this comes with
-Xcode Command Line Tools, on Linux install `gcc` or `clang`.
+The binary is self-contained — no LLVM installation required. On Linux no C
+compiler is needed either: releases ship a small bundled link toolchain
+(`toolchain/`: the LLD linker plus a static musl libc), and the programs you
+build are fully static executables that run on any x86_64 Linux. A system C
+compiler (`gcc` or `clang`) is only needed on Linux for programs that use
+`import foreign` libraries, and for `--coverage`/PGO builds (set
+`LIN_LINKER=system` to always use it). On macOS a C linker (`cc`) must be on
+your `$PATH`; it comes with Xcode Command Line Tools.
 
 Prefer to do it by hand, or on another platform? Grab a tarball from the
 [latest release](https://github.com/Lin-Language/Lin/releases/tag/latest),
-extract its three files into one directory, and put that directory on your
-`$PATH`.
+extract its contents (including the `toolchain/` directory on Linux) into one
+directory, and put that directory on your `$PATH`.
 
 **Verify**
 ```bash
@@ -430,6 +435,11 @@ cd lin-lang
 cargo build --release -p lin
 # binary is at target/release/lin
 ```
+
+A source build links programs with the system `cc`. To also assemble the
+bundled no-C-compiler toolchain (Linux; needs `rustup` and, ideally, `musl-tools`),
+run `scripts/build-toolchain.sh` and copy `target/lin-toolchain` to
+`toolchain/` next to the `lin` binary (or point `LIN_TOOLCHAIN_DIR` at it).
 
 Running the test suite:
 

@@ -30,6 +30,8 @@ cargo run -p lin -- test stdlib/ examples/      # run stdlib + example-project t
 Environment variables for `lin build`:
 - `LIN_EMIT_IR=1` — write the LLVM IR (`.ll`) alongside the binary
 - `LIN_NO_OPT=1` — skip LLVM optimisation passes (faster builds, slower output)
+- `LIN_LINKER=auto|bundled|system` — link with the bundled lld + static-musl toolchain or the system `cc` (default `auto`: bundled when present on Linux, except for `import foreign`/coverage builds). ADR-089.
+- `LIN_TOOLCHAIN_DIR=<dir>` — location of the bundled toolchain (default `<dir of lin>/toolchain`). Assemble one with `scripts/build-toolchain.sh` (→ `target/lin-toolchain`; needs rustup's musl target, ideally `musl-tools`). Dev builds don't have one next to `target/debug/lin`, so the test suite links with `cc`; the bundled-toolchain integration tests skip unless `target/lin-toolchain` exists.
 
 CI runs on GitHub Actions (`.github/workflows/ci.yml`): `cargo build`, `cargo test --workspace`, `lin fmt --check` over `stdlib/`/`examples/`/`benchmarks/`, and all non-network `examples/*.lin` on every push.
 
@@ -72,7 +74,8 @@ source (.lin)
   → lin-codegen: LinModule → LLVM IR (via inkwell)
   → LLVM optimisation passes (default: O2)
   → emit .o object file
-  → cc link with lin-runtime.a → native binary
+  → link with lin-runtime.a → native binary
+    (Linux with bundled toolchain: ld.lld + static musl; otherwise system cc — ADR-089)
 ```
 
 Imports are resolved recursively before the main module is checked. Each imported module is type-checked once and cached by source hash in `.lin-cache/`. If the cache hit is valid, the `TypedModule` is deserialised instead of re-checked. A separate `ModuleSignature` (`.sig` file) records just the exported name→type map; dependents only need that to verify their own usage, not the full IR.

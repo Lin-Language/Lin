@@ -477,7 +477,12 @@ lin_rc_release(ptr: *u32, size: usize, align: usize) -> void
 
 ## Stage 7 — Linking
 
-After codegen emits a `.o` object file, `lin-compile` invokes `cc` to link it with `liblin_runtime.a` into a standalone native binary. The runtime library is found by searching the standard cargo target directories (`target/debug/`, `target/release/`, etc.).
+After codegen emits a `.o` object file, `lin-compile` links it with the runtime into a standalone native binary, via one of two paths (ADR-089, `crates/lin-compile/src/toolchain.rs`):
+
+- **Bundled toolchain (Linux)** — when a `toolchain/` directory sits next to the `lin` executable (or `LIN_TOOLCHAIN_DIR` names one), `ld.lld` links the object with the toolchain's musl `liblin_runtime.a`, musl `libc.a`, `libunwind.a` and crt objects into a fully static executable. No system C compiler is involved. Release builds ship this toolchain; `scripts/build-toolchain.sh` assembles it.
+- **System `cc`** — otherwise (always on macOS; on Linux for `import foreign` programs, coverage/PGO builds, or `LIN_LINKER=system`), `lin-compile` invokes `cc` to link with the host `liblin_runtime.a`, found next to the executable or by searching the standard cargo target directories (`target/debug/`, `target/release/`, etc.).
+
+`LIN_LINKER=bundled|system|auto` (default `auto`) overrides the choice.
 
 The `.o` file is deleted after a successful link. `LIN_EMIT_IR=1` writes the `.ll` LLVM IR file alongside the binary before linking.
 

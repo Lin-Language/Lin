@@ -16,6 +16,8 @@ use lin_parse::ast::{Module, Stmt};
 use lin_parse::Parser;
 use lin_ir::{lower_module_with_imports, rc_elide};
 
+mod toolchain;
+
 #[derive(Debug)]
 pub struct CompileOptions {
     pub source_path: PathBuf,
@@ -1560,10 +1562,19 @@ fn classify_link_failure(raw: &str) -> String {
     // means a component the compiler should have provided is missing — a compiler/stdlib bug, not
     // a user mistake. With the checker's "module has no export" error (Fix 1) this is now
     // unreachable from a user import typo, but keep the safety net.
-    if raw.contains("undefined reference to") {
+    // GNU ld spells it "undefined reference to `sym'"; lld (the bundled toolchain, ADR-089)
+    // spells it "error: undefined symbol: sym".
+    let undefined_marker = if raw.contains("undefined reference to") {
+        Some("undefined reference to")
+    } else if raw.contains("undefined symbol: ") {
+        Some("undefined symbol: ")
+    } else {
+        None
+    };
+    if let Some(marker) = undefined_marker {
         // Pull the first referenced symbol for bug-reportability, if we can.
         let symbol = raw
-            .split("undefined reference to")
+            .split(marker)
             .nth(1)
             .and_then(|rest| {
                 let rest = rest.trim_start();
@@ -1705,6 +1716,31 @@ fn select_link_detail_lines(detail: &str) -> Vec<&str> {
 }
 
 fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: bool, pgo: &PgoMode, debug: bool) -> Result<(), CompileError> {
+    let pgo_gen = matches!(pgo, PgoMode::Generate);
+
+    // Pick the link path (ADR-089): the bundled lld + static-musl toolchain when one is installed
+    // next to `lin` (Linux only), otherwise the system `cc`. Some builds always need the system
+    // toolchain: coverage/PGO instrumentation (clang's profile runtime) and user `import foreign`
+    // libraries (a fully static musl binary can't link glibc shared libraries / host archives).
+    let system_reason: Option<&str> = if coverage || pgo_gen {
+        Some("coverage/profiling instrumentation needs clang")
+    } else if !foreign_libs.is_empty() {
+        Some("it links `import foreign` libraries")
+    } else {
+        None
+    };
+    let pref = toolchain::linker_pref_from_env().map_err(CompileError::Link)?;
+    let bundled = if pref == toolchain::LinkerPref::System {
+        None
+    } else {
+        toolchain::find_bundled_toolchain()
+    };
+    let choice = toolchain::choose_linker(pref, cfg!(target_os = "linux"), system_reason, bundled)
+        .map_err(CompileError::Link)?;
+    if let toolchain::LinkerChoice::Bundled(tc) = choice {
+        return link_bundled(&tc, obj_path, output_path);
+    }
+
     // Find the lin-runtime static library.
     let runtime_lib = find_runtime_lib();
 
@@ -1712,7 +1748,6 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     // instead drive the link through clang, because the LLVM profile runtime
     // (`libclang_rt.profile`) and the `-fprofile-instr-generate` flag that pulls it in are
     // clang's — gcc doesn't understand them. clang locates the correct host-arch runtime itself.
-    let pgo_gen = matches!(pgo, PgoMode::Generate);
     let driver = if coverage || pgo_gen { coverage_link_driver() } else { "cc".to_string() };
 
     let mut cmd = Command::new(&driver);
@@ -1853,10 +1888,14 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     // the user). A successful link normally writes nothing, so capturing doesn't change observable
     // behaviour on success.
     let output = cmd.output().map_err(|e| {
-        CompileError::Link(format!(
-            "could not build your program: the build toolchain could not be run ({})",
-            e
-        ))
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CompileError::Link(toolchain::missing_system_toolchain_message(&driver, system_reason))
+        } else {
+            CompileError::Link(format!(
+                "could not build your program: the build toolchain could not be run ({})",
+                e
+            ))
+        }
     })?;
 
     if !output.status.success() {
@@ -1871,6 +1910,29 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     // No-op on Linux (the `cfg!` guard inside is a runtime false there, but BOTH arms compile).
     macos_fixup_dylib_rpaths(output_path, foreign_libs);
 
+    Ok(())
+}
+
+/// Link through the bundled lld + static-musl toolchain (ADR-089). Produces a fully static
+/// executable; needs no system C compiler. The runtime archive is the toolchain's own musl build
+/// (`<toolchain>/sysroot/liblin_runtime.a`) — `LIN_RUNTIME_LIB` / `find_runtime_lib()` locate the
+/// HOST (glibc) runtime for the system-`cc` path and are deliberately not consulted here.
+fn link_bundled(tc: &toolchain::BundledToolchain, obj_path: &Path, output_path: &Path) -> Result<(), CompileError> {
+    let mut cmd = tc.link_command(obj_path, output_path);
+    let output = cmd.output().map_err(|e| {
+        CompileError::Link(format!(
+            "could not build your program: Lin's bundled build toolchain at {} could not be run ({}). \
+Reinstall Lin, or set LIN_LINKER=system to use an installed gcc/clang instead",
+            tc.root.display(),
+            e
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let combined = format!("{}\n{}", stderr, stdout);
+        return Err(CompileError::Link(classify_link_failure(&combined)));
+    }
     Ok(())
 }
 
@@ -2201,6 +2263,17 @@ ld: warning: b";
         let msg = classify_link_failure(raw);
         // With nothing better, warnings are still surfaced rather than empty details.
         assert!(msg.contains("ld: warning: a"), "expected warning fallback: {msg}");
+    }
+
+    #[test]
+    fn lld_undefined_symbol_is_classified_as_internal() {
+        // The bundled toolchain's lld wording (ADR-089).
+        let raw = "\
+ld.lld: error: undefined symbol: lin_process_spawn
+>>> referenced by main.o:(main)";
+        let msg = classify_link_failure(raw);
+        assert!(msg.contains("an internal component was missing"), "{msg}");
+        assert!(msg.contains("`lin_process_spawn`"), "{msg}");
     }
 
     #[test]
