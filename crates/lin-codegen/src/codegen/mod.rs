@@ -2190,7 +2190,7 @@ impl<'ctx> Codegen<'ctx> {
                                     else if map_key_ty.is_int_map_key() { 1 }
                                     else { 0 })
                                     // KEY_FLAG_UNSIGNED (0x100): the runtime formats an unsigned key as u64.
-                                    | (if map_key_ty.is_unsigned() { 0x100 } else { 0 }),
+                                    | (if map_key_ty.is_unsigned_map_key() { 0x100 } else { 0 }),
                                     false,
                                 );
                                 let map_ptr = self.builder

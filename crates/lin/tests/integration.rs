@@ -24935,6 +24935,70 @@ if q != null then print(q["y"])
 }
 
 #[test]
+fn test_record_spreads_under_expected_string_map() {
+    // Under an annotated `{ String: V }`, a spread may be an inline record literal (checked
+    // against the map itself), a record value or named record whose fields fit `V`, or a
+    // nullable map — the same sources the unannotated form accepts (ADR-089).
+    let output = run(r#"import { print } from "std/io"
+val k = "b"
+val s: { String: Int32 } = { ...{ "a": 1 }, [k]: 2 }
+print(s)
+val rec = { "a": 1, "c": 3 }
+val s2: { String: Int32 } = { ...rec, [k]: 2 }
+print(s2["c"] ?? 0)
+val s64: { String: Int64 } = { ...rec, [k]: 2 }
+print((s64["a"] ?? 0) + 5000000000)
+type P = { "x": Int32, "y": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val sp: { String: Int32 } = { ...p, [k]: 9 }
+print(sp)
+val mm: { Int32: String } | Null = null
+val m: { Int32: String } = { ...mm, 3: "x" }
+print(m)
+"#);
+    assert_eq!(output, vec![
+        r#"{"a": 1, "b": 2}"#,
+        "3",
+        "5000000001",
+        r#"{"x": 1, "y": 2, "b": 9}"#,
+        r#"{"3": "x"}"#,
+    ]);
+    // A record whose fields don't fit V is still rejected.
+    let err = run_expect_err(r#"val rec = { "a": "str" }
+val k = "b"
+val s: { String: Int32 } = { ...rec, [k]: 2 }
+"#);
+    assert!(err.contains("for this spread"), "got: {err}");
+}
+
+#[test]
+fn test_rest_destructuring_of_int_keyed_map() {
+    // `lin_map_copy_except` over an int-keyed source copies keys by their decimal string
+    // (it reinterpreted int key bits as string pointers).
+    let output = run(r#"import { print } from "std/io"
+val m: { Int32: String } = { 1: "one", 2: "two", 3: "three" }
+val g = (o: AnyVal) =>
+  val { "zzz": z, ...rest } = o
+  print(rest)
+g(m)
+"#);
+    assert_eq!(output, vec![r#"{"1": "one", "2": "two", "3": "three"}"#]);
+}
+
+#[test]
+fn test_uint64_map_entries_and_keys_are_unsigned() {
+    // The untyped `entries`/`keys` bridges box an unsigned-keyed map's keys as UInt64 (was
+    // Int64), so std/object's key stringification yields the unsigned decimal (was "-1").
+    let output = run(r#"import { print } from "std/io"
+import { entries } from "std/object"
+val w: UInt64 = 18446744073709551615
+val m = { [w]: 1 }
+print(m.entries())
+"#);
+    assert_eq!(output, vec![r#"[["18446744073709551615", 1]]"#]);
+}
+
+#[test]
 fn test_uint64_map_keys_display_unsigned() {
     // Unsigned map keys ≥ 2^63 are formatted as u64 by display / JSON / toString (were negative).
     let output = run(r#"import { print } from "std/io"

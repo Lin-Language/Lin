@@ -2493,11 +2493,7 @@ impl Checker {
                                 }
                             }
                             ObjectField::Spread(expr) => {
-                                // A `null` spread source is a no-op (§3.3): accept `{ K: V } | Null`.
-                                let typed_spread = self.check_expr(expr, &Type::flatten_union(vec![
-                                    Type::Map { key: map_key_ty.clone(), value: val_ty.clone(), name: None },
-                                    Type::Null,
-                                ]))?;
+                                let typed_spread = self.check_map_spread(expr, map_key_ty, val_ty)?;
                                 order.push(ObjEntry::Spread(spreads.len()));
                                 spreads.push(typed_spread);
                             }
@@ -2521,11 +2517,7 @@ impl Checker {
                                 computed_fields.push((typed_key, typed_val));
                             }
                             ObjectField::Spread(expr) => {
-                                // A `null` spread source is a no-op (§3.3): accept `{ K: V } | Null`.
-                                let typed_spread = self.check_expr(expr, &Type::flatten_union(vec![
-                                    Type::Map { key: map_key_ty.clone(), value: val_ty.clone(), name: None },
-                                    Type::Null,
-                                ]))?;
+                                let typed_spread = self.check_map_spread(expr, map_key_ty, val_ty)?;
                                 order.push(ObjEntry::Spread(spreads.len()));
                                 spreads.push(typed_spread);
                             }
@@ -3398,6 +3390,50 @@ impl Checker {
             ty: Type::Map { key: Box::new(key_ty), value: Box::new(value_ty), name: None },
             span,
         })
+    }
+
+    /// Check a spread `...expr` inside a literal checked against `{ K: V }` (ADR-089).
+    /// An inline object literal is checked against `{ K: V }` itself (so it becomes a map literal,
+    /// with its values directed at `V`). Any other source is inferred and must FIT the map:
+    /// - a `{ K': V' }` map compatible with `{ K: V }`;
+    /// - for a String-keyed map, a record (or a named record) whose field types all fit `V` —
+    ///   the same rule as the unannotated `map_spread_contribution`;
+    /// - `Null` (a null spread is a no-op, §3.3), or a union whose members all fit.
+    fn check_map_spread(&mut self, expr: &Expr, key_ty: &Type, val_ty: &Type) -> Result<TypedExpr, Diagnostic> {
+        let map_ty = Type::Map { key: Box::new(key_ty.clone()), value: Box::new(val_ty.clone()), name: None };
+        if matches!(expr, Expr::Object(..)) {
+            return self.check_expr(expr, &map_ty);
+        }
+        let typed = self.infer_expr(expr)?;
+        let ty = typed.ty();
+        if self.map_spread_source_fits(&ty, &map_ty, key_ty, val_ty, 0) {
+            Ok(typed)
+        } else {
+            let records = if matches!(key_ty, Type::Str) { ", a record whose fields are all `".to_string() + &val_ty.to_string() + "`" } else { String::new() };
+            Err(Diagnostic::error(
+                expr.span(),
+                format!("Expected type {map_ty} (or `Null`{records}) for this spread, got {ty}"),
+            ))
+        }
+    }
+
+    fn map_spread_source_fits(&self, ty: &Type, map_ty: &Type, key_ty: &Type, val_ty: &Type, depth: u32) -> bool {
+        match ty {
+            Type::Null => true,
+            Type::Union(vs) => vs.iter().all(|v| self.map_spread_source_fits(v, map_ty, key_ty, val_ty, depth)),
+            Type::Map { .. } => crate::compat::is_compatible(ty, map_ty),
+            Type::Object { fields, .. } => {
+                matches!(key_ty, Type::Str) && fields.values().all(|f| crate::compat::is_compatible(f, val_ty))
+            }
+            Type::Named(n) if depth < 8 => match self.env.lookup_type(n).filter(|d| d.params.is_empty()) {
+                Some(d) if !matches!(&d.body, Type::Named(b) if b == n) => {
+                    let body = d.body.clone();
+                    self.map_spread_source_fits(&body, map_ty, key_ty, val_ty, depth + 1)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// Record what a spread source `...e` (of type `ty`) contributes to a map literal: its key type

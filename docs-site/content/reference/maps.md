@@ -100,8 +100,9 @@ val bumped = { ...counts, [id]: (counts[id] ?? 0) + 1 }   // { String: Int32 }
 
 **Key type.** When the literal has an expected map type (an annotation, a
 parameter or a return type), each computed key is checked against that map's key
-type `K`, each value against `V`, and each spread against `{ K: V }` (a
-`{ K: V } | Null` spread is fine — a `null` spread adds nothing). Otherwise `K` is
+type `K` and each value against `V`. Each spread must fit the map: a compatible
+map, a `{ K: V } | Null` value (a `null` spread adds nothing), or — for a
+`{ String: V }` map — a record whose fields all have type `V`. Otherwise `K` is
 inferred from the keys and the spread sources:
 
 - all string keys (or record / `{ String: V }` spreads) give `{ String: V }`;
