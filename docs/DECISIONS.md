@@ -1944,9 +1944,15 @@ argument's explicit parameter annotations and unifies them positionally against 
 function-typed parameter (`(U, T, Int32) => U`), collecting fully-determined bindings into a
 **separate** hint map. That map is consulted only for an empty-literal argument whose (substituted)
 parameter still mentions a free generic, and only when the hint fully determines it with the
-matching shape — `{}` into a `{ K: V }` map, `[]` into an array; the literal is then checked
-(speculatively, falling back to plain inference) against the hinted type. The hints never enter the
-call's main substitution, so the general argument-driven inference order is unchanged. It is
+matching shape — `{}` into a `{ K: V }` map, `[]` into an array (or the single matching arm of a
+receiver-polymorphic union param such as `arr: T[] | Iterator | Stream`, so `map([], (x: Int64) =>
+…)` binds `T = Int64`; only an arm the hints actually change is targeted). The literal is then
+checked SPECULATIVELY against the hinted type (on failure: restore and fall back to plain
+inference). Its substitutions are collected only after every other first-pass argument, and bind
+only TypeVars still free — a concrete sibling always wins, and when a sibling has determined the
+param the literal is re-checked against that instead. A TypeVar two annotations bind differently is
+dropped from the hints. If the literal still ends up incompatible, the error carries a note at the
+annotation(s) the hinted type came from. The general argument-driven inference order is unchanged. It is
 callee-agnostic (any generic whose function-typed param shares a type variable with an empty-literal
 param), skips a generic lambda's own `<T>` params, `Number` annotations, and sentinel / numeric-
 bounded slots. Side effect: an `[]` seed with an annotated scalar accumulator (`reduce([], (acc:

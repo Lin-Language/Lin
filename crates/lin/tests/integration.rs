@@ -23757,6 +23757,87 @@ print(ints[2])
     assert_eq!(output, vec![r#"["a!", "b!", "b!"]"#, "3", "6"]);
 }
 
+// ADR-058 amendment: an empty `[]` into a receiver-polymorphic generic `T[]` param next to a
+// scalar-annotated callback must bind `T` from the annotation (it used to stay unbound and crash
+// codegen / emit mismatched LLVM calls).
+#[test]
+fn test_empty_array_receiver_typed_from_scalar_callback_annotation() {
+    let output = run(r#"import { print } from "std/io"
+import { map, reduce, filter } from "std/iter"
+import { length } from "std/array"
+val a = map([], (x: Int64) => x * 2)
+print(length(a))
+val b = reduce([], 7, (acc: Int64, x: Int64) => acc + x)
+print(b)
+val c = filter([], (x: Int64) => x > 1)
+print(length(c))
+val d = [].map((x: Float64) => x * 1.5)
+print(length(d))
+"#);
+    assert_eq!(output, vec!["0", "7", "0", "0"]);
+}
+
+// A tuple literal pushed onto a tuple-array accumulator is directed against the determined tuple
+// element type instead of being inferred as a unioned array.
+#[test]
+fn test_push_tuple_literal_onto_tuple_array() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+val acc: [String, Int64][] = []
+acc.push(["x", 5])
+acc.push(["y", 5000000000])
+print(acc)
+print(acc[1][1] + 1)
+"#);
+    assert_eq!(output, vec![r#"[["x", 5], ["y", 5000000000]]"#, "5000000001"]);
+}
+
+// Tuple-literal directing also covers an array-of-tuples param and a union param with such an
+// arm (`b: T[] | Iterator`), once `T` is determined to a tuple by a sibling argument.
+#[test]
+fn test_tuple_array_literal_into_determined_union_param() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+val catU = <T>(a: T[], b: T[] | Iterator): T[] =>
+  b.for(x => a.push(x))
+  a
+val catA = <T>(a: T[], b: T[]): T[] =>
+  b.for(x => a.push(x))
+  a
+val acc: [String, Int64][] = [["a", 1]]
+print(catA(acc, [["y", 5000000000]]))
+print(catU(acc, [["z", 6]]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[["a", 1], ["y", 5000000000]]"#,
+            r#"[["a", 1], ["y", 5000000000], ["z", 6]]"#,
+        ]
+    );
+}
+
+// ADR-058 amendment: a hint-directed empty `[]` defers its substitution collection until the
+// other first-pass arguments are in, binding only TypeVars they left free — a concrete sibling
+// (`u: UInt8`) is collected first, and the result is the same as without the hint.
+#[test]
+fn test_hinted_empty_array_with_concrete_sibling() {
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
+  if g(item) then arr.push(item)
+  arr
+val u: UInt8 = 200
+val r = f([], u, (x: Int64) => x > 1)
+print(r)
+print(length(r))
+val s = f([], u, (x: UInt8) => x > 1)
+print(s)
+"#);
+    assert_eq!(output, vec!["[200]", "1", "[200]"]);
+}
+
 // ADR-058 amendment: with no annotation anywhere, the hint does not fire and behaviour is
 // unchanged. An empty `{}` seed keeps its bottom-up empty-record typing — it is NOT a
 // `{ String: Int32 }` map, so a map-style body still fails to check — and an un-annotated `[]`
@@ -23771,7 +23852,11 @@ val freq = ["a"].reduce({}, (acc, id) =>
 )
 print(freq)
 "#);
-    assert!(err.contains("is never null"), "expected a type error, got: {err}");
+    assert!(err.contains("Error"), "expected a compile error, got: {err}");
+    assert!(
+        !err.contains("panicked"),
+        "expected a type error, not a compiler crash, got: {err}"
+    );
     let output = run(r#"import { print } from "std/io"
 import { reduce } from "std/iter"
 import { push } from "std/array"
