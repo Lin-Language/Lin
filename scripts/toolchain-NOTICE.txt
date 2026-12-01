@@ -2,16 +2,9 @@ Third-party components in Lin's bundled link toolchain
 ======================================================
 
 This directory (`toolchain/`) is shipped with Lin on Linux so that `lin build` can link programs
-without a system C compiler. It is assembled from the Rust project's distribution by
-`scripts/build-toolchain.sh`. It contains:
-
-bin/ld.lld
-    LLD, the LLVM linker (distributed by the Rust project as `rust-lld`).
-    License: Apache License 2.0 with LLVM Exceptions.
-
-lib/*  (if present)
-    LLVM shared libraries required by ld.lld (as distributed by the Rust project).
-    License: Apache License 2.0 with LLVM Exceptions.
+without a system C compiler. The linker itself (LLD, from LLVM, Apache License 2.0 with LLVM
+Exceptions) is built into the `lin` executable. This directory is assembled from the Rust
+project's distribution by `scripts/build-toolchain.sh` and contains:
 
 sysroot/crt1.o, crti.o, crtn.o, libc.a
     musl libc (https://musl.libc.org/), as built by the Rust project for its

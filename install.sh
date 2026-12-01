@@ -114,7 +114,7 @@ fi
 
 # `lin build` links with the bundled toolchain when present (Linux), else shells out to the
 # system C compiler. Warn (don't fail) if neither is available.
-if [ ! -x "$LIB_DIR/toolchain/bin/ld.lld" ] \
+if [ ! -f "$LIB_DIR/toolchain/STAMP" ] \
    && ! command -v cc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
   if [ "$os" = "Darwin" ]; then
     warn "no C linker found. Install Xcode Command Line Tools: xcode-select --install"

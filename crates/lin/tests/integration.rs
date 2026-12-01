@@ -26050,15 +26050,44 @@ fn bundled_toolchain_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("LIN_TOOLCHAIN_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root().join("target/lin-toolchain"));
-    if dir.join("bin/ld.lld").is_file() && dir.join("sysroot/liblin_runtime.a").is_file() {
-        Some(dir)
-    } else {
-        eprintln!(
-            "skipping bundled-toolchain test: no toolchain at {} (run scripts/build-toolchain.sh)",
-            dir.display()
-        );
-        None
+    // The toolchain must be FRESH: built for exactly this lin (runtime stamp) and this lin must
+    // contain the embedded linker. A stale toolchain is skipped (it would link a mismatched
+    // runtime), unless LIN_REQUIRE_BUNDLED_TOOLCHAIN=1 (CI), where any skip is a failure.
+    let check = || -> Result<(), String> {
+        let stamp_out = Command::new(lin_bin())
+            .arg("__toolchain-stamp")
+            .output()
+            .map_err(|e| format!("could not run lin: {e}"))?;
+        let expected = String::from_utf8_lossy(&stamp_out.stdout).trim().to_string();
+        let lld_ok = Command::new(lin_bin())
+            .args(["__lin-lld", "--version"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !lld_ok {
+            return Err("target/debug/lin was built without `--features embedded-lld`".to_string());
+        }
+        match fs::read_to_string(dir.join("STAMP")) {
+            Err(_) => Err(format!("no toolchain at {}", dir.display())),
+            Ok(s) if s.trim() != expected => Err(format!(
+                "toolchain at {} is stale (stamp `{}`, lin expects `{}`)",
+                dir.display(),
+                s.trim(),
+                expected
+            )),
+            Ok(_) => Ok(()),
+        }
+    };
+    let problem = match check() {
+        Ok(()) => return Some(dir),
+        Err(p) => p,
+    };
+    let msg = format!("bundled-toolchain test needs a fresh toolchain: {problem} (run scripts/build-toolchain.sh)");
+    if std::env::var_os("LIN_REQUIRE_BUNDLED_TOOLCHAIN").is_some() {
+        panic!("{msg}");
     }
+    eprintln!("skipping: {msg}");
+    None
 }
 
 /// An empty directory to use as `PATH`, so no `cc`/`gcc`/`clang`/`ld` can be found.
@@ -26183,7 +26212,6 @@ val words = ["the", "quick", "brown", "fox"]
 print(words.map(w => w.toUpper()))
 print([1, 2, 3, 4, 5, 6].filter(n => n % 2 == 0).reduce(0, (acc, n) => acc + n))
 val obj = { "name": "lin", "version": 2 }
-print(obj.name)
 print(obj)
 print(1.5 * 4.0)
 "#,

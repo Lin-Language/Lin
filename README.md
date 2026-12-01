@@ -47,7 +47,8 @@ curl -fsSL https://raw.githubusercontent.com/Lin-Language/Lin/master/install.sh 
 
 The binary is self-contained — no LLVM installation required. On Linux no C
 compiler is needed either: releases ship a small bundled link toolchain
-(`toolchain/`: the LLD linker plus a static musl libc), and the programs you
+(`lin` has the LLD linker built in; `toolchain/` holds a static musl libc and
+runtime), and the programs you
 build are fully static executables that run on any x86_64 Linux. A system C
 compiler (`gcc` or `clang`) is only needed on Linux for programs that use
 `import foreign` libraries, and for `--coverage`/PGO builds (set
@@ -436,10 +437,11 @@ cargo build --release -p lin
 # binary is at target/release/lin
 ```
 
-A source build links programs with the system `cc`. To also assemble the
-bundled no-C-compiler toolchain (Linux; needs `rustup` and, ideally, `musl-tools`),
-run `scripts/build-toolchain.sh` and copy `target/lin-toolchain` to
-`toolchain/` next to the `lin` binary (or point `LIN_TOOLCHAIN_DIR` at it).
+A source build links programs with the system `cc`. To build the no-C-compiler
+setup used by Linux releases instead (needs `liblld-22-dev`, `musl-tools` and
+`rustup`): `cargo build --release -p lin --features embedded-lld`, then
+`scripts/build-toolchain.sh`, and copy `target/lin-toolchain` to `toolchain/`
+next to the `lin` binary (or point `LIN_TOOLCHAIN_DIR` at it).
 
 Running the test suite:
 

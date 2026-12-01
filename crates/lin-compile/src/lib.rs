@@ -17,6 +17,7 @@ use lin_parse::Parser;
 use lin_ir::{lower_module_with_imports, rc_elide};
 
 mod toolchain;
+pub use toolchain::{run_embedded_lld, LLD_SUBCOMMAND, RUNTIME_STAMP, STAMP_SUBCOMMAND};
 
 #[derive(Debug)]
 pub struct CompileOptions {
@@ -1563,14 +1564,16 @@ fn classify_link_failure(raw: &str) -> String {
     // a user mistake. With the checker's "module has no export" error (Fix 1) this is now
     // unreachable from a user import typo, but keep the safety net.
     // GNU ld spells it "undefined reference to `sym'"; lld (the bundled toolchain, ADR-089)
-    // spells it "error: undefined symbol: sym".
-    let undefined_marker = if raw.contains("undefined reference to") {
-        Some("undefined reference to")
-    } else if raw.contains("undefined symbol: ") {
-        Some("undefined symbol: ")
-    } else {
-        None
-    };
+    // spells it "error: undefined symbol: sym" (or "undefined hidden/protected symbol: sym" for a
+    // symbol with non-default visibility).
+    let undefined_marker = [
+        "undefined reference to",
+        "undefined symbol: ",
+        "undefined hidden symbol: ",
+        "undefined protected symbol: ",
+    ]
+    .into_iter()
+    .find(|m| raw.contains(m));
     if let Some(marker) = undefined_marker {
         // Pull the first referenced symbol for bug-reportability, if we can.
         let symbol = raw
@@ -1718,27 +1721,34 @@ fn select_link_detail_lines(detail: &str) -> Vec<&str> {
 fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: bool, pgo: &PgoMode, debug: bool) -> Result<(), CompileError> {
     let pgo_gen = matches!(pgo, PgoMode::Generate);
 
-    // Pick the link path (ADR-089): the bundled lld + static-musl toolchain when one is installed
+    // Pick the link path (ADR-089): the embedded lld + bundled static-musl sysroot when installed
     // next to `lin` (Linux only), otherwise the system `cc`. Some builds always need the system
-    // toolchain: coverage/PGO instrumentation (clang's profile runtime) and user `import foreign`
-    // libraries (a fully static musl binary can't link glibc shared libraries / host archives).
+    // toolchain: coverage/PGO instrumentation (clang's profile runtime), user `import foreign`
+    // libraries (a fully static musl binary can't link glibc shared libraries / host archives),
+    // and an explicit `LIN_RUNTIME_LIB` (it names a host runtime archive for the `cc` path).
     let system_reason: Option<&str> = if coverage || pgo_gen {
         Some("coverage/profiling instrumentation needs clang")
     } else if !foreign_libs.is_empty() {
         Some("it links `import foreign` libraries")
+    } else if std::env::var_os("LIN_RUNTIME_LIB").map_or(false, |v| !v.is_empty()) {
+        Some("LIN_RUNTIME_LIB selects a runtime archive for the system linker")
     } else {
         None
     };
     let pref = toolchain::linker_pref_from_env().map_err(CompileError::Link)?;
-    let bundled = if pref == toolchain::LinkerPref::System {
-        None
+    let status = if pref == toolchain::LinkerPref::System {
+        toolchain::ToolchainStatus::NotInstalled
     } else {
         toolchain::find_bundled_toolchain()
     };
-    let choice = toolchain::choose_linker(pref, cfg!(target_os = "linux"), system_reason, bundled)
+    let choice = toolchain::choose_linker(pref, cfg!(target_os = "linux"), system_reason, status)
         .map_err(CompileError::Link)?;
-    if let toolchain::LinkerChoice::Bundled(tc) = choice {
-        return link_bundled(&tc, obj_path, output_path);
+    let bundled_problem = match choice {
+        toolchain::LinkerChoice::Bundled(tc) => return link_bundled(&tc, obj_path, output_path),
+        toolchain::LinkerChoice::System { bundled_problem } => bundled_problem,
+    };
+    if let Some(problem) = &bundled_problem {
+        eprintln!("warning: {}; linking with the system C compiler instead", problem);
     }
 
     // Find the lin-runtime static library.
@@ -1890,7 +1900,11 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     log_link_command(&cmd);
     let output = cmd.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            CompileError::Link(toolchain::missing_system_toolchain_message(&driver, system_reason))
+            CompileError::Link(toolchain::missing_system_toolchain_message(
+                &driver,
+                system_reason,
+                bundled_problem.as_deref(),
+            ))
         } else {
             CompileError::Link(format!(
                 "could not build your program: the build toolchain could not be run ({})",
@@ -1921,9 +1935,9 @@ fn link_bundled(tc: &toolchain::BundledToolchain, obj_path: &Path, output_path: 
     log_link_command(&cmd);
     let output = cmd.output().map_err(|e| {
         CompileError::Link(format!(
-            "could not build your program: Lin's bundled build toolchain at {} could not be run ({}). \
+            "could not build your program: Lin's built-in linker ({}) could not be run ({}). \
 Reinstall Lin, or set LIN_LINKER=system to use an installed gcc/clang instead",
-            tc.root.display(),
+            tc.lin_exe.display(),
             e
         ))
     })?;
@@ -2325,6 +2339,10 @@ ld.lld: error: undefined symbol: lin_process_spawn
         let msg = classify_link_failure(raw);
         assert!(msg.contains("an internal component was missing"), "{msg}");
         assert!(msg.contains("`lin_process_spawn`"), "{msg}");
+
+        let raw = "ld.lld: error: undefined hidden symbol: lin_string_concat\n>>> referenced by x.o";
+        let msg = classify_link_failure(raw);
+        assert!(msg.contains("`lin_string_concat`"), "{msg}");
     }
 
     #[test]

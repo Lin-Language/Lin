@@ -21,3 +21,7 @@ serde_json = "1"
 
 [dev-dependencies]
 tiny_http = { workspace = true }
+
+[features]
+# See lin-compile's `embedded-lld` (ADR-089). Release builds enable it on Linux.
+embedded-lld = ["lin-compile/embedded-lld"]
