@@ -5591,9 +5591,12 @@ struct CallSite {
     /// (first-argument application, `recv.f(a)` == `f(recv, a)`), N for a tuple receiver
     /// `(a, b).f(…)` (spec §1310).
     receiver_arity: usize,
-    /// CHAR offset of a single receiver's LAST character (the one before the `.`), for
-    /// `receiver_type_at` when picking among overloads / same-named stdlib exports.
+    /// CHAR offset of a single receiver's LAST character (the one before the `.`), for the
+    /// positional `receiver_type_at` fallback when picking among overloads / same-named exports.
     receiver_end: Option<usize>,
+    /// The single receiver's AST node, when the call came from the parsed AST — typed through the
+    /// checker's per-node record (`recorded_expr_type`), exactly as dot completion types it.
+    receiver_node: Option<lin_parse::ast::Expr>,
 }
 
 /// Where a candidate signature's doc comment lives. Decided once by `resolve_owner`, so the handler's
@@ -5736,12 +5739,13 @@ fn signature_help_with(
         .map(|t| clean_type_string(t))
         .filter(|t| function_param_types(t).is_some());
 
-    // The receiver's type (single receivers only), via the shared dot-completion helper.
-    let receiver_ty = site
-        .receiver_end
-        .filter(|_| site.receiver_arity == 1)
-        .and_then(|end| signature_receiver_type(source, end, &analysis.span_type_map))
-        .map(|t| clean_type_string(&t));
+    // The receiver's type (single receivers only), via the shared dot-completion helpers.
+    let receiver_ty = if site.receiver_arity == 1 {
+        signature_receiver_type(source, analysis, site.receiver_node.as_ref(), site.receiver_end)
+            .map(|t| clean_type_string(&t))
+    } else {
+        None
+    };
 
     // 2. Declared signature(s) of whatever the name resolves to.
     let owner = resolve_owner(&analysis.module, name, site.callee_span.start as usize);
@@ -5810,33 +5814,51 @@ fn signature_help_with(
     })
 }
 
-/// The type of the receiver whose last character is at CHAR offset `end`, via the shared
-/// dot-completion `receiver_type_at`. When the call doesn't type-check (an unimported method fails
-/// at the callee, before the receiver is inferred) the receiver's own use isn't recorded, so for an
-/// identifier receiver fall back to the nearest EARLIER recorded use of the same identifier.
+/// The type of a dot call's single receiver. With the receiver's AST node, its checker-recorded type
+/// (`recorded_expr_type`, the same lookup dot completion uses — never a sub-expression's type);
+/// without one (source-scan call site), the positional `receiver_type_at` at its last character
+/// `end`. When neither is recorded — an unimported method fails at the callee, before the receiver
+/// is inferred — an IDENTIFIER receiver falls back to the nearest earlier recorded use of the same
+/// identifier.
 fn signature_receiver_type(
     source: &str,
-    end: usize,
-    span_type_map: &[(lin_common::Span, String, Option<lin_common::Span>)],
+    analysis: &Analysis,
+    node: Option<&lin_parse::ast::Expr>,
+    end: Option<usize>,
 ) -> Option<String> {
-    receiver_type_at(source, end, span_type_map).or_else(|| {
-        let word = word_before(source, end + 1);
-        if word.is_empty() {
-            return None;
+    use lin_parse::ast::Expr as E;
+    let direct = match node {
+        Some(n) => recorded_expr_type(&analysis.expr_types, n),
+        None => end.and_then(|e| receiver_type_at(source, e, &analysis.span_type_map)),
+    };
+    if direct.is_some() {
+        return direct;
+    }
+    // Earlier use of the same identifier (only for an identifier receiver).
+    let (word, start) = match node {
+        Some(E::Ident(name, span)) => (name.as_str(), span.start as usize),
+        Some(_) => return None,
+        None => {
+            let e = end?;
+            let w = word_before(source, e + 1);
+            (w, (e + 1).checked_sub(w.len())?)
         }
-        let start = end + 1 - word.len();
-        span_type_map
-            .iter()
-            .filter(|(s, t, _)| {
-                (s.end as usize) <= start
-                    && !t.is_empty()
-                    && source
-                        .get(char_offset_to_byte(source, s.start as usize)..char_offset_to_byte(source, s.end as usize))
-                        == Some(word)
-            })
-            .max_by_key(|(s, _, _)| s.end)
-            .map(|(_, t, _)| t.clone())
-    })
+    };
+    if word.is_empty() {
+        return None;
+    }
+    analysis
+        .span_type_map
+        .iter()
+        .filter(|(s, t, _)| {
+            (s.end as usize) <= start
+                && !t.is_empty()
+                && source
+                    .get(char_offset_to_byte(source, s.start as usize)..char_offset_to_byte(source, s.end as usize))
+                    == Some(word)
+        })
+        .max_by_key(|(s, _, _)| s.end)
+        .map(|(_, t, _)| t.clone())
 }
 
 /// Span equality on extent only (ignores `file_id`).
@@ -6281,6 +6303,7 @@ fn find_enclosing_call_in_expr(
                         paren_after,
                         receiver_arity: 0,
                         receiver_end: None,
+                        receiver_node: None,
                     });
                 }
             }
@@ -6292,9 +6315,9 @@ fn find_enclosing_call_in_expr(
             let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
             let open = byte_offset_to_char(source, after + ws);
             if let Some(paren_after) = call_args_contain(source, open, offset) {
-                let (receiver_arity, receiver_end) = match receiver.as_ref() {
-                    E::TupleArgs(elems, _) if elems.len() > 1 => (elems.len(), None),
-                    _ => (1, receiver_end_before(source, method_span.start as usize)),
+                let (receiver_arity, receiver_end, receiver_node) = match receiver.as_ref() {
+                    E::TupleArgs(elems, _) if elems.len() > 1 => (elems.len(), None, None),
+                    r => (1, receiver_end_before(source, method_span.start as usize), Some(r.clone())),
                 };
                 *best = Some(CallSite {
                     callee_span: *method_span,
@@ -6302,6 +6325,7 @@ fn find_enclosing_call_in_expr(
                     paren_after,
                     receiver_arity,
                     receiver_end,
+                    receiver_node,
                 });
             }
         }
@@ -6401,6 +6425,7 @@ fn text_enclosing_call(source: &str, offset: usize) -> Option<CallSite> {
         paren_after: open_char + 1,
         receiver_arity,
         receiver_end,
+        receiver_node: None,
     })
 }
 
@@ -9858,6 +9883,23 @@ export val thingCount = 7
         assert!(sig_param_labels(&many, 1).is_empty());
         let doc = sig_doc(&many, 1);
         assert!(doc.contains("Receiver: `suites: "), "receiver doc names the param: {doc}");
+    }
+
+    /// Review #9: a CALL-RESULT receiver (`[s].map(…).run(`) is typed through the checker's
+    /// per-node record (shared with dot completion), so the `Suite[]` overload is picked.
+    #[test]
+    fn signature_help_call_result_receiver_picks_overload() {
+        let src = concat!(
+            "import { suite, run } from \"std/test\"\n",
+            "import { map } from \"std/iter\"\n",
+            "val s = suite(\"x\", [])\n",
+            "val b = [s].map(x => x).run()\n",
+        );
+        let analysis = analyse(src, None);
+        let help = signature_help_with(src, &analysis, after_paren_of(src, ".run"), |_| None, |_| None)
+            .expect("signature help on a call-result receiver");
+        assert_eq!(help.signatures.len(), 2, "both overloads listed");
+        assert_eq!(help.active_signature, Some(1), "Suite[] call result -> run(suites: Suite[])");
     }
 
     /// Chained dot calls `a.b(…).c(│)` resolve the OUTER (last) method, not the receiver's call.
