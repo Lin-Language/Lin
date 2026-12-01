@@ -3,7 +3,8 @@
 //   import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
 //
 // `keys`/`values`/`entries` are tag-aware — they work on both a plain `{}`/`AnyVal` record and a typed
-// index-signature map `{ String: T }`. `merge`/`pick`/`omit`/`mapValues` are generic over
+// index-signature map `{ K: V }` of any key type, returning keys/values in their native types.
+// `merge`/`pick`/`omit`/`mapValues` are generic over
 // `{ String: T }` and return a typed map; pass them a value annotated `{ String: T }` (there is no
 // implicit `AnyVal -> { String: T }` coercion). Over a typed map, key order is hash order, not insertion
 // order. `get` is the idiomatic defaulted read (`m[k] ?? default`) — a bare `m[k]` already yields
@@ -15,8 +16,6 @@
 // `T | Null`, and the success value is the value with no unwrap ceremony on the happy path.
 import foreign "lin-runtime"
   val lin_keys_any: (AnyVal) => String[]
-  val lin_values_any: (AnyVal) => AnyVal[]
-  val lin_entries_any: (AnyVal) => AnyVal[]
 
 import { push, length } from "std/array"
 import { for, some } from "std/iter"
@@ -40,37 +39,65 @@ import { for, some } from "std/iter"
 export val keys = <K, V>(obj: { K: V }): K[] =>
   lin_keys(obj)
 
+// `values`/`entries` are generic over the map's key and value types, like `keys` (ADR-090): a
+// `{ K: V }` map yields `V[]` / `[K, V][]` with both halves in their NATIVE types — a
+// `{ UInt8: Float64 }` map gives `Float64[]` and `[UInt8, Float64][]`, so the results can be used in
+// arithmetic and to re-index the map with no decode step. They are written in Lin (`lin_keys` plus a
+// per-key read and a typed `push`) rather than as a runtime bridge, so every result array is built
+// by ordinary typed code and takes exactly the representation codegen expects for its element type
+// (flat scalar arrays, packed record arrays, tagged tuples). A plain record or an `AnyVal` object
+// binds `K = String` and `V = AnyVal`: a record's field types are heterogeneous in general and its
+// value reaches the generic body boxed, so the sound element type is the dynamic `AnyVal`.
+//
 // Return the values of an object or map.
 // @param obj  a record, an index-signature map, or a `AnyVal` object.
-// @returns a `AnyVal[]` of the values, in key order.
+// @returns a `V[]` of the values in their native type, in key order (`AnyVal[]` for a record / `AnyVal`).
 // @example values({ "a": 1, "b": 2 })   // [1, 2]
-export val values = (obj: { String: AnyVal } | {  }): AnyVal[] =>
-  lin_values_any(obj)
+// @example { 3: 1.5, 10: 2.25 }.values()   // [1.5, 2.25] : Float64[]
+export val values = <K, V>(obj: { K: V }): V[] =>
+  var out: V[] = []
+  lin_keys(obj).for(k =>
+    val v: V = obj[k]
+    out.push(v)
+  )
+  out
 
 // Return the key/value pairs of an object or map.
 // @param obj  a record, an index-signature map, or a `AnyVal` object.
-// @returns a `AnyVal[]` of `[key, value]` pairs, in key order.
+// @returns a `[K, V][]` of `[key, value]` pairs in their native types, in key order
+//   (`[String, AnyVal][]` for a record / `AnyVal`).
 // @example entries({ "a": 1, "b": 2 })   // [["a", 1], ["b", 2]]
-export val entries = (obj: { String: AnyVal } | {  }): AnyVal[] =>
-  lin_entries_any(obj)
+// @example { 3: "x", 10: "y" }.entries()   // [[3, "x"], [10, "y"]] : [UInt8, String][]
+export val entries = <K, V>(obj: { K: V }): [K, V][] =>
+  var out: [K, V][] = []
+  lin_keys(obj).for(k =>
+    val pair: [K, V] = [k, obj[k]]
+    out.push(pair)
+  )
+  out
 
 // Iterate the key/value pairs of an object or map, calling `f` with each `[key, value]` pair.
 // The callback-taking companion to the array-returning `entries` above — lets you write
-// `obj.entries(([k, v]) => ...)` in dot-application style (like `for`/`map`).
+// `obj.entries(([k, v]) => ...)` in dot-application style (like `for`/`map`). The pair is typed
+// `[K, V]`, so the destructured `k`/`v` carry the map's native key and value types.
 // @param obj  a record, an index-signature map, or an `AnyVal` object.
-// @param f    callback receiving each `[key, value]` pair.
-// @example { "a": 1, "b": 2 }.entries(([k, v]) => print("${ k }=${ v }"))
-export val entries = (obj: { String: AnyVal } | {  }, f: (AnyVal) => AnyVal): Null =>
-  lin_entries_any(obj).for(f)
+// @param f    callback receiving each `[key, value]` pair; its result is discarded.
+// @example { "a": 1, "b": 2 }.entries(([k, v]) => print("${ k }=${ v + 1 }"))
+export val entries = <K, V>(obj: { K: V }, f: ([K, V]) => AnyVal): Null =>
+  lin_keys(obj).for(k =>
+    val pair: [K, V] = [k, obj[k]]
+    f(pair)
+  )
 
 // Build an object from a list of `[key, value]` pairs (the inverse of `entries`). Later pairs with
-// the same key overwrite earlier ones.
-// @param pairs  an array of `[String, T]` pairs.
-// @returns a `{ String: T }` map from each key to its value.
+// the same key overwrite earlier ones. Generic over the key type, so an integer-keyed map
+// round-trips: `m.entries().fromEntries()` rebuilds a `{ UInt8: V }` from a `{ UInt8: V }`.
+// @param pairs  an array of `[K, V]` pairs.
+// @returns a `{ K: V }` map from each key to its value.
 // @example fromEntries([["a", 1], ["b", 2]])   // { "a": 1, "b": 2 }
-// @example entries(obj).map(([k, v]) => [k, v * 2]).fromEntries()   // double every value
-export val fromEntries = <T>(pairs: [String, T][]): { String: T } =>
-  var result: { String: T } = {}
+// @example entries(m).map(([k, v]) => [k, v * 2]).fromEntries()   // double every value
+export val fromEntries = <K, V>(pairs: [K, V][]): { K: V } =>
+  var result: { K: V } = {}
   pairs.for(pair =>
     result[pair[0]] = pair[1]
   )

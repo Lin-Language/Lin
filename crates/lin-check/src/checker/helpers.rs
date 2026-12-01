@@ -128,6 +128,25 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
             collect_type_subs(pk, ak, subs);
             collect_type_subs(pv, av, subs);
         }
+        // A generic-keyed map param `{ K: V }` (key a QUANTIFIED type parameter, ≥9001) applied to a
+        // fixed record or an `AnyVal` value — the `std/object` `keys`/`values`/`entries` wrappers
+        // over a record (admitted by the tight compat arms, ADR-086). A record's / dynamic object's
+        // keys are strings, so `K = String`; its values reach the generic body BOXED (a record's
+        // field types are heterogeneous in general), so `V` binds to the `AnyVal` wildcard — the
+        // sound, representation-consistent element type (ADR-090). Without this both stay unbound
+        // and leak to the call site as `?T`.
+        (Type::Map { key: pk, value: pv, .. }, Type::Object { .. })
+            if is_quantified_tv(pk) && is_quantified_tv(pv) =>
+        {
+            collect_type_subs(pk, &Type::Str, subs);
+            collect_type_subs(pv, &Type::TypeVar(u32::MAX), subs);
+        }
+        (Type::Map { key: pk, value: pv, .. }, Type::TypeVar(id))
+            if *id == u32::MAX && is_quantified_tv(pk) && is_quantified_tv(pv) =>
+        {
+            collect_type_subs(pk, &Type::Str, subs);
+            collect_type_subs(pv, &Type::TypeVar(u32::MAX), subs);
+        }
         // A record-shaped pattern against a record actual: unify field-by-field on matching keys.
         // Lets a type parameter nested in a declared record field bind from the expected record
         // (e.g. `mapOk(…): { value: U }` against an expected `{ value: Int32 }`).
@@ -147,6 +166,12 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         }
         _ => {}
     }
+}
+
+/// True for a QUANTIFIED generic type parameter (`TypeVar` in the ≥9001 range, excluding the
+/// `AnyVal` wildcard) — the only TypeVars a function's own `<K, V>` params resolve into.
+pub(crate) fn is_quantified_tv(ty: &Type) -> bool {
+    matches!(ty, Type::TypeVar(id) if (9001..u32::MAX).contains(id))
 }
 
 /// True when TypeVar `id` occurs anywhere inside `ty`, following the bindings already recorded in

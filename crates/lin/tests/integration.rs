@@ -3165,6 +3165,112 @@ m.keys().for(key => print(key))
 }
 
 #[test]
+fn test_values_entries_return_native_key_and_value_types() {
+    // ADR-090: `values`/`entries` are generic over the map's key and value types. A `{ UInt8: Float64 }`
+    // map yields `Float64[]` and `[UInt8, Float64][]` — the annotations only type-check because the
+    // results really are those types, and the arithmetic reads them natively (flat Float64 values,
+    // integer keys that re-index the map). `fromEntries` round-trips the integer-keyed map.
+    let output = run(r#"import { print } from "std/io"
+import { values, entries, fromEntries } from "std/object"
+import { toString } from "std/string"
+
+var m: { UInt8: Float64 } = {}
+m[3] = 1.5
+m[10] = 2.25
+val v: Float64[] = m.values()
+val e: [UInt8, Float64][] = m.entries()
+print(toString(v[0] + v[1]))
+print(toString(e[1][0] + 1))
+print(toString(m[e[1][0]] ?? 0.0))
+m.entries(([k, x]) => print("${ toString(k * 2) }:${ toString(x * 2.0) }"))
+val back: { UInt8: Float64 } = m.entries().fromEntries()
+print(toString(back[10] ?? 0.0))
+
+var s: { String: Int32 } = {}
+s["a"] = 1
+s["b"] = 2
+val sv: Int32[] = s.values()
+val se: [String, Int32][] = s.entries()
+print(toString(sv[0] + sv[1] * 10))
+print("${ se[1][0] }=${ toString(se[1][1] + 40) }")
+
+var i: { Int32: String } = {}
+i[-5] = "neg"
+i[7] = "seven"
+i.entries(([k, w]) => print("${ toString(k - 1) } ${ w }"))
+"#);
+    assert_eq!(
+        output,
+        vec!["3.75", "11", "2.25", "6:3.0", "20:4.5", "2.25", "21", "b=42", "-6 neg", "6 seven"]
+    );
+}
+
+#[test]
+fn test_values_entries_sealed_record_values_and_nulls() {
+    // ADR-090: a sealed-record value type yields a PACKED `Point[]` (built by typed `push`, so the
+    // layout matches what the repr pass assumes), and a null-valued entry is kept, not dropped.
+    let output = run(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+type Point = { "x": Int32, "y": Int32 }
+var pm: { String: Point } = {}
+pm["a"] = { "x": 1, "y": 2 }
+pm["b"] = { "x": 3, "y": 4 }
+val ps: Point[] = pm.values()
+print(toString(ps[1]["x"] + ps[0]["y"]))
+print(toString(pm.entries()[0][1]["y"]))
+pm.entries(([k, p]) => print("${ k } ${ toString(p["x"] + p["y"]) }"))
+
+var nm: { String: Int32 | Null } = {}
+nm["a"] = 1
+nm["b"] = null
+print(toString(length(nm.values())))
+print(toString(nm.entries()))
+"#);
+    assert_eq!(output, vec!["5", "2", "a 3", "b 7", "2", "[[\"a\", 1], [\"b\", null]]"]);
+}
+
+#[test]
+fn test_values_entries_record_and_anyval_default_to_string_anyval() {
+    // ADR-090: a record / `AnyVal` object gives `K = String`, `V = AnyVal` (sound: its values reach
+    // the generic body boxed). Non-object arguments are still rejected.
+    let output = run(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+import { toString } from "std/string"
+
+val r = { "a": 1, "b": "x" }
+val rv: AnyVal[] = r.values()
+val re: [String, AnyVal][] = r.entries()
+print(toString(rv))
+print(re[1][0])
+r.entries(([k, v]) => print("${ k }=${ toString(v) }"))
+val j: AnyVal = { "q": [1, 2] }
+print(toString(j.entries()))
+val five: AnyVal = 5
+print(toString(five.values()))
+"#);
+    assert_eq!(output, vec!["[1, \"x\"]", "b", "a=1", "b=x", "[[\"q\", [1, 2]]]", "[]"]);
+
+    for bad in ["values(5)", "values([1, 2])", "entries(\"s\")", "entries(5, x => x)"] {
+        let err = run_expect_err(&format!(
+            "import {{ values, entries }} from \"std/object\"\nval x = {bad}\n"
+        ));
+        assert!(
+            err.contains("Argument 1 has type") || err.contains("no matching overload"),
+            "expected arg-type rejection for {bad}, got: {err}"
+        );
+    }
+    // A record must not leak a `?T` result type: the element type is AnyVal, so assigning to a
+    // concrete scalar array is an error naming `AnyVal[]`.
+    let err = run_expect_err(
+        "import { values } from \"std/object\"\nval r = { \"a\": 1 }\nval x: Boolean = r.values()\n",
+    );
+    assert!(err.contains("AnyVal[]"), "expected AnyVal[] result type, got: {err}");
+}
+
+#[test]
 fn test_chained_nested_map_index_resolves_value_type_and_narrows() {
     // ADR-087: a chained index `idx[a][b]` over a nested map `{ String: { K: V } }` resolves to
     // `V | Null` — identical to binding the intermediate — rather than collapsing to a fresh

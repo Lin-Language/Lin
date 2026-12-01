@@ -1082,7 +1082,14 @@ impl Checker {
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
                     }
-                    if !self.arg_compatible(&arg_ty, param_ty) {
+                    // A record / `AnyVal` into a generic-keyed `{ K: V }` param binds `K = String,
+                    // V = AnyVal` (`collect_type_subs`, ADR-090) for the RESULT type, but is admitted
+                    // against the UNSUBSTITUTED param (the tight ADR-086 compat arms) — never against
+                    // the concrete `{ String: AnyVal }`, which a record must not implicitly become.
+                    if !self.arg_compatible(&arg_ty, param_ty)
+                        && !(matches!(&params[i], Type::Map { .. })
+                            && self.arg_compatible(&arg_ty, &params[i]))
+                    {
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
                         // `Array(Never)`, the real issue is that the type cannot be inferred —

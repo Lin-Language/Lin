@@ -2440,7 +2440,23 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         None
                     };
 
-                    if fully_concrete && refs_origin_global {
+                    // `std/object`'s callback `entries(map, f)` over a typed `{ K: V }` map: keep the
+                    // call on the imported generic symbol (`std_object_entries…`) instead of
+                    // native-specializing it, so the lowering's ENTRIES INLINE slot-walk
+                    // (`lower_entries_inline`, which matches that symbol) still fires — it splices
+                    // the callback body into a direct `LinMap` walk with no per-key re-lookup. When
+                    // the inline gate declines (non-inlinable callback) the boxed original is a
+                    // correct fallback: it reads the map through the tag-aware generic path
+                    // (ADR-090).
+                    let object_entries_inline = args.len() == 2
+                        && g_name(state, gslot) == "entries"
+                        && state.generics.get(&gslot).and_then(|g| g.origin.as_deref()) == Some("std/object")
+                        && matches!(args[0].ty(), Type::Map { .. });
+
+                    if fully_concrete && object_entries_inline {
+                        state.boxed_fallback_used.insert(gslot);
+                        boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
+                    } else if fully_concrete && refs_origin_global {
                         // Boxed fallback: keep the origin-module body (global in scope), share one copy.
                         state.boxed_fallback_used.insert(gslot);
                         boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
@@ -2599,10 +2615,17 @@ fn native_spec_slot(
     state.next_slot += 1;
     // Suffix the symbol name with the devirted callback's slot so two callback-distinct specs of the
     // same type instantiation get distinct names (the type-only `specialization_name` would collide).
-    let name = match &callback_devirt {
+    let mut name = match &callback_devirt {
         Some(cb) => format!("{}__cb{}", specialization_name(base_name, &subs), cb.l_slot),
         None => specialization_name(base_name, &subs),
     };
+    // OVERLOADED generics share a base name (e.g. std/object's two `entries` overloads, ADR-074)
+    // and can be instantiated at the SAME type args (`{ K: V }` → `$UInt8_Float64` for both), so the
+    // type-only name would collide and codegen would bind one overload's call to the other's body.
+    // Suffix the generic's slot whenever another generic shares the name.
+    if state.generics.iter().any(|(g, info)| *g != gslot && info.name == base_name) {
+        name = format!("{}__g{}", name, gslot);
+    }
     state.specs.insert(
         key.clone(),
         SpecInfo { generic_slot: gslot, slot: s, name, subs, callback_devirt },
