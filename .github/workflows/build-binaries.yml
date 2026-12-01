@@ -19,25 +19,46 @@ on:
         type: string
         required: false
         default: "latest"
+      publish:
+        description: "Publish the VSIX to the VS Code Marketplace (when VSCE_PAT is available). false = packaging dry run."
+        type: boolean
+        required: false
+        default: true
+      linux_only:
+        description: "Build only the linux-x64 leg (cheap PR dry run)."
+        type: boolean
+        required: false
+        default: false
 
 jobs:
+  # The build matrix, as JSON, so `linux_only` can drop the macOS leg. (A matrix `exclude:` cannot
+  # remove `include:`-only entries, hence a computed matrix.)
+  matrix:
+    name: Select platforms
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          LINUX_ONLY: ${{ inputs.linux_only }}
+        run: |
+          # lin_features: link LLD into lin for the bundled no-C-compiler toolchain (ADR-089).
+          linux='{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","artifact":"lin-linux-x86_64","vsix_platform":"linux-x64","lin_features":"--features embedded-lld"}'
+          macos='{"os":"macos-latest","target":"aarch64-apple-darwin","artifact":"lin-macos-arm64","vsix_platform":"darwin-arm64","lin_features":""}'
+          if [ "$LINUX_ONLY" = "true" ]; then
+            echo "matrix={\"include\":[$linux]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix={\"include\":[$linux,$macos]}" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.artifact }})
+    needs: matrix
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            artifact: lin-linux-x86_64
-            vsix_platform: linux-x64
-            # Link LLD into lin for the bundled no-C-compiler toolchain (ADR-089).
-            lin_features: --features embedded-lld
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: lin-macos-arm64
-            vsix_platform: darwin-arm64
+      matrix: ${{ fromJSON(needs.matrix.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v4
@@ -142,8 +163,18 @@ jobs:
             --target ${{ matrix.vsix_platform }} \
             -o ../../lin-lang-${{ matrix.vsix_platform }}.vsix
 
+      - name: Verify packages (Linux)
+        # Unpack the tarball + VSIX as a user would and build/test/run programs with them in an
+        # environment with no C compiler or linker at all — BEFORE anything is published.
+        if: runner.os == 'Linux'
+        run: |
+          scripts/verify-package.sh \
+            ${{ matrix.artifact }}.tar.gz \
+            lin-lang-${{ matrix.vsix_platform }}.vsix \
+            ${{ matrix.vsix_platform }}
+
       - name: Publish to VS Code Marketplace
-        if: env.VSCE_PAT != ''
+        if: inputs.publish && env.VSCE_PAT != ''
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         working-directory: editors/vscode

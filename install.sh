@@ -77,7 +77,12 @@ fi
 # rolling `latest` bleeding-edge prerelease is intentionally NOT installed).
 # An explicit version resolves to the tag v<X.Y.Z>, accepting both "1.2.0" and
 # "v1.2.0".
-if [ -z "${LIN_VERSION:-}" ] || [ "$VERSION" = "latest" ]; then
+if [ -n "${LIN_DOWNLOAD_URL:-}" ]; then
+  # Undocumented testing hook (CI's package verification installs a freshly built tarball via a
+  # file:// URL).
+  release_label="$LIN_DOWNLOAD_URL"
+  url="$LIN_DOWNLOAD_URL"
+elif [ -z "${LIN_VERSION:-}" ] || [ "$VERSION" = "latest" ]; then
   release_label="newest stable release"
   url="https://github.com/${REPO}/releases/latest/download/${artifact}.tar.gz"
 else
