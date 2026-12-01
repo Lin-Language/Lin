@@ -1118,6 +1118,64 @@ pub unsafe extern "C" fn lin_map_get_int(map: *const LinMap, key: i64) -> *const
     }
 }
 
+/// Decode a BOXED map key: `Some(Ok(i64))` for an integer tag, `Some(Err(LinString*))` for a string,
+/// `None` otherwise.
+#[inline]
+unsafe fn tagged_map_key(key: *const TaggedVal) -> Option<Result<i64, *mut LinString>> {
+    if key.is_null() { return None; }
+    let k = &*key;
+    match k.tag {
+        crate::tagged::TAG_INT32 => Some(Ok((k.payload as i32) as i64)),
+        crate::tagged::TAG_INT64 | crate::tagged::TAG_UINT64 => Some(Ok(k.payload as i64)),
+        crate::tagged::TAG_STR => Some(Err(k.payload as *mut LinString)),
+        _ => None,
+    }
+}
+
+/// Look up a BOXED key whose static type is a generic `K` (ADR-090): the type-erased body of a
+/// `<K, V>(m: { K: V })` generic cannot know at compile time whether the map is String- or
+/// Int-keyed, so dispatch on the key's runtime tag. Returns a borrowed pointer, or null if absent or
+/// the key kind does not match the map's.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const TaggedVal) -> *const TaggedVal {
+    if map.is_null() { return std::ptr::null(); }
+    let is_int_map = (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE;
+    match tagged_map_key(key) {
+        Some(Ok(i)) if is_int_map => lin_map_get_int(map, i),
+        Some(Err(s)) if !is_int_map => lin_map_get(map, s),
+        _ => std::ptr::null(),
+    }
+}
+
+/// Insert / overwrite with a BOXED generic key (ADR-090; the set twin of `lin_map_get_tagged_key`).
+/// A type-erased `var m: { K: V } = {}` is allocated String-keyed; while it is still EMPTY it is
+/// re-committed to the kind of the first key stored, so an int-keyed `fromEntries` builds a real
+/// Int map. A key of the wrong kind for a non-empty map is ignored (unreachable for well-typed code).
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
+    if map.is_null() { return; }
+    let empty = (*map).len == 0 && (*map).ctrl.is_null();
+    match tagged_map_key(key) {
+        Some(Ok(i)) => {
+            if (*map).key_kind == KEY_KIND_STRING && empty {
+                (*map).key_kind = KEY_KIND_INT;
+            }
+            if (*map).key_kind != KEY_KIND_STRING {
+                lin_map_set_int(map, i, val);
+            }
+        }
+        Some(Err(s)) => {
+            if (*map).key_kind == KEY_KIND_INT && empty {
+                (*map).key_kind = KEY_KIND_STRING;
+            }
+            if (*map).key_kind == KEY_KIND_STRING {
+                lin_map_set(map, s, val);
+            }
+        }
+        None => {}
+    }
+}
+
 /// Lookup by raw UTF-8 key bytes — avoids allocating a temporary `LinString`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_get_bytes(
@@ -1481,20 +1539,6 @@ unsafe fn stringify_int_keys(arr: *mut crate::array::LinArray) {
     }
 }
 
-unsafe fn stringify_int_entry_keys(arr: *mut crate::array::LinArray) {
-    if arr.is_null() { return; }
-    let len = (*arr).len as usize;
-    for i in 0..len {
-        let elem = (*arr).data.add(i);
-        if (*elem).tag == crate::tagged::TAG_ARRAY {
-            let pair = (*elem).payload as *mut crate::array::LinArray;
-            if !pair.is_null() && (*pair).len >= 1 {
-                stringify_int_key_slot((*pair).data.add(0));
-            }
-        }
-    }
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn lin_keys_any(p: *const u8) -> *mut crate::array::LinArray {
     if p.is_null() {
@@ -1538,101 +1582,6 @@ pub unsafe extern "C" fn lin_keys_flat(map: *const LinMap, elem_tag: u8) -> *mut
         return crate::array::lin_flat_array_from_i64_keys(std::ptr::null(), 0, elem_tag);
     }
     crate::array::lin_flat_array_from_i64_keys((*map).order as *const i64, len, elem_tag)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lin_values_any(p: *const u8) -> *mut crate::array::LinArray {
-    if p.is_null() {
-        return crate::array::lin_array_alloc(0);
-    }
-    let tv = &*(p as *const TaggedVal);
-    match tv.tag {
-        TAG_MAP => lin_map_values(tv.payload as *const LinMap),
-        TAG_RECORD => {
-            let sealed = tv.payload as *mut u8;
-            if sealed.is_null() { return crate::array::lin_array_alloc(0); }
-            let named_desc = *((sealed.add(16)) as *const *const u8);
-            if named_desc.is_null() { return crate::array::lin_array_alloc(0); }
-            let field_count = u32::from_le_bytes([
-                *named_desc, *named_desc.add(1), *named_desc.add(2), *named_desc.add(3),
-            ]) as u64;
-            let arr = crate::array::lin_array_alloc(field_count);
-            (*arr).len = field_count;
-            let mut i = 0usize;
-            crate::sealed::record_walk_fields(named_desc, |_name_bytes, offset, nkind, nested| {
-                let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
-                let dst = (*arr).data.add(i) as *mut TaggedVal;
-                if boxed.is_null() {
-                    (*dst).tag = crate::tagged::TAG_NULL;
-                    (*dst).payload = 0;
-                } else {
-                    let tv_box = boxed as *const TaggedVal;
-                    (*dst).tag = (*tv_box).tag;
-                    (*dst).payload = (*tv_box).payload;
-                    // Retain: the box's payload is +1; we copy tag+payload into the array slot
-                    // (which owns a +1 via retain_tagged_payload_pub), then release the box shell.
-                    crate::tagged::retain_tagged_payload_pub(&*tv_box);
-                    crate::tagged::lin_tagged_release(boxed);
-                }
-                i += 1;
-            });
-            arr
-        }
-        _ => crate::array::lin_array_alloc(0),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lin_entries_any(p: *const u8) -> *mut crate::array::LinArray {
-    if p.is_null() {
-        return crate::array::lin_array_alloc(0);
-    }
-    let tv = &*(p as *const TaggedVal);
-    match tv.tag {
-        TAG_MAP => {
-            let arr = lin_map_entries(tv.payload as *const LinMap);
-            stringify_int_entry_keys(arr);
-            arr
-        }
-        TAG_RECORD => {
-            let sealed = tv.payload as *mut u8;
-            if sealed.is_null() { return crate::array::lin_array_alloc(0); }
-            let named_desc = *((sealed.add(16)) as *const *const u8);
-            if named_desc.is_null() { return crate::array::lin_array_alloc(0); }
-            let field_count = u32::from_le_bytes([
-                *named_desc, *named_desc.add(1), *named_desc.add(2), *named_desc.add(3),
-            ]) as u64;
-            let out = crate::array::lin_array_alloc(field_count);
-            (*out).len = field_count;
-            let mut i = 0usize;
-            crate::sealed::record_walk_fields(named_desc, |name_bytes, offset, nkind, nested| {
-                let pair = crate::array::lin_array_alloc(2);
-                (*pair).len = 2;
-                let key_str = crate::string::lin_string_from_bytes(name_bytes.as_ptr(), name_bytes.len() as u32);
-                let k_slot = (*pair).data.add(0) as *mut TaggedVal;
-                (*k_slot).tag = crate::tagged::TAG_STR;
-                (*k_slot).payload = key_str as u64;
-                let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
-                let v_slot = (*pair).data.add(1) as *mut TaggedVal;
-                if boxed.is_null() {
-                    (*v_slot).tag = crate::tagged::TAG_NULL;
-                    (*v_slot).payload = 0;
-                } else {
-                    let tv_box = boxed as *const TaggedVal;
-                    (*v_slot).tag = (*tv_box).tag;
-                    (*v_slot).payload = (*tv_box).payload;
-                    crate::tagged::retain_tagged_payload_pub(&*tv_box);
-                    crate::tagged::lin_tagged_release(boxed);
-                }
-                let dst = (*out).data.add(i) as *mut TaggedVal;
-                (*dst).tag = crate::tagged::TAG_ARRAY;
-                (*dst).payload = pair as u64;
-                i += 1;
-            });
-            out
-        }
-        _ => crate::array::lin_array_alloc(0),
-    }
 }
 
 #[no_mangle]

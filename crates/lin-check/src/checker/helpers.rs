@@ -130,7 +130,8 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         }
         // A generic-keyed map param `{ K: V }` (key a QUANTIFIED type parameter, ≥9001) applied to a
         // fixed record or an `AnyVal` value — the `std/object` `keys`/`values`/`entries` wrappers
-        // over a record (admitted by the tight compat arms, ADR-086). A record's / dynamic object's
+        // over a record (admitted only for those wrappers: `callee_reads_object_as_map` in
+        // call.rs rejects a record into any other generic map param). A record's / dynamic object's
         // keys are strings, so `K = String`; its values reach the generic body BOXED (a record's
         // field types are heterogeneous in general), so `V` binds to the `AnyVal` wildcard — the
         // sound, representation-consistent element type (ADR-090). Without this both stay unbound
@@ -172,6 +173,11 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
 /// `AnyVal` wildcard) — the only TypeVars a function's own `<K, V>` params resolve into.
 pub(crate) fn is_quantified_tv(ty: &Type) -> bool {
     matches!(ty, Type::TypeVar(id) if (9001..u32::MAX).contains(id))
+}
+
+/// True for a `{ K: V }` map type whose key is a quantified generic type parameter.
+pub(crate) fn is_generic_keyed_map(ty: &Type) -> bool {
+    matches!(ty, Type::Map { key, .. } if is_quantified_tv(key))
 }
 
 /// True when TypeVar `id` occurs anywhere inside `ty`, following the bindings already recorded in

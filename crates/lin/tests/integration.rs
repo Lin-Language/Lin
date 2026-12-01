@@ -3271,6 +3271,133 @@ print(toString(five.values()))
 }
 
 #[test]
+fn test_generic_map_key_stays_invariant_outside_overload_selection() {
+    // ADR-090 review regression: a `{ K: V }` map param must NOT admit a map of a DIFFERENT key
+    // type anywhere except via instantiation. Both programs used to type-check and then crash
+    // (segfault / misaligned pointer) reading an int-keyed map as a String-keyed one.
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { for } from "std/iter"
+val takesStr = (m: { String: Int32 }): Null => keys(m).for(k => print("k=${ k }"))
+val gen = <K, V>(m: { K: V }): Null => takesStr(m)
+var u: { UInt8: Int32 } = {}
+u[3] = 1
+gen(u)
+"#);
+    assert!(err.contains("expected { String: Int32 }"), "expected key-type rejection, got: {err}");
+
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { for } from "std/iter"
+val both = <K, V>(a: { K: V }, b: { K: V }): Null => keys(b).for(k => print(k))
+var s: { String: Int32 } = {}
+s["a"] = 1
+var u: { UInt8: Int32 } = {}
+u[3] = 1
+both(s, u)
+"#);
+    assert!(err.contains("Argument") && err.contains("UInt8"), "expected key mismatch, got: {err}");
+
+    // A user generic over `{ K: V }` still works at a matching key type.
+    let out = run(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { for } from "std/iter"
+val both = <K, V>(a: { K: V }, b: { K: V }): Null => keys(b).for(k => print(k + 1))
+var u: { UInt8: Int32 } = {}
+u[3] = 1
+both(u, u)
+"#);
+    assert_eq!(out, vec!["4"]);
+}
+
+#[test]
+fn test_record_into_user_generic_map_param_is_rejected() {
+    // ADR-090 review regression: a record / AnyVal object flows into a generic `{ K: V }` param
+    // ONLY for std/object's read-only keys/values/entries. A user generic could bind `V` from
+    // another argument and read/write the record at the wrong type.
+    let err = run_expect_err(r#"import { print } from "std/io"
+type R = { "a": Int32, "s": String }
+val setIt = <K, V>(m: { K: V }, k: K, v: V): Null => m[k] = v
+val r: R = { "a": 1, "s": "x" }
+setIt(r, "a", 5)
+print(r)
+"#);
+    assert!(err.contains("expected a map"), "expected record-is-not-a-map rejection, got: {err}");
+}
+
+#[test]
+fn test_entries_callback_non_inlinable_over_int_keyed_map() {
+    // ADR-090 review regression: a NON-inlinable callback (a closure returned by a call) sends
+    // `entries(m, f)` through the type-erased generic body, which must dispatch the map lookup on
+    // the runtime key tag (it used to read the UInt8 key box as a String and segfault).
+    let out = run(r#"import { print } from "std/io"
+import { entries } from "std/object"
+import { toString } from "std/string"
+
+var m: { UInt8: Float64 } = {}
+m[3] = 1.5
+m[10] = 2.25
+val mk = (n: Int32): ([UInt8, Float64]) => Null => (p: [UInt8, Float64]) => print("${ toString(p[0] + 1) } ${ toString(p[1] * 2.0) }")
+m.entries(mk(100))
+
+type Point = { "x": Int32, "y": Int32 }
+var pm: { String: Point } = {}
+pm["a"] = { "x": 1, "y": 2 }
+val mkP = (n: Int32): ([String, Point]) => Null => (p: [String, Point]) => print("${ p[0] } ${ toString(p[1]["x"] + p[1]["y"] + n) }")
+pm.entries(mkP(100))
+
+var im: { Int32: String } = {}
+im[-4] = "neg"
+val mkI = (n: Int32): ([Int32, String]) => Null => (p: [Int32, String]) => print("${ toString(p[0] * n) } ${ p[1] }")
+im.entries(mkI(2))
+"#);
+    assert_eq!(out, vec!["4 3.0", "11 4.5", "a 103", "-8 neg"]);
+}
+
+#[test]
+fn test_values_entries_never_take_boxed_fallback_under_spec_budget() {
+    // ADR-090 review regression: with the specialization budget exhausted, a generic falls back to
+    // its type-erased body, whose TAGGED `V[]` result a flat `Float64[]` / `Int32[]` reader would
+    // misread (it read 0). std/object's array-returning wrappers are exempt from the budget.
+    let (_stderr, out) = run_with_spec_budget(r#"import { print } from "std/io"
+import { keys, values, entries, fromEntries } from "std/object"
+import { toString } from "std/string"
+
+var m: { UInt8: Float64 } = {}
+m[3] = 1.5
+m[10] = 2.25
+val v = m.values()
+print(toString(v[0] + 1.0))
+val e = m.entries()
+print(toString(e[1][0] + 1))
+print(toString(m.keys()[0] + 1))
+var s: { String: Int32 } = {}
+s["a"] = 1
+s["b"] = 2
+print(toString(s.values()[1] + 40))
+val back: { UInt8: Float64 } = m.entries().fromEntries()
+print(toString(back[10] ?? 0.0))
+m.entries(([k, x]) => print(toString(k * 2)))
+"#, "0");
+    assert_eq!(out, vec!["2.5", "11", "4", "42", "2.25", "6", "20"]);
+}
+
+#[test]
+fn test_same_named_generic_overloads_get_distinct_specializations() {
+    // ADR-090 review regression: two same-module overloads of one generic, instantiated at the
+    // SAME type args, must mint distinct specialization symbols (they used to collide and codegen
+    // bound one overload's call to the other's body).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val pick = <T>(a: T[]): T => a[0]
+val pick = <T>(a: T[], i: Int32): T => a[i]
+val xs = [10, 20, 30]
+print(toString(pick(xs) + pick(xs, 2)))
+"#);
+    assert_eq!(out, vec!["40"]);
+}
+
+#[test]
 fn test_chained_nested_map_index_resolves_value_type_and_narrows() {
     // ADR-087: a chained index `idx[a][b]` over a nested map `{ String: { K: V } }` resolves to
     // `V | Null` — identical to binding the intermediate — rather than collapsing to a fresh

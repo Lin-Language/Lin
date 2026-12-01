@@ -365,6 +365,17 @@ impl Checker {
     /// stream receiver, and the genuine std/stream stream-specific ops. The actual consumption is
     /// then applied PER ARGUMENT to every definitely-stream argument (mirroring the IR's
     /// `move_streamish_arg`), which handles `concat`'s two stream args automatically.
+    fn callee_reads_object_as_map(&self, func: &Expr) -> bool {
+        // ADR-090: the read-only std/object wrappers that admit a record / `AnyVal` object into
+        // their generic `{ K: V }` param. Keyed on the IMPORT ORIGIN, so a user generic of the same
+        // name is never admitted.
+        let Expr::Ident(name, _) = func else { return false };
+        matches!(
+            self.import_origins.get(name.as_str()),
+            Some((m, e)) if m == "std/object" && matches!(e.as_str(), "keys" | "values" | "entries")
+        )
+    }
+
     fn callee_routes_to_stream_op(&self, local_name: &str) -> bool {
         let Some((module_path, export_name)) = self.import_origins.get(local_name) else {
             return false;
@@ -1082,14 +1093,32 @@ impl Checker {
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
                     }
-                    // A record / `AnyVal` into a generic-keyed `{ K: V }` param binds `K = String,
-                    // V = AnyVal` (`collect_type_subs`, ADR-090) for the RESULT type, but is admitted
-                    // against the UNSUBSTITUTED param (the tight ADR-086 compat arms) — never against
-                    // the concrete `{ String: AnyVal }`, which a record must not implicitly become.
-                    if !self.arg_compatible(&arg_ty, param_ty)
-                        && !(matches!(&params[i], Type::Map { .. })
-                            && self.arg_compatible(&arg_ty, &params[i]))
+                    // A record / `AnyVal` into a generic-keyed `{ K: V }` param (ADR-086/090). It is
+                    // admitted ONLY by std/object's read-only `keys`/`values`/`entries` wrappers,
+                    // whose `K`/`V` occur nowhere else in the params, so the value is read through a
+                    // `String`-keyed copy (`lin_to_map`) with `K = String, V = AnyVal`. A user generic
+                    // could bind `V` from another argument (`<K, V>(m: { K: V }, d: V)`) and read a
+                    // record field at the wrong type, so it is rejected — a record is not a map.
+                    if super::helpers::is_generic_keyed_map(&params[i])
+                        && (matches!(arg_ty, Type::Object { .. }) || arg_ty.is_any_val())
                     {
+                        if self.callee_reads_object_as_map(func) {
+                            continue;
+                        }
+                        return Err(Diagnostic::error(
+                            args[i].span(),
+                            format!(
+                                "Argument {} has type {}, expected a map {}",
+                                i + 1,
+                                arg_ty,
+                                params[i]
+                            ),
+                        )
+                        .with_help(
+                            "a record / AnyVal value is not a map; only std/object's keys/values/entries accept one — annotate a `{ String: T }` map instead".to_string(),
+                        ));
+                    }
+                    if !self.arg_compatible(&arg_ty, param_ty) {
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
                         // `Array(Never)`, the real issue is that the type cannot be inferred —
@@ -1393,8 +1422,23 @@ impl Checker {
                 if n > params.len() || (!partial && n < *required) {
                     return false;
                 }
+                // A generic candidate is applicable when the args fit its params INSTANTIATED from
+                // the arg types (ADR-090): a `{ K: V }` param is invariant in its key, so the raw
+                // `{ ?K: ?V }` never matches a concrete `{ UInt8: Float64 }` — the instantiated
+                // `{ UInt8: Float64 }` does. The raw param is still tried first (unchanged
+                // behaviour for every non-generic / already-matching candidate).
+                let mut subs = std::collections::HashMap::new();
+                for (arg, param) in arg_tys.iter().zip(params.iter()) {
+                    if let Some(at) = arg {
+                        super::helpers::collect_type_subs(param, at, &mut subs);
+                    }
+                }
                 arg_tys.iter().zip(params.iter()).all(|(arg, param)| match arg {
-                    Some(at) => self.arg_compatible(at, param),
+                    Some(at) => {
+                        self.arg_compatible(at, param)
+                            || (matches!(param, Type::Map { .. })
+                                && self.arg_compatible(at, &apply_type_subs(param, &subs)))
+                    }
                     None => matches!(param, Type::Function { .. }),
                 })
             })

@@ -2445,13 +2445,23 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // native-specializing it, so the lowering's ENTRIES INLINE slot-walk
                     // (`lower_entries_inline`, which matches that symbol) still fires — it splices
                     // the callback body into a direct `LinMap` walk with no per-key re-lookup. When
-                    // the inline gate declines (non-inlinable callback) the boxed original is a
-                    // correct fallback: it reads the map through the tag-aware generic path
-                    // (ADR-090).
-                    let object_entries_inline = args.len() == 2
+                    // the inline gate declines (non-inlinable callback) the boxed original runs: it
+                    // reads the map through the runtime-key-tag dispatch (`lin_map_get_tagged_key`)
+                    // and hands the callback a TAGGED `[K, V]` pair — the layout a `FixedArray`
+                    // always has — so it is correct for any key type (ADR-090).
+                    let object_origin = state.generics.get(&gslot).and_then(|g| g.origin.as_deref())
+                        == Some("std/object");
+                    let object_entries_inline = object_origin
+                        && args.len() == 2
                         && g_name(state, gslot) == "entries"
-                        && state.generics.get(&gslot).and_then(|g| g.origin.as_deref()) == Some("std/object")
                         && matches!(args[0].ty(), Type::Map { .. });
+                    // The ARRAY-returning `std/object` introspection wrappers must never take the
+                    // boxed fallback: their boxed body returns a TAGGED `V[]` / `K[]` / map, which a
+                    // flat-scalar or packed-record result type would then misread. Exempt them from
+                    // the specialization budget (each instantiation is a tiny body).
+                    let object_never_boxed = object_origin
+                        && matches!(g_name(state, gslot).as_str(), "keys" | "values" | "entries" | "fromEntries")
+                        && !object_entries_inline;
 
                     if fully_concrete && object_entries_inline {
                         state.boxed_fallback_used.insert(gslot);
@@ -2474,7 +2484,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         let key = instantiation_key(gslot, &subs, &callback_devirt);
                         let known = state.specs.contains_key(&key);
                         let count = *state.per_generic_count.get(&gslot).unwrap_or(&0);
-                        if known || count < state.budget {
+                        if known || count < state.budget || object_never_boxed {
                             let base_name = g_name(state, gslot);
                             let spec_slot = native_spec_slot(state, gslot, &base_name, key, subs.clone(), callback_devirt.clone());
                             repoint_call_native(expr, &params, &ret_type, &body, &subs, spec_slot, call_is_partial_app);
@@ -2547,7 +2557,12 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                                 .map(|(i, t)| format!("p{}_{}", i, mangle_type(t)))
                                 .collect::<Vec<_>>()
                                 .join("_");
-                            let spec_name = format!("{}$L{}", base_name, layout_suffix);
+                            let mut spec_name = format!("{}$L{}", base_name, layout_suffix);
+                            // Same-named OVERLOAD siblings can share a layout suffix (see
+                            // `has_overload_sibling`): disambiguate by the source slot.
+                            if has_overload_sibling(state, fn_slot) {
+                                spec_name = format!("{}__g{}", spec_name, fn_slot);
+                            }
                             let s = state.next_slot;
                             state.next_slot += 1;
                             state.anon_specs.insert(key.clone(), AnonSpecInfo {
@@ -2598,6 +2613,21 @@ fn g_name(state: &MonoState<'_>, gslot: usize) -> String {
     state.generics[&gslot].name.clone()
 }
 
+/// True when the generic / anon-layout function at `slot` has an OVERLOAD SIBLING — another such
+/// function with the same source name AND the same origin module (ADR-074 overloads are
+/// same-module, same-name bindings). Its specialization names must then be disambiguated by slot,
+/// or two overloads specialized at the same types would mint the same symbol. Same-named functions
+/// from DIFFERENT modules are not siblings and keep their plain names.
+fn has_overload_sibling(state: &MonoState<'_>, slot: usize) -> bool {
+    let (name, origin) = match (state.generics.get(&slot), state.anon_fns.get(&slot)) {
+        (Some(g), _) => (&g.name, &g.origin),
+        (None, Some(a)) => (&a.name, &a.origin),
+        _ => return false,
+    };
+    state.generics.iter().any(|(s, g)| *s != slot && &g.name == name && &g.origin == origin)
+        || state.anon_fns.iter().any(|(s, a)| *s != slot && &a.name == name && &a.origin == origin)
+}
+
 /// Mint (or look up) a native specialization for `gslot` at `subs`, returning its slot. New specs
 /// bump the per-generic budget counter and are pushed onto the worklist for materialization.
 fn native_spec_slot(
@@ -2622,8 +2652,7 @@ fn native_spec_slot(
     // OVERLOADED generics share a base name (e.g. std/object's two `entries` overloads, ADR-074)
     // and can be instantiated at the SAME type args (`{ K: V }` → `$UInt8_Float64` for both), so the
     // type-only name would collide and codegen would bind one overload's call to the other's body.
-    // Suffix the generic's slot whenever another generic shares the name.
-    if state.generics.iter().any(|(g, info)| *g != gslot && info.name == base_name) {
+    if has_overload_sibling(state, gslot) {
         name = format!("{}__g{}", name, gslot);
     }
     state.specs.insert(

@@ -350,18 +350,7 @@ pub fn is_compatible_env(
         // either direction (a value is one or the other; ADR-055). A non-`Map` value can only
         // flow into a `Map` target via the TypeVar/Json arms above (and `Json -> Map` is gated as a
         // structured decode in user code).
-        // Keys are invariant (`k1 == k2`), EXCEPT that a non-`AnyVal` inference/generic TypeVar key
-        // on either side unifies with any key — the same bidirectional permissiveness every other
-        // non-MAX TypeVar gets (the arm near the top). Without it an un-instantiated generic
-        // signature `<K, V>(obj: { K: V })` is inapplicable to `{ UInt8: Float64 }` during
-        // OVERLOAD selection (which tests the raw generic params before substitution), so the
-        // overloaded `values`/`entries` wrappers could never be picked (ADR-090).
-        (Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. }) => {
-            let key_ok = k1 == k2
-                || matches!(**k1, Type::TypeVar(n) if n != u32::MAX)
-                || matches!(**k2, Type::TypeVar(n) if n != u32::MAX);
-            key_ok && is_compatible_env(v1, v2, env, lenient_json, depth)
-        }
+        (Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. }) => k1 == k2 && is_compatible_env(v1, v2, env, lenient_json, depth),
 
         _ => false,
     }
