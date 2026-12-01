@@ -22,7 +22,7 @@ import { for, some } from "std/iter"
 
 // `keys`/`values`/`entries` are tag-aware at runtime, so one function serves both a record
 // (`{}`/`{ String: T }`, insertion order) and an index-signature map (hash order). `keys` is generic
-// over the key type `K`: its param `{ K: V } | {}` accepts a record literal, a typed map of ANY key
+// over the key type `K`: its param `{ K: V }` accepts a record literal, a typed map of ANY key
 // type (`{ String: T }`, `{ UInt8: T }`, `{ DateNumber: T }`, …), or a `AnyVal` value — while
 // REJECTING a non-object argument (`keys(1)`, `keys("s")`, `keys([…])` are compile errors).
 //
@@ -42,12 +42,9 @@ export val keys = <K, V>(obj: { K: V }): K[] =>
 // `values`/`entries` are generic over the map's key and value types, like `keys` (ADR-090): a
 // `{ K: V }` map yields `V[]` / `[K, V][]` with both halves in their NATIVE types — a
 // `{ UInt8: Float64 }` map gives `Float64[]` and `[UInt8, Float64][]`, so the results can be used in
-// arithmetic and to re-index the map with no decode step. They are written in Lin (`lin_keys` plus a
-// per-key read and a typed `push`) rather than as a runtime bridge, so every result array is built
-// by ordinary typed code and takes exactly the representation codegen expects for its element type
-// (flat scalar arrays, packed record arrays, tagged tuples). A plain record or an `AnyVal` object
-// binds `K = String` and `V = AnyVal`: a record's field types are heterogeneous in general and its
-// value reaches the generic body boxed, so the sound element type is the dynamic `AnyVal`.
+// arithmetic and to re-index the map with no decode step. A null-valued entry is kept. A plain
+// record or an `AnyVal` object gives `String` keys and `AnyVal` values (a record's field types are
+// heterogeneous in general).
 //
 // Return the values of an object or map.
 // @param obj  a record, an index-signature map, or a `AnyVal` object.
@@ -55,6 +52,10 @@ export val keys = <K, V>(obj: { K: V }): K[] =>
 // @example values({ "a": 1, "b": 2 })   // [1, 2]
 // @example { 3: 1.5, 10: 2.25 }.values()   // [1.5, 2.25] : Float64[]
 export val values = <K, V>(obj: { K: V }): V[] =>
+  // Built in Lin (keys + a per-key read + a typed `push`) rather than a runtime bridge, so after
+  // monomorphization the result array takes exactly the layout codegen expects for `V` (flat
+  // scalars, packed records, tagged slots). `obj[k]` is coerced to `V` (the key is present), which
+  // keeps genuinely null values rather than dropping them as a `!= null` narrowing would.
   var out: V[] = []
   lin_keys(obj).for(k =>
     val v: V = obj[k]

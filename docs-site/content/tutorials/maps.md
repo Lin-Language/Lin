@@ -87,6 +87,32 @@ groups["fruit"].push(1)                    // type-checks: receiver is Int32[]
 
 The assignment `groups["fruit"] = groups["fruit"] ?? []` tells the checker the slot holds a real array, so the immediately following `.push` — which needs a non-null receiver — is allowed without an explicit `if … != null` guard.
 
+## Iterating with native types
+
+`entries()` returns `[K, V][]` pairs in the map's own key and value types, so you can destructure them and do arithmetic without any decoding. Here is a top-N by count:
+
+```lin
+import { print } from "std/io"
+import { entries } from "std/object"
+import { sort } from "std/array"
+import { map, take } from "std/iter"
+
+val counts: { String: Int32 } = {}
+counts["apple"] = 3
+counts["pear"] = 7
+counts["fig"] = 5
+
+val topTwo = counts
+  .entries()
+  .sort(([k1, c1], [k2, c2]) => c2 - c1)
+  .map(([k, _]) => k)
+  .take(2)
+
+print(topTwo)   // ["pear", "fig"]
+```
+
+The callback form `counts.entries(([k, c]) => …)` loops over the pairs directly. `values()` returns `V[]` (here `Int32[]`), and `fromEntries()` turns a pair array back into a map of the same type.
+
 ## Maps, records, and arrays
 
 Lin has three collection shapes, each for a different job:

@@ -507,7 +507,7 @@ key alias from one to the other changes the type. See ADR-055.
   inside an enclosing record (e.g. `{ "headers": { String: String }, … }`) widens the literal given
   in that field position, transitively through intermediate record fields. (A literal with a
   non-string-literal/dynamic key is not widened — it defers to ordinary inference.)
-- `keys(m) : String[]`, `values(m) : T[]`, `entries(m)` are available via `std/object`.
+- `keys(m) : String[]`, `values(m) : T[]`, `entries(m) : [String, T][]` are available via `std/object`. For a map of any key type `{ K: V }` they return `K[]`, `V[]` and `[K, V][]` in the native types (ADR-086, ADR-090).
 - There is no implicit `AnyVal → { String: T }` coercion — convert an `AnyVal` value through
   `fromJson`/narrowing exactly as for any other concrete type (§6.3, §19).
 - An index-signature type cannot be used as the pattern of an `is`/`has` type test in v1 (its
