@@ -12,7 +12,7 @@ import { sort, sortBy, length, push, slice, sum } from "std/array"
 ```
 
 The iterable combinators (map, filter, reduce, for, while, take, drop, find, some, every,
-flatMap, takeWhile, dropWhile, flatten, concat) and the iterator constructors (range, rangeStep,
+flatMap, takeWhile, dropWhile, flatten, concat) and the iterator constructors (range,
 iter, iterOf) live in std/iter, where they dispatch on the receiver type (eager over
 arrays/iterators, lazy over streams). Import those from std/iter, not std/array.
 
@@ -260,6 +260,7 @@ val unique = <T>(arr: T[]): T[]
 
 Return a new array with duplicate elements removed, keeping the first occurrence of each in
 source order. Elements are compared by deep structural value.
+Scalar integer arrays (Int32, Int64, UInt64) use an int-keyed seen set (zero format! allocs).
 - **`arr`** — the source array.
 - **Returns** a new `T[]` of the distinct elements, in first-seen order.
 
@@ -305,13 +306,13 @@ original input order, and it scales to large inputs. Does not mutate `arr`.
 #### `sortBy`
 
 ```lin
-val sortBy = <T>(arr: T[], keyFn: (T) => AnyVal): T[]
+val sortBy = <T, K>(arr: T[], keyFn: (T) => K): T[]
 ```
 
 Stably sort `arr` by a key extracted from each element, comparing keys with Lin's natural
 `<`/`>` ordering. Does not mutate `arr`. (Paired with `searchBy`, which searches such an array.)
 - **`arr`** — the array to sort.
-- **`keyFn`** — maps an element to its (comparable `AnyVal`) sort key; must accept the element type `T`.
+- **`keyFn`** — maps an element to its (comparable) sort key `K`; must accept the element type `T`.
 - **Returns** a new `T[]` sorted ascending by key, ties in original order.
 
 **Example:**
@@ -384,7 +385,7 @@ Binary search a sorted array for `target`. O(log n). Precondition: `arr` is sort
 #### `searchBy`
 
 ```lin
-val searchBy = <T>(arr: T[], key: AnyVal, f: (T) => AnyVal): { "found": Boolean, "index": Int32 }
+val searchBy = <T, K>(arr: T[], key: K, f: (T) => K): { "found": Boolean, "index": Int32 }
 ```
 
 Key-extractor variant of `binarySearch`, mirroring `sortBy`: search an array sorted by `f`'s key
@@ -581,11 +582,11 @@ Index of the last element for which `f` returns `true`.
 #### `dedupBy`
 
 ```lin
-val dedupBy = <T>(arr: T[], f: (T) => AnyVal): T[][]
+val dedupBy = <T, K>(arr: T[], f: (T) => K): T[][]
 ```
 
 Group consecutive elements with the same key into sub-arrays (maximal runs of adjacent
 equal-keyed elements, in order). The positional analogue of `groupBy` (which is global and hashed).
 - **`arr`** — the array to scan.
-- **`f`** — maps each element to its (comparable `AnyVal`) run key.
+- **`f`** — maps each element to its (comparable) run key `K`.
 - **Returns** a `T[][]` of the consecutive runs (`[]` for an empty input).
