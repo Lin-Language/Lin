@@ -24789,12 +24789,19 @@ fn test_map_literal_spread_value_types_are_sound() {
     // A spread of a UNION of records contributes every member's field types to V (it used to
     // contribute none, so `m["n"]` — a String — was read back as an Int32).
     let err = run_expect_err(r#"val c = true
-val p = if c then { "kind": "a", "n": "str" } else { "kind": "b", "z": false }
 val k = "x"
-val m = { ...p, [k]: 1 }
+val m = { ...(if c then { "kind": "a", "n": "str" } else { "kind": "b", "z": false }), [k]: 1 }
 val v: Int32 = m["n"] ?? 0
 "#);
     assert!(err.contains("not assignable to `Int32`"), "got: {err}");
+    // Through a variable the (anonymous) record union is open: V is AnyVal, never a wrong Int32.
+    let err = run_expect_err(r#"val c = true
+val p = if c then { "kind": "a", "n": "str" } else { "kind": "b", "z": false }
+val k = "x"
+val m = { ...p, [k]: 1 }
+val s: Boolean = m
+"#);
+    assert!(err.contains("{ String: AnyVal }"), "got: {err}");
     let output = run(r#"import { print } from "std/io"
 val c = true
 val p = if c then { "kind": "a", "n": "str" } else { "kind": "b", "z": false }
@@ -24943,7 +24950,8 @@ fn test_record_spreads_under_expected_string_map() {
 val k = "b"
 val s: { String: Int32 } = { ...{ "a": 1 }, [k]: 2 }
 print(s)
-val rec = { "a": 1, "c": 3 }
+type AC = { "a": Int32, "c": Int32 }
+val rec: AC = { "a": 1, "c": 3 }
 val s2: { String: Int32 } = { ...rec, [k]: 2 }
 print(s2["c"] ?? 0)
 type P = { "x": Int32, "y": Int32 }
@@ -24961,7 +24969,8 @@ print(m)
         r#"{"3": "x"}"#,
     ]);
     // A record whose fields don't fit V is still rejected.
-    let err = run_expect_err(r#"val rec = { "a": "str" }
+    let err = run_expect_err(r#"type A = { "a": String }
+val rec: A = { "a": "str" }
 val k = "b"
 val s: { String: Int32 } = { ...rec, [k]: 2 }
 "#);
@@ -24975,13 +24984,13 @@ fn test_map_spread_values_are_never_silently_widened() {
     // (`-1` as Int32 read as Int64 was 4294967295; fractional/negative floats were garbage).
     for (src, needle) in [
         // annotated: record field Int32 into Int64
-        ("val rec = { \"a\": -1 }\nval k = \"b\"\nval s: { String: Int64 } = { ...rec, [k]: 2 }\n", "not exactly `Int64`"),
+        ("type A = { \"a\": Int32 }\nval rec: A = { \"a\": -1 }\nval k = \"b\"\nval s: { String: Int64 } = { ...rec, [k]: 2 }\n", "not exactly `Int64`"),
         // annotated: map Int32 into Int64
         ("val m: { String: Int32 } = { \"a\": -1 }\nval s: { String: Int64 } = { ...m, \"b\": 2 }\n", "not exactly `Int64`"),
         // annotated: Int32 into Float64
         ("val m: { String: Int32 } = { \"a\": -3 }\nval s: { String: Float64 } = { ...m, \"b\": -0.5 }\n", "not exactly `Float64`"),
         // unannotated: the join of the values widens past the spread's value type
-        ("val rec = { \"a\": -1 }\nval k = \"b\"\nval i: Int64 = 5\nval s = { ...rec, [k]: i }\n", "copied without conversion"),
+        ("type A = { \"a\": Int32 }\nval rec: A = { \"a\": -1 }\nval k = \"b\"\nval i: Int64 = 5\nval s = { ...rec, [k]: i }\n", "copied without conversion"),
         ("val m: { String: Int32 } = { \"a\": -1 }\nval s = { ...m, \"b\": -2.5 }\n", "copied without conversion"),
     ] {
         let err = run_expect_err(src);
@@ -24989,7 +24998,8 @@ fn test_map_spread_values_are_never_silently_widened() {
     }
     // Exact representations still work, with negative and fractional values intact.
     let output = run(r#"import { print } from "std/io"
-val rec = { "a": -1, "c": -7 }
+type AC = { "a": Int32, "c": Int32 }
+val rec: AC = { "a": -1, "c": -7 }
 val k = "b"
 val s: { String: Int32 } = { ...rec, [k]: 2 }
 print(s)
@@ -25057,6 +25067,53 @@ val m = { [w]: 1 }
 m.entries(([k, v]) => print("${k}=${v}"))
 "#);
     assert_eq!(output, vec!["18446744073709551615=1"]);
+}
+
+#[test]
+fn test_anonymous_record_spread_is_open() {
+    // An anonymous (unsealed) record type may carry extra runtime fields via width subtyping,
+    // and a spread copies them verbatim: it fits only `{ String: AnyVal }` (annotated) / makes V
+    // AnyVal (inferred) — the extra String field was read back as an Int32.
+    let err = run_expect_err(r#"val f = (r: { "a": Int32 }) =>
+  val m: { String: Int32 } = { ...r, "b": 1 }
+  m
+"#);
+    assert!(err.contains("anonymous record type can carry extra fields"), "got: {err}");
+    let output = run(r#"import { print } from "std/io"
+val f = (r: { "a": Int32 }, k: String) => { ...r, [k]: 1 }
+val m = f({ "a": 1, "s": "hello" }, "b")
+print(m)
+print(m["s"])
+"#);
+    assert_eq!(output, vec![r#"{"a": 1, "s": "hello", "b": 1}"#, "hello"]);
+    // Named (sealed) records, object literals and map accumulators keep working.
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type P = { "x": Int32, "y": Int32 }
+val p: P = { "x": 1, "y": -2 }
+val k = "b"
+val sp: { String: Int32 } = { ...p, [k]: 9 }
+print(sp)
+val lit: { String: Int32 } = { ...{ "a": -1 }, [k]: 2 }
+print(lit)
+val nums: Int32[] = [1, 2, 2]
+val freq = nums.reduce({}, (acc: { Int32: Int32 }, id) => { ...acc, [id]: (acc[id] ?? 0) + 1 })
+print(freq)
+"#);
+    assert_eq!(output, vec![r#"{"x": 1, "y": -2, "b": 9}"#, r#"{"a": -1, "b": 2}"#, r#"{"1": 1, "2": 2}"#]);
+}
+
+#[test]
+fn test_string_keyed_literal_against_map_or_anyval_union() {
+    // The map-variant route applies only when the union's other variants are Null/Never; with an
+    // `AnyVal` variant the literal is left to inference + compat (it is a valid AnyVal).
+    let output = run(r#"import { print } from "std/io"
+val x: { String: Int32 } | AnyVal = { "a": "s" }
+print(x)
+val y: { String: Int32 } | Null = { "a": 1 }
+print(y)
+"#);
+    assert_eq!(output, vec![r#"{"a": "s"}"#, r#"{"a": 1}"#]);
 }
 
 #[test]

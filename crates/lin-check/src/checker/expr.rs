@@ -2642,10 +2642,11 @@ impl Checker {
                     // Unique match: direct against that variant. Ambiguous (multiple candidates
                     // that both accept this literal) or none: defer to plain inference.
                     if resolved_variants.is_empty() {
-                        // No record variant at all (e.g. `{ String: V } | Null`): a string-keyed
-                        // literal can only be the union's map, so direct it there (its values are
-                        // then checked against — and stored as — `V`).
-                        let map_variants: Vec<Type> = variants
+                        // The union is only a map plus `Null`/`Never` (e.g. `{ String: V } | Null`):
+                        // a string-keyed literal can only be the map, so direct it there (its values
+                        // are then checked against — and stored as — `V`). Any other variant (e.g.
+                        // `AnyVal`) may accept the literal as-is, so leave those to inference.
+                        let mut map_variants: Vec<Type> = variants
                             .iter()
                             .filter_map(|v| {
                                 let resolved = match v {
@@ -2658,8 +2659,15 @@ impl Checker {
                                 matches!(resolved, Type::Map { .. }).then_some(resolved)
                             })
                             .collect();
-                        if map_variants.len() == 1 {
-                            return self.check_object_against(fields, &map_variants[0], span);
+                        let others_null = variants.iter().all(|v| match v {
+                            Type::Null | Type::Never | Type::Map { .. } => true,
+                            Type::Named(n) => self.env.lookup_type(n)
+                                .filter(|d| d.params.is_empty())
+                                .is_some_and(|d| matches!(d.body, Type::Map { .. })),
+                            _ => false,
+                        });
+                        if map_variants.len() == 1 && others_null {
+                            return self.check_object_against(fields, &map_variants.remove(0), span);
                         }
                     }
                     if structural_candidates.len() == 1 {
@@ -3407,7 +3415,7 @@ impl Checker {
                 MapLitEntry::Computed(k, v, s) => { keys.push((k.ty(), *s, false)); val_types.push(v.ty()); }
                 MapLitEntry::Spread(src, s) => {
                     let mut vs = Vec::new();
-                    self.map_spread_contribution(&spread_source_ty(src), *s, &mut keys, &mut vs, 0)?;
+                    self.map_spread_contribution(&spread_source_ty(src), *s, &mut keys, &mut vs, is_exact_record_source(src), 0)?;
                     spread_vals.extend(vs.iter().map(|t| (t.clone(), *s)));
                     val_types.extend(vs);
                 }
@@ -3481,7 +3489,8 @@ impl Checker {
             }
         };
         let ty = spread_source_ty(&typed);
-        match self.map_spread_source_problem(&ty, key_ty, val_ty, 0) {
+        let exact = is_exact_record_source(&typed);
+        match self.map_spread_source_problem(&ty, key_ty, val_ty, exact, 0) {
             None => Ok(typed),
             Some(why) => Err(Diagnostic::error(
                 expr.span(),
@@ -3495,11 +3504,17 @@ impl Checker {
     /// representation; for String keys, a non-empty record whose fields all do; a union whose
     /// members all fit. A source whose runtime value types are unknown — an open `{}` record, a
     /// generic `T`, a dynamic `AnyVal` — fits only a `{ String: AnyVal }` map.
-    fn map_spread_source_problem(&self, ty: &Type, key_ty: &Type, val_ty: &Type, depth: u32) -> Option<String> {
+    ///
+    /// `exact`: the source expression is a record LITERAL (or an `if`/`else` of them), whose
+    /// runtime fields are exactly its declared ones. Otherwise an UNSEALED (anonymous) record type
+    /// is OPEN — structural width subtyping lets the value carry extra fields of other types,
+    /// which a verbatim merge would copy — so it fits only `{ String: AnyVal }`. A sealed (named)
+    /// record holds exactly its declared fields.
+    fn map_spread_source_problem(&self, ty: &Type, key_ty: &Type, val_ty: &Type, exact: bool, depth: u32) -> Option<String> {
         let dynamic_ok = val_ty.is_any_val() && matches!(key_ty, Type::Str);
         match ty {
             Type::Null | Type::Never => None,
-            Type::Union(vs) => vs.iter().find_map(|v| self.map_spread_source_problem(v, key_ty, val_ty, depth)),
+            Type::Union(vs) => vs.iter().find_map(|v| self.map_spread_source_problem(v, key_ty, val_ty, exact, depth)),
             Type::Map { key, value, .. } => {
                 if key.as_ref() != key_ty {
                     Some(format!("its key type `{key}` is not `{key_ty}`"))
@@ -3512,12 +3527,17 @@ impl Checker {
                     None
                 }
             }
-            Type::Object { fields, .. } => {
+            Type::Object { fields, sealed, .. } => {
                 if !matches!(key_ty, Type::Str) {
                     Some("a record has String keys".to_string())
                 } else if fields.is_empty() {
                     if dynamic_ok { None } else {
                         Some("an open record type can hold fields of any type at runtime".to_string())
+                    }
+                } else if !(*sealed || exact) {
+                    if dynamic_ok { None } else {
+                        Some("an anonymous record type can carry extra fields of other types at runtime \
+                              (spread a named record type, a map, or an object literal instead)".to_string())
                     }
                 } else {
                     fields.iter().find_map(|(k, f)| (!spread_value_fits(f, val_ty)).then(|| format!(
@@ -3529,7 +3549,7 @@ impl Checker {
             Type::Named(n) if depth < 8 => match self.env.lookup_type(n).filter(|d| d.params.is_empty()) {
                 Some(d) if !matches!(&d.body, Type::Named(b) if b == n) => {
                     let body = d.body.clone();
-                    self.map_spread_source_problem(&body, key_ty, val_ty, depth + 1)
+                    self.map_spread_source_problem(&body, key_ty, val_ty, exact, depth + 1)
                 }
                 _ => if dynamic_ok { None } else { Some("its value types are not known statically".to_string()) },
             },
@@ -3562,19 +3582,21 @@ impl Checker {
         span: Span,
         keys: &mut Vec<(Type, Span, bool)>,
         vals: &mut Vec<Type>,
+        exact: bool,
         depth: u32,
     ) -> Result<(), Diagnostic> {
         match ty {
             Type::Null => {}
             Type::Map { key, value, .. } => { keys.push(((**key).clone(), span, true)); vals.push((**value).clone()); }
-            Type::Object { fields, .. } => {
+            Type::Object { fields, sealed, .. } => {
                 // An EMPTY record type `{}` (e.g. an unannotated `reduce` accumulator seeded with
                 // `{}`) says nothing about its runtime keys: pass it through as-is so the key
                 // inference can ask for an annotation if the other keys are integers.
                 keys.push((if fields.is_empty() { ty.clone() } else { Type::Str }, span, true));
-                if fields.is_empty() {
-                    // An empty record type is OPEN: at runtime it may hold fields of any type, so
-                    // its values are only soundly readable dynamically.
+                if fields.is_empty() || !(*sealed || exact) {
+                    // An empty or ANONYMOUS (unsealed, non-literal) record type is OPEN: width
+                    // subtyping lets the value carry extra fields of any type at runtime, so its
+                    // values are only soundly readable dynamically.
                     vals.push(Type::TypeVar(u32::MAX));
                 } else {
                     // Each field type on its own (not pre-joined: a join would widen `Int32` and
@@ -3584,14 +3606,14 @@ impl Checker {
             }
             Type::Union(vs) => {
                 for v in vs {
-                    self.map_spread_contribution(v, span, keys, vals, depth)?;
+                    self.map_spread_contribution(v, span, keys, vals, exact, depth)?;
                 }
             }
             Type::Named(n) if depth < 8 => {
                 let body = self.env.lookup_type(n).filter(|d| d.params.is_empty()).map(|d| d.body.clone());
                 match body {
                     Some(b) if !matches!(&b, Type::Named(bn) if bn == n) => {
-                        self.map_spread_contribution(&b, span, keys, vals, depth + 1)?;
+                        self.map_spread_contribution(&b, span, keys, vals, exact, depth + 1)?;
                     }
                     _ => { keys.push((Type::Str, span, true)); vals.push(Type::TypeVar(u32::MAX)); }
                 }
@@ -3615,6 +3637,19 @@ fn spread_source_ty(t: &TypedExpr) -> Type {
     match t {
         TypedExpr::Coerce { from, .. } => from.clone(),
         other => other.ty(),
+    }
+}
+
+/// True when a spread SOURCE expression's runtime fields are exactly its static record type's
+/// declared fields: a record literal without spreads (or `null`, or an `if`/`else` of such).
+/// Any other record-typed source may carry extra fields via structural width subtyping.
+fn is_exact_record_source(t: &TypedExpr) -> bool {
+    match t {
+        TypedExpr::MakeObject { spreads, .. } => spreads.is_empty(),
+        TypedExpr::NullLit(..) => true,
+        TypedExpr::Coerce { expr, .. } => is_exact_record_source(expr),
+        TypedExpr::If { then_br, else_br, .. } => is_exact_record_source(then_br) && is_exact_record_source(else_br),
+        _ => false,
     }
 }
 

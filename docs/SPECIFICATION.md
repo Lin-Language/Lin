@@ -364,7 +364,9 @@ val freq = nums.reduce(empty, (acc, x) => { ...acc, [x]: (acc[x] ?? 0) + 1 })
   `K` and each value against `V`; each spread must fit `{ K: V }` — a map with key type `K`,
   `Null`, or (for String keys) a non-empty record — whose values have EXACTLY type `V` (spread
   entries are copied without conversion, so `Int32` values do not fit an `Int64` map; a source
-  with statically unknown value types — `{}`, a generic `T`, `AnyVal` — fits only
+  with statically unknown value types — `{}`, a generic `T`, `AnyVal`, or a value of an anonymous
+  record type (width subtyping may give it extra fields; named records and object literals are
+  exact) — fits only
   `{ String: AnyVal }`). The same exactness applies to inferred maps: a spread whose values are
   narrower than the join `V` is an error. Otherwise `K` is inferred from
   the keys and spread sources: all `String`-typed (string keys, record or `AnyVal` spreads,

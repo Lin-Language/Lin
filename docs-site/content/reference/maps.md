@@ -131,7 +131,9 @@ an error — annotate it.
 **Value type.** `V` is the join of every value: the explicit and computed
 values, a spread map's `V`, and the field types of a spread record (or of every
 record in a spread union). A spread whose fields are not statically known — an
-`AnyVal` object, an open `{}` record or a generic `T` — makes `V` `AnyVal`.
+`AnyVal` object, an open `{}` record, a generic `T`, or a value of an anonymous
+record type (which may carry extra fields at runtime) — makes `V` `AnyVal`. A
+named record type or an object literal has exactly its declared fields.
 
 A spread's entries are copied as they are, without converting any value. So
 every spread value must already have **exactly** the type `V`. An `Int32` map or
