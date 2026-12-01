@@ -127,22 +127,17 @@ impl Checker {
                     _ => None,
                 };
 
+                let fn_ann = expected.as_ref().and_then(|e| self.fn_literal_annotation(value, e));
                 let mut typed_value = match (value, binding_name) {
-                    // A function literal bound under a FUNCTION-TYPE annotation that leaves some of
-                    // its params (or its return) unannotated — `val f: (UInt8) => Int32 = (x) => x`.
-                    // Check it bidirectionally against the annotation (as at any other expected-type
-                    // site) so the unannotated params take the declared types and a narrower numeric
-                    // body is widened to the declared return. Inferring it unguided left the params
-                    // as free vars (a boxed closure ABI) while every call site used the annotation's
-                    // unboxed signature — a codegen panic / invalid LLVM.
-                    (Expr::Function { type_params, params, return_type, body, span, .. }, Some(name))
-                        if type_params.is_empty()
-                            && (params.iter().any(|p| p.type_ann.is_none()) || return_type.is_none())
-                            && matches!(&expected, Some(Type::Function { params: ep, .. }) if ep.len() == params.len()) =>
-                    {
-                        let Some(Type::Function { params: ep, ret: er, .. }) = &expected else { unreachable!() };
-                        let (ep, er) = (ep.clone(), (**er).clone());
-                        self.infer_function_with_hints(type_params, params, return_type, body, *span, Some(name), &ep, &er)?
+                    // A non-generic function literal bound under a CONCRETE function-type annotation
+                    // (`val f: (UInt8) => Int32 = (x) => x`): checked against the annotation — params
+                    // take its types, arity/return are enforced, and a literal whose own annotations
+                    // differ is coerced through an adapter — so the emitted function has exactly the
+                    // annotated signature every caller uses (ADR-091). Opaque `Function` / generic
+                    // annotations keep the unguided path below.
+                    (Expr::Function { .. }, Some(name)) if fn_ann.is_some() => {
+                        let (ap, ar) = fn_ann.clone().unwrap();
+                        self.check_fn_literal_against_annotation(value, &ap, &ar, Some(name))?
                     }
                     (Expr::Function { type_params, params, return_type, body, span, .. }, Some(name)) => {
                         self.infer_function(type_params, params, return_type, body, *span, Some(name))?
@@ -175,61 +170,10 @@ impl Checker {
                     }
                 }
 
-                // A FUNCTION LITERAL bound under an annotation: the literal is compiled with ITS OWN
-                // signature (params/return as checked above), and every caller must agree with it.
-                // So (1) reject a literal that is not assignable to the annotation — previously it
-                // was never compared, and a mismatched arity/return panicked codegen — and (2) bind
-                // the slot at the literal's own (compatible, possibly narrower-return / wider-param)
-                // type rather than the annotation's. Callers then widen at the use site through the
-                // ordinary numeric-widening rules (ADR-091), instead of reading a `UInt8` return as
-                // an `Int32` (`val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x` printed -56).
-                // Generic literals keep the annotation (their signature is quantified).
-                let literal_fn_ty = match (&typed_value, value, &expected) {
-                    (TypedExpr::Function { .. }, Expr::Function { type_params, params: lit_params, .. }, Some(exp))
-                        if type_params.is_empty() && matches!(exp, Type::Function { .. }) =>
-                    {
-                        // Arity must match exactly at an annotated binding: a shorter literal is
-                        // structurally assignable (the callback rule), but callers of THIS binding
-                        // read the annotation and would pass arguments the literal never declared.
-                        if let Type::Function { params: ep, .. } = exp {
-                            if ep.len() != lit_params.len() {
-                                return Err(Diagnostic::error(
-                                    value.span(),
-                                    format!(
-                                        "function literal takes {} parameter(s), but the annotation {} declares {}",
-                                        lit_params.len(), exp, ep.len()
-                                    ),
-                                ));
-                            }
-                        }
-                        let actual = typed_value.ty();
-                        // A `Null`/`Never` annotated return marks a side-effect function whose
-                        // result callers discard, so only the params are compared then (the
-                        // literal's own return is kept on the binding — callers stay consistent).
-                        let compared = match (&actual, exp) {
-                            (
-                                Type::Function { params, required, lset, .. },
-                                Type::Function { ret: exp_ret, .. },
-                            ) if matches!(**exp_ret, Type::Null | Type::Never) => Type::Function {
-                                params: params.clone(),
-                                ret: exp_ret.clone(),
-                                required: *required,
-                                lset: lset.clone(),
-                            },
-                            _ => actual.clone(),
-                        };
-                        if !self.types_compatible(&compared, exp) {
-                            let mut msg = format!("Expected type {}, got {}", exp, actual);
-                            if let Some(breakdown) = self.explain_mismatch(&actual, exp) {
-                                msg.push_str(&breakdown);
-                            }
-                            return Err(Diagnostic::error(value.span(), msg));
-                        }
-                        Some(actual)
-                    }
-                    _ => None,
-                };
-                let ty = literal_fn_ty.or(expected).unwrap_or_else(|| typed_value.ty());
+                // The binding is typed by its ANNOTATION (when present). An annotation-checked
+                // function literal was emitted at exactly that signature (adapter included), so
+                // callers and the emitted function agree (ADR-091).
+                let ty = expected.unwrap_or_else(|| typed_value.ty());
 
                 // Object/array destructuring: bind each field/element to its own slot
                 // by emitting a Destructure statement that codegen handles properly.
@@ -377,7 +321,12 @@ impl Checker {
                         if let Some(h) = help { d.with_help(h) } else { d }
                     })?;
 
-                let typed_value = if let Some(ref expected_ty) = expected {
+                let fn_ann = expected.as_ref().and_then(|e| self.fn_literal_annotation(value, e));
+                let typed_value = if let Some((ap, ar)) = fn_ann {
+                    // Same annotation contract as a `val` function literal (ADR-091). No binding
+                    // name is passed: a `var` is reassignable, so it is not a direct-call target.
+                    self.check_fn_literal_against_annotation(value, &ap, &ar, None)?
+                } else if let Some(ref expected_ty) = expected {
                     self.check_expr(value, expected_ty)?
                 } else {
                     // Evidence-free empty `[]`/`{}` with no annotation: require an annotation

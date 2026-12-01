@@ -1154,22 +1154,25 @@ impl Checker {
             && !expected_ret.contains_type_var()
             && !matches!(expected_ret, Type::Null | Type::Never)
             && !body_ty.contains_type_var()
-            && !self.types_compatible(&body_ty, expected_ret)
         {
-            // The expected function type fixes a CONCRETE return and the body cannot flow into it
-            // (`val h: (Int32) => Int8 = (x) => x`, `(x) => "s"` against `Int32`). Report it like a
-            // declared-return mismatch; recording `body_ty` silently produced a closure whose
-            // return disagreed with every caller (a value outside `Int8`, or a codegen panic).
-            // A `Null`/`Never` expected return is a side-effect callback whose result is
-            // discarded, so any body is accepted there.
-            let mut msg = format!(
-                "Function body has type {}, declared return type is {}",
-                body_ty, expected_ret
-            );
-            if let Some(breakdown) = self.explain_mismatch(&body_ty, expected_ret) {
-                msg.push_str(&breakdown);
+            // ANNOTATED BINDING (`val f: (A) => R = (x) => …`, the only caller passing `fn_name`):
+            // the binding is typed by the annotation, so the emitted function must return exactly
+            // `R`. A body that cannot flow into `R` (`val h: (Int32) => Int8 = (x) => x`) is an
+            // error — recording `body_ty` produced a closure whose return disagreed with every
+            // caller (an `Int8` returning 1000, or a codegen panic for a `String` body). A
+            // compatible body records `R` and lowering coerces it on the return path. (A
+            // `Null`/`Never` expected return is a side-effect function: any body is accepted.)
+            if !self.types_compatible(&body_ty, expected_ret) {
+                let mut msg = format!(
+                    "Function body has type {}, but the annotation expects return type {}",
+                    body_ty, expected_ret
+                );
+                if let Some(breakdown) = self.explain_mismatch(&body_ty, expected_ret) {
+                    msg.push_str(&breakdown);
+                }
+                return Err(Diagnostic::error(body.span(), msg));
             }
-            return Err(Diagnostic::error(span, msg));
+            expected_ret.clone()
         } else {
             body_ty
         };
@@ -1184,6 +1187,147 @@ impl Checker {
             span,
             lambda_id,
         })
+    }
+
+    /// The function-type annotation that governs a non-generic function literal bound by `val`
+    /// / `var` (ADR-091): the annotation expanded through named aliases, as `(params, ret)`, or
+    /// `None` when the literal is generic, the annotation is not a function type, or it mentions
+    /// a type variable (the opaque `Function` = `(AnyVal) => AnyVal`, or a generic signature) —
+    /// those keep the ordinary unguided inference and compatibility rules.
+    pub(crate) fn fn_literal_annotation(&self, value: &Expr, expected: &Type) -> Option<(Vec<Type>, Type)> {
+        let Expr::Function { type_params, .. } = value else { return None };
+        if !type_params.is_empty() {
+            return None;
+        }
+        let expanded = match expected {
+            Type::Named(_) => self.resolve_named_body(expected)?,
+            other => other.clone(),
+        };
+        match expanded {
+            Type::Function { ref params, ref ret, .. } if !expanded.contains_type_var() => {
+                Some((params.clone(), (**ret).clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Check a non-generic function literal bound under a CONCRETE function-type annotation
+    /// (`val`/`var`; see `fn_literal_annotation`). The binding is typed by the ANNOTATION, so the
+    /// emitted function must have exactly the annotation's signature (ADR-091):
+    ///
+    /// - Arity: `required <= annotated params <= literal params` — trailing literal params beyond
+    ///   the annotation must have defaults (filled in here, since callers never pass them).
+    /// - When the literal's own param annotations / declared return match the annotation (or are
+    ///   omitted), it is checked directly against it (`infer_function_with_hints`).
+    /// - Otherwise it is DESUGARED into an adapter whose params take the annotation's types and
+    ///   whose body rebinds each original param (`val x: L = __adapt_0` — an implicit widening, or
+    ///   a narrowing error), binds defaulted extras, and checks the original body at the literal's
+    ///   declared return (`val __adapt_ret: Lr = body`) before the result widens to the annotated
+    ///   return (or is discarded for a `Null` annotation). Callers keep the annotation's
+    ///   signature; the literal's narrower/wider types are coerced at this one boundary.
+    pub(crate) fn check_fn_literal_against_annotation(
+        &mut self,
+        value: &Expr,
+        ann_params: &[Type],
+        ann_ret: &Type,
+        fn_name: Option<&str>,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let Expr::Function { type_params, params, return_type, body, span, full_span } = value else {
+            unreachable!("check_fn_literal_against_annotation: not a function literal")
+        };
+        let ann_ty = Type::Function {
+            params: ann_params.to_vec(),
+            ret: Box::new(ann_ret.clone()),
+            required: ann_params.len(),
+            lset: crate::types::LambdaSet::Top,
+        };
+        let required = params.iter().filter(|p| p.default.is_none()).count();
+        if !(required <= ann_params.len() && ann_params.len() <= params.len()) {
+            return Err(Diagnostic::error(
+                *span,
+                format!(
+                    "function literal takes {} parameter(s){}, but the annotation {} declares {}",
+                    params.len(),
+                    if required != params.len() { format!(" ({} required)", required) } else { String::new() },
+                    ann_ty,
+                    ann_params.len()
+                ),
+            ));
+        }
+        let resolves_to = |c: &Checker, t: &lin_parse::ast::TypeExpr, want: &Type| -> bool {
+            matches!(crate::resolve::resolve_type_spanned(t, &c.env), Ok(ref r) if r == want)
+        };
+        let params_differ = params
+            .iter()
+            .zip(ann_params)
+            .any(|(p, a)| p.type_ann.as_ref().is_some_and(|t| !resolves_to(self, t, a)));
+        let ret_differs = return_type.as_ref().is_some_and(|t| !resolves_to(self, t, ann_ret));
+        if !params_differ && !ret_differs && params.len() == ann_params.len() {
+            let typed = self.infer_function_with_hints(type_params, params, return_type, body, *span, fn_name, ann_params, ann_ret)?;
+            return self.pin_annotated_return(typed, body, ann_ret);
+        }
+
+        // Build the adapter literal (see the doc comment).
+        let sp = *span;
+        let mut stmts: Vec<lin_parse::ast::Stmt> = Vec::new();
+        let mut adapter_params: Vec<Param> = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let value = if i < ann_params.len() {
+                let name = format!("__adapt_{}", i);
+                adapter_params.push(Param { pattern: Pattern::Ident(name.clone(), sp), type_ann: None, default: None });
+                Expr::Ident(name, sp)
+            } else {
+                // `required <= ann` guarantees every extra param has a default.
+                (**p.default.as_ref().expect("extra param has a default")).clone()
+            };
+            stmts.push(lin_parse::ast::Stmt::Val {
+                pattern: p.pattern.clone(),
+                type_ann: p.type_ann.clone(),
+                value,
+                exported: false,
+                span: sp,
+            });
+        }
+        let discard = matches!(ann_ret, Type::Null | Type::Never);
+        let tail = if ret_differs || (discard && return_type.is_some()) {
+            stmts.push(lin_parse::ast::Stmt::Val {
+                pattern: Pattern::Ident("__adapt_ret".to_string(), sp),
+                type_ann: return_type.clone(),
+                value: (**body).clone(),
+                exported: false,
+                span: sp,
+            });
+            if discard { Expr::NullLit(sp) } else { Expr::Ident("__adapt_ret".to_string(), sp) }
+        } else {
+            (**body).clone()
+        };
+        let adapter_body = Expr::Block(stmts, Box::new(tail), sp, *full_span);
+        let typed = self.infer_function_with_hints(&[], &adapter_params, &None, &adapter_body, sp, fn_name, ann_params, ann_ret)?;
+        self.pin_annotated_return(typed, body, ann_ret)
+    }
+
+    /// Make an annotation-checked literal return EXACTLY the annotation's (concrete, non-`Null`)
+    /// return: a compatible narrower return is recorded as the annotation's (lowering coerces it);
+    /// an incompatible one is an error at the body. `infer_function_with_hints` does this itself
+    /// for a `val` (it knows the binding name); a `var` binding relies on this pass.
+    fn pin_annotated_return(&self, typed: TypedExpr, body: &Expr, ann_ret: &Type) -> Result<TypedExpr, Diagnostic> {
+        let TypedExpr::Function { name, params, body: tbody, ret_type, captures, span, lambda_id } = typed else {
+            return Ok(typed);
+        };
+        let ret_type = if ret_type == *ann_ret
+            || matches!(ann_ret, Type::Null | Type::Never)
+            || ret_type.contains_type_var()
+        {
+            ret_type
+        } else if self.types_compatible(&ret_type, ann_ret) {
+            ann_ret.clone()
+        } else {
+            return Err(Diagnostic::error(
+                body.span(),
+                format!("Function body has type {}, but the annotation expects return type {}", ret_type, ann_ret),
+            ));
+        };
+        Ok(TypedExpr::Function { name, params, body: tbody, ret_type, captures, span, lambda_id })
     }
 }
 

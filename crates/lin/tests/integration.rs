@@ -26293,9 +26293,10 @@ print(fw(h))
 
 #[test]
 fn test_fully_annotated_fn_val_narrower_return_widens_at_use() {
-    // A fully-annotated literal whose declared return (`UInt8`) is narrower than the binding's
-    // annotation (`Int32`) is bound at its OWN signature; callers widen the result. It printed
-    // -56 (the i8 read as an i32). Likewise a literal with a WIDER param than the annotation.
+    // A fully-annotated literal whose own types differ from the binding's annotation is adapted
+    // to the ANNOTATION's signature (ADR-091): the binding keeps the annotated type, and the
+    // literal's narrower return / wider param is coerced at that boundary. `k(200)` printed -56
+    // (the i8 read as an i32).
     let output = run(r#"import { print } from "std/io"
 val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x
 print(k(200))
@@ -26306,32 +26307,74 @@ print(apply(k, 200))
 val w: (Int8) => Int32 = (x: Int32): Int32 => x + 1
 val b: Int8 = -5
 print(w(b))
+var vk: (UInt8) => Int32 = (x: UInt8): UInt8 => x
+print(vk(200))
+val fact: (Int64) => Int64 = (n: Int64): Int64 => if n <= 1 then 1 else n * fact(n - 1)
+print(fact(20))
 "#);
-    assert_eq!(output, vec!["200", "200", "200", "-4"]);
+    assert_eq!(output, vec!["200", "200", "200", "-4", "200", "2432902008176640000"]);
+}
+
+#[test]
+fn test_fn_val_annotation_stays_the_binding_type() {
+    // The binding is typed by its annotation, not the literal: a literal with a wider param
+    // (`Int32`) under `(Int8) => Int32` still rejects an `Int32` argument at the call site.
+    let err = run_expect_err("import { print } from \"std/io\"\nval w: (Int8) => Int32 = (x: Int32): Int32 => x + 1\nprint(w(100000))\n");
+    assert!(err.contains("Argument 1 has type Int32, expected Int8"), "{err}");
+    // A literal param NARROWER than the annotation's is a narrowing — rejected.
+    let err = run_expect_err("import { print } from \"std/io\"\nval f: (Int32) => Boolean = (n: UInt8) => true\nprint(f(1))\n");
+    assert!(err.contains("Expected type UInt8, got Int32"), "{err}");
 }
 
 #[test]
 fn test_hinted_lambda_body_must_fit_expected_return() {
-    // With no declared return, a lambda checked against a CONCRETE expected return must have a
+    // With no declared return, a lambda checked against a CONCRETE annotated return must have a
     // body assignable to it. Recording the body type instead let an `Int8` function return 1000
     // and panicked codegen for a `String` body.
     let err = run_expect_err("import { print } from \"std/io\"\nval h: (Int32) => Int8 = (x) => x\nprint(h(1000))\n");
-    assert!(err.contains("Function body has type Int32, declared return type is Int8"), "{err}");
+    assert!(err.contains("Function body has type Int32, but the annotation expects return type Int8"), "{err}");
     let err = run_expect_err("import { print } from \"std/io\"\nval f: (Int32) => Int32 = (x) => \"s\"\nprint(f(1))\n");
-    assert!(err.contains("Function body has type String, declared return type is Int32"), "{err}");
+    assert!(err.contains("Function body has type String, but the annotation expects return type Int32"), "{err}");
     assert!(!err.contains("panicked"), "{err}");
 }
 
 #[test]
 fn test_fn_val_literal_must_match_annotation() {
     // A function literal that disagrees with its binding's annotation (arity, or a declared
-    // return that is not assignable) was never compared to it and panicked codegen.
+    // return that is not assignable) was never compared to it and panicked codegen. The same
+    // contract applies to `var` and through a named function-type alias.
     let err = run_expect_err("import { print } from \"std/io\"\nval k: (Int32, Int32) => Int32 = (x) => x\nprint(k(1, 2))\n");
     assert!(err.contains("function literal takes 1 parameter(s), but the annotation (Int32, Int32) => Int32 declares 2"), "{err}");
     assert!(!err.contains("panicked"), "{err}");
     let err = run_expect_err("import { print } from \"std/io\"\nval s: (Int32) => Int32 = (x: Int32): String => \"a\"\nprint(s(1))\n");
-    assert!(err.contains("Expected type (Int32) => Int32, got (Int32) => String"), "{err}");
+    assert!(err.contains("Function body has type String, but the annotation expects return type Int32"), "{err}");
     assert!(!err.contains("panicked"), "{err}");
+    let err = run_expect_err("import { print } from \"std/io\"\nvar k: (Int32, Int32) => Int32 = (x: Int32): Int32 => x\nprint(k(1, 2))\n");
+    assert!(err.contains("function literal takes 1 parameter(s), but the annotation (Int32, Int32) => Int32 declares 2"), "{err}");
+    let err = run_expect_err("import { print } from \"std/io\"\ntype H = (Int32, Int32) => Int32\nval k: H = (x) => x\nprint(k(1, 2))\n");
+    assert!(err.contains("function literal takes 1 parameter(s), but the annotation (Int32, Int32) => Int32 declares 2"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+#[test]
+fn test_fn_val_annotation_opaque_defaults_and_null_return() {
+    // Opaque `Function` annotations keep the unguided rules (any arity); a literal with trailing
+    // DEFAULTED params satisfies a shorter annotation (defaults are filled by the adapter); a
+    // `Null` annotated return discards the literal's result; an alias annotation is expanded.
+    let output = run(r#"import { print } from "std/io"
+val f: Function = (a: Int32, b: Int32): Int32 => a + b
+val z: Function = () => 1
+print("opaque ok")
+val g: (Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y
+print(g(5))
+val d: (Int32) => Null = (x: Int32): Int32 => x
+val r: Null = d(1)
+print(r)
+type H = (Int32, Int32) => Int32
+val add: H = (x, y) => x + y
+print(add(1, 2))
+"#);
+    assert_eq!(output, vec!["opaque ok", "6", "null", "3"]);
 }
 
 #[test]
