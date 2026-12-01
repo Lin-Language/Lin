@@ -175,7 +175,61 @@ impl Checker {
                     }
                 }
 
-                let ty = expected.unwrap_or_else(|| typed_value.ty());
+                // A FUNCTION LITERAL bound under an annotation: the literal is compiled with ITS OWN
+                // signature (params/return as checked above), and every caller must agree with it.
+                // So (1) reject a literal that is not assignable to the annotation — previously it
+                // was never compared, and a mismatched arity/return panicked codegen — and (2) bind
+                // the slot at the literal's own (compatible, possibly narrower-return / wider-param)
+                // type rather than the annotation's. Callers then widen at the use site through the
+                // ordinary numeric-widening rules (ADR-091), instead of reading a `UInt8` return as
+                // an `Int32` (`val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x` printed -56).
+                // Generic literals keep the annotation (their signature is quantified).
+                let literal_fn_ty = match (&typed_value, value, &expected) {
+                    (TypedExpr::Function { .. }, Expr::Function { type_params, params: lit_params, .. }, Some(exp))
+                        if type_params.is_empty() && matches!(exp, Type::Function { .. }) =>
+                    {
+                        // Arity must match exactly at an annotated binding: a shorter literal is
+                        // structurally assignable (the callback rule), but callers of THIS binding
+                        // read the annotation and would pass arguments the literal never declared.
+                        if let Type::Function { params: ep, .. } = exp {
+                            if ep.len() != lit_params.len() {
+                                return Err(Diagnostic::error(
+                                    value.span(),
+                                    format!(
+                                        "function literal takes {} parameter(s), but the annotation {} declares {}",
+                                        lit_params.len(), exp, ep.len()
+                                    ),
+                                ));
+                            }
+                        }
+                        let actual = typed_value.ty();
+                        // A `Null`/`Never` annotated return marks a side-effect function whose
+                        // result callers discard, so only the params are compared then (the
+                        // literal's own return is kept on the binding — callers stay consistent).
+                        let compared = match (&actual, exp) {
+                            (
+                                Type::Function { params, required, lset, .. },
+                                Type::Function { ret: exp_ret, .. },
+                            ) if matches!(**exp_ret, Type::Null | Type::Never) => Type::Function {
+                                params: params.clone(),
+                                ret: exp_ret.clone(),
+                                required: *required,
+                                lset: lset.clone(),
+                            },
+                            _ => actual.clone(),
+                        };
+                        if !self.types_compatible(&compared, exp) {
+                            let mut msg = format!("Expected type {}, got {}", exp, actual);
+                            if let Some(breakdown) = self.explain_mismatch(&actual, exp) {
+                                msg.push_str(&breakdown);
+                            }
+                            return Err(Diagnostic::error(value.span(), msg));
+                        }
+                        Some(actual)
+                    }
+                    _ => None,
+                };
+                let ty = literal_fn_ty.or(expected).unwrap_or_else(|| typed_value.ty());
 
                 // Object/array destructuring: bind each field/element to its own slot
                 // by emitting a Destructure statement that codegen handles properly.

@@ -1250,7 +1250,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Widen an ARRAY INDEX to i64, honouring the index's static signedness (the array twin of
-    /// `int_map_key_to_i64`): an unsigned index (`UInt8`/`UInt16`/`UInt32`) is ZERO-extended, so
+    /// `int_map_key_to_i64`, added for map keys in PR #25): an unsigned index (`UInt8`/`UInt16`/`UInt32`) is ZERO-extended, so
     /// `arr[b]` with `b: UInt8 = 200` reads element 200 rather than going out of bounds at -56. A
     /// boxed index (pointer) is unboxed as an Int64 payload — never through `lin_unbox_int32`,
     /// which truncated a boxed `UInt32` index >= 2^31 (unsigned scalars box as `TAG_INT64`).

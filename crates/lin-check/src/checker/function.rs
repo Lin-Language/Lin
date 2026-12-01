@@ -1150,6 +1150,26 @@ impl Checker {
             // (`lower_function_expr_with_id`'s return coercion). Recording the narrower body type
             // left the closure returning e.g. an `i8` where every caller reads an `i32`.
             expected_ret.clone()
+        } else if fn_name.is_some()
+            && !expected_ret.contains_type_var()
+            && !matches!(expected_ret, Type::Null | Type::Never)
+            && !body_ty.contains_type_var()
+            && !self.types_compatible(&body_ty, expected_ret)
+        {
+            // The expected function type fixes a CONCRETE return and the body cannot flow into it
+            // (`val h: (Int32) => Int8 = (x) => x`, `(x) => "s"` against `Int32`). Report it like a
+            // declared-return mismatch; recording `body_ty` silently produced a closure whose
+            // return disagreed with every caller (a value outside `Int8`, or a codegen panic).
+            // A `Null`/`Never` expected return is a side-effect callback whose result is
+            // discarded, so any body is accepted there.
+            let mut msg = format!(
+                "Function body has type {}, declared return type is {}",
+                body_ty, expected_ret
+            );
+            if let Some(breakdown) = self.explain_mismatch(&body_ty, expected_ret) {
+                msg.push_str(&breakdown);
+            }
+            return Err(Diagnostic::error(span, msg));
         } else {
             body_ty
         };

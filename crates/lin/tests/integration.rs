@@ -26292,6 +26292,49 @@ print(fw(h))
 }
 
 #[test]
+fn test_fully_annotated_fn_val_narrower_return_widens_at_use() {
+    // A fully-annotated literal whose declared return (`UInt8`) is narrower than the binding's
+    // annotation (`Int32`) is bound at its OWN signature; callers widen the result. It printed
+    // -56 (the i8 read as an i32). Likewise a literal with a WIDER param than the annotation.
+    let output = run(r#"import { print } from "std/io"
+val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x
+print(k(200))
+val kk: Int32 = k(200)
+print(kk)
+val apply = (g: (UInt8) => Int32, v: UInt8): Int32 => g(v)
+print(apply(k, 200))
+val w: (Int8) => Int32 = (x: Int32): Int32 => x + 1
+val b: Int8 = -5
+print(w(b))
+"#);
+    assert_eq!(output, vec!["200", "200", "200", "-4"]);
+}
+
+#[test]
+fn test_hinted_lambda_body_must_fit_expected_return() {
+    // With no declared return, a lambda checked against a CONCRETE expected return must have a
+    // body assignable to it. Recording the body type instead let an `Int8` function return 1000
+    // and panicked codegen for a `String` body.
+    let err = run_expect_err("import { print } from \"std/io\"\nval h: (Int32) => Int8 = (x) => x\nprint(h(1000))\n");
+    assert!(err.contains("Function body has type Int32, declared return type is Int8"), "{err}");
+    let err = run_expect_err("import { print } from \"std/io\"\nval f: (Int32) => Int32 = (x) => \"s\"\nprint(f(1))\n");
+    assert!(err.contains("Function body has type String, declared return type is Int32"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+#[test]
+fn test_fn_val_literal_must_match_annotation() {
+    // A function literal that disagrees with its binding's annotation (arity, or a declared
+    // return that is not assignable) was never compared to it and panicked codegen.
+    let err = run_expect_err("import { print } from \"std/io\"\nval k: (Int32, Int32) => Int32 = (x) => x\nprint(k(1, 2))\n");
+    assert!(err.contains("function literal takes 1 parameter(s), but the annotation (Int32, Int32) => Int32 declares 2"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    let err = run_expect_err("import { print } from \"std/io\"\nval s: (Int32) => Int32 = (x: Int32): String => \"a\"\nprint(s(1))\n");
+    assert!(err.contains("Expected type (Int32) => Int32, got (Int32) => String"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+#[test]
 fn test_unsigned_array_index_zero_extends() {
     // Unsigned indexes >= the same-width signed max were SIGN-extended (`b: UInt8 = 200` indexed
     // -56 → out of bounds). Covers get/set on flat-scalar, string and record arrays (incl. the
