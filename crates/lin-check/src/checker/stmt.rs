@@ -129,15 +129,28 @@ impl Checker {
 
                 let fn_ann = expected.as_ref().and_then(|e| self.fn_literal_annotation(value, e));
                 let mut typed_value = match (value, binding_name) {
-                    // A non-generic function literal bound under a CONCRETE function-type annotation
-                    // (`val f: (UInt8) => Int32 = (x) => x`): checked against the annotation — params
-                    // take its types, arity/return are enforced, and a literal whose own annotations
-                    // differ is coerced through an adapter — so the emitted function has exactly the
-                    // annotated signature every caller uses (ADR-091). Opaque `Function` / generic
-                    // annotations keep the unguided path below.
-                    (Expr::Function { .. }, Some(name)) if fn_ann.is_some() => {
+                    // A function literal bound under a function-type annotation (ADR-091). A
+                    // non-generic literal with UNANNOTATED params is checked against the annotation
+                    // so those params take its types (inferring them unguided gave a boxed ABI that
+                    // disagreed with every caller); otherwise the literal is inferred as on master.
+                    // Either way `reconcile_fn_literal_with_annotation` then makes the emitted
+                    // function agree with the annotation (numeric/representation widening of params
+                    // and return at the function boundary; incompatible types are a clean error).
+                    // The opaque `Function` annotation carries no signature: inferred as on master.
+                    (Expr::Function { type_params, params, return_type, body, span, .. }, Some(name))
+                        if fn_ann.is_some() =>
+                    {
                         let (ap, ar) = fn_ann.clone().unwrap();
-                        self.check_fn_literal_against_annotation(value, &ap, &ar, Some(name))?
+                        if Self::is_opaque_fn_annotation(&ap, &ar) {
+                            self.infer_function(type_params, params, return_type, body, *span, Some(name))?
+                        } else {
+                            let typed = if type_params.is_empty() && params.iter().any(|p| p.type_ann.is_none()) {
+                                self.infer_function_with_hints(type_params, params, return_type, body, *span, Some(name), &ap, &ar)?
+                            } else {
+                                self.infer_function(type_params, params, return_type, body, *span, Some(name))?
+                            };
+                            self.reconcile_fn_literal_with_annotation(typed, value, &ap, &ar)?
+                        }
                     }
                     (Expr::Function { type_params, params, return_type, body, span, .. }, Some(name)) => {
                         self.infer_function(type_params, params, return_type, body, *span, Some(name))?
@@ -170,10 +183,20 @@ impl Checker {
                     }
                 }
 
-                // The binding is typed by its ANNOTATION (when present). An annotation-checked
-                // function literal was emitted at exactly that signature (adapter included), so
-                // callers and the emitted function agree (ADR-091).
-                let ty = expected.unwrap_or_else(|| typed_value.ty());
+                // The binding is typed by its ANNOTATION (when present); a function literal under a
+                // concrete annotation was reconciled to it above (ADR-091). Under the OPAQUE
+                // `Function` annotation the binding takes the literal's own signature instead: the
+                // annotation states none, and typing calls through `(AnyVal) => AnyVal` against an
+                // unboxed literal emitted invalid LLVM (`val f: Function = (a: Int32): Int32 => …`).
+                let opaque_fn_literal = matches!(
+                    (&fn_ann, &typed_value),
+                    (Some((ap, ar)), TypedExpr::Function { .. }) if Self::is_opaque_fn_annotation(ap, ar)
+                );
+                let ty = if opaque_fn_literal {
+                    typed_value.ty()
+                } else {
+                    expected.unwrap_or_else(|| typed_value.ty())
+                };
 
                 // Object/array destructuring: bind each field/element to its own slot
                 // by emitting a Destructure statement that codegen handles properly.
@@ -322,10 +345,17 @@ impl Checker {
                     })?;
 
                 let fn_ann = expected.as_ref().and_then(|e| self.fn_literal_annotation(value, e));
-                let typed_value = if let Some((ap, ar)) = fn_ann {
-                    // Same annotation contract as a `val` function literal (ADR-091). No binding
-                    // name is passed: a `var` is reassignable, so it is not a direct-call target.
-                    self.check_fn_literal_against_annotation(value, &ap, &ar, None)?
+                let typed_value = if let (Some((ap, ar)), Some(expected_ty)) = (&fn_ann, &expected) {
+                    // A function literal under a function-type annotation: checked as on master
+                    // (bidirectionally), then reconciled to the annotation exactly like a `val`
+                    // (ADR-091) so a `var` holding `(x: UInt8): UInt8 => x` as `(UInt8) => Int32`
+                    // returns a widened value. Opaque `Function` keeps master's behaviour.
+                    let typed = self.check_expr(value, expected_ty)?;
+                    if Self::is_opaque_fn_annotation(ap, ar) {
+                        typed
+                    } else {
+                        self.reconcile_fn_literal_with_annotation(typed, value, ap, ar)?
+                    }
                 } else if let Some(ref expected_ty) = expected {
                     self.check_expr(value, expected_ty)?
                 } else {

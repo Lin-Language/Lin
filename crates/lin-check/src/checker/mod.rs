@@ -657,15 +657,17 @@ impl Checker {
                     // `check_stmt` checks the literal against it (`infer_function_with_hints`).
                     // Forward-declaring those as free vars instead gave forward references (mutual
                     // recursion) a boxed signature that disagreed with the emitted function.
-                    // The binding then has EXACTLY the annotation's signature (`check_stmt` checks the
-                    // literal against it and adapts any differing literal annotations, ADR-091), so
-                    // the forward declaration uses it whole — when the arity rule admits it.
-                    let required_lit = params.iter().filter(|p| p.default.is_none()).count();
-                    let ann_fn: Option<(Vec<Type>, Type)> = type_ann
-                        .as_ref()
-                        .and_then(|t| resolve_type_spanned(t, &self.env).ok())
-                        .and_then(|t| self.fn_literal_annotation(value, &t))
-                        .filter(|(ap, _)| required_lit <= ap.len() && ap.len() <= params.len());
+                    // Only a CONCRETE, non-generic annotation is used (the opaque `Function` and
+                    // type-variable annotations keep master's literal-driven declaration).
+                    let ann_fn: Option<(Vec<Type>, Type)> = if type_params.is_empty() {
+                        type_ann
+                            .as_ref()
+                            .and_then(|t| resolve_type_spanned(t, &self.env).ok())
+                            .and_then(|t| self.fn_literal_annotation(value, &t))
+                            .filter(|(ap, ar)| !Self::is_opaque_fn_annotation(ap, ar))
+                    } else {
+                        None
+                    };
                     let name_and_span = match pattern {
                         lin_parse::ast::Pattern::Ident(n, sp) => Some((n.clone(), *sp)),
                         _ => None,
@@ -687,36 +689,53 @@ impl Checker {
                         if !param_assign.is_empty() {
                             self.generic_fn_params.insert(name.clone(), param_assign);
                         }
-                        let fn_type = if let Some((ap, ar)) = &ann_fn {
-                            Type::Function {
-                                params: ap.clone(),
-                                ret: Box::new(ar.clone()),
-                                required: ap.len(),
-                                lset: crate::types::LambdaSet::Top,
-                            }
-                        } else {
-                            let mut param_types: Vec<Type> = Vec::with_capacity(params.len());
-                            for p in params.iter() {
-                                let ty = match &p.type_ann {
-                                    Some(t) => self
+                        // Predict the signature `reconcile_fn_literal_with_annotation` emits (ADR-091):
+                        // a position the literal leaves unannotated takes the annotation's type; an
+                        // annotated CONCRETE position the annotation also fixes is adapted to it
+                        // (a param with a default, a `Number`/type-variable position, or a
+                        // `Null`/`Never` annotated return keeps the literal's). Self/forward calls
+                        // then agree with the emitted function.
+                        let concrete = |t: &Type| !t.contains_type_var();
+                        let mut param_types: Vec<Type> = Vec::with_capacity(params.len());
+                        for (i, p) in params.iter().enumerate() {
+                            let ann_p = ann_fn.as_ref().and_then(|(ap, _)| ap.get(i)).filter(|t| concrete(t));
+                            let ty = match (&p.type_ann, ann_p) {
+                                (Some(t), ann_p) => {
+                                    let lit = self
                                         .resolve_type_with_number_in(t, &env_for_resolve)
-                                        .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
-                                    None => Type::TypeVar(self.env.next_slot() as u32),
-                                };
-                                param_types.push(ty);
-                            }
-                            let ret_type = match return_type {
-                                Some(t) if !Self::is_bare_number(t) => self
-                                    .resolve_type_with_number_in(t, &env_for_resolve)
-                                    .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
-                                _ => Type::TypeVar(self.env.next_slot() as u32),
+                                        .unwrap_or(Type::TypeVar(self.env.next_slot() as u32));
+                                    match ann_p {
+                                        Some(a) if concrete(&lit) && p.default.is_none() => a.clone(),
+                                        _ => lit,
+                                    }
+                                }
+                                (None, Some(a)) => a.clone(),
+                                (None, None) => Type::TypeVar(self.env.next_slot() as u32),
                             };
-                            Type::Function {
-                                params: param_types,
-                                ret: Box::new(ret_type),
-                                required: required_lit,
-                                lset: crate::types::LambdaSet::Top,
+                            param_types.push(ty);
+                        }
+                        let ann_ret = ann_fn
+                            .as_ref()
+                            .map(|(_, r)| r)
+                            .filter(|r| concrete(r) && !matches!(r, Type::Null | Type::Never));
+                        let ret_type = match (return_type, ann_ret) {
+                            (Some(t), ann_r) if !Self::is_bare_number(t) => {
+                                let lit = self
+                                    .resolve_type_with_number_in(t, &env_for_resolve)
+                                    .unwrap_or(Type::TypeVar(self.env.next_slot() as u32));
+                                match ann_r {
+                                    Some(a) if concrete(&lit) => a.clone(),
+                                    _ => lit,
+                                }
                             }
+                            (None, Some(a)) => a.clone(),
+                            _ => Type::TypeVar(self.env.next_slot() as u32),
+                        };
+                        let fn_type = Type::Function {
+                            params: param_types,
+                            ret: Box::new(ret_type),
+                            required: params.iter().filter(|p| p.default.is_none()).count(),
+                            lset: crate::types::LambdaSet::Top,
                         };
                         // ADR-074: register as a function overload. A name with several function
                         // definitions in this scope forms an overload set; resolution at the call
