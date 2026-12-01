@@ -23792,6 +23792,52 @@ print(acc[1][1] + 1)
     assert_eq!(output, vec![r#"[["x", 5], ["y", 5000000000]]"#, "5000000001"]);
 }
 
+// Tuple-literal directing also covers an array-of-tuples param and a union param with such an
+// arm (`b: T[] | Iterator`), once `T` is determined to a tuple by a sibling argument.
+#[test]
+fn test_tuple_array_literal_into_determined_union_param() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+val catU = <T>(a: T[], b: T[] | Iterator): T[] =>
+  b.for(x => a.push(x))
+  a
+val catA = <T>(a: T[], b: T[]): T[] =>
+  b.for(x => a.push(x))
+  a
+val acc: [String, Int64][] = [["a", 1]]
+print(catA(acc, [["y", 5000000000]]))
+print(catU(acc, [["z", 6]]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[["a", 1], ["y", 5000000000]]"#,
+            r#"[["a", 1], ["y", 5000000000], ["z", 6]]"#,
+        ]
+    );
+}
+
+// ADR-058 amendment: a hint-directed empty `[]` defers its substitution collection until the
+// other first-pass arguments are in, binding only TypeVars they left free — a concrete sibling
+// (`u: UInt8`) is collected first, and the result is the same as without the hint.
+#[test]
+fn test_hinted_empty_array_with_concrete_sibling() {
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
+  if g(item) then arr.push(item)
+  arr
+val u: UInt8 = 200
+val r = f([], u, (x: Int64) => x > 1)
+print(r)
+print(length(r))
+val s = f([], u, (x: UInt8) => x > 1)
+print(s)
+"#);
+    assert_eq!(output, vec!["[200]", "1", "[200]"]);
+}
+
 // ADR-058 amendment: with no annotation anywhere, the hint does not fire and behaviour is
 // unchanged. An empty `{}` seed keeps its bottom-up empty-record typing — it is NOT a
 // `{ String: Int32 }` map, so a map-style body still fails to check — and an un-annotated `[]`
