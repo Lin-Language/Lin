@@ -60,10 +60,12 @@ jobs:
 
           ## Installation
 
-          Download the archive for your platform, extract, and place `lin` on your `$PATH`.
+          Download the archive for your platform, extract it (keep `toolchain/` next to `lin` on
+          Linux), and place `lin` on your `$PATH`.
 
-          > **Note:** The Linux binary requires `clang` (or any C linker) to link compiled programs.
-          > No LLVM installation needed — LLVM is bundled inside `lin`.
+          > **Note:** No LLVM installation needed — LLVM is bundled inside `lin`. On Linux no C
+          > compiler is needed either (programs are linked as static executables with the bundled
+          > toolchain); on macOS the Xcode Command Line Tools provide the linker.
 
           ## VS Code Extension
 
