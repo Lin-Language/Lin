@@ -3133,3 +3133,18 @@ The representation-reset campaign (Stages 1–6) dissolved this fusion. Records 
 **Supersedes**: the materialization-on-read approach used before Stage 4c, and any prior guidance to call `materialize_*_to_map` on a sealed record.
 
 **Related**: ADR-069 (NullableRecord repr), ADR-063 (sealed-record arrays), ADR-083 (packed record at union static type), ADR-057 (sealed records design).
+
+## ADR-089: Computed object keys `{ [expr]: v }` take their key type from the key expression
+
+**Status**: Accepted.
+
+**Context**: Computed keys were first supported by always inferring the literal as `{ String: V }` and inserting each entry with `lin_map_set`. That made integer-keyed maps (§5.1.1) unreachable from a computed key: `nums.reduce(empty, (acc, id) => { ...acc, [id]: … })` with an `{ Int32: Int32 }` seed failed with "expected { String: Int32 }", and an integer key evaluated at runtime would have been passed to the string insert. Separately, a computed key checked against a fixed record type, and object keys of any other shape (`["a", "b"]:`, interpolated strings), were silently dropped from the literal.
+
+**Decision**:
+1. A literal with a computed key is always an index-signature map `{ K: V }` — never a record.
+2. With an expected `Map` type, each computed key is checked against its `K` (static integer keys, computed keys and same-typed map spreads are all accepted for an integer `K`; a string-literal key in an integer map is an error).
+3. Without one, `K` is inferred from the keys (`infer_computed_map_key_type`): all string-typed → `String`; all integer-typed → the spread source's key type, else the keys' single concrete width, else `Int64` if widths disagree, else `Int32` (the integer-literal default, matching `{ 1: v }`). A quantified generic `<K>` key is kept as-is. Mixing string and integer keys, or any other key type (Float, Boolean, records, `AnyVal`, …), is an error — the same domain `resolve.rs` enforces for written `{ K: V }` types. Unresolved inference variables contribute no constraint (falling back to `String`, the previous behaviour).
+4. Codegen reuses the `m[k] = v` int-map lowering for computed entries of an integer-keyed map: `index_value_to_i64` (sign-extend, matching the `lin_map_get_int` read side) + `lin_map_set_int`. Integer-literal keys beside a spread (`{ ...m, 3: v }`) also take this path instead of the spread-less int-literal-map path.
+5. A computed key checked against a record type, and any key that is not a quoted string / integer literal / single-expression `[expr]`, is a compile-time error rather than being dropped.
+
+**Consequences**: integer-keyed frequency/index maps can be built functionally (`reduce` + spread + computed key). Programs that previously used a non-String computed key compiled to a wrongly-typed `{ String: V }` (or, for e.g. a Float key, to a map whose runtime insert received a non-string); they now either get the right integer map or a diagnostic. No existing stdlib/example code used computed keys. Known pre-existing gap, unchanged here: within one literal, static entries are inserted before computed ones and explicit entries win over spreads regardless of source position (records behave the same), which deviates from §3.3's left-to-right rule.

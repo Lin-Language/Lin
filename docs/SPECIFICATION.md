@@ -342,6 +342,39 @@ val obj2 = { name, "active": true, age }   // { "name": "Bob", "active": true, "
 
 A bare identifier in an object literal is syntactic sugar for `"ident": ident`. Shorthand fields, explicit key-value pairs, and spread expressions may appear in any order. A bare identifier followed by `:` (e.g. `{ name: "Bob" }`) is a compile-time error — use a quoted key.
 
+**Computed keys — `[expr]: value`.** A key written in square brackets is evaluated at runtime. A
+literal with at least one computed key builds an **index-signature map** `{ K: V }` (§5.1.1), never a
+fixed record — the key set is not known statically:
+
+```txt
+val id = "b"
+val m = { [id]: 1 }                      // type: { String: Int32 }
+
+val n: Int32 = 7
+val byNum = { [n]: "seven", 8: "eight" } // type: { Int32: String }
+
+// Typical fold: count occurrences.
+val nums: Int32[] = [1, 2, 2]
+val empty: { Int32: Int32 } = {}
+val freq = nums.reduce(empty, (acc, x) => { ...acc, [x]: (acc[x] ?? 0) + 1 })
+```
+
+- **Key type.** When the literal is checked against an expected map type (an annotation, a
+  parameter, a return type), each computed key expression is checked against that map's key type
+  `K` and each value against `V`. Otherwise `K` is inferred from the keys: all `String`-typed →
+  `{ String: V }`; all integer-typed (computed integer expressions, integer-literal keys, or the key
+  type of a spread map) → an integer-keyed map (the spread source's key type if there is one, else
+  the keys' common integer width, defaulting to `Int32` for literals). `V` is the join of all value
+  types (including spread maps' value types).
+- **Key domain.** The key domain is that of index signatures (§5.1.1): a computed key of type
+  `Float`, `Boolean`, a record, `AnyVal`, etc. is a compile-time error, as is mixing string keys and
+  integer keys in one literal.
+- **Records.** Because a computed key always produces a map, a literal with a computed key checked
+  against a fixed record type (`{ "x": Int32 }`, a named record) is a compile-time error — use quoted
+  keys for a record.
+- **Syntax.** `[expr]` in key position is distinct from an array literal: the brackets must contain
+  exactly one expression.
+
 ### 3.4 Arrays
 
 Arrays use strict JSON array syntax.
@@ -458,7 +491,9 @@ chase), so an integer map is **faster and smaller** than a string map; key `0`, 
 sparse keys all work. Keys normalize to `i64` and compare by integer value (so an `Int32` index into
 a `{ Int64: T }` map is accepted, mirroring numeric `==`). **`Float` keys are rejected** (equality is
 a footgun), as are union/`AnyVal`/`Function`/handle key types. A map has exactly one key kind — you
-cannot mix string and integer keys in one map. Sealed-record and array key types are a planned
+cannot mix string and integer keys in one map. A map literal can also be built with runtime keys via
+computed keys `{ [k]: v }` (§3.3); the key expression's type selects a string or integer map, and
+an integer computed key is inserted as an integer key exactly like `m[k] = v`. Sealed-record and array key types are a planned
 extension (a *structural* key kind: hash + compare the key's fields/elements — cheap to add once the
 key-kind dispatch exists, O(fields) per access, paid only by struct-keyed maps); for *dense* `0..N`
 indices prefer an array, not a map.

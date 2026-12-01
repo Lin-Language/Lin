@@ -24377,6 +24377,131 @@ print("${m2["missing"] ?? -1}")
 }
 
 #[test]
+fn test_computed_key_reduce_string_frequency() {
+    // `{ ...acc, [id]: … }` in a reduce callback with a `{ String: Int32 }` seed.
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val ids = ["a", "b", "b"]
+val empty: { String: Int32 } = {}
+val freq = ids.reduce(empty, (acc, id) => { ...acc, [id]: (acc[id] ?? 0) + 1 })
+print(freq)
+"#);
+    assert_eq!(output, vec![r#"{"a": 1, "b": 2}"#]);
+}
+
+#[test]
+fn test_computed_key_reduce_int_frequency() {
+    // Integer-keyed computed key: the inferred literal type follows the key expression
+    // (`{ Int32: Int32 }`), not a hard-coded `{ String: V }`; inserted via lin_map_set_int.
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val nums: Int32[] = [1, 2, 2, 7]
+val empty: { Int32: Int32 } = {}
+val freq = nums.reduce(empty, (acc, id) => { ...acc, [id]: (acc[id] ?? 0) + 1 })
+print(freq[1] ?? -1)
+print(freq[2] ?? -1)
+print(freq[7] ?? -1)
+print(freq[3] ?? -1)
+"#);
+    assert_eq!(output, vec!["1", "2", "1", "-1"]);
+}
+
+#[test]
+fn test_computed_key_int_map_inferred_and_checked() {
+    // Inferred `{ [k]: v }` with an integer key → `{ Int32: String }`; checked against an
+    // annotated `{ Int64: String }` (computed + static int keys, negative key); UInt8 keys
+    // (dense representation); and `{ ...m, 3: v }` (int literal key beside a spread).
+    let output = run(r#"import { print } from "std/io"
+val k: Int32 = 7
+val m = { [k]: "seven" }
+print(m[7] ?? "none")
+print(m[8] ?? "none")
+val big: Int64 = -5
+val m2: { Int64: String } = { [big]: "neg", 6: "six", [k + 1]: "eight" }
+print(m2[-5] ?? "none")
+print(m2[6] ?? "none")
+print(m2[8] ?? "none")
+val b: UInt8 = 200
+val dense: { UInt8: Boolean } = { [b]: true }
+print(dense[b] ?? false)
+val m3 = { ...m, 3: "three" }
+print(m3[3] ?? "none")
+print(m3[7] ?? "none")
+val mk = (key: Int32, v: String): { Int32: String } => { ...m, [key]: v }
+print(mk(9, "nine")[9] ?? "none")
+"#);
+    assert_eq!(output, vec!["seven", "none", "neg", "six", "eight", "true", "three", "seven", "nine"]);
+}
+
+#[test]
+fn test_computed_key_rejects_float_key() {
+    let err = run_expect_err(r#"val f = 1.5
+val m = { [f]: 1 }
+"#);
+    assert!(err.contains("computed object key must be a String or an integer type"), "got: {err}");
+    assert!(err.contains("Float"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_rejects_bool_key() {
+    let err = run_expect_err(r#"val b = true
+val m = { [b]: 1 }
+"#);
+    assert!(err.contains("computed object key must be a String or an integer type"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_rejects_mixed_string_and_int_keys() {
+    let err = run_expect_err(r#"val k: Int32 = 1
+val m = { [k]: 1, "a": 2 }
+"#);
+    assert!(err.contains("mixed key types"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_checked_against_map_key_type() {
+    // A String computed key into an annotated `{ Int32: V }` (and vice versa) is a type error.
+    let err = run_expect_err(r#"val k = "x"
+val m: { Int32: Int32 } = { [k]: 1 }
+"#);
+    assert!(err.contains("Expected type Int32, got String"), "got: {err}");
+    let err = run_expect_err(r#"val k: Int32 = 2
+val m: { String: Int32 } = { [k]: 1 }
+"#);
+    assert!(err.contains("Expected type String, got Int32"), "got: {err}");
+    let err = run_expect_err(r#"val m: { Int32: Int32 } = { "a": 1 }
+"#);
+    assert!(err.contains("integer-keyed map"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_against_record_type_is_error() {
+    // A computed key can never satisfy a fixed record type — reported, not silently dropped.
+    let err = run_expect_err(r#"type P = { "x": Int32 }
+val k = "x"
+val p: P = { [k]: 1 }
+"#);
+    assert!(err.contains("computed key `[expr]:` builds a map"), "got: {err}");
+    let err = run_expect_err(r#"val k = "x"
+val p: { "x": Int32, "y": Int32 } = { [k]: 1, "y": 2 }
+"#);
+    assert!(err.contains("computed key `[expr]:` builds a map"), "got: {err}");
+}
+
+#[test]
+fn test_unsupported_object_keys_are_errors_not_dropped() {
+    // Keys that are neither quoted strings, integer literals, nor `[expr]` used to be silently
+    // dropped from the literal (yielding `{}`); they are now reported.
+    let err = run_expect_err(r#"val c = { ["p", "q"]: 3 }
+"#);
+    assert!(err.contains("exactly one expression in brackets"), "got: {err}");
+    let err = run_expect_err(r#"val k = "x"
+val a = { "${k}y": 1 }
+"#);
+    assert!(err.contains("interpolated string cannot be an object key"), "got: {err}");
+}
+
+#[test]
 fn test_forward_declared_void_fn_call_result_type() {
     // Regression: a top-level function with no return annotation whose body is a side-effecting
     // `.for()`/`.entries()` call (returns Null / void in LLVM) was forward-declared with a fresh

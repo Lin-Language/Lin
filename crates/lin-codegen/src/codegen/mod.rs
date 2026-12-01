@@ -2238,8 +2238,8 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                     }
                                 }
-                                // Computed (runtime-expression) keys: evaluate each key as a String
-                                // and insert the value. Only valid for String-keyed maps.
+                                // Computed (runtime-expression) keys: evaluate each key and insert
+                                // the value — `lin_map_set_int` for integer-keyed maps, else `lin_map_set`.
                                 for (key_temp, val_temp) in computed_fields.iter() {
                                     if let (Some(&key_val), Some(&val)) = (temp_map.get(key_temp), temp_map.get(val_temp)) {
                                         let val_ty = func.temp_types.get(val_temp).cloned().unwrap_or(Type::Null);
@@ -2255,6 +2255,14 @@ impl<'ctx> Codegen<'ctx> {
                                         } else {
                                             self.build_tagged_val_alloca(&val, &val_ty)
                                         };
+                                        if map_key_ty.is_int_map_key() {
+                                            // Integer-keyed map `{ Int32: V }` etc: widen the key to
+                                            // i64 exactly as `m[k] = v` does (`index_value_to_i64`,
+                                            // matching the `lin_map_get_int` read side) and insert.
+                                            let i64_key = self.index_value_to_i64(key_val);
+                                            self.builder.call(self.rt.map_set_int, &[map_ptr.into(), i64_key.into(), tagged.into()], "");
+                                            continue;
+                                        }
                                         // key_val is a LinString* (the evaluated key expression).
                                         // lin_map_set retains value inner; key is not consumed here.
                                         let key_ptr = if key_val.is_pointer_value() {
