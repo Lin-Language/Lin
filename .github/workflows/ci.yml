@@ -157,6 +157,8 @@ jobs:
         run: |
           scripts/build-toolchain.sh target/lin-toolchain
           du -sh target/lin-toolchain target/lin-toolchain/*
+          tar -czf "$RUNNER_TEMP/lin-toolchain.tar.gz" -C target lin-toolchain
+          ls -lh "$RUNNER_TEMP/lin-toolchain.tar.gz"
 
       - name: Bundled-toolchain integration tests
         env:
