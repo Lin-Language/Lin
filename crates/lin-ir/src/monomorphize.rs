@@ -2558,9 +2558,9 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                                 .collect::<Vec<_>>()
                                 .join("_");
                             let mut spec_name = format!("{}$L{}", base_name, layout_suffix);
-                            // Same-named OVERLOAD siblings can share a layout suffix (see
-                            // `has_overload_sibling`): disambiguate by the source slot.
-                            if has_overload_sibling(state, fn_slot) {
+                            // Two same-named anon-layout functions (overloads / an import plus a
+                            // local) can share a layout suffix: disambiguate on an ACTUAL collision.
+                            if state.anon_specs.values().any(|i| i.name == spec_name && i.fn_slot != fn_slot) {
                                 spec_name = format!("{}__g{}", spec_name, fn_slot);
                             }
                             let s = state.next_slot;
@@ -2613,22 +2613,6 @@ fn g_name(state: &MonoState<'_>, gslot: usize) -> String {
     state.generics[&gslot].name.clone()
 }
 
-/// True when the generic / anon-layout function at `slot` SHARES ITS NAME with any other generic or
-/// anon-layout function in this module's view — a same-module overload sibling (ADR-074), an import
-/// from another module, or a local definition shadowing an imported name. Specialization names are
-/// built from the source name plus the type args, so two such functions specialized at the same
-/// types would mint the same symbol; disambiguate by slot whenever the name is shared, whatever the
-/// origin (a cross-module pair collides just as an overload pair does).
-fn has_overload_sibling(state: &MonoState<'_>, slot: usize) -> bool {
-    let name = match (state.generics.get(&slot), state.anon_fns.get(&slot)) {
-        (Some(g), _) => &g.name,
-        (None, Some(a)) => &a.name,
-        _ => return false,
-    };
-    state.generics.iter().any(|(s, g)| *s != slot && &g.name == name)
-        || state.anon_fns.iter().any(|(s, a)| *s != slot && &a.name == name)
-}
-
 /// Mint (or look up) a native specialization for `gslot` at `subs`, returning its slot. New specs
 /// bump the per-generic budget counter and are pushed onto the worklist for materialization.
 fn native_spec_slot(
@@ -2653,7 +2637,12 @@ fn native_spec_slot(
     // OVERLOADED generics share a base name (e.g. std/object's two `entries` overloads, ADR-074)
     // and can be instantiated at the SAME type args (`{ K: V }` → `$UInt8_Float64` for both), so the
     // type-only name would collide and codegen would bind one overload's call to the other's body.
-    if has_overload_sibling(state, gslot) {
+    // Specialization names are the source name plus the type args, so two DIFFERENT generics with
+    // the same source name — same-module overloads (ADR-074), or an import (`values as ov`) next to
+    // a local `values` — specialized at the same types would mint the same symbol. Disambiguate only
+    // on an ACTUAL collision (the name is already taken by another generic's spec), so ordinary
+    // symbols stay stable and independent of slot numbering.
+    if state.specs.values().any(|info| info.name == name && info.generic_slot != gslot) {
         name = format!("{}__g{}", name, gslot);
     }
     state.specs.insert(

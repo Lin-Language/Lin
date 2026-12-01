@@ -796,7 +796,13 @@ impl Checker {
                         // is concrete at codegen.
                         let defer_empty_array_sub = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                             && matches!(param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX));
-                        if !defer_literal_sub && !defer_empty_array_sub {
+                        // An EMPTY `{}` literal into a generic `{ K: V }` param carries no key/value
+                        // evidence: do not let it seed `K := String, V := AnyVal` (ADR-090) ahead of
+                        // the other arguments. It is typed AS the resolved map below.
+                        let defer_empty_object_map_sub =
+                            matches!(empty_literal_kind(arg), Some(super::helpers::EmptyLiteralKind::Object))
+                                && super::helpers::is_generic_keyed_map(param_ty);
+                        if !defer_literal_sub && !defer_empty_array_sub && !defer_empty_object_map_sub {
                             // First arg establishes the canonical TypeVar binding; later args must not
                             // clobber it with an assignable (narrower) candidate (`push(out, item)`
                             // where `item` widens into `out`'s element type — see no_clobber doc).
@@ -922,7 +928,12 @@ impl Checker {
                     // first-pass deferral: skip re-collecting a literal's Int32 once the slot is bound.
                     let literal_into_bound_tv = matches!(arg, Expr::IntLit(_, None, _))
                         && matches!(&params[i], Type::TypeVar(id) if *id != u32::MAX && subs.contains_key(id));
-                    if !literal_into_bound_tv {
+                    // An empty `{}` into a generic `{ K: V }` param stays deferred (ADR-090): it
+                    // must not seed `K`/`V` here either (see `defer_empty_object_map_sub`).
+                    let empty_object_into_generic_map =
+                        matches!(empty_literal_kind(arg), Some(super::helpers::EmptyLiteralKind::Object))
+                            && super::helpers::is_generic_keyed_map(&params[i]);
+                    if !literal_into_bound_tv && !empty_object_into_generic_map {
                         if i == 0 {
                             self.collect_and_save_subs(&params[i], &typed.ty(), &mut subs);
                         } else {
@@ -955,6 +966,39 @@ impl Checker {
                             let is_sentinel = *id == u32::MAX || self.numeric_tvs.contains(id);
                             if !is_sentinel && !subs.contains_key(id) {
                                 subs.insert(*id, Type::Null);
+                            }
+                        }
+                    }
+                }
+
+                // Deferred EMPTY `{}` literals into a generic `{ K: V }` param (ADR-090): fall back to
+                // `K = String, V = AnyVal` only for a type parameter NO other argument bound, then
+                // re-type the literal AS the resolved map, so it is allocated with the right key kind
+                // (an `{ Int32: V }` param gets an Int map, not a String one).
+                if !partial {
+                    for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+                        if i >= typed_args.len() { break; }
+                        let is_empty_obj = matches!(
+                            empty_literal_kind(arg),
+                            Some(super::helpers::EmptyLiteralKind::Object)
+                        );
+                        if !is_empty_obj || !super::helpers::is_generic_keyed_map(param_ty) {
+                            continue;
+                        }
+                        if let Type::Map { key, value, .. } = param_ty {
+                            if let Type::TypeVar(kid) = key.as_ref() {
+                                subs.entry(*kid).or_insert(Type::Str);
+                            }
+                            if let Type::TypeVar(vid) = value.as_ref() {
+                                if *vid != u32::MAX {
+                                    subs.entry(*vid).or_insert(Type::TypeVar(u32::MAX));
+                                }
+                            }
+                        }
+                        let resolved = apply_type_subs(param_ty, &subs);
+                        if !super::expr::type_mentions_generic_tv(&resolved) {
+                            if let Ok(rechecked) = self.check_expr(arg, &resolved) {
+                                typed_args[i] = rechecked;
                             }
                         }
                     }
@@ -1109,7 +1153,7 @@ impl Checker {
                         return Err(Diagnostic::error(
                             args[i].span(),
                             format!(
-                                "Argument {} has type {}, expected a map `{{ K: V }}`",
+                                "Argument {} has type {}, expected a map (an index-signature map value), not a record or AnyVal value",
                                 i + 1,
                                 arg_ty
                             ),

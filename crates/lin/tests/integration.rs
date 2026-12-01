@@ -3339,7 +3339,7 @@ val f = (): Int32 =>
   x
 print(f())
 "#);
-    assert!(err.contains("expected a map `{ K: V }`"), "expected record rejection, got: {err}");
+    assert!(err.contains("expected a map (an index-signature map value)"), "expected record rejection, got: {err}");
     assert!(!err.contains("?T"), "diagnostic must not leak raw TypeVar ids: {err}");
 
     // Only a DIRECT call of the import admits a record; an alias does not (documented).
@@ -3357,6 +3357,51 @@ val size = <K, V>(m: { K: V }): Int32 => keys(m).length()
 print(size({}))
 "#);
     assert_eq!(out, vec!["0"]);
+}
+
+#[test]
+fn test_empty_object_literal_does_not_seed_generic_map_key() {
+    // ADR-090 review regression: an empty `{}` into a user generic `{ K: V }` must not pin
+    // `K := String, V := AnyVal` ahead of the other arguments; it is typed AS the resolved map
+    // (so an `{ Int32: V }` instance gets a real Int-keyed map that it can write and re-read).
+    let out = run(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { length } from "std/array"
+import { for } from "std/iter"
+val f = <K, V>(m: { K: V }, k: K): Int32 => 0
+print(f({}, 3))
+val g = <K, V>(m: { K: V }, d: V): V => d
+print(g({}, 5) + 1)
+val put = <K, V>(m: { K: V }, k: K, v: V): Int32 =>
+  m[k] = v
+  keys(m).for(x => print(x + 1))
+  keys(m).length()
+print(put({}, 7, "seven"))
+val size = <K, V>(m: { K: V }): Int32 => keys(m).length()
+print(size({}))
+"#);
+    assert_eq!(out, vec!["0", "6", "8", "1", "0"]);
+}
+
+#[test]
+fn test_generic_map_key_never_binds_a_non_key_type() {
+    // ADR-090 review: the tagged-key runtime path faults on a non-key (Null/Bool/Float) key, which
+    // must be unreachable from well-typed code — a nullable key argument is rejected statically.
+    let err = run_expect_err(r#"val setIt = <K, V>(m: { K: V }, k: K, v: V): Null => m[k] = v
+var m: { Int32: Int32 } = {}
+val k: Int32 | Null = null
+setIt(m, k, 1)
+"#);
+    assert!(err.contains("Argument"), "expected nullable-key rejection, got: {err}");
+
+    // Two aliases of ONE generic, both specialized at the same type, stay correct.
+    let out = run(r#"import { print } from "std/io"
+import { values as a, values as b } from "std/object"
+var s: { String: Int32 } = {}
+s["x"] = 4
+print(a(s)[0] + b(s)[0])
+"#);
+    assert_eq!(out, vec!["8"]);
 }
 
 #[test]

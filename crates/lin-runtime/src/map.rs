@@ -1157,8 +1157,17 @@ pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const 
 pub unsafe extern "C" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
     if map.is_null() { return; }
     // Re-committing the kind is only safe before any storage exists: the String / Int SwissTable
-    // and the Dense bitmap use incompatible slot layouts.
-    let recommittable = (*map).len == 0 && (*map).ctrl.is_null() && (*map).slots.is_null();
+    // and the Dense bitmap use incompatible slot layouts. `len == 0` IMPLIES no storage: ctrl/slots
+    // are allocated lazily on the FIRST insert (`ensure_capacity` / `dense_init_first`, never at
+    // `lin_map_alloc` whatever the size hint), and a LinMap has no delete / clear operation, so a
+    // map never returns to `len == 0` once it has storage (`dense_spill_to_swiss` resets `len`
+    // only transiently, with ctrl/slots nulled first). The storage test is kept as a belt-and-braces
+    // guard rather than relied on.
+    let recommittable = (*map).len == 0;
+    debug_assert!(
+        !recommittable || ((*map).ctrl.is_null() && (*map).slots.is_null()),
+        "an empty LinMap must have no backing storage"
+    );
     let is_int_map = (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE;
     match tagged_map_key(key) {
         Some(Ok(i)) => {
@@ -1179,6 +1188,11 @@ pub unsafe extern "C" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const Ta
             }
             lin_map_set(map, s, val);
         }
+        // UNREACHABLE for well-typed code: a map key type must be `String`, an integer, or a
+        // string-literal union (resolve.rs rejects `Boolean` / `Float64` / `T | Null` keys), and a
+        // generic `K` only ever binds to a concrete map's key type, so a K-typed value is never Null
+        // / Bool / Float. A fault (not a silent drop) is the right response if a dynamic `AnyVal`
+        // smuggles one in.
         None => crate::fault::runtime_fault("map key must be a String or an integer"),
     }
 }
