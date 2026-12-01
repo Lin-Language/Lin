@@ -100,8 +100,8 @@ val bumped = { ...counts, [id]: (counts[id] ?? 0) + 1 }   // { String: Int32 }
 
 **Key type.** When the literal has an expected map type (an annotation, a
 parameter or a return type), each computed key is checked against that map's key
-type `K` and each value against `V`. Each spread must fit the map: a compatible
-map, a `{ K: V } | Null` value (a `null` spread adds nothing), or — for a
+type `K` and each value against `V`. Each spread must fit the map: a map with
+key type `K`, a `{ K: V } | Null` value (a `null` spread adds nothing), or — for a
 `{ String: V }` map — a record whose fields all have type `V`. Otherwise `K` is
 inferred from the keys and the spread sources:
 
@@ -131,7 +131,15 @@ an error — annotate it.
 **Value type.** `V` is the join of every value: the explicit and computed
 values, a spread map's `V`, and the field types of a spread record (or of every
 record in a spread union). A spread whose fields are not statically known — an
-`AnyVal` object or a generic `T` — makes `V` `AnyVal`.
+`AnyVal` object, an open `{}` record or a generic `T` — makes `V` `AnyVal`.
+
+A spread's entries are copied as they are, without converting any value. So
+every spread value must already have **exactly** the type `V`. An `Int32` map or
+record spread next to an `Int64` value, or into an annotated
+`{ String: Float64 }`, is a compile error rather than a silent widening. Convert
+the values to one type first. Explicit and computed values are converted to `V`
+as usual. Under an annotation, a source whose value types are unknown (`{}`, a
+generic `T`, `AnyVal`) is accepted only into `{ String: AnyVal }`.
 
 **Order.** Entries apply left to right, so a later entry wins:
 `{ ...defaults, [k]: v }` overrides `defaults[k]`, while

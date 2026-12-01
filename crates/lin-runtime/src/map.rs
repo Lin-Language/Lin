@@ -1673,7 +1673,10 @@ pub unsafe extern "C" fn lin_map_raw_key_at(map: *const LinMap, i: i64) -> *mut 
     }
     let key = *(*map).order.add(i as usize);
     if (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE {
-        crate::tagged::alloc_tagged(crate::tagged::TAG_INT64, key)
+        // An unsigned-keyed map's keys are read back unsigned (`UInt64` ≥ 2^63), as in
+        // `lin_map_keys` / `lin_map_entries`.
+        let tag = if (*map).key_unsigned != 0 { crate::tagged::TAG_UINT64 } else { crate::tagged::TAG_INT64 };
+        crate::tagged::alloc_tagged(tag, key)
     } else {
         lin_string_inc_ref(key as *mut LinString);
         crate::tagged::alloc_tagged(crate::tagged::TAG_STR, key)
@@ -1780,8 +1783,23 @@ pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinM
     if src.is_null() || dst.is_null() { return; }
     let len = (*src).len as usize;
     if (*src).order.is_null() || len == 0 { return; }
+    check_merge_key_kinds(dst, src);
     for i in 0..len {
         copy_map_entry(dst, src, *(*src).order.add(i));
+    }
+}
+
+/// Fault (before any entry is copied, so `dst` is never left partially filled) when a
+/// String-keyed `src` would be merged into an int-keyed `dst` — see `copy_map_entry`.
+unsafe fn check_merge_key_kinds(dst: *const LinMap, src: *const LinMap) {
+    if !map_is_int_keyed(src) && map_is_int_keyed(dst) && (*src).len > 0 {
+        let first = *(*src).order;
+        let key_ptr = first as *const LinString;
+        let ks = if key_ptr.is_null() { "" } else { (*key_ptr).as_str() };
+        crate::fault::runtime_fault(&format!(
+            "Runtime error: cannot spread a String-keyed object (key {:?}) into an integer-keyed map",
+            ks
+        ));
     }
 }
 
@@ -1809,12 +1827,8 @@ unsafe fn copy_map_entry(dst: *mut LinMap, src: *const LinMap, key: u64) {
             crate::string::lin_string_release(ks);
         }
     } else if map_is_int_keyed(dst) {
-        let key_ptr = key as *const LinString;
-        let ks = if key_ptr.is_null() { "" } else { (*key_ptr).as_str() };
-        crate::fault::runtime_fault(&format!(
-            "Runtime error: cannot spread a String-keyed object (key {:?}) into an integer-keyed map",
-            ks
-        ));
+        // Callers run `check_merge_key_kinds` first; this is a defensive backstop.
+        check_merge_key_kinds(dst, src);
     } else {
         let p = lin_map_get(src, key as *const LinString);
         let v = if p.is_null() { null_tv } else { *p };
@@ -1837,14 +1851,16 @@ pub unsafe extern "C-unwind" fn lin_map_copy_except(
     let len = (*src).len as usize;
     if (*src).order.is_null() || len == 0 { return; }
     let src_int = map_is_int_keyed(src);
+    check_merge_key_kinds(dst, src);
     'outer: for i in 0..len {
         let raw = *(*src).order.add(i);
+        // An int key is compared by its decimal string — formatted once per entry.
+        let int_key_str = if src_int { Some(fmt_int_map_key(src, raw)) } else { None };
         for j in 0..n_excluded {
             let ex = *excluded.add(j as usize);
-            let is_excluded = if src_int {
-                !ex.is_null() && (*ex).as_str() == fmt_int_map_key(src, raw)
-            } else {
-                string_key_eq(raw as *const LinString, ex)
+            let is_excluded = match &int_key_str {
+                Some(ks) => !ex.is_null() && (*ex).as_str() == ks.as_str(),
+                None => string_key_eq(raw as *const LinString, ex),
             };
             if is_excluded {
                 continue 'outer;

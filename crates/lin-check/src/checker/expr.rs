@@ -408,7 +408,15 @@ impl Checker {
         // object return type (see `check_branch_against` / `branch_value_compatible`), instead of
         // forming `Json | {concrete}` and rejecting that union against the declared return.
         if let Expr::If { condition, then_branch, else_branch, span, .. } = expr {
-            if expected_pushes_into_branches(expected) && !matches!(else_branch.as_ref(), Expr::NullLit(_)) {
+            // An explicit `else null` is normally left to inference; but against a nullable MAP
+            // type (`{ K: V } | Null`, e.g. a map-spread source — ADR-089) the object literal in
+            // the other branch must be directed at the map so its values are stored as `V`.
+            let nullable_map_target = matches!(expected, Type::Union(vs)
+                if vs.iter().any(|v| matches!(v, Type::Null))
+                    && vs.iter().any(|v| matches!(v, Type::Map { .. })));
+            if expected_pushes_into_branches(expected)
+                && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target)
+            {
                 let in_tail = self.in_tail_position;
                 self.in_tail_position = false;
                 let typed_cond = self.check_expr(condition, &Type::Bool)?;
@@ -2633,6 +2641,27 @@ impl Checker {
                             .collect();
                     // Unique match: direct against that variant. Ambiguous (multiple candidates
                     // that both accept this literal) or none: defer to plain inference.
+                    if resolved_variants.is_empty() {
+                        // No record variant at all (e.g. `{ String: V } | Null`): a string-keyed
+                        // literal can only be the union's map, so direct it there (its values are
+                        // then checked against — and stored as — `V`).
+                        let map_variants: Vec<Type> = variants
+                            .iter()
+                            .filter_map(|v| {
+                                let resolved = match v {
+                                    Type::Named(n) => self.env.lookup_type(n)
+                                        .filter(|d| d.params.is_empty())
+                                        .map(|d| d.body.clone())
+                                        .unwrap_or_else(|| v.clone()),
+                                    other => other.clone(),
+                                };
+                                matches!(resolved, Type::Map { .. }).then_some(resolved)
+                            })
+                            .collect();
+                        if map_variants.len() == 1 {
+                            return self.check_object_against(fields, &map_variants[0], span);
+                        }
+                    }
                     if structural_candidates.len() == 1 {
                         let (vf, _sealed) = structural_candidates[0];
                         // Union literals are stored as TAG_MAP (boxed) by the consumer — pass
@@ -3367,13 +3396,20 @@ impl Checker {
     fn finish_map_literal(&self, entries: Vec<MapLitEntry>, span: Span) -> Result<TypedExpr, Diagnostic> {
         let mut keys: Vec<(Type, Span, bool)> = Vec::new();
         let mut val_types: Vec<Type> = Vec::new();
+        // Each spread's value types, with its span: a spread is MERGED VERBATIM at runtime (no
+        // per-value conversion), so after `V` is known every one of these must have `V`'s exact
+        // representation (see `spread_value_fits`).
+        let mut spread_vals: Vec<(Type, Span)> = Vec::new();
         for e in &entries {
             match e {
                 MapLitEntry::Str(_, v, s) => { keys.push((Type::Str, *s, false)); val_types.push(v.ty()); }
                 MapLitEntry::Int(n, v, s) => { keys.push((Type::IntLit(*n), *s, false)); val_types.push(v.ty()); }
                 MapLitEntry::Computed(k, v, s) => { keys.push((k.ty(), *s, false)); val_types.push(v.ty()); }
                 MapLitEntry::Spread(src, s) => {
-                    self.map_spread_contribution(&src.ty(), *s, &mut keys, &mut val_types, 0)?;
+                    let mut vs = Vec::new();
+                    self.map_spread_contribution(&spread_source_ty(src), *s, &mut keys, &mut vs, 0)?;
+                    spread_vals.extend(vs.iter().map(|t| (t.clone(), *s)));
+                    val_types.extend(vs);
                 }
             }
         }
@@ -3385,6 +3421,18 @@ impl Checker {
         } else {
             unify_types(&val_types)
         };
+        for (t, s) in &spread_vals {
+            if !spread_value_fits(t, &value_ty) {
+                return Err(Diagnostic::error(
+                    *s,
+                    format!(
+                        "this spread's values have type `{t}`, but the map's value type is `{value_ty}` — \
+                         spread values are copied without conversion, so they must already be `{value_ty}` \
+                         (convert the other values, or the source, to one type)"
+                    ),
+                ));
+            }
+        }
         let mut fields = Vec::new();
         let mut spreads = Vec::new();
         let mut computed = Vec::new();
@@ -3409,46 +3457,91 @@ impl Checker {
     }
 
     /// Check a spread `...expr` inside a literal checked against `{ K: V }` (ADR-089).
-    /// An inline object literal is checked against `{ K: V }` itself (so it becomes a map literal,
-    /// with its values directed at `V`). Any other source is inferred and must FIT the map:
-    /// - a `{ K': V' }` map compatible with `{ K: V }`;
-    /// - for a String-keyed map, a record (or a named record) whose field types all fit `V` —
-    ///   the same rule as the unannotated `map_spread_contribution`;
-    /// - `Null` (a null spread is a no-op, §3.3), or a union whose members all fit.
+    ///
+    /// A spread is MERGED VERBATIM at runtime (`lin_map_merge` copies each tagged value — no
+    /// per-value conversion), so the source's values must already have `V`'s exact
+    /// representation; mere compatibility (e.g. `Int32` → `Int64`) is not enough.
+    /// - An inline object literal is checked against `{ K: V }` itself (it becomes a map literal
+    ///   whose values are directed at, and stored as, `V`).
+    /// - Any other source is first checked against `{ K: V } | Null` speculatively (so an
+    ///   expected type reaches, e.g., the object literals in an `if` source), falling back to
+    ///   inference; either way the resulting source type must FIT (`map_spread_source_problem`).
     fn check_map_spread(&mut self, expr: &Expr, key_ty: &Type, val_ty: &Type) -> Result<TypedExpr, Diagnostic> {
         let map_ty = Type::Map { key: Box::new(key_ty.clone()), value: Box::new(val_ty.clone()), name: None };
         if matches!(expr, Expr::Object(..)) {
             return self.check_expr(expr, &map_ty);
         }
-        let typed = self.infer_expr(expr)?;
-        let ty = typed.ty();
-        if self.map_spread_source_fits(&ty, &map_ty, key_ty, val_ty, 0) {
-            Ok(typed)
-        } else {
-            let records = if matches!(key_ty, Type::Str) { ", a record whose fields are all `".to_string() + &val_ty.to_string() + "`" } else { String::new() };
-            Err(Diagnostic::error(
+        let nullable = Type::flatten_union(vec![map_ty.clone(), Type::Null]);
+        let snap = self.checker_state_snapshot();
+        let typed = match self.check_expr(expr, &nullable) {
+            Ok(t) => t,
+            Err(_) => {
+                self.restore_checker_state(snap);
+                self.infer_expr(expr)?
+            }
+        };
+        let ty = spread_source_ty(&typed);
+        match self.map_spread_source_problem(&ty, key_ty, val_ty, 0) {
+            None => Ok(typed),
+            Some(why) => Err(Diagnostic::error(
                 expr.span(),
-                format!("Expected type {map_ty} (or `Null`{records}) for this spread, got {ty}"),
-            ))
+                format!("cannot spread `{ty}` into `{map_ty}`: {why}"),
+            )),
         }
     }
 
-    fn map_spread_source_fits(&self, ty: &Type, map_ty: &Type, key_ty: &Type, val_ty: &Type, depth: u32) -> bool {
+    /// Why a spread source of type `ty` cannot be merged verbatim into a `{ K: V }` map, or
+    /// `None` if it can: `Null`; a map with key type `K` whose values have `V`'s exact
+    /// representation; for String keys, a non-empty record whose fields all do; a union whose
+    /// members all fit. A source whose runtime value types are unknown — an open `{}` record, a
+    /// generic `T`, a dynamic `AnyVal` — fits only a `{ String: AnyVal }` map.
+    fn map_spread_source_problem(&self, ty: &Type, key_ty: &Type, val_ty: &Type, depth: u32) -> Option<String> {
+        let dynamic_ok = val_ty.is_any_val() && matches!(key_ty, Type::Str);
         match ty {
-            Type::Null => true,
-            Type::Union(vs) => vs.iter().all(|v| self.map_spread_source_fits(v, map_ty, key_ty, val_ty, depth)),
-            Type::Map { .. } => crate::compat::is_compatible(ty, map_ty),
+            Type::Null | Type::Never => None,
+            Type::Union(vs) => vs.iter().find_map(|v| self.map_spread_source_problem(v, key_ty, val_ty, depth)),
+            Type::Map { key, value, .. } => {
+                if key.as_ref() != key_ty {
+                    Some(format!("its key type `{key}` is not `{key_ty}`"))
+                } else if !spread_value_fits(value, val_ty) {
+                    Some(format!(
+                        "its values have type `{value}`, not exactly `{val_ty}` — spread values are copied \
+                         without conversion"
+                    ))
+                } else {
+                    None
+                }
+            }
             Type::Object { fields, .. } => {
-                matches!(key_ty, Type::Str) && fields.values().all(|f| crate::compat::is_compatible(f, val_ty))
+                if !matches!(key_ty, Type::Str) {
+                    Some("a record has String keys".to_string())
+                } else if fields.is_empty() {
+                    if dynamic_ok { None } else {
+                        Some("an open record type can hold fields of any type at runtime".to_string())
+                    }
+                } else {
+                    fields.iter().find_map(|(k, f)| (!spread_value_fits(f, val_ty)).then(|| format!(
+                        "its field \"{k}\" has type `{f}`, not exactly `{val_ty}` — spread values are \
+                         copied without conversion"
+                    )))
+                }
             }
             Type::Named(n) if depth < 8 => match self.env.lookup_type(n).filter(|d| d.params.is_empty()) {
                 Some(d) if !matches!(&d.body, Type::Named(b) if b == n) => {
                     let body = d.body.clone();
-                    self.map_spread_source_fits(&body, map_ty, key_ty, val_ty, depth + 1)
+                    self.map_spread_source_problem(&body, key_ty, val_ty, depth + 1)
                 }
-                _ => false,
+                _ => if dynamic_ok { None } else { Some("its value types are not known statically".to_string()) },
             },
-            _ => false,
+            Type::TypeVar(_) => if dynamic_ok { None } else {
+                Some(if ty.is_any_val() {
+                    "a dynamic `AnyVal` object can hold values of any type".to_string()
+                } else {
+                    "a generic or not-yet-inferred value can hold values of any type at runtime \
+                     (spread it into a `{ String: AnyVal }`, or give it a concrete map type)".to_string()
+                })
+            },
+            _ => Some("it is not a map or a record".to_string()),
         }
     }
 
@@ -3479,8 +3572,14 @@ impl Checker {
                 // `{}`) says nothing about its runtime keys: pass it through as-is so the key
                 // inference can ask for an annotation if the other keys are integers.
                 keys.push((if fields.is_empty() { ty.clone() } else { Type::Str }, span, true));
-                if !fields.is_empty() {
-                    vals.push(unify_types(&fields.values().cloned().collect::<Vec<_>>()));
+                if fields.is_empty() {
+                    // An empty record type is OPEN: at runtime it may hold fields of any type, so
+                    // its values are only soundly readable dynamically.
+                    vals.push(Type::TypeVar(u32::MAX));
+                } else {
+                    // Each field type on its own (not pre-joined: a join would widen `Int32` and
+                    // `Int64` fields to `Int64` and hide that the `Int32` ones are stored narrow).
+                    vals.extend(fields.values().cloned());
                 }
             }
             Type::Union(vs) => {
@@ -3507,6 +3606,39 @@ impl Checker {
             _ => { keys.push((Type::Str, span, true)); vals.push(Type::TypeVar(u32::MAX)); }
         }
         Ok(())
+    }
+}
+
+/// The static type of a spread SOURCE as it exists at runtime: a checker-inserted `Coerce`
+/// does not convert a map/record spread's entries, so look through it to the source type.
+fn spread_source_ty(t: &TypedExpr) -> Type {
+    match t {
+        TypedExpr::Coerce { from, .. } => from.clone(),
+        other => other.ty(),
+    }
+}
+
+/// True when a spread value of static type `t` already has the exact runtime representation of
+/// a map value type `v` — spread values are merged verbatim, so no widening/conversion may be
+/// needed (`Int32` into `Int64` would read back as the wrong number). `AnyVal` accepts anything
+/// (read dynamically); a union `v` accepts any of its members; literal singletons share their
+/// base type's representation.
+fn spread_value_fits(t: &Type, v: &Type) -> bool {
+    fn same_repr(t: &Type, v: &Type) -> bool {
+        t == v
+            || (matches!(t, Type::StrLit(_)) && matches!(v, Type::Str))
+            || (matches!(t, Type::IntLit(_)) && matches!(v, Type::Int32))
+    }
+    if v.is_any_val() || t == v {
+        return true;
+    }
+    match t {
+        Type::Never => true,
+        Type::Union(ts) => ts.iter().all(|m| spread_value_fits(m, v)),
+        _ => match v {
+            Type::Union(vs) => vs.iter().any(|m| same_repr(t, m)),
+            _ => same_repr(t, v),
+        },
     }
 }
 

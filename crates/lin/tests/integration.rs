@@ -24946,8 +24946,6 @@ print(s)
 val rec = { "a": 1, "c": 3 }
 val s2: { String: Int32 } = { ...rec, [k]: 2 }
 print(s2["c"] ?? 0)
-val s64: { String: Int64 } = { ...rec, [k]: 2 }
-print((s64["a"] ?? 0) + 5000000000)
 type P = { "x": Int32, "y": Int32 }
 val p: P = { "x": 1, "y": 2 }
 val sp: { String: Int32 } = { ...p, [k]: 9 }
@@ -24959,7 +24957,6 @@ print(m)
     assert_eq!(output, vec![
         r#"{"a": 1, "b": 2}"#,
         "3",
-        "5000000001",
         r#"{"x": 1, "y": 2, "b": 9}"#,
         r#"{"3": "x"}"#,
     ]);
@@ -24968,7 +24965,98 @@ print(m)
 val k = "b"
 val s: { String: Int32 } = { ...rec, [k]: 2 }
 "#);
-    assert!(err.contains("for this spread"), "got: {err}");
+    assert!(err.contains("cannot spread"), "got: {err}");
+}
+
+#[test]
+fn test_map_spread_values_are_never_silently_widened() {
+    // Spread values are merged VERBATIM (no per-value conversion), so a source whose value
+    // representation differs from V is rejected rather than read back as a wrong number
+    // (`-1` as Int32 read as Int64 was 4294967295; fractional/negative floats were garbage).
+    for (src, needle) in [
+        // annotated: record field Int32 into Int64
+        ("val rec = { \"a\": -1 }\nval k = \"b\"\nval s: { String: Int64 } = { ...rec, [k]: 2 }\n", "not exactly `Int64`"),
+        // annotated: map Int32 into Int64
+        ("val m: { String: Int32 } = { \"a\": -1 }\nval s: { String: Int64 } = { ...m, \"b\": 2 }\n", "not exactly `Int64`"),
+        // annotated: Int32 into Float64
+        ("val m: { String: Int32 } = { \"a\": -3 }\nval s: { String: Float64 } = { ...m, \"b\": -0.5 }\n", "not exactly `Float64`"),
+        // unannotated: the join of the values widens past the spread's value type
+        ("val rec = { \"a\": -1 }\nval k = \"b\"\nval i: Int64 = 5\nval s = { ...rec, [k]: i }\n", "copied without conversion"),
+        ("val m: { String: Int32 } = { \"a\": -1 }\nval s = { ...m, \"b\": -2.5 }\n", "copied without conversion"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains(needle), "for:\n{src}\ngot: {err}");
+    }
+    // Exact representations still work, with negative and fractional values intact.
+    let output = run(r#"import { print } from "std/io"
+val rec = { "a": -1, "c": -7 }
+val k = "b"
+val s: { String: Int32 } = { ...rec, [k]: 2 }
+print(s)
+val m: { String: Float64 } = { "x": -1.5 }
+val f: { String: Float64 } = { ...m, "y": 0.25 }
+print((f["x"] ?? 0.0) + (f["y"] ?? 0.0))
+val big: { String: Int64 } = { "n": -5000000000 }
+val g = { ...big, [k]: -1 }
+print(g)
+"#);
+    assert_eq!(output, vec![r#"{"a": -1, "c": -7, "b": 2}"#, "-1.25", r#"{"n": -5000000000, "b": -1}"#]);
+}
+
+#[test]
+fn test_map_spread_source_gets_expected_type() {
+    // A non-literal spread source (here an `if … else null`) is checked against the map type
+    // first, so its object literal's values are stored as V (Float64), not Int32 bits.
+    let output = run(r#"import { print } from "std/io"
+val c = true
+val s: { String: Float64 } = { ...(if c then { "a": -1 } else null), "b": 2.5 }
+print((s["a"] ?? 0.0) + 0.25)
+val n: { String: Float64 } = { ...(if !c then { "a": 1 } else null), "b": -2.5 }
+print(n)
+val u: { String: Float64 } | Null = if c then { "a": -3 } else null
+print(u)
+"#);
+    assert_eq!(output, vec!["-0.75", r#"{"b": -2.5}"#, r#"{"a": -3}"#]);
+}
+
+#[test]
+fn test_map_spread_open_record_and_generic_sources() {
+    // An open `{}` record or a generic `T` can hold values of any type at runtime: rejected
+    // under a concrete V (was read back as a string pointer), accepted into `{ String: AnyVal }`.
+    let err = run_expect_err(r#"val f = (o: {}) =>
+  val r: { String: Int64 } = { ...o, "z": 1 }
+  r
+"#);
+    assert!(err.contains("open record type"), "got: {err}");
+    let err = run_expect_err(r#"val g = <T>(x: T) =>
+  val r: { String: Int64 } = { ...x, "b": 1 }
+  r
+"#);
+    assert!(err.contains("generic or not-yet-inferred"), "got: {err}");
+    let output = run(r#"import { print } from "std/io"
+val f = (o: {}) =>
+  val r: { String: AnyVal } = { ...o, "z": -1 }
+  r
+print(f({ "q": "s" }))
+val g = <T>(x: T) =>
+  val r: { String: AnyVal } = { ...x, "b": 0.5 }
+  r
+print(g({ "a": "s" }))
+"#);
+    assert_eq!(output, vec![r#"{"q": "s", "z": -1}"#, r#"{"a": "s", "b": 0.5}"#]);
+}
+
+#[test]
+fn test_uint64_map_dynamic_key_iteration_is_unsigned() {
+    // `lin_map_raw_key_at` (dynamic key iteration) boxes an unsigned-keyed map's keys as UInt64.
+    let output = run(r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { entries } from "std/object"
+val w: UInt64 = 18446744073709551615
+val m = { [w]: 1 }
+m.entries(([k, v]) => print("${k}=${v}"))
+"#);
+    assert_eq!(output, vec!["18446744073709551615=1"]);
 }
 
 #[test]

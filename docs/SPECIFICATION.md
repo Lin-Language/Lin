@@ -361,8 +361,12 @@ val freq = nums.reduce(empty, (acc, x) => { ...acc, [x]: (acc[x] ?? 0) + 1 })
 
 - **Key type.** When the literal is checked against an expected map type (an annotation, a
   parameter, a return type), each computed key expression is checked against that map's key type
-  `K` and each value against `V`; each spread must fit `{ K: V }` — a compatible map, `Null`, or
-  (for String keys) a record whose fields all fit `V`. Otherwise `K` is inferred from
+  `K` and each value against `V`; each spread must fit `{ K: V }` — a map with key type `K`,
+  `Null`, or (for String keys) a non-empty record — whose values have EXACTLY type `V` (spread
+  entries are copied without conversion, so `Int32` values do not fit an `Int64` map; a source
+  with statically unknown value types — `{}`, a generic `T`, `AnyVal` — fits only
+  `{ String: AnyVal }`). The same exactness applies to inferred maps: a spread whose values are
+  narrower than the join `V` is an error. Otherwise `K` is inferred from
   the keys and spread sources: all `String`-typed (string keys, record or `AnyVal` spreads,
   `{ String: V }` spreads) → `{ String: V }`; all integer-typed → an integer-keyed map. With an
   integer-keyed spread, `K` is that spread's key type — every spread map must have the same key
