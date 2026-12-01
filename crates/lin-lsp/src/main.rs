@@ -2565,8 +2565,13 @@ fn strict_param_accepts(receiver_ty: &str, param_ty: &str) -> bool {
         return members.iter().any(|m| strict_param_accepts(recv, m));
     }
     let is_dynamic = |t: &str| t == "AnyVal" || t == "Json";
-    if is_dynamic(param) || is_dynamic(recv) {
-        return is_dynamic(param) && is_dynamic(recv);
+    // A receiver typed as an unresolved inference var (rendered `T`, `U`, …) is dynamic too: the
+    // checker treats an all-`AnyVal` signature like `expect = (value: AnyVal): AnyVal` as the
+    // opaque `Function` type and gives its call a FRESH var result (lin-check `infer_call`), so
+    // `expect(x).▮` arrives here as `T`, not `AnyVal`.
+    let recv_dynamic = is_dynamic(recv) || is_generic_type_var(recv);
+    if is_dynamic(param) || recv_dynamic {
+        return is_dynamic(param) && recv_dynamic;
     }
     let (mut r, mut p) = (recv, param);
     while let (Some(ri), Some(pi)) = (r.strip_suffix("[]"), p.strip_suffix("[]")) {
@@ -10543,11 +10548,24 @@ export val thingCount = 7
     #[test]
     fn call_receiver_is_typed_by_the_call_result_not_its_last_argument() {
         let src = concat!(
+            "val label = (value: Int32): String => \"x\"\n",
+            "val f = (n: Int32) =>\n",
+            "  label(n).to\n",
+        );
+        assert_eq!(receiver_type_for_completion(src, "label(n).to").as_deref(), Some("String"));
+    }
+
+    /// An all-`AnyVal` callee (`expect`) is typed by the checker as the opaque `Function`, whose
+    /// call yields a fresh inference var — rendered `T`. It must not be the argument's `Int32`.
+    #[test]
+    fn anyval_call_receiver_is_dynamic_not_its_argument_type() {
+        let src = concat!(
             "val expect = (value: AnyVal): AnyVal => { \"value\": value }\n",
             "val f = (n: Int32) =>\n",
             "  expect(n).to\n",
         );
-        assert_eq!(receiver_type_for_completion(src, "expect(n).to").as_deref(), Some("AnyVal"));
+        let ty = receiver_type_for_completion(src, "expect(n).to");
+        assert!(matches!(ty.as_deref(), Some("AnyVal") | Some("T")), "receiver type: {:?}", ty);
     }
 
     /// A call returning a named record is typed by that record's name (`suite(…).▮` is a `Suite`).
@@ -10592,6 +10610,8 @@ export val thingCount = 7
                 precise = Some(clean_type_string(&ty));
             }
         }
+        // Shown only when the calling test fails (captured stdout).
+        println!("receiver for {:?}: category {:?}, precise {:?}", cursor_after, cat, precise);
         let already: HashSet<String> =
             analysis.imported_names.iter().map(|i| i.name.clone()).collect();
         stdlib_dot_completion_items(
@@ -10705,6 +10725,8 @@ export val thingCount = 7
     #[test]
     fn strict_param_accepts_requires_a_specific_fit() {
         assert!(strict_param_accepts("AnyVal", "AnyVal"));
+        assert!(strict_param_accepts("T", "AnyVal"));
+        assert!(!strict_param_accepts("T", "Suite"));
         assert!(!strict_param_accepts("String", "AnyVal"));
         assert!(!strict_param_accepts("AnyVal", "Suite"));
         assert!(strict_param_accepts("Suite", "Suite"));
