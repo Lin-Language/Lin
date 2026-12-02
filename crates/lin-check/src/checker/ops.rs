@@ -99,23 +99,26 @@ impl Checker {
                 TypedExpr::Block { stmts, ty: e.ty(), expr: Box::new(e), span }
             }
             TypedExpr::Coerce { expr, from, to, span } => {
-                // A narrow subtree the checker already coerced: compute it in the coercion's own
-                // target (and drop the now-redundant coercion).
+                // A narrow subtree the checker already coerced: compute it in `target` when the
+                // coercion's own target widens losslessly into it, else in the coercion's target
+                // (and drop the now-redundant coercion). Unchanged when nothing was rewritten.
                 if to.is_integer() && from.is_integer() && Self::is_arith(&expr) {
-                    let e = Self::widen_go(*expr, &to);
-                    if e.ty() == to {
+                    let tgt = if &to == target || Self::int_widens_into(&to, target) { target } else { &to };
+                    let e = Self::widen_go((*expr).clone(), tgt);
+                    if &e.ty() == tgt {
                         return e;
                     }
-                    return TypedExpr::Coerce { expr: Box::new(e), from, to, span };
                 }
                 TypedExpr::Coerce { expr, from, to, span }
             }
+            // `If` / `Match` / arithmetic: build the rewrite from CLONES and only commit it when it
+            // is fully consistent; on fall-through the ORIGINAL node is returned untouched (never
+            // rewritten children under the old `result_type`).
             TypedExpr::If { cond, then_br, else_br, result_type, span } => {
-                let (tb, eb) = (Self::widen_go(*then_br, target), Self::widen_go(*else_br, target));
-                let branches_int = tb.ty().is_integer() && eb.ty().is_integer();
-                if branches_int && result_type.is_integer() {
-                    let both_ok = |e: &TypedExpr| &e.ty() == target || Self::int_widens_into(&e.ty(), target);
-                    if both_ok(&tb) && both_ok(&eb) {
+                if result_type.is_integer() {
+                    let (tb, eb) = (Self::widen_go((*then_br).clone(), target), Self::widen_go((*else_br).clone(), target));
+                    let ok = |e: &TypedExpr| e.ty().is_integer() && (&e.ty() == target || Self::int_widens_into(&e.ty(), target));
+                    if ok(&tb) && ok(&eb) {
                         return TypedExpr::If {
                             cond,
                             then_br: Box::new(Self::coerce_to(tb, target)),
@@ -125,24 +128,24 @@ impl Checker {
                         };
                     }
                 }
-                TypedExpr::If { cond, then_br: Box::new(tb), else_br: Box::new(eb), result_type, span }
+                TypedExpr::If { cond, then_br, else_br, result_type, span }
             }
             TypedExpr::Match { scrutinee, arms, result_type, span } => {
-                let mut arms: Vec<TypedMatchArm> = arms
-                    .into_iter()
-                    .map(|mut a| {
-                        a.body = Self::widen_go(a.body, target);
-                        a
-                    })
-                    .collect();
                 if result_type.is_integer() {
-                    let ok = |e: &TypedExpr| &e.ty() == target || Self::int_widens_into(&e.ty(), target);
-                    if arms.iter().all(|a| ok(&a.body)) {
-                        for a in arms.iter_mut() {
-                            let b = std::mem::replace(&mut a.body, TypedExpr::NullLit(a.span));
-                            a.body = Self::coerce_to(b, target);
-                        }
-                        return TypedExpr::Match { scrutinee, arms, result_type: target.clone(), span };
+                    let ok = |e: &TypedExpr| e.ty().is_integer() && (&e.ty() == target || Self::int_widens_into(&e.ty(), target));
+                    let widened: Vec<TypedExpr> = arms.iter().map(|a| Self::widen_go(a.body.clone(), target)).collect();
+                    if widened.iter().all(|b| ok(b)) {
+                        let new_arms: Vec<TypedMatchArm> = arms
+                            .iter()
+                            .zip(widened)
+                            .map(|(a, b)| TypedMatchArm {
+                                pattern: a.pattern.clone(),
+                                guard: a.guard.clone(),
+                                body: Self::coerce_to(b, target),
+                                span: a.span,
+                            })
+                            .collect();
+                        return TypedExpr::Match { scrutinee, arms: new_arms, result_type: target.clone(), span };
                     }
                 }
                 TypedExpr::Match { scrutinee, arms, result_type, span }
@@ -155,7 +158,7 @@ impl Checker {
                 // target, compute the node IN the target. A root whose own type is already the
                 // target (or even wider, from mixed-signedness folding, e.g. `Int32 + UInt8` ->
                 // Int64) still propagates the target down to narrow arithmetic children.
-                let (l, r) = (Self::widen_go(*left, target), Self::widen_go(*right, target));
+                let (l, r) = (Self::widen_go((*left).clone(), target), Self::widen_go((*right).clone(), target));
                 let fits = |e: &TypedExpr| {
                     let ty = e.ty();
                     ty.is_integer() && (&ty == target || Self::int_widens_into(&ty, target))
@@ -169,7 +172,7 @@ impl Checker {
                         span,
                     };
                 }
-                TypedExpr::BinaryOp { left: Box::new(l), op, right: Box::new(r), result_type, span }
+                TypedExpr::BinaryOp { left, op, right, result_type, span }
             }
             other => other,
         }

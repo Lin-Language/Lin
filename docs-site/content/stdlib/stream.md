@@ -49,11 +49,13 @@ a local `val` (or pass/return it from a function); it can't be stashed in object
 #### `readStream`
 
 ```lin
-val readStream = (path: String)
+val readStream = (path: String): Stream<UInt8[]>
 ```
 
-`readStream(path)` opens a file as a lazy byte stream (`Stream<UInt8[]>`, or an `Error` if the
-file cannot be opened); no bytes are read until a terminal op drives it. Example:
+`readStream(path)` opens a file as a lazy byte stream (`Stream<UInt8[]>`); no bytes are read
+until a terminal op drives it. A file that cannot be opened is NOT reported here: the failure is
+deferred and surfaces as the `Error` result of the terminal op (`collect`/`reduce`/`for`/`drain`/
+`readText`), threading in-band through any adapters in between. Example:
 
 ```lin
 readStream("notes.txt").readText()   // file contents as String | Error
@@ -157,10 +159,11 @@ the calling thread and close it afterwards.
 #### `collect`
 
 ```lin
-val collect = (s: Stream): UInt8[] | Error
+val collect = (s: Stream<UInt8[]>): UInt8[] | Error
 ```
 
-Terminal: pull all bytes into a single buffer.
+Terminal: pull all bytes into a single buffer. This is the byte overload of `collect`: it is
+selected for a `Stream<UInt8[]>` receiver and concatenates every chunk into one `UInt8[]`.
 - **`s`** — the byte pipeline to drive.
 - **Returns** a `UInt8[]` of all bytes, or an `Error` if a read/transform faulted.
 
@@ -168,6 +171,24 @@ Terminal: pull all bytes into a single buffer.
 
 ```lin
 readStream("data.bin").collect()   // UInt8[] | Error
+```
+
+#### `collect`
+
+```lin
+val collect = <T>(s: Stream<T>): T[] | Error
+```
+
+Terminal: pull every item into an array. This is the general overload of `collect`: it is
+selected for any stream that is not a `Stream<UInt8[]>` (those use the byte overload above).
+- **`s`** — the pipeline to drive.
+- **Returns** a `T[]` of all items in order, or an `Error` if a read/transform faulted (including a
+  file that could not be opened).
+
+**Example:**
+
+```lin
+readStream("n.txt").lines().map(parseInt32).collect()   // (Int32 | Error)[] | Error
 ```
 
 #### `readText`

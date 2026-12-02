@@ -308,13 +308,16 @@ impl Checker {
         // intrinsic signatures are the SOLE source of a `Stream<T>` type: `Stream` is not
         // spellable in source annotations (no `resolve.rs` case), so stdlib wrappers obtain it by
         // inference from these returns. Reading yields `T | Null | Error` (Null = EOF, the
-        // fallible-stdlib error shape on I/O failure); opening yields `Stream<UInt8[]> | Error`.
-        //   openRead: (String) => Stream<UInt8[]> | Error
+        // fallible-stdlib error shape on I/O failure); opening yields `Stream<UInt8[]>` (an open failure surfaces at the terminal op).
+        //   openRead: (String) => Stream<UInt8[]>
         //   read:     <T>(Stream<T>) => T | Null | Error
         //   close:    <T>(Stream<T>) => Null
         let byte_chunk = || Type::Array(Box::new(Type::UInt8));
+        // The source is typed as a bare `Stream<UInt8[]>`: an open failure is DEFERRED — the runtime
+        // hands back an Error object in the stream's place, which every adapter latches
+        // (`stream_arg_error`) and every terminal surfaces as its `| Error` arm.
         self.define_intrinsic("lin_fs_open", Type::func(vec![Type::Str],
-            Type::Union(vec![Type::Stream(Box::new(byte_chunk())), crate::resolve::error_type()])));
+            Type::Stream(Box::new(byte_chunk()))));
         let stream_t = || Type::TypeVar(9160);
         self.define_intrinsic("lin_stream_read", Type::func(vec![Type::Stream(Box::new(stream_t()))],
             Type::Union(vec![stream_t(), Type::Null, crate::resolve::error_type()])));
