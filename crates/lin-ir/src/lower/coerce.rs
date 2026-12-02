@@ -651,6 +651,9 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // the alias: their box genuinely shares the inner pointer threaded into the slot.)
         // [Both the UNBOX and this WIDEN decision are made by the single `escape_alias_convention`
         // call above — the predicate it evaluates is exactly the union of these two conditions.]
+        // A boxed union arg into a `T | Null` sealed-record param is PROJECTED into a fresh +1
+        // struct (#123 family): reclaim it with the call's arg scope.
+        register_nr_projection(arg, dst, arg_ty, param_ty, builder);
         return dst;
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array

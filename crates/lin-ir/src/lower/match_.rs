@@ -1084,6 +1084,8 @@ pub(crate) fn lower_object_pattern_test(
                     nonneg: false,
                     proven_inbounds: false,
                 });
+                // The Json-result `Index` yields a fresh +1 owned box; reclaim it with this scope.
+                builder.register_owned(got, json_ty.clone());
                 let test = match &**tt {
                     // `is Error` desugars to an object discriminant pattern: test the fetched
                     // field with the full object-pattern lowering.
@@ -1116,6 +1118,10 @@ pub(crate) fn lower_object_pattern_test(
                 let lit_ty = vp.ty();
                 let lit_raw = lower_expr(vp, builder, ctx);
                 let lit = box_to_json(lit_raw, &lit_ty, builder);
+                // A fresh literal box borrows its payload: reclaim just the shell (null/cached safe).
+                if lit != lit_raw {
+                    builder.register_box_shell(lit);
+                }
                 // got = actual_scrut[key]
                 let key_temp = builder.const_temp(Const::Str(field.key.clone()));
                 let got = builder.alloc_temp(json_ty.clone());
@@ -1125,6 +1131,7 @@ pub(crate) fn lower_object_pattern_test(
                 nonneg: false,
                 proven_inbounds: false,
                 });
+                builder.register_owned(got, json_ty.clone());
                 let eq = builder.alloc_temp(Type::Bool);
                 builder.emit(Instruction::Binary {
                     dst: eq, op: BinOp::Eq, lhs: got, rhs: lit,

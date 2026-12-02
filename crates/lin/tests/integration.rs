@@ -29344,3 +29344,50 @@ print(toString(f(100000)))
 "##);
     assert_eq!(out, vec!["199999"]);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_object_pattern_match_no_leak() {
+    // #132: field-value object patterns fetched the field (+1 box) and boxed the literal without
+    // reclaiming either, leaking per match.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type S = { "k": String, "n": Int32 }
+
+val a: S = { "k": "ab", "n": 70000 }
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    val r = match a
+      is { "k": "ab", "n": 70000 } => 1
+      else => 0
+    t = t + r)
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["20000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_call_arg_no_leak() {
+    // A boxed record-or-null value passed to a `T | Null` param is projected into a fresh struct
+    // that the call's arg scope must release.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val inc = (r: P | Null): Int32 => if r == null then 0 else 1
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    t = t + inc(if i % 2 == 0 then { "x": i, "y": i } else null))
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
