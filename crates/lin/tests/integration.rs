@@ -29368,3 +29368,89 @@ print(second("a"))
         ]
     );
 }
+
+#[test]
+fn test_mutually_recursive_records_all_operations() {
+    // Issue #125: a record field typed `B | Null` (B recursing back to A, or a non-recursive nullable
+    // record) was boxed verbatim as a raw struct pointer when a record was materialized into a map
+    // (`m[k] = a`). Covers a 2-cycle (A <-> B) and a 3-cycle (P -> Q -> R -> P): literal and
+    // bind-first construction, print, `==`, map / array store + read-back, AnyVal round-trip, depth 3+.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "x": Int32, "b": B | Null }
+type B = { "y": Int32, "a": A | Null }
+val a: A = { "x": 1, "b": { "y": 2, "a": null } }
+print(a)
+val b0: B = { "y": 4, "a": null }
+val a1: A = { "x": 3, "b": b0 }
+print(a1)
+val m: { String: A } = {}
+m["k"] = a
+print(m)
+print(m["k"])
+print(m["k"] == a)
+print(m["k"] == a1)
+val arr: A[] = [a, a1]
+print(arr)
+print(arr[1])
+print(arr[0] == a)
+val deep: A = { "x": 1, "b": { "y": 2, "a": { "x": 3, "b": { "y": 4, "a": null } } } }
+print(deep)
+val md: { String: A } = { "d": deep }
+print(md["d"])
+print(md["d"] == deep)
+val j: AnyVal = deep
+print(j)
+match j
+  is A =>
+    print(j == deep)
+    print(j)
+  else => print("no match A")
+type P = { "p": Int32, "q": Q | Null }
+type Q = { "q": Int32, "r": R | Null }
+type R = { "r": Int32, "p": P | Null }
+val p: P = { "p": 1, "q": { "q": 2, "r": { "r": 3, "p": { "p": 4, "q": null } } } }
+print(p)
+val mp: { String: P } = {}
+mp["k"] = p
+print(mp)
+print(mp["k"] == p)
+val ap: P[] = [p]
+print(ap)
+print(ap[0] == p)
+val jp: AnyVal = p
+print(jp)
+match jp
+  is P =>
+    print(jp == p)
+    print(jp)
+  else => print("no match P")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"x": 1, "b": {"y": 2, "a": null}}"#,
+            r#"{"x": 3, "b": {"y": 4, "a": null}}"#,
+            r#"{"k": {"x": 1, "b": {"y": 2, "a": null}}}"#,
+            r#"{"x": 1, "b": {"y": 2, "a": null}}"#,
+            r#"true"#,
+            r#"false"#,
+            r#"[{"x": 1, "b": {"y": 2, "a": null}}, {"x": 3, "b": {"y": 4, "a": null}}]"#,
+            r#"{"x": 3, "b": {"y": 4, "a": null}}"#,
+            r#"true"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"true"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"true"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}"#,
+            r#"{"k": {"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}}"#,
+            r#"true"#,
+            r#"[{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}]"#,
+            r#"true"#,
+            r#"{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}"#,
+            r#"true"#,
+            r#"{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}"#,
+        ]
+    );
+}
