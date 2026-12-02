@@ -1,6 +1,497 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [1.3.0](https://github.com/Lin-Language/Lin/compare/v1.2.1...v1.3.0) - 2026-12-02
+
+### Bug Fixes
+
+- **lsp**: Offer and auto-import std/test matchers/runners in dot completion
+- **lsp**: Treat an inference-var call receiver as dynamic for std/test matchers
+- **lsp**: Signature help for dot calls, stdlib/imported callees and overloads
+- **lsp**: Type dot receivers by AST node and confine std/test dot items to tests
+- Surface raw linker output via LIN_LINK_VERBOSE; stop stripping bundled lld
+- **check**: Bind T from annotation-hinted empty [] receivers; direct tuple literal args
+- **check**: Make callback-annotation hints speculative and sibling-deferring
+- **check**: Let callback-annotation hints yield to siblings; document seed typing
+- **check**: Retype width-mismatched [] args and split resolved unions
+- **vscode**: Address review of inlay-hint hover/toggles
+- **lsp**: Signature help review follow-ups
+- **lsp**: Type signature-help dot receivers via the per-node expr_types record (#19)
+- **parse**: Reject bare match arms instead of treating them as else
+- **codegen,check**: Dispatch integer index on AnyVal by runtime tag; reject string-pattern destructure of int-keyed map
+- **check**: Computed-key maps — key-kind agreement, source-order entries, unsigned keys
+- **check**: Range-check int-literal map keys; sound spread value types; annotate-or-error for unknown spreads
+- **check**: Computed-key maps — union map variants, nullable spreads, unsigned key display, runtime key-kind merge
+- **check**: Computed-key maps — spread fitting under expected maps, runtime key-kind faults, unsigned key boxing
+- **check**: Map spreads must already match V exactly — no silent widening through verbatim merges
+- **check**: Anonymous record spreads are open; map-variant union route only beside Null
+- **codegen,check**: Harden AnyVal int index and int-map destructure check
+- **codegen**: Materialize sealed-record spread sources before lin_map_merge
+- **check**: Reject implicit AnyVal -> concrete coercion inside maps and arrays
+- **check**: AnyVal container guard unfolds unions/aliases and covers fixed arrays and record fields
+- **check**: Keep generic map keys invariant and restrict record admission
+- **check**: Resolve the record gate by binding and key overload names on any shared name
+- **check**: Defer empty {} map seeding and disambiguate specs only on collision
+- **check**: Reject non-key K bound beside an empty {} map and allow partial application
+- **parse**: Quote source text in bare-arm hints, add Name/when hints, report inline bare arms
+- **parse**: Attach source in LSP/format/interpolation parsers; tighten Name and guard hints
+- **codegen,check**: Own both arms of union-key index; typed string-map object patterns
+- **codegen**: Harden union/AnyVal-key indexing; drop string-map pattern typing
+- **runtime**: Declare libc malloc/free with c_void
+- **vscode**: Don't fall back to first folder for inlay settings in multi-root workspaces
+- **check**: Name the int-literal/annotated-callback conflict instead of the index-param error
+- **check**: Don't apply the index-param check to a callback slot declared as a type variable
+- **check**: Scope the index-check skip to literal-only type variables
+- Honour test `replace` of generic functions under monomorphisation
+- Route replaced generics through the boxed fallback
+- **codegen**: Materialise numeric widening at returns, annotated fn vals, payloads and array indexes
+- **check**: Check annotated function vals against their annotation
+- **check**: Keep function-val annotations as the binding type; adapt differing literals
+- **check**: Reconcile annotated function literals at the boundary instead of an AST adapter
+- **codegen**: Materialize recursive nullable record fields when spreading into a map
+- **codegen**: Box recursive nullable records in box_value, not just the spread path
+- **check**: Guarded match arms no longer count towards exhaustiveness
+- **check**: One rule for guarded else, hint via help, no arm cloning
+- **check**: Revert unsound spread-source shortcut, add rejection regression test
+- **check**: Reject test replace of std/iter combinators; test cross-module generic replace (#58)
+- **check**: Reject replace only of inline-lowered exports via a shared list (#58)
+- **check**: Check a val function literal against its function-type annotation (#38)
+- **check**: Address review of annotated val literals (#38)
+- **lsp**: Gate std/test run/report on structural Suite compatibility
+- Give recursive nullable records (Tree | Null) one consistent runtime representation
+- Address PR #70 review (eq box ownership, sum child read type, layout re-projection)
+- **parse**: Scalar literal sub-patterns in object patterns were ignored
+- **parse**: Literal object sub-patterns bind nothing, allow negatives, reject in destructuring
+- **check**: Type-name sub-patterns in object patterns are per-field is-tests
+- **check**: Decide object-pattern type sub-patterns in the checker
+- **stdlib**: Defer readStream open errors to the terminal op; add typed Stream collect
+- **stdlib**: Address review of stream collect/readStream changes
+- **vscode**: No linux-x64 fallback on unsupported architectures
+- **toolchain**: Fall back to strip when objcopy fails
+- **vscode**: Ignore stale workspace folder in inlay-hint toggle scope
+- **vscode**: Address review of platform fallback and stale-folder handling
+- **check**: Propagate contextual int widening through roots, branches, Mod, generics
+- **check**: Limit ADR-096 cast exemption to std/number casts; consistent fall-through; widen generic declared returns
+- **codegen**: Read stored null / missing key from { K: T | Null } maps without deref (#103)
+- **check**: Report an argument's own error instead of 'no matching overload' (#85)
+- **check**: Type string-map object-pattern bindings (V | Null; V in match arms)
+- **check**: String-map pattern review fixes (alias/nullable peeling, owned match bindings, docs)
+- **codegen**: Fix T | Null push/map-read leaks and route union/generic-key reads (#103 review)
+- **check,codegen**: Nested recursive/sum literals in containers behave like bind-first
+- **codegen,check**: Resolve Named|Null fields by record name; keep debug info valid
+- **check**: No dead-literal warning on undeclared keys or float-on-int; reword
+- **ir**: Re-apply contextual int widening to annotated vals/vars in generic bodies (#83)
+- **ir**: Widen compound targets and decide annotation concreteness at check time (#83)
+- **codegen**: Box nullable sealed-record fields when materializing a record to a map
+- **compile**: Add compiler build fingerprint to module cache key
+- **check**: Only inherit tail position through if/match/block, never into constructions
+- **check**: Keep ?? rhs in tail position; clear tail for match scrutinee, guards and fromJson value
+- **compile**: Hash only source files in the compiler fingerprint
+- **ir**: Build array-destructure rest as a flat array for flat-scalar element types
+- **ir**: Runtime-checked rest slice for array destructure and match-arm rest
+- **check,ir**: Nested array/object destructuring and AnyVal array destructure (#108, #118)
+- **parse,check,ir**: Test literal and nested sub-patterns in array patterns (#107)
+- **check,ir**: Reject non-destructurable nested patterns, free nested fetches, bind match object rest
+- **check,ir,parse**: Array-pattern review fixes (#107)
+- **runtime**: Consistent float display (Float32 shortest round-trip, keep .0 in objects/maps)
+- **runtime**: Box Float32 exactly as TAG_FLOAT32; format at f32 precision only for display
+- **runtime**: Re-tag float maps on fused upsert; width-independent float value keys
+- **check**: Empty literals no longer pin generic params; object literal checks against generic map param
+- **check**: Narrow #113 fix to deferred empty [] and X|Null union unification
+- **ir**: Free transient boxes leaked by array-pattern match and T|Null if/else bind
+- **ir**: Avoid double release of Named|Null bind; free nullable-record match box; cover cell/global stores
+- **ir**: Only register boxed-union nullable-record projections; per-registration TCO release
+- **codegen**: Int-keyed map reads project named records; recursive map alias index (#102, #97)
+- **monomorphize**: Bind value TypeVar of a self-recursive map alias to the unrolled map (#116)
+- **check,ir**: Share self-recursive map alias unroll between checker and monomorphizer (#116)
+- **check**: Check map-literal entries against the expected value type (#78)
+- **check**: Push expected map into if/match/block bodies; tighten callback return hint (#78)
+- **check**: Push expected array/map types into literals in returns, branches and nested fields (#106)
+- **check**: Reject mismatched spreads in expected-typed array literals; keep array-value if/match branches on the infer path
+- **ir**: Publish top-level destructured bindings as module globals
+- **ir**: Own lazily-initialised destructured globals in imported modules
+- **check**: Exhaustiveness for discriminant-literal, Boolean and tuple-arity arms
+- **check**: Sound discriminant coverage (variant keys, nullable fields, has downgrade)
+
+### Documentation
+
+- Regenerate stale stdlib reference pages
+- **site**: Render list continuations and keep code spans literal
+- **site**: Harden list continuation, code-span and URL masking
+- **site**: Exit non-zero when gen-stdlib cannot read or write a page
+- Renumber the computed-keys ADR to ADR-092
+- Renumber AnyVal-container ADR to ADR-093
+- Document native-typed keys/values/entries/fromEntries for maps
+- Regenerate stdlib/object.md for generic values/entries/fromEntries
+- **install**: Note LIN_DOWNLOAD_URL is a test-only override
+- Note linux-arm64 prebuilts; clarify VSIX hash wording
+- Renumber stream ADR to ADR-097
+- Fix wrap example value
+
+### Features
+
+- Link Linux programs with a bundled lld + static-musl toolchain
+- Embed LLVM 22's lld in lin and stamp the bundled musl sysroot
+- **check**: Type empty {} / [] call arguments from annotated lambda params
+- **vscode**: Hide inlay type hints from a hover on the hint
+- **check**: Computed keys `{ [expr]: v }` respect the map key type (integer-keyed maps)
+- **stdlib**: Make values/entries/fromEntries generic over native map key and value types
+- **check**: Warn when unsigned subtraction widens into a signed slot
+- **check**: Widen integer arithmetic to the expected type before computing (#77)
+- **check**: Warn on object-pattern literals that can never match the field type
+
+### Other
+
+- Merge pull request #21 from Lin-Language/fix/lsp-dot-call-signature-help
+
+fix(lsp): signature help for dot calls
+- Merge remote-tracking branch 'origin/master' into worktree-agent-a85db2ed928ff19d0
+- Merge pull request #19 from Lin-Language/fix/lsp-std-test-dot-completion
+
+fix(lsp): offer and auto-import std/test matchers/runners in dot completion
+- Merge pull request #28 from Lin-Language/docs/regenerate-stdlib-pages
+
+docs: regenerate stale stdlib reference pages; fix markdown renderer; CI drift check
+- Merge remote-tracking branch 'origin/master' into worktree-agent-a0538877712ffde52
+- Merge remote-tracking branch 'origin/master' into worktree-agent-a0538877712ffde52
+- Merge pull request #18 from Lin-Language/feat/bundled-linker
+
+feat: link Linux programs with a bundled lld + static-musl toolchain
+- Merge origin/master
+- Merge pull request #23 from Lin-Language/feat/seed-from-callback-annotation
+
+feat(check): type empty {} / [] call arguments from annotated lambda params
+- Merge remote-tracking branch 'origin/master' into worktree-agent-a6cc8fd936a6fdc34
+- Merge remote-tracking branch 'origin/master' into worktree-agent-a6cc8fd936a6fdc34
+- Merge remote-tracking branch 'origin/master' into pr20
+- Merge pull request #20 from Lin-Language/feat/vscode-hide-inlay-hints
+
+feat(vscode): hide inlay type hints from a hover on the hint
+- Merge remote-tracking branch 'origin/master' into fix/lsp-signature-help-review
+- Merge remote-tracking branch 'origin/master' into pr24
+- Merge pull request #24 from Lin-Language/fix/lsp-signature-help-review
+
+fix(lsp): signature help review follow-ups
+- Merge pull request #46 from Lin-Language/fix/match-bare-literal-arms
+
+fix(parse): reject bare match arms instead of treating them as else
+- Merge branch 'master' into feat/computed-key-int-maps
+- Merge remote-tracking branch 'origin/master' into feat/computed-key-int-maps
+- Merge branch 'feat/seed-from-callback-annotation' into feat/computed-key-int-maps
+- Merge remote-tracking branch 'origin/master' into feat/computed-key-int-maps
+- Merge remote-tracking branch 'origin/master' into feat/computed-key-int-maps
+
+Resolves the docs/DECISIONS.md conflict: master took ADR-089 (embedded lld + bundled static-musl toolchain), so this branch's computed-keys ADR is renumbered ADR-090 and its references updated.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge remote-tracking branch 'origin/master' into feat/computed-key-int-maps
+
+Brings in PR #23's final commits (retype_degenerate_empty_literal_args replacing the hint pass); call.rs is master's version, computed-key changes kept. Merged without conflicts.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #25 from Lin-Language/feat/computed-key-int-maps
+
+feat(check): computed keys { [expr]: v } respect the map key type
+- Merge remote-tracking branch 'origin/master' into fix/anyval-int-index
+- Merge origin/feat/computed-key-int-maps
+- Merge pull request #47 from Lin-Language/fix/nullable-sealed-record-spread
+
+fix(codegen): materialise nullable sealed record spread sources before map merge
+- Merge remote-tracking branch 'origin/master' into fix/anyval-map-value-assignability
+- Merge origin/master into fix/anyval-map-value-assignability
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #49 from Lin-Language/fix/anyval-map-value-assignability
+
+fix(check): reject { K: AnyVal } -> { K: Concrete } and AnyVal[] -> Concrete[]
+- Merge branch 'master' into worktree-agent-ace181e2f8384d033
+- Merge remote-tracking branch 'origin/master' into feat/typed-values-entries
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge remote-tracking branch 'origin/master' into feat/typed-values-entries
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge remote-tracking branch 'origin/master' into feat/typed-values-entries
+
+Conflicts resolved: data/index.rs (keep the ADR-090 generic-key set branch, adopt #25's
+int_map_key_to_i64 widening) and docs/DECISIONS.md (ADR-090 then ADR-092).
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #26 from Lin-Language/feat/typed-values-entries
+
+feat(stdlib): generic typed values / entries / fromEntries over { K: V }
+- Merge pull request #51 from Lin-Language/fix/match-arm-hints
+
+fix(parse): quote bare match-arm hints from source; Name/when hints; inline-match arms
+- Origin/master into fix/anyval-int-index
+- Merge pull request #59 from Lin-Language/chore/ffi-malloc-sig-and-install-url
+
+fix(runtime): declare malloc/free with c_void; note LIN_DOWNLOAD_URL is test-only
+- Merge pull request #61 from Lin-Language/fix/vscode-multiroot-inlay-scope
+
+fix(vscode): don't default inlay-hint toggles to the first folder in multi-root workspaces
+- Merge origin/master into fix/int-literal-callback-conflict-msg
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #57 from Lin-Language/fix/int-literal-callback-conflict-msg
+
+fix(check): don't apply the iterator index-param check to a generic callback slot
+- Origin/master into fix/replace-specialised-generics
+- Merge pull request #55 from Lin-Language/fix/replace-specialised-generics
+
+fix: honour test replace of generic stdlib functions at specialised call sites
+- **check**: Restore master's function-val/var annotation handling
+- Merge origin/master into fix/unsigned-widening-and-map-index
+
+Resolve append-append conflicts in crates/lin/tests/integration.rs and docs/DECISIONS.md
+(keep both sides; ADR-089 from master ordered before ADR-091).
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge origin/master into fix/unsigned-widening-and-map-index
+
+Picks up PR #23's final commits (no conflicts).
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge origin/master (PR #25) into fix/unsigned-widening-and-map-index
+
+Resolve the docs/DECISIONS.md append conflict (ADR-091 then ADR-092) and point the
+array_index_to_i64 doc comment / ADR-091 at the now-merged int_map_key_to_i64.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge origin/master into fix/unsigned-widening-and-map-index
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #27 from Lin-Language/fix/unsigned-widening-and-map-index
+
+fix: widen narrow ints at lambda returns; unsigned array indexes; signed narrow record fields
+- Merge pull request #63 from Lin-Language/fix/spread-recursive-union-records
+
+fix(codegen): box recursive nullable record fields correctly when spreading a sealed record into a map
+- Merge pull request #65 from Lin-Language/fix/guarded-else-exhaustiveness
+
+fix(check): guarded arms never count toward match exhaustiveness
+- Merge origin/master into fix/map-spread-check-cost
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge origin/master into fix/map-spread-check-cost
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #54 from Lin-Language/fix/map-spread-check-cost
+
+perf(check): skip speculative re-check for simple map-spread sources; strengthen UInt64 slot-walk test
+- Merge origin/master into feat/unsigned-subtraction-warning
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge origin/master into feat/unsigned-subtraction-warning
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #56 from Lin-Language/feat/unsigned-subtraction-warning
+
+feat(check): warn when an unsigned subtraction widens into a signed slot
+- Merge pull request #67 from Lin-Language/fix/replace-cross-module
+
+fix(check): reject test replace of std/iter combinators; document cross-module replace scope
+- Merge remote-tracking branch 'origin/master' into fix/fn-val-annotation
+
+# Conflicts:
+#	crates/lin/tests/integration.rs
+#	docs/DECISIONS.md
+- Merge origin/master into fix/fn-val-annotation
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #60 from Lin-Language/fix/fn-val-annotation
+
+fix(check): check a val function literal against its annotation; widen at the function boundary
+- Merge pull request #62 from Lin-Language/fix/lsp-suite-structural
+
+fix(lsp): gate std/test run/report dot completion on structural Suite compatibility
+- Origin/master into fix/union-key-index
+- Merge remote-tracking branch 'origin/master' into fix/recursive-nullable-records
+- Merge pull request #70 from Lin-Language/fix/recursive-nullable-records
+
+fix: consistent raw-pointer representation for nullable sealed records (recursive Tree | Null); typed-map ==
+- Merge pull request #69 from Lin-Language/ci/arm64-and-vsix-hash
+
+ci: ship linux-arm64 binaries/VSIX; assert published VSIX matches the verified one
+- Merge pull request #73 from Lin-Language/fix/object-pattern-null-field
+
+fix(parse): non-string literal sub-patterns in object patterns test the field value
+- Merge pull request #72 from Lin-Language/perf/smaller-musl-runtime
+
+perf(toolchain): shrink bundled musl runtime 57 MB -> 32 MB
+- Merge pull request #75 from Lin-Language/fix/object-pattern-type-subpatterns
+
+fix: type-name sub-patterns in object patterns test the field's type
+- Origin/master into fix/union-key-index
+- Merge pull request #66 from Lin-Language/fix/union-key-index
+
+fix: own both arms of AnyVal-key indexing; dispatch array-arm unions by tag; non-int/str keys -> Null
+- Merge pull request #80 from Lin-Language/fix/stream-pipeline-errors
+
+fix(stdlib): readStream defers open errors to the terminal op; typed collect<T>
+- Merge pull request #92 from Lin-Language/fix/vscode-and-toolchain-nits
+
+fix: VS Code unsupported-arch fallback and stale folder scope; toolchain strip fallback
+- Origin/master into feat/contextual-int-widening
+- Merge pull request #79 from Lin-Language/feat/contextual-int-widening
+
+feat(check): widen integer arithmetic to the expected type before computing
+- Merge pull request #96 from Lin-Language/fix/overload-arg-error
+
+fix(check): report an argument's own error instead of 'no matching overload'
+- Merge pull request #93 from Lin-Language/fix/string-map-pattern-types
+
+fix: type string-map object-pattern bindings (V | Null in destructuring, V in match arms)
+- Merge origin/master
+- Merge pull request #100 from Lin-Language/perf/lsp-analysis-typeenv
+
+perf(lsp): keep only type_decls in Analysis; single receiver walk; retry failed Suite lookup
+- Merge remote-tracking branch 'origin/master' into fix/nested-recursive-literals
+
+# Conflicts:
+#	crates/lin/tests/integration.rs
+- Merge pull request #122 from Lin-Language/fix/nested-recursive-literals
+
+fix: nested literals of recursive/sum types inside arrays and map literals
+- Merge origin/master into fix/nullable-record-map-values
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge origin/master; dead-literal warning covers string-map fields
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #95 from Lin-Language/fix/dead-literal-pattern-warning
+
+feat(check): warn on object-pattern literals that can never match the field type
+- Merge remote-tracking branch 'origin/master' into fix/widening-generic-vals
+- Merge pull request #121 from Lin-Language/fix/widening-generic-vals
+
+fix: contextual widening applies to annotated vals/vars inside generic bodies
+- Merge pull request #129 from Lin-Language/fix/mutually-recursive-records
+
+fix(codegen): box nullable sealed-record fields correctly when materialising a record to a map
+- Origin/master into fix/nullable-record-map-values (append-only test conflicts)
+- Merge master into fix/tco-nested-calls
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Origin/master into fix/tco-nested-calls (append-only test conflicts)
+- Merge pull request #115 from Lin-Language/fix/tco-nested-calls
+
+fix(check): only inherit tail position where it's genuine (fixes nested-call TCO miscompile)
+- Merge remote-tracking branch 'origin/master' into fix/cache-compiler-fingerprint
+- Merge remote-tracking branch 'origin/master' into fix/rest-binding-interpolation
+- Merge origin/master
+- Merge origin/fix/nested-array-destructure
+- Merge origin/master into fix/nested-array-destructure
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Origin/master into fix/nested-array-destructure (CACHE_FORMAT_VERSION → 11)
+- Merge origin/fix/nested-array-destructure
+- Origin/master into fix/array-pattern-literals (append-only test conflicts)
+- Merge remote-tracking branch 'origin/master' into fix/float-display
+
+# Conflicts:
+#	crates/lin/tests/integration.rs
+- Merge origin/master into fix/float-display
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge remote-tracking branch 'origin/fix/float-display' into fix/float-display
+
+# Conflicts:
+#	crates/lin/tests/integration.rs
+- Origin/master into fix/float-display (append-only test conflicts)
+- Origin/master into fix/generic-inference-edges; restore test_recursive_record_projection_outer_reference_and_union_alias dropped by an earlier conflict resolution
+- Merge origin/master into fix/small-leaks
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Origin/master into fix/nested-array-destructure (append-only test conflicts)
+- Merge origin/master into fix/map-record-values
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Origin/master into fix/recursive-map-alias-generics (append-only test conflicts)
+- Merge origin/master into fix/map-record-values
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge remote-tracking branch 'origin/feat/contextual-int-widening' into fix/computed-key-expected-value-type
+- Merge remote-tracking branch 'origin/feat/contextual-int-widening' into fix/computed-key-expected-value-type
+- Merge origin/master into fix/computed-key-expected-value-type
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Origin/fix/computed-key-expected-value-type
+- Origin/master into fix/computed-key-expected-value-type (append-only test conflicts)
+- Origin/master into fix/computed-key-expected-value-type (append-only test conflicts)
+- Merge pull request #81 from Lin-Language/fix/computed-key-expected-value-type
+
+fix(check): map literals and lambda bodies take their expected map type (computed-key values)
+- Origin/master into fix/array-map-literal-expected-types
+- Merge pull request #127 from Lin-Language/fix/array-map-literal-expected-types
+
+fix(check): array and map literals take their expected element types in returns, branches and nested fields
+- Merge remote-tracking branch 'origin/master' into fix/toplevel-destructure-globals
+- Merge origin/master into fix/toplevel-destructure-globals
+
+Publish string-map destructure bindings (the Index path from #93) as
+globals too; add a top-level string-map destructure closure test.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge origin/master into fix/toplevel-destructure-globals
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #99 from Lin-Language/fix/toplevel-destructure-globals
+
+fix(ir): publish top-level destructured bindings as module globals
+- Origin/master into fix/map-record-values
+- Merge pull request #117 from Lin-Language/fix/map-record-values
+
+fix: int-keyed map reads use the full value conversion; recursive map aliases index correctly
+- Origin/master into fix/recursive-map-alias-generics
+- Merge pull request #131 from Lin-Language/fix/recursive-map-alias-generics
+
+fix(ir): bind V to the named map for self-recursive map aliases in generic calls
+- Origin/master into fix/nested-array-destructure
+- Merge pull request #120 from Lin-Language/fix/nested-array-destructure
+
+fix: nested array patterns and destructuring; AnyVal array destructure dispatches by tag
+- Merge remote-tracking branch 'origin/master' into fix/exhaustiveness-coverage
+- Merge origin/master into fix/exhaustiveness-coverage
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #128 from Lin-Language/fix/exhaustiveness-coverage
+
+fix(check): exhaustiveness recognises discriminant, Boolean and tuple-arity coverage
+- Origin/master into fix/small-leaks
+- Merge pull request #133 from Lin-Language/fix/small-leaks
+
+fix(ir): free transient match scrutinee boxes; release if/else-projected T | Null records
+- Origin/master into fix/generic-inference-edges
+- Merge pull request #135 from Lin-Language/fix/generic-inference-edges
+
+fix(check): empty-literal args defer to siblings; object literal into generic { String: V } param
+- Origin/master into fix/float-display
+- Merge pull request #134 from Lin-Language/fix/float-display
+
+fix(runtime): consistent float display — Float32 shortest round-trip, whole floats keep .0 everywhere
+- Origin/master into fix/array-pattern-literals
+- Merge pull request #124 from Lin-Language/fix/array-pattern-literals
+
+fix: literal and type elements in array patterns are tested, not ignored
+- Origin/master into fix/cache-compiler-fingerprint
+- Merge pull request #142 from Lin-Language/fix/cache-compiler-fingerprint
+
+fix(compile): add compiler build fingerprint to module cache key
+- Origin/master into fix/nullable-record-map-values (route map_slot_to_result's T | Null arm through nullable_record_from_borrowed_tagged)
+- Merge pull request #119 from Lin-Language/fix/nullable-record-map-values
+
+fix(codegen): stored null in a { K: T | Null } map reads as null instead of crashing
+
+### Performance
+
+- **check**: Skip speculative map-spread check for context-independent sources
+- **toolchain**: Shrink the musl runtime archive (55 MB -> 32 MB)
+- **lsp**: Keep only type decls in Analysis, compute dot receiver once, retry failed Suite lookup
+
+### Refactor
+
+- **check**: Replace callback-annotation hint pass with a last-resort retype
 ## [1.2.1](https://github.com/Lin-Language/Lin/compare/v1.2.0...v1.2.1) - 2026-11-25
 
 ### Bug Fixes
@@ -60,6 +551,9 @@ All notable changes to Lin are documented here.
 - Merge branch 'fix/test-run-array-of-suites'
 - Merge branch 'fix/anyval-overload-ambiguity'
 - Merge branch 'test/is-type-coverage'
+- Merge pull request #17 from Lin-Language/release/next
+
+chore: release v1.2.1
 
 ### Performance
 
