@@ -28991,3 +28991,54 @@ print(sane({ "d": 1 }))
 "#);
     assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
+
+/// Issue #84: an object-pattern literal that can never equal the field's type warns (never errors).
+#[test]
+fn test_dead_literal_object_pattern_warns() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let check = |name: &str, ty: &str, lit: &str| -> (bool, String) {
+        let p = ws.join(format!("target/lin_test_deadlit_{}_{}.lin", id, name));
+        let src = format!(
+            "val f = (x: {{ \"c\": {ty} }}): Int32 =>\n  match x\n    has {{ \"c\": {lit} }} => 1\n    else => 0\n"
+        );
+        fs::write(&p, src).unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout),
+        )
+    };
+    let msg = "this arm can never match";
+    let warns = [
+        ("null_int", "Int32", "null", "field `c` is `Int32`, but the pattern requires `null`"),
+        ("int_bool", "Boolean", "1", "field `c` is `Boolean`, but the pattern requires `"),
+        ("int_str", "String", "5", "field `c` is `String`, but the pattern requires `"),
+        ("str_int", "Int32", "\"a\"", "field `c` is `Int32`, but the pattern requires `\"a\"`"),
+        ("bool_str", "String", "true", "field `c` is `String`, but the pattern requires `true`"),
+    ];
+    for (n, ty, lit, expect) in warns {
+        let (ok, o) = check(n, ty, lit);
+        assert!(ok, "{n}: warnings must not fail check: {o}");
+        assert!(o.contains(msg) && o.contains(expect), "{n}: should warn with `{expect}`: {o}");
+    }
+    let quiet = [
+        ("any", "AnyVal", "null"),
+        ("union", "Int32 | String", "\"a\""),
+        ("nullable", "Int32 | Null", "null"),
+        ("i64", "Int64", "0"),
+        ("u8", "UInt8", "0"),
+        ("f64", "Float64", "0"),
+        ("str", "String", "\"a\""),
+        ("bool", "Boolean", "true"),
+    ];
+    for (n, ty, lit) in quiet {
+        let (ok, o) = check(n, ty, lit);
+        assert!(ok && !o.contains(msg), "{n}: `{lit}` on `{ty}` must not warn: {o}");
+    }
+}
