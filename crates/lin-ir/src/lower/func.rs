@@ -119,6 +119,7 @@ pub(crate) fn lower_adapter(spec: &AdapterSpec, ctx: &mut LowerCtx) {
             name: None,
             value: default_expr,
             ty: p.ty.clone(),
+            annotated: false,
             span,
         });
     }
