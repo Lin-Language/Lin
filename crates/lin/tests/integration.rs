@@ -28027,6 +28027,97 @@ fn missing_c_compiler_gives_actionable_error() {
     assert!(!msg.contains("os error"), "got:\n{msg}");
 }
 
+// ---------------------------------------------------------------------------
+// ADR-094: a `val` function literal is checked AGAINST its function-type annotation (issue #38)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_val_fn_annotation_unannotated_params_take_annotation_types() {
+    let out = run(r#"import { print } from "std/io"
+val inc: (Int32) => Int32 = (x) => x + 1
+type H = (Int32, Int32) => Int32
+val add: H = (x, y) => x + y
+val first: H = (x) => x
+val h: (Int32, Int32) => Null = (x) => print(x)
+print(inc(3))
+print(add(1, 2))
+print(first(7, 9))
+h(5, 6)
+"#);
+    assert_eq!(out, vec!["4", "3", "7", "5"]);
+}
+
+#[test]
+fn test_val_fn_annotation_numeric_widening_at_boundary() {
+    let out = run(r#"import { print } from "std/io"
+val w: (Int8) => Int32 = (x: Int32): Int32 => x + 1
+val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x
+val f: (Int32) => Float64 = (x) => x
+val u: (Int32) => Int32 | String = (x) => x
+val g: (Int32, Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y
+print(w(3))
+print(k(200))
+print(f(2))
+print(u(3))
+print(g(3, 4))
+"#);
+    assert_eq!(out, vec!["4", "200", "2.0", "3", "7"]);
+}
+
+#[test]
+fn test_val_fn_annotation_function_alias_and_anyval_thunks() {
+    let out = run(r#"import { print } from "std/io"
+val f: Function = (a: Int32): Int32 => a + 1
+val a: () => AnyVal = () => 5
+val b: () => AnyVal = () => "s"
+val ts: (() => AnyVal)[] = [a, b]
+print(f(1))
+print(ts[0]())
+print(ts[1]())
+"#);
+    assert_eq!(out, vec!["2", "5", "s"]);
+}
+
+#[test]
+fn test_val_fn_annotation_self_and_mutual_recursion_keep_tco() {
+    let out = run(r#"import { print } from "std/io"
+val loop: (Int32, Int32) => Int64 = (n, acc) => if n == 0 then acc else loop(n - 1, acc + 1)
+val wl: (Int8, Int32) => Int64 = (n: Int32, acc: Int32): Int64 => if n == 0 then acc else wl(0, acc + 1)
+val isEven: (Int32) => Boolean = (n) => if n == 0 then true else isOdd(n - 1)
+val isOdd: (Int32) => Boolean = (n: Int32): Boolean => if n == 0 then false else isEven(n - 1)
+print(loop(10000000, 0))
+print(wl(5, 0))
+print(isEven(10))
+"#);
+    assert_eq!(out, vec!["10000000", "1", "true"]);
+}
+
+#[test]
+fn test_val_fn_annotation_incompatible_literals_are_clean_errors() {
+    for src in [
+        // return String vs Int32 (inferred and declared)
+        "val f: (Int32) => Int32 = (x) => \"s\"\n",
+        "val s: (Int32) => Int32 = (x: Int32): String => \"a\"\n",
+        // narrower annotated return than the literal's
+        "val n: (Int8) => Int8 = (x: Int32): Int32 => x\n",
+        // literal parameter narrower than / unrelated to the annotated one
+        "val e: (Int32) => Boolean = (n: UInt8) => true\n",
+        "val e: (Int32) => Int32 = (x: String): Int32 => 1\n",
+        // more parameters than the annotation (callers could never supply them)
+        "val g: (Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y\n",
+        "val g: (Int32) => Int32 = (x: Int32, y: Int32): Int32 => x + y\n",
+        // default value under a different annotated parameter type
+        "val g: (Int32) => Int32 = (x: Int64 = 1) => 0\n",
+        // generic literal under a concrete annotation
+        "val f: (Int32) => Int32 = <T>(a: T): String => \"s\"\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{}print(1)\n", src));
+        assert!(!err.contains("panicked"), "crash instead of a clean error for:\n{}\n{}", src, err);
+        assert!(!err.contains("codegen error"), "codegen error instead of a type error for:\n{}\n{}", src, err);
+        assert!(!err.is_empty(), "expected a type error for:\n{}", src);
+    }
+}
+
 #[test]
 fn test_map_spread_if_of_differently_typed_maps_is_rejected() {
     // `if c then a else b` over `{String: Int32}` / `{String: Int64}` must not be accepted into a
@@ -28157,4 +28248,63 @@ fn test_anyval_in_union_alias_fixed_and_record_not_assignable_to_concrete() {
         let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{src}print(1)\n"));
         assert!(err.contains("Expected type"), "expected rejection for:\n{src}\ngot: {err}");
     }
+}
+
+#[test]
+fn test_val_fn_annotation_function_alias_keeps_unannotated_literal_generic() {
+    // `val id: Function = (x) => x` must stay callable at several types (as before ADR-094).
+    let out = run(r#"import { print } from "std/io"
+val id: Function = (x) => x
+print(id(1))
+print(id("a"))
+"#);
+    assert_eq!(out, vec!["1", "a"]);
+}
+
+#[test]
+fn test_val_fn_annotation_alias_of_anyval_fn_type_is_not_opaque() {
+    // `type Handler = (AnyVal) => AnyVal` resolves to the same shape as `Function` but is a
+    // written signature: the literal is checked against it, not treated as opaque.
+    let out = run(r#"import { print } from "std/io"
+type Handler = (AnyVal) => AnyVal
+val h: Handler = (x: Int32): Int32 => x + 1
+val g: Handler = (x) => x
+print(h(1))
+print(g("s"))
+"#);
+    assert_eq!(out, vec!["2", "s"]);
+}
+
+#[test]
+fn test_val_fn_annotation_function_typed_param_must_match_exactly() {
+    for src in [
+        "val apply: ((Int32) => Int32) => Int64 = (g: (Int64) => Int64) => g(5)\n",
+        "val apply: ((Int32) => Int32) => Int64 = (g: (Int32) => Int64) => g(5)\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{}print(1)\n", src));
+        assert!(err.contains("function-typed parameters"), "got:\n{}", err);
+    }
+    let out = run(r#"import { print } from "std/io"
+val apply: ((Int32) => Int32) => Int32 = (g: (Int32) => Int32) => g(5)
+val inc: (Int32) => Int32 = (x) => x + 1
+print(apply(inc))
+"#);
+    assert_eq!(out, vec!["6"]);
+}
+
+#[test]
+fn test_unannotated_fn_widening_int_return_is_coerced() {
+    let out = run(r#"import { print } from "std/io"
+val f = (x: Int8): Int32 => x
+val h = (x: UInt8): Int16 => x
+print(f(3))
+print(h(200))
+"#);
+    assert_eq!(out, vec!["3", "200"]);
+}
+
+#[test]
+fn test_example_annotated_fn_vals() {
+    let out = run(&fs::read_to_string(workspace_root().join("examples/annotated-fn-vals/main.lin")).unwrap());
+    assert_eq!(out, vec!["4", "4", "200", "7", "1000000", "1", "a"]);
 }

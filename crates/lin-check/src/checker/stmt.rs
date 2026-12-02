@@ -129,7 +129,22 @@ impl Checker {
 
                 let mut typed_value = match (value, binding_name) {
                     (Expr::Function { type_params, params, return_type, body, span, .. }, Some(name)) => {
-                        self.infer_function(type_params, params, return_type, body, *span, Some(name))?
+                        // ADR-094: a function literal bound to a function-TYPE annotation is
+                        // checked AGAINST it (as `var` is): unannotated params take the annotation's
+                        // types, the return is checked against the annotation's, and the emitted
+                        // function takes the annotation's signature (the binding's type).
+                        let sig = match (&expected, type_ann) {
+                            (Some(Type::Function { params: ep, ret: er, .. }), Some(ann))
+                                if !super::fn_annotation_is_opaque(ann, ep, er) => Some((ep.clone(), (**er).clone())),
+                            _ => None,
+                        };
+                        if sig.is_some() && !type_params.is_empty() {
+                            return Err(Diagnostic::error(
+                                *span,
+                                "a generic function literal cannot be bound to a concrete function type annotation",
+                            ).with_help("drop the annotation (the generic function infers its own type) or make the literal non-generic".to_string()));
+                        }
+                        self.infer_function(type_params, params, return_type, body, *span, Some(name), sig.as_ref().map(|(p, r)| (p.as_slice(), r)))?
                     }
                     _ => {
                         if let Some(ref hint_ty) = alloc_hint_elem {
@@ -159,7 +174,25 @@ impl Checker {
                     }
                 }
 
-                let ty = expected.unwrap_or_else(|| typed_value.ty());
+                // `val f: Function = <literal>`: the opaque `Function` annotation carries no
+                // signature to honour, so the binding takes the literal's own (more precise)
+                // function type — callers then call it with its real parameter types (ADR-094).
+                let opaque_fn_literal = matches!(
+                    (value, &expected, type_ann),
+                    (Expr::Function { .. }, Some(Type::Function { params: ep, ret: er, .. }), Some(ann))
+                        if super::fn_annotation_is_opaque(ann, ep, er)
+                ) && binding_name.is_some();
+                // Only when the literal's type is fully determined (every param annotated and
+                // solved): a literal with unannotated params keeps the opaque `Function` binding,
+                // as before, so `val id: Function = (x) => x` stays callable at any type.
+                let ty = if opaque_fn_literal
+                    && matches!(typed_value, TypedExpr::Function { .. })
+                    && !typed_value.ty().contains_type_var()
+                {
+                    typed_value.ty()
+                } else {
+                    expected.unwrap_or_else(|| typed_value.ty())
+                };
 
                 // Object/array destructuring: bind each field/element to its own slot
                 // by emitting a Destructure statement that codegen handles properly.

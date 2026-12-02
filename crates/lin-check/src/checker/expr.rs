@@ -757,7 +757,7 @@ impl Checker {
             Expr::If { condition, then_branch, else_branch, span, .. } => self.infer_if(condition, then_branch, else_branch, *span),
             Expr::Match { scrutinee, arms, span, .. }     => self.infer_match(scrutinee, arms, *span),
             Expr::Block(stmts, final_expr, span, _)      => self.infer_block(stmts, final_expr, *span),
-            Expr::Function { type_params, params, return_type, body, span, .. } => self.infer_function(type_params, params, return_type, body, *span, None),
+            Expr::Function { type_params, params, return_type, body, span, .. } => self.infer_function(type_params, params, return_type, body, *span, None, None),
             Expr::Object(fields, span, _)                => self.infer_object(fields, *span),
             Expr::Array(elements, span, _)               => self.infer_array(elements, *span),
             Expr::Assign { target, value, span }      => self.infer_assign(target, value, *span),

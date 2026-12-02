@@ -1446,6 +1446,15 @@ val greet = (name: String, greeting: String = "Hello") =>
   "${greeting}, ${name}"
 ```
 
+A `val` bound to a function-type annotation is checked against it (as `var` is):
+unannotated parameters take the annotated types, the body must produce the annotated
+return type, and callers always see the annotation. The literal may declare wider
+parameter types (`(x: Int32)` under `(Int8) => …`) or a narrower numeric return (widened
+at the boundary), and may take fewer parameters than the annotation; it may not take more,
+declare a parameter that does not accept the annotated one, or return something not
+assignable to the annotated return type — those are type errors. The opaque `Function`
+annotation imposes no signature (the binding keeps the literal's own function type).
+
 ### 14.6 Function Overloading
 
 Several functions in the same scope may share a name, provided they differ in
