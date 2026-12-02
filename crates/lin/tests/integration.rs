@@ -29230,3 +29230,48 @@ print(st({ "k": { "name": "al", "n": 4 } }))
         ]
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_if_else_no_leak() {
+    // #123: `val r: T | Null = if c then { .. } else null` projected the boxed branch union into
+    // a fresh sealed struct that was never released (~56 B per record).
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
+    t = t + (if r == null then 0 else 1))
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_array_pattern_match_no_leak() {
+    // #126: `match a is [x, y]` boxed the scrutinee into a transient 16-byte box that was never
+    // reclaimed, leaking per match.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+val a: Int32[] = [1, 2]
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    val r = match a
+      is [x, y] => x + y
+      else => 0
+    t = t + r)
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["60000000"]);
+}

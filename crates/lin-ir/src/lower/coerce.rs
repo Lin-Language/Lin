@@ -1233,6 +1233,17 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
         builder.register_owned(coerced, slot_ty.clone());
     } else if made_fresh_array && coerced != t {
         builder.register_owned(coerced, slot_ty.clone());
+    } else if coerced != t
+        && is_nullable_sealed_record(slot_ty)
+        && is_union_ty(value_ty)
+        && !is_nullable_sealed_record(value_ty)
+    {
+        // A BOXED union value (e.g. `if c then { .. } else null`, whose branches build a boxed map)
+        // bound to a `T | Null` sealed-record slot: codegen's `nr_proj` PROJECTS it into a FRESH +1
+        // packed struct (null on the null path; release is null-safe). The source box keeps its own
+        // owner, so nothing else reclaims the projection -- it leaked ~one record per evaluation
+        // (#123). Register it for scope-exit release.
+        builder.register_owned(coerced, slot_ty.clone());
     }
     coerced
 }

@@ -742,7 +742,22 @@ pub(crate) fn lower_match(
     // arm is a scalar literal / catch-all over a scalar scrutinee, in which case dispatch is a
     // native integer compare and the box is pure overhead (see `scrutinee_needs_boxing`).
     let scrut_temp = if scrutinee_needs_boxing(&scrut_ty, arms) {
-        box_to_json(raw_scrut, &scrut_ty, builder)
+        let boxed = box_to_json(raw_scrut, &scrut_ty, builder);
+        // `box_to_json` allocates a FRESH transient 16-byte box unless the scrutinee was already
+        // a union (then it forwards the existing box). Nothing else owns that box, so without
+        // this it leaked once per match evaluation (#126; a sealed record leaked the same way).
+        if boxed != raw_scrut {
+            if is_sealed_scalar_repr(&scrut_ty) {
+                // The sealed->Json box owns its own +1 of the struct (`lin_box_record` retains,
+                // or a fresh materialised map): release shell AND inner at scope exit.
+                builder.register_owned(boxed, Type::TypeVar(u32::MAX));
+            } else {
+                // Every other box borrows the payload (the raw value keeps its own +1), so only
+                // the shell is reclaimed.
+                builder.register_box_shell(boxed);
+            }
+        }
+        boxed
     } else {
         raw_scrut
     };
