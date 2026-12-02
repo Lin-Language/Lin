@@ -3190,6 +3190,10 @@ impl Checker {
 pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
     match ty {
         Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) | Type::Map { .. } => true,
+        // An array pushes only when its element type would (sized scalar, record, map, nested
+        // array, ...), so literals in it adopt the element type; `Int32[]` / `Json[]` keep the
+        // old infer-then-check path (no behaviour change without a non-default expected element).
+        Type::Array(elem) => expected_pushes_into_branches(elem),
         _ => expected_pushes_scalar_width(ty) || type_mentions_strlit(ty),
     }
 }
@@ -3278,6 +3282,9 @@ pub(crate) fn type_is_streamish(ty: &Type) -> bool {
 pub(crate) fn expected_field_needs_directing(ty: &Type) -> bool {
     match ty {
         Type::StrLit(_) | Type::Map { .. } => true,
+        // A non-default sized scalar field: direct the literal so a suffixless numeric literal
+        // adopts the field width (`{ "k": -1 }` against `{ "k": Int8 }`).
+        t if expected_pushes_scalar_width(t) => true,
         Type::Object { sealed: true, .. } => true,
         Type::Object { fields, sealed: false, .. } => fields.values().any(expected_field_needs_directing),
         Type::Array(elem) | Type::Iterator(elem) | Type::Shared(elem) | Type::Stream(elem) => {

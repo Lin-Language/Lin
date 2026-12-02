@@ -29151,3 +29151,60 @@ fn test_map_expected_type_reaches_if_block_and_pinned_init() {
     );
     assert_eq!(out, vec!["1"]);
 }
+
+// Issue #106: expected array/map types reach array and map literals through declared returns,
+// if/match/block tails, nested record fields and arrays of inline records.
+#[test]
+fn test_array_map_literals_take_expected_type() {
+    let out = run(r#"import { print } from "std/io"
+type P = { "a": Int8 }
+val c = true
+val f = (): Int8[] => [-1, -2]
+val g = (): { UInt8: Int8 } => { 200: -5 }
+val l = (): P[] => [{ "a": -1 }]
+val b: UInt8[] = if c then [1, 2] else [3]
+val o: { "xs": UInt8[] } = { "xs": [1, 2] }
+val k: { "k": Int8 }[] = [{ "k": -1 }]
+val m = (): Int8[] =>
+  match c
+    is true => [1]
+    else => [2]
+val bl = (): Int8[] =>
+  val z = 1
+  [-3, 4]
+val lam: () => Int8[] = () => [-7]
+val nested = (): Int8[][] => [[1, -2], [3]]
+print(f())
+print(g())
+print(l())
+print(b)
+print(o)
+print(k)
+print(m())
+print(bl())
+print(lam())
+print(nested())
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "[-1, -2]", "{\"200\": -5}", "[{\"a\": -1}]", "[1, 2]", "{\"xs\": [1, 2]}",
+            "[{\"k\": -1}]", "[1]", "[-3, 4]", "[-7]", "[[1, -2], [3]]",
+        ]
+    );
+}
+
+#[test]
+fn test_array_map_literals_expected_type_rejects_out_of_range() {
+    for (src, msg) in [
+        ("val f = (): Int8[] => [-1, 200]\n", "out of range for type Int8"),
+        ("val g = (): { UInt8: Int8 } => { 300: -5 }\n", "out of range"),
+        ("type P = { \"a\": Int8 }\nval l = (): P[] => [{ \"a\": 500 }]\n", "out of range for type Int8"),
+        ("val c = true\nval b: UInt8[] = if c then [1, 2] else [300]\n", "out of range for type UInt8"),
+        ("val o: { \"xs\": UInt8[] } = { \"xs\": [1, 256] }\n", "out of range for type UInt8"),
+        ("val k: { \"k\": Int8 }[] = [{ \"k\": 128 }]\n", "out of range for type Int8"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains(msg), "for {src}: got {err}");
+    }
+}
