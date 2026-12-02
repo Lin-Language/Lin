@@ -176,7 +176,6 @@ impl Checker {
                             }).unwrap_or_default();
                             let field_ty = if let Type::Object { fields: ref obj_fields, .. } = ty {
                                 obj_fields.get(&key).cloned().unwrap_or(Type::Null)
-                            } else if let Some(t) = self.string_map_pattern_field_type(&ty) { t
                             } else { Type::TypeVar(u32::MAX) };
                             let slot = match &f.pattern {
                                 lin_parse::ast::Pattern::Ident(name, name_span) => {

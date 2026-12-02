@@ -27851,7 +27851,7 @@ fn test_anyval_in_union_alias_fixed_and_record_not_assignable_to_concrete() {
 
 // -----------------------------------------------------------------------------
 // Issue #53: union/AnyVal-key indexing (owned/borrowed mismatch leak, union with an array arm),
-// and typed string-map object patterns.
+// and concrete-key index dispatch.
 // -----------------------------------------------------------------------------
 
 #[test]
@@ -27889,29 +27889,53 @@ print("${ f(m, 2) }")
 }
 
 #[test]
-fn test_string_map_object_pattern_binds_value_or_null() {
+fn test_anyval_key_non_int_non_string_key_is_null() {
+    // Float / Bool / Null keys match nothing: `Null`, never a `LinString*` read of their bits.
+    // Unsigned int keys still index arrays.
     let output = run_rc_strict(r#"import { print } from "std/io"
-val m: { String: Int32 } = { "a": 4 }
-val { "a": x, "b": y } = m
-print("${x} ${y}")
-val f = ({ "a": a, "b": b }: { String: Int32 }) => "${a} ${b}"
-print(f(m))
-val g = (v: { String: Int32 }) =>
-  match v
-    is { "a": a } => "${a}"
-    else => "none"
-print(g(m))
+val get = (j: AnyVal, k: AnyVal): AnyVal => j[k]
+print("${ get({ "a": 1 }, 1.5) }")
+print("${ get({ "a": 1 }, true) }")
+print("${ get({ "a": 1 }, null) }")
+print("${ get([5, 6], 1.5) }")
+val u: UInt8 = 1
+print("${ get([5, 6], u) }")
 "#);
-    assert_eq!(output, vec!["4 null", "4 null", "4"]);
+    assert_eq!(output, vec!["null", "null", "null", "null", "6"]);
 }
 
 #[test]
-fn test_string_map_object_pattern_field_is_nullable() {
-    let (ok, msg) = check_source("\
-val m: { String: Int32 } = { \"a\": 4 }
-val { \"a\": x } = m
-val z: Int32 = x
-");
-    assert!(!ok);
-    assert!(msg.contains("Int32 | Null"), "got: {msg}");
+fn test_union_array_or_int_map_with_concrete_key() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (o: Int32[] | { Int32: Int32 }, k: Int32): AnyVal => o[k]
+val m: { Int32: Int32 } = { 1: 5 }
+val a: Int32[] = [7, 8]
+print("${ f(m, 1) }")
+print("${ f(a, 1) }")
+print("${ f(m, 9) }")
+"#);
+    assert_eq!(output, vec!["5", "8", "null"]);
+}
+
+#[test]
+fn test_anyval_key_string_index_concrete_result_and_record_no_leak() {
+    // Concrete (non-union) results from the owned-box dispatch must release the box; a sealed record
+    // boxed in an AnyVal is readable by string key.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+val gs = (j: AnyVal, k: AnyVal): String | Null => j[k]
+val obj: AnyVal = { "a": "xyz" }
+var n = 0
+range(0, 200000).for(i =>
+  val w = gs(obj, "a")
+  n = n + 1
+)
+print("${n}")
+type R = { "a": String, "b": Int32 }
+val r: R = { "a": "q", "b": 2 }
+val ra: AnyVal = r
+val get = (j: AnyVal, k: AnyVal): AnyVal => j[k]
+print("${ get(ra, "b") } ${ get(ra, "zz") }")
+"#);
+    assert_eq!(output, vec!["200000", "2 null"]);
 }

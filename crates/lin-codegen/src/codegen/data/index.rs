@@ -1,7 +1,7 @@
 use super::super::builder_ext::BuilderExt;
 use inkwell::values::BasicValueEnum;
 use inkwell::{AddressSpace, IntPredicate};
-use lin_common::tags::{TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD};
+use lin_common::tags::{TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64};
 use lin_check::types::Type;
 use super::super::Codegen;
 
@@ -70,6 +70,21 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Finish an index whose runtime read produced an OWNED +1 `TaggedVal*` (`res`, possibly null).
+    /// A union result is that box as-is. A concrete result is unboxed, a heap payload is retained so
+    /// it outlives the box, and the box is released — otherwise the box would leak every evaluation.
+    fn finish_owned_box_result(&mut self, res: BasicValueEnum<'ctx>, result_ty: &Type) -> BasicValueEnum<'ctx> {
+        if Self::is_union_type(result_ty) {
+            return res;
+        }
+        let unboxed = self.unbox_tagged_val_to_type(res, result_ty);
+        if Self::result_is_heap_pointer(result_ty) && unboxed.is_pointer_value() {
+            self.emit_rc_retain_inline(unboxed.into_pointer_value());
+        }
+        self.builder.call(self.rt.tagged_release, &[res.into()], "");
+        unboxed
+    }
+
     pub(crate) fn compile_ir_index(&mut self, obj: BasicValueEnum<'ctx>, key: BasicValueEnum<'ctx>, obj_ty: &Type, key_ty: &Type, result_ty: &Type, obj_repr: &lin_ir::repr::Repr, nonneg: bool, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         if !obj.is_pointer_value() {
@@ -119,7 +134,7 @@ impl<'ctx> Codegen<'ctx> {
             };
             let f = self.get_or_declare_fn("lin_union_get_int", ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
             let res = self.builder.call(f, &[obj.into(), idx.into()], "ir_any_iget").try_as_basic_value().unwrap_basic();
-            return if Self::is_union_type(result_ty) { res } else { self.unbox_tagged_val_to_type(res, result_ty) };
+            return self.finish_owned_box_result(res, result_ty);
         }
         // When the object is statically Json/union, `obj` is a TaggedVal* wrapping the
         // real Array/Object pointer — unbox it to the raw container pointer before
@@ -154,11 +169,22 @@ impl<'ctx> Codegen<'ctx> {
             let i8t = self.context.i8_type();
             let is_i32 = self.builder.int_compare(IntPredicate::EQ, k_tag, i8t.const_int(TAG_INT32 as u64, false), "ir_k_i32");
             let is_i64 = self.builder.int_compare(IntPredicate::EQ, k_tag, i8t.const_int(TAG_INT64 as u64, false), "ir_k_i64");
-            let is_int = self.builder.or(is_i32, is_i64, "ir_k_int");
+            let is_u64 = self.builder.int_compare(IntPredicate::EQ, k_tag, i8t.const_int(TAG_UINT64 as u64, false), "ir_k_u64");
+            let is_i32_64 = self.builder.or(is_i32, is_i64, "ir_k_int0");
+            let is_int = self.builder.or(is_i32_64, is_u64, "ir_k_int");
+            let is_strk = self.builder.int_compare(IntPredicate::EQ, k_tag, i8t.const_int(TAG_STR as u64, false), "ir_k_str");
             let int_b = self.context.append_basic_block(llvm_fn, "ir_idx_intk");
+            let chk_str_b = self.context.append_basic_block(llvm_fn, "ir_idx_chkstrk");
             let str_b = self.context.append_basic_block(llvm_fn, "ir_idx_strk");
+            let badk_b = self.context.append_basic_block(llvm_fn, "ir_idx_badk");
             let mrg = self.context.append_basic_block(llvm_fn, "ir_idx_kmrg");
-            self.builder.conditional_branch(is_int, int_b, str_b);
+            self.builder.conditional_branch(is_int, int_b, chk_str_b);
+            // A Float/Bool/Null/other key matches no array element or map key: it is `Null`
+            // (safe-bracket §7.1) — never read its payload bits as a `LinString*`.
+            self.builder.position_at_end(chk_str_b);
+            self.builder.conditional_branch(is_strk, str_b, badk_b);
+            self.builder.position_at_end(badk_b);
+            self.builder.unconditional_branch(mrg);
             // int key → array get (always returns a valid TaggedVal*).
             self.builder.position_at_end(int_b);
             let idx = self.unbox_value(key, &Type::Int64).into_int_value();
@@ -178,30 +204,42 @@ impl<'ctx> Codegen<'ctx> {
             let key_raw = self.builder.call(self.rt.unbox_ptr, &[key.into()], "ir_idxk_str").try_as_basic_value().unwrap_basic();
             let obj_tag = self.builder.call(self.rt.get_tag, &[obj.into()], "ir_idx_otag").try_as_basic_value().unwrap_basic().into_int_value();
             let is_map = self.builder.int_compare(IntPredicate::EQ, obj_tag, i8t.const_int(TAG_MAP as u64, false), "ir_idx_ismap");
+            let is_rec = self.builder.int_compare(IntPredicate::EQ, obj_tag, i8t.const_int(TAG_RECORD as u64, false), "ir_idx_isrec");
             let mget_b = self.context.append_basic_block(llvm_fn, "ir_idx_mget");
+            let chk_rec_b = self.context.append_basic_block(llvm_fn, "ir_idx_chkrec");
+            let rec_b = self.context.append_basic_block(llvm_fn, "ir_idx_recget");
             let onull_b = self.context.append_basic_block(llvm_fn, "ir_idx_onull");
             let omrg = self.context.append_basic_block(llvm_fn, "ir_idx_omrg");
-            self.builder.conditional_branch(is_map, mget_b, onull_b);
+            self.builder.conditional_branch(is_map, mget_b, chk_rec_b);
             self.builder.position_at_end(mget_b);
             let mget_borrowed = self.builder.call(self.rt.map_get, &[container.into(), key_raw.into()], "ir_idx_msget").try_as_basic_value().unwrap_basic();
-            // Normalise to OWNED (+1) so both key arms agree (null stays null).
+            // Normalise to OWNED (+1) so all arms agree (null stays null).
             let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
             let mget = self.builder.call(clone_fn, &[mget_borrowed.into()], "ir_idx_msclone").try_as_basic_value().unwrap_basic();
             let mget_exit = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(omrg);
+            self.builder.position_at_end(chk_rec_b);
+            self.builder.conditional_branch(is_rec, rec_b, onull_b);
+            // Sealed record (TAG_RECORD) boxed in the AnyVal: descriptor-driven field read, returns an
+            // OWNED +1 box (or null).
+            self.builder.position_at_end(rec_b);
+            let rec_get_fn = self.get_or_declare_fn("lin_record_get_field", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            let rec_res = self.builder.call(rec_get_fn, &[container.into(), key_raw.into()], "ir_idx_recget").try_as_basic_value().unwrap_basic();
+            let rec_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(omrg);
             self.builder.position_at_end(onull_b);
             self.builder.unconditional_branch(omrg);
             self.builder.position_at_end(omrg);
             let ophi = self.builder.phi(ptr_ty, "ir_idx_ophi");
-            ophi.add_incoming(&[(&mget, mget_exit), (&ptr_ty.const_null(), onull_b)]);
+            ophi.add_incoming(&[(&mget, mget_exit), (&rec_res, rec_exit), (&ptr_ty.const_null(), onull_b)]);
             let str_res = ophi.as_basic_value();
             let str_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(mrg);
             self.builder.position_at_end(mrg);
             let phi = self.builder.phi(ptr_ty, "ir_idx_kphi");
-            phi.add_incoming(&[(&arr_res, int_exit), (&str_res, str_exit)]);
+            phi.add_incoming(&[(&arr_res, int_exit), (&str_res, str_exit), (&ptr_ty.const_null(), badk_b)]);
             let res = phi.as_basic_value();
-            return if Self::is_union_type(result_ty) { res } else { self.unbox_tagged_val_to_type(res, result_ty) };
+            return self.finish_owned_box_result(res, result_ty);
         }
         // Union/nullable wrapper around a typed int-keyed map: when `obj_ty` is a union (e.g.
         // `{ UInt8: V } | Null`) AND the union contains a Map variant whose key is an integer type,
@@ -228,6 +266,15 @@ impl<'ctx> Codegen<'ctx> {
                 Type::Map { key: k, .. } if k.is_integer() => Some(()),
                 _ => None,
             };
+            if int_map_variant.is_some() && obj_could_be_array {
+                // The receiver may be an ARRAY or a map at runtime: `lin_map_get_int` would read an
+                // array as a map. Dispatch on the runtime tag; returns an OWNED +1 box
+                // (`index_result_convention` reports `Own` for this shape).
+                let i64_key = self.int_map_key_to_i64(key, key_ty);
+                let f = self.get_or_declare_fn("lin_union_get_int", ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
+                let res = self.builder.call(f, &[obj.into(), i64_key.into()], "ir_nm_uget").try_as_basic_value().unwrap_basic();
+                return self.finish_owned_box_result(res, result_ty);
+            }
             if int_map_variant.is_some() {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
                 // lin_map_get_int returns a BORROWED interior `*const TaggedVal`.

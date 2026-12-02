@@ -423,7 +423,11 @@ pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
     // as the plain `Type::Map` case above). Without this guard, `key_ty.is_numeric()` below
     // would declare the result `Own` and the scope-exit Release would free an interior pointer.
     if key_ty.is_integer() {
-        let has_int_map = match obj_ty {
+        // A union that ALSO has an array/AnyVal arm is read through `lin_union_get_int` (runtime tag
+        // dispatch), which returns an OWNED +1 box — not the borrowed `lin_map_get_int` slot.
+        let could_be_array = matches!(obj_ty, Type::Union(vs)
+            if vs.iter().any(|v| matches!(v, Type::Array(_) | Type::FixedArray(_)) || v.is_any_val()));
+        let has_int_map = !could_be_array && match obj_ty {
             Type::Union(vs) => vs.iter().any(|v| matches!(v, Type::Map { key: k, .. } if k.is_integer())),
             _ => false,
         };

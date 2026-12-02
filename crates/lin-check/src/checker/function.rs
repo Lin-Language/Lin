@@ -284,8 +284,6 @@ impl Checker {
                     }).unwrap_or_default();
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = value_ty {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
-                    } else if let Some(t) = self.string_map_pattern_field_type(value_ty) {
-                        t
                     } else {
                         // KEEP: param type is AnyVal/union/generic — field type is dynamically unknowable;
                         // AnyVal is the correct static type for a field destructured from a dynamic record.

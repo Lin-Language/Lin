@@ -285,8 +285,6 @@ impl Checker {
 
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = scrutinee_ty {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
-                    } else if let Some(t) = self.string_map_pattern_field_type(scrutinee_ty) {
-                        t
                     } else {
                         self.env.fresh_type_var()
                     };
@@ -459,8 +457,6 @@ impl Checker {
 
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = ty {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
-                    } else if let Some(t) = self.string_map_pattern_field_type(ty) {
-                        t
                     } else if ty.is_any_val() {
                         crate::resolve::any_val_type()
                     } else {
@@ -608,16 +604,6 @@ impl Checker {
 }
 
 impl Checker {
-    /// The type a string-keyed `{ String: V }` map yields for a named-field object pattern
-    /// (`val { "a": x } = m`): `V | Null` (a missing key is `Null`, spec §6.1) — the same type as
-    /// `m["a"]`. `None` when `ty` is not a string-keyed map (aliases peeled).
-    pub(crate) fn string_map_pattern_field_type(&self, ty: &Type) -> Option<Type> {
-        match self.resolve_named_body(ty) {
-            Some(Type::Map { key, value, .. }) if !key.is_integer() => Some(Type::flatten_union(vec![*value, Type::Null])),
-            _ => None,
-        }
-    }
-
     /// An object pattern that names fields can never match an integer-keyed map `{ Int: V }` (its
     /// keys are not strings), and would otherwise bind untyped Nulls. Reject it (issue #32). Aliases
     /// are peeled via `resolve_named_body` (chains), and `| Null` is ignored: the pattern is rejected
