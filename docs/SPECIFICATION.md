@@ -1347,7 +1347,7 @@ A `match` that omits `else` must exhaustively cover the static type of the scrut
 - For closed unions whose arms are all `is` patterns over primitive types, `Null`, or literal values, exhaustiveness is a **compile-time error** when not covered.
 - For all other patterns (`has`, structural shapes, tagged unions, mixed arms), exhaustiveness is a **warning** only.
 
-Adding `else` always satisfies exhaustiveness.
+Adding a guard-free `else` always satisfies exhaustiveness. A guarded arm (`else when cond =>`, `is T when cond =>`) never counts towards coverage, because its guard may be false: a guarded `else` is not a catch-all and a guarded `is T` does not cover `T`. A match whose only catch-all is guarded is rejected ("the `else when ...` arm has a guard; add a final `else =>`").
 
 ## 13. Type Narrowing
 

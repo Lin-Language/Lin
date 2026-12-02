@@ -30,6 +30,33 @@ pub fn check_exhaustiveness(
     arms: &[TypedMatchArm],
     span: Span,
 ) -> Vec<Diagnostic> {
+    // A guarded arm (`... when cond`) may not be selected even when its pattern matches, so it
+    // never contributes to coverage: a guarded `else` is not a catch-all and a guarded `is X`
+    // does not cover X.
+    if arms.iter().any(|a| a.guard.is_some()) {
+        let unguarded: Vec<TypedMatchArm> =
+            arms.iter().filter(|a| a.guard.is_none()).cloned().collect();
+        let guarded_else = arms
+            .iter()
+            .any(|a| a.guard.is_some() && matches!(a.pattern, TypedMatchPattern::Else));
+        let hint = "the `else when ...` arm has a guard; add a final `else =>`";
+        let mut diags = check_exhaustiveness(scrutinee_ty, &unguarded, span);
+        if guarded_else {
+            let closed = matches!(scrutinee_ty, Type::Union(_) | Type::Bool | Type::IntLit(_));
+            let has_plain_else = unguarded
+                .iter()
+                .any(|a| matches!(a.pattern, TypedMatchPattern::Else));
+            if diags.is_empty() && !closed && !has_plain_else {
+                // Open type: only a guard-free `else` can make the match total.
+                diags.push(Diagnostic::error(span, format!("match is not exhaustive: {hint}")));
+            } else {
+                for d in diags.iter_mut() {
+                    d.message = format!("{} ({hint})", d.message);
+                }
+            }
+        }
+        return diags;
+    }
     let has_else = arms.iter().any(|a| matches!(a.pattern, TypedMatchPattern::Else));
 
     // An `else` arm makes the match trivially exhaustive.

@@ -318,6 +318,54 @@ val result = match x
     assert!(result.is_ok(), "Fully covered union match should be ok: {:?}", result.err());
 }
 
+#[test]
+fn test_match_guarded_else_only_rejected() {
+    let src = r#"
+val n: Int32 = 5
+val r = match n
+  else when n > 0 => "pos"
+"#;
+    let err = format!("{:?}", parse_and_check(src).err());
+    assert!(err.contains("has a guard"), "guarded else alone must be rejected: {err}");
+}
+
+#[test]
+fn test_match_guarded_else_then_plain_else_ok() {
+    let src = r#"
+val n: Int32 = 5
+val r = match n
+  else when n > 0 => "pos"
+  else => "other"
+"#;
+    let result = parse_and_check(src);
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+#[test]
+fn test_match_guarded_is_does_not_cover_variant() {
+    let src = r#"
+val x: Int32 | String = 42
+val r = match x
+  is Int32 when x > 0 => "pos"
+  is String => "s"
+"#;
+    let err = format!("{:?}", parse_and_check(src).err());
+    assert!(err.contains("non-exhaustive"), "guarded `is` must not cover its variant: {err}");
+}
+
+#[test]
+fn test_match_guarded_is_with_unguarded_sibling_ok() {
+    let src = r#"
+val x: Int32 | String = 42
+val r = match x
+  is Int32 when x > 0 => "pos"
+  is Int32 => "nonpos"
+  is String => "s"
+"#;
+    let result = parse_and_check(src);
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
 // M17: Transferability check
 #[test]
 fn test_async_function_return_type_rejected() {
