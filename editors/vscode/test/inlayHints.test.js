@@ -11,9 +11,10 @@ const fs = require("fs");
 const path = require("path");
 
 const { _test } = require(path.join(__dirname, "..", "client.js"));
+const activate = require(path.join(__dirname, "..", "client.js")).activate;
 const {
   inlayHintTooltipMarkdown, pickSettingScope, nextInlayHintsEnabled, scopeField, decorateInlayHint,
-  provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor,
+  provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope, forgetStaleLinEditor, getPlatformDir,
   INLAY_SETTINGS, INLAY_HIDE_CMDS, INLAY_TOGGLE_CMDS, INLAY_TOOLTIP_TRUSTED_COMMANDS,
 } = _test;
 
@@ -29,6 +30,8 @@ const GET_ORDER = [
 let stores; // section -> key -> { <inspect field>: value }
 let configCalls; // [{ section, scope }]
 function resetConfig(initial = {}) {
+  vscode.workspace.workspaceFolders = undefined;
+  vscode.workspace.getWorkspaceFolder = () => undefined;
   stores = { lin: {}, editor: {}, ...JSON.parse(JSON.stringify(initial)) };
   configCalls = [];
   vscode.workspace.getConfiguration = (section, scope) => {
@@ -272,6 +275,7 @@ test("no Lin document: single folder is used, multi-root uses no folder scope", 
 test("editor setting is scoped to the most recent Lin document; lin.* is unscoped", async () => {
   resetConfig();
   const linUri = { fsPath: "/w/a.lin" };
+  vscode.workspace.getWorkspaceFolder = () => ({ uri: { fsPath: "/w" }, name: "w" });
   rememberLinEditor({ document: { languageId: "lin", uri: linUri } });
   vscode.window.activeTextEditor = { document: { languageId: "markdown", uri: { fsPath: "/w/README.md" } } };
   readSetting(INLAY_SETTINGS.all);
@@ -279,6 +283,66 @@ test("editor setting is scoped to the most recent Lin document; lin.* is unscope
   assert.deepStrictEqual(configCalls[0], { section: "editor", scope: { uri: linUri, languageId: "lin" } });
   assert.deepStrictEqual(configCalls[1], { section: "lin", scope: undefined });
   vscode.window.activeTextEditor = undefined;
+});
+
+test("lastLinUri is cleared only when its folder is removed", () => {
+  resetConfig();
+  const folderA = { uri: { fsPath: "/a" }, name: "a" };
+  const folderB = { uri: { fsPath: "/b" }, name: "b" };
+  const inA = { fsPath: "/a/x.lin" };
+  vscode.workspace.workspaceFolders = [folderA, folderB];
+  rememberLinEditor({ document: { languageId: "lin", uri: inA } });
+  assert.deepStrictEqual(linConfigScope(), { uri: inA, languageId: "lin" });
+  // Removing an unrelated folder keeps it.
+  forgetStaleLinEditor({ removed: [folderB], added: [] });
+  assert.deepStrictEqual(linConfigScope(), { uri: inA, languageId: "lin" });
+  // A file outside any folder (untitled / outside workspace) is never forgotten by unrelated events.
+  const outside = { fsPath: "/elsewhere/y.lin" };
+  rememberLinEditor({ document: { languageId: "lin", uri: outside } });
+  forgetStaleLinEditor({ removed: [folderA], added: [] });
+  assert.deepStrictEqual(linConfigScope(), { uri: outside, languageId: "lin" });
+  // Removing the containing folder forgets it; multi-root then has no folder scope.
+  rememberLinEditor({ document: { languageId: "lin", uri: inA } });
+  vscode.workspace.workspaceFolders = [folderB, { uri: { fsPath: "/c" }, name: "c" }];
+  forgetStaleLinEditor({ removed: [folderA], added: [] });
+  assert.deepStrictEqual(linConfigScope(), { languageId: "lin" });
+});
+
+test("activate: missing lin-lsp skips only the client; commands/providers still register", () => {
+  const registered = [];
+  let taskProvider = false;
+  vscode.tasks.registerTaskProvider = () => ((taskProvider = true), { dispose() {} });
+  vscode.commands.registerCommand = (id) => (registered.push(id), { dispose() {} });
+  const ctx = {
+    extensionPath: "/nonexistent-ext", subscriptions: [],
+    environmentVariableCollection: { prepend() {} },
+  };
+  const savedPath = process.env.PATH;
+  const errors = [];
+  const origErr = vscode.window.showErrorMessage;
+  vscode.window.showErrorMessage = (m) => errors.push(m);
+  process.env.PATH = "/nonexistent-dir";
+  try {
+    try { activate(ctx); } catch (_) { /* the stub lacks the Test Explorer API; everything asserted below runs before it */ }
+  } finally {
+    process.env.PATH = savedPath;
+    vscode.window.showErrorMessage = origErr;
+  }
+  assert.strictEqual(errors.length, 1);
+  assert.ok(/lin-lsp/.test(errors[0]));
+  assert.ok(registered.includes(INLAY_TOGGLE_CMDS.all), "commands must still register");
+  assert.ok(taskProvider, "task provider must still register");
+});
+
+test("getPlatformDir: known targets map; unknown archs/platforms are null", () => {
+  assert.strictEqual(getPlatformDir("linux", "x64"), "linux-x64");
+  assert.strictEqual(getPlatformDir("linux", "arm64"), "linux-arm64");
+  assert.strictEqual(getPlatformDir("darwin", "arm64"), "darwin-arm64");
+  assert.strictEqual(getPlatformDir("darwin", "x64"), "darwin-x64");
+  assert.strictEqual(getPlatformDir("win32", "x64"), "win32-x64");
+  assert.strictEqual(getPlatformDir("linux", "arm"), null);
+  assert.strictEqual(getPlatformDir("linux", "riscv64"), null);
+  assert.strictEqual(getPlatformDir("freebsd", "x64"), null);
 });
 
 test("nextInlayHintsEnabled round-trips each mode", () => {
