@@ -24533,6 +24533,60 @@ print("${m2["missing"] ?? -1}")
     assert_eq!(output, vec!["1", "2", "-1"]);
 }
 
+/// Build `source` under `LIN_VERIFY_RC=strict` (the static RC-balance verifier fails the build on
+/// any imbalance), run the binary, and return its stdout lines.
+fn run_rc_strict(source: &str) -> Vec<String> {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(
+        compile.status.success(),
+        "strict build failed:\nstderr: {}",
+        String::from_utf8_lossy(&compile.stderr),
+    );
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect()
+}
+
+#[test]
+fn test_map_spread_nullable_sealed_record() {
+    // Issue #31: spreading a `P | Null` (sealed named record) into a map must materialize the
+    // packed struct (not read it as a LinMap) and treat null as a no-op.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val pn: P | Null = p
+val nn: P | Null = null
+val k = "a"
+print({ ...pn, [k]: 9 })
+print({ ...nn, [k]: 9 })
+val viaIf: { String: Int32 } = { ...(if true then p else null), "b": 9 }
+print(viaIf)
+val viaIfNull: { String: Int32 } = { ...(if false then p else null), "b": 9 }
+print(viaIfNull)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"x": 1, "y": 2, "a": 9}"#,
+            r#"{"a": 9}"#,
+            r#"{"x": 1, "y": 2, "b": 9}"#,
+            r#"{"b": 9}"#,
+        ]
+    );
+}
+
 #[test]
 fn test_computed_key_reduce_string_frequency() {
     // `{ ...acc, [id]: … }` in a reduce callback with a `{ String: Int32 }` seed.

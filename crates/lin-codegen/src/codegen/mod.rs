@@ -2206,10 +2206,8 @@ impl<'ctx> Codegen<'ctx> {
                                                     let merge_fn = self.get_or_declare_fn("lin_map_merge",
                                                         void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                                                     let s_ty = func.temp_types.get(s).cloned().unwrap_or(Type::Null);
-                                                    let src = if Self::is_union_type(&s_ty) {
-                                                        self.builder.call(self.rt.unbox_ptr, &[sv.into()], "ir_spread_unbox").try_as_basic_value().unwrap_basic()
-                                                    } else { sv };
-                                                    self.builder.call(merge_fn, &[map_ptr.into(), src.into()], "");
+                                                    let cur_fn = ir_fn_to_llvm[&func.id];
+                                                    self.emit_spread_merge(merge_fn, map_ptr, sv, &s_ty, cur_fn);
                                                 }
                                             }
                                         }
@@ -2391,10 +2389,8 @@ impl<'ctx> Codegen<'ctx> {
                                                 let merge_fn = self.get_or_declare_fn("lin_map_merge",
                                                     void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                                                 let s_ty = func.temp_types.get(s).cloned().unwrap_or(Type::Null);
-                                                let src = if Self::is_union_type(&s_ty) {
-                                                    self.builder.call(self.rt.unbox_ptr, &[sv.into()], "ir_spread_unbox").try_as_basic_value().unwrap_basic()
-                                                } else { sv };
-                                                self.builder.call(merge_fn, &[obj_ptr.into(), src.into()], "");
+                                                let cur_fn = ir_fn_to_llvm[&func.id];
+                                                self.emit_spread_merge(merge_fn, obj_ptr, sv, &s_ty, cur_fn);
                                             }
                                         }
                                         continue;
