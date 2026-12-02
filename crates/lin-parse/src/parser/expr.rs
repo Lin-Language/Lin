@@ -636,6 +636,7 @@ impl Parser {
                 }
                 lin_lex::InterpPart::Expr(tokens) => {
                     let mut sub_parser = Parser::new(tokens);
+                    sub_parser.source = self.source.clone();
                     let expr = sub_parser.parse_expr();
                     string_parts.push(StringPart::Expr(expr));
                 }
@@ -887,7 +888,7 @@ impl Parser {
                 {
                     break;
                 }
-                if !self.at_match_arm_start() {
+                if !self.at_match_arm_start() && !self.at_bare_arm() {
                     break;
                 }
                 let col = self.current_column();
@@ -925,6 +926,14 @@ impl Parser {
         self.suppress_is_has = prev;
         self.match_arm_floor = prev_floor;
         e
+    }
+
+    /// A token directly followed by `=>` (e.g. `0 =>`, `Int =>`): not a valid arm head, but treated
+    /// as an arm start so `parse_match_arm` reports the clear "must start with `is`" error
+    /// instead of the match silently ending and a confusing `expected RParen` appearing.
+    fn at_bare_arm(&self) -> bool {
+        matches!(self.peek_next_kind(), TokenKind::Arrow)
+            && !matches!(self.peek_kind(), TokenKind::Arrow | TokenKind::Newline | TokenKind::Dedent | TokenKind::Indent)
     }
 
     /// True when the cursor is on a token that can begin a match arm (`is`/`has`/`else`/`when`).

@@ -57,7 +57,7 @@ val s = suite("std/object", [
 
   // ADR-086 (revised): keys over a non-String-keyed map returns the keys in their NATIVE type
   // (a `{ UInt8: V }` map yields a `UInt8[]` of integers), usable to re-index the map and in
-  // arithmetic. `values`/`entries` are unchanged (entries' key element stays stringified).
+  // arithmetic. `entries` keys are native too (ADR-090).
   test("keys over an int-keyed map are native integers", () =>
     var m: { UInt8: String } = {}
     m[3] = "three"
@@ -73,7 +73,113 @@ val s = suite("std/object", [
       expect(m[k[0]] ?? "?").toBe("three"),
       expect(k[0] + 1).toBe(4),
       expect(v[0]).toBe("three"),
-      expect(e[0][0]).toBe("3")
+      expect(e[0][0]).toBe(3)
+    ]
+  ),
+
+  // ADR-090: `values`/`entries` are generic over the map's key and value types — `V[]` and
+  // `[K, V][]` in their NATIVE types. Arithmetic on the results proves they are natively typed (an
+  // `AnyVal` element would not type-check in `+`/`*`).
+  test("values/entries over a String-keyed map are natively typed", () =>
+    var m: { String: Int32 } = {}
+    m["a"] = 1
+    m["b"] = 2
+    val v = m.values()
+    val e = m.entries()
+    var sum = 0
+    var keyLen = 0
+    m.entries(([k, x]) =>
+      sum = sum + x * 10
+      keyLen = keyLen + k.length()
+    )
+    [
+      expect(v[0] + v[1]).toBe(3),
+      expect(e[1][0]).toBe("b"),
+      expect(e[1][1] * 100).toBe(200),
+      expect(sum).toBe(30),
+      expect(keyLen).toBe(2)
+    ]
+  ),
+
+  test("values/entries over an Int32-keyed map yield native Int32 keys", () =>
+    var m: { Int32: String } = {}
+    m[-5] = "neg"
+    m[7] = "seven"
+    val e = m.entries()
+    var keySum = 0
+    m.entries(([k, s]) => keySum = keySum + k * 2)
+    [
+      expect(e[0][0] - 1).toBe(-6),
+      expect(e[1][1]).toBe("seven"),
+      expect(m.values()[0]).toBe("neg"),
+      expect(keySum).toBe(4)
+    ]
+  ),
+
+  test("values/entries over a UInt8-keyed Float64 map are native", () =>
+    var m: { UInt8: Float64 } = {}
+    m[3] = 1.5
+    m[10] = 2.25
+    val v = m.values()
+    val e = m.entries()
+    var total = 0.0
+    var keys2 = 0i64
+    m.entries(([k, x]) =>
+      total = total + x * 2.0
+      keys2 = keys2 + k + 1
+    )
+    // `fromEntries` is generic over the key, so an integer-keyed map round-trips.
+    val back = m.entries().fromEntries()
+    [
+      expect(v[0] + v[1]).toBe(3.75),
+      expect(e[1][0] + 1).toBe(11),
+      expect(e[0][1] * 2.0).toBe(3.0),
+      expect(m[e[1][0]] ?? 0.0).toBe(2.25),
+      expect(total).toBe(7.5),
+      expect(keys2).toBe(15i64),
+      expect(back[10] ?? 0.0).toBe(2.25),
+      expect(back.keys()[0] + 0).toBe(3)
+    ]
+  ),
+
+  test("values/entries keep a null-valued entry", () =>
+    var m: { String: Int32 | Null } = {}
+    m["a"] = 1
+    m["b"] = null
+    [
+      expect(m.values().length()).toBe(2),
+      expect(m.values()[1]).toBe(null),
+      expect(m.entries()[1][1]).toBe(null)
+    ]
+  ),
+
+  // A plain record / `AnyVal` object: keys are `String`, values `AnyVal` (a record's field types are
+  // heterogeneous in general, and it reaches the generic body boxed — ADR-090).
+  test("values/entries over a record yield String keys and AnyVal values", () =>
+    val r = { "a": 1, "b": "x" }
+    val v = r.values()
+    val e = r.entries()
+    var ks = ""
+    r.entries(([k, x]) => ks = "${ks}${k}")
+    [
+      expect(v.length()).toBe(2),
+      expect(v[1]).toBe("x"),
+      expect(e[0][0].length()).toBe(1),
+      expect(e[0][1]).toBe(1),
+      expect(ks).toBe("ab")
+    ]
+  ),
+
+  test("values/entries over an AnyVal object", () =>
+    val j: AnyVal = { "q": [1, 2], "r": true }
+    val e = j.entries()
+    var ks = ""
+    j.entries(([k, x]) => ks = "${ks}${k}")
+    [
+      expect(j.values().length()).toBe(2),
+      expect(j.values()[1]).toBe(true),
+      expect(e[0][0].length()).toBe(1),
+      expect(ks).toBe("qr")
     ]
   ),
 

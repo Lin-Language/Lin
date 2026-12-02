@@ -5081,7 +5081,7 @@ fn stmt_uses_slot(slot: usize, stmt: &TypedStmt) -> bool {
 //   (a) `obj` is a `Type::Map` receiver (a raw `LinMap*` in IR), AND
 //   (b) `f` is an inlinable capturing lambda
 //
-// …we bypass the stdlib body (which materializes a full entries array via `lin_entries_any`)
+// …we bypass the stdlib body (a `lin_keys` loop doing a per-key lookup and pair build — ADR-090)
 // and emit a direct slot-walk loop instead:
 //
 //   len = lin_map_raw_len(map)
