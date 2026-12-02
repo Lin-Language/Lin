@@ -200,6 +200,11 @@ impl LanguageServer for Backend {
     }
 
     async fn initialized(&self, _: InitializedParams) {
+        // Warm the stdlib signature table (type-checks every stdlib module) off the async runtime,
+        // so the first `(` doesn't pay for it inside a request.
+        tokio::task::spawn_blocking(|| {
+            std::sync::LazyLock::force(&STDLIB_SIGNATURES);
+        });
         self.client
             .log_message(MessageType::INFO, "lin-lsp ready")
             .await;
@@ -1041,53 +1046,37 @@ impl LanguageServer for Backend {
             None => return Ok(None),
         };
         let base_dir = file_dir(uri);
-        let analysis = analyse_cached(&source, base_dir.as_deref());
         let offset = position_to_offset(&source, pos);
-
-        // Resolve a callee's doc comment by NAME: a local declaration in this file first (its leading
-        // block lives in `source`), then the cross-file index (imports + own exports).
         let module_id = uri.to_file_path().ok().map(|p| canonical_id(&p));
-        let index = WORKSPACE_INDEX.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let resolve = |name: &str| -> Option<DocComment> {
-            if let Some(span) = local_decl_name_span(&analysis.module, name) {
-                if let Some(doc) = extract_doc(&source, span) {
-                    if !doc.is_empty() {
-                        return Some(doc);
-                    }
-                }
-            }
-            if let Some(doc) = module_id
-                .as_deref()
-                .and_then(|mid| resolve_doc_via_index(&index, mid, name))
-                .filter(|d| !d.is_empty())
-            {
-                return Some(doc);
-            }
-            // A stdlib owner the file index didn't resolve: an import from a `std/` module, or an
-            // UNIMPORTED stdlib function (`xs.reduce(` typed before `reduce` is imported — signature
-            // help then shows that stdlib export's declared signature, so show its doc too).
-            let (owner, export) = match collect_import_names(&analysis.module)
-                .into_iter()
-                .find(|(local, _, _)| local == name)
-            {
-                Some((_, export, module)) if module.starts_with("std/") => (module, export),
-                Some(_) => return None,
-                None => {
-                    let c = STDLIB_ALL_CANDIDATES.iter().find(|c| c.name == name && c.ty.contains("=>"))?;
-                    (c.module.clone(), name.to_string())
-                }
-            };
-            resolve_doc_via_index(&index, &owner, &export).filter(|d| !d.is_empty())
-        };
-        // Userland imports: the owner file's source (from the index), so signature help can read the
-        // callee's parameter names from its declaration.
-        let owner_source = |name: &str| -> Option<(String, String)> {
-            let mid = module_id.as_deref()?;
-            let (owner, export) = index.resolve_symbol_by_name(mid, name)?;
-            Some((export, index.files.get(&owner)?.source.clone()))
-        };
 
-        Ok(signature_help_with(&source, &analysis, offset, resolve, owner_source))
+        // Analysis may type-check imports, and the signature lookup may force `STDLIB_SIGNATURES`
+        // (type-checks the whole stdlib on first use) and parse a userland owner file — keep all of
+        // it off the async runtime.
+        let help = tokio::task::spawn_blocking(move || {
+            let analysis = analyse_cached(&source, base_dir.as_deref());
+            let index = WORKSPACE_INDEX.read().unwrap_or_else(|e| e.into_inner());
+            // Doc lookup is a plain dispatch on the target `resolve_owner` chose — no owner logic here.
+            let resolve = |target: &DocTarget| -> Option<DocComment> {
+                let doc = match target {
+                    DocTarget::Local(name) => local_decl_name_span(&analysis.module, name)
+                        .and_then(|span| extract_doc(&source, span)),
+                    DocTarget::Import(local) => {
+                        resolve_doc_via_index(&index, module_id.as_deref()?, local)
+                    }
+                    DocTarget::Stdlib { module, export } => resolve_doc_via_index(&index, module, export),
+                };
+                doc.filter(|d| !d.is_empty())
+            };
+            // Userland imports: parameter names from the declaration in the owner file.
+            let user_param_names = |local: &str| -> Option<Vec<String>> {
+                let (owner, export) = index.resolve_symbol_by_name(module_id.as_deref()?, local)?;
+                callee_param_names(&parse_source_module(&index.files.get(&owner)?.source), &export)
+            };
+            signature_help_with(&source, &analysis, offset, resolve, user_param_names)
+        })
+        .await
+        .unwrap_or(None);
+        Ok(help)
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
@@ -5626,58 +5615,99 @@ struct CallSite {
     /// (first-argument application, `recv.f(a)` == `f(recv, a)`), N for a tuple receiver
     /// `(a, b).f(…)` (spec §1310).
     receiver_arity: usize,
-    /// Span of a single receiver expression, used to look up its type when picking an overload.
-    receiver_span: Option<lin_common::Span>,
+    /// CHAR offset of a single receiver's LAST character (the one before the `.`), for the
+    /// positional `receiver_type_at` fallback when picking among overloads / same-named exports.
+    receiver_end: Option<usize>,
+    /// The single receiver's AST node, when the call came from the parsed AST — typed through the
+    /// checker's per-node record (`recorded_expr_type`), exactly as dot completion types it.
+    receiver_node: Option<lin_parse::ast::Expr>,
 }
 
-/// One candidate signature for the callee: its CLEANED function type (`(P0, P1) => R`) and, when
-/// recoverable from the declaring source, its parameter names (only kept when the name count matches
-/// the type's parameter count, so positional bolding stays correct).
+/// Where a candidate signature's doc comment lives. Decided once by `resolve_owner`, so the handler's
+/// doc lookup is a plain dispatch and can't disagree with which signature was chosen.
+#[derive(Debug, Clone, PartialEq)]
+enum DocTarget {
+    /// A top-level declaration in this file (its leading doc block lives in this source).
+    Local(String),
+    /// A USERLAND import, resolved through this file's index entry by its local name.
+    Import(String),
+    /// A stdlib export (imported or not): owner module id (the index key) + export name.
+    Stdlib { module: String, export: String },
+}
+
+/// One candidate signature for the callee: its CLEANED function type (`(P0, P1) => R`), its
+/// parameter names when recoverable from the declaring source (only kept when the name count matches
+/// the type's parameter count, so positional bolding stays correct), and where its doc lives.
 #[derive(Debug, Clone)]
 struct CandidateSig {
     ty: String,
     names: Option<Vec<String>>,
+    doc: Option<DocTarget>,
 }
 
 impl CandidateSig {
-    fn new(ty: String, names: Option<Vec<String>>) -> Self {
+    fn new(ty: String, names: Option<Vec<String>>, doc: Option<DocTarget>) -> Self {
         let arity = function_param_types(&ty).map(|p| p.len());
         let names = names.filter(|n| Some(n.len()) == arity);
-        CandidateSig { ty, names }
+        CandidateSig { ty, names, doc }
+    }
+
+    /// The stdlib module that declares this candidate, if it is a stdlib export.
+    fn stdlib_module(&self) -> Option<&str> {
+        match &self.doc {
+            Some(DocTarget::Stdlib { module, .. }) => Some(module),
+            _ => None,
+        }
+    }
+}
+
+/// What a callee name refers to at the call site. The single owner-resolution point shared by the
+/// signature candidates and the doc targets.
+#[derive(Debug, Clone, PartialEq)]
+enum CalleeOwner {
+    /// Bound in THIS file, in scope at the call. `top_level` is false for a nested `val`/`var`, a
+    /// lambda parameter or a match binding — those shadow any import/stdlib name of the same
+    /// spelling and have no recoverable doc/param names.
+    Local { top_level: bool },
+    /// Imported from a stdlib module (`export` is the original name behind any alias).
+    Stdlib { module: String, export: String },
+    /// Imported from a userland module, under local name `local`.
+    UserImport { local: String },
+    /// Not bound and not imported: possibly a stdlib export the user hasn't imported yet.
+    Unbound,
+}
+
+/// Resolve what `name` (used at CHAR offset `at`) refers to: an in-scope local binding (innermost
+/// scopes first, then top level) shadows an import, which shadows the not-yet-imported stdlib.
+fn resolve_owner(module: &lin_parse::ast::Module, name: &str, at: usize) -> CalleeOwner {
+    if let Some(top_level) = local_binding_scope(module, name, at) {
+        return CalleeOwner::Local { top_level };
+    }
+    match collect_import_names(module).into_iter().find(|(local, _, _)| local == name) {
+        Some((_, export, module)) if module.starts_with("std/") => CalleeOwner::Stdlib { module, export },
+        Some((local, _, _)) => CalleeOwner::UserImport { local },
+        None => CalleeOwner::Unbound,
     }
 }
 
 /// Build signature help when `offset` sits inside a call's argument list — a plain call `f(…)` or a
 /// dot call `recv.f(…)`. Returns `None` when the cursor is not inside a resolvable call.
 ///
-/// `resolve_doc` is invoked with the callee's bare name and returns its parsed `DocComment` (if the
-/// callee is a documented local / import / own export / stdlib function); the handler supplies the
-/// index-backed resolver while unit tests can pass a closure directly. The function's description
-/// becomes the signature documentation and each `@param`'s description is attached to the matching
-/// parameter.
-#[cfg_attr(not(test), allow(dead_code))]
-fn signature_help(
-    source: &str,
-    analysis: &Analysis,
-    offset: usize,
-    resolve_doc: impl Fn(&str) -> Option<DocComment>,
-) -> Option<SignatureHelp> {
-    signature_help_with(source, analysis, offset, resolve_doc, |_| None)
-}
-
-/// `signature_help` with an extra `owner_source` resolver: given a callee name imported from a
-/// USERLAND module, return `(export_name, owner_module_source)` so its parameter names can be read
-/// from the declaring file (stdlib owners are resolved internally from the embedded sources).
+/// `resolve_doc` maps a candidate's `DocTarget` to its parsed `DocComment`; `user_param_names` maps a
+/// USERLAND import's local name to the parameter names of its declaration in the owner file (stdlib
+/// names are precomputed in `STDLIB_SIGNATURES`). The handler backs both with the workspace index;
+/// unit tests pass closures directly.
 ///
 /// Resolution order for the callee's signature(s):
 ///   1. the checker's type at the callee use-site (`span_type_map`) — the precise, possibly
 ///      instantiated type when the call type-checks;
 ///   2. otherwise (mid-typing: `nums.reduce()` with missing args doesn't type-check, or the name
-///      isn't imported yet) the DECLARED signature(s) of the export it resolves to: an imported
-///      stdlib/userland export, or — for an unimported name — the stdlib export of that name.
-/// An OVERLOADED export (ADR-074, e.g. std/test `run(s: Suite)` / `run(suites: Suite[])`) yields one
-/// `SignatureInformation` per member; the active one is the member the checker resolved when known,
-/// else the best match for the receiver type / argument count.
+///      isn't imported) the DECLARED signature(s) of what `resolve_owner` says the name is: an
+///      imported stdlib/userland export, or — for an unbound name — every stdlib export of that
+///      name, narrowed by the receiver type when it is known.
+/// Several candidates (an ADR-074 overload set, or same-named exports of different stdlib modules)
+/// yield one `SignatureInformation` each; the active one is the member the checker resolved when
+/// known, else the best match for the receiver type / argument count (`best_overload`).
 ///
 /// For a dot call the receiver's parameter(s) are OMITTED from the label (the user is filling the
 /// parens, whose first argument is the underlying function's 2nd parameter), so the active
@@ -5687,8 +5717,8 @@ fn signature_help_with(
     source: &str,
     analysis: &Analysis,
     offset: usize,
-    resolve_doc: impl Fn(&str) -> Option<DocComment>,
-    owner_source: impl Fn(&str) -> Option<(String, String)>,
+    resolve_doc: impl Fn(&DocTarget) -> Option<DocComment>,
+    user_param_names: impl Fn(&str) -> Option<Vec<String>>,
 ) -> Option<SignatureHelp> {
     // Prefer the AST call; fall back to the source scan when it finds a call whose `(` is further
     // in (i.e. an inner call the parser couldn't produce yet, e.g. an unclosed `xs.reduce(`).
@@ -5733,49 +5763,71 @@ fn signature_help_with(
         .map(|t| clean_type_string(t))
         .filter(|t| function_param_types(t).is_some());
 
-    // 2. Declared signature(s) of the export the name resolves to. A same-file top-level binding
-    //    shadows imports/stdlib, so it gets none (its names come from `callee_param_names`).
-    let local_names = callee_param_names(&analysis.module, name);
-    let is_local = local_names.is_some() || local_decl_name_span(&analysis.module, name).is_some();
-    let declared: Vec<CandidateSig> = if is_local {
-        Vec::new()
+    // The receiver's type (single receivers only), via the shared dot-completion helpers.
+    let receiver_ty = if site.receiver_arity == 1 {
+        signature_receiver_type(source, analysis, site.receiver_node.as_ref(), site.receiver_end)
+            .map(|t| clean_type_string(&t))
     } else {
-        declared_signatures(analysis, name, use_ty.is_none(), &owner_source)
+        None
+    };
+
+    // 2. Declared signature(s) of whatever the name resolves to.
+    let owner = resolve_owner(&analysis.module, name, site.callee_span.start as usize);
+    let declared: Vec<CandidateSig> = match &owner {
+        CalleeOwner::Local { .. } => Vec::new(),
+        CalleeOwner::Stdlib { module, export } => stdlib_signatures(export)
+            .into_iter()
+            .filter(|s| s.stdlib_module() == Some(module.as_str()))
+            .collect(),
+        CalleeOwner::UserImport { local } => analysis
+            .imported_names
+            .iter()
+            .find(|i| &i.name == local)
+            .and_then(|i| i.ty.as_deref())
+            .map(clean_type_string)
+            .filter(|t| function_param_types(t).is_some())
+            .map(|ty| vec![CandidateSig::new(ty, user_param_names(local), Some(DocTarget::Import(local.clone())))])
+            .unwrap_or_default(),
+        // Only when there is no use-site type to trust (an unbound name that type-checked is
+        // something we can't attribute to a stdlib export).
+        CalleeOwner::Unbound if use_ty.is_none() => {
+            unbound_stdlib_signatures(name, receiver_ty.as_deref(), site.receiver_arity)
+        }
+        CalleeOwner::Unbound => Vec::new(),
     };
 
     let (sigs, resolved_idx): (Vec<CandidateSig>, Option<usize>) = match use_ty {
-        // Overloaded export: list every member; the checker's pick (if it matches one) is active.
+        // Several declared members: list them all; the checker's pick (if it matches one) is active.
         Some(ut) if declared.len() > 1 => {
             let idx = declared.iter().position(|d| d.ty == ut);
             (declared, idx)
         }
         Some(ut) => {
-            let names = if is_local {
-                local_names
-            } else {
-                declared.into_iter().next().and_then(|d| d.names)
+            let (names, doc) = match &owner {
+                CalleeOwner::Local { top_level: true } => {
+                    (callee_param_names(&analysis.module, name), Some(DocTarget::Local(name.to_string())))
+                }
+                CalleeOwner::Local { top_level: false } => (None, None),
+                _ => declared.into_iter().next().map(|d| (d.names, d.doc)).unwrap_or((None, None)),
             };
-            (vec![CandidateSig::new(ut, names)], Some(0))
+            (vec![CandidateSig::new(ut, names, doc)], Some(0))
         }
         None if !declared.is_empty() => (declared, None),
         None => return None,
     };
 
     let active_sig = resolved_idx.unwrap_or_else(|| {
-        let receiver_ty = site
-            .receiver_span
-            .and_then(|rs| analysis.span_type_map.iter().find(|(s, _, _)| same_extent(*s, rs)))
-            .map(|(_, t, _)| clean_type_string(t));
         best_overload(&sigs, receiver_ty.as_deref(), site.receiver_arity, active_arg)
     });
 
-    // The callee's doc comment, if any — its description annotates each signature and its `@param`
-    // entries annotate the matching parameters (matched by name).
-    let doc = resolve_doc(name).filter(|d| !d.is_empty());
-
+    // Each candidate's doc comment, if any — its description annotates the signature and its
+    // `@param` entries annotate the matching parameters (matched by name).
     let signatures: Vec<SignatureInformation> = sigs
         .iter()
-        .map(|s| render_signature(s, site.receiver_arity, active_arg, doc.as_ref()))
+        .map(|s| {
+            let doc = s.doc.as_ref().and_then(&resolve_doc).filter(|d| !d.is_empty());
+            render_signature(s, site.receiver_arity, active_arg, doc.as_ref())
+        })
         .collect();
     let active_param = signatures.get(active_sig).and_then(|s| s.active_parameter);
 
@@ -5784,6 +5836,53 @@ fn signature_help_with(
         active_signature: Some(active_sig as u32),
         active_parameter: active_param,
     })
+}
+
+/// The type of a dot call's single receiver. With the receiver's AST node, its checker-recorded type
+/// (`recorded_expr_type`, the same lookup dot completion uses — never a sub-expression's type);
+/// without one (source-scan call site), the positional `receiver_type_at` at its last character
+/// `end`. When neither is recorded — an unimported method fails at the callee, before the receiver
+/// is inferred — an IDENTIFIER receiver falls back to the nearest earlier recorded use of the same
+/// identifier.
+fn signature_receiver_type(
+    source: &str,
+    analysis: &Analysis,
+    node: Option<&lin_parse::ast::Expr>,
+    end: Option<usize>,
+) -> Option<String> {
+    use lin_parse::ast::Expr as E;
+    let direct = match node {
+        Some(n) => recorded_expr_type(&analysis.expr_types, n),
+        None => end.and_then(|e| receiver_type_at(source, e, &analysis.span_type_map)),
+    };
+    if direct.is_some() {
+        return direct;
+    }
+    // Earlier use of the same identifier (only for an identifier receiver).
+    let (word, start) = match node {
+        Some(E::Ident(name, span)) => (name.as_str(), span.start as usize),
+        Some(_) => return None,
+        None => {
+            let e = end?;
+            let w = word_before(source, e + 1);
+            (w, (e + 1).checked_sub(w.len())?)
+        }
+    };
+    if word.is_empty() {
+        return None;
+    }
+    analysis
+        .span_type_map
+        .iter()
+        .filter(|(s, t, _)| {
+            (s.end as usize) <= start
+                && !t.is_empty()
+                && source
+                    .get(char_offset_to_byte(source, s.start as usize)..char_offset_to_byte(source, s.end as usize))
+                    == Some(word)
+        })
+        .max_by_key(|(s, _, _)| s.end)
+        .map(|(_, t, _)| t.clone())
 }
 
 /// Span equality on extent only (ignores `file_id`).
@@ -5875,75 +5974,74 @@ fn render_signature(
     SignatureInformation { label, documentation, parameters: Some(parameters), active_parameter: Some(active) }
 }
 
-/// The declared signature(s) of the export `name` resolves to from this file, for when the use-site
-/// type is unavailable or the export is overloaded:
-///   - imported from a stdlib module → every exported member of that name (overloads in order), with
-///     parameter names read from the embedded source;
-///   - imported from a userland module → the import's resolved (primary) type, with parameter names
-///     from `owner_source` (the owner file's text);
-///   - not imported (only when `allow_unimported`, i.e. there is no use-site type to trust) → the
-///     stdlib export of that name (first module declaring it), as dot-completion would offer it.
-fn declared_signatures(
-    analysis: &Analysis,
+/// Every exported stdlib FUNCTION, grouped by export name, as ready-to-render signatures: cleaned
+/// type, parameter names (each module's embedded source parsed ONCE here, overload members paired
+/// with their declarations in order) and doc target. Built once from `STDLIB_ALL_CANDIDATES`, which
+/// type-checks every stdlib module — expensive, so it is warmed off the async runtime at
+/// `initialized` and only ever forced from blocking contexts.
+static STDLIB_SIGNATURES: std::sync::LazyLock<HashMap<String, Vec<CandidateSig>>> =
+    std::sync::LazyLock::new(|| {
+        let mut parsed: HashMap<&str, lin_parse::ast::Module> = HashMap::new();
+        let mut ordinal: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut out: HashMap<String, Vec<CandidateSig>> = HashMap::new();
+        for c in STDLIB_ALL_CANDIDATES.iter() {
+            if !c.ty.contains("=>") {
+                continue;
+            }
+            let module_ast = parsed
+                .entry(c.module.as_str())
+                .or_insert_with(|| parse_source_module(stdlib_source(&c.module).unwrap_or("")));
+            let k = ordinal.entry((c.module.as_str(), c.name.as_str())).or_insert(0);
+            let names = function_param_names(module_ast, &c.name).into_iter().nth(*k);
+            *k += 1;
+            let doc = DocTarget::Stdlib { module: c.module.clone(), export: c.name.clone() };
+            out.entry(c.name.clone())
+                .or_default()
+                .push(CandidateSig::new(clean_type_string(&c.ty), names, Some(doc)));
+        }
+        out
+    });
+
+/// Every stdlib function exported as `name`, across all modules, overloads in declaration order.
+fn stdlib_signatures(name: &str) -> Vec<CandidateSig> {
+    STDLIB_SIGNATURES.get(name).cloned().unwrap_or_default()
+}
+
+/// Candidates for an UNBOUND callee: every stdlib export of that name (several modules may export
+/// the same name — `slice`, `find`, …). For a dot call whose receiver type is known, keep only the
+/// ones whose first parameter accepts the receiver (`first_param_accepts`, the dot-completion gate);
+/// if that rejects everything, or the receiver type is unknown, all are shown and `best_overload`
+/// picks the active one.
+fn unbound_stdlib_signatures(
     name: &str,
-    allow_unimported: bool,
-    owner_source: &dyn Fn(&str) -> Option<(String, String)>,
+    receiver_ty: Option<&str>,
+    receiver_arity: usize,
 ) -> Vec<CandidateSig> {
-    let import = collect_import_names(&analysis.module).into_iter().find(|(local, _, _)| local == name);
-    match import {
-        Some((_, export, module)) if module.starts_with("std/") => stdlib_signatures(&module, &export),
-        Some((local, _, _)) => {
-            let Some(ty) = analysis
-                .imported_names
-                .iter()
-                .find(|i| i.name == local)
-                .and_then(|i| i.ty.as_deref())
-                .map(clean_type_string)
-                .filter(|t| function_param_types(t).is_some())
-            else {
-                return Vec::new();
-            };
-            let names = owner_source(&local)
-                .and_then(|(export, src)| param_names_by_overload(&src, &export).into_iter().next());
-            vec![CandidateSig::new(ty, names)]
-        }
-        None if allow_unimported => {
-            let Some(module) = STDLIB_ALL_CANDIDATES
-                .iter()
-                .find(|c| c.name == name && c.ty.contains("=>"))
-                .map(|c| c.module.clone())
-            else {
-                return Vec::new();
-            };
-            stdlib_signatures(&module, name)
-        }
-        None => Vec::new(),
+    let all = stdlib_signatures(name);
+    let Some(recv) = receiver_ty.filter(|_| receiver_arity == 1) else {
+        return all;
+    };
+    let fitting: Vec<CandidateSig> = all
+        .iter()
+        .filter(|s| first_param_type(&s.ty).is_some_and(|p0| first_param_accepts(recv, &p0)))
+        .cloned()
+        .collect();
+    if fitting.is_empty() {
+        all
+    } else {
+        fitting
     }
 }
 
-/// Every exported function member named `name` in stdlib `module` (overloads in declaration order),
-/// typed from the memoised stdlib candidates and named from the module's embedded source.
-fn stdlib_signatures(module: &str, name: &str) -> Vec<CandidateSig> {
-    let names = stdlib_source(module).map(|s| param_names_by_overload(s, name)).unwrap_or_default();
-    STDLIB_ALL_CANDIDATES
-        .iter()
-        .filter(|c| c.module == module && c.name == name && c.ty.contains("=>"))
-        .enumerate()
-        .map(|(k, c)| CandidateSig::new(clean_type_string(&c.ty), names.get(k).cloned()))
-        .collect()
-}
-
-/// Parse `source` and return the parameter names of every top-level function binding named `name`,
-/// in declaration order (one entry per overload).
-fn param_names_by_overload(source: &str, name: &str) -> Vec<Vec<String>> {
+/// Parse `source` into a surface module (diagnostics discarded).
+fn parse_source_module(source: &str) -> lin_parse::ast::Module {
     let mut lexer = lin_lex::Lexer::new(source, 0);
     let tokens = lexer.tokenize();
     let mut parser = lin_parse::Parser::new(tokens);
-    let module = parser.parse_module();
-    function_param_names(&module, name)
+    parser.parse_module()
 }
 
-/// Pick the overload to mark active when the checker didn't resolve one: penalise members with too
+/// Pick the candidate to mark active when the checker didn't resolve one: penalise members with too
 /// few parameters for the arguments already typed, and prefer the one whose first parameter best
 /// matches the receiver type (exact > same concrete category > merely accepted > rejected). Ties keep
 /// declaration order.
@@ -6018,18 +6116,152 @@ fn function_param_names(module: &lin_parse::ast::Module, callee_name: &str) -> V
     out
 }
 
+// ── scope-aware local binding lookup ──────────────────────────────────────────
+
+/// Whether `name` is bound by THIS file in a scope visible at CHAR offset `at`: `Some(false)` for a
+/// nested binding (a lambda/function parameter, a `val`/`var` in an enclosing block, a match-arm
+/// binding), `Some(true)` for a top-level `val`/`var`, `None` when it isn't bound locally. Inner
+/// scopes are checked first since they shadow the top level. Pure AST walk, so it works whether or
+/// not the file type-checks.
+fn local_binding_scope(module: &lin_parse::ast::Module, name: &str, at: usize) -> Option<bool> {
+    let nested = module.statements.iter().any(|stmt| match stmt_value(stmt) {
+        Some(e) => bound_in_expr(e, name, at),
+        None => false,
+    });
+    if nested {
+        return Some(false);
+    }
+    module.statements.iter().any(|s| stmt_binds(s, name)).then_some(true)
+}
+
+/// The expression a statement carries, if any.
+fn stmt_value(stmt: &Stmt) -> Option<&lin_parse::ast::Expr> {
+    match stmt {
+        Stmt::Val { value, .. } | Stmt::Var { value, .. } | Stmt::Replace { value, .. } => Some(value),
+        Stmt::Expr(e) => Some(e),
+        _ => None,
+    }
+}
+
+/// Whether a `val`/`var` statement binds `name`.
+fn stmt_binds(stmt: &Stmt, name: &str) -> bool {
+    match stmt {
+        Stmt::Val { pattern, .. } => pattern_binds(pattern, name),
+        Stmt::Var { name: n, .. } => n == name,
+        _ => false,
+    }
+}
+
+/// Whether a binding pattern introduces `name` (identifiers and `...rest` binders, recursively).
+fn pattern_binds(pattern: &lin_parse::ast::Pattern, name: &str) -> bool {
+    use lin_parse::ast::Pattern as P;
+    match pattern {
+        P::Ident(n, _) => n == name,
+        P::Object(fields, rest, _) => {
+            fields.iter().any(|f| pattern_binds(&f.pattern, name)) || rest.as_deref() == Some(name)
+        }
+        P::Array(items, rest, _) => {
+            items.iter().any(|p| pattern_binds(p, name)) || rest.as_deref() == Some(name)
+        }
+        _ => false,
+    }
+}
+
+fn span_contains(span: lin_common::Span, at: usize) -> bool {
+    span.start as usize <= at && at <= span.end as usize
+}
+
+/// Whether some scope inside `expr` that encloses `at` binds `name`.
+fn bound_in_expr(expr: &lin_parse::ast::Expr, name: &str, at: usize) -> bool {
+    use lin_parse::ast::{Expr as E, MatchPattern};
+    match expr {
+        E::Function { params, full_span, .. }
+            if span_contains(*full_span, at) && params.iter().any(|p| pattern_binds(&p.pattern, name)) =>
+        {
+            return true;
+        }
+        E::Block(stmts, _, _, full_span)
+            if span_contains(*full_span, at) && stmts.iter().any(|s| stmt_binds(s, name)) =>
+        {
+            return true;
+        }
+        E::Match { arms, .. } => {
+            for arm in arms {
+                let binds = match &arm.pattern {
+                    MatchPattern::Is(p) | MatchPattern::Has(p) => pattern_binds(p, name),
+                    MatchPattern::Else => false,
+                };
+                if binds && span_contains(arm.span, at) {
+                    return true;
+                }
+            }
+        }
+        _ => {}
+    }
+    expr_children(expr).into_iter().any(|c| bound_in_expr(c, name, at))
+}
+
+/// The direct sub-expressions of `expr` (block statements' values included), for generic AST walks.
+fn expr_children(expr: &lin_parse::ast::Expr) -> Vec<&lin_parse::ast::Expr> {
+    use lin_parse::ast::{ArrayElement, Expr as E, ObjectField, StringPart};
+    match expr {
+        E::StringInterp(parts, _) => parts
+            .iter()
+            .filter_map(|p| match p {
+                StringPart::Expr(e) => Some(e),
+                StringPart::Literal(_) => None,
+            })
+            .collect(),
+        E::BinaryOp { left, right, .. } | E::Coalesce { left, right, .. } => vec![left.as_ref(), right.as_ref()],
+        E::UnaryOp { operand, .. } => vec![operand.as_ref()],
+        E::Call { func, args, .. } => std::iter::once(func.as_ref()).chain(args.iter()).collect(),
+        E::DotCall { receiver, args, .. } => std::iter::once(receiver.as_ref())
+            .chain(args.iter().flatten())
+            .collect(),
+        E::Index { object, key, .. } => vec![object.as_ref(), key.as_ref()],
+        E::If { condition, then_branch, else_branch, .. } => {
+            vec![condition.as_ref(), then_branch.as_ref(), else_branch.as_ref()]
+        }
+        E::Match { scrutinee, arms, .. } => std::iter::once(scrutinee.as_ref())
+            .chain(arms.iter().flat_map(|a| a.guard.iter().chain(std::iter::once(&a.body))))
+            .collect(),
+        E::Block(stmts, tail, _, _) => {
+            stmts.iter().filter_map(stmt_value).chain(std::iter::once(tail.as_ref())).collect()
+        }
+        E::Function { params, body, .. } => params
+            .iter()
+            .filter_map(|p| p.default.as_deref())
+            .chain(std::iter::once(body.as_ref()))
+            .collect(),
+        E::Object(fields, _, _) => fields
+            .iter()
+            .flat_map(|f| match f {
+                ObjectField::Pair(k, v) => vec![k, v],
+                ObjectField::Spread(e) => vec![e],
+            })
+            .collect(),
+        E::Array(elems, _, _) => elems
+            .iter()
+            .map(|el| match el {
+                ArrayElement::Expr(e) | ArrayElement::Spread(e) => e,
+            })
+            .collect(),
+        E::Assign { value, .. } => vec![value.as_ref()],
+        E::IndexAssign { object, key, value, .. } => vec![object.as_ref(), key.as_ref(), value.as_ref()],
+        E::Is { expr, .. } | E::Has { expr, .. } => vec![expr.as_ref()],
+        E::TupleArgs(elems, _) => elems.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+// ── locating the enclosing call ───────────────────────────────────────────────
+
 /// Walk the AST for the INNERMOST call — a plain `Call` with a bare-identifier callee, or a
 /// `DotCall` with an argument list — whose argument region contains `offset`.
 fn find_enclosing_call(stmts: &[Stmt], source: &str, offset: usize) -> Option<CallSite> {
     let mut best: Option<CallSite> = None;
-    for stmt in stmts {
-        match stmt {
-            Stmt::Val { value, .. } | Stmt::Var { value, .. } => {
-                find_enclosing_call_in_expr(value, source, offset, &mut best);
-            }
-            Stmt::Expr(e) => find_enclosing_call_in_expr(e, source, offset, &mut best),
-            _ => {}
-        }
+    for e in stmts.iter().filter_map(stmt_value) {
+        find_enclosing_call_in_expr(e, source, offset, &mut best);
     }
     best
 }
@@ -6055,17 +6287,36 @@ fn call_args_contain(source: &str, open: usize, offset: usize) -> Option<usize> 
     (offset >= paren_after && offset <= end_bound).then_some(paren_after)
 }
 
+/// CHAR offset of the receiver's last character for a method name starting at CHAR offset
+/// `method_start`: back over whitespace (dot-chains may break lines, ADR-005) to the `.`, then back
+/// over whitespace again. `None` when no `.` precedes the name.
+fn receiver_end_before(source: &str, method_start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = char_offset_to_byte(source, method_start);
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i == 0 || bytes[i - 1] != b'.' {
+        return None;
+    }
+    i -= 1;
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    (i > 0).then(|| byte_offset_to_char(source, i) - 1)
+}
+
 fn find_enclosing_call_in_expr(
     expr: &lin_parse::ast::Expr,
     source: &str,
     offset: usize,
     best: &mut Option<CallSite>,
 ) {
-    use lin_parse::ast::{ArrayElement, Expr as E, ObjectField};
+    use lin_parse::ast::Expr as E;
     // Record THIS call before recursing, so a nested call containing the cursor (visited after)
     // overwrites it and the innermost call wins.
     match expr {
-        E::Call { func, args, span, .. } => {
+        E::Call { func, span, .. } => {
             // Lin's `Call` span is just the `(` token. Only resolvable when the callee is a bare
             // identifier (its type is a use-site).
             if let E::Ident(name, ident_span) = func.as_ref() {
@@ -6075,115 +6326,55 @@ fn find_enclosing_call_in_expr(
                         name: name.clone(),
                         paren_after,
                         receiver_arity: 0,
-                        receiver_span: None,
+                        receiver_end: None,
+                        receiver_node: None,
                     });
                 }
             }
-            find_enclosing_call_in_expr(func, source, offset, best);
-            for a in args {
-                find_enclosing_call_in_expr(a, source, offset, best);
-            }
         }
-        E::DotCall { receiver, method, method_span, args, .. } => {
-            if args.is_some() {
-                // The `(` follows the method name (allowing horizontal whitespace).
-                let after = char_offset_to_byte(source, method_span.end as usize);
-                let rest = source.get(after..).unwrap_or("");
-                let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-                let open = byte_offset_to_char(source, after + ws);
-                if let Some(paren_after) = call_args_contain(source, open, offset) {
-                    let (receiver_arity, receiver_span) = match receiver.as_ref() {
-                        E::TupleArgs(elems, _) if elems.len() > 1 => (elems.len(), None),
-                        r => (1, Some(r.full_span())),
-                    };
-                    *best = Some(CallSite {
-                        callee_span: *method_span,
-                        name: method.clone(),
-                        paren_after,
-                        receiver_arity,
-                        receiver_span,
-                    });
-                }
-            }
-            find_enclosing_call_in_expr(receiver, source, offset, best);
-            if let Some(args) = args {
-                for a in args {
-                    find_enclosing_call_in_expr(a, source, offset, best);
-                }
-            }
-        }
-        E::Block(stmts, tail, _, _) => {
-            if let Some(r) = find_enclosing_call(stmts, source, offset) {
-                *best = Some(r);
-            }
-            find_enclosing_call_in_expr(tail, source, offset, best);
-        }
-        E::Function { body, .. } => find_enclosing_call_in_expr(body, source, offset, best),
-        E::If { condition, then_branch, else_branch, .. } => {
-            find_enclosing_call_in_expr(condition, source, offset, best);
-            find_enclosing_call_in_expr(then_branch, source, offset, best);
-            find_enclosing_call_in_expr(else_branch, source, offset, best);
-        }
-        E::Match { scrutinee, arms, .. } => {
-            find_enclosing_call_in_expr(scrutinee, source, offset, best);
-            for arm in arms {
-                find_enclosing_call_in_expr(&arm.body, source, offset, best);
-            }
-        }
-        E::BinaryOp { left, right, .. } | E::Coalesce { left, right, .. } => {
-            find_enclosing_call_in_expr(left, source, offset, best);
-            find_enclosing_call_in_expr(right, source, offset, best);
-        }
-        E::UnaryOp { operand, .. } => find_enclosing_call_in_expr(operand, source, offset, best),
-        E::Assign { value, .. } => find_enclosing_call_in_expr(value, source, offset, best),
-        E::Index { object, key, .. } => {
-            find_enclosing_call_in_expr(object, source, offset, best);
-            find_enclosing_call_in_expr(key, source, offset, best);
-        }
-        E::IndexAssign { object, key, value, .. } => {
-            find_enclosing_call_in_expr(object, source, offset, best);
-            find_enclosing_call_in_expr(key, source, offset, best);
-            find_enclosing_call_in_expr(value, source, offset, best);
-        }
-        E::Array(elems, _, _) => {
-            for el in elems {
-                let (ArrayElement::Expr(e) | ArrayElement::Spread(e)) = el;
-                find_enclosing_call_in_expr(e, source, offset, best);
-            }
-        }
-        E::Object(fields, _, _) => {
-            for f in fields {
-                match f {
-                    ObjectField::Pair(k, v) => {
-                        find_enclosing_call_in_expr(k, source, offset, best);
-                        find_enclosing_call_in_expr(v, source, offset, best);
-                    }
-                    ObjectField::Spread(e) => find_enclosing_call_in_expr(e, source, offset, best),
-                }
-            }
-        }
-        E::TupleArgs(elems, _) => {
-            for e in elems {
-                find_enclosing_call_in_expr(e, source, offset, best);
+        E::DotCall { receiver, method, method_span, args: Some(_), .. } => {
+            // The `(` follows the method name (allowing horizontal whitespace).
+            let after = char_offset_to_byte(source, method_span.end as usize);
+            let rest = source.get(after..).unwrap_or("");
+            let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            let open = byte_offset_to_char(source, after + ws);
+            if let Some(paren_after) = call_args_contain(source, open, offset) {
+                let (receiver_arity, receiver_end, receiver_node) = match receiver.as_ref() {
+                    E::TupleArgs(elems, _) if elems.len() > 1 => (elems.len(), None, None),
+                    r => (1, receiver_end_before(source, method_span.start as usize), Some(r.clone())),
+                };
+                *best = Some(CallSite {
+                    callee_span: *method_span,
+                    name: method.clone(),
+                    paren_after,
+                    receiver_arity,
+                    receiver_end,
+                    receiver_node,
+                });
             }
         }
         _ => {}
     }
+    for child in expr_children(expr) {
+        find_enclosing_call_in_expr(child, source, offset, best);
+    }
 }
 
-/// Words that can precede `(` without naming a callee (`if (a) …`, `match (x)`, …).
-const NON_CALLEE_KEYWORDS: &[&str] = &[
-    "if", "then", "else", "match", "val", "var", "type", "import", "export", "from", "as", "is",
-    "has", "and", "or", "not", "null", "true", "false", "while", "for", "in", "return", "foreign",
-    "replace",
-];
+/// Whether `word` lexes as a keyword (anything but an identifier) — derived from the lexer itself so
+/// it can't drift from the language's real keyword set. `for`/`while`/`replace` are stdlib functions
+/// and `from` is contextual (only special inside `import`), so all of them stay callable.
+fn is_keyword(word: &str) -> bool {
+    let tokens = lin_lex::Lexer::new(word, 0).tokenize();
+    !matches!(tokens.first().map(|t| &t.kind), Some(lin_lex::TokenKind::Ident(_)))
+}
 
 /// Source-scan fallback for the call enclosing `offset`, for code the parser can't turn into a call
 /// yet (an unclosed `nums.reduce(` or a broken argument list while typing). Scans from the start of
 /// the file to the cursor tracking open brackets (skipping string literals and `//` comments), takes
-/// the innermost unclosed `(`, and reads the identifier right before it as the callee; a `.` before
-/// that identifier makes it a dot call (`recv.f(`), whose receiver identifier (when it is one) is
-/// recorded for overload selection.
+/// the innermost unclosed `(`, and reads the identifier right before it as the callee. A `.` before
+/// that identifier makes it a dot call (`recv.f(`) — but not a `...` spread (`...f(` is a plain
+/// call); a parenthesised comma list before the dot (`(a, b).f(`) is a tuple receiver filling N
+/// params.
 fn text_enclosing_call(source: &str, offset: usize) -> Option<CallSite> {
     let hi = char_offset_to_byte(source, offset);
     let text = source.get(..hi)?;
@@ -6220,38 +6411,45 @@ fn text_enclosing_call(source: &str, offset: usize) -> Option<CallSite> {
         i += 1;
     }
     let open = stack.iter().rev().find(|(b, _)| *b == b'(').map(|(_, i)| *i)?;
+    let open_char = byte_offset_to_char(source, open);
 
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    // Start byte of the identifier run ending at `end` (exclusive), if non-empty.
-    let ident_start = |end: usize| -> Option<usize> {
-        text[..end].char_indices().rev().take_while(|(_, c)| is_ident(*c)).last().map(|(i, _)| i)
-    };
-    let name_start = ident_start(open)?;
-    let name = &text[name_start..open];
-    if name.starts_with(|c: char| c.is_ascii_digit()) || NON_CALLEE_KEYWORDS.contains(&name) {
+    let name = word_before(source, open_char);
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) || is_keyword(name) {
         return None;
     }
-    let span = |lo: usize, hi: usize| {
-        lin_common::Span::new(0, byte_offset_to_char(source, lo) as u32, byte_offset_to_char(source, hi) as u32)
-    };
+    // `word_before` only spans ASCII identifier bytes, so byte length == char length.
+    let name_start = open - name.len();
+    let callee_span = lin_common::Span::new(0, (open_char - name.len()) as u32, open_char as u32);
 
-    // Dot call when a `.` (possibly across a line break, ADR-005) precedes the name.
     let pre = text[..name_start].trim_end();
-    let (receiver_arity, receiver_span) = match pre.strip_suffix('.') {
-        Some(before_dot) => {
-            let recv_end = before_dot.trim_end().len();
-            let recv_span = ident_start(recv_end).map(|s| span(s, recv_end));
-            (1, recv_span)
+    let (receiver_arity, receiver_end) = match pre.strip_suffix('.') {
+        Some(before_dot) if !before_dot.ends_with("..") => {
+            let recv = before_dot.trim_end();
+            let last = byte_offset_to_char(source, recv.len()).checked_sub(1);
+            let arity = match last {
+                // `(…).f(`: a call result `g(…)` is ONE receiver; a bare parenthesised comma list is a
+                // tuple receiver spreading over N params.
+                Some(close) if recv.ends_with(')') => match matching_open_paren(source, close) {
+                    Some(open_paren) if word_before(source, open_paren).is_empty() => {
+                        let lo = char_offset_to_byte(source, open_paren + 1);
+                        top_level_commas(&text[lo..recv.len() - 1]) as usize + 1
+                    }
+                    _ => 1,
+                },
+                _ => 1,
+            };
+            (arity, if arity == 1 { last } else { None })
         }
-        None => (0, None),
+        _ => (0, None),
     };
 
     Some(CallSite {
-        callee_span: span(name_start, open),
+        callee_span,
         name: name.to_string(),
-        paren_after: byte_offset_to_char(source, open) + 1,
+        paren_after: open_char + 1,
         receiver_arity,
-        receiver_span,
+        receiver_end,
+        receiver_node: None,
     })
 }
 
@@ -9483,7 +9681,7 @@ export val thingCount = 7
         let analysis = analyse(src, None);
         let call_open = src.rfind('(').unwrap();
         let cursor = call_open + src[call_open..].find('2').unwrap();
-        let help = signature_help(src, &analysis, cursor, |_| None).expect("expected signature help");
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("expected signature help");
         assert_eq!(help.signatures[0].active_parameter, Some(1), "comparison must not skew active param");
     }
 
@@ -9495,7 +9693,7 @@ export val thingCount = 7
         let analysis = analyse(src, None);
         let call_open = src.rfind('(').unwrap();
         let cursor = call_open + src[call_open..].find('9').unwrap();
-        let help = signature_help(src, &analysis, cursor, |_| None).expect("expected signature help");
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("expected signature help");
         assert_eq!(help.signatures[0].active_parameter, Some(1), "lambda arrow must not skew active param");
     }
 
@@ -9507,7 +9705,7 @@ export val thingCount = 7
         let analysis = analyse(src, None);
         let call_open = src.rfind('(').unwrap();
         let cursor = call_open + src[call_open..].find('7').unwrap();
-        let help = signature_help(src, &analysis, cursor, |_| None).expect("expected signature help");
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("expected signature help");
         assert_eq!(help.signatures[0].active_parameter, Some(1), "string comma must not advance active param");
     }
 
@@ -9640,7 +9838,7 @@ export val thingCount = 7
         // Cursor right before the `2`.
         let call_open = src.rfind('(').unwrap();
         let cursor = call_open + src[call_open..].find("2").unwrap();
-        let help = signature_help(src, &analysis, cursor, |_| None).expect("expected signature help");
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("expected signature help");
         assert_eq!(help.signatures.len(), 1);
         let sig = &help.signatures[0];
         assert!(sig.label.contains("=>"), "label should be a function type: {}", sig.label);
@@ -9655,7 +9853,7 @@ export val thingCount = 7
         let src = "val add = (a: Int32, b: Int32) => a + b\nval r = add(1, 2)\n";
         let analysis = analyse(src, None);
         // Offset 0 (`v` of `val`) is not inside any call.
-        assert!(signature_help(src, &analysis, 0, |_| None).is_none());
+        assert!(signature_help_with(src, &analysis, 0, |_| None, |_| None).is_none());
     }
 
     // ── signature help: dot calls (first-argument application) ──────────────────
@@ -9697,7 +9895,7 @@ export val thingCount = 7
         let src = "import { reduce } from \"std/iter\"\nval nums = [1, 2, 3]\nval r = nums.reduce()\n";
         let analysis = analyse(src, None);
         let cursor = after_paren_of(src, "nums.reduce");
-        let help = signature_help(src, &analysis, cursor, |_| None).expect("signature help for dot call");
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("signature help for dot call");
         assert_eq!(help.signatures.len(), 1);
         let labels = sig_param_labels(&help, 0);
         assert_eq!(labels.len(), 2, "receiver param must be omitted: {labels:?}");
@@ -9723,7 +9921,7 @@ export val thingCount = 7
         let src = "import { reduce } from \"std/iter\"\nval nums = [1, 2, 3]\nval r = nums.reduce(0, (a, x) => a + x)\n";
         let analysis = analyse(src, None);
         let cursor = src.rfind("(a, x)").unwrap();
-        let help = signature_help(src, &analysis, cursor, |_| None).expect("signature help");
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("signature help");
         let labels = sig_param_labels(&help, 0);
         assert_eq!(labels.len(), 2, "{labels:?}");
         assert!(labels[1].starts_with("f: "), "{labels:?}");
@@ -9744,12 +9942,12 @@ export val thingCount = 7
         let analysis = analyse(src, None);
         // Plain call inside the lambda: `add(x, │1)`.
         let cursor = src.find("add(x, 1)").unwrap() + "add(x, ".len();
-        let help = signature_help(src, &analysis, cursor, |_| None).expect("signature help");
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("signature help");
         assert_eq!(sig_param_labels(&help, 0), vec!["a: Int32", "b: Int32"]);
         assert_eq!(help.signatures[0].active_parameter, Some(1));
         // Dot call inside the lambda: `x.add(│7)` — receiver `a` omitted, `b` active.
         let cursor = src.find("x.add(7)").unwrap() + "x.add(".len();
-        let help = signature_help(src, &analysis, cursor, |_| None).expect("signature help");
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("signature help");
         assert_eq!(sig_param_labels(&help, 0), vec!["b: Int32"]);
         assert_eq!(help.signatures[0].label, "(b: Int32) => Int32");
         assert_eq!(help.signatures[0].active_parameter, Some(0));
@@ -9767,11 +9965,11 @@ export val thingCount = 7
             "val b = ss.run()\n",
         );
         let analysis = analyse(src, None);
-        let one = signature_help(src, &analysis, after_paren_of(src, "a = s.run"), |_| None)
+        let one = signature_help_with(src, &analysis, after_paren_of(src, "a = s.run"), |_| None, |_| None)
             .expect("signature help on s.run(");
         assert_eq!(one.signatures.len(), 2, "both overloads listed");
         assert_eq!(one.active_signature, Some(0), "Suite receiver -> run(s: Suite)");
-        let many = signature_help(src, &analysis, after_paren_of(src, "b = ss.run"), |_| None)
+        let many = signature_help_with(src, &analysis, after_paren_of(src, "b = ss.run"), |_| None, |_| None)
             .expect("signature help on ss.run(");
         assert_eq!(many.signatures.len(), 2, "both overloads listed");
         assert_eq!(many.active_signature, Some(1), "Suite[] receiver -> run(suites: Suite[])");
@@ -9781,13 +9979,30 @@ export val thingCount = 7
         assert!(doc.contains("Receiver: `suites: "), "receiver doc names the param: {doc}");
     }
 
+    /// Review #9: a CALL-RESULT receiver (`[s].map(…).run(`) is typed through the checker's
+    /// per-node record (shared with dot completion), so the `Suite[]` overload is picked.
+    #[test]
+    fn signature_help_call_result_receiver_picks_overload() {
+        let src = concat!(
+            "import { suite, run } from \"std/test\"\n",
+            "import { map } from \"std/iter\"\n",
+            "val s = suite(\"x\", [])\n",
+            "val b = [s].map(x => x).run()\n",
+        );
+        let analysis = analyse(src, None);
+        let help = signature_help_with(src, &analysis, after_paren_of(src, ".run"), |_| None, |_| None)
+            .expect("signature help on a call-result receiver");
+        assert_eq!(help.signatures.len(), 2, "both overloads listed");
+        assert_eq!(help.active_signature, Some(1), "Suite[] call result -> run(suites: Suite[])");
+    }
+
     /// Chained dot calls `a.b(…).c(│)` resolve the OUTER (last) method, not the receiver's call.
     #[test]
     fn signature_help_chained_dot_call() {
         let src = "import { map, filter } from \"std/iter\"\nval nums = [1, 2, 3]\nval r = nums.map(x => x * 2).filter()\n";
         let analysis = analyse(src, None);
         let cursor = after_paren_of(src, ".filter");
-        let help = signature_help(src, &analysis, cursor, |_| None).expect("signature help");
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("signature help");
         let labels = sig_param_labels(&help, 0);
         assert_eq!(labels.len(), 1, "{labels:?}");
         assert!(labels[0].starts_with("f: "), "{labels:?}");
@@ -9800,7 +10015,7 @@ export val thingCount = 7
     fn signature_help_dot_call_unclosed_mid_typing() {
         let src = "import { reduce } from \"std/iter\"\nval nums = [1, 2, 3]\nval r = nums.reduce(0, ";
         let analysis = analyse(src, None);
-        let help = signature_help(src, &analysis, src.chars().count(), |_| None)
+        let help = signature_help_with(src, &analysis, src.chars().count(), |_| None, |_| None)
             .expect("signature help on an unclosed dot call");
         let labels = sig_param_labels(&help, 0);
         assert_eq!(labels.len(), 2, "{labels:?}");
@@ -9810,7 +10025,7 @@ export val thingCount = 7
         // Not imported at all: falls back to the stdlib export of that name.
         let src = "val nums = [1, 2, 3]\nval r = nums.reduce(";
         let analysis = analyse(src, None);
-        let help = signature_help(src, &analysis, src.chars().count(), |_| None)
+        let help = signature_help_with(src, &analysis, src.chars().count(), |_| None, |_| None)
             .expect("signature help for an unimported stdlib dot call");
         let labels = sig_param_labels(&help, 0);
         assert_eq!(labels.len(), 2, "{labels:?}");
@@ -9831,12 +10046,176 @@ export val thingCount = 7
         let site = text_enclosing_call(src, src.len()).expect("call");
         assert_eq!(site.name, "reduce");
         assert_eq!(site.receiver_arity, 1);
-        let rs = site.receiver_span.expect("receiver span");
-        assert_eq!(&src[rs.start as usize..rs.end as usize], "nums");
+        let end = site.receiver_end.expect("receiver end");
+        assert_eq!(&src[end..end + 1], "s", "last char of `nums`");
 
         assert!(text_enclosing_call("val f = (a, ", 12).is_none());
         assert!(text_enclosing_call("val x = if(a", 12).is_none());
         assert!(text_enclosing_call("val x = g(1)", 12).is_none(), "cursor after the closed call");
+    }
+
+    /// Signature help collecting every `DocTarget` it asked the doc resolver for.
+    fn doc_targets_at(src: &str, cursor: usize) -> (Option<SignatureHelp>, Vec<DocTarget>) {
+        let analysis = analyse(src, None);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let help = signature_help_with(
+            src,
+            &analysis,
+            cursor,
+            |t: &DocTarget| {
+                seen.borrow_mut().push(t.clone());
+                None
+            },
+            |_| None,
+        );
+        (help, seen.into_inner())
+    }
+
+    /// Review #1/#10: a local function sharing a stdlib export's name (`parse`, exported by
+    /// std/http, std/csv, …) resolves to the LOCAL binding — its doc target is local, never a
+    /// stdlib module's — whether called plainly, via a dot call, or mid-typing.
+    #[test]
+    fn signature_help_local_function_never_gets_stdlib_doc() {
+        let src = "val parse = (s: String) => s\nval r = parse(\"x\")\nval t = \"y\".parse()\n";
+        for cursor in [after_paren_of(src, "= parse"), after_paren_of(src, ".parse")] {
+            let (help, targets) = doc_targets_at(src, cursor);
+            assert!(help.is_some(), "signature help at {cursor}");
+            assert!(
+                targets.iter().all(|t| matches!(t, DocTarget::Local(n) if n == "parse")),
+                "only the local doc may be consulted: {targets:?}"
+            );
+        }
+        let src = "val parse = (s: String) => s\nval r = parse(";
+        let (_, targets) = doc_targets_at(src, src.chars().count());
+        assert!(
+            !targets.iter().any(|t| matches!(t, DocTarget::Stdlib { .. })),
+            "unclosed call on a local name must not fall back to stdlib: {targets:?}"
+        );
+    }
+
+    /// Review #3: a NESTED binding (lambda parameter / block `val`) shadowing an imported stdlib
+    /// name is local — no stdlib param names or doc.
+    #[test]
+    fn signature_help_nested_binding_shadows_import() {
+        let src = concat!(
+            "import { reduce } from \"std/iter\"\n",
+            "val f = (reduce: (Int32, Int32) => Int32) => reduce(1, 2)\n",
+        );
+        let analysis = analyse(src, None);
+        let cursor = after_paren_of(src, "=> reduce");
+        assert_eq!(
+            resolve_owner(&analysis.module, "reduce", cursor - "reduce(".len()),
+            CalleeOwner::Local { top_level: false }
+        );
+        let (help, targets) = doc_targets_at(src, cursor);
+        let help = help.expect("signature help");
+        let labels = sig_param_labels(&help, 0);
+        assert_eq!(labels, vec!["Int32", "Int32"], "the lambda param's type, unnamed: {labels:?}");
+        assert!(targets.is_empty(), "a nested binding has no doc: {targets:?}");
+        // Outside the lambda the import is what `reduce` means.
+        assert!(matches!(
+            resolve_owner(&analysis.module, "reduce", 0),
+            CalleeOwner::Stdlib { ref module, .. } if module == "std/iter"
+        ));
+    }
+
+    /// Review #2/#4/#6: keyword detection comes from the lexer (`for`/`while`/`replace`/`from` are
+    /// callable names, `when` is a keyword); a `...` spread is not a dot call; a tuple receiver
+    /// `(a, b).f(` fills two params while a call-result receiver `g(a, b).f(` fills one.
+    #[test]
+    fn text_enclosing_call_keywords_spread_and_tuples() {
+        for name in ["for", "while", "replace", "from"] {
+            let src = format!("val x = {name}(");
+            let site = text_enclosing_call(&src, src.len()).unwrap_or_else(|| panic!("{name} is callable"));
+            assert_eq!(site.name, name);
+        }
+        assert!(text_enclosing_call("val x = when(", 13).is_none(), "`when` is a keyword");
+
+        let src = "val a = [...f(";
+        let site = text_enclosing_call(src, src.len()).expect("call");
+        assert_eq!((site.name.as_str(), site.receiver_arity), ("f", 0), "spread is a plain call");
+
+        let src = "val r = (a, b).f(";
+        let site = text_enclosing_call(src, src.len()).expect("call");
+        assert_eq!(site.receiver_arity, 2, "tuple receiver");
+        assert_eq!(site.receiver_end, None);
+
+        let src = "val r = g(a, b).f(";
+        let site = text_enclosing_call(src, src.len()).expect("call");
+        assert_eq!(site.receiver_arity, 1, "call-result receiver");
+        assert_eq!(site.receiver_end, Some(src.find(").f").unwrap()));
+    }
+
+    /// Review #7: a call inside a string interpolation is found (not the enclosing call).
+    #[test]
+    fn signature_help_call_inside_string_interpolation() {
+        let src = "val sum = (a: Int32, b: Int32) => a + b\nval t = (s: String) => s\nval r = t(\"total ${sum(1, 2)}\")\n";
+        let analysis = analyse(src, None);
+        let cursor = src.find("sum(1, ").unwrap() + "sum(1, ".len();
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("signature help");
+        assert_eq!(sig_param_labels(&help, 0), vec!["a: Int32", "b: Int32"]);
+        assert_eq!(help.signatures[0].active_parameter, Some(1));
+    }
+
+    /// Review #5: an unimported name exported by several stdlib modules (`find`: std/iter and
+    /// std/regex) is resolved across ALL of them, and the receiver type picks the active one — an
+    /// array receiver selects std/iter's `find` (whose predicate returns Boolean).
+    #[test]
+    fn signature_help_unimported_name_chosen_by_receiver() {
+        let src = "val xs = [1, 2, 3]\nval c = xs\nval r = xs.find(";
+        let analysis = analyse(src, None);
+        let help = signature_help_with(src, &analysis, src.chars().count(), |_| None, |_| None)
+            .expect("signature help");
+        let active = help.active_signature.unwrap() as usize;
+        assert!(
+            help.signatures[active].label.contains("Boolean"),
+            "an array receiver picks std/iter's find: {:?}",
+            help.signatures
+        );
+    }
+
+    /// Review #5 (ranking): among same-named candidates, an exact first-param match on the receiver
+    /// beats a merely category-compatible one, regardless of declaration order.
+    #[test]
+    fn best_overload_prefers_exact_receiver_match() {
+        let sigs = vec![
+            CandidateSig::new("(T[], Int32, Int32) => T[]".to_string(), None, None),
+            CandidateSig::new("(UInt8[], Int32, Int32) => UInt8[]".to_string(), None, None),
+        ];
+        assert_eq!(best_overload(&sigs, Some("UInt8[]"), 1, 0), 1);
+        assert_eq!(best_overload(&sigs, None, 1, 0), 0, "unknown receiver keeps declaration order");
+        // Too few params for the typed arguments is penalised.
+        let sigs = vec![
+            CandidateSig::new("(String) => String".to_string(), None, None),
+            CandidateSig::new("(String, Int32, Int32) => String".to_string(), None, None),
+        ];
+        assert_eq!(best_overload(&sigs, Some("String"), 1, 1), 1);
+    }
+
+    /// Review #8: stdlib param names are precomputed per overload, in declaration order.
+    #[test]
+    fn stdlib_signatures_carry_param_names_per_overload() {
+        let reduce = stdlib_signatures("reduce");
+        assert_eq!(reduce.len(), 1);
+        assert_eq!(
+            reduce[0].names.as_deref(),
+            Some(&["arr".to_string(), "init".to_string(), "f".to_string()][..])
+        );
+        let run: Vec<_> = stdlib_signatures("run")
+            .into_iter()
+            .filter(|s| s.stdlib_module() == Some("std/test"))
+            .collect();
+        assert_eq!(run.len(), 2);
+        assert_eq!(run[0].names.as_deref(), Some(&["s".to_string()][..]));
+        assert_eq!(run[1].names.as_deref(), Some(&["suites".to_string()][..]));
+    }
+
+    /// Review #9: the receiver's last character is found across whitespace/newlines before the dot.
+    #[test]
+    fn receiver_end_before_skips_whitespace() {
+        let src = "xs\n  .map";
+        assert_eq!(receiver_end_before(src, src.find("map").unwrap()), Some(1));
+        assert_eq!(receiver_end_before("map", 0), None);
     }
 
     // ── Tier-2: code actions ────────────────────────────────────────────────────
@@ -10780,7 +11159,7 @@ export val thingCount = 7
         let analysis = analyse(src, None);
         let call_open = src.rfind('(').unwrap();
         let cursor = call_open + 1;
-        let help = signature_help(src, &analysis, cursor, |_| None).expect("expected signature help");
+        let help = signature_help_with(src, &analysis, cursor, |_| None, |_| None).expect("expected signature help");
         let sig = &help.signatures[0];
         let params = sig.parameters.as_ref().unwrap();
         // Labels carry the parameter names.
@@ -10902,7 +11281,7 @@ export val thingCount = 7
         // produce some result (Some or None) without panicking.
         let analysis = analyse(src, None);
         let cursor = emoji + 1; // mid-surrogate / mid-utf8 byte offset
-        let _ = signature_help(src, &analysis, cursor, |_| None);
+        let _ = signature_help_with(src, &analysis, cursor, |_| None, |_| None);
 
         // Completion at a multibyte offset must not panic either. `position_to_offset` now returns a
         // CHAR offset, so it's bounded by the char count (not the byte length).
@@ -11100,10 +11479,11 @@ export val thingCount = 7
         let cursor = call_open + 1; // inside the args, on the first parameter.
         // Resolve the doc from the same source (local decl).
         let module = analysis.module.clone();
-        let resolve = |name: &str| -> Option<DocComment> {
+        let resolve = |target: &DocTarget| -> Option<DocComment> {
+            let DocTarget::Local(name) = target else { return None };
             local_decl_name_span(&module, name).and_then(|s| extract_doc(src, s))
         };
-        let help = signature_help(src, &analysis, cursor, resolve).expect("signature help");
+        let help = signature_help_with(src, &analysis, cursor, resolve, |_| None).expect("signature help");
         let sig = &help.signatures[0];
         let params = sig.parameters.as_ref().expect("params");
         assert_eq!(params.len(), 2);
