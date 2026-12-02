@@ -165,6 +165,26 @@ impl Checker {
                 // by emitting a Destructure statement that codegen handles properly.
                 match pattern {
                     lin_parse::ast::Pattern::Object(fields, obj_rest, _) => {
+                        // An integer-keyed map `{ Int: V }` has no string keys, so a string-key object
+                        // pattern can never match: reject it rather than silently binding untyped values.
+                        let resolved_map_ty = match &ty {
+                            Type::Named(n) => self.env.lookup_type(n)
+                                .filter(|d| d.params.is_empty())
+                                .map(|d| d.body.clone())
+                                .unwrap_or_else(|| ty.clone()),
+                            other => other.clone(),
+                        };
+                        if let Type::Map { key: map_key, .. } = &resolved_map_ty {
+                            if map_key.is_integer() {
+                                return Err(Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "cannot destructure an integer-keyed map `{}` with an object pattern: its keys are not strings (use `m[k]` to read an entry)",
+                                        ty
+                                    ),
+                                ));
+                            }
+                        }
                         // First store the whole object in a temp slot.
                         let obj_slot = self.env.define("__destr_obj".to_string(), ty.clone(), false);
                         let mut typed_fields = Vec::new();

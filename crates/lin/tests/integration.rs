@@ -26587,3 +26587,50 @@ fn missing_c_compiler_gives_actionable_error() {
     assert!(msg.contains("no C compiler was found"), "got:\n{msg}");
     assert!(!msg.contains("os error"), "got:\n{msg}");
 }
+
+// -----------------------------------------------------------------------------
+// Issue #32: an integer index on an `AnyVal` dispatches on the RUNTIME tag (spec §7.1), instead of
+// assuming an array; and an object pattern on an integer-keyed map is a type error.
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_anyval_int_index_dispatches_on_runtime_tag() {
+    let source = "\
+import { print } from \"std/io\"
+val at1 = (j: AnyVal): AnyVal => j[1]
+val m: { Int32: String } = { 1: \"one\" }
+val sm: { String: String } = { \"1\": \"smap\" }
+print(\"${ at1({ \"1\": \"x\" }) }\")
+print(\"${ at1({ \"a\": \"x\" }) }\")
+print(\"${ at1([5, 6]) }\")
+print(\"${ at1(m) }\")
+print(\"${ at1(sm) }\")
+print(\"${ at1(null) }\")
+print(\"${ at1(\"abc\") }\")
+print(\"${ at1(7) }\")
+";
+    assert_eq!(run(source), vec!["x", "null", "6", "one", "smap", "null", "null", "null"]);
+}
+
+#[test]
+fn test_anyval_int_index_out_of_bounds_array_errors() {
+    let source = "\
+import { print } from \"std/io\"
+val at1 = (j: AnyVal): AnyVal => j[1]
+print(\"${ at1([5]) }\")
+";
+    let err = run_expect_err(source);
+    assert!(err.contains("out of bounds"), "got: {err}");
+}
+
+#[test]
+fn test_destructure_int_keyed_map_with_string_pattern_is_error() {
+    let (ok, msg) = check_source("\
+import { print } from \"std/io\"
+val m: { Int32: String } = { 1: \"one\" }
+val { \"zzz\": z, ...rest } = m
+print(z)
+");
+    assert!(!ok);
+    assert!(msg.contains("cannot destructure an integer-keyed map"), "got: {msg}");
+}

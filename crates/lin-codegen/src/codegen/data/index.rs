@@ -101,6 +101,19 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.map_release, &[obj_box.into()], "");
             return cloned;
         }
+        // `AnyVal` receiver with a statically-numeric key (`j[1]`): the receiver could be an array, a
+        // map/object, `Null`, or a scalar at runtime — dispatch on its RUNTIME tag (spec §7.1) rather
+        // than assuming an array. `lin_union_get_int` returns an OWNED +1 box (null = `Null`).
+        if obj_ty.is_any_val() && !Self::is_union_type(key_ty) && (key_ty.is_numeric() || key.is_int_value()) {
+            let idx = if key.is_int_value() {
+                self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_anyidx")
+            } else {
+                self.unbox_value(key, &Type::Int64).into_int_value()
+            };
+            let f = self.get_or_declare_fn("lin_union_get_int", ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
+            let res = self.builder.call(f, &[obj.into(), idx.into()], "ir_any_iget").try_as_basic_value().unwrap_basic();
+            return if Self::is_union_type(result_ty) { res } else { self.unbox_tagged_val_to_type(res, result_ty) };
+        }
         // When the object is statically Json/union, `obj` is a TaggedVal* wrapping the
         // real Array/Object pointer — unbox it to the raw container pointer before
         // calling the runtime accessors (which expect LinArray*/LinObject*).
@@ -144,7 +157,12 @@ impl<'ctx> Codegen<'ctx> {
             let idx = self.unbox_value(key, &Type::Int64).into_int_value();
             let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                 ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
-            let arr_res = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_idx_aget").try_as_basic_value().unwrap_basic();
+            let arr_res = if obj_ty.is_any_val() {
+                let f = self.get_or_declare_fn("lin_union_get_int", ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
+                self.builder.call(f, &[obj.into(), idx.into()], "ir_idx_any_iget").try_as_basic_value().unwrap_basic()
+            } else {
+                self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_idx_aget").try_as_basic_value().unwrap_basic()
+            };
             let int_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(mrg);
             // string key → map get: dispatch on the container's tag (TAG_MAP only; no other producers).
