@@ -16855,11 +16855,34 @@ fn test_replace_inline_lowered_exports_rejected() {
 
 #[test]
 fn test_replace_stream_only_redirected_exports_allowed() {
-    // intersperse/dedup/zipWith are redirected only for a Stream receiver (#89), so arrays can mock them.
-    for name in ["intersperse", "dedup", "zipWith"] {
-        let (_ok, out) = check_test_lin(&format!("import {{ {name} }} from \"std/iter\"\nreplace {name} = 1\n"));
-        assert!(!out.contains("lowered inline"), "{name} wrongly rejected:\n{out}");
+    // Redirected only for a Stream receiver (#89), so arrays can mock them: each gets a type-correct body.
+    let cases = [
+        ("intersperse", "<T>(src: T[] | Iterator | Stream, sep: T): T[] => []"),
+        ("dedup", "<T>(src: T[] | Iterator | Stream): T[] => []"),
+        ("zipWith", "<A, B, C>(a: A[] | Stream, b: B[], f: (A, B) => C): C[] => []"),
+        ("take", "<T>(arr: T[] | Iterator | Stream, n: Int32): T[] => []"),
+        ("drop", "<T>(arr: T[] | Iterator | Stream, n: Int32): T[] => []"),
+        ("takeWhile", "<T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolean): T[] => []"),
+        ("dropWhile", "<T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolean): T[] => []"),
+        ("sliding", "<T>(src: T[] | Iterator | Stream, size: Int32): T[][] => []"),
+        ("pairwise", "<T>(src: T[] | Iterator | Stream): [T, T][] => []"),
+        ("flatten", "<T>(arr: T[][]): T[] => []"),
+    ];
+    for (name, mock) in cases {
+        let (ok, out) = check_test_lin(&format!("import {{ {name} }} from \"std/iter\"\nreplace {name} = {mock}\n"));
+        assert!(ok, "{name} should be mockable:\n{out}");
     }
+}
+
+#[test]
+fn test_replace_stream_receiver_call_of_mocked_export_rejected() {
+    let (ok, out) = check_test_lin(
+        "import { dedup, count, take } from \"std/iter\"\nreplace dedup = <T>(src: T[] | Iterator | Stream): T[] => []\nval s = count(0).take(3).dedup()\n",
+    );
+    assert!(
+        !ok && out.contains("`dedup` is mocked in this test, but calls on a Stream use the built-in lazy version"),
+        "got:\n{out}"
+    );
 }
 
 #[test]

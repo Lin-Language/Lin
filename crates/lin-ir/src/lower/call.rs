@@ -1107,6 +1107,13 @@ mod inline_lowered_tests {
         for n in ["length", "push"] {
             assert!(is_inline_lowered_export("std/array", n), "std/array {n}");
         }
+        // Stream-only redirects stay mockable on arrays (#89); fused/array-inlined ones do not.
+        for n in lin_common::inline_lowered::STD_ITER_STREAM_ONLY {
+            assert!(!is_inline_lowered_export("std/iter", n), "std/iter {n} must stay mockable");
+        }
+        for n in ["map", "filter", "reduce", "flatMap", "concat"] {
+            assert!(is_inline_lowered_export("std/iter", n), "std/iter {n}");
+        }
         for n in ["repeat", "count", "cycle", "iter", "iterOf"] {
             assert!(!is_inline_lowered_export("std/iter", n), "std/iter {n}");
         }
