@@ -30940,6 +30940,37 @@ print(m["k"] == a)
 }
 
 #[test]
+fn test_repeated_sealed_record_nonliteral_key_read_not_cse_aliased() {
+    // #193 review: a sealed record indexed by a NON-LITERAL key yields a FRESH +1 `lin_tagged_clone`
+    // box (no CloneBox follows). The scalar|Null CSE shortcut must not alias two such reads (double
+    // free). Values are outside the small-number cache so the boxes are heap-allocated.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "a": Float64, "b": Float64 }
+val f = (p: P, k: String): Boolean => p[k] == p[k]
+val p: P = { "a": 123456.5, "b": 7654321.25 }
+print(f(p, "a"))
+print(f(p, "b"))
+"#);
+    assert_eq!(output, vec!["true", "true"]);
+}
+
+#[test]
+fn test_scalar_nullable_map_reads_are_cse_shared() {
+    // Perf guard (2026-12-02 audit): repeated `{String: Int32}` reads (`Int32 | Null`) must still be
+    // CSE'd; #171 once stopped sharing them (22 vs 6 `lin_map_get` calls in cse_field_reads).
+    let ir = build_ir(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val m: { String: Int32 } = { "a": 1, "b": 2 }
+val x1 = m["a"]
+val x2 = m["a"]
+val x3 = m["a"]
+val x4 = m["a"]
+print(toString((x1 ?? 0) + (x2 ?? 0) + (x3 ?? 0) + (x4 ?? 0)))
+"#);
+    assert!(ir.matches("@lin_map_get(").count() < 5, "scalar-nullable map reads were not CSE'd:\n{}", ir);
+}
+
+#[test]
 fn test_sumnode_null_suite_passes() {
     // #167: this suite once returned a bare assertion from `test(...)` bodies instead of an
     // `Assertion[]`, so `std/test` indexed a record as if it were an array (heap-buffer-overflow
