@@ -1198,7 +1198,7 @@ pub(crate) fn lower_typed_pattern_bindings(
                 }
             }
         }
-        TypedPattern::Array { elements, rest, .. } => {
+        TypedPattern::Array { elements, rest, rest_ty: pat_rest_ty, .. } => {
             // The scrutinee's static type (often Json/union for match arms) drives whether
             // codegen must unbox it before indexing.
             // KEEP: same defensive fallback — AnyVal causes tagged Index path which is safe.
@@ -1222,8 +1222,8 @@ pub(crate) fn lower_typed_pattern_bindings(
             }
             // `...rest` binds the remaining elements as a new array (slice from N onward).
             if let Some(rest_slot) = rest {
-                // KEEP: the rest slice type is AnyVal[] because the match scrutinee is a boxed Json
-                // array; the individual element types are determined by the pattern, not the slice.
+                // `arr_raw` is the scrutinee viewed as a raw AnyVal[] (for length + slicing only);
+                // the result's type is the pattern's `rest_ty` (below).
                 let rest_ty = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
                 let start = builder.const_temp(Const::Int(elements.len() as i64, Type::Int64));
                 // scrut is a boxed Json array; unbox to a raw array for length + slicing.
@@ -1235,11 +1235,15 @@ pub(crate) fn lower_typed_pattern_bindings(
                 builder.emit(Instruction::CallIntrinsic {
                     dst: len, intrinsic: Intrinsic::Length, args: vec![arr_raw], ret_ty: Type::Int64,
                 });
+                // The binding's static type (`pat_rest_ty`, e.g. Int32[]) decides the physical
+                // layout; `lin_array_slice_as` checks the source's real layout and converts.
+                let rest_ty = pat_rest_ty.clone();
+                let tag = builder.const_temp(Const::Int(super::stmt::rest_elem_tag(&rest_ty) as i64, Type::UInt8));
                 let dst = builder.alloc_temp(rest_ty.clone());
                 builder.emit(Instruction::Call {
                     dst,
-                    callee: CallTarget::Named("lin_array_slice_tagged".to_string()),
-                    args: vec![arr_raw, start, len],
+                    callee: CallTarget::Named("lin_array_slice_as".to_string()),
+                    args: vec![arr_raw, start, len, tag],
                     ret_ty: rest_ty.clone(),
                 });
                 builder.register_owned(dst, rest_ty.clone());

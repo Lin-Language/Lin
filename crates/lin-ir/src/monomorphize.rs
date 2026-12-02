@@ -703,7 +703,8 @@ fn subst_pattern_anon(pat: &mut TypedPattern, anon_subs: &HashMap<String, Type>)
                 if let Some(tt) = f.type_test.as_mut() { subst_pattern_anon(tt, anon_subs); }
             }
         }
-        TypedPattern::Array { elements, .. } => {
+        TypedPattern::Array { elements, rest_ty, .. } => {
+            *rest_ty = subst_anon_type(rest_ty, anon_subs);
             for e in elements.iter_mut() { subst_pattern_anon(e, anon_subs); }
         }
         TypedPattern::Binding(_, ty, _) => *ty = subst_anon_type(ty, anon_subs),
@@ -3238,7 +3239,8 @@ fn subst_pattern(pat: &mut TypedPattern, subs: &HashMap<u32, Type>) {
                 }
             }
         }
-        TypedPattern::Array { elements, .. } => {
+        TypedPattern::Array { elements, rest_ty, .. } => {
+            *rest_ty = subst_type(rest_ty, subs);
             for e in elements.iter_mut() {
                 subst_pattern(e, subs);
             }

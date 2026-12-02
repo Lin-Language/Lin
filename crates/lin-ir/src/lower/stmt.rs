@@ -238,37 +238,21 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                 builder.slots.insert(*binding_slot, dst);
             }
             if let Some((rest_slot, rest_ty)) = rest {
-                // rest = arr[elements.len() .. length(arr)] via lin_array_slice_tagged.
+                // rest = arr[elements.len() .. length(arr)] via lin_array_slice_as (layout from rest_ty).
                 let start = builder.const_temp(Const::Int(elements.len() as i64, Type::Int64));
                 let len = builder.alloc_temp(Type::Int64);
                 builder.emit(Instruction::CallIntrinsic {
                     dst: len, intrinsic: Intrinsic::Length, args: vec![arr_temp], ret_ty: Type::Int64,
                 });
                 let dst = builder.alloc_temp(rest_ty.clone());
-                // The rest array's static type decides its physical layout: a flat-scalar element
-                // type (Int32[], Float64[], ...) MUST be a flat array (consumers such as string
-                // interpolation read it by static type), so slice with the matching flat variant.
-                // `lin_array_slice_tagged` always yields a tagged (16-byte-slot) array.
-                let slice_fn = match rest_ty {
-                    Type::Array(e) => match &**e {
-                        Type::Int8 => "lin_flat_array_slice_i8",
-                        Type::UInt8 => "lin_flat_array_slice_u8",
-                        Type::Int16 => "lin_flat_array_slice_i16",
-                        Type::UInt16 => "lin_flat_array_slice_u16",
-                        Type::Int32 => "lin_flat_array_slice_i32",
-                        Type::UInt32 => "lin_flat_array_slice_u32",
-                        Type::Int64 => "lin_flat_array_slice_i64",
-                        Type::UInt64 => "lin_flat_array_slice_u64",
-                        Type::Float32 => "lin_flat_array_slice_f32",
-                        Type::Float64 => "lin_flat_array_slice_f64",
-                        _ => "lin_array_slice_tagged",
-                    },
-                    _ => "lin_array_slice_tagged",
-                };
+                // The rest array's static type decides its physical layout (flat-scalar elements
+                // MUST be flat: consumers such as interpolation read by static type).
+                // `lin_array_slice_as` checks the source's REAL layout and converts if needed.
+                let tag = builder.const_temp(Const::Int(rest_elem_tag(rest_ty) as i64, Type::UInt8));
                 builder.emit(Instruction::Call {
                     dst,
-                    callee: CallTarget::Named(slice_fn.to_string()),
-                    args: vec![arr_temp, start, len],
+                    callee: CallTarget::Named("lin_array_slice_as".to_string()),
+                    args: vec![arr_temp, start, len, tag],
                     ret_ty: rest_ty.clone(),
                 });
                 builder.register_owned(dst, rest_ty.clone());
@@ -286,3 +270,25 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
 // Expression lowering
 // -------------------------------------------------------------------------
 
+
+/// Runtime `elem_tag` the `...rest` array must have for static type `ty`: the flat-scalar tag
+/// for a flat-scalar element type, else 0xFF (tagged).
+pub(crate) fn rest_elem_tag(ty: &Type) -> u8 {
+    use lin_common::tags::*;
+    match ty {
+        Type::Array(e) => match &**e {
+            Type::Int8 => TAG_INT8,
+            Type::UInt8 => TAG_UINT8,
+            Type::Int16 => TAG_INT16,
+            Type::UInt16 => TAG_UINT16,
+            Type::Int32 => TAG_INT32,
+            Type::UInt32 => TAG_UINT32,
+            Type::Int64 => TAG_INT64,
+            Type::UInt64 => TAG_UINT64,
+            Type::Float32 => TAG_FLOAT32,
+            Type::Float64 => TAG_FLOAT64,
+            _ => 0xFF,
+        },
+        _ => 0xFF,
+    }
+}

@@ -29144,3 +29144,34 @@ print(toString(rest))
         ]
     );
 }
+
+#[test]
+fn test_match_arm_rest_binding_flat_scalars() {
+    // Issue #98 follow-up: a match-arm `...rest` must match its static type (Int32[]) so
+    // interpolation reads it correctly, and re-destructuring it must not mis-read the layout.
+    // `Id` is an alias element type; the AnyVal arm exercises a tagged rest.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Id = Int32
+val ids: Id[] = [7, 8, 9]
+val [i0, ...irest] = ids
+print("${irest}")
+val m = (a: Int32[]): String =>
+  match a
+    has [h, ...t] => "${t}"
+    else => "none"
+print(m([1, 2, 3]))
+val m2 = (a: Int32[]): String =>
+  match a
+    has [h, ...t] =>
+      val [x, ...y] = t
+      "${y}"
+    else => "none"
+print(m2([1, 2, 3, 4]))
+val mj = (a: AnyVal): String =>
+  match a
+    has [h, ...t] => "${t}"
+    else => "none"
+print(mj([1.5, 2.5, 3.5]))
+"#);
+    assert_eq!(output, vec!["[8, 9]", "[2, 3]", "[3, 4]", "[2.5, 3.5]"]);
+}
