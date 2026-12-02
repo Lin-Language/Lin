@@ -29324,8 +29324,34 @@ fn test_exhaustiveness_genuine_gaps_still_error() {
 }
 
 #[test]
-fn test_has_arms_missing_variant_only_warns() {
-    // Spec §12.6: `has` matches are warning-only.
-    let (ok, output) = check_source("type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    has { \"type\": \"a\", v } => \"a\"\n");
-    assert!(ok, "has-only gap should warn, got: {output}");
+fn test_has_arms_refutable_variant_only_warns() {
+    // Spec §12.6: a `has` arm that names the variant's discriminant but is refutable (so the
+    // variant is not provably covered) only warns.
+    let (ok, output) = check_source("type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    has { \"type\": \"a\", \"v\": 5 } => \"a\"\n    has { \"type\": \"b\", w } => w\n");
+    assert!(ok, "should warn only, got: {output}");
+}
+
+#[test]
+fn test_has_arm_does_not_excuse_unaddressed_members() {
+    // A `has` arm cannot cover primitives or an unnamed discriminated variant: hard errors.
+    for src in [
+        "val f = (x: String | Int32 | { \"k\": Int32 }): String =>\n  match x\n    is String => \"s\"\n    has { \"k\": k } => \"k\"\n",
+        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    has { \"type\": \"a\", v } => \"a\"\n",
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains("non-exhaustive"), "expected error for:\n{src}\ngot: {output}");
+    }
+}
+
+#[test]
+fn test_discriminant_arm_binding_unknown_or_nullable_key_not_covering() {
+    for src in [
+        // `w` is not a field of variant "a"
+        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    is { \"type\": \"a\", w } => \"a\"\n    is { \"type\": \"b\", w } => w\n",
+        // `v` is nullable: an absent key fails the runtime presence test
+        "type R = { \"type\": \"a\", \"v\": Int32 | Null } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    is { \"type\": \"a\", v } => \"a\"\n    is { \"type\": \"b\", w } => w\n",
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains("non-exhaustive"), "expected error for:\n{src}\ngot: {output}");
+    }
 }

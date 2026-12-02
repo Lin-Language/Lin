@@ -217,7 +217,7 @@ fn check_union_exhaustiveness(
         // Discriminant-literal object patterns (`is`/`has { "type": "a", .. }`) cover their variant.
         if let Some(ref key) = discriminant_key {
             if let Some(v_disc) = variant_discriminant(v, key) {
-                if arms.iter().any(|a| object_arm_covers(&a.pattern, key, &v_disc)) {
+                if arms.iter().any(|a| object_arm_covers(&a.pattern, key, &v_disc, v)) {
                     return false;
                 }
             }
@@ -252,10 +252,31 @@ fn check_union_exhaustiveness(
         witness, missing[0]
     );
     let help = format!("Add `is {} => ...` or a catch-all `else => ...` arm.", missing[0]);
-    // Spec §12.6: matches using `has` (structural) arms only warn; `is`-only matches are errors.
-    let has_arm = arms.iter().any(|a| matches!(a.pattern, TypedMatchPattern::Has(_)));
-    let d = if has_arm { Diagnostic::warning(span, msg) } else { Diagnostic::error(span, msg) };
+    // Spec §12.6: structural (`has`) coverage only warns. But a missing member that no `has` arm
+    // could possibly match (a primitive, or a discriminated variant no arm names) is a hard error,
+    // since the match would certainly fall through at runtime.
+    let soft = missing.iter().all(|v| has_arm_may_cover(arms, v, discriminant_key.as_deref()));
+    let d = if soft { Diagnostic::warning(span, msg) } else { Diagnostic::error(span, msg) };
     vec![d.with_help(help)]
+}
+
+/// True if some `has` arm could structurally match variant `v` (so a gap is only a warning).
+fn has_arm_may_cover(arms: &[&TypedMatchArm], v: &Type, key: Option<&str>) -> bool {
+    if !matches!(v, Type::Object { .. }) {
+        return false;
+    }
+    let v_disc = key.and_then(|k| variant_discriminant(v, k).map(|d| (k, d)));
+    arms.iter().any(|a| match &a.pattern {
+        TypedMatchPattern::Has(TypedPattern::Object { fields, .. }) => match &v_disc {
+            Some((k, d)) => fields.iter().any(|f| {
+                f.key == *k
+                    && matches!(f.value_pattern.as_deref(),
+                        Some(crate::typed_ir::TypedExpr::StringLit(s, _, _)) if s == d)
+            }),
+            None => true,
+        },
+        _ => false,
+    })
 }
 
 fn is_bool_lit_arm(a: &TypedMatchArm, want: bool) -> bool {
@@ -281,7 +302,7 @@ fn tuple_arm_covers(p: &TypedMatchPattern, arity: usize) -> bool {
 
 /// An object arm (`is`/`has`) pinning `key` to the string literal `disc`, with every other field
 /// pattern irrefutable (plain binding), covers the variant whose discriminant is `disc`.
-fn object_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str) -> bool {
+fn object_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str, variant: &Type) -> bool {
     let pat = match p {
         TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) => p,
         TypedMatchPattern::Else => return false,
@@ -296,6 +317,16 @@ fn object_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str) -> bool {
                 }
             } else if f.value_pattern.is_some() || f.type_test.is_some() {
                 return false;
+            } else {
+                // A plain binding is irrefutable only if the variant has the field, and it is not
+                // nullable (an absent nullable key fails the runtime presence test).
+                match variant {
+                    Type::Object { fields: vf, .. } => match vf.get(&f.key) {
+                        Some(t) if !type_admits_null(t) => {}
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
             }
         }
         pinned
@@ -426,4 +457,13 @@ fn types_overlap(a: &Type, b: &Type) -> bool {
     // Int8/Int16/Int32/UInt8/UInt16/UInt32 all have tag 2 — an `is Int32` arm covers Int32 only.
     // We match exactly here: coverage is per-type, not per-tag.
     false
+}
+
+/// True if `t` is `Null` or a union with a `Null` member.
+fn type_admits_null(t: &Type) -> bool {
+    match t {
+        Type::Null => true,
+        Type::Union(vs) => vs.iter().any(type_admits_null),
+        _ => false,
+    }
 }
