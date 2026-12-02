@@ -601,6 +601,12 @@ impl Checker {
     }
 
     /// The type environment (named `type` decls), for compat queries against recorded types.
+    /// Moves the type declarations out of the env (leaving it without any), so a caller that
+    /// only needs them afterwards avoids cloning the whole env.
+    pub fn take_type_decls(&mut self) -> indexmap::IndexMap<String, crate::env::TypeDecl> {
+        std::mem::take(&mut self.env.type_decls)
+    }
+
     pub fn type_env(&self) -> &TypeEnv {
         &self.env
     }
