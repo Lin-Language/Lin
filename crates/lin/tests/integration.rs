@@ -29352,3 +29352,49 @@ it.entries(([k, v]) => print("${ k }=${ v }"))
         ]
     );
 }
+
+#[test]
+fn test_recursive_map_alias_generic_result_use() {
+    // Issue #116 review: the result of a generic over `{ K: V }` applied to a recursive map alias
+    // must be usable by the caller (index, null compare, match), a wrapped self-reference
+    // (`Tree | Null`) must work, and so must mutual recursion.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+import { length } from "std/array"
+type Tree = { String: Tree }
+val t: Tree = { "a": { "b": {} }, "d": {} }
+val firstVal = <K, V>(m: { K: V }): V | Null =>
+  val vs = values(m)
+  if vs.length() == 0 then null else vs[0]
+val f = firstVal(t)
+if f != null then print(f["b"])
+print(f == null)
+print(match f
+  is Null => "null"
+  else => "map")
+val e: Tree = {}
+print(firstVal(e) == null)
+type W = { String: W | Null }
+val w: W = { "a": { "b": null }, "c": null }
+print(values(w))
+print(entries(w))
+print(firstVal(w))
+type A = { String: B }
+type B = { String: A }
+val a: A = { "x": { "y": {} } }
+print(values(a))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "{}",
+            "false",
+            "map",
+            "true",
+            r#"[{"b": null}, null]"#,
+            r#"[["a", {"b": null}], ["c", null]]"#,
+            r#"{"b": null}"#,
+            r#"[{"y": {}}]"#,
+        ]
+    );
+}
