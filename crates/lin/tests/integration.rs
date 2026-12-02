@@ -32926,3 +32926,35 @@ print(t)
 "#);
     assert_eq!(output, vec!["220000"]);
 }
+
+/// #158: a transferred tail-call arg that equals the param slot's old value (`f(o["i"], o, n - 1)`
+/// re-reading the same child), and a loop-owned param returned at loop exit (`acc` returned after
+/// being replaced by a projected sum / fresh sealed record), each leaked one 40-byte node per
+/// call. The static strict verifier cannot see it, so run a loop of calls under the memory cap
+/// (3M leaked 40-byte nodes would be ~120 MB).
+#[test]
+fn test_tail_call_arg_leak_158_sealed_and_projected() {
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type I = { "x": Int32, "s": String }
+type O = { "i": I, "n": Int32 }
+val f = (i: I, o: O, n: Int32): Int32 => if n == 0 then i["x"] else f(o["i"], o, n - 1)
+val mkO = (k: Int32): O => { "i": { "x": k, "s": "hello world string" }, "n": k }
+val g = (n: Int32, acc: I): I => if n == 0 then acc else g(n - 1, { "x": n, "s": "hello world string" })
+type Num = { "k": "num", "v": Int32 }
+type Two = { "k": "two", "l": Ex, "r": Ex }
+type Ex = Num | Two
+val walk = (e: Ex, left: Boolean, acc: Int32): Int32 => match e
+  is Two => walk(if left then e["l"] else e["r"], !left, acc + 1)
+  is Num => acc + e["v"]
+val mk = (n: Int32, acc: Ex): Ex => if n == 0 then acc else mk(n - 1, { "k": "two", "l": acc, "r": { "k": "num", "v": n } })
+var total = 0
+range(0, 3000000).for(i =>
+  total = total + f({ "x": 0, "s": "a" }, mkO(7), 2)
+  total = total + g(2, { "x": 1, "s": "a" })["x"]
+  total = total + walk(mk(1, { "k": "num", "v": 1 }), true, 0)
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["30000000"]);
+}

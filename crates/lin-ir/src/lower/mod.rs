@@ -1435,13 +1435,17 @@ impl FuncBuilder {
     /// pointer is the null-safe `lin_rc_retain`, ADR-083). Only packed-pointer `FieldGet` results
     /// that are neither registered owned nor a param temp are affected — every other arg class
     /// is already balanced by `release_owned_for_tail_call` / the caller-owned-shell retain.
-    pub(crate) fn retain_borrowed_tail_args(&mut self, args: &[Temp]) {
+    pub(crate) fn retain_borrowed_tail_args(&mut self, args: &[Temp]) -> Vec<usize> {
+        let mut fresh = Vec::new();
         let param_temps: Vec<Temp> = self.params.iter().map(|(t, _)| *t).collect();
         for (i, &a) in args.iter().enumerate() {
             // A pass-through param transfers nothing (codegen's release-old skips old == new).
             if param_temps.contains(&a) {
                 continue;
             }
+            // Every other arg carries its own +1 into the slot (a transferred owned value or the
+            // retain below), so it is `fresh` even when it is not retained here.
+            fresh.push(i);
             let ty = self.temp_types.get(&a).cloned().unwrap_or(Type::Null);
             if !is_packed_child_ty(&ty) {
                 continue;
@@ -1459,6 +1463,7 @@ impl FuncBuilder {
             }
             self.emit(Instruction::Retain { val: a, ty });
         }
+        fresh
     }
 
     /// Track BORROWED packed-pointer values (see `retain_borrowed_tail_args`): a packed child

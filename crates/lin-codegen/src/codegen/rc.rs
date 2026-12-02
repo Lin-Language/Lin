@@ -181,9 +181,8 @@ impl<'ctx> Codegen<'ctx> {
     /// slot holding the `work` entry (and returns one of them). A per-slot-only guard would free a
     /// borrowed buffer swapped in from another slot — a double-free. (A param threaded UNCHANGED,
     /// e.g. `arr` in `scan`, is also caught here.)
-    /// (3) when `ret_ptr` is a pointer, an alias check — the slot value must differ from the
-    /// returned value (a `scan` that returns its own `cur` param directly aliases the slot; the
-    /// caller takes ownership of the returned value, so releasing the slot too would double-free).
+    /// There is deliberately no returned-value alias guard: a returned param is retained by the
+    /// lowerer, so a slot aliasing the return value still owes its release (#158).
     ///
     /// This is the loop-exit counterpart to [`emit_tco_release_old`]. The back-edge release frees
     /// INTERMEDIATE loop-produced values on each overwrite; this frees the FINAL slot value when the
@@ -195,7 +194,6 @@ impl<'ctx> Codegen<'ctx> {
         owns_flag: PointerValue<'ctx>,
         slot_val: PointerValue<'ctx>,
         entry_ptrs: &[PointerValue<'ctx>],
-        ret_ptr: Option<PointerValue<'ctx>>,
         ty: &Type,
         repr: &Repr,
     ) {
@@ -211,12 +209,6 @@ impl<'ctx> Codegen<'ctx> {
             let ent_int = self.builder.ptr_to_int(*ep, i64_ty, "tco_fent_i");
             let ne = self.builder.int_compare(IntPredicate::NE, slot_int, ent_int, "tco_fentne");
             cond = self.builder.and(cond, ne, "tco_fentdiff");
-        }
-        if let Some(rp) = ret_ptr {
-            // Don't release the slot if it IS the returned value — ownership transfers to caller.
-            let ret_int = self.builder.ptr_to_int(rp, i64_ty, "tco_fret_i");
-            let ne = self.builder.int_compare(IntPredicate::NE, slot_int, ret_int, "tco_fne");
-            cond = self.builder.and(cond, ne, "tco_fdiff");
         }
         let rel_bb = self.context.append_basic_block(llvm_fn, "tco_frel");
         let cont_bb = self.context.append_basic_block(llvm_fn, "tco_frelcont");
