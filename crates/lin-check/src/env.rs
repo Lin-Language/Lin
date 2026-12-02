@@ -57,6 +57,14 @@ impl Default for TypeEnv {
 }
 
 impl TypeEnv {
+    /// A scope-less env holding only type declarations: enough for `lookup_type` / structural
+    /// compat queries (the LSP keeps this instead of the checker's full env).
+    pub fn from_type_decls(type_decls: IndexMap<String, TypeDecl>) -> Self {
+        let mut env = Self::new();
+        env.type_decls = type_decls;
+        env
+    }
+
     pub fn new() -> Self {
         Self {
             scopes: vec![Scope {
