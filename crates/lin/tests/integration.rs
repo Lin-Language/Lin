@@ -28677,6 +28677,61 @@ print(mp(m))
     );
 }
 
+// Regression (#74): type-name sub-patterns in object patterns (`is { "c": Int32 }`) were
+// silently ignored, so the first arm matched whenever the field was present. They are now a
+// per-field `is T` test.
+#[test]
+fn test_object_pattern_type_subpatterns() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type R = { "c": Int32 | String }
+type N = { "c": Int32 | Null }
+type P = { "name": String }
+type W = { "p": P | Int32 }
+
+val kind = (r: R): String =>
+  match r
+    is { "c": Int32 } => "int"
+    is { "c": String } => "str"
+val anyKind = (r: AnyVal): String =>
+  match r
+    is { "c": Int32 } => "int"
+    is { "c": String } => "str"
+    else => "other"
+val nul = (r: N): String =>
+  match r
+    is { "c": Null } => "null"
+    else => "val"
+val nested = (w: W): String =>
+  match w
+    is { "p": P } => "rec"
+    else => "int"
+val bind = (r: R): String =>
+  match r
+    is { "c": c } => "bound ${ toString(c) }"
+
+print(kind({ "c": 1 }))
+print(kind({ "c": "x" }))
+print(anyKind({ "c": 1 }))
+print(anyKind({ "c": "x" }))
+print(anyKind({ "c": true }))
+print(anyKind({ "d": 1 }))
+print(nul({ "c": null }))
+print(nul({ "c": 4 }))
+print(nested({ "p": { "name": "n" } }))
+print(nested({ "p": 3 }))
+print(bind({ "c": 5 }))
+print(bind({ "c": "s" }))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "int", "str", "int", "str", "other", "other", "null", "val", "rec", "int", "bound 5",
+            "bound s",
+        ]
+    );
+}
+
 // Literal value sub-patterns bind nothing (no shadowing of an enclosing `n`/`ok`) and accept
 // negative numeric literals.
 #[test]
@@ -28708,4 +28763,40 @@ fn test_object_pattern_literal_rejected_in_destructuring() {
 val { "n": 0 } = obj
 "#);
     assert!(err.contains("only allowed in `match`"), "{err}");
+}
+
+// #74 review follow-ups: uppercase binders keep binding outside type contexts; `Error` and
+// other types work as field type tests; non-object scrutinees fail the test safely.
+#[test]
+fn test_object_pattern_type_subpatterns_edge_cases() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for } from "std/iter"
+
+val { "Count": Count } = { "Count": 3 }
+print(toString(Count))
+val addP = ({ "V": V }: { "V": Int32 }): Int32 => V + 1
+print(toString(addP({ "V": 4 })))
+[{ "K": 7 }].for(({ "K": K }: { "K": Int32 }) => print(toString(K)))
+val m = (x: { "v": Int32 }): String =>
+  match x
+    is { "v": V } => "got ${ toString(V) }"
+val err = (x: AnyVal): String =>
+  match x
+    is { "r": Error } => "err"
+    is { "r": String } => "str"
+    else => "other"
+val sane = (x: AnyVal): String =>
+  match x
+    is { "c": Int32 } => "int"
+    else => "other"
+print(m({ "v": 9 }))
+print(err({ "r": { "type": "error", "message": "m" } }))
+print(err({ "r": { "name": "n" } }))
+print(err({ "r": "s" }))
+print(sane([1, 2]))
+print(sane(5))
+print(sane({ "d": 1 }))
+"#);
+    assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
