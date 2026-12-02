@@ -1383,6 +1383,11 @@ impl<'ctx> Codegen<'ctx> {
             let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
             if value.is_pointer_value() {
                 self.builder.call(clone_fn, &[value.into()], "iset_owned_clone").try_as_basic_value().unwrap_basic()
+            } else if value.is_struct_value() {
+                // Flat-nullable union (`{ i1, i64 }`): materialise a FRESH owned box (scalars carry no
+                // inner reference, so there is nothing to clone or retain).
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                self.materialize_flat_union_if_needed(value, val_ty, llvm_fn)
             } else {
                 value
             }
@@ -1579,7 +1584,14 @@ impl<'ctx> Codegen<'ctx> {
         // A recursive field slot (`Named("T") | Null`) read at the UNROLLED type (`<T body> | Null`,
         // ADR-095) is the same raw nullable pointer: no conversion.
         let nr_like = |t: &Type| Self::nullable_sealed_record_type(t).is_some() || Self::is_named_nullable_union(t);
-        if &fld_ty == result_ty || (nr_like(&fld_ty) && nr_like(result_ty)) { loaded } else { self.compile_ir_coerce(loaded, &fld_ty, result_ty) }
+        // A nullable-record slot (`Z | Null`, raw packed pointer or null) read at its NARROWED inner
+        // record type `Z` (a place narrowed by `if rec["i"] != null`, #141): the raw pointer IS the
+        // non-null record — no projection (a union->record Coerce would read the raw struct's first
+        // byte as a TaggedVal tag and null-deref).
+        let narrowed_inner = Self::nullable_sealed_record_type(&fld_ty)
+            .zip(Self::sealed_scalar_fields(result_ty))
+            .is_some_and(|(a, b)| a == b);
+        if &fld_ty == result_ty || narrowed_inner || (nr_like(&fld_ty) && nr_like(result_ty)) { loaded } else { self.compile_ir_coerce(loaded, &fld_ty, result_ty) }
     }
 
     /// `rec["field"] = value` over a PACKED SEALED RECORD: a constant-offset packed-struct store, the

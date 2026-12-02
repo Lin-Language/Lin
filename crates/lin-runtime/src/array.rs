@@ -1053,15 +1053,33 @@ pub unsafe extern "C-unwind" fn lin_array_get(arr: *const LinArray, idx: i64) ->
     (*arr).data.add(actual as usize)
 }
 
-/// (#146) Widen a FLAT scalar array to a TAGGED (0xFF) array IN PLACE (same `LinArray*`), when a
-/// value that cannot live in a scalar buffer (a string / record / array / map / bool / null — i.e.
-/// anything not numeric) is `set` into an in-range slot. Reachable only through a dynamic container
-/// (`var j: AnyVal = [1, 2]; j[0] = "s"`): a statically typed `Int32[]` only ever receives numbers.
-/// Each scalar becomes a boxed-in-slot `TaggedVal` with the SAME tag a read produces
-/// (`lin_array_get_tagged`), so existing elements read back unchanged. No-op for tagged, sealed and
-/// columnar arrays, an out-of-range index, or a numeric value (which keeps the existing narrowing
-/// store).
-unsafe fn widen_flat_for_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
+fn flat_set_value_name(tag: u8) -> &'static str {
+    use crate::tagged::*;
+    match tag {
+        TAG_NULL => "Null",
+        TAG_BOOL => "Boolean",
+        TAG_INT32 => "Int32",
+        TAG_INT64 => "Int64",
+        TAG_FLOAT32 => "Float32",
+        TAG_FLOAT64 => "Float64",
+        TAG_STR => "String",
+        TAG_ARRAY => "Array",
+        TAG_MAP | TAG_RECORD => "Object",
+        _ => "value",
+    }
+}
+
+/// (#146) A value that cannot live in a FLAT scalar buffer (a String / record / array / map / bool /
+/// null, or a float into an integer buffer) `set` into a flat array through a DYNAMIC container
+/// (`var j: AnyVal = [1, 2]; j[0] = "s"`). Only `lin_array_set_owned` (the dynamic-container entry
+/// point) calls this.
+///
+/// Arrays are shared by pointer and a statically typed `Int32[]` alias reads/writes the buffer inline
+/// as raw scalars, so an array's representation must never change under a possible alias (widening in
+/// place corrupted the alias, even when the array looked unshared). The store is therefore a clear
+/// runtime fault instead of a silent truncation to 0. Numeric values keep the existing narrowing
+/// store, and a Bool into a flat Bool array is a matching store.
+unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
     use crate::tagged::*;
     if arr.is_null() { return; }
     let len = (*arr).len as i64;
@@ -1073,42 +1091,19 @@ unsafe fn widen_flat_for_set(arr: *mut LinArray, idx: i64, tagged: *const crate:
         return;
     }
     let vtag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
-    // A fractional value into an INTEGER buffer would be truncated: widen too (a typed integer array
-    // never receives a float, so only a dynamic container reaches this).
+    if et == TAG_BOOL && vtag == TAG_BOOL {
+        return;
+    }
     let float_into_int = matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64)
         && !matches!(et, TAG_FLOAT32 | TAG_FLOAT64);
     if !float_into_int && matches!(vtag, TAG_INT32 | TAG_INT64 | TAG_FLOAT32 | TAG_FLOAT64 | TAG_UINT8 | TAG_INT8
         | TAG_UINT16 | TAG_INT16 | TAG_UINT32 | TAG_UINT64) {
         return;
     }
-    let cap = (*arr).cap.max(4);
-    let n = (*arr).len as usize;
-    let new_data = alloc(array_elem_layout(cap)) as *mut LinArrayElem;
-    let old = (*arr).data as *const u8;
-    for i in 0..n {
-        let (tag, payload): (u8, u64) = match et {
-            TAG_INT32 => (TAG_INT32, *(old as *const i32).add(i) as i64 as u64),
-            TAG_INT64 => (TAG_INT64, *(old as *const i64).add(i) as u64),
-            TAG_UINT64 => (TAG_UINT64, *(old as *const u64).add(i)),
-            TAG_UINT32 => (TAG_INT64, *(old as *const u32).add(i) as u64),
-            TAG_FLOAT32 => (TAG_FLOAT32, (*(old as *const f32).add(i)).to_bits() as u64),
-            TAG_FLOAT64 => (TAG_FLOAT64, (*(old as *const f64).add(i)).to_bits()),
-            TAG_UINT8 => (TAG_INT32, *old.add(i) as u64),
-            TAG_INT8 => (TAG_INT32, *(old as *const i8).add(i) as i64 as u64),
-            TAG_UINT16 => (TAG_INT32, *(old as *const u16).add(i) as u64),
-            TAG_INT16 => (TAG_INT32, *(old as *const i16).add(i) as i64 as u64),
-            _ => (TAG_BOOL, *old.add(i) as u64),
-        };
-        let slot = new_data.add(i);
-        std::ptr::write_bytes(slot as *mut u8, 0, std::mem::size_of::<LinArrayElem>());
-        (*slot).tag = tag;
-        (*slot).payload = payload;
-    }
-    let (esize, ealign) = flat_elem_size_align(et);
-    dealloc((*arr).data as *mut u8, Layout::from_size_align_unchecked(esize * (*arr).cap as usize, ealign));
-    (*arr).data = new_data;
-    (*arr).cap = cap;
-    (*arr).elem_tag = 0xFF;
+    crate::fault::runtime_fault(&format!(
+        "Runtime error: cannot store a {} into a flat {} array",
+        flat_set_value_name(vtag), flat_set_value_name(et)
+    ));
 }
 
 /// Like `lin_array_set`, but CONSUMES the caller's owned box `tagged` (a fresh +1 `TaggedVal*`).
@@ -1118,7 +1113,7 @@ unsafe fn widen_flat_for_set(arr: *mut LinArray, idx: i64, tagged: *const crate:
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
-    widen_flat_for_set(arr, idx, tagged as *const crate::tagged::TaggedVal);
+    check_flat_set_compatible(arr, idx, tagged as *const crate::tagged::TaggedVal);
     let moved = if arr.is_null() {
         false
     } else {
@@ -1143,7 +1138,6 @@ pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *co
     let len = (*arr).len as i64;
     let actual = if idx < 0 { len + idx } else { idx };
     if actual < 0 || actual >= len { return; }
-    widen_flat_for_set(arr, idx, tagged);
     let elem_tag = (*arr).elem_tag;
     if elem_tag == 0xFF {
         let slot = (*arr).data.add(actual as usize);

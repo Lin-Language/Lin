@@ -16854,6 +16854,38 @@ fn test_replace_inline_lowered_exports_rejected() {
 }
 
 #[test]
+fn test_replace_stream_only_redirected_exports_allowed() {
+    // Redirected only for a Stream receiver (#89), so arrays can mock them: each gets a type-correct body.
+    let cases = [
+        ("intersperse", "<T>(src: T[] | Iterator | Stream, sep: T): T[] => []"),
+        ("dedup", "<T>(src: T[] | Iterator | Stream): T[] => []"),
+        ("zipWith", "<A, B, C>(a: A[] | Stream, b: B[], f: (A, B) => C): C[] => []"),
+        ("take", "<T>(arr: T[] | Iterator | Stream, n: Int32): T[] => []"),
+        ("drop", "<T>(arr: T[] | Iterator | Stream, n: Int32): T[] => []"),
+        ("takeWhile", "<T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolean): T[] => []"),
+        ("dropWhile", "<T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolean): T[] => []"),
+        ("sliding", "<T>(src: T[] | Iterator | Stream, size: Int32): T[][] => []"),
+        ("pairwise", "<T>(src: T[] | Iterator | Stream): [T, T][] => []"),
+        ("flatten", "<T>(arr: T[][]): T[] => []"),
+    ];
+    for (name, mock) in cases {
+        let (ok, out) = check_test_lin(&format!("import {{ {name} }} from \"std/iter\"\nreplace {name} = {mock}\n"));
+        assert!(ok, "{name} should be mockable:\n{out}");
+    }
+}
+
+#[test]
+fn test_replace_stream_receiver_call_of_mocked_export_rejected() {
+    let (ok, out) = check_test_lin(
+        "import { dedup, count, take } from \"std/iter\"\nreplace dedup = <T>(src: T[] | Iterator | Stream): T[] => []\nval s = count(0).take(3).dedup()\n",
+    );
+    assert!(
+        !ok && out.contains("`dedup` is mocked in this test, but calls on a Stream use the built-in lazy version"),
+        "got:\n{out}"
+    );
+}
+
+#[test]
 fn test_replace_ordinary_std_iter_export_still_allowed() {
     let (ok, out) = check_test_lin(
         "import { repeat } from \"std/iter\"\nreplace repeat = <T>(value: T, n: Int32 = -1): Stream => repeat(value, n)\n",
@@ -31703,13 +31735,11 @@ fn test_nullable_record_set_into_flat_and_sealed_and_oob_no_leak() {
 import { for, range } from "std/iter"
 type Z = { "z": Int32, "s": String }
 val mk = (b: Boolean): Z | Null => if b then { "z": 5, "s": "a fairly long payload string for the record" } else null
-var flat: AnyVal = [1, 2]
 val zs: Z[] = [{ "z": 1, "s": "a" }, { "z": 2, "s": "b" }]
 var sealed: AnyVal = zs
 val ha: AnyVal[] = [1, "x"]
 var n = 0
 range(0, 1000000).for(i =>
-  flat[0] = mk(true)
   sealed[0] = mk(true)
   sealed[1] = mk(false)
   ha[5] = mk(true)
@@ -31764,6 +31794,120 @@ print(n)
 print(length(m["k"]))
 "#);
     assert_eq!(output, vec!["1", "1000000", "1"]);
+}
+
+#[test]
+fn test_write_through_nullable_record_field_is_compile_error() {
+    // #141: used to panic the repr Stage-2 oracle. A record has no vivification, so a write
+    // through a possibly-null record must be rejected with a request to narrow first.
+    let err = run_expect_err(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+type O = { "i": Z | Null }
+val a: O = { "i": { "z": 1 } }
+a["i"]["z"] = 99
+print(a["i"]["z"])
+"#);
+    assert!(
+        err.contains("cannot assign through a possibly-null value of type `{ \"z\": Int32 } | Null`; narrow it first"),
+        "expected narrow-first diagnostic, got: {}",
+        err
+    );
+    assert!(!err.contains("panicked"), "compiler must not panic: {}", err);
+}
+
+#[test]
+fn test_write_through_inline_nullable_record_field_is_compile_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+var a: { "i": { "z": Int32 } | Null } = { "i": null }
+a["i"]["z"] = 99
+print(a["i"])
+"#);
+    assert!(err.contains("narrow it first"), "got: {}", err);
+    assert!(!err.contains("panicked"), "compiler must not panic: {}", err);
+}
+
+#[test]
+fn test_place_narrowed_nullable_record_field_reads() {
+    // #141: reads under `if rec["i"] != null` null-dereffed at runtime. Cover `+ 1`, a typed
+    // `val`, a call into a function taking the non-null record, and the narrowed write.
+    let output = run(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+type O = { "i": Z | Null }
+val f = (z: Z): Int32 => z["z"] * 10
+val a: O = { "i": { "z": 1 } }
+if a["i"] != null then
+  val s = a["i"]["z"] + 1
+  val n: Int32 = a["i"]["z"]
+  print(s)
+  print(n)
+if a["i"] != null then
+  val r = f(a["i"])
+  print(r)
+if a["i"] != null then
+  a["i"]["z"] = 99
+print(a["i"]["z"])
+val b: O = { "i": null }
+if b["i"] != null then
+  b["i"]["z"] = 7
+print(b["i"])
+"#);
+    assert_eq!(output, vec!["2", "1", "10", "99", "null"]);
+}
+
+#[test]
+fn test_place_narrowed_nullable_union_and_array_fields() {
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+type Z1 = { "k": "a", "z": Int32 }
+type Z2 = { "k": "b", "w": Int32 }
+type U = { "i": Z1 | Z2 | Null }
+val u: U = { "i": { "k": "a", "z": 1 } }
+if u["i"] != null then
+  match u["i"]
+    is Z1 => print(u["i"]["z"])
+    else => print("other")
+type Z = { "z": Int32 }
+type A = { "i": Z[] | Null }
+val a: A = { "i": [{ "z": 5 }, { "z": 6 }] }
+if a["i"] != null then
+  print(length(a["i"]))
+  print(a["i"][1]["z"])
+"#);
+    assert_eq!(output, vec!["1", "2", "6"]);
+}
+
+#[test]
+fn test_place_narrowed_nullable_parent_field() {
+    let output = run(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+type O = { "i": Z | Null }
+type P = { "o": O | Null }
+val b: P = { "o": { "i": { "z": 1 } } }
+if b["o"] != null then
+  print(b["o"]["i"]["z"] ?? 0)
+  val q = b["o"]["i"]
+  if q != null then
+    q["z"] = 5
+print(b["o"]["i"]["z"] ?? 0)
+"#);
+    assert_eq!(output, vec!["1", "5"]);
+}
+
+#[test]
+fn test_map_and_array_record_element_writes_still_compile() {
+    // #141 regression guard: the un-narrowed-write error is only for a nullable record FIELD of a
+    // record; map-value and array-element record writes still compile and run without panicking
+    // (the nested write is a pre-existing value-copy no-op, so the read-back is unchanged).
+    let output = run(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+val m: { String: Z } = { "a": { "z": 1 } }
+m["a"]["z"] = 5
+print(m["a"]["z"] ?? 0)
+val arr: Z[] = [{ "z": 1 }]
+arr[0]["z"] = 3
+print(arr[0]["z"])
+"#);
+    assert_eq!(output, vec!["1", "3"]);
 }
 
 // ── #149: nested index writes through a map read write through to the stored container ──
@@ -31864,34 +32008,30 @@ print(big)
 // ── #146: AnyVal containers ──
 
 #[test]
-fn test_anyval_flat_array_widens_on_nonmatching_set_exact() {
-    // `var j: AnyVal = [1, 2]` builds a flat Int32 array; setting a non-number (or a float) must widen
-    // it to a tagged array instead of silently storing 0 / truncating.
+fn test_anyval_flat_array_nonmatching_set_faults_clearly() {
+    // `var j: AnyVal = [1, 2]` builds a flat Int32 array. Storing a non-number (or a float) used to
+    // silently store 0 / truncate; the representation of a possibly-shared array cannot change, so it
+    // is now a clear runtime fault. Numeric stores and TAGGED (mixed) arrays still work.
+    for (stmt, what) in [
+        (r#"j[0] = "s""#, "a String into a flat Int32 array"),
+        (r#"j[1] = { "a": 1 }"#, "a Object into a flat Int32 array"),
+        ("j[0] = null", "a Null into a flat Int32 array"),
+        ("j[0] = 2.5", "a Float64 into a flat Int32 array"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nvar j: AnyVal = [1, 2]\n{}\nprint(j)\n", stmt));
+        assert!(err.contains(what), "stmt {}: got {}", stmt, err);
+    }
     let output = run_rc_strict(r#"import { print } from "std/io"
-type R = { "a": Int32, "s": String }
+var t: AnyVal = [1, "x"]
+t[0] = "s"
+t[1] = { "a": 1 }
+print(t)
 var j: AnyVal = [1, 2]
-j[0] = "s"
+j[0] = 7
+j[5] = "oob"
 print(j)
-var j2: AnyVal = [1, 2]
-j2[1] = { "a": 1 }
-print(j2)
-val r: R = { "a": 3, "s": "rr" }
-var j3: AnyVal = [1.5, 2.5]
-j3[0] = r
-j3[1] = null
-print(j3)
-var j4: AnyVal = [1, 2]
-j4[5] = "oob"
-j4[0] = 7
-j4[1] = 2.5
-print(j4)
 "#);
-    assert_eq!(output, vec![
-        r#"["s", 2]"#,
-        r#"[1, {"a": 1}]"#,
-        r#"[{"a": 3, "s": "rr"}, null]"#,
-        r#"[7, 2.5]"#,
-    ]);
+    assert_eq!(output, vec![r#"["s", {"a": 1}]"#, "[7, 2]"]);
 }
 
 #[test]
@@ -31901,9 +32041,8 @@ fn test_anyval_int_key_union_value_set_balanced_no_leak() {
     // tagged, flat, and out-of-range destinations.
     let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
 import { for, range } from "std/iter"
-type R = { "a": Int32, "s": String }
 val un: Int32 | String = "u"
-var j5: AnyVal = [1, 2]
+var j5: AnyVal = [1, "x"]
 j5[0] = un
 j5[1] = un
 print(j5)
@@ -31912,19 +32051,15 @@ var j6: AnyVal = ["a", "b"]
 j6[k] = un
 print(j6)
 val mk = (b: Boolean): String | Int32 => if b then "a fairly long payload string for the record" else 5
-val r: R = { "a": 3, "s": "rr" }
 var n = 0
-var j7: AnyVal = [1, 2]
+var j7: AnyVal = [1, "x"]
 var j8: AnyVal = ["x", "y"]
-val flat: AnyVal = [1, 2]
 range(0, 1000000).for(i =>
   j7[0] = mk(true)
   j7[1] = mk(false)
   j8[0] = mk(true)
   j8[2] = mk(true)
   j8[k] = mk(true)
-  flat[0] = r
-  flat[0] = 5
   n = n + 1
 )
 print(n)
@@ -31937,5 +32072,69 @@ print(j8)
         "1000000".to_string(),
         r#"["a fairly long payload string for the record", 5]"#.to_string(),
         r#"["a fairly long payload string for the record", "a fairly long payload string for the record"]"#.to_string(),
+    ]);
+}
+
+#[test]
+fn test_anyval_alias_of_typed_flat_array_stays_intact() {
+    // #146 review: a flat `Int32[]` aliased through an `AnyVal` must never change representation.
+    // Numeric stores go through the shared buffer; the typed alias keeps reading it inline.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2, 3]
+val j: AnyVal = xs
+j[0] = 9
+xs[2] = 7
+print(xs)
+print(j)
+"#);
+    assert_eq!(output, vec!["[9, 2, 7]", "[9, 2, 7]"]);
+}
+
+#[test]
+fn test_anyval_alias_of_typed_flat_array_nonmatching_store_faults() {
+    // Storing a String through the alias would need a representation change of a SHARED array: it is
+    // a clear runtime fault instead of corrupting `xs`.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2, 3]
+val j: AnyVal = xs
+j[1] = "s"
+print(xs)
+"#);
+    assert!(err.contains("cannot store a String into a flat Int32 array"), "got: {}", err);
+}
+
+#[test]
+fn test_nested_write_through_map_filled_from_json_no_leak() {
+    // #149 review: `{ String: R[] }` produced by `fromJson` (stored layout may differ from a literal's)
+    // must still be written through, and the retain taken for the write must be balanced.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { for, range } from "std/iter"
+type R = { "a": Int32, "s": String }
+type M = { String: R[] }
+type N = { String: Int32[] }
+val j: AnyVal = { "k": [{ "a": 1, "s": "x" }, { "a": 2, "s": "y" }] }
+val m = fromJson(M, j)
+val r: R = { "a": 9, "s": "a fairly long payload string for the record" }
+m["k"][0] = r
+print(m)
+val jn: AnyVal = { "k": [1, 2, 3] }
+val n = fromJson(N, jn)
+n["k"][1] = 7
+print(n)
+var c = 0
+range(0, 1000000).for(i =>
+  m["k"][0] = r
+  n["k"][2] = i
+  c = c + 1
+)
+print(c)
+print(n)
+"#);
+    assert_eq!(output, vec![
+        r#"{"k": [{"a": 9, "s": "a fairly long payload string for the record"}, {"a": 2, "s": "y"}]}"#.to_string(),
+        r#"{"k": [1, 7, 3]}"#.to_string(),
+        "1000000".to_string(),
+        r#"{"k": [1, 7, 999999]}"#.to_string(),
     ]);
 }
