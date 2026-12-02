@@ -693,11 +693,21 @@ impl<'ctx> Codegen<'ctx> {
             // box_value(heap) wraps the BORROWED pointer (no retain); box_value(scalar) wraps the
             // scalar (cached/heap box). For a nested sealed field, box_value materializes it to its
             // own boxed LinMap (a fresh +1), which map_set then retains — handled below.
-            let boxed = self.box_value(v, &fld_ty);
+            // A `T | Null` field (T a sealed record, e.g. the `B | Null` of a mutually recursive
+            // pair, #125) read out of the struct is a raw nullable struct pointer: box it as
+            // TAG_RECORD / TAG_NULL (a fresh +1). The generic `box_value` Union arm would return the
+            // raw pointer verbatim.
+            let raw_nullable = Self::nullable_sealed_record_type(&fld_ty).is_some() && v.is_pointer_value();
+            let boxed = if raw_nullable {
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                self.box_nullable_record(v.into_pointer_value(), llvm_fn)
+            } else {
+                self.box_value(v, &fld_ty)
+            };
             let key_str = self.compile_string_lit(k).into_pointer_value();
             self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
             if boxed.is_pointer_value() {
-                if is_heap && Self::box_value_yields_fresh_owned(&fld_ty) {
+                if is_heap && (raw_nullable || Self::box_value_yields_fresh_owned(&fld_ty)) {
                     // box_value produced a FRESH +1 value (a nested SEALED record materialized to a
                     // boxed LinMap, OR a sealed-record ARRAY materialized to a fresh tagged
                     // `Object[]` via `sealed_array_to_tagged`). map_set retained it (+2 on
