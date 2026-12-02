@@ -507,6 +507,7 @@ pub fn owning_strategy(ty: &Type) -> OwningStrategy {
 /// (they use Retain, not Clone — a raw nullable ptr, not a TaggedVal shell).
 fn is_union_owning_ty(ty: &Type) -> bool {
     if crate::repr::nullable_sealed_record(ty).is_some() { return false; }
+    if crate::repr::nullable_sum(ty).is_some() { return false; }
     matches!(
         ty,
         Type::Union(_) | Type::TypeVar(_) | Type::Named(_) | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
@@ -741,7 +742,7 @@ fn infer_fn(func: &mut LinFunction) {
         for instr in &block.instructions {
             classify_carry_edges(instr, &mut uf);
         }
-        if let Terminator::TailCall { args } = &block.terminator {
+        if let Terminator::TailCall { args, .. } = &block.terminator {
             let _ = classify_tailcall_carry(args, &func.params, &mut uf);
         }
     }
@@ -1102,7 +1103,7 @@ fn verify_fn(func: &LinFunction, out: &mut Vec<Violation>) {
     // `scanBack` lastFound, `scanRounds` markedStops). These are NOT leaks; the transfer + release-old
     // balances them. See `lower::release_owned_for_tail_call`.
     for block in &func.blocks {
-        if let Terminator::TailCall { args } = &block.terminator {
+        if let Terminator::TailCall { args, .. } = &block.terminator {
             for a in args {
                 reachable_released.insert(*a);
             }
@@ -1315,7 +1316,7 @@ mod tests {
                 blk(
                     0,
                     vec![Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32, inline: false, columnar: false }],
-                    Terminator::TailCall { args: vec![] },
+                    Terminator::TailCall { args: vec![], fresh: vec![] },
                 ),
                 // Dead block: never reached (TailCall has no successors).
                 blk(1, vec![Instruction::Release { val: Temp(0), ty: Type::Array(Box::new(Type::Int32)) }], Terminator::Return(None)),
@@ -1345,7 +1346,7 @@ mod tests {
                         Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32, inline: false, columnar: false },
                         Instruction::Release { val: Temp(0), ty: arr.clone() },
                     ],
-                    Terminator::TailCall { args: vec![] },
+                    Terminator::TailCall { args: vec![], fresh: vec![] },
                 ),
                 blk(1, vec![Instruction::Release { val: Temp(0), ty: arr.clone() }], Terminator::Return(None)),
             ],

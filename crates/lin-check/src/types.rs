@@ -842,6 +842,123 @@ impl Type {
         }
         record
     }
+
+    /// NullableSumNode gate (ADR-099): `Some(S)` iff `ty` is exactly an eligible sum type `S` plus
+    /// `Null` — physically a raw `*SumNode` or null. Accepts both the flattened form the checker
+    /// produces for `S | Null` (`Union([V1, …, Vn, Null])`, every `Vi` a variant record of `S`) and
+    /// a nested `Union([S, Null])`. The returned `S` is the sum union in member order (the SumNode
+    /// layout key). FAIL SAFE: `None` → the boxed union path.
+    pub fn nullable_sum(ty: &Type) -> Option<Type> {
+        let Type::Union(members) = ty else { return None };
+        let nulls = members.iter().filter(|m| matches!(m, Type::Null)).count();
+        if nulls != 1 {
+            return None;
+        }
+        let rest: Vec<Type> = members.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect();
+        let sum = if rest.len() == 1 {
+            rest[0].clone()
+        } else {
+            if !rest.iter().all(|m| matches!(m, Type::Object { .. })) {
+                return None;
+            }
+            Type::Union(rest)
+        };
+        if Type::sum_type_eligible(&sum) && Type::sum_self_alias_consistent(&sum) { Some(sum) } else { None }
+    }
+
+    /// Record the discriminant list of a resolved type alias whose body is an eligible sum (called
+    /// by the resolver when it expands `type n = …`). See [`Type::sum_self_alias_consistent`].
+    pub fn register_sum_alias(name: &str, ty: &Type) {
+        if !Type::sum_type_eligible(ty) {
+            return;
+        }
+        if let Some(tags) = Type::sum_tags_of(ty) {
+            SUM_ALIASES.with(|m| {
+                m.borrow_mut().insert(name.to_string(), tags);
+            });
+        }
+    }
+
+    /// Forget every registered sum alias (a new compilation starts).
+    pub fn clear_sum_aliases() {
+        SUM_ALIASES.with(|m| m.borrow_mut().clear());
+    }
+
+    /// Whether a recursive sum's `Named(n)` self-references really name THIS union (#163). A
+    /// sub-union of a recursive sum (`Neg | Add` narrowed out of `Ex = Num | Neg | Add`) keeps the
+    /// `Named("Ex")` children, which every SumNode helper would read as the sub-union itself — a
+    /// projector then recurses with the wrong layout. Consistent iff the sum is non-recursive, or
+    /// the alias `n` was registered with exactly this discriminant list.
+    pub fn sum_self_alias_consistent(sum: &Type) -> bool {
+        let Some(n) = Type::sum_recursive_self_name(sum) else { return true };
+        let Some(tags) = Type::sum_tags_of(sum) else { return false };
+        SUM_ALIASES.with(|m| m.borrow().get(&n).is_some_and(|t| *t == tags))
+    }
+
+    /// The ordered discriminant values of an eligible sum `S` itself.
+    fn sum_tags_of(sum: &Type) -> Option<Vec<String>> {
+        let key = Type::sum_type_discriminant(sum)?;
+        let Type::Union(vs) = sum else { return None };
+        vs.iter()
+            .map(|v| match v {
+                Type::Object { fields, .. } => match fields.get(&key) {
+                    Some(Type::StrLit(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The ordered discriminant values of a sum-ish type (an eligible sum `S`, or `S | Null`): the
+    /// dense SumNode tag assignment (variant `i` has tag `i`). `None` for anything else.
+    pub fn sum_disc_values(ty: &Type) -> Option<Vec<String>> {
+        let sum = Type::sum_of(ty)?;
+        Type::sum_tags_of(&sum)
+    }
+
+    /// The sum `S` of a sum-ish type (`S` itself, or `S | Null`).
+    fn sum_of(ty: &Type) -> Option<Type> {
+        if Type::sum_type_eligible(ty) { Some(ty.clone()) } else { Type::nullable_sum(ty) }
+    }
+
+    /// True iff `a` and `b` are both sum-ish (`S` / `S | Null`) with the SAME node layout, so a
+    /// `*SumNode` of one is a valid `*SumNode` of the other (ADR-099): the same positional tag
+    /// assignment AND, per variant, the same payload fields in the same order with the same slot
+    /// types (a recursive child — `Named` or a nested sum — is an 8-byte node pointer either way, so
+    /// different recursive expansions of one sum agree). A sub-union (`Num | Neg` of
+    /// `Num | Neg | Add`) or a variant with a different payload (`{k:"a", x:Int64, v:Int32}` vs
+    /// `{k:"a", v:Int32}`) does not.
+    pub fn same_sum_tags(a: &Type, b: &Type) -> bool {
+        let (Some(sa), Some(sb)) = (Type::sum_of(a), Type::sum_of(b)) else { return false };
+        let (Some(ka), Some(kb)) = (Type::sum_type_discriminant(&sa), Type::sum_type_discriminant(&sb)) else {
+            return false;
+        };
+        if ka != kb {
+            return false;
+        }
+        let (Type::Union(va), Type::Union(vb)) = (&sa, &sb) else { return false };
+        if va.len() != vb.len() {
+            return false;
+        }
+        let child = |t: &Type| matches!(t, Type::Named(_)) || Type::sum_type_eligible(t);
+        va.iter().zip(vb.iter()).all(|(x, y)| match (x, y) {
+            (Type::Object { fields: fx, .. }, Type::Object { fields: fy, .. }) => {
+                fx.len() == fy.len()
+                    && fx.iter().zip(fy.iter()).all(|((nx, tx), (ny, ty))| {
+                        nx == ny && ((child(tx) && child(ty)) || tx == ty)
+                    })
+            }
+            _ => false,
+        })
+    }
+}
+
+thread_local! {
+    /// Resolved sum-type aliases (`type Ex = Num | Neg | Add`) → their discriminant lists, filled by
+    /// the resolver and read by [`Type::sum_self_alias_consistent`] (#163, ADR-099).
+    static SUM_ALIASES: RefCell<std::collections::HashMap<String, Vec<String>>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 impl fmt::Display for Type {

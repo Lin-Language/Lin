@@ -77,6 +77,12 @@ pub enum Layout {
     /// No box, no tag word, no SumNode header. Retain = `lin_rc_retain(ptr)` (if non-null);
     /// release = `lin_sealed_release(ptr)` (if non-null). A null check replaces tag dispatch.
     NullableRecord { fields: IndexMap<String, Type> },
+    /// ADR-099 NullableSumNode: a `S | Null` union where `S` is a Stage-eligible sum type. The
+    /// physical representation is a SINGLE nullable `*SumNode` — `null` for the Null case, the
+    /// node itself otherwise (the same pointer a `Layout::SumNode { sum_ty }` value carries). No
+    /// box. Retain = `lin_rc_retain` (null-safe); release = `lin_sumnode_release` (null-safe). A
+    /// null check precedes the tag switch in a `match`.
+    NullableSumNode { sum_ty: Type },
 }
 
 /// What a `Boxed` slot wraps.
@@ -212,6 +218,14 @@ impl Repr {
         }
     }
 
+    /// `Some(sum_ty)` iff this repr is a nullable `*SumNode` (`Layout::NullableSumNode`, ADR-099).
+    pub fn nullable_sumnode_sum_ty(&self) -> Option<&Type> {
+        match self {
+            Repr::Packed(Layout::NullableSumNode { sum_ty }) => Some(sum_ty),
+            _ => None,
+        }
+    }
+
     /// `Some(fields)` iff this repr is a Stage-3 nullable sealed record pointer (`Layout::NullableRecord`)
     /// — a raw `*sealed_T` or null pointer. The codegen gate for null-check-as-type-test and
     /// sealed-struct-field access without materialization.
@@ -258,6 +272,11 @@ fn join(a: &Repr, b: &Repr) -> Repr {
         (Packed(Layout::NullableRecord { .. }), Packed(Layout::NullableRecord { fields: f2 })) if f2.is_empty() => a.clone(),
         (Packed(Layout::NullableRecord { fields: f1 }), Packed(Layout::PackedStruct { .. })) if f1.is_empty() => a.clone(),
         (Packed(Layout::PackedStruct { .. }), Packed(Layout::NullableRecord { fields: f2 })) if f2.is_empty() => b.clone(),
+        // NullableSumNode vs SumNode of the same sum (ADR-099): a non-null `*SumNode` IS a valid
+        // NullableSumNode (same pointer), so the nullable form wins (mirrors NullableRecord above).
+        (Packed(Layout::NullableSumNode { sum_ty: s1 }), Packed(Layout::SumNode { sum_ty: s2 })) if Type::same_sum_tags(s1, s2) => a.clone(),
+        (Packed(Layout::SumNode { sum_ty: s1 }), Packed(Layout::NullableSumNode { sum_ty: s2 })) if Type::same_sum_tags(s1, s2) => b.clone(),
+        (Packed(Layout::NullableSumNode { sum_ty: s1 }), Packed(Layout::NullableSumNode { sum_ty: s2 })) if Type::same_sum_tags(s1, s2) => a.clone(),
         (Packed(l1), Packed(l2)) => {
             if l1 == l2 {
                 Packed(l1.clone())
@@ -297,6 +316,9 @@ fn join(a: &Repr, b: &Repr) -> Repr {
         // param, carry-coerce result, or phi from the NullableRecord Coerce arms). Preserve it.
         (Packed(Layout::NullableRecord { .. }), Boxed(_)) => a.clone(),
         (Boxed(_), Packed(Layout::NullableRecord { .. })) => b.clone(),
+        // NullableSumNode vs Boxed: likewise type-determined (ADR-099).
+        (Packed(Layout::NullableSumNode { .. }), Boxed(_)) => a.clone(),
+        (Boxed(_), Packed(Layout::NullableSumNode { .. })) => b.clone(),
         // All other Packed vs Boxed, Packed vs FlatScalar, Boxed vs FlatScalar: representation
         // CONFLICT.  Fail safe to Boxed(Opaque); Stage 3+ will SPLIT with a coercion.
         _ => Repr::boxed_opaque(),
@@ -345,6 +367,12 @@ pub fn sumnode_variant_by_disc(ty: &Type, disc: &str) -> Option<IndexMap<String,
 /// True iff `ty` is a Stage-1-eligible unboxed sum type. Delegates to `Type::sum_type_eligible`.
 pub fn sum_type_eligible(ty: &Type) -> bool {
     Type::sum_type_eligible(ty)
+}
+
+/// ADR-099 NullableSumNode gate: `Some(S)` iff `ty` is an eligible sum `S` plus `Null`.
+/// Delegates to `Type::nullable_sum`.
+pub fn nullable_sum(ty: &Type) -> Option<Type> {
+    Type::nullable_sum(ty)
 }
 
 /// Stage-3 NullableRecord gate. Delegates to `Type::nullable_sealed_record`.
@@ -400,6 +428,10 @@ fn type_seed(ty: &Type) -> Repr {
     if sum_type_eligible(ty) {
         return Repr::Packed(Layout::SumNode { sum_ty: ty.clone() });
     }
+    // ADR-099: `S | Null` (S an eligible sum) → a nullable `*SumNode`.
+    if let Some(sum_ty) = nullable_sum(ty) {
+        return Repr::Packed(Layout::NullableSumNode { sum_ty });
+    }
     // Stage 3: a `T | Null` union where T is a sealed record → nullable pointer repr.
     if let Some(fields) = nullable_sealed_record(ty) {
         return Repr::Packed(Layout::NullableRecord { fields: fields.clone() });
@@ -444,7 +476,7 @@ fn make_object_repr(ty: &Type, fields: &[(String, Temp)], spreads: &[Temp]) -> R
     }
     // Stage 3 NullableRecord: a MakeObject for a `T | Null` nullable union should never appear
     // in practice (unions are formed by phi/coerce), but guard here so the oracle doesn't false-fire.
-    if nullable_sealed_record(ty).is_some() {
+    if nullable_sealed_record(ty).is_some() || nullable_sum(ty).is_some() {
         return Repr::boxed_opaque(); // fall-safe: no such MakeObject in practice
     }
     if let Some(sf) = sealed_fields(ty) {
@@ -509,11 +541,42 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
 
     // STEP 1 — build carry classes (representation-preserving edges only).
     let mut uf = UnionFind::new(func.temp_count);
+    // ADR-099: a `*SumNode` (`S`) flowing into a `S | Null` phi / copy (or back) is the same
+    // pointer, but the two classes must stay apart: the nullable class is a NullableSumNode, while
+    // the `S` producer (e.g. a SumNode `MakeObject` decide site) stays a SumNode. Such an edge is
+    // not unified; codegen needs no conversion (both are raw node pointers). An `S`-typed carry def
+    // cut off this way is seeded SumNode by type below.
+    let ns_vs_sum = |a: Temp, b: Temp| -> bool {
+        match (func.temp_types.get(&a), func.temp_types.get(&b)) {
+            (Some(x), Some(y)) => {
+                (nullable_sum(x).is_some() && sum_type_eligible(y))
+                    || (sum_type_eligible(x) && nullable_sum(y).is_some())
+            }
+            _ => false,
+        }
+    };
+    let mut split_sum_defs: Vec<Temp> = Vec::new();
     for block in &func.blocks {
         for instr in &block.instructions {
-            carry::classify_carry_edges(instr, &mut uf);
+            match instr {
+                Instruction::Phi { dst, incomings, .. }
+                    if incomings.iter().any(|(t, _)| ns_vs_sum(*dst, *t)) =>
+                {
+                    for (t, _) in incomings {
+                        if ns_vs_sum(*dst, *t) {
+                            split_sum_defs.push(*dst);
+                        } else {
+                            uf.union(*dst, *t);
+                        }
+                    }
+                }
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } if ns_vs_sum(*dst, *src) => {
+                    split_sum_defs.push(*dst);
+                }
+                other => carry::classify_carry_edges(other, &mut uf),
+            }
         }
-        if let Terminator::TailCall { args } = &block.terminator {
+        if let Terminator::TailCall { args, .. } = &block.terminator {
             // Self-tail-call arg i carries into param i (next iteration), UNLESS they have
             // different repr seeds (e.g. Trip/PackedStruct arg → Trip|Null/NullableRecord
             // param). A PackedStruct arg passed to a NullableRecord param is a representation-
@@ -535,6 +598,11 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
                         // Two NullableRecord reprs: compatible if either has empty fields (Named alias).
                         (Repr::Packed(Layout::NullableRecord { fields: f1 }),
                          Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f1.is_empty() || f2.is_empty(),
+                        // ADR-099: a `*SumNode` arg into a `S | Null` param is the same pointer.
+                        (Repr::Packed(Layout::SumNode { sum_ty: s1 }),
+                         Repr::Packed(Layout::NullableSumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
+                        (Repr::Packed(Layout::NullableSumNode { sum_ty: s1 }),
+                         Repr::Packed(Layout::SumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
                         _ => false,
                     };
                     if !repr_compat {
@@ -559,6 +627,23 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
     for block in &func.blocks {
         for instr in &block.instructions {
             seed_instr(instr, func, &mut seeds);
+        }
+    }
+    for t in split_sum_defs {
+        let ty = func.temp_types.get(&t).cloned().unwrap_or(Type::Null);
+        if sum_type_eligible(&ty) && matches!(seeds[t.0 as usize], Repr::Unknown) {
+            seeds[t.0 as usize] = Repr::Packed(Layout::SumNode { sum_ty: ty });
+        }
+    }
+    // ADR-099: a `S | Null` value's representation is TYPE-DETERMINED. Seed the unseeded carry defs
+    // (a `Phi` / `Copy` / `Bind` typed `S | Null`) too, so a class whose only seeded members are a
+    // non-null `*SumNode` (an `if b then e else null` merge) is still a NullableSumNode — never a
+    // SumNode that a null could reach.
+    for t in 0..func.temp_count {
+        if matches!(seeds[t as usize], Repr::Unknown) {
+            if let Some(sum_ty) = func.temp_types.get(&Temp(t)).and_then(nullable_sum) {
+                seeds[t as usize] = Repr::Packed(Layout::NullableSumNode { sum_ty });
+            }
         }
     }
 
@@ -626,6 +711,11 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // FieldGet sum arm below (the recursive-child read). The verify Index ASSUME site only
                 // constrains the OBJECT operand, never the dst, so this seed cannot trip the oracle.
                 set(seeds, *dst, Repr::Packed(Layout::SumNode { sum_ty: result_ty.clone() }));
+            } else if let Some(sum_ty) = nullable_sum(result_ty) {
+                // ADR-099: an `S | Null` result is PROJECTED by codegen into a raw nullable
+                // `*SumNode` on every receiver path (`unbox_tagged_val_to_type` /
+                // `finish_owned_box_result`), so the dst is a NullableSumNode.
+                set(seeds, *dst, Repr::Packed(Layout::NullableSumNode { sum_ty }));
             } else if let Some(nrfields) = nullable_sealed_record(result_ty) {
                 // Stage 3 NullableRecord: a `{String: T}` typed-map index returning `T | Null`
                 // yields a nullable sealed pointer. Gated on obj_ty being Type::Map so a union-
@@ -667,6 +757,10 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // interior `*SumNode` whose repr is the child sum type's SumNode layout — so a chained
                 // `evalNode(node["left"])` reads the child as Packed(SumNode) and re-enters the switch.
                 set(seeds, *dst, Repr::Packed(Layout::SumNode { sum_ty: result_ty.clone() }));
+            } else if let Some(sum_ty) = nullable_sum(result_ty) {
+                // ADR-099: an `S | Null` field read (off a boxed object) is projected into a raw
+                // nullable `*SumNode`.
+                set(seeds, *dst, Repr::Packed(Layout::NullableSumNode { sum_ty }));
             } else if let Some(nrfields) = nullable_sealed_record(result_ty) {
                 // SEAL-FIELD NullableRecord: a sealed heap-field whose declared type is `T | Null`
                 // (e.g. `rec["addr"]` where `addr: Addr | Null`). The physical slot is a nullable
@@ -1073,6 +1167,30 @@ pub fn oracle_check(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
 pub fn verify(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
     let mut bad = Vec::new();
     let fname = func.name.clone().unwrap_or_else(|| format!("fn#{}", func.id.0));
+    // ADR-099: a `S | Null` value is TYPE-DETERMINED to be a raw nullable `*SumNode` — every
+    // defined temp (and param) of that type must carry a NullableSumNode repr. A Boxed one means a
+    // producer hands a `TaggedVal*` to consumers that read a node pointer; a SumNode one means a
+    // null could reach a consumer that does not null-check.
+    {
+        let ns_ok = |t: Temp| -> bool {
+            matches!(repr.get(t.0 as usize), Some(Repr::Packed(Layout::NullableSumNode { .. })))
+        };
+        let mut defined: Vec<Temp> = func.params.iter().map(|(p, _)| *p).collect();
+        for block in &func.blocks {
+            for instr in &block.instructions {
+                let (_uses, defs) = crate::liveness::instr_use_def(instr);
+                defined.extend(defs);
+            }
+        }
+        for t in defined {
+            if func.temp_types.get(&t).is_some_and(|ty| nullable_sum(ty).is_some()) && !ns_ok(t) {
+                bad.push(format!(
+                    "{fname}: `S | Null` temp t{} must be NullableSumNode, has {:?}",
+                    t.0, repr.get(t.0 as usize)
+                ));
+            }
+        }
+    }
     for block in &func.blocks {
         for instr in &block.instructions {
             match instr {
@@ -1390,7 +1508,7 @@ fn flat_terminator_violations(func: &LinFunction, term: &Terminator, flat: &Hash
                 out.push(*t);
             }
         }
-        Terminator::TailCall { args } => out.extend(args.iter().filter(|a| flat.contains(a)).copied()),
+        Terminator::TailCall { args, .. } => out.extend(args.iter().filter(|a| flat.contains(a)).copied()),
         Terminator::Return(None) | Terminator::Jump(_) | Terminator::Unreachable => {}
     }
 }

@@ -1485,6 +1485,66 @@ impl<'ctx> Codegen<'ctx> {
                             if matches!(op, lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq) {
                                 let lrepr = func.repr_of(*lhs);
                                 let rrepr = func.repr_of(*rhs);
+                                // ADR-099 NullableSumNode operand (a raw `*SumNode` or null). Against
+                                // `null` the answer is a pointer-null test; otherwise box each sum-ish
+                                // side to a fresh +1 TaggedVal (null box / materialized map), compare
+                                // with `lin_tagged_eq`, and release the fresh boxes.
+                                let l_ns = lrepr.nullable_sumnode_sum_ty().cloned();
+                                let r_ns = rrepr.nullable_sumnode_sum_ty().cloned();
+                                if (l_ns.is_some() && lv.is_pointer_value()) || (r_ns.is_some() && rv.is_pointer_value()) {
+                                    let lhs_null_ty = matches!(func.temp_types.get(lhs), Some(Type::Null));
+                                    let rhs_null_ty = matches!(&rty, Type::Null);
+                                    let null_side = if l_ns.is_some() && rhs_null_ty { Some(lv) }
+                                        else if r_ns.is_some() && lhs_null_ty { Some(rv) } else { None };
+                                    if let Some(pv) = null_side.filter(|v| v.is_pointer_value()) {
+                                        let pi = self.builder.ptr_to_int(pv.into_pointer_value(), i64_ty, "ns_eq_p2i");
+                                        let is_null = self.builder.int_compare(
+                                            inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "ns_eq_isnull");
+                                        let res = if matches!(op, lin_parse::ast::BinOp::NotEq) {
+                                            self.builder.not(is_null, "ns_ne")
+                                        } else { is_null };
+                                        temp_map.insert(*dst, res.into());
+                                        continue;
+                                    }
+                                    // Box one side: returns (box, fully_owned, shell_only).
+                                    let box_side = |this: &mut Self, v: BasicValueEnum<'ctx>, ns: &Option<Type>, r: &lin_ir::repr::Repr, ty: &Type| -> (BasicValueEnum<'ctx>, bool, bool) {
+                                        if let (Some(s), true) = (ns, v.is_pointer_value()) {
+                                            return (this.box_nullable_sumnode(v.into_pointer_value(), s, llvm_fn), true, false);
+                                        }
+                                        if let (Some(s), true) = (r.sumnode_sum_ty(), v.is_pointer_value()) {
+                                            let s = s.clone();
+                                            let obj = this.sumnode_materialize_to_object(v, &s, llvm_fn);
+                                            return (this.box_map_of(obj), true, false);
+                                        }
+                                        if r.nullable_record_fields().is_some() && v.is_pointer_value() {
+                                            return (this.box_nullable_record(v.into_pointer_value(), llvm_fn), true, false);
+                                        }
+                                        if Self::is_union_type(ty) {
+                                            return (v, false, false);
+                                        }
+                                        (this.box_value(v, ty), false, true)
+                                    };
+                                    let (lb, l_own, l_shell) = box_side(self, lv, &l_ns, &lrepr, operand_ty);
+                                    let (rb, r_own, r_shell) = box_side(self, rv, &r_ns, &rrepr, &rty);
+                                    let i8_ty = self.context.i8_type();
+                                    let eq_fn = self.get_or_declare_fn("lin_tagged_eq",
+                                        i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                                    let eq_u8 = self.builder.call(eq_fn, &[lb.into(), rb.into()], "ns_teq")
+                                        .try_as_basic_value().unwrap_basic().into_int_value();
+                                    let eq = self.builder.int_truncate(eq_u8, self.context.bool_type(), "ns_teq_b");
+                                    let free_shell = self.get_or_declare_fn("lin_tagged_free_box",
+                                        self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                                    for (b, own, shell) in [(lb, l_own, l_shell), (rb, r_own, r_shell)] {
+                                        if !b.is_pointer_value() { continue; }
+                                        if own { self.builder.call(self.rt.tagged_release, &[b.into()], ""); }
+                                        else if shell { self.builder.call(free_shell, &[b.into()], ""); }
+                                    }
+                                    let res = if matches!(op, lin_parse::ast::BinOp::NotEq) {
+                                        self.builder.not(eq, "ns_tne")
+                                    } else { eq };
+                                    temp_map.insert(*dst, res.into());
+                                    continue;
+                                }
                                 if let Some(sum_ty) = lrepr.sumnode_sum_ty() {
                                     let sum_ty = sum_ty.clone();
                                     let obj = self.sumnode_materialize_to_object(lv, &sum_ty, llvm_fn);
@@ -1715,7 +1775,9 @@ impl<'ctx> Codegen<'ctx> {
                                 if v.is_pointer_value() {
                                     // Stage 3 NullableRecord: no box shell (value is the raw sealed ptr,
                                     // not a TaggedVal wrapper) — FreeBoxShell is a no-op.
-                                    if func.repr_of(*val).nullable_record_fields().is_some() {
+                                    if func.repr_of(*val).nullable_record_fields().is_some()
+                                        || func.repr_of(*val).nullable_sumnode_sum_ty().is_some()
+                                    {
                                         continue;
                                     }
                                     let free_fn = self.get_or_declare_fn(
@@ -2490,7 +2552,7 @@ impl<'ctx> Codegen<'ctx> {
                                     // UNBOXED SUM TYPE: a sum-typed field value is a `*SumNode`.
                                     // Wrap still-packed by-pointer in a TAG_SUMNODE box (O(1)).
                                     if Self::is_sum_type(&val_ty)
-                                        || Self::sum_member_of_nullable_union(&val_ty).is_some()
+                                        || Self::nullable_sum_type(&val_ty).is_some()
                                     {
                                         let keep_packed = val.is_pointer_value();
                                         let stored = if keep_packed {
@@ -2498,7 +2560,16 @@ impl<'ctx> Codegen<'ctx> {
                                         } else {
                                             self.box_value(val, &val_ty)
                                         };
-                                        self.builder.call(self.rt.map_set, &[obj_ptr.into(), key_str.into(), stored.into()], "");
+                                        // ADR-099: a null `S | Null` value stores as Null (the null
+                                        // box), not a TAG_SUMNODE box around a null node.
+                                        let set_val: BasicValueEnum<'ctx> = if keep_packed && Self::nullable_sum_type(&val_ty).is_some() {
+                                            let pi = self.builder.ptr_to_int(val.into_pointer_value(), i64_ty, "ns_fld_p2i");
+                                            let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "ns_fld_isnull");
+                                            self.builder.select(is_null, ptr_ty.const_null(), stored.into_pointer_value(), "ns_fld_val").into()
+                                        } else {
+                                            stored
+                                        };
+                                        self.builder.call(self.rt.map_set, &[obj_ptr.into(), key_str.into(), set_val.into()], "");
                                         if stored.is_pointer_value() {
                                             if keep_packed {
                                                 let free_shell = self.get_or_declare_fn(
@@ -3153,7 +3224,35 @@ impl<'ctx> Codegen<'ctx> {
                                 // compare when `val` is genuinely a SumNode (the lowerer guarantees
                                 // it, but fall back to a materialize+disc-string compare otherwise so
                                 // a mis-seeded boxed value can never read garbage).
-                                let result = if func.repr_of(*val).sumnode_sum_ty().is_some() {
+                                let result = if func.repr_of(*val).nullable_sumnode_sum_ty().is_some() && v.is_pointer_value() {
+                                    // ADR-099: a nullable `*SumNode` — null never matches a variant.
+                                    let want = Self::sumnode_variant_tag(sum_ty, disc_value)
+                                        .expect("SumTagEq: unknown variant");
+                                    let pv = v.into_pointer_value();
+                                    let pi = self.builder.ptr_to_int(pv, i64_ty, "ns_tag_p2i");
+                                    let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "ns_tag_isnull");
+                                    let null_bb = self.context.append_basic_block(llvm_fn, "ns_tag_null");
+                                    let nn_bb = self.context.append_basic_block(llvm_fn, "ns_tag_nn");
+                                    let merge_bb = self.context.append_basic_block(llvm_fn, "ns_tag_merge");
+                                    self.builder.conditional_branch(is_null, null_bb, nn_bb);
+                                    self.builder.position_at_end(null_bb);
+                                    let null_pred = self.builder.get_insert_block().unwrap();
+                                    self.builder.unconditional_branch(merge_bb);
+                                    self.builder.position_at_end(nn_bb);
+                                    let tag = self.sumnode_tag_load(v);
+                                    let eq = self.builder.int_compare(
+                                        inkwell::IntPredicate::EQ,
+                                        tag,
+                                        self.context.i32_type().const_int(want as u64, false),
+                                        "sumtag_eq",
+                                    );
+                                    let nn_pred = self.builder.get_insert_block().unwrap();
+                                    self.builder.unconditional_branch(merge_bb);
+                                    self.builder.position_at_end(merge_bb);
+                                    let phi = self.builder.phi(self.context.bool_type(), "ns_tag_phi");
+                                    phi.add_incoming(&[(&self.context.bool_type().const_zero(), null_pred), (&eq, nn_pred)]);
+                                    phi.as_basic_value().into_int_value()
+                                } else if func.repr_of(*val).sumnode_sum_ty().is_some() {
                                     let tag = self.sumnode_tag_load(v);
                                     let want = Self::sumnode_variant_tag(sum_ty, disc_value)
                                         .expect("SumTagEq: unknown variant");
@@ -3348,10 +3447,10 @@ impl<'ctx> Codegen<'ctx> {
                         // INTERMEDIATE owned values when they are overwritten, but the FINAL value
                         // left in the slot when the loop returns was never released — it leaks once
                         // per outer call (e.g. the `cur: T|Null` threaded through `scanRouteAt`).
-                        // Release it here, gated on the runtime owns-flag and (defensively) on the
-                        // slot not aliasing the returned value (a function that returns its own
-                        // owned param would otherwise double-free). Done BEFORE the `ret`.
-                        let ret_ptr = ret_val.and_then(|v| if v.is_pointer_value() { Some(v.into_pointer_value()) } else { None });
+                        // Release it here, gated on the runtime owns-flag and the slot not being a borrowed
+                        // entry param. NO return-alias guard: a returned param is `Retain`ed by the
+                        // lowerer (the caller gets its own +1), so a slot equal to the returned
+                        // pointer still owes its own release (#158). Done BEFORE the `ret`.
                         // ALL pointer-typed entry params (the borrowed caller-owned values). A TCO
                         // loop may PERMUTE borrowed array params between slots (the merge-sort
                         // ping-pong), so an exit slot must be guarded against EVERY entry, not just
@@ -3367,7 +3466,7 @@ impl<'ctx> Codegen<'ctx> {
                                     let slot_val = self.builder.load(llvm_ty, *slot, "tco_fslot");
                                     if slot_val.is_pointer_value() {
                                         let repr = func.repr_of(*_t).clone();
-                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), &tco_entry_ptrs, ret_ptr, ty, &repr);
+                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), &tco_entry_ptrs, ty, &repr);
                                     }
                                 }
                             }
@@ -3404,7 +3503,7 @@ impl<'ctx> Codegen<'ctx> {
                                     let slot_val = self.builder.load(llvm_ty, *slot, "tco_fslot");
                                     if slot_val.is_pointer_value() {
                                         let repr = func.repr_of(*_t).clone();
-                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), &tco_entry_ptrs, None, ty, &repr);
+                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), &tco_entry_ptrs, ty, &repr);
                                     }
                                 }
                             }
@@ -3428,7 +3527,7 @@ impl<'ctx> Codegen<'ctx> {
                         let else_bb = ir_block_to_llvm[else_block];
                         self.builder.conditional_branch(cond_i1, then_bb, else_bb);
                     }
-                    Terminator::TailCall { args } => {
+                    Terminator::TailCall { args, fresh } => {
                         // TCO: store the new argument values into the param allocas and
                         // branch back to the loop header (the function's first IR block).
                         //
@@ -3467,8 +3566,14 @@ impl<'ctx> Codegen<'ctx> {
                         let new_vals: Vec<Option<BasicValueEnum<'ctx>>> =
                             args.iter().map(|t| temp_map.get(t).copied()).collect();
                         // Pointer-typed new values that an old value could alias (skip non-pointers).
+                        // A `fresh` arg carries its own +1 (a retained borrowed child, #158), so it
+                        // may equal an old slot value without taking over that slot's reference:
+                        // the old +1 must still be dropped. Exclude it from the alias guard.
                         let new_ptrs: Vec<inkwell::values::PointerValue<'ctx>> = new_vals
                             .iter()
+                            .enumerate()
+                            .filter(|(i, _)| !fresh.contains(i))
+                            .map(|(_, v)| v)
                             .filter_map(|v| v.and_then(|v| if v.is_pointer_value() { Some(v.into_pointer_value()) } else { None }))
                             .collect();
                         // Load all old values (for the USER param slots only) before storing any new

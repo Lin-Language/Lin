@@ -143,6 +143,8 @@ unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
             // release (reads the byte size from the struct's offset-4 header); NEVER lin_object_release
             // (that would walk the struct as a LinObject — heap-buffer-overflow, ASan-caught).
             7 => crate::sealed::lin_sealed_release_self(word),
+            // 8 SumNode: a captured `S | Null` (raw nullable `*SumNode`, ADR-099) — null-safe.
+            8 => crate::sumnode::lin_sumnode_release_self(word),
             // 6 Move: a MOVED resource (Stream) was HANDED OFF to a worker — the LOCAL closure
             // must NOT release it (the worker's `release_env_copy` owns + releases it). Falls to
             // the no-op arm deliberately. (If a moved-capture closure is ever torn down WITHOUT a

@@ -25984,6 +25984,540 @@ print(same)
 }
 
 #[test]
+fn test_nullable_sumnode_values() {
+    // Issue #87 stage 1 (ADR-099): an `S | Null` value (S an eligible sum) is a raw nullable
+    // `*SumNode`. Params, returns, `if`/`match` results, `==`, `var`s, arrays, map reads, record
+    // fields, Json round trips, tail calls, closures and generics. The `fromJson` line printed `100`
+    // before #159 / ADR-099 (the narrowed boxed result was read as a node).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { fromJson } from "std/json"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val ev = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 100
+val evN2 = (e: Ex | Null): Int32 => if e == null then 200 else ev(e)
+val pick = (b: Boolean, e: Ex): Ex | Null => if b then e else null
+val pick2 = (n: Int32, e: Ex): Ex | Null => match n
+  is 0 => null
+  is 1 => e
+  else => { "k": "num", "v": n }
+val chain = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Neg => chain(e["x"], acc + 1)
+  is Num => acc + e["v"]
+  else => acc
+val t: Ex = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+print(evN(t))
+print(evN(null))
+print(evN2(t))
+print(evN2(null))
+val a = pick(true, t)
+val b = pick(false, t)
+print(a)
+print(b)
+print(toString(a))
+print(a == null)
+print(b == null)
+print(a != null)
+print(a == t)
+print(a == b)
+print(evN(pick2(0, t)))
+print(evN(pick2(1, t)))
+print(evN(pick2(7, t)))
+print(pick2(7, t))
+var v: Ex | Null = null
+print(v)
+v = t
+print(evN(v))
+v = { "k": "num", "v": 9 }
+print(evN(v))
+v = null
+print(evN(v))
+val xs: (Ex | Null)[] = [t, null, pick(true, t)]
+print(xs)
+var ys: (Ex | Null)[] = []
+ys.push(a)
+ys.push(b)
+print(ys)
+print(length(ys))
+print(evN(xs[0]) + evN(xs[1]))
+var m: { String: Ex } = {}
+m["t"] = t
+val got = m["t"]
+print(got)
+print(evN(got))
+print(evN(m["missing"]))
+type Box = { "e": Ex | Null, "n": Int32 }
+val bx: Box = { "e": a, "n": 1 }
+val by: Box = { "e": null, "n": 2 }
+print(bx)
+print(by)
+print(evN(bx["e"]) + evN(by["e"]))
+val any: AnyVal = a
+print(any)
+val back = Ex.fromJson(any)
+match back
+  is Error => print("err")
+  else => print(evN(back))
+val deep: Ex = { "k": "neg", "x": { "k": "neg", "x": { "k": "neg", "x": { "k": "num", "v": 5 } } } }
+print(chain(deep, 0))
+print(chain(null, 0))
+val f = (e: Ex | Null): Ex | Null => e
+print(evN(f(a)))
+print(evN(f(null)))
+val g = (x: Int32): Ex | Null =>
+  val n: Ex = { "k": "num", "v": x }
+  if x > 0 then n else null
+print(evN(g(5)) + evN(g(0)))
+var cap: Ex | Null = null
+val setCap = (e: Ex) =>
+  cap = e
+setCap(t)
+print(evN(cap))
+val id = <T>(x: T): T => x
+print(evN(id(a)))
+print(evN(id(b)))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "2",
+            "100",
+            "2",
+            "200",
+            "{\"k\": \"add\", \"l\": {\"k\": \"num\", \"v\": 3}, \"r\": {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 1}}}",
+            "null",
+            "{\"k\": \"add\", \"l\": {\"k\": \"num\", \"v\": 3}, \"r\": {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 1}}}",
+            "false",
+            "true",
+            "true",
+            "true",
+            "false",
+            "100",
+            "2",
+            "7",
+            "{\"k\": \"num\", \"v\": 7}",
+            "null",
+            "2",
+            "9",
+            "100",
+            "[{\"k\": \"add\", \"l\": {\"k\": \"num\", \"v\": 3}, \"r\": {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 1}}}, null, {\"k\": \"add\", \"l\": {\"k\": \"num\", \"v\": 3}, \"r\": {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 1}}}]",
+            "[{\"k\": \"add\", \"l\": {\"k\": \"num\", \"v\": 3}, \"r\": {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 1}}}, null]",
+            "2",
+            "102",
+            "{\"k\": \"add\", \"l\": {\"k\": \"num\", \"v\": 3}, \"r\": {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 1}}}",
+            "2",
+            "100",
+            "{\"e\": {\"k\": \"add\", \"l\": {\"k\": \"num\", \"v\": 3}, \"r\": {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 1}}}, \"n\": 1}",
+            "{\"e\": null, \"n\": 2}",
+            "102",
+            "{\"k\": \"add\", \"l\": {\"k\": \"num\", \"v\": 3}, \"r\": {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 1}}}",
+            "2",
+            "8",
+            "0",
+            "2",
+            "100",
+            "105",
+            "2",
+            "2",
+            "100",
+        ]
+    );
+}
+
+#[test]
+fn test_nullable_sumnode_combinators_and_boundaries() {
+    // ADR-099: `S | Null` elements through the iterator combinators (boxed closure ABI), a
+    // string interpolation, a typed `S | Null` map, a TCO accumulator, a tail-recursive walk over
+    // child reads, and a module-level `S | Null` var narrowed inside a closure. `firstK(t)` printed
+    // `{}` before.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, map, filter, reduce, while } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val ev = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 100
+val pick = (b: Boolean, e: Ex): Ex | Null => if b then e else null
+val t: Ex = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+val xs: (Ex | Null)[] = [t, null, pick(true, t), { "k": "num", "v": 4 }]
+xs.for(x => print(evN(x)))
+print(xs.map(x => evN(x)))
+print(length(xs.filter(x => x != null)))
+print(xs.reduce(0, (acc, x) => acc + evN(x)))
+val firstK = (e: Ex | Null): String => match e
+  is Null => "none"
+  else => toString(e)
+print(firstK(null))
+print(firstK(t))
+val kind = (e: Ex | Null): String => match e
+  is Num => "num"
+  is Neg => "neg"
+  is Add => "add"
+  else => "null"
+print(kind(t))
+print(kind(null))
+print(kind(xs[3]))
+val m: { String: Ex | Null } = { "a": t, "b": null }
+print(evN(m["a"]) + evN(m["b"]) + evN(m["c"]))
+val s: String = "value: ${pick(true, t)} / ${pick(false, t)}"
+print(s)
+val mkNum = (n: Int32): Ex => { "k": "num", "v": n }
+val e2: Ex | Null = if length(xs) > 2 then mkNum(42) else null
+print(evN(e2))
+val loop = (n: Int32, acc: Ex | Null): Int32 => if n == 0 then evN(acc) else loop(n - 1, { "k": "neg", "x": { "k": "num", "v": n } })
+print(loop(1000, null))
+val walk = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Neg => walk(e["x"], acc + 1)
+  is Add => walk(e["l"], acc + 10)
+  else => acc
+print(walk(t, 0))
+var cur: Ex | Null = t
+var steps = 0
+while(() =>
+  match cur
+    is Add => cur = cur["r"]
+    is Neg => cur = cur["x"]
+    else => cur = null
+  steps = steps + 1
+  cur != null
+)
+print(steps)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "2",
+            "100",
+            "2",
+            "4",
+            "[2, 100, 2, 4]",
+            "3",
+            "108",
+            "none",
+            "{\"k\": \"add\", \"l\": {\"k\": \"num\", \"v\": 3}, \"r\": {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 1}}}",
+            "add",
+            "null",
+            "num",
+            "202",
+            "value: {\"k\": \"add\", \"l\": {\"k\": \"num\", \"v\": 3}, \"r\": {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 1}}} / null",
+            "42",
+            "-1",
+            "10",
+            "3",
+        ]
+    );
+}
+
+#[test]
+fn test_nullable_sumnode_closure_returns() {
+    // ADR-099: an `S | Null` result of an INDIRECT closure call (the boxed closure ABI) is projected
+    // into a raw nullable `*SumNode`, and a closure body merging a captured `*SumNode` with `null`
+    // keeps a NullableSumNode phi (a SumNode one materialized the null: a segfault).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { map, for, range } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - evN(e["x"])
+  else => 100
+val t: Ex = { "k": "neg", "x": { "k": "num", "v": 3 } }
+val apply = (f: (Int32) => Ex | Null, n: Int32): Int32 => evN(f(n))
+val mkf = (base: Ex) => (n: Int32): Ex | Null => if n > 0 then base else null
+val h = mkf(t)
+print(apply(h, 1))
+print(apply(h, 0))
+print(evN(h(2)))
+val ts: Ex[] = [t, t]
+val ns = ts.map(x => if evN(x) < 0 then x else null)
+print(ns)
+var acc = 0
+range(0, 2000).for(i =>
+  acc = acc + apply(h, i % 2) + evN(h(i))
+)
+print(acc)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "-3",
+            "100",
+            "-3",
+            "[{\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 3}}, {\"k\": \"neg\", \"x\": {\"k\": \"num\", \"v\": 3}}]",
+            "91103",
+        ]
+    );
+}
+
+#[test]
+fn test_nullable_sumnode_sub_union_narrowing() {
+    // ADR-099: variant tags are positional, so `S | Null` narrowed to a SUB-union (`A | B` of
+    // `A | B | C`) is a real re-projection, not a pointer reinterpretation. (A boxed-union read
+    // printed `-1 -1` for the first two before.)
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { for } from "std/iter"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "w": Int32 }
+type C = { "k": "c", "s": String }
+type S = A | B | C
+type AB = A | B
+val ab = (o: AB | Null): Int32 => match o
+  is A => o["v"]
+  is B => 100 + o["w"]
+  else => 0 - 1
+val route = (e: S | Null): Int32 => match e
+  is C => 7
+  is Null => 0
+  else => ab(e)
+val xs: S[] = [{ "k": "a", "v": 1 }, { "k": "b", "w": 2 }, { "k": "c", "s": "z" }]
+xs.for(x => print(route(x)))
+print(route(null))
+"#);
+    assert_eq!(output, vec!["1", "102", "7", "0"]);
+}
+
+#[test]
+fn test_nullable_sumnode_closure_capture_does_not_leak() {
+    // #162 review: a captured `S | Null` (a raw nullable `*SumNode`) is retained on capture and must
+    // be released by `lin_closure_release` (`CaptureRelease::SumNode`); it fell to `None` and leaked
+    // the node on every closure creation.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - evN(e["x"])
+  is Add => evN(e["l"]) + evN(e["r"])
+  else => 0
+val build = (d: Int32): Ex => if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+val pick = (b: Boolean, e: Ex): Ex | Null => if b then e else null
+var total = 0
+range(0, 6000).for(i =>
+  val e = pick(i % 2 == 0, build(8))
+  val f = () => evN(e)
+  total = total + f()
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["768000"]);
+}
+
+#[test]
+fn test_nullable_sumnode_async_capture_deep_copies() {
+    // #162 review: an `async` thunk capturing an `S | Null` (or an `S`) DEEP-copies the node to the
+    // worker (`CAP_SUMNODE` → `clone_sumnode`) instead of sharing its non-atomic refcount; and
+    // `clone_sumnode` now copies the inline tag (every clone read back as variant 0).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - evN(e["x"])
+  is Add => evN(e["l"]) + evN(e["r"])
+  else => 0
+val ev = (e: Ex): Int32 => evN(e)
+val run = (e: Ex | Null, t: Ex) =>
+  val p = async(() => evN(e))
+  print(await(p))
+  val q = async(() => ev(t))
+  print(await(q))
+val t: Ex = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+run(t, t)
+run(null, t)
+"#);
+    assert_eq!(output, vec!["2", "2", "0", "2"]);
+}
+
+#[test]
+fn test_nullable_sumnode_if_null_merge_does_not_leak() {
+    // #162 review: `if c then e else null` into an `S | Null` binding — the null branch counts as
+    // owned, so the merge stays registered and the node is released.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - evN(e["x"])
+  is Add => evN(e["l"]) + evN(e["r"])
+  else => 0
+val build = (d: Int32): Ex => if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+var total = 0
+range(0, 6000).for(i =>
+  val t = build(8)
+  val x: Ex | Null = if i % 2 == 0 then t else null
+  total = total + evN(x)
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["768000"]);
+}
+
+#[test]
+fn test_nullable_sumnode_into_boxed_union_does_not_leak() {
+    // #162 review: an `S | Null` merged into a wider boxed union (`if f then e else "none"`, and the
+    // `match` form) is boxed into an independent copy; the merge owns the box and the raw node is
+    // released (both used to leak the whole subtree).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val build = (d: Int32): Ex => if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+val pick = (b: Boolean, e: Ex): Ex | Null => if b then e else null
+var total = 0
+range(0, 6000).for(i =>
+  val e = pick(i % 2 == 0, build(5))
+  val y = if i % 3 == 0 then e else "none"
+  val z = match i % 2
+    is 0 => e
+    else => "none"
+  total = total + (if toString(y) == "none" then 1 else 2) + (if toString(z) == "none" then 1 else 2)
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["17000"]);
+}
+
+#[test]
+fn test_nullable_sumnode_layout_mismatch_projects() {
+    // #162 review: two sums with the same discriminants but a different variant payload layout are
+    // NOT the same node layout — the `W` value is re-projected into `N | Null` (it printed 99).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A1 = { "k": "a", "x": Int64, "v": Int32 }
+type A2 = { "k": "a", "v": Int32 }
+type B = { "k": "b", "w": Int32 }
+type W = A1 | B
+type N = A2 | B
+val f = (n: N | Null): Int32 => match n
+  is A2 => n["v"]
+  is B => n["w"]
+  else => 0
+val w: W = { "k": "a", "x": 99, "v": 7 }
+print(f(w))
+val wb: W = { "k": "b", "w": 5 }
+print(f(wb))
+"#);
+    assert_eq!(output, vec!["7", "5"]);
+}
+
+#[test]
+fn test_nullable_sumnode_recursive_sub_union_does_not_crash() {
+    // #162 review / #163: a recursive sub-union (`Neg | Add` narrowed out of `Ex`) keeps `Named("Ex")`
+    // children, so projecting into it recursed until the stack overflowed. It is no longer projected
+    // into (and its `| Null` form is not a NullableSumNode). The first two values are still wrong
+    // (#163); only the crash is pinned here.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Op = Neg | Add
+val ev = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+val opN = (o: Op | Null): Int32 => match o
+  is Neg => 1000 + ev(o["x"])
+  is Add => 2000 + ev(o["l"])
+  else => 0
+val route = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Null => 0 - 1
+  else => opN(e)
+val t: Ex = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+val n: Ex = { "k": "neg", "x": { "k": "num", "v": 7 } }
+print(route(t))
+print(route(n))
+print(route(null))
+print(route({ "k": "num", "v": 5 }))
+"#);
+    assert_eq!(output.len(), 4);
+    assert_eq!(&output[2..], &["-1".to_string(), "5".to_string()]);
+}
+
+#[test]
+fn test_nullable_sumnode_loop_does_not_leak() {
+    // ADR-099: every `S | Null` producer / consumer in a loop under a 70 MB cap — projections,
+    // boxes and retains must all balance (each iteration materializes a 511-node tree).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { for, range, map } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val ev = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - evN(e["x"])
+  is Add => evN(e["l"]) + evN(e["r"])
+  else => 0
+val pick = (b: Boolean, e: Ex): Ex | Null => if b then e else null
+val mk = (n: Int32): Ex | Null => match n % 3
+  is 0 => null
+  is 1 => { "k": "num", "v": n }
+  else => { "k": "add", "l": { "k": "num", "v": n }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+val depth = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Neg => depth(e["x"], acc + 1)
+  is Add => depth(e["l"], acc + 1)
+  else => acc
+val build = (d: Int32): Ex => if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+val tree = build(8)
+var total = 0
+var slot: Ex | Null = null
+var m: { String: Ex } = {}
+range(0, 4000).for(i =>
+  val e = mk(i)
+  total = total + evN(e) + evN(pick(i % 2 == 0, tree)) + depth(e, 0)
+  slot = e
+  m["k"] = tree
+  total = total + evN(m["k"]) + evN(m["missing"]) + evN(slot)
+  val xs: (Ex | Null)[] = [e, null, tree]
+  total = total + evN(xs[0]) + length(xs.map(x => evN(x)))
+  if e != null then total = total + 1 else total = total - 1
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["17538667"]);
+}
+
+#[test]
 fn test_tail_call_aliased_and_merged_borrowed_child_args() {
     // Issue #87 / PR #156 review: a borrowed packed child must get one reference PER tail-call slot
     // it fills, however it reaches the call. `w(c, c, n + 1)` (one value, two slots), a `val c = t["c"]`
@@ -33000,4 +33534,59 @@ range(0, 20000).for(i =>
 print(t)
 "#);
     assert_eq!(output, vec!["220000"]);
+}
+
+/// #158: a transferred tail-call arg that equals the param slot's old value (`f(o["i"], o, n - 1)`
+/// re-reading the same child), and a loop-owned param returned at loop exit (`acc` returned after
+/// being replaced by a projected sum / fresh sealed record), each leaked one 40-byte node per
+/// call. The static strict verifier cannot see it, so run a loop of calls under the memory cap
+/// (3M leaked 40-byte nodes would be ~120 MB).
+#[test]
+fn test_tail_call_arg_leak_158_sealed_and_projected() {
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type I = { "x": Int32, "s": String }
+type O = { "i": I, "n": Int32 }
+val f = (i: I, o: O, n: Int32): Int32 => if n == 0 then i["x"] else f(o["i"], o, n - 1)
+val mkO = (k: Int32): O => { "i": { "x": k, "s": "hello world string" }, "n": k }
+val g = (n: Int32, acc: I): I => if n == 0 then acc else g(n - 1, { "x": n, "s": "hello world string" })
+type Num = { "k": "num", "v": Int32 }
+type Two = { "k": "two", "l": Ex, "r": Ex }
+type Ex = Num | Two
+val walk = (e: Ex, left: Boolean, acc: Int32): Int32 => match e
+  is Two => walk(if left then e["l"] else e["r"], !left, acc + 1)
+  is Num => acc + e["v"]
+val mk = (n: Int32, acc: Ex): Ex => if n == 0 then acc else mk(n - 1, { "k": "two", "l": acc, "r": { "k": "num", "v": n } })
+var total = 0
+range(0, 3000000).for(i =>
+  total = total + f({ "x": 0, "s": "a" }, mkO(7), 2)
+  total = total + g(2, { "x": 1, "s": "a" })["x"]
+  total = total + walk(mk(1, { "k": "num", "v": 1 }), true, 0)
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["30000000"]);
+}
+
+/// #158 review: returning a `T | Null` param from a TCO loop, and passing back an if-merge of the
+/// param with a fresh record, must not free the returned/stored value (no UAF / double free).
+#[test]
+fn test_tail_call_nullable_param_return_and_merge_158() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "x": Int32, "s": String }
+val go = (n: Int32, cur: P | Null): P | Null => if n == 0 then cur else go(n - 1, { "x": n, "s": "hello world string" })
+val r = go(3, null)
+match r
+  is Null => print("none")
+  else => print(r["s"])
+val go2 = (n: Int32, cur: P | Null): Int32 => if n == 0 then 0 else go2(n - 1, if n % 2 == 0 then cur else { "x": n, "s": "hello world string" })
+print(go2(5, null))
+type T = { "v": Int32, "c": T | Null }
+val go3 = (n: Int32, cur: T | Null): T | Null => if n == 0 then cur else go3(n - 1, if n % 2 == 0 then cur else { "v": n, "c": null })
+val r3 = go3(5, { "v": 9, "c": null })
+match r3
+  is Null => print("none")
+  else => print(r3["v"])
+"#);
+    assert_eq!(output, vec!["hello world string", "0", "1"]);
 }

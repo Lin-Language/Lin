@@ -138,6 +138,8 @@ struct CheckedFrontEnd {
 /// (which proceeds to codegen) and `check()` (which stops here), so the two never diverge on
 /// how imports are resolved or how the module cache is consulted.
 fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> {
+    // A new compilation: forget the previous one's resolved sum aliases (ADR-099 / #163).
+    lin_check::types::Type::clear_sum_aliases();
     // 1. Read source
     let source = std::fs::read_to_string(source_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

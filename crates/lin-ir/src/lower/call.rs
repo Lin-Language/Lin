@@ -440,9 +440,9 @@ pub(crate) fn lower_call(
                 // single +1 (it moves into the param slot); a PASS-THROUGH param arg (threaded
                 // unchanged) is fully released — its value is the same borrowed pointer the caller
                 // owns and codegen's release-old skips it.
-                builder.retain_borrowed_tail_args(&lowered_args);
+                let fresh = builder.retain_borrowed_tail_args(&lowered_args);
                 builder.release_owned_for_tail_call(&lowered_args);
-                builder.terminate(Terminator::TailCall { args: lowered_args.clone() });
+                builder.terminate(Terminator::TailCall { args: lowered_args.clone(), fresh });
                 // Dead block to keep IR valid.
                 let post = builder.alloc_block("tco_post");
                 builder.diverged_blocks.insert(post);
@@ -536,9 +536,9 @@ pub(crate) fn lower_call(
         // (see release_owned_for_tail_call); their scope-exit releases would otherwise land in
         // the unreachable post block and leak each iteration. A transferring arg keeps its +1
         // (moves into the param slot); a pass-through param arg is fully released.
-        builder.retain_borrowed_tail_args(&lowered_args);
+        let fresh = builder.retain_borrowed_tail_args(&lowered_args);
         builder.release_owned_for_tail_call(&lowered_args);
-        builder.terminate(Terminator::TailCall { args: lowered_args.clone() });
+        builder.terminate(Terminator::TailCall { args: lowered_args.clone(), fresh });
         let post = builder.alloc_block("tco_post");
         builder.diverged_blocks.insert(post);
         builder.switch_to(post);
@@ -611,7 +611,9 @@ pub(crate) fn lower_call(
     // else `sealed_project_from` into a fresh packed struct — yielding the raw NullableRecord
     // pointer the consumer expects. The intermediate box is registered owned (closure union
     // returns are a fresh +1) so scope-exit releases it after the Coerce consumes it.
-    if crate::repr::nullable_sealed_record(result_type).is_some() {
+    // ADR-099: an `S | Null` result takes the same bridge — the boxed return is projected into a
+    // raw nullable `*SumNode` (TAG_NULL → null, else a fresh +1 node).
+    if crate::repr::nullable_sealed_record(result_type).is_some() || is_nullable_sum(result_type) {
         let json_ty = Type::TypeVar(u32::MAX);
         let call_dst = builder.alloc_temp(json_ty.clone());
         builder.emit(Instruction::Call {
@@ -782,7 +784,30 @@ pub(crate) fn lower_intrinsic_call(
             return dst;
         }
     };
-    let lowered_args: Vec<Temp> = args.iter().map(|a| lower_expr(a, builder, ctx)).collect();
+    let mut lowered_args: Vec<Temp> = args.iter().map(|a| lower_expr(a, builder, ctx)).collect();
+
+    // ADR-099: a `S | Null` element stored into a container (push / set / object_set) is a raw
+    // nullable `*SumNode`; containers hold boxed values, so box it first — a fresh +1 materialized
+    // map (or the null box) INDEPENDENT of the source, which keeps its own registration. The
+    // retaining stores (`Push` / `ObjectSetDyn`) take their own inner reference, so the box is fully
+    // released at scope exit; the moving `ArraySetDyn` consumes the inner, so only its shell is freed.
+    let mut ns_elem_boxed = false;
+    if matches!(intrinsic, Intrinsic::Push | Intrinsic::ArraySetDyn | Intrinsic::ObjectSetDyn) {
+        if let (Some(elem_expr), Some(last)) = (args.last(), lowered_args.last_mut()) {
+            let ety = elem_expr.ty();
+            if is_nullable_sum(&ety) {
+                let json_ty = Type::TypeVar(u32::MAX);
+                let boxed = builder.alloc_temp(json_ty.clone());
+                builder.emit(Instruction::Coerce { dst: boxed, src: *last, from_ty: ety, to_ty: json_ty.clone() });
+                // (A moving `ArraySetDyn` box is shell-freed after the set, below.)
+                if !matches!(intrinsic, Intrinsic::ArraySetDyn) {
+                    builder.register_owned(boxed, json_ty);
+                }
+                *last = boxed;
+                ns_elem_boxed = true;
+            }
+        }
+    }
 
     // `.promise()` MOVES its stream argument onto the worker (Stage 8): the runtime takes
     // ownership of the boxed-stream pointer, so the caller must NOT release it (handoff). Suppress
@@ -834,6 +859,7 @@ pub(crate) fn lower_intrinsic_call(
     if matches!(intrinsic, Intrinsic::Push | Intrinsic::ArraySetDyn | Intrinsic::ObjectSetDyn)
         && !push_sealed_elem_into_tagged
         && !push_sealed_elem_into_ptr_array
+        && !ns_elem_boxed
     {
         if let (Some(elem_expr), Some(&elem_temp)) = (args.last(), lowered_args.last()) {
             // For a UNION element, only `lin_array_set` (ArraySetDyn) moves the box (raw struct
@@ -850,6 +876,11 @@ pub(crate) fn lower_intrinsic_call(
         }
     }
 
+    let ns_set_shell = if ns_elem_boxed && matches!(intrinsic, Intrinsic::ArraySetDyn) {
+        lowered_args.last().copied()
+    } else {
+        None
+    };
     let dst = builder.alloc_temp(result_type.clone());
     builder.emit(Instruction::CallIntrinsic {
         dst,
@@ -857,6 +888,9 @@ pub(crate) fn lower_intrinsic_call(
         args: lowered_args,
         ret_ty: result_type.clone(),
     });
+    if let Some(shell) = ns_set_shell {
+        builder.emit(Instruction::FreeBoxShell { val: shell });
+    }
     if let Some(shell) = shell_to_free {
         builder.emit(Instruction::FreeBoxShell { val: shell });
     }

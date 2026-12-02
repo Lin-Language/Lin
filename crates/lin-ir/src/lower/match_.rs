@@ -64,7 +64,7 @@ pub(crate) fn lower_if(
     // Whether the merged value carries an independent +1 (so the enclosing scope owns/releases
     // it). Determined by the branch coercion; both branches agree (it is a function of the
     // result representation). Defaults to the concrete-rc rule if neither branch falls through.
-    let mut merge_owned = is_rc_type(result_type) || is_union_ty(result_type);
+    let mut merge_owned = is_rc_type(result_type) || is_union_ty(result_type) || is_nullable_sum(result_type);
 
     // Snapshot the plain SSA var-slot → temp map BEFORE the branches. A `var` mutated inside a
     // branch (`LocalSet` for a plain SSA-temp slot, line ~1853) just rebinds `slots[slot]` to a
@@ -83,8 +83,9 @@ pub(crate) fn lower_if(
     // is constructed DIRECTLY as a SumNode (skip the build-boxed-then-project round-trip). When it
     // fires, the branch value already carries the sum type, so `coerce_if_branch` sees value_ty ==
     // result_type and just transfers the owned +1 (no re-coercion).
-    let (then_raw, then_eff_ty) = match try_lower_sum_literal(then_br, result_type, builder, ctx) {
-        Some(t) => (t, result_type.clone()),
+    let lit_target = sum_literal_target(result_type);
+    let (then_raw, then_eff_ty) = match lit_target.as_ref().and_then(|lt| try_lower_sum_literal(then_br, lt, builder, ctx)) {
+        Some(t) => (t, lit_target.clone().unwrap()),
         None => (lower_expr(then_br, builder, ctx), then_br.ty()),
     };
     let mut then_reassigned: Vec<(usize, Temp)> = Vec::new();
@@ -116,8 +117,8 @@ pub(crate) fn lower_if(
     // --- else branch ---
     builder.switch_to(else_block);
     builder.push_scope();
-    let (else_raw, else_eff_ty) = match try_lower_sum_literal(else_br, result_type, builder, ctx) {
-        Some(t) => (t, result_type.clone()),
+    let (else_raw, else_eff_ty) = match lit_target.as_ref().and_then(|lt| try_lower_sum_literal(else_br, lt, builder, ctx)) {
+        Some(t) => (t, lit_target.clone().unwrap()),
         None => {
             // UNBOXED SUM TYPE (nested-if sum-type homogenization): when the outer `result_type`
             // is a sum union AND the else branch is itself an `if` expression whose result type is
@@ -555,8 +556,13 @@ pub(crate) fn emit_discriminator(
             // compare (`SumTagEq`) — the O(1) dispatch the unboxed representation exists for. The
             // resolved scrutinee type may be behind a `Named` alias; `crate::repr::sum_type_eligible`
             // only matches a bare `Union`, so unfold one level via the discriminator's own key check.
+            let scrut_is_raw_ns = is_nullable_sum(scrut_ty)
+                && builder.temp_types.get(&scrut).is_some_and(is_nullable_sum);
             let sum_view = if crate::repr::sum_type_eligible(scrut_ty) {
                 Some(scrut_ty.clone())
+            } else if scrut_is_raw_ns {
+                // ADR-099: a raw `S | Null` scrutinee — codegen null-guards the tag compare.
+                crate::repr::nullable_sum(scrut_ty)
             } else {
                 None
             };
@@ -575,7 +581,8 @@ pub(crate) fn emit_discriminator(
             let key_temp = builder.const_temp(Const::Str(key.clone()));
             // One set of operand types for the emitted Index AND its ownership decision, so the
             // release registered below can never drift from what codegen produces.
-            let got_obj_ty = scrut_ty.clone();
+            // A `S | Null` scrutinee that reached here was boxed at match entry: index the box.
+            let got_obj_ty = if is_nullable_sum(scrut_ty) { Type::TypeVar(u32::MAX) } else { scrut_ty.clone() };
             let got_key_ty = Type::Str;
             let got_ty = Type::TypeVar(u32::MAX);
             let got = builder.alloc_temp(got_ty.clone());
@@ -747,6 +754,31 @@ fn scrutinee_needs_boxing(scrut_ty: &Type, arms: &[TypedMatchArm]) -> bool {
     })
 }
 
+/// The type a sum object LITERAL is built against when it flows into `result_type`: the sum itself,
+/// or `S` for an ADR-099 `S | Null` result (the literal is a non-null node).
+pub(crate) fn sum_literal_target(result_type: &Type) -> Option<Type> {
+    if crate::repr::sum_type_eligible(result_type) {
+        Some(result_type.clone())
+    } else {
+        crate::repr::nullable_sum(result_type)
+    }
+}
+
+/// ADR-099: whether a match arm over a raw `S | Null` scrutinee is served without boxing it — a
+/// catch-all, an `is Null` pointer test, or an `is Variant` with a sound tag discriminator.
+fn ns_arm_is_raw(pattern: &TypedMatchPattern, scrut_ty: &Type) -> bool {
+    match pattern {
+        TypedMatchPattern::Else => true,
+        TypedMatchPattern::Is(TypedPattern::Wildcard(_)) => true,
+        TypedMatchPattern::Is(TypedPattern::Binding(_, ty, _)) => ty == scrut_ty,
+        TypedMatchPattern::Is(TypedPattern::TypeCheck(Type::Null, _) | TypedPattern::TypeCheckDeep(Type::Null, _, _)) => true,
+        TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
+            union_discriminator(scrut_ty, target, named_defs).is_some()
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn lower_match(
     scrutinee: &TypedExpr,
     arms: &[TypedMatchArm],
@@ -756,11 +788,24 @@ pub(crate) fn lower_match(
 ) -> Temp {
     let scrut_ty = scrutinee.ty();
     let raw_scrut = lower_expr(scrutinee, builder, ctx);
+    // ADR-099: a `S | Null` scrutinee is a raw nullable `*SumNode`. Variant arms test the inline
+    // tag (null-guarded `SumTagEq`) and `is Null` is a pointer test, so it is NOT boxed when every
+    // arm is one of those (or a catch-all). Otherwise it is boxed (a fresh +1 materialized map or
+    // the null box) and the arms run the boxed tests.
+    let ns_raw = is_nullable_sum(&scrut_ty) && arms.iter().all(|arm| ns_arm_is_raw(&arm.pattern, &scrut_ty));
     // `is`/`has` pattern tests use runtime tag dispatch (lin_get_tag), which needs a
     // boxed TaggedVal*. Box a concrete scrutinee so type checks see a real tag — unless every
     // arm is a scalar literal / catch-all over a scalar scrutinee, in which case dispatch is a
     // native integer compare and the box is pure overhead (see `scrutinee_needs_boxing`).
-    let scrut_temp = if scrutinee_needs_boxing(&scrut_ty, arms) {
+    let scrut_temp = if ns_raw {
+        raw_scrut
+    } else if is_nullable_sum(&scrut_ty) {
+        let json_ty = Type::TypeVar(u32::MAX);
+        let boxed = builder.alloc_temp(json_ty.clone());
+        builder.emit(Instruction::Coerce { dst: boxed, src: raw_scrut, from_ty: scrut_ty.clone(), to_ty: json_ty.clone() });
+        builder.register_owned(boxed, json_ty);
+        boxed
+    } else if scrutinee_needs_boxing(&scrut_ty, arms) {
         let boxed = box_to_json(raw_scrut, &scrut_ty, builder);
         // `box_to_json` allocates a FRESH transient 16-byte box unless `is_union_ty` holds for the
         // scrutinee (then it forwards the existing box). A resolved `T | Null` sealed record is NOT
@@ -791,6 +836,16 @@ pub(crate) fn lower_match(
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
     let mut sum_mat_arms = 0usize;
     let mut other_arms = 0usize;
+    // ADR-099: when the result is `S | Null`, or a boxed union that some arm reaches from a
+    // `*SumNode` / `S | Null` (a fresh materialized box), every arm goes through
+    // `coerce_if_branch` (as `lower_if` does) so each yields an independent +1 the merge owns.
+    let branch_owned = is_nullable_sum(result_type)
+        || (is_union_ty(result_type)
+            && !crate::repr::sum_type_eligible(result_type)
+            && arms.iter().any(|a| {
+                let t = a.body.ty();
+                is_nullable_sum(&t) || crate::repr::sum_type_eligible(&t)
+            }));
 
     for (i, arm) in arms.iter().enumerate() {
         let is_last = i == arms.len() - 1;
@@ -857,12 +912,21 @@ pub(crate) fn lower_match(
         // flowing into a sum-typed match result is constructed DIRECTLY as a SumNode (with the
         // recursive-child pushdown), mirroring the `if`-branch path — skip the
         // build-boxed-then-project round-trip that mis-tags recursive children.
-        let (arm_raw, arm_ty) = match try_lower_sum_literal(&arm.body, result_type, builder, ctx) {
-            Some(t) => (t, result_type.clone()),
+        let lit_target = sum_literal_target(result_type);
+        let (arm_raw, arm_ty) = match lit_target.as_ref().and_then(|lt| try_lower_sum_literal(&arm.body, lt, builder, ctx)) {
+            Some(t) => (t, lit_target.clone().unwrap()),
             None => (lower_expr(&arm.body, builder, ctx), arm.body.ty()),
         };
         if !builder.is_current_block_terminated() {
-            let arm_val = coerce_to_slot_type(arm_raw, &arm_ty, result_type, builder);
+            // ADR-099: a `S | Null` match result owns an independent +1 per arm (or null).
+            let mut ns_keep: Vec<Temp> = Vec::new();
+            let arm_val = if branch_owned {
+                let (v, keep, _owned) = coerce_if_branch(arm_raw, &arm_ty, result_type, builder);
+                ns_keep = keep;
+                v
+            } else {
+                coerce_to_slot_type(arm_raw, &arm_ty, result_type, builder)
+            };
             // If an arm returns the scrutinee itself (e.g. `match x is {..} => x`), the match
             // result aliases the scrutinee temp. The scrutinee is owned by an ENCLOSING scope
             // (it's a val/expr lowered before the match); transferring it into the match result
@@ -879,7 +943,9 @@ pub(crate) fn lower_match(
             // slot temp.
             let retaining_box = (arm_val != arm_raw
                 && (is_nullable_sealed_record(&arm_ty) || is_sealed_scalar_repr(&arm_ty)))
-                || is_nullable_sealed_record(&scrut_ty);
+                || is_nullable_sealed_record(&scrut_ty)
+                || is_nullable_sum(&scrut_ty)
+                || branch_owned;
             if !retaining_box
                 && (arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut)
             {
@@ -901,7 +967,10 @@ pub(crate) fn lower_match(
                 other_arms += 1;
             }
             // Release this arm's owned temps, keeping the result and its raw pre-coercion temp.
-            if sum_materialized {
+            if branch_owned {
+                ns_keep.push(arm_val);
+                builder.pop_scope_releasing_keep(&ns_keep);
+            } else if sum_materialized {
                 builder.pop_scope_releasing_keep(&[arm_val]);
             } else {
                 builder.pop_scope_releasing_keep(&[arm_val, arm_raw]);
@@ -930,7 +999,8 @@ pub(crate) fn lower_match(
     });
     // Only CONCRETE rc merge results are owned (see lower_if): a boxed-union match-result may be
     // a borrowed arm value (carrying no +1), so registering+releasing it would double-free.
-    if is_rc_type(result_type) {
+    // ADR-099: every `S | Null` arm value carries its own +1 (or is null), so the merge owns it.
+    if is_rc_type(result_type) || branch_owned {
         builder.register_owned(result_dst, result_type.clone());
     } else if sum_mat_arms > 0 && other_arms == 0 && is_union_ty(result_type) {
         // Every non-Null arm produced a FRESH materialized box (sum -> non-sum union, #159) and Null
@@ -1022,6 +1092,17 @@ pub(crate) fn lower_match_pattern(
         // never matched). Bindings always match; the value is bound in lower_match_bindings.
         TypedMatchPattern::Is(TypedPattern::Binding(..))
         | TypedMatchPattern::Is(TypedPattern::Wildcard(..)) => PatternTest::Always,
+        // ADR-099: `is Null` on a raw `S | Null` scrutinee is a pointer-null test.
+        TypedMatchPattern::Is(TypedPattern::TypeCheck(Type::Null, _) | TypedPattern::TypeCheckDeep(Type::Null, _, _))
+            if is_nullable_sum(scrut_ty) && builder.temp_types.get(&scrut).is_some_and(is_nullable_sum) =>
+        {
+            let null_t = builder.const_temp(Const::Null);
+            let dst = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::Binary {
+                dst, op: BinOp::Eq, lhs: scrut, rhs: null_t, operand_ty: scrut_ty.clone(), ty: Type::Bool,
+            });
+            PatternTest::Cond(dst)
+        }
         // `is <Named>` where the name resolves to a non-empty object shape (a user object-type
         // alias like `Person`): a bare tag check (or the mere field-presence the earlier rule
         // folded into ADR-036 checked) matches

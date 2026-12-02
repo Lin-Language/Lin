@@ -565,7 +565,7 @@ fn terminator_uses_temp(term: &Terminator, temp: Temp) -> bool {
         Terminator::Return(Some(t)) => *t == temp,
         Terminator::CondJump { cond, .. } => *cond == temp,
         Terminator::Switch { val, .. } => *val == temp,
-        Terminator::TailCall { args } => args.contains(&temp),
+        Terminator::TailCall { args, .. } => args.contains(&temp),
         _ => false,
     }
 }

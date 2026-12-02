@@ -137,12 +137,12 @@ unsafe fn clone_sumnode(src: *mut u8) -> *mut u8 {
     // Byte-copy the entire node (header + payload). The tag, scalar fields, and heap pointers are
     // all set; rc on fresh is 1 (correct), size and desc were set by alloc. Heap slots temporarily
     // ALIAS the source — fixed below via the variant's SumDesc heap-field table.
-    if size > crate::sumnode::SUMNODE_HEADER {
-        std::ptr::copy_nonoverlapping(
-            src.add(crate::sumnode::SUMNODE_HEADER),
-            fresh.add(crate::sumnode::SUMNODE_HEADER),
-            size - crate::sumnode::SUMNODE_HEADER,
-        );
+    // Copy from the inline TAG (offset 16, inside the 24-byte header) on: `lin_sumnode_alloc`
+    // sets only rc / size / desc, so starting at the payload (24) left every clone tagged as
+    // variant 0 (a cross-thread `*SumNode` read back as the wrong variant, ADR-099).
+    let tag_off = crate::sumnode::SUMNODE_TAG_OFFSET;
+    if size > tag_off {
+        std::ptr::copy_nonoverlapping(src.add(tag_off), fresh.add(tag_off), size - tag_off);
     }
     // Deep-clone heap fields using the SumDesc variant table. The desc layout:
     //   [u64 matfn_ptr | u32 variant_count | VariantDesc * variant_count]
@@ -449,6 +449,10 @@ pub const CAP_MOVE: u8 = 6;
 /// (all fields are scalars, no inner heap to clone) and released via `lin_sealed_release_self`
 /// (reads the size from offset 4). Mirrors `ir::CaptureRelease::Sealed`.
 pub const CAP_SEALED: u8 = 7;
+/// ADR-099: a captured `S | Null` sum value (a raw nullable `*SumNode`). Deep-copied across a
+/// thread boundary by `clone_sumnode` (null-safe) and released via `lin_sumnode_release_self`.
+/// Mirrors `ir::CaptureRelease::SumNode`.
+pub const CAP_SUMNODE: u8 = 8;
 
 /// Deep-copy a captured closure value (`CAP_CLOSURE`) for cross-thread transfer. A closure is a
 /// 48-byte struct (`lin_closure_release` documents the layout): rc @0, fn_ptr @8, env_ptr @16,
@@ -531,6 +535,7 @@ pub unsafe fn transfer_clone_env(env_ptr: *const u8, desc: *const u8) -> *mut u8
             },
             CAP_TAGGED => lin_transfer_clone(src_word as *const u8) as u64,
             CAP_SEALED => clone_sealed(src_word as *const u8) as u64,
+            CAP_SUMNODE => clone_sumnode(src_word as *mut u8) as u64,
             // CAP_MOVE: hand the resource pointer off VERBATIM — no clone, no retain. The source
             // env will not release this slot (the IR suppresses its scope release); the worker's
             // `release_env_copy` releases it, so the fd closes exactly once, on the worker.
@@ -564,6 +569,7 @@ pub unsafe fn release_env_copy(env_ptr: *mut u8, desc: *const u8, env_size: u64)
                 CAP_CLOSURE => crate::memory::lin_closure_release(word as *mut u8),
                 CAP_TAGGED => crate::tagged::lin_tagged_release(word as *mut u8),
                 CAP_SEALED => crate::sealed::lin_sealed_release_self(word as *mut u8),
+                CAP_SUMNODE => crate::sumnode::lin_sumnode_release_self(word as *mut u8),
                 // CAP_MOVE: the worker OWNS the moved resource — release it here (TAG_STREAM
                 // finalizer closes the fd exactly once, on the worker thread).
                 CAP_MOVE => crate::tagged::lin_tagged_release(word as *mut u8),

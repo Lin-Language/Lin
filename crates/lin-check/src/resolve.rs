@@ -650,6 +650,11 @@ fn resolve_named_cycle(
                     visiting.insert(name.to_string());
                     let expanded = expand_named_body(&decl.body.clone(), env, visiting)?;
                     visiting.remove(name);
+                    // ADR-099 / #163: remember which discriminants the alias `name` really has, so
+                    // a sub-union that still carries `Named(name)` children is not taken for it.
+                    if visiting.is_empty() {
+                        Type::register_sum_alias(name, &expanded);
+                    }
                     Ok(expanded.with_type_name(name))
                 } else {
                     Err(format!(

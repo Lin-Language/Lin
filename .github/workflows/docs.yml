@@ -10,6 +10,11 @@ on:
 # runs. The site is DEPLOYED from the Lin-Language.github.io repo (the org root
 # site at https://lin-language.github.io), whose workflow checks this repo out and
 # builds it — see that repo's .github/workflows. This job does not publish Pages.
+# A new push to the same branch or PR supersedes the previous run.
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build docs (check)

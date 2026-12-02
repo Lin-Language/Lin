@@ -242,6 +242,11 @@ pub enum CaptureRelease {
     /// struct as object entries (a heap-buffer-overflow). Deep-copied across threads by a flat
     /// byte copy (`transfer::CAP_SEALED`).
     Sealed,
+    /// ADR-099: a captured `S | Null` sum value — a raw nullable `*SumNode`. Retained on capture
+    /// (`lin_rc_retain`, null-safe), released by `lin_closure_release` via the null-safe
+    /// `lin_sumnode_release_self`, and DEEP-copied across a thread boundary (`clone_sumnode`, so
+    /// the worker never shares the non-atomic refcounts). Mirrors `transfer::CAP_SUMNODE`.
+    SumNode,
     /// MOVED resource capture (streams brief §9, ADR-047): a `Stream` (or `Stream | Error`) crosses
     /// the thread boundary by MOVE, not copy. The pointer is handed off verbatim — NO clone on
     /// capture, NO retain — and the SOURCE must not release it (the affine check guarantees it is
@@ -264,6 +269,7 @@ impl CaptureRelease {
             CaptureRelease::Closure => 4,
             CaptureRelease::Tagged => 5,
             CaptureRelease::Sealed => 7,
+            CaptureRelease::SumNode => 8,
             // CAP_MOVE: the worker releases a moved resource the same way it releases a Tagged
             // capture (`lin_tagged_release` → TAG_STREAM finalizer). The distinction is on the
             // capture/source side, not the release side. Mirrors `transfer::CAP_MOVE`.
@@ -666,7 +672,12 @@ pub enum Terminator {
     /// Switch on integer tag — for match on tagged unions.
     Switch { val: Temp, cases: Vec<(u8, BlockId)>, default: BlockId },
     /// Tail-call optimization: re-enter function with new args.
-    TailCall { args: Vec<Temp> },
+    ///
+    /// `fresh` lists the arg positions whose value carries its OWN freshly-retained +1 (a borrowed
+    /// packed child retained by `retain_borrowed_tail_args`, issue #158). Such an arg may
+    /// legitimately equal the slot's old value (`f(o["i"], o, ..)` re-reading the same child); the
+    /// back-edge must then still drop the slot's old +1, so it is excluded from the alias guard.
+    TailCall { args: Vec<Temp>, fresh: Vec<usize> },
     /// Control flow never reaches here (after a Panic, etc.)
     Unreachable,
 }
@@ -828,7 +839,8 @@ impl LinModule {
 /// tracked via construction-site `register_owned` + runtime KIND_SUMNODE drop walk, not
 /// via this predicate (adding them would double-retain match scrutinees and leak the tree).
 pub fn is_concrete_rc_ty(ty: &Type) -> bool {
-    if crate::repr::nullable_sealed_record(ty).is_some() {
+    // ADR-099: a `S | Null` sum value is a raw nullable `*SumNode` managed like a NullableRecord.
+    if crate::repr::nullable_sealed_record(ty).is_some() || crate::repr::nullable_sum(ty).is_some() {
         return true;
     }
     matches!(

@@ -181,9 +181,8 @@ impl<'ctx> Codegen<'ctx> {
     /// slot holding the `work` entry (and returns one of them). A per-slot-only guard would free a
     /// borrowed buffer swapped in from another slot — a double-free. (A param threaded UNCHANGED,
     /// e.g. `arr` in `scan`, is also caught here.)
-    /// (3) when `ret_ptr` is a pointer, an alias check — the slot value must differ from the
-    /// returned value (a `scan` that returns its own `cur` param directly aliases the slot; the
-    /// caller takes ownership of the returned value, so releasing the slot too would double-free).
+    /// There is deliberately no returned-value alias guard: a returned param is retained by the
+    /// lowerer, so a slot aliasing the return value still owes its release (#158).
     ///
     /// This is the loop-exit counterpart to [`emit_tco_release_old`]. The back-edge release frees
     /// INTERMEDIATE loop-produced values on each overwrite; this frees the FINAL slot value when the
@@ -195,7 +194,6 @@ impl<'ctx> Codegen<'ctx> {
         owns_flag: PointerValue<'ctx>,
         slot_val: PointerValue<'ctx>,
         entry_ptrs: &[PointerValue<'ctx>],
-        ret_ptr: Option<PointerValue<'ctx>>,
         ty: &Type,
         repr: &Repr,
     ) {
@@ -211,12 +209,6 @@ impl<'ctx> Codegen<'ctx> {
             let ent_int = self.builder.ptr_to_int(*ep, i64_ty, "tco_fent_i");
             let ne = self.builder.int_compare(IntPredicate::NE, slot_int, ent_int, "tco_fentne");
             cond = self.builder.and(cond, ne, "tco_fentdiff");
-        }
-        if let Some(rp) = ret_ptr {
-            // Don't release the slot if it IS the returned value — ownership transfers to caller.
-            let ret_int = self.builder.ptr_to_int(rp, i64_ty, "tco_fret_i");
-            let ne = self.builder.int_compare(IntPredicate::NE, slot_int, ret_int, "tco_fne");
-            cond = self.builder.and(cond, ne, "tco_fdiff");
         }
         let rel_bb = self.context.append_basic_block(llvm_fn, "tco_frel");
         let cont_bb = self.context.append_basic_block(llvm_fn, "tco_frelcont");
@@ -267,6 +259,18 @@ impl<'ctx> Codegen<'ctx> {
             // UNBOXED SUM TYPE (unboxed-sumtype Stage 1) → `lin_sumnode_release(ptr, total_size)`.
             // Stage 1 is scalar-only so this is a refcount decrement + free (no per-field walk).
             Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty }) => {
+                let total = Self::sumnode_total_size(sum_ty);
+                let i64_ty = self.context.i64_type();
+                self.builder.call(
+                    self.rt.sumnode_release,
+                    &[val.into_pointer_value().into(), i64_ty.const_int(total, false).into()],
+                    "",
+                );
+                return;
+            }
+            // ADR-099 NullableSumNode: `lin_sumnode_release` is null-safe, so a nullable `*SumNode`
+            // releases exactly like a SumNode.
+            Repr::Packed(lin_ir::repr::Layout::NullableSumNode { sum_ty }) => {
                 let total = Self::sumnode_total_size(sum_ty);
                 let i64_ty = self.context.i64_type();
                 self.builder.call(
@@ -349,6 +353,14 @@ impl<'ctx> Codegen<'ctx> {
             Type::Union(_) if Self::nullable_sealed_record_type(ty).is_some() => {
                 let fields = Self::nullable_sealed_record_type(ty).unwrap().clone();
                 self.emit_raw_nullable_record_release(ptr, &fields);
+            }
+            // ADR-099: a `S | Null` sum value is a raw nullable `*SumNode` (type-determined repr), so a
+            // release by static type (cell/global release-old) goes to the null-safe SumNode release.
+            Type::Union(_) if Self::nullable_sum_type(ty).is_some() => {
+                let sum_ty = Self::nullable_sum_type(ty).unwrap();
+                let total = Self::sumnode_total_size(&sum_ty);
+                let i64_ty = self.context.i64_type();
+                self.builder.call(self.rt.sumnode_release, &[ptr.into(), i64_ty.const_int(total, false).into()], "");
             }
             Type::TypeVar(_) | Type::Union(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
             // Stream<T> is a boxed TaggedVal*(TAG_STREAM); its release dispatches the tag-aware

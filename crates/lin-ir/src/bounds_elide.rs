@@ -807,7 +807,7 @@ fn compute_tco_inductive_nonneg(
     const_vals: &HashMap<Temp, i64>,
 ) -> HashSet<Temp> {
     let tail_call_args: Vec<Vec<Temp>> = func.blocks.iter()
-        .filter_map(|b| if let Terminator::TailCall { args } = &b.terminator { Some(args.clone()) } else { None })
+        .filter_map(|b| if let Terminator::TailCall { args, .. } = &b.terminator { Some(args.clone()) } else { None })
         .collect();
 
     if tail_call_args.is_empty() || initially_nonneg.is_empty() {

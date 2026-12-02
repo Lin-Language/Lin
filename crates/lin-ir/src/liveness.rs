@@ -167,7 +167,7 @@ fn terminator_uses(term: &Terminator) -> Vec<Temp> {
         Terminator::Return(Some(t)) => vec![*t],
         Terminator::CondJump { cond, .. } => vec![*cond],
         Terminator::Switch { val, .. } => vec![*val],
-        Terminator::TailCall { args } => args.clone(),
+        Terminator::TailCall { args, .. } => args.clone(),
         _ => vec![],
     }
 }
