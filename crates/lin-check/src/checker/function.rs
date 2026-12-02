@@ -569,6 +569,7 @@ impl Checker {
                     name: None,
                     value: TypedExpr::LocalGet { slot: abi_slot, ty: abi, span },
                     ty: ty.clone(),
+                    annotated: false,
                     span,
                 });
             } else {

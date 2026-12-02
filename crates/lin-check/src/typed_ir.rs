@@ -66,6 +66,11 @@ pub enum TypedStmt {
         name: Option<String>,
         value: TypedExpr,
         ty: Type,
+        /// True when the binding carried an explicit type annotation (`val d: Int64 = …`). The
+        /// monomorphizer re-applies contextual integer widening (ADR-096) only to annotated
+        /// bindings, since an unannotated generic binding's type is re-synced from its body.
+        #[serde(default)]
+        annotated: bool,
         span: Span,
     },
     Var {
@@ -76,6 +81,9 @@ pub enum TypedStmt {
         name: Option<String>,
         value: TypedExpr,
         ty: Type,
+        /// See `Val.annotated`.
+        #[serde(default)]
+        annotated: bool,
         span: Span,
     },
     Import {
