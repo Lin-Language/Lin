@@ -371,3 +371,31 @@ jobs:
           # allocator-agnostic, so this changes nothing about what the leg actually guards.
           cargo +nightly test -p lin-runtime --no-default-features -Zbuild-std --lib \
             --target x86_64-unknown-linux-gnu
+
+  vscode-extension:
+    name: VS Code extension (JS tests)
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Syntax check
+        run: node --check client.js
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Bundle (esbuild)
+        run: npm run compile

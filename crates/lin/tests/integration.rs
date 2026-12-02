@@ -23207,7 +23207,7 @@ fn test_overload_anyval_argument_ambiguous_is_error() {
 #[test]
 fn test_overload_anyval_narrowed_record_runs() {
     let src = format!(
-        "{}val v: AnyVal = {{ \"n\": 5 }}\nval a = A.fromJson(v)\nmatch a\n  is A => print(f(a))\n  _ => print(-1)\n",
+        "{}val v: AnyVal = {{ \"n\": 5 }}\nval a = A.fromJson(v)\nmatch a\n  is A => print(f(a))\n  else => print(-1)\n",
         ANYVAL_OVERLOAD_PRELUDE
     );
     assert_eq!(run(&src), vec!["5"]);
@@ -23216,7 +23216,7 @@ fn test_overload_anyval_narrowed_record_runs() {
 #[test]
 fn test_overload_anyval_narrowed_array_runs() {
     let src = format!(
-        "{}val v: AnyVal = [{{ \"n\": 1 }}, {{ \"n\": 2 }}]\nval a = As.fromJson(v)\nmatch a\n  is As => print(f(a))\n  _ => print(-1)\n",
+        "{}val v: AnyVal = [{{ \"n\": 1 }}, {{ \"n\": 2 }}]\nval a = As.fromJson(v)\nmatch a\n  is As => print(f(a))\n  else => print(-1)\n",
         ANYVAL_OVERLOAD_PRELUDE
     );
     assert_eq!(run(&src), vec!["2"]);
@@ -24639,6 +24639,677 @@ print("${m2["b"] ?? -1}")
 print("${m2["missing"] ?? -1}")
 "#);
     assert_eq!(output, vec!["1", "2", "-1"]);
+}
+
+#[test]
+fn test_computed_key_reduce_string_frequency() {
+    // `{ ...acc, [id]: … }` in a reduce callback with a `{ String: Int32 }` seed.
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val ids = ["a", "b", "b"]
+val empty: { String: Int32 } = {}
+val freq = ids.reduce(empty, (acc, id) => { ...acc, [id]: (acc[id] ?? 0) + 1 })
+print(freq)
+"#);
+    assert_eq!(output, vec![r#"{"a": 1, "b": 2}"#]);
+}
+
+#[test]
+fn test_computed_key_reduce_int_frequency() {
+    // Integer-keyed computed key: the inferred literal type follows the key expression
+    // (`{ Int32: Int32 }`), not a hard-coded `{ String: V }`; inserted via lin_map_set_int.
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val nums: Int32[] = [1, 2, 2, 7]
+val empty: { Int32: Int32 } = {}
+val freq = nums.reduce(empty, (acc, id) => { ...acc, [id]: (acc[id] ?? 0) + 1 })
+print(freq[1] ?? -1)
+print(freq[2] ?? -1)
+print(freq[7] ?? -1)
+print(freq[3] ?? -1)
+"#);
+    assert_eq!(output, vec!["1", "2", "1", "-1"]);
+}
+
+#[test]
+fn test_computed_key_int_map_inferred_and_checked() {
+    // Inferred `{ [k]: v }` with an integer key → `{ Int32: String }`; checked against an
+    // annotated `{ Int64: String }` (computed + static int keys, negative key); UInt8 keys
+    // (dense representation); and `{ ...m, 3: v }` (int literal key beside a spread).
+    let output = run(r#"import { print } from "std/io"
+val k: Int32 = 7
+val m = { [k]: "seven" }
+print(m[7] ?? "none")
+print(m[8] ?? "none")
+val big: Int64 = -5
+val m2: { Int64: String } = { [big]: "neg", 6: "six", [k + 1]: "eight" }
+print(m2[-5] ?? "none")
+print(m2[6] ?? "none")
+print(m2[8] ?? "none")
+val b: UInt8 = 200
+val dense: { UInt8: Boolean } = { [b]: true }
+print(dense[b] ?? false)
+val m3 = { ...m, 3: "three" }
+print(m3[3] ?? "none")
+print(m3[7] ?? "none")
+val mk = (key: Int32, v: String): { Int32: String } => { ...m, [key]: v }
+print(mk(9, "nine")[9] ?? "none")
+"#);
+    assert_eq!(output, vec!["seven", "none", "neg", "six", "eight", "true", "three", "seven", "nine"]);
+}
+
+#[test]
+fn test_computed_key_rejects_float_key() {
+    let err = run_expect_err(r#"val f = 1.5
+val m = { [f]: 1 }
+"#);
+    assert!(err.contains("computed object key must be a String or an integer type"), "got: {err}");
+    assert!(err.contains("Float"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_rejects_bool_key() {
+    let err = run_expect_err(r#"val b = true
+val m = { [b]: 1 }
+"#);
+    assert!(err.contains("computed object key must be a String or an integer type"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_rejects_mixed_string_and_int_keys() {
+    let err = run_expect_err(r#"val k: Int32 = 1
+val m = { [k]: 1, "a": 2 }
+"#);
+    assert!(err.contains("mixed key types"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_checked_against_map_key_type() {
+    // A String computed key into an annotated `{ Int32: V }` (and vice versa) is a type error.
+    let err = run_expect_err(r#"val k = "x"
+val m: { Int32: Int32 } = { [k]: 1 }
+"#);
+    assert!(err.contains("Expected type Int32, got String"), "got: {err}");
+    let err = run_expect_err(r#"val k: Int32 = 2
+val m: { String: Int32 } = { [k]: 1 }
+"#);
+    assert!(err.contains("Expected type String, got Int32"), "got: {err}");
+    let err = run_expect_err(r#"val m: { Int32: Int32 } = { "a": 1 }
+"#);
+    assert!(err.contains("integer-keyed map"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_against_record_type_is_error() {
+    // A computed key can never satisfy a fixed record type — reported, not silently dropped.
+    let err = run_expect_err(r#"type P = { "x": Int32 }
+val k = "x"
+val p: P = { [k]: 1 }
+"#);
+    assert!(err.contains("computed key `[expr]:` builds a map"), "got: {err}");
+    let err = run_expect_err(r#"val k = "x"
+val p: { "x": Int32, "y": Int32 } = { [k]: 1, "y": 2 }
+"#);
+    assert!(err.contains("computed key `[expr]:` builds a map"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_unsigned_keys_zero_extend() {
+    // Unsigned map keys are widened to the runtime's i64 key slot by ZERO-extension in every
+    // path (computed-key insert, `m[k] = v`, `m[k]`, `keys`) — a `UInt8` 200 was `-56`.
+    // Also covers printing a dense (`UInt*`-keyed) map, which used to read keys as strings.
+    let output = run(r#"import { print } from "std/io"
+import { keys } from "std/object"
+val b: UInt8 = 200
+print({ [b]: "x" })
+val u: { UInt8: String } = {}
+u[b] = "set"
+print(u[b])
+print(u[200])
+print(u.keys())
+val w: UInt32 = 4000000000
+val wm = { [w]: 1 }
+print(wm[w])
+print(wm)
+val small: { UInt8: Int32 } = {}
+small[5] = 7
+print(small)
+"#);
+    assert_eq!(output, vec![
+        r#"{"200": "x"}"#, "set", "set", "[200]", "1", r#"{"4000000000": 1}"#, r#"{"5": 7}"#,
+    ]);
+}
+
+#[test]
+fn test_object_literal_entries_apply_in_source_order() {
+    // Spec §3.3: fields, computed keys and spreads apply left-to-right; a later entry replaces
+    // an earlier one and the key keeps its first position. Maps and records alike.
+    let output = run(r#"import { print } from "std/io"
+val m: { Int32: String } = { 3: "old" }
+print({ 3: "new", ...m })
+print({ ...m, 3: "new" })
+val i: Int32 = 3
+print({ [i]: 1, 3: 2 })
+print({ 3: 2, [i]: 1 })
+val o = { "a": 2, "b": 3 }
+print({ "a": 1, ...o })
+print({ ...o, "a": 1 })
+val sk = "k"
+print({ "z": 0, [sk]: 1, "a": 2 })
+val sm: { String: Int32 } = { "k": 9 }
+print({ [sk]: 1, ...sm })
+"#);
+    assert_eq!(output, vec![
+        r#"{"3": "old"}"#,
+        r#"{"3": "new"}"#,
+        r#"{"3": 2}"#,
+        r#"{"3": 1}"#,
+        r#"{"a": 2, "b": 3}"#,
+        r#"{"a": 1, "b": 3}"#,
+        r#"{"z": 0, "k": 1, "a": 2}"#,
+        r#"{"k": 9}"#,
+    ]);
+}
+
+#[test]
+fn test_computed_key_spread_key_kinds_must_agree() {
+    // An AnyVal (string-keyed) spread can't be mixed with integer computed keys.
+    let err = run_expect_err(r#"val j: AnyVal = { "a": 1 }
+val i: Int32 = 4
+val x = { ...j, [i]: 2 }
+"#);
+    assert!(err.contains("mixed key types"), "got: {err}");
+    // …but with a String key it is fine.
+    let output = run(r#"import { print } from "std/io"
+val j: AnyVal = { "a": 1 }
+val s = "b"
+print({ ...j, [s]: 2 })
+"#);
+    assert_eq!(output, vec![r#"{"a": 1, "b": 2}"#]);
+    // A key wider than the spread map's key type is rejected (was silently `{ Int32: V }`).
+    let err = run_expect_err(r#"val a: { Int32: String } = { 1: "a" }
+val k: Int64 = 5000000000
+val x = { ...a, [k]: "big" }
+"#);
+    assert!(err.contains("does not fit this map's key type `Int32`"), "got: {err}");
+    // Spreads of maps with different integer key types are rejected (was a runtime abort).
+    let err = run_expect_err(r#"val a: { Int32: String } = { 1: "a" }
+val b2: { Int64: String } = { 2: "b" }
+val x = { ...a, ...b2 }
+"#);
+    assert!(err.contains("spread maps have different key types"), "got: {err}");
+    // Mixed integer widths without a spread widen consistently (Int32 + Int64 → Int64)…
+    let output = run(r#"import { print } from "std/io"
+val p: Int32 = 1
+val q: Int64 = 5000000000
+val x = { [p]: "p", [q]: "q" }
+val y: { Int64: String } = x
+print(y[5000000000] ?? "none")
+print(y[1] ?? "none")
+"#);
+    assert_eq!(output, vec!["q", "p"]);
+    // …and widths with no common integer type are rejected.
+    let err = run_expect_err(r#"val u: UInt64 = 1
+val q: Int64 = 2
+val z = { [u]: 1, [q]: 2 }
+"#);
+    assert!(err.contains("does not fit") || err.contains("no common integer key type"), "got: {err}");
+}
+
+#[test]
+fn test_computed_key_unresolved_key_type_is_error() {
+    // An unannotated key parameter used to default to `{ String: V }` and insert garbage.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = (x) => { [x]: 1 }
+val n: Int32 = 5
+print(f(n))
+"#);
+    assert!(err.contains("cannot infer the type of this computed key"), "got: {err}");
+}
+
+#[test]
+fn test_map_literal_integer_keys_are_range_checked() {
+    // An integer-literal key must fit the (inferred or expected) key type's width/signedness;
+    // `compat` alone accepts any literal, which silently truncated `300` / `-1` to UInt8.
+    for (src, needle) in [
+        ("val u: UInt8 = 5\nval m = { [u]: \"a\", -1: \"b\" }\n", "integer key -1 is out of range"),
+        ("val u: UInt8 = 5\nval m = { [u]: \"a\", 300: \"c\" }\n", "integer key 300 is out of range"),
+        ("val m: { UInt8: String } = { 1: \"a\" }\nval y = { ...m, 300: \"big\" }\n", "integer key 300 is out of range"),
+        ("val i: Int32 = 1\nval y = { [i]: \"a\", 3000000000: \"big\" }\n", "integer key 3000000000 is out of range"),
+        ("val m: { UInt8: String } = { 300: \"x\" }\n", "integer key 300 is out of range"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains(needle), "for:\n{src}\ngot: {err}");
+    }
+    // A literal-only int map widens to Int64 when a key doesn't fit Int32 (was truncated).
+    let output = run(r#"import { print } from "std/io"
+val big = { 3000000000: "big", 1: "one" }
+val b2: { Int64: String } = big
+print(b2[3000000000] ?? "none")
+val u: UInt8 = 5
+print({ [u]: "a", 255: "b" })
+"#);
+    assert_eq!(output, vec!["big", r#"{"5": "a", "255": "b"}"#]);
+}
+
+#[test]
+fn test_map_literal_spread_value_types_are_sound() {
+    // A spread of a UNION of records contributes every member's field types to V (it used to
+    // contribute none, so `m["n"]` — a String — was read back as an Int32).
+    let err = run_expect_err(r#"val c = true
+val k = "x"
+val m = { ...(if c then { "kind": "a", "n": "str" } else { "kind": "b", "z": false }), [k]: 1 }
+val v: Int32 = m["n"] ?? 0
+"#);
+    assert!(err.contains("not assignable to `Int32`"), "got: {err}");
+    // Through a variable the (anonymous) record union is open: V is AnyVal, never a wrong Int32.
+    let err = run_expect_err(r#"val c = true
+val p = if c then { "kind": "a", "n": "str" } else { "kind": "b", "z": false }
+val k = "x"
+val m = { ...p, [k]: 1 }
+val s: Boolean = m
+"#);
+    assert!(err.contains("{ String: AnyVal }"), "got: {err}");
+    let output = run(r#"import { print } from "std/io"
+val c = true
+val p = if c then { "kind": "a", "n": "str" } else { "kind": "b", "z": false }
+val k = "x"
+val m = { ...p, [k]: 1 }
+print(m)
+print(m["n"] ?? "none")
+"#);
+    assert_eq!(output, vec![r#"{"kind": "a", "n": "str", "x": 1}"#, "str"]);
+    // A named-record spread joins its field types too.
+    let err = run_expect_err(r#"type P = { "name": String, "age": Int32 }
+val p: P = { "name": "bob", "age": 3 }
+val k = "x"
+val m = { ...p, [k]: 1 }
+val n: Int32 = m["name"] ?? 0
+"#);
+    assert!(err.contains("not assignable to `Int32`"), "got: {err}");
+    // A generic `T` spread has unknown fields: values widen to AnyVal (still runs).
+    let output = run(r#"import { print } from "std/io"
+val f = <T>(t: T, k: String) => { ...t, [k]: 1 }
+print(f({ "a": "s" }, "x"))
+"#);
+    assert_eq!(output, vec![r#"{"a": "s", "x": 1}"#]);
+}
+
+#[test]
+fn test_computed_key_reduce_unannotated_and_annotated_accumulator() {
+    // An unannotated `{}`-seeded accumulator has the empty record type — its key kind is unknown,
+    // so integer computed keys ask for an annotation (not a confusing "mixed key types").
+    let err = run_expect_err(r#"import { reduce } from "std/iter"
+val xs: Int32[] = [1, 2, 1]
+val c = xs.reduce({}, (acc, w) => { ...acc, [w]: 1 })
+"#);
+    assert!(err.contains("empty record type `{}`") && err.contains("annotate"), "got: {err}");
+    // An unresolved accumulator type is an annotation error too.
+    let err = run_expect_err(r#"val f = (acc, w: Int32) => { ...acc, [w]: 1 }
+"#);
+    assert!(err.contains("cannot infer the type of this spread source"), "got: {err}");
+    // Annotating the accumulator types the `{}` seed (seed-from-callback-annotation) and works.
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val nums: Int32[] = [1, 2, 2, 3, 3, 3]
+val freq = nums.reduce({}, (acc: { Int32: UInt8 }, id) => { ...acc, [id]: (acc[id] ?? 0) + 1 })
+print(freq)
+val words = ["a", "b", "a"]
+val wc = words.reduce({}, (acc: { String: Int32 }, w) => { ...acc, [w]: (acc[w] ?? 0) + 1 })
+print(wc)
+"#);
+    assert_eq!(output, vec![r#"{"1": 1, "2": 2, "3": 3}"#, r#"{"a": 2, "b": 1}"#]);
+}
+
+#[test]
+fn test_int_key_literal_against_map_or_record_union_picks_map() {
+    // A non-string-keyed literal against `{ Int32: V } | Record` is checked against the Map
+    // variant — never directed at the (all-optional) record variant, which rejects int keys.
+    let output = run(r#"import { print } from "std/io"
+type Opts = { "name": String | Null }
+val o: { Int32: String } | Opts = { 1: "a" }
+print(o)
+val p: Opts | { Int32: String } = { 2: "b" }
+print(p)
+val f = (x: { Int32: String } | Opts) => x
+print(f({ 3: "c" }))
+"#);
+    assert_eq!(output, vec![r#"{"1": "a"}"#, r#"{"2": "b"}"#, r#"{"3": "c"}"#]);
+}
+
+#[test]
+fn test_nullable_map_spread_under_expected_map_type() {
+    // A `{ K: V } | Null` spread source is a no-op when null (§3.3), also when the literal is
+    // checked against an annotated map type (integer and string keyed).
+    let output = run(r#"import { print } from "std/io"
+val mm: { Int32: String } | Null = null
+val m: { Int32: String } = { ...mm, 3: "x" }
+print(m)
+val sm: { String: Int32 } | Null = null
+val s: { String: Int32 } = { ...sm, "b": 2 }
+print(s)
+val k = "c"
+val s2: { String: Int32 } = { ...sm, [k]: 2 }
+print(s2)
+val full: { Int32: String } | Null = { 1: "one" }
+val m2: { Int32: String } = { ...full, 3: "x" }
+print(m2)
+"#);
+    assert_eq!(output, vec![r#"{"3": "x"}"#, r#"{"b": 2}"#, r#"{"c": 2}"#, r#"{"1": "one", "3": "x"}"#]);
+}
+
+#[test]
+fn test_computed_key_against_open_record_uses_compat() {
+    // A computed-key literal against `{}` (or an all-optional record) is no longer a hard
+    // "computed key builds a map" error: it defers to inference + structural compatibility —
+    // and a map is not assignable to a record type at all (same as passing a map variable).
+    let err = run_expect_err(r#"val take = (o: {}) => o
+val k = "x"
+val r = take({ [k]: 1 })
+"#);
+    assert!(err.contains("{ String: Int32 }") && err.contains("{}") && !err.contains("builds a map"), "got: {err}");
+    let err = run_expect_err(r#"val take = (o: {}) => o
+val m: { String: Int32 } = { "a": 1 }
+val r = take(m)
+"#);
+    assert!(err.contains("{ String: Int32 }") && err.contains("expected {}"), "got: {err}");
+}
+
+#[test]
+fn test_spread_of_int_map_through_generic_or_anyval_converts_keys() {
+    // A generic `T` spread is String-keyed statically; if it is an int-keyed map at runtime the
+    // merge converts its keys to decimal strings (was: int keys stored as string pointers).
+    let output = run(r#"import { print } from "std/io"
+val f = <T>(t: T, k: String) => { ...t, [k]: 1 }
+val im: { Int32: Int32 } = { 1: 10, -2: 20 }
+print(f(im, "x"))
+val big: UInt64 = 18446744073709551615
+val um = { [big]: 5 }
+print(f(um, "y"))
+"#);
+    assert_eq!(output, vec![
+        r#"{"1": 10, "-2": 20, "x": 1}"#,
+        r#"{"18446744073709551615": 5, "y": 1}"#,
+    ]);
+}
+
+#[test]
+fn test_computed_key_sealed_record_value_is_boxed() {
+    // A sealed (packed) record stored under a computed key is materialized like a static field
+    // value (was stored as raw packed bytes → crash on read/print).
+    let output = run(r#"import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val k = "a"
+val m = { [k]: p }
+print(m)
+val q = m["a"]
+if q != null then print(q["y"])
+"#);
+    assert_eq!(output, vec![r#"{"a": {"x": 1, "y": 2}}"#, "2"]);
+}
+
+#[test]
+fn test_record_spreads_under_expected_string_map() {
+    // Under an annotated `{ String: V }`, a spread may be an inline record literal (checked
+    // against the map itself), a record value or named record whose fields fit `V`, or a
+    // nullable map — the same sources the unannotated form accepts (ADR-092).
+    let output = run(r#"import { print } from "std/io"
+val k = "b"
+val s: { String: Int32 } = { ...{ "a": 1 }, [k]: 2 }
+print(s)
+type AC = { "a": Int32, "c": Int32 }
+val rec: AC = { "a": 1, "c": 3 }
+val s2: { String: Int32 } = { ...rec, [k]: 2 }
+print(s2["c"] ?? 0)
+type P = { "x": Int32, "y": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val sp: { String: Int32 } = { ...p, [k]: 9 }
+print(sp)
+val mm: { Int32: String } | Null = null
+val m: { Int32: String } = { ...mm, 3: "x" }
+print(m)
+"#);
+    assert_eq!(output, vec![
+        r#"{"a": 1, "b": 2}"#,
+        "3",
+        r#"{"x": 1, "y": 2, "b": 9}"#,
+        r#"{"3": "x"}"#,
+    ]);
+    // A record whose fields don't fit V is still rejected.
+    let err = run_expect_err(r#"type A = { "a": String }
+val rec: A = { "a": "str" }
+val k = "b"
+val s: { String: Int32 } = { ...rec, [k]: 2 }
+"#);
+    assert!(err.contains("cannot spread"), "got: {err}");
+}
+
+#[test]
+fn test_map_spread_values_are_never_silently_widened() {
+    // Spread values are merged VERBATIM (no per-value conversion), so a source whose value
+    // representation differs from V is rejected rather than read back as a wrong number
+    // (`-1` as Int32 read as Int64 was 4294967295; fractional/negative floats were garbage).
+    for (src, needle) in [
+        // annotated: record field Int32 into Int64
+        ("type A = { \"a\": Int32 }\nval rec: A = { \"a\": -1 }\nval k = \"b\"\nval s: { String: Int64 } = { ...rec, [k]: 2 }\n", "not exactly `Int64`"),
+        // annotated: map Int32 into Int64
+        ("val m: { String: Int32 } = { \"a\": -1 }\nval s: { String: Int64 } = { ...m, \"b\": 2 }\n", "not exactly `Int64`"),
+        // annotated: Int32 into Float64
+        ("val m: { String: Int32 } = { \"a\": -3 }\nval s: { String: Float64 } = { ...m, \"b\": -0.5 }\n", "not exactly `Float64`"),
+        // unannotated: the join of the values widens past the spread's value type
+        ("type A = { \"a\": Int32 }\nval rec: A = { \"a\": -1 }\nval k = \"b\"\nval i: Int64 = 5\nval s = { ...rec, [k]: i }\n", "copied without conversion"),
+        ("val m: { String: Int32 } = { \"a\": -1 }\nval s = { ...m, \"b\": -2.5 }\n", "copied without conversion"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains(needle), "for:\n{src}\ngot: {err}");
+    }
+    // Exact representations still work, with negative and fractional values intact.
+    let output = run(r#"import { print } from "std/io"
+type AC = { "a": Int32, "c": Int32 }
+val rec: AC = { "a": -1, "c": -7 }
+val k = "b"
+val s: { String: Int32 } = { ...rec, [k]: 2 }
+print(s)
+val m: { String: Float64 } = { "x": -1.5 }
+val f: { String: Float64 } = { ...m, "y": 0.25 }
+print((f["x"] ?? 0.0) + (f["y"] ?? 0.0))
+val big: { String: Int64 } = { "n": -5000000000 }
+val g = { ...big, [k]: -1 }
+print(g)
+"#);
+    assert_eq!(output, vec![r#"{"a": -1, "c": -7, "b": 2}"#, "-1.25", r#"{"n": -5000000000, "b": -1}"#]);
+}
+
+#[test]
+fn test_map_spread_source_gets_expected_type() {
+    // A non-literal spread source (here an `if … else null`) is checked against the map type
+    // first, so its object literal's values are stored as V (Float64), not Int32 bits.
+    let output = run(r#"import { print } from "std/io"
+val c = true
+val s: { String: Float64 } = { ...(if c then { "a": -1 } else null), "b": 2.5 }
+print((s["a"] ?? 0.0) + 0.25)
+val n: { String: Float64 } = { ...(if !c then { "a": 1 } else null), "b": -2.5 }
+print(n)
+val u: { String: Float64 } | Null = if c then { "a": -3 } else null
+print(u)
+"#);
+    assert_eq!(output, vec!["-0.75", r#"{"b": -2.5}"#, r#"{"a": -3}"#]);
+}
+
+#[test]
+fn test_map_spread_open_record_and_generic_sources() {
+    // An open `{}` record or a generic `T` can hold values of any type at runtime: rejected
+    // under a concrete V (was read back as a string pointer), accepted into `{ String: AnyVal }`.
+    let err = run_expect_err(r#"val f = (o: {}) =>
+  val r: { String: Int64 } = { ...o, "z": 1 }
+  r
+"#);
+    assert!(err.contains("open record type"), "got: {err}");
+    let err = run_expect_err(r#"val g = <T>(x: T) =>
+  val r: { String: Int64 } = { ...x, "b": 1 }
+  r
+"#);
+    assert!(err.contains("generic or not-yet-inferred"), "got: {err}");
+    let output = run(r#"import { print } from "std/io"
+val f = (o: {}) =>
+  val r: { String: AnyVal } = { ...o, "z": -1 }
+  r
+print(f({ "q": "s" }))
+val g = <T>(x: T) =>
+  val r: { String: AnyVal } = { ...x, "b": 0.5 }
+  r
+print(g({ "a": "s" }))
+"#);
+    assert_eq!(output, vec![r#"{"q": "s", "z": -1}"#, r#"{"a": "s", "b": 0.5}"#]);
+}
+
+#[test]
+fn test_uint64_map_dynamic_key_iteration_is_unsigned() {
+    // `lin_map_raw_key_at` (dynamic key iteration) boxes an unsigned-keyed map's keys as UInt64.
+    let output = run(r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { entries } from "std/object"
+val w: UInt64 = 18446744073709551615
+val m = { [w]: 1 }
+m.entries(([k, v]) => print("${k}=${v}"))
+"#);
+    assert_eq!(output, vec!["18446744073709551615=1"]);
+}
+
+#[test]
+fn test_anonymous_record_spread_is_open() {
+    // An anonymous (unsealed) record type may carry extra runtime fields via width subtyping,
+    // and a spread copies them verbatim: it fits only `{ String: AnyVal }` (annotated) / makes V
+    // AnyVal (inferred) — the extra String field was read back as an Int32.
+    let err = run_expect_err(r#"val f = (r: { "a": Int32 }) =>
+  val m: { String: Int32 } = { ...r, "b": 1 }
+  m
+"#);
+    assert!(err.contains("anonymous record type can carry extra fields"), "got: {err}");
+    let output = run(r#"import { print } from "std/io"
+val f = (r: { "a": Int32 }, k: String) => { ...r, [k]: 1 }
+val m = f({ "a": 1, "s": "hello" }, "b")
+print(m)
+print(m["s"])
+"#);
+    assert_eq!(output, vec![r#"{"a": 1, "s": "hello", "b": 1}"#, "hello"]);
+    // Named (sealed) records, object literals and map accumulators keep working.
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type P = { "x": Int32, "y": Int32 }
+val p: P = { "x": 1, "y": -2 }
+val k = "b"
+val sp: { String: Int32 } = { ...p, [k]: 9 }
+print(sp)
+val lit: { String: Int32 } = { ...{ "a": -1 }, [k]: 2 }
+print(lit)
+val nums: Int32[] = [1, 2, 2]
+val freq = nums.reduce({}, (acc: { Int32: Int32 }, id) => { ...acc, [id]: (acc[id] ?? 0) + 1 })
+print(freq)
+"#);
+    assert_eq!(output, vec![r#"{"x": 1, "y": -2, "b": 9}"#, r#"{"a": -1, "b": 2}"#, r#"{"1": 1, "2": 2}"#]);
+}
+
+#[test]
+fn test_string_keyed_literal_against_map_or_anyval_union() {
+    // The map-variant route applies only when the union's other variants are Null/Never; with an
+    // `AnyVal` variant the literal is left to inference + compat (it is a valid AnyVal).
+    let output = run(r#"import { print } from "std/io"
+val x: { String: Int32 } | AnyVal = { "a": "s" }
+print(x)
+val y: { String: Int32 } | Null = { "a": 1 }
+print(y)
+"#);
+    assert_eq!(output, vec![r#"{"a": "s"}"#, r#"{"a": 1}"#]);
+}
+
+#[test]
+fn test_rest_destructuring_of_int_keyed_map() {
+    // `lin_map_copy_except` over an int-keyed source copies keys by their decimal string
+    // (it reinterpreted int key bits as string pointers).
+    let output = run(r#"import { print } from "std/io"
+val m: { Int32: String } = { 1: "one", 2: "two", 3: "three" }
+val g = (o: AnyVal) =>
+  val { "zzz": z, ...rest } = o
+  print(rest)
+g(m)
+"#);
+    assert_eq!(output, vec![r#"{"1": "one", "2": "two", "3": "three"}"#]);
+}
+
+#[test]
+fn test_uint64_map_entries_and_keys_are_unsigned() {
+    // The untyped `entries`/`keys` bridges box an unsigned-keyed map's keys as UInt64 (was
+    // Int64), so std/object's key stringification yields the unsigned decimal (was "-1").
+    let output = run(r#"import { print } from "std/io"
+import { entries } from "std/object"
+val w: UInt64 = 18446744073709551615
+val m = { [w]: 1 }
+print(m.entries())
+"#);
+    assert_eq!(output, vec![r#"[["18446744073709551615", 1]]"#]);
+}
+
+#[test]
+fn test_uint64_map_keys_display_unsigned() {
+    // Unsigned map keys ≥ 2^63 are formatted as u64 by display / JSON / toString (were negative).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val w: UInt64 = 18446744073709551615
+val m = { [w]: 1 }
+print(m)
+print(m[w] ?? 0)
+print(toString(m))
+val e: { UInt64: String } = {}
+e[w] = "max"
+print(e)
+"#);
+    assert_eq!(output, vec![
+        r#"{"18446744073709551615": 1}"#,
+        "1",
+        r#"{"18446744073709551615": 1}"#,
+        r#"{"18446744073709551615": "max"}"#,
+    ]);
+}
+
+#[test]
+fn test_map_literal_string_key_diagnostic_points_at_key() {
+    // A string key mixed into an integer map literal is reported at the key, not the whole literal.
+    let err = run_expect_err(r#"val m: { Int32: String } = { 1: "a" }
+val x = { ...m, "s": "b" }
+"#);
+    assert!(err.contains("mixed key types"), "got: {err}");
+    assert!(err.contains("2:17"), "expected the diagnostic at the \"s\" key (2:17), got: {err}");
+}
+
+#[test]
+fn test_map_spreads_without_computed_keys_build_a_map() {
+    // `{ ...a, ...b }` over typed maps is a map literal (key kinds checked), not a `{}` record.
+    let output = run(r#"import { print } from "std/io"
+val a: { Int32: String } = { 1: "a" }
+val b: { Int32: String } = { 2: "b", 1: "z" }
+val c = { ...a, ...b }
+print(c[1] ?? "none")
+print(c[2] ?? "none")
+val s: { String: Int32 } = { "q": 1 }
+val r = { "x": 1, ...s }
+print(r["q"] ?? 0)
+"#);
+    assert_eq!(output, vec!["z", "b", "1"]);
+}
+
+#[test]
+fn test_unsupported_object_keys_are_errors_not_dropped() {
+    // Keys that are neither quoted strings, integer literals, nor `[expr]` used to be silently
+    // dropped from the literal (yielding `{}`); they are now reported.
+    let err = run_expect_err(r#"val c = { ["p", "q"]: 3 }
+"#);
+    assert!(err.contains("exactly one expression in brackets"), "got: {err}");
+    let err = run_expect_err(r#"val k = "x"
+val a = { "${k}y": 1 }
+"#);
+    assert!(err.contains("interpolated string cannot be an object key"), "got: {err}");
 }
 
 #[test]

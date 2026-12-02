@@ -361,6 +361,19 @@ impl Type {
         }
     }
 
+    /// True when an integer MAP KEY type is unsigned — an unsigned integer, or a union whose
+    /// members all are (mirrors `is_int_map_key`). The runtime then formats the map's keys as
+    /// `u64` (`KEY_FLAG_UNSIGNED`, ADR-092).
+    pub fn is_unsigned_map_key(&self) -> bool {
+        match self {
+            t if t.is_unsigned() => true,
+            Type::Union(variants) if !variants.is_empty() => {
+                variants.iter().all(|v| v.is_unsigned_map_key())
+            }
+            _ => false,
+        }
+    }
+
     /// True when a map with this KEY type qualifies for the dense (flat-array) representation.
     /// Requires a provably non-negative bounded integer: UInt8, UInt16, or UInt32.
     /// UInt64 is excluded (would require a 16GB flat array for max-key). Int* types are excluded
@@ -873,5 +886,22 @@ impl fmt::Display for Type {
             Type::Never => write!(f, "Never"),
             Type::Named(name) => write!(f, "{}", name),
         }
+    }
+}
+
+#[cfg(test)]
+mod map_key_tests {
+    use super::Type;
+
+    /// `is_unsigned_map_key` mirrors `is_int_map_key`: unsigned widths and unions of them.
+    #[test]
+    fn unsigned_map_key_predicate() {
+        assert!(Type::UInt8.is_unsigned_map_key());
+        assert!(Type::UInt64.is_unsigned_map_key());
+        assert!(Type::Union(vec![Type::UInt8, Type::UInt64]).is_unsigned_map_key());
+        assert!(!Type::Union(vec![Type::UInt8, Type::Int64]).is_unsigned_map_key());
+        assert!(!Type::Int32.is_unsigned_map_key());
+        assert!(!Type::IntLit(3).is_unsigned_map_key());
+        assert!(!Type::Union(vec![]).is_unsigned_map_key());
     }
 }

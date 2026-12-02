@@ -703,7 +703,7 @@ pub(crate) fn try_lower_sealed_literal(
         })
         .collect();
     let dst = builder.alloc_temp(slot_ty.clone());
-    builder.emit(Instruction::MakeObject { dst, fields: lowered_fields, spreads: vec![], computed_fields: vec![], ty: slot_ty.clone(), stack: false });
+    builder.emit(Instruction::MakeObject { dst, fields: lowered_fields, spreads: vec![], computed_fields: vec![], order: vec![], ty: slot_ty.clone(), stack: false });
     builder.register_owned(dst, slot_ty.clone());
     Some(dst)
 }
@@ -1062,6 +1062,7 @@ pub(crate) fn try_lower_sum_literal(
         fields: lowered_fields,
         spreads: vec![],
         computed_fields: vec![],
+        order: vec![],
         ty: slot_ty.clone(),
         stack: false,
     });

@@ -342,6 +342,59 @@ val obj2 = { name, "active": true, age }   // { "name": "Bob", "active": true, "
 
 A bare identifier in an object literal is syntactic sugar for `"ident": ident`. Shorthand fields, explicit key-value pairs, and spread expressions may appear in any order. A bare identifier followed by `:` (e.g. `{ name: "Bob" }`) is a compile-time error — use a quoted key.
 
+**Computed keys — `[expr]: value`.** A key written in square brackets is evaluated at runtime. A
+literal with at least one computed key builds an **index-signature map** `{ K: V }` (§5.1.1), never a
+fixed record — the key set is not known statically:
+
+```txt
+val id = "b"
+val m = { [id]: 1 }                      // type: { String: Int32 }
+
+val n: Int32 = 7
+val byNum = { [n]: "seven", 8: "eight" } // type: { Int32: String }
+
+// Typical fold: count occurrences.
+val nums: Int32[] = [1, 2, 2]
+val empty: { Int32: Int32 } = {}
+val freq = nums.reduce(empty, (acc, x) => { ...acc, [x]: (acc[x] ?? 0) + 1 })
+```
+
+- **Key type.** When the literal is checked against an expected map type (an annotation, a
+  parameter, a return type), each computed key expression is checked against that map's key type
+  `K` and each value against `V`; each spread must fit `{ K: V }` — a map with key type `K`,
+  `Null`, or (for String keys) a non-empty record — whose values have EXACTLY type `V` (spread
+  entries are copied without conversion, so `Int32` values do not fit an `Int64` map; a source
+  with statically unknown value types — `{}`, a generic `T`, `AnyVal`, or a value of an anonymous
+  record type (width subtyping may give it extra fields; named records and object literals are
+  exact) — fits only
+  `{ String: AnyVal }`). The same exactness applies to inferred maps: a spread whose values are
+  narrower than the join `V` is an error. Otherwise `K` is inferred from
+  the keys and spread sources: all `String`-typed (string keys, record or `AnyVal` spreads,
+  `{ String: V }` spreads) → `{ String: V }`; all integer-typed → an integer-keyed map. With an
+  integer-keyed spread, `K` is that spread's key type — every spread map must have the same key
+  type, and every other key must fit it. Without one, `K` is the widening of the keys' integer
+  types (`Int32` and `Int64` keys → `Int64`), or `Int32` for integer literals alone (`Int64` if a
+  literal does not fit). Integer-literal keys must be in range for `K` (`300` or `-1` in a `UInt8`
+  map is an error). `V` is the join of all value types, including spread maps' value types and the
+  field types of spread records (or of every record in a spread union); a spread whose fields are
+  not statically known (`AnyVal`, a generic `T`) makes `V` `AnyVal`. A spread whose type is the
+  empty record `{}` or is not yet inferred (an unannotated accumulator) cannot fix the key kind —
+  annotate it, e.g. `xs.reduce({}, (acc: { Int32: Int32 }, x) => { ...acc, [x]: 1 })`.
+- **Key domain.** The key domain is that of index signatures (§5.1.1): a computed key of type
+  `Float`, `Boolean`, a record, `AnyVal`, etc. is a compile-time error, as is mixing string keys and
+  integer keys in one literal (including via a spread) and integer keys with no common integer
+  type. A key whose type cannot be inferred (an unannotated lambda parameter) is an error —
+  annotate it.
+- **Order.** Like every object literal entry (rule 5 above), keys, computed keys and spreads apply
+  left to right: `{ ...defaults, [k]: v }` overrides `defaults[k]`, while `{ [k]: v, ...defaults }`
+  lets `defaults` win.
+- **Records.** Because a computed key always produces a map, a literal with a computed key checked
+  against a fixed record type (`{ "x": Int32 }`, a named record) is a compile-time error — use quoted
+  keys for a record. Likewise, spreading a typed map (`{ ...m, "x": 1 }` with `m: { String: Int32 }`)
+  produces a map, not a record.
+- **Syntax.** `[expr]` in key position is distinct from an array literal: the brackets must contain
+  exactly one expression. Any other key form (an interpolated string, `["a", "b"]`) is an error.
+
 ### 3.4 Arrays
 
 Arrays use strict JSON array syntax.
@@ -458,7 +511,9 @@ chase), so an integer map is **faster and smaller** than a string map; key `0`, 
 sparse keys all work. Keys normalize to `i64` and compare by integer value (so an `Int32` index into
 a `{ Int64: T }` map is accepted, mirroring numeric `==`). **`Float` keys are rejected** (equality is
 a footgun), as are union/`AnyVal`/`Function`/handle key types. A map has exactly one key kind — you
-cannot mix string and integer keys in one map. Sealed-record and array key types are a planned
+cannot mix string and integer keys in one map. A map literal can also be built with runtime keys via
+computed keys `{ [k]: v }` (§3.3); the key expression's type selects a string or integer map, and
+an integer computed key is inserted as an integer key exactly like `m[k] = v`. Sealed-record and array key types are a planned
 extension (a *structural* key kind: hash + compare the key's fields/elements — cheap to add once the
 key-kind dispatch exists, O(fields) per access, paid only by struct-keyed maps); for *dense* `0..N`
 indices prefer an array, not a map.
@@ -1281,6 +1336,8 @@ match input
     val label = if age > 30 then "old" else "young"
     "${label}: ${name}"
 ```
+
+Every arm must begin with `is`, `has` or `else`. A bare literal or wildcard such as `true =>`, `0 =>`, `"x" =>` or `_ =>` is **not** a pattern and is a parse error (it is never silently treated as `else`). Write `is true =>` / `is 0 =>` for a literal, or `else =>` for a catch-all (there is no `_` arm).
 
 ### 12.6 Match Exhaustiveness
 

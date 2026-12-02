@@ -2168,102 +2168,94 @@ impl<'ctx> Codegen<'ctx> {
                             let result = self.compile_ir_intrinsic(intrinsic, &arg_vals, &arg_tys, &arg_reprs, ret_ty);
                             temp_map.insert(*dst, result);
                         }
-                        Instruction::MakeObject { dst, fields, spreads, computed_fields, ty, stack } => {
+                        Instruction::MakeObject { dst, fields, spreads, computed_fields, order, ty, stack } => {
+                            // Entries in SOURCE order (ADR-092): a later entry — explicit, computed or
+                            // spread — overrides an earlier one. A synthesized literal with no recorded
+                            // order uses the legacy spreads → fields → computed order.
+                            let entry_order: Vec<lin_check::typed_ir::ObjEntry> = if order.is_empty() {
+                                lin_check::typed_ir::default_obj_entry_order(fields.len(), spreads.len(), computed_fields.len())
+                            } else {
+                                order.clone()
+                            };
                             // Typed index-signature map `{ K: V }` (ADR-055 + numeric-key): allocate
-                            // a hashed `LinMap` and set each literal field. For String-keyed maps the
-                            // key is an interned LinString; for Int-keyed maps the key is a raw i64
-                            // constant (encoded as the decimal string representation in the IR field
-                            // name, parsed back here). The checker only produces a `Type::Map`
-                            // MakeObject for spread-free literals (incl. the common empty `{}`).
+                            // a hashed `LinMap` and insert each entry. For String-keyed maps a static
+                            // key is an interned LinString; for Int-keyed maps a static key is a raw
+                            // i64 constant (encoded as its decimal string in the IR field name, parsed
+                            // back here). Spreads merge a map-typed source; computed keys `[expr]:`
+                            // insert a runtime key.
                             if let Type::Map { key: map_key_ty, value: elem_ty, .. } = ty {
                                 let cap = i32_ty.const_int((fields.len() + computed_fields.len()).max(1) as u64, false);
                                 let key_kind_val = i32_ty.const_int(
-                                    if map_key_ty.is_dense_int_key() { 2 }
+                                    (if map_key_ty.is_dense_int_key() { 2 }
                                     else if map_key_ty.is_int_map_key() { 1 }
-                                    else { 0 },
+                                    else { 0 })
+                                    // KEY_FLAG_UNSIGNED (0x100): the runtime formats an unsigned key as u64.
+                                    | (if map_key_ty.is_unsigned_map_key() { 0x100 } else { 0 }),
                                     false,
                                 );
                                 let map_ptr = self.builder
                                     .call(self.rt.map_alloc, &[cap.into(), key_kind_val.into()], "ir_map")
                                     .try_as_basic_value().unwrap_basic().into_pointer_value();
-                                // Apply spreads from map-typed sources (e.g. `{ ...acc, [k]: v }`).
-                                if !spreads.is_empty() {
-                                    let merge_fn = self.get_or_declare_fn("lin_map_merge",
-                                        void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                    for s in spreads {
-                                        if let Some(&sv) = temp_map.get(s) {
-                                            if sv.is_pointer_value() {
-                                                let s_ty = func.temp_types.get(s).cloned().unwrap_or(Type::Null);
-                                                let src = if Self::is_union_type(&s_ty) {
-                                                    self.builder.call(self.rt.unbox_ptr, &[sv.into()], "ir_spread_unbox").try_as_basic_value().unwrap_basic()
-                                                } else { sv };
-                                                self.builder.call(merge_fn, &[map_ptr.into(), src.into()], "");
+                                for entry in &entry_order {
+                                    match *entry {
+                                        lin_check::typed_ir::ObjEntry::Spread(i) => {
+                                            // Merge a map-typed spread source (e.g. `{ ...acc, [k]: v }`).
+                                            let s = &spreads[i];
+                                            if let Some(&sv) = temp_map.get(s) {
+                                                if sv.is_pointer_value() {
+                                                    let merge_fn = self.get_or_declare_fn("lin_map_merge",
+                                                        void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                                                    let s_ty = func.temp_types.get(s).cloned().unwrap_or(Type::Null);
+                                                    let src = if Self::is_union_type(&s_ty) {
+                                                        self.builder.call(self.rt.unbox_ptr, &[sv.into()], "ir_spread_unbox").try_as_basic_value().unwrap_basic()
+                                                    } else { sv };
+                                                    self.builder.call(merge_fn, &[map_ptr.into(), src.into()], "");
+                                                }
                                             }
                                         }
-                                    }
-                                }
-                                for (key, val_temp) in fields.iter() {
-                                    if let Some(&val) = temp_map.get(val_temp) {
-                                        let val_ty = func.temp_types.get(val_temp).cloned().unwrap_or(Type::Null);
-                                        // Flat-scalar `T` (ADR-055 follow-up): store the scalar UNBOXED
-                                        // via a stack TaggedVal carrying `T`'s tag/payload, widening a
-                                        // narrower literal value to `T` first. No heap box, no RC.
-                                        let tagged = if Self::is_flat_scalar(elem_ty.as_ref()) {
-                                            let coerced = if &val_ty == elem_ty.as_ref() {
-                                                val
+                                        lin_check::typed_ir::ObjEntry::Field(i) => {
+                                            let (key, val_temp) = &fields[i];
+                                            let Some(&val) = temp_map.get(val_temp) else { continue };
+                                            let val_ty = func.temp_types.get(val_temp).cloned().unwrap_or(Type::Null);
+                                            let tagged = self.map_literal_value_tagged(val, &val_ty, elem_ty);
+                                            if map_key_ty.is_int_map_key() {
+                                                // Key was stored as its decimal string representation in
+                                                // the IR; parse it back to an i64 constant for map_set_int.
+                                                let key_i64: i64 = key.parse().expect("int-map IR key must be a decimal i64");
+                                                let key_val = i64_ty.const_int(key_i64 as u64, true);
+                                                self.builder.call(self.rt.map_set_int, &[map_ptr.into(), key_val.into(), tagged.into()], "");
                                             } else {
-                                                self.compile_ir_coerce(val, &val_ty, elem_ty.as_ref())
-                                            };
-                                            self.build_tagged_val_alloca(&coerced, elem_ty.as_ref())
-                                        } else if Self::is_union_type(&val_ty) && val.is_pointer_value() {
-                                            // A union/Json value is already a TaggedVal* — pass through
-                                            // (lin_map_set retains its inner).
-                                            val.into_pointer_value()
-                                        } else {
-                                            // A heap `T` (String/Array/Object/Map): a STACK TaggedVal,
-                                            // exactly as before. lin_map_set retains the inner so the
-                                            // slot owns its own reference; the literal temp keeps its
-                                            // own +1 (released at scope exit). UNCHANGED RC behaviour.
-                                            self.build_tagged_val_alloca(&val, &val_ty)
-                                        };
-                                        if map_key_ty.is_int_map_key() {
-                                            // Key was stored as its decimal string representation in
-                                            // the IR; parse it back to an i64 constant for map_set_int.
-                                            let key_i64: i64 = key.parse().expect("int-map IR key must be a decimal i64");
-                                            let key_val = i64_ty.const_int(key_i64 as u64, true);
-                                            self.builder.call(self.rt.map_set_int, &[map_ptr.into(), key_val.into(), tagged.into()], "");
-                                        } else {
-                                            let key_str = self.compile_string_lit(key).into_pointer_value();
-                                            self.builder.call(self.rt.map_set, &[map_ptr.into(), key_str.into(), tagged.into()], "");
+                                                let key_str = self.compile_string_lit(key).into_pointer_value();
+                                                self.builder.call(self.rt.map_set, &[map_ptr.into(), key_str.into(), tagged.into()], "");
+                                            }
                                         }
-                                    }
-                                }
-                                // Computed (runtime-expression) keys: evaluate each key as a String
-                                // and insert the value. Only valid for String-keyed maps.
-                                for (key_temp, val_temp) in computed_fields.iter() {
-                                    if let (Some(&key_val), Some(&val)) = (temp_map.get(key_temp), temp_map.get(val_temp)) {
-                                        let val_ty = func.temp_types.get(val_temp).cloned().unwrap_or(Type::Null);
-                                        let tagged = if Self::is_flat_scalar(elem_ty.as_ref()) {
-                                            let coerced = if &val_ty == elem_ty.as_ref() {
-                                                val
+                                        lin_check::typed_ir::ObjEntry::Computed(i) => {
+                                            // Computed (runtime-expression) key: `lin_map_set_int` for
+                                            // integer-keyed maps, else `lin_map_set`.
+                                            let (key_temp, val_temp) = &computed_fields[i];
+                                            let (Some(&key_val), Some(&val)) = (temp_map.get(key_temp), temp_map.get(val_temp)) else { continue };
+                                            let val_ty = func.temp_types.get(val_temp).cloned().unwrap_or(Type::Null);
+                                            let key_ty = func.temp_types.get(key_temp).cloned().unwrap_or(Type::Str);
+                                            let tagged = self.map_literal_value_tagged(val, &val_ty, elem_ty);
+                                            if map_key_ty.is_int_map_key() {
+                                                // Same widening as `m[k] = v` / `m[k]` (zero-extends an
+                                                // unsigned key), so the inserted key reads back.
+                                                let i64_key = self.int_map_key_to_i64(key_val, &key_ty);
+                                                self.builder.call(self.rt.map_set_int, &[map_ptr.into(), i64_key.into(), tagged.into()], "");
                                             } else {
-                                                self.compile_ir_coerce(val, &val_ty, elem_ty.as_ref())
-                                            };
-                                            self.build_tagged_val_alloca(&coerced, elem_ty.as_ref())
-                                        } else if Self::is_union_type(&val_ty) && val.is_pointer_value() {
-                                            val.into_pointer_value()
-                                        } else {
-                                            self.build_tagged_val_alloca(&val, &val_ty)
-                                        };
-                                        // key_val is a LinString* (the evaluated key expression).
-                                        // lin_map_set retains value inner; key is not consumed here.
-                                        let key_ptr = if key_val.is_pointer_value() {
-                                            key_val.into_pointer_value()
-                                        } else {
-                                            // Wrap a scalar string value in a LinString alloca.
-                                            self.compile_ir_coerce(key_val, &func.temp_types.get(key_temp).cloned().unwrap_or(Type::Str), &Type::Str).into_pointer_value()
-                                        };
-                                        self.builder.call(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), tagged.into()], "");
+                                                // key_val is a LinString* (the evaluated key expression); a
+                                                // boxed (union-typed) key is unboxed to its LinString* first.
+                                                // lin_map_set retains value inner; key is not consumed here.
+                                                let key_ptr = if Self::is_union_type(&key_ty) && key_val.is_pointer_value() {
+                                                    self.builder.call(self.rt.unbox_ptr, &[key_val.into()], "ir_ckey_unbox").try_as_basic_value().unwrap_basic().into_pointer_value()
+                                                } else if key_val.is_pointer_value() {
+                                                    key_val.into_pointer_value()
+                                                } else {
+                                                    self.compile_ir_coerce(key_val, &key_ty, &Type::Str).into_pointer_value()
+                                                };
+                                                self.builder.call(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), tagged.into()], "");
+                                            }
+                                        }
                                     }
                                 }
                                 temp_map.insert(*dst, map_ptr.into());
@@ -2369,23 +2361,6 @@ impl<'ctx> Codegen<'ctx> {
                             // backing store. KEY_KIND_STRING = 0.
                             let i32_zero = i32_ty.const_int(0, false);
                             let obj_ptr = self.builder.call(self.rt.map_alloc, &[cap.into(), i32_zero.into()], "ir_map").try_as_basic_value().unwrap_basic().into_pointer_value();
-                            // Apply spreads. A spread source typed Json/union arrives boxed
-                            // (a TaggedVal*) — unbox to the raw LinMap* before merging.
-                            if !spreads.is_empty() {
-                                let merge_fn = self.get_or_declare_fn("lin_map_merge",
-                                    void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                for s in spreads {
-                                    if let Some(&sv) = temp_map.get(s) {
-                                        if sv.is_pointer_value() {
-                                            let s_ty = func.temp_types.get(s).cloned().unwrap_or(Type::Null);
-                                            let src = if Self::is_union_type(&s_ty) {
-                                                self.builder.call(self.rt.unbox_ptr, &[sv.into()], "ir_spread_unbox").try_as_basic_value().unwrap_basic()
-                                            } else { sv };
-                                            self.builder.call(merge_fn, &[obj_ptr.into(), src.into()], "");
-                                        }
-                                    }
-                                }
-                            }
                             // Phase 2: all fields go through lin_map_set via build_tagged_val_alloca.
                             // The inline GEP path is dropped (it was LinObject-layout-specific).
                             // De-duplicate: for a no-spread literal keep only the LAST occurrence of
@@ -2401,7 +2376,31 @@ impl<'ctx> Codegen<'ctx> {
                                 std::collections::HashMap::new()
                             };
 
-                            for (idx, (key, val_temp)) in fields.iter().enumerate() {
+                            // Fields and spreads in SOURCE order (ADR-092): a later spread overrides
+                            // an earlier explicit field and vice versa (spec §3.3).
+                            for entry in &entry_order {
+                                let idx = match *entry {
+                                    lin_check::typed_ir::ObjEntry::Field(i) => i,
+                                    lin_check::typed_ir::ObjEntry::Computed(_) => continue,
+                                    lin_check::typed_ir::ObjEntry::Spread(i) => {
+                                        // A spread source typed Json/union arrives boxed (a
+                                        // TaggedVal*) — unbox to the raw LinMap* before merging.
+                                        let s = &spreads[i];
+                                        if let Some(&sv) = temp_map.get(s) {
+                                            if sv.is_pointer_value() {
+                                                let merge_fn = self.get_or_declare_fn("lin_map_merge",
+                                                    void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                                                let s_ty = func.temp_types.get(s).cloned().unwrap_or(Type::Null);
+                                                let src = if Self::is_union_type(&s_ty) {
+                                                    self.builder.call(self.rt.unbox_ptr, &[sv.into()], "ir_spread_unbox").try_as_basic_value().unwrap_basic()
+                                                } else { sv };
+                                                self.builder.call(merge_fn, &[obj_ptr.into(), src.into()], "");
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                };
+                                let (key, val_temp) = &fields[idx];
                                 // Skip earlier duplicates in the no-spread fast path so only the
                                 // last write for a key is materialised (last-wins).
                                 if use_fresh && last_idx.get(key) != Some(&idx) {
