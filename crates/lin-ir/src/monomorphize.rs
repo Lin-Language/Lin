@@ -2466,9 +2466,36 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         None
                     };
 
+                    // `std/object`'s callback `entries(map, f)` over a typed `{ K: V }` map: keep the
+                    // call on the imported generic symbol (`std_object_entries…`) instead of
+                    // native-specializing it, so the lowering's ENTRIES INLINE slot-walk
+                    // (`lower_entries_inline`, which matches that symbol) still fires — it splices
+                    // the callback body into a direct `LinMap` walk with no per-key re-lookup. When
+                    // the inline gate declines (non-inlinable callback) the boxed original runs: it
+                    // reads the map through the runtime-key-tag dispatch (`lin_map_get_tagged_key`)
+                    // and hands the callback a TAGGED `[K, V]` pair — the layout a `FixedArray`
+                    // always has — so it is correct for any key type (ADR-090).
+                    let object_origin = state.generics.get(&gslot).and_then(|g| g.origin.as_deref())
+                        == Some("std/object");
+                    let object_entries_inline = object_origin
+                        && args.len() == 2
+                        && g_name(state, gslot) == "entries"
+                        && matches!(args[0].ty(), Type::Map { .. });
+                    // The ARRAY-returning `std/object` introspection wrappers must never take the
+                    // boxed fallback: their boxed body returns a TAGGED `V[]` / `K[]` / map, which a
+                    // flat-scalar or packed-record result type would then misread. Exempt them from
+                    // the specialization budget (each instantiation is a tiny body).
+                    let object_never_boxed = object_origin
+                        && matches!(g_name(state, gslot).as_str(), "keys" | "values" | "entries" | "fromEntries")
+                        && !object_entries_inline;
+
                     if fully_concrete && state.force_boxed.contains(&gslot) {
                         // ADR-046: the mock owns the canonical symbol and is lowered with the
                         // generic (boxed) ABI — box args / unbox the result, never specialise.
+                        // Checked first so it also wins over the std/object special cases.
+                        state.boxed_fallback_used.insert(gslot);
+                        boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
+                    } else if fully_concrete && object_entries_inline {
                         state.boxed_fallback_used.insert(gslot);
                         boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
                     } else if fully_concrete && refs_origin_global {
@@ -2489,7 +2516,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         let key = instantiation_key(gslot, &subs, &callback_devirt);
                         let known = state.specs.contains_key(&key);
                         let count = *state.per_generic_count.get(&gslot).unwrap_or(&0);
-                        if known || count < state.budget {
+                        if known || count < state.budget || object_never_boxed {
                             let base_name = g_name(state, gslot);
                             let spec_slot = native_spec_slot(state, gslot, &base_name, key, subs.clone(), callback_devirt.clone());
                             repoint_call_native(expr, &params, &ret_type, &body, &subs, spec_slot, call_is_partial_app);
@@ -2562,7 +2589,12 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                                 .map(|(i, t)| format!("p{}_{}", i, mangle_type(t)))
                                 .collect::<Vec<_>>()
                                 .join("_");
-                            let spec_name = format!("{}$L{}", base_name, layout_suffix);
+                            let mut spec_name = format!("{}$L{}", base_name, layout_suffix);
+                            // Two same-named anon-layout functions (overloads / an import plus a
+                            // local) can share a layout suffix: disambiguate on an ACTUAL collision.
+                            if state.anon_specs.values().any(|i| i.name == spec_name && i.fn_slot != fn_slot) {
+                                spec_name = format!("{}__g{}", spec_name, fn_slot);
+                            }
                             let s = state.next_slot;
                             state.next_slot += 1;
                             state.anon_specs.insert(key.clone(), AnonSpecInfo {
@@ -2630,10 +2662,21 @@ fn native_spec_slot(
     state.next_slot += 1;
     // Suffix the symbol name with the devirted callback's slot so two callback-distinct specs of the
     // same type instantiation get distinct names (the type-only `specialization_name` would collide).
-    let name = match &callback_devirt {
+    let mut name = match &callback_devirt {
         Some(cb) => format!("{}__cb{}", specialization_name(base_name, &subs), cb.l_slot),
         None => specialization_name(base_name, &subs),
     };
+    // OVERLOADED generics share a base name (e.g. std/object's two `entries` overloads, ADR-074)
+    // and can be instantiated at the SAME type args (`{ K: V }` → `$UInt8_Float64` for both), so the
+    // type-only name would collide and codegen would bind one overload's call to the other's body.
+    // Specialization names are the source name plus the type args, so two DIFFERENT generics with
+    // the same source name — same-module overloads (ADR-074), or an import (`values as ov`) next to
+    // a local `values` — specialized at the same types would mint the same symbol. Disambiguate only
+    // on an ACTUAL collision (the name is already taken by another generic's spec), so ordinary
+    // symbols stay stable and independent of slot numbering.
+    if state.specs.values().any(|info| info.name == name && info.generic_slot != gslot) {
+        name = format!("{}__g{}", name, gslot);
+    }
     state.specs.insert(
         key.clone(),
         SpecInfo { generic_slot: gslot, slot: s, name, subs, callback_devirt },

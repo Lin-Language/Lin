@@ -611,6 +611,53 @@ impl<'ctx> Codegen<'ctx> {
     }
 
 
+    /// Merge one spread source `sv` (static type `s_ty`) into the map/object `dst` via
+    /// `lin_map_merge`. A Json/union source arrives boxed (unbox to the raw LinMap*). A
+    /// NULLABLE SEALED record (`P | Null`) is a raw nullable pointer to a PACKED struct, not a
+    /// LinMap: branch on null (a null source is a no-op, spec §3.3) and otherwise materialize
+    /// the struct to a transient map, merge it, and release it.
+    pub(crate) fn emit_spread_merge(
+        &mut self,
+        merge_fn: inkwell::values::FunctionValue<'ctx>,
+        dst: inkwell::values::PointerValue<'ctx>,
+        sv: BasicValueEnum<'ctx>,
+        s_ty: &Type,
+        cur_fn: inkwell::values::FunctionValue<'ctx>,
+    ) {
+        // A spread temp the lowering left typed as the (flow-narrowed) sealed record itself —
+        // e.g. a `P | Null` binding read after it was initialised from a `P` — is still a packed
+        // struct, never a LinMap: materialize unconditionally.
+        if let Some(fields) = Self::sealed_scalar_fields(s_ty) {
+            let fields = fields.clone();
+            let mat = self.sealed_materialize_to_map(sv, &fields);
+            self.builder.call(merge_fn, &[dst.into(), mat.into()], "");
+            self.builder.call(self.rt.map_release, &[mat.into()], "");
+            return;
+        }
+        if let Some(fields) = Self::nullable_sealed_record_type(s_ty) {
+            let fields = fields.clone();
+            let p = sv.into_pointer_value();
+            let i64_ty = self.context.i64_type();
+            let pi = self.builder.ptr_to_int(p, i64_ty, "spread_p2i");
+            let is_null = self.builder.int_compare(
+                inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "spread_isnull");
+            let nn_bb = self.context.append_basic_block(cur_fn, "spread_nn");
+            let done_bb = self.context.append_basic_block(cur_fn, "spread_done");
+            self.builder.conditional_branch(is_null, done_bb, nn_bb);
+            self.builder.position_at_end(nn_bb);
+            let mat = self.sealed_materialize_to_map(sv, &fields);
+            self.builder.call(merge_fn, &[dst.into(), mat.into()], "");
+            self.builder.call(self.rt.map_release, &[mat.into()], "");
+            self.builder.unconditional_branch(done_bb);
+            self.builder.position_at_end(done_bb);
+            return;
+        }
+        let src = if Self::is_union_type(s_ty) {
+            self.builder.call(self.rt.unbox_ptr, &[sv.into()], "ir_spread_unbox").try_as_basic_value().unwrap_basic()
+        } else { sv };
+        self.builder.call(merge_fn, &[dst.into(), src.into()], "");
+    }
+
     /// Materialize a sealed record into a fresh `LinMap` (TAG_MAP): the universal Json
     /// representation. Used at the sealed→Json/unsealed boundary so all the existing dynamic object
     /// machinery (toString/keys/print/dynamic-index/eq-vs-Json) operates on a normal LinMap.

@@ -17,7 +17,7 @@ pub fn format_source(source: &str) -> Result<String, Vec<Diagnostic>> {
     let mut lexer = lin_lex::Lexer::new(source, 0);
     let tokens = lexer.tokenize();
     let comments = lexer.comments().to_vec();
-    let mut parser = Parser::new(tokens);
+    let mut parser = Parser::new(tokens).with_source(source);
     let module = parser.parse_module();
     if !parser.diagnostics.is_empty() {
         return Err(parser.diagnostics.clone());

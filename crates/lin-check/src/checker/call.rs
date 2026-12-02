@@ -365,6 +365,14 @@ impl Checker {
     /// stream receiver, and the genuine std/stream stream-specific ops. The actual consumption is
     /// then applied PER ARGUMENT to every definitely-stream argument (mirroring the IR's
     /// `move_streamish_arg`), which handles `concat`'s two stream args automatically.
+    fn callee_reads_object_as_map(&self, typed_func: &TypedExpr) -> bool {
+        // ADR-090: the read-only std/object wrappers that admit a record / `AnyVal` object into
+        // their generic `{ K: V }` param. Keyed on the callee's resolved BINDING SLOT — the import
+        // binding itself — so a user generic of the same name, a shadowing local, or an alias
+        // (`val ks = keys`) is never admitted: only a DIRECT call of the imported wrapper is.
+        matches!(typed_func, TypedExpr::LocalGet { slot, .. } if self.object_map_reader_slots.contains(slot))
+    }
+
     fn callee_routes_to_stream_op(&self, local_name: &str) -> bool {
         let Some((module_path, export_name)) = self.import_origins.get(local_name) else {
             return false;
@@ -834,7 +842,13 @@ impl Checker {
                         // is concrete at codegen.
                         let defer_empty_array_sub = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                             && matches!(param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX));
-                        if !defer_literal_sub && !defer_empty_array_sub {
+                        // An EMPTY `{}` literal into a generic `{ K: V }` param carries no key/value
+                        // evidence: do not let it seed `K := String, V := AnyVal` (ADR-090) ahead of
+                        // the other arguments. It is typed AS the resolved map below.
+                        let defer_empty_object_map_sub =
+                            matches!(empty_literal_kind(arg), Some(super::helpers::EmptyLiteralKind::Object))
+                                && super::helpers::is_generic_keyed_map(param_ty);
+                        if !defer_literal_sub && !defer_empty_array_sub && !defer_empty_object_map_sub {
                             // First arg establishes the canonical TypeVar binding; later args must not
                             // clobber it with an assignable (narrower) candidate (`push(out, item)`
                             // where `item` widens into `out`'s element type — see no_clobber doc).
@@ -960,7 +974,12 @@ impl Checker {
                     // first-pass deferral: skip re-collecting a literal's Int32 once the slot is bound.
                     let literal_into_bound_tv = matches!(arg, Expr::IntLit(_, None, _))
                         && matches!(&params[i], Type::TypeVar(id) if *id != u32::MAX && subs.contains_key(id));
-                    if !literal_into_bound_tv {
+                    // An empty `{}` into a generic `{ K: V }` param stays deferred (ADR-090): it
+                    // must not seed `K`/`V` here either (see `defer_empty_object_map_sub`).
+                    let empty_object_into_generic_map =
+                        matches!(empty_literal_kind(arg), Some(super::helpers::EmptyLiteralKind::Object))
+                            && super::helpers::is_generic_keyed_map(&params[i]);
+                    if !literal_into_bound_tv && !empty_object_into_generic_map {
                         if i == 0 {
                             self.collect_and_save_subs(&params[i], &typed.ty(), &mut subs);
                         } else {
@@ -993,6 +1012,62 @@ impl Checker {
                             let is_sentinel = *id == u32::MAX || self.numeric_tvs.contains(id);
                             if !is_sentinel && !subs.contains_key(id) {
                                 subs.insert(*id, Type::Null);
+                            }
+                        }
+                    }
+                }
+
+                // Deferred EMPTY `{}` literals into a generic `{ K: V }` param (ADR-090): fall back to
+                // `K = String, V = AnyVal` only for a type parameter NO other argument bound, then
+                // re-type the literal AS the resolved map, so it is allocated with the right key kind
+                // (an `{ Int32: V }` param gets an Int map, not a String one). Runs for a partial
+                // application too (`put({},)`), over the supplied prefix.
+                for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+                    if i >= typed_args.len() { break; }
+                    let is_empty_obj = matches!(
+                        empty_literal_kind(arg),
+                        Some(super::helpers::EmptyLiteralKind::Object)
+                    );
+                    if !is_empty_obj || !super::helpers::is_generic_keyed_map(param_ty) {
+                        continue;
+                    }
+                    if let Type::Map { key, value, .. } = param_ty {
+                        if let Type::TypeVar(kid) = key.as_ref() {
+                            subs.entry(*kid).or_insert(Type::Str);
+                        }
+                        if let Type::TypeVar(vid) = value.as_ref() {
+                            if *vid != u32::MAX {
+                                subs.entry(*vid).or_insert(Type::TypeVar(u32::MAX));
+                            }
+                        }
+                    }
+                    let resolved = apply_type_subs(param_ty, &subs);
+                    // With `{}` no longer pinning `K`, another argument may bind it to a type that
+                    // is not a map key (`h({}, 1.5, …)`, `put({}, [1, 2], …)`). Enforce resolve.rs's
+                    // index-signature key rule: String (or a string literal) or an integer type.
+                    if let Type::Map { key, .. } = &resolved {
+                        let key_ok = key.is_string_ish()
+                            || key.is_integer()
+                            || matches!(key.as_ref(), Type::IntLit(_))
+                            || matches!(key.as_ref(), Type::TypeVar(_));
+                        if !key_ok {
+                            return Err(Diagnostic::error(
+                                args[i].span(),
+                                format!(
+                                    "Argument {} `{{}}` would be a map keyed by {}, but a map key must be String or an integer type",
+                                    i + 1,
+                                    key
+                                ),
+                            ));
+                        }
+                    }
+                    if !super::expr::type_mentions_generic_tv(&resolved) {
+                        let snap = self.checker_state_snapshot();
+                        match self.check_expr(arg, &resolved) {
+                            Ok(rechecked) => typed_args[i] = rechecked,
+                            Err(e) => {
+                                self.restore_checker_state(snap);
+                                return Err(e);
                             }
                         }
                     }
@@ -1139,6 +1214,34 @@ impl Checker {
                     let arg_ty = arg.ty();
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
+                    }
+                    // A record / `AnyVal` into a generic-keyed `{ K: V }` param (ADR-086/090). It is
+                    // admitted ONLY by std/object's read-only `keys`/`values`/`entries` wrappers,
+                    // whose `K`/`V` occur nowhere else in the params, so the value is read through a
+                    // `String`-keyed copy (`lin_to_map`) with `K = String, V = AnyVal`. A user generic
+                    // could bind `V` from another argument (`<K, V>(m: { K: V }, d: V)`) and read a
+                    // record field at the wrong type, so it is rejected — a record is not a map.
+                    // A bare empty `{}` literal is an empty map (no fields to misread) and keeps
+                    // its pre-ADR-090 acceptance.
+                    if super::helpers::is_generic_keyed_map(&params[i])
+                        && (matches!(arg_ty, Type::Object { .. }) || arg_ty.is_any_val())
+                    {
+                        if self.callee_reads_object_as_map(&typed_func)
+                            || matches!(empty_literal_kind(&args[i]), Some(_) if matches!(arg_ty, Type::Object { .. }))
+                        {
+                            continue;
+                        }
+                        return Err(Diagnostic::error(
+                            args[i].span(),
+                            format!(
+                                "Argument {} has type {}, expected a map (an index-signature map value), not a record or AnyVal value",
+                                i + 1,
+                                arg_ty
+                            ),
+                        )
+                        .with_help(
+                            "a record / AnyVal value is not a map; only a direct call of std/object's keys/values/entries accepts one — pass a typed `{ String: T }` map instead".to_string(),
+                        ));
                     }
                     if !self.arg_compatible(&arg_ty, param_ty) {
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
@@ -1444,8 +1547,23 @@ impl Checker {
                 if n > params.len() || (!partial && n < *required) {
                     return false;
                 }
+                // A generic candidate is applicable when the args fit its params INSTANTIATED from
+                // the arg types (ADR-090): a `{ K: V }` param is invariant in its key, so the raw
+                // `{ ?K: ?V }` never matches a concrete `{ UInt8: Float64 }` — the instantiated
+                // `{ UInt8: Float64 }` does. The raw param is still tried first (unchanged
+                // behaviour for every non-generic / already-matching candidate).
+                let mut subs = std::collections::HashMap::new();
+                for (arg, param) in arg_tys.iter().zip(params.iter()) {
+                    if let Some(at) = arg {
+                        super::helpers::collect_type_subs(param, at, &mut subs);
+                    }
+                }
                 arg_tys.iter().zip(params.iter()).all(|(arg, param)| match arg {
-                    Some(at) => self.arg_compatible(at, param),
+                    Some(at) => {
+                        self.arg_compatible(at, param)
+                            || (matches!(param, Type::Map { .. })
+                                && self.arg_compatible(at, &apply_type_subs(param, &subs)))
+                    }
                     None => matches!(param, Type::Function { .. }),
                 })
             })
