@@ -3353,6 +3353,24 @@ the SumNode descriptor treated as a nullable sealed record (segfault).
 patterns that bind a recursive child still see the un-unrolled `Named | Null` type; an object pattern
 `is { "c": null }` matches a record whose `c` is non-null (separate pattern-semantics question).
 
+## ADR-096: Integer arithmetic widens to the expected type before computing (contextual widening)
+
+**Status**: Accepted (issue #77). Supersedes the "same-width arithmetic is unchanged" paragraph of ADR-091 for the case where an expected wider integer type exists, and removes the #56/#37 unsigned-subtraction warning.
+
+**Context.** Spec §21 computes narrow arithmetic at the operands' width and widens only the result, so a sort comparator `([a, x], [b, y]) => y - x` over `UInt8` values returning `Int32` computed `1 - 5 = 252` and silently sorted wrong. #56 added a warning; the issue asked for it to just work.
+
+**Decision.** When an integer arithmetic expression (`+ - * / %`; unary `-` lowers to `0 - x`) is checked against an expected integer type, every arithmetic node in it whose operands all widen losslessly into that type (same signedness and no narrower, or unsigned into a strictly wider signed type) is computed IN the expected type: its operands are widened first. The target propagates down through nested arithmetic, block tails, `if` branches and `match` arm bodies, and through a root that already has the target type (`val t: Int64 = 153 * month + day`, `month: UInt8`) or an even wider mixed-signedness type (`val d: Int32 = x32 + (a - b)`, whose bottom-up type is `Int64`). A narrow expected type, or no expected type, keeps wrapping semantics. Non-arithmetic operands (calls, field reads, shifts, bitwise ops) are widened as values, not recomputed.
+
+**Mechanism.** The checker still infers bottom-up, then rewrites the typed tree (`Checker::widen_arith_to`, `checker/ops.rs`): operands are rewritten recursively first, then, if all fit the target, the node gets `result_type = target` with `Coerce` on its operands (integer literals are retyped). It runs at four "checked against" sites: `check_expr` (BEFORE its compatibility check, so a wider bottom-up root type does not error), a function's declared return, a lambda's expected return, and call arguments against concrete integer params (`call.rs`). Generic bodies are covered only partially (see Generics below). Lowering/codegen needed no change, and overload resolution is unaffected (selection happens before the rewrite).
+
+**Explicit numeric casts keep their semantics.** Arguments to the std/number cast functions (`toInt8`..`toInt64`, `toUInt8`..`toUInt64`, `toFloat32/64`) are never widened, however wide their parameter: a cast asks for the value of its argument at the argument's own width (`toUInt64(a - b)` over `UInt8` stays `253`, as does `toInt64`/`toFloat64`). The checker identifies them by resolved import origin (`std/number` + export name), not by width. For a cast argument that is still a generic `Number`-var expression, the checker pins it with an identity `Coerce` (`from == to`) which the monomorphizer reads as "leave narrow". User functions get no such exemption: `(d: Int64): Int32 => ...` called with `a - b` (`UInt8`) computes `-3`.
+
+**Generics.** Widening is re-applied after monomorphization in two places only: call ARGUMENTS against concrete integer params, and a function's body against a concrete (non-generic-var) integer return type. An integer-annotated `val` inside a generic body, and a `Number`-var return (re-synced from the body, ADR-014), are NOT re-widened: they keep narrow semantics, and no diagnostic is raised there (the monomorphizer has no diagnostics channel).
+
+**Consistency on fall-through.** `widen_go` builds each `if`/`match`/arithmetic rewrite from clones and commits it only if every part fits the target; otherwise the original node is returned unchanged (never rewritten children under the old `result_type`). Example: `takes32((x - y) + z)` with `x, y: UInt8`, `z: UInt32` cannot widen into `Int32` (`UInt32` does not fit) and is left as written.
+
+**Consequences.** The `warn_unsigned_sub_widened` warning is deleted: after the above, every concrete path that previously flagged an unsigned subtraction reaching a signed slot now widens; the generic-body cases above are the only remaining unwidened path (not warned: no diagnostics at monomorphization). `val c: UInt8 = a - b` and `val x = a - b` still wrap. An integer literal out of range for a narrow operand (`a - 300`) is still rejected during inference. `CACHE_FORMAT_VERSION` is bumped (cached typed modules carry the old semantics). The existing stdlib and example suites run unchanged.
+
 
 ## ADR-097: Stream sources defer open errors; `collect` is overloaded on the element type
 

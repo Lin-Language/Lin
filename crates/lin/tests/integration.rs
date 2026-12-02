@@ -5650,10 +5650,126 @@ fn test_intrinsic_rejected_in_user_code() {
     );
 }
 
-/// Issue #37: an unsigned subtraction (computed at its own width, wraps on underflow) that is
-/// widened into a signed slot warns; it never fails `lin check`.
+/// Issue #77 (ADR-096): integer arithmetic checked against a wider / signed integer type widens its
+/// operands first, so `UInt8 - UInt8` into an `Int32` slot is a signed difference, not a wrap.
 #[test]
-fn test_unsigned_subtraction_into_signed_warns() {
+fn test_contextual_int_widening() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val d: Int32 = a - b
+print(toString(d))
+val e: Int32 = (a - b) * 2
+print(toString(e))
+val neg: Int32 = -a
+print(toString(neg))
+val k = (m: Int32): Int32 => m
+print(toString(k(a - b)))
+val f = (p: UInt8, q: UInt8): Int32 => p - q
+print(toString(f(a, b)))
+val xs: [Int32, UInt8][] = [[1, 4], [2, 1], [3, 9], [4, 5]]
+val s = xs.sort(([i1, f1], [i2, f2]) => f2 - f1)
+print(toString(s))
+"#);
+    assert_eq!(output, vec!["-3", "-6", "-1", "-3", "-3", "[[3, 9], [4, 5], [1, 4], [2, 1]]"]);
+}
+
+/// ADR-096 follow-ups: wide roots over narrow subtrees, `if`/`match` arms, `%`, generic bodies
+/// after monomorphisation, and explicit narrowing casts (which must keep truncating semantics).
+#[test]
+fn test_contextual_int_widening_roots_branches_generics_casts() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+import { toUInt8 } from "std/number"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val month: UInt8 = 12
+val day: Int64 = 1
+val t: Int64 = 153 * month + day
+print(toString(t))
+val x32: Int32 = 10
+val d1: Int32 = x32 + (a - b)
+print(toString(d1))
+val c = true
+val d2: Int32 = if c then a - b else 0
+print(toString(d2))
+val k: Int32 = 1
+val d3: Int32 = match k
+  is 1 => a - b
+  else => 0
+print(toString(d3))
+val d4: Int32 = (a - b) % 7
+print(toString(d4))
+val takes64 = (n: Int64): Int64 => n
+val g = (x: Number, y: Number) => takes64(x - y)
+print(toString(g(a, b)))
+print(toString(toUInt8((a - b) / 2)))
+val xs: [Int32, UInt8][] = [[1, 4], [2, 1], [3, 9], [4, 5]]
+print(toString(xs.sort(([i1, f1], [i2, f2]) => if i1 == i2 then f1 - f2 else f2 - f1)))
+"#);
+    assert_eq!(
+        output,
+        vec!["1837", "7", "-3", "-3", "-3", "-3", "126", "[[3, 9], [4, 5], [1, 4], [2, 1]]"]
+    );
+}
+
+/// ADR-096 re-review: std/number casts keep their argument's own width (same-width casts included),
+/// user functions with a wider param DO widen, generic concrete-declared returns widen, and a
+/// generic `takes32((x - y) + z)` with a non-fitting operand compiles and keeps narrow semantics.
+#[test]
+fn test_contextual_int_widening_casts_user_fns_generics() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toUInt64, toInt64, toFloat64, toInt32 } from "std/number"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+print(toString(toUInt64(a - b)))
+print(toString(toInt64(a - b)))
+print(toString(toFloat64(a - b)))
+val w = (d: Int64): Int32 => 7
+val w2 = (d: Int64): Int32 => toInt32(d)
+print(toString(w2(a - b)))
+val g = (x: Number, y: Number): Int64 => x - y
+print(toString(g(a, b)))
+val takes32 = (n: Int32): Int32 => n
+val h = (x: Number, y: Number, z: Number) => takes32((x - y) + z)
+val z: UInt32 = 10
+print(toString(h(a, b, z)))
+val gc = (x: Number, y: Number) => toFloat64(x - y)
+print(toString(gc(a, b)))
+"#);
+    assert_eq!(
+        output,
+        vec!["253", "253", "253.0", "-3", "-3", "263", "253.0"]
+    );
+}
+
+/// ADR-096: a narrow expected type, or no expected type, keeps wraparound semantics.
+#[test]
+fn test_contextual_int_widening_narrow_context_still_wraps() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val c: UInt8 = a - b
+print(toString(c))
+val x = a - b
+print(toString(x))
+"#);
+    assert_eq!(output, vec!["253", "253"]);
+}
+
+/// Issue #37 / #77: the unsigned-subtraction warning no longer fires where contextual widening
+/// applies (the wrap cannot happen), including the sort-comparator case.
+#[test]
+fn test_unsigned_subtraction_into_signed_no_warning() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
     let check = |name: &str, src: &str| -> (bool, String) {
@@ -5671,33 +5787,18 @@ fn test_unsigned_subtraction_into_signed_warns() {
         )
     };
     let msg = "wraps on underflow";
-
-    // Comparator: lambda return expected signed.
     let (ok, o) = check(
         "cmp",
         "val apply = (f: (UInt8, UInt8) => Int32): Int32 => f(1, 5)\nval r = apply((a, b) => b - a)\n",
     );
-    assert!(ok, "warnings must not fail check: {o}");
-    assert!(o.contains(msg), "comparator should warn: {o}");
-
-    // Annotated signed val.
+    assert!(ok && !o.contains(msg), "comparator must not warn: {o}");
     let (ok, o) = check("val", "val a: UInt8 = 1\nval b: UInt8 = 5\nval d: Int32 = a - b\n");
-    assert!(ok && o.contains(msg), "annotated val should warn: {o}");
-
-    // Argument to a signed param.
+    assert!(ok && !o.contains(msg), "annotated val must not warn: {o}");
     let (ok, o) = check(
         "arg",
         "val k = (n: Int32): Int32 => n\nval a: UInt8 = 1\nval b: UInt8 = 5\nval z = k(a - b)\n",
     );
-    assert!(ok && o.contains(msg), "signed param arg should warn: {o}");
-
-    // No warning: unsigned into unsigned, signed operands, literal-only subtraction.
-    let (ok, o) = check("uu", "val a: UInt8 = 1\nval b: UInt8 = 5\nval d: UInt8 = a - b\n");
-    assert!(ok && !o.contains(msg), "UInt8 into UInt8 must not warn: {o}");
-    let (ok, o) = check("ss", "val a: Int32 = 1\nval b: Int32 = 5\nval d: Int32 = a - b\n");
-    assert!(ok && !o.contains(msg), "Int32 operands must not warn: {o}");
-    let (ok, o) = check("lit", "val d: Int32 = 200 - 5\n");
-    assert!(ok && !o.contains(msg), "literal subtraction must not warn: {o}");
+    assert!(ok && !o.contains(msg), "signed param arg must not warn: {o}");
 }
 
 #[test]
@@ -23606,6 +23707,38 @@ print(toString(f(true)))
 }
 
 #[test]
+fn test_overload_arg_undefined_var_reports_arg_error_stdlib() {
+    // #85: an argument's own error must not be masked by "no matching overload".
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toInt32 } from "std/number"
+print(toInt32(nope))
+"#);
+    assert!(err.contains("nope"), "got: {err}");
+    assert!(!err.contains("no matching overload"), "got: {err}");
+}
+
+#[test]
+fn test_overload_arg_undefined_var_reports_arg_error_collect() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { collect } from "std/stream"
+print(collect(missingStream))
+"#);
+    assert!(err.contains("missingStream"), "got: {err}");
+    assert!(!err.contains("no matching overload"), "got: {err}");
+}
+
+#[test]
+fn test_overload_arg_undefined_var_reports_arg_error_user_overload() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = (a: Int32): Int32 => a
+val f = (a: String): Int32 => 0
+print(f(1 + undefinedThing))
+"#);
+    assert!(err.contains("undefinedThing"), "got: {err}");
+    assert!(!err.contains("no matching overload"), "got: {err}");
+}
+
+#[test]
 fn test_overload_union_argument_is_error() {
     // A union argument matches no single overload — static-only resolution (§14.6).
     let err = run_expect_err(r#"import { print } from "std/io"
@@ -27886,9 +28019,8 @@ fn test_file_that_never_calls_run_fails() {
 fn test_lambda_return_widens_unsigned_to_expected_int32() {
     // A sort comparator whose body is `UInt8` arithmetic flows into the callback's declared
     // `Int32` return. The lambda return used to skip the int-width coercion, so codegen boxed an
-    // `i8` as `lin_box_int32(i8)` (invalid LLVM). NOTE `y - x` on `UInt8` still WRAPS (spec §21:
-    // same-width arithmetic computes at that width), so the order of the first sort is wrong by
-    // design; widening each operand first gives the intended descending order.
+    // `i8` as `lin_box_int32(i8)` (invalid LLVM). Since ADR-096 `y - x` is computed in `Int32`
+    // (contextual widening), so both sorts give the intended descending order.
     let output = run(r#"import { print } from "std/io"
 import { sort } from "std/array"
 val toWide = (v: UInt8): Int32 => v
@@ -27896,7 +28028,7 @@ val pairs: [Int32, UInt8][] = [[1, 5], [2, 9], [3, 1]]
 print(pairs.sort(([a, x], [b, y]) => y - x))
 print(pairs.sort(([a, x], [b, y]) => toWide(y) - toWide(x)))
 "#);
-    assert_eq!(output, vec!["[[3, 1], [2, 9], [1, 5]]", "[[2, 9], [1, 5], [3, 1]]"]);
+    assert_eq!(output, vec!["[[2, 9], [1, 5], [3, 1]]", "[[2, 9], [1, 5], [3, 1]]"]);
 }
 
 #[test]
@@ -29057,4 +29189,130 @@ fn test_dead_literal_object_pattern_warns() {
     let _ = fs::remove_file(&p);
     let o = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && !o.contains(msg), "undeclared key must not warn: {o}");
+
+    // String-map scrutinee `{ String: Int32 }`: wrong-typed literal warns; fitting ones don't.
+    for (n, lit, warns) in [("map_str", "\"x\"", true), ("map_int", "1", false), ("map_null", "null", false)] {
+        let p = ws.join(format!("target/lin_test_deadlit_{}_{}.lin", id, n));
+        fs::write(
+            &p,
+            format!("val f = (m: {{ String: Int32 }}): Int32 =>\n  match m\n    has {{ \"a\": {lit} }} => 1\n    else => 0\n"),
+        )
+        .unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        let o = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{n}: {o}");
+        assert_eq!(o.contains(msg), warns, "{n}: {o}");
+    }
+}
+
+#[test]
+fn test_string_map_object_pattern_int32() {
+    // Issue #82: `val { "a": x } = m` over `{ String: Int32 }` binds `x: Int32 | Null`
+    // (also for param destructuring); a match `is { "a": a }` arm binds `a: Int32` (key present).
+    let out = run_rc_strict(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 5 }
+val { "a": x, "b": y } = m
+print(x)
+print(y)
+print((x ?? 0) + 1)
+val f = ({ "a": v }: { String: Int32 }) => (v ?? 7) * 2
+print(f(m))
+print(f({ "z": 1 }))
+val k = (s: { String: Int32 }) => match s
+  is { "a": a, "b": b } => a + b + 1
+  else => -1
+print(k({ "a": 1, "b": 2 }))
+print(k({ "a": 1 }))
+"#);
+    assert_eq!(out, vec!["5", "null", "6", "10", "14", "4", "-1"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_sealed_record() {
+    // Issue #82: `{ String: Rec }` with a sealed record value converts the TaggedVal map slot
+    // into the `Rec | Null` raw-pointer layout, both for destructuring and match arms.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Rec = { "name": String, "n": Int32 }
+val rm: { String: Rec } = { "k": { "name": "bob", "n": 3 } }
+val { "k": p, "q": q } = rm
+print(p)
+print(q)
+val n = match p
+  is Rec => p["n"] + 1
+  else => 0
+print(n)
+val h = ({ "k": w }: { String: Rec }) => match w
+  is Rec => w["name"]
+  else => "none"
+print(h(rm))
+print(h({ "x": { "name": "z", "n": 1 } }))
+val g = (s: { String: Rec }) => match s
+  is { "k": a } => a["n"] + 10
+  else => 0
+print(g(rm))
+"#);
+    assert_eq!(out, vec![r#"{"name": "bob", "n": 3}"#, "null", "4", "bob", "none", "13"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_value_constraint_does_not_bind() {
+    // Issue #82 / #73: a value-constrained field `{ "a": 5 }` is a test, not a binding, so it must
+    // not shadow an outer `a`.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+val a = 100
+val sh: { String: Int32 } = { "a": 5 }
+val vv = match sh
+  is { "a": 5 } => a + 1
+  else => -1
+print(vv)
+"#);
+    assert_eq!(out, vec!["101"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_alias_and_nullable() {
+    // PR #93 review: a recursive alias scrutinee and a `{ String: V } | Null` scrutinee/param are
+    // typed `V | Null` by the checker AND lowered through the map read (not a record FieldGet).
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { String: Tree | Int32 }
+val t: Tree = { "a": 5 }
+val { "a": x } = t
+print(x)
+val nm: { String: Int32 } | Null = { "a": 4 }
+val { "a": q } = nm
+print(q)
+val fn = ({ "a": v }: { String: Int32 } | Null) => v ?? -1
+print(fn(nm))
+print(fn(null))
+"#);
+    assert_eq!(out, vec!["5", "4", "4", "-1"]);
+}
+
+#[test]
+fn test_string_map_match_arm_sealed_record_owned() {
+    // PR #93 review: a match-arm binding over `{ String: Rec }` owns its reference, so returning it
+    // or storing it in an array outlives the (temporary) scrutinee. Exercised under strict RC.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Rec = { "name": String, "n": Int32 }
+val ret = (s: { String: Rec }): Rec | Null => match s
+  is { "k": a } => a
+  else => null
+val st = (s: { String: Rec }): Rec[] => match s
+  is { "k": a } => [a, a]
+  else => []
+print(ret({ "k": { "name": "bob", "n": 3 } }))
+print(st({ "k": { "name": "al", "n": 4 } }))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            r#"{"name": "bob", "n": 3}"#,
+            r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
+        ]
+    );
 }

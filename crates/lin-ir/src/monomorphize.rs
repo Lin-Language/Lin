@@ -3249,6 +3249,10 @@ fn subst_pattern(pat: &mut TypedPattern, subs: &HashMap<u32, Type>) {
 }
 
 fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
+    // A Function whose WRITTEN/expected return was a concrete type (not a generic var) keeps that
+    // return after substitution; its body is then re-widened to it below (ADR-096). A generic-var
+    // return is instead re-synced from the body by the `Number` fix further down.
+    let ret_was_generic = matches!(expr, TypedExpr::Function { ret_type: Type::TypeVar(_), .. });
     match expr {
         TypedExpr::IntLit(_, ty, _)
         | TypedExpr::FloatLit(_, ty, _)
@@ -3351,6 +3355,27 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
+    // ADR-096 (contextual integer widening) for GENERIC bodies: at check time an argument like
+    // `x - y` with `x, y: T` had a `TypeVar` type, so it could not be widened to an integer param
+    // (`takesInt64(x - y)`). Now that the operand types are concrete, apply the same rewrite, with
+    // the same exception as the checker: arguments of std/number casts (pinned by the checker with an
+    // identity `Coerce`) are left alone.
+    if let TypedExpr::Call { func, args, result_type, .. } = expr {
+        if let Type::Function { params, .. } = func.ty() {
+            let _ = &result_type;
+            for (a, p) in args.iter_mut().zip(params.iter()) {
+                // An identity `Coerce` (from == to) was pinned by the checker on an argument of a
+                // std/number cast, which must keep the argument's own (narrow) semantics.
+                let pinned = matches!(a, TypedExpr::Coerce { from, to, .. } if from == to);
+                if p.is_integer() && !pinned && a.ty().is_integer() {
+                    let span = a.span();
+                    let taken = std::mem::replace(a, TypedExpr::NullLit(span));
+                    *a = lin_check::Checker::widen_arith_to(taken, p);
+                }
+            }
+        }
+    }
+
     // Same mixed-family fix, one level up: a function whose declared return is a `Number` var
     // (e.g. `(a:Number,b:Number)=>a+b`, `ret_type = TypeVar(9001)`) had `ret_type` frozen to the
     // first family by `subst_type`. After the body is substituted (and its tail arithmetic
@@ -3368,6 +3393,13 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // Re-syncing `ret_type` to the concrete body tail makes the signature honest; the call site's
     // `repoint_call_native` then sees the differing representation and re-coerces (boxes) the scalar
     // back to the Json the surrounding context expects.
+    if let TypedExpr::Function { ret_type, body, .. } = expr {
+        if !ret_was_generic && ret_type.is_integer() && body.ty().is_integer() {
+            let span = body.span();
+            let taken = std::mem::replace(&mut **body, TypedExpr::NullLit(span));
+            **body = lin_check::Checker::widen_arith_to(taken, ret_type);
+        }
+    }
     if let TypedExpr::Function { ret_type, body, .. } = expr {
         let ret_is_json_wildcard = matches!(ret_type, Type::TypeVar(id) if *id == u32::MAX);
         if ret_type.is_numeric() || ret_is_json_wildcard {

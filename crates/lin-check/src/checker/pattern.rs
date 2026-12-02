@@ -290,6 +290,9 @@ impl Checker {
 
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = scrutinee_ty {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
+                    } else if let Some(v) = self.string_map_value_ty(scrutinee_ty) {
+                        // Match arm over `{ String: V }`: the key is guaranteed present (#82).
+                        v
                     } else {
                         self.env.fresh_type_var()
                     };
@@ -325,9 +328,13 @@ impl Checker {
 
                     let value_pattern = if let Some(ref vp) = field.value_pattern {
                         let typed_vp = self.infer_expr(vp)?;
-                        let declared = matches!(scrutinee_ty, Type::Object { fields: f, .. } if f.contains_key(&key));
-                        if declared {
+                        if matches!(scrutinee_ty, Type::Object { fields: f, .. } if f.contains_key(&key)) {
                             self.warn_dead_literal_field(&key, &field_ty, &typed_vp);
+                        } else if let Some(mt) = self.string_map_field_ty(scrutinee_ty) {
+                            // String map: the key may be absent, so `null` can match (`V | Null`).
+                            if !matches!(scrutinee_ty, Type::Object { .. }) {
+                                self.warn_dead_literal_field(&key, &mt, &typed_vp);
+                            }
                         }
                         Some(Box::new(typed_vp))
                     } else {
@@ -502,6 +509,8 @@ impl Checker {
 
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = ty {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
+                    } else if let Some(t) = self.string_map_field_ty(ty) {
+                        t
                     } else if ty.is_any_val() {
                         crate::resolve::any_val_type()
                     } else {
@@ -649,6 +658,41 @@ impl Checker {
 }
 
 impl Checker {
+    /// For a string-keyed map scrutinee `{ String: V }` or `{ String: V } | Null` (aliases peeled via
+    /// `resolve_named_body`), returns `(peeled, V)` where `peeled` is the alias-free scrutinee type
+    /// (the Map, or `Map | Null`). Object patterns over such a scrutinee read entries by key (#82).
+    pub(crate) fn string_map_peeled(&self, ty: &Type) -> Option<(Type, Type)> {
+        let resolved = self.resolve_named_body(ty)?;
+        let (map, nullable) = match &resolved {
+            Type::Union(vs) => {
+                let non_null: Vec<&Type> = vs.iter().filter(|v| **v != Type::Null).collect();
+                if non_null.len() != 1 || non_null.len() == vs.len() {
+                    return None;
+                }
+                (self.resolve_named_body(non_null[0])?, true)
+            }
+            other => (other.clone(), false),
+        };
+        match map {
+            Type::Map { key, value, name } if !key.is_integer() => {
+                let v = (*value).clone();
+                let m = Type::Map { key, value, name };
+                let peeled = if nullable { Type::flatten_union(vec![m, Type::Null]) } else { m };
+                Some((peeled, v))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn string_map_value_ty(&self, ty: &Type) -> Option<Type> {
+        self.string_map_peeled(ty).map(|(_, v)| v)
+    }
+
+    /// Type of a destructured `{ "k": x }` field over a string map: `V | Null` (key may be absent).
+    pub(crate) fn string_map_field_ty(&self, ty: &Type) -> Option<Type> {
+        self.string_map_value_ty(ty).map(|v| Type::flatten_union(vec![v, Type::Null]))
+    }
+
     /// An object pattern that names fields can never match an integer-keyed map `{ Int: V }` (its
     /// keys are not strings), and would otherwise bind untyped Nulls. Reject it (issue #32). Aliases
     /// are peeled via `resolve_named_body` (chains), and `| Null` is ignored: the pattern is rejected

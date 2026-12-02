@@ -292,6 +292,8 @@ impl Checker {
                     }).unwrap_or_default();
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = value_ty {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
+                    } else if let Some(t) = self.string_map_field_ty(value_ty) {
+                        t
                     } else {
                         // KEEP: param type is AnyVal/union/generic — field type is dynamically unknowable;
                         // AnyVal is the correct static type for a field destructured from a dynamic record.
@@ -320,7 +322,7 @@ impl Checker {
                 out.push(TypedStmt::Destructure {
                     obj_slot: value_slot,
                     value: TypedExpr::LocalGet { slot: value_slot, ty: value_ty.clone(), span },
-                    obj_ty: value_ty.clone(),
+                    obj_ty: self.string_map_peeled(value_ty).map(|(p, _)| p).unwrap_or_else(|| value_ty.clone()),
                     fields: typed_fields,
                     rest: rest_slot,
                     span,
@@ -804,8 +806,11 @@ impl Checker {
                 span,
             }
         };
+        let typed_body = match &declared_ret {
+            Some(d) if d.is_integer() => Self::widen_arith_to(typed_body, d),
+            _ => typed_body,
+        };
         let body_ty = typed_body.ty();
-        if let Some(d) = &declared_ret { self.warn_unsigned_sub_widened(&typed_body, d); }
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;
@@ -1195,8 +1200,12 @@ impl Checker {
                 span,
             }
         };
+        let typed_body = match &declared_ret {
+            Some(d) if d.is_integer() => Self::widen_arith_to(typed_body, d),
+            None if expected_ret.is_integer() => Self::widen_arith_to(typed_body, expected_ret),
+            _ => typed_body,
+        };
         let body_ty = typed_body.ty();
-        if let Some(d) = &declared_ret { self.warn_unsigned_sub_widened(&typed_body, d); } else { self.warn_unsigned_sub_widened(&typed_body, expected_ret); }
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;
