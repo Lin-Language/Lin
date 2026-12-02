@@ -47,6 +47,137 @@ impl Checker {
         Ok(())
     }
 
+    /// Contextual integer widening (ADR-096, spec §21). `typed` is being checked against the integer
+    /// `target`. Every integer arithmetic node (`+ - * / %`, incl. the `0 - x` unary-negation form)
+    /// whose result type is narrower than `target` (or unsigned where `target` is signed) is
+    /// recomputed IN `target`: its operands are widened first. The rewrite recurses through nested
+    /// arithmetic (also below a node that already has the target type, e.g. `153 * month + day`
+    /// with `day: Int64`), through block tails, `if` branches and `match` arm bodies, and through a
+    /// `Coerce` the checker already wrapped around a narrow subtree. A narrow target type keeps
+    /// wraparound (`val c: UInt8 = a - b`); a node whose operands do not all widen losslessly into
+    /// `target` is left untouched.
+    pub fn widen_arith_to(typed: TypedExpr, target: &Type) -> TypedExpr {
+        if !target.is_integer() {
+            return typed;
+        }
+        Self::widen_go(typed, target)
+    }
+
+    /// Lossless integer widening `from` -> `to` (same signedness and no narrower, or unsigned into a
+    /// strictly wider signed type).
+    fn int_widens_into(from: &Type, to: &Type) -> bool {
+        let (Some(fw), Some(tw)) = (from.bit_width(), to.bit_width()) else { return false };
+        from.is_integer()
+            && to.is_integer()
+            && if from.is_signed() == to.is_signed() { fw <= tw } else { !from.is_signed() && fw < tw }
+    }
+
+    fn is_arith(t: &TypedExpr) -> bool {
+        matches!(t, TypedExpr::BinaryOp { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod, result_type, .. } if result_type.is_integer())
+    }
+
+    fn coerce_to(t: TypedExpr, target: &Type) -> TypedExpr {
+        let from = t.ty();
+        if &from == target {
+            t
+        } else {
+            TypedExpr::Coerce { span: t.span(), from, to: target.clone(), expr: Box::new(t) }
+        }
+    }
+
+    fn rewrite_operand(t: TypedExpr, target: &Type) -> TypedExpr {
+        match t {
+            TypedExpr::IntLit(v, _, s) => TypedExpr::IntLit(v, target.clone(), s),
+            other => Self::coerce_to(other, target),
+        }
+    }
+
+    fn widen_go(t: TypedExpr, target: &Type) -> TypedExpr {
+        match t {
+            TypedExpr::Block { stmts, expr, span, .. } => {
+                let e = Self::widen_go(*expr, target);
+                TypedExpr::Block { stmts, ty: e.ty(), expr: Box::new(e), span }
+            }
+            TypedExpr::Coerce { expr, from, to, span } => {
+                // A narrow subtree the checker already coerced: compute it in `target` when the
+                // coercion's own target widens losslessly into it, else in the coercion's target
+                // (and drop the now-redundant coercion). Unchanged when nothing was rewritten.
+                if to.is_integer() && from.is_integer() && Self::is_arith(&expr) {
+                    let tgt = if &to == target || Self::int_widens_into(&to, target) { target } else { &to };
+                    let e = Self::widen_go((*expr).clone(), tgt);
+                    if &e.ty() == tgt {
+                        return e;
+                    }
+                }
+                TypedExpr::Coerce { expr, from, to, span }
+            }
+            // `If` / `Match` / arithmetic: build the rewrite from CLONES and only commit it when it
+            // is fully consistent; on fall-through the ORIGINAL node is returned untouched (never
+            // rewritten children under the old `result_type`).
+            TypedExpr::If { cond, then_br, else_br, result_type, span } => {
+                if result_type.is_integer() {
+                    let (tb, eb) = (Self::widen_go((*then_br).clone(), target), Self::widen_go((*else_br).clone(), target));
+                    let ok = |e: &TypedExpr| e.ty().is_integer() && (&e.ty() == target || Self::int_widens_into(&e.ty(), target));
+                    if ok(&tb) && ok(&eb) {
+                        return TypedExpr::If {
+                            cond,
+                            then_br: Box::new(Self::coerce_to(tb, target)),
+                            else_br: Box::new(Self::coerce_to(eb, target)),
+                            result_type: target.clone(),
+                            span,
+                        };
+                    }
+                }
+                TypedExpr::If { cond, then_br, else_br, result_type, span }
+            }
+            TypedExpr::Match { scrutinee, arms, result_type, span } => {
+                if result_type.is_integer() {
+                    let ok = |e: &TypedExpr| e.ty().is_integer() && (&e.ty() == target || Self::int_widens_into(&e.ty(), target));
+                    let widened: Vec<TypedExpr> = arms.iter().map(|a| Self::widen_go(a.body.clone(), target)).collect();
+                    if widened.iter().all(|b| ok(b)) {
+                        let new_arms: Vec<TypedMatchArm> = arms
+                            .iter()
+                            .zip(widened)
+                            .map(|(a, b)| TypedMatchArm {
+                                pattern: a.pattern.clone(),
+                                guard: a.guard.clone(),
+                                body: Self::coerce_to(b, target),
+                                span: a.span,
+                            })
+                            .collect();
+                        return TypedExpr::Match { scrutinee, arms: new_arms, result_type: target.clone(), span };
+                    }
+                }
+                TypedExpr::Match { scrutinee, arms, result_type, span }
+            }
+            TypedExpr::BinaryOp { left, op, right, result_type, span }
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod)
+                    && result_type.is_integer() =>
+            {
+                // Widen the operands first (recursively), then, if every operand now fits the
+                // target, compute the node IN the target. A root whose own type is already the
+                // target (or even wider, from mixed-signedness folding, e.g. `Int32 + UInt8` ->
+                // Int64) still propagates the target down to narrow arithmetic children.
+                let (l, r) = (Self::widen_go((*left).clone(), target), Self::widen_go((*right).clone(), target));
+                let fits = |e: &TypedExpr| {
+                    let ty = e.ty();
+                    ty.is_integer() && (&ty == target || Self::int_widens_into(&ty, target))
+                };
+                if fits(&l) && fits(&r) {
+                    return TypedExpr::BinaryOp {
+                        left: Box::new(Self::rewrite_operand(l, target)),
+                        op,
+                        right: Box::new(Self::rewrite_operand(r, target)),
+                        result_type: target.clone(),
+                        span,
+                    };
+                }
+                TypedExpr::BinaryOp { left, op, right, result_type, span }
+            }
+            other => other,
+        }
+    }
+
     pub(crate) fn infer_binary_op(
         &mut self,
         left: &Expr,

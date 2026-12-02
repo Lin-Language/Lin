@@ -804,8 +804,11 @@ impl Checker {
                 span,
             }
         };
+        let typed_body = match &declared_ret {
+            Some(d) if d.is_integer() => Self::widen_arith_to(typed_body, d),
+            _ => typed_body,
+        };
         let body_ty = typed_body.ty();
-        if let Some(d) = &declared_ret { self.warn_unsigned_sub_widened(&typed_body, d); }
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;
@@ -1195,8 +1198,12 @@ impl Checker {
                 span,
             }
         };
+        let typed_body = match &declared_ret {
+            Some(d) if d.is_integer() => Self::widen_arith_to(typed_body, d),
+            None if expected_ret.is_integer() => Self::widen_arith_to(typed_body, expected_ret),
+            _ => typed_body,
+        };
         let body_ty = typed_body.ty();
-        if let Some(d) = &declared_ret { self.warn_unsigned_sub_widened(&typed_body, d); } else { self.warn_unsigned_sub_widened(&typed_body, expected_ret); }
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;
