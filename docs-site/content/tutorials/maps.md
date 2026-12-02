@@ -18,6 +18,18 @@ You can also write the type inline. An empty map literal needs an annotation, be
 var counts: { String: Int32 } = {}
 ```
 
+As a `reduce` seed, the annotation can live on the accumulator parameter instead — it types the `{}`:
+
+```lin
+import { reduce } from "std/iter"
+
+val freq = ["a", "b", "b"].reduce({}, (acc: { String: Int32 }, w) =>
+  acc[w] = (acc[w] ?? 0) + 1
+  acc
+)
+// {"a": 1, "b": 2}
+```
+
 ## Reading: `m[k]` is `V | Null`
 
 A map read is **safe**: a missing key yields `Null` rather than an error. So a read has type `V | Null`:

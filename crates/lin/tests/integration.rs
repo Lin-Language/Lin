@@ -23714,6 +23714,271 @@ print("unreachable")
     );
 }
 
+// ADR-058 amendment: an empty `{}` seed takes its type from an explicitly-annotated lambda
+// parameter in the same call (`reduce`'s `U` is pinned by `acc: { String: Int32 }`).
+#[test]
+fn test_empty_map_seed_typed_from_callback_annotation() {
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val nums = ["a", "b", "b"]
+val freq = nums.reduce({}, (acc: { String: Int32 }, id) =>
+  acc[id] = (acc[id] ?? 0) + 1
+  acc
+)
+print(freq)
+val freq2 = reduce(nums, {}, (acc: { String: Int32 }, id) =>
+  acc[id] = (acc[id] ?? 0) + 10
+  acc
+)
+print(freq2["b"])
+"#);
+    assert_eq!(output, vec![r#"{"a": 1, "b": 2}"#, "20"]);
+}
+
+// ADR-058 amendment: same for an empty `[]` seed.
+#[test]
+fn test_empty_array_seed_typed_from_callback_annotation() {
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+import { push, length } from "std/array"
+val nums = ["a", "b", "b"]
+val out = nums.reduce([], (acc: String[], x) =>
+  acc.push("${x}!")
+  acc
+)
+print(out)
+val ints = [1, 2, 3].reduce([], (acc: Int64[], x) =>
+  acc.push(x * 2)
+  acc
+)
+print(length(ints))
+print(ints[2])
+"#);
+    assert_eq!(output, vec![r#"["a!", "b!", "b!"]"#, "3", "6"]);
+}
+
+// ADR-058 amendment: an empty `[]` into a receiver-polymorphic generic `T[]` param next to a
+// scalar-annotated callback must bind `T` from the annotation (it used to stay unbound and crash
+// codegen / emit mismatched LLVM calls).
+#[test]
+fn test_empty_array_receiver_typed_from_scalar_callback_annotation() {
+    let output = run(r#"import { print } from "std/io"
+import { map, reduce, filter } from "std/iter"
+import { length } from "std/array"
+val a = map([], (x: Int64) => x * 2)
+print(length(a))
+val b = reduce([], 7, (acc: Int64, x: Int64) => acc + x)
+print(b)
+val c = filter([], (x: Int64) => x > 1)
+print(length(c))
+val d = [].map((x: Float64) => x * 1.5)
+print(length(d))
+"#);
+    assert_eq!(output, vec!["0", "7", "0", "0"]);
+}
+
+// A tuple literal pushed onto a tuple-array accumulator is directed against the determined tuple
+// element type instead of being inferred as a unioned array.
+#[test]
+fn test_push_tuple_literal_onto_tuple_array() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+val acc: [String, Int64][] = []
+acc.push(["x", 5])
+acc.push(["y", 5000000000])
+print(acc)
+print(acc[1][1] + 1)
+"#);
+    assert_eq!(output, vec![r#"[["x", 5], ["y", 5000000000]]"#, "5000000001"]);
+}
+
+// Tuple-literal directing also covers an array-of-tuples param and a union param with such an
+// arm (`b: T[] | Iterator`), once `T` is determined to a tuple by a sibling argument.
+#[test]
+fn test_tuple_array_literal_into_determined_union_param() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+val catU = <T>(a: T[], b: T[] | Iterator): T[] =>
+  b.for(x => a.push(x))
+  a
+val catA = <T>(a: T[], b: T[]): T[] =>
+  b.for(x => a.push(x))
+  a
+val acc: [String, Int64][] = [["a", 1]]
+print(catA(acc, [["y", 5000000000]]))
+print(catU(acc, [["z", 6]]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[["a", 1], ["y", 5000000000]]"#,
+            r#"[["a", 1], ["y", 5000000000], ["z", 6]]"#,
+        ]
+    );
+}
+
+// ADR-058 amendment: the empty literal only ADOPTS the type the call settled on — with a concrete
+// sibling (`u: UInt8`) present the result is the same as with no annotation on the callback.
+#[test]
+fn test_empty_array_arg_with_concrete_sibling() {
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
+  if g(item) then arr.push(item)
+  arr
+val u: UInt8 = 200
+val r = f([], u, (x: Int64) => x > 1)
+print(r)
+print(length(r))
+val s = f([], u, (x: UInt8) => x > 1)
+print(s)
+"#);
+    assert_eq!(output, vec!["[200]", "1", "[200]"]);
+}
+
+// ADR-058 amendment: when the call settles a generic param to a map, an empty `{}` adopts it, so a
+// genuinely incompatible SIBLING is what gets reported — a record (records are never maps,
+// ADR-088) or an `AnyVal` (no implicit `AnyVal → { String: T }` coercion, spec §5.1.1) — rather
+// than a misleading "add a type annotation" at the annotated `{}`.
+#[test]
+fn test_empty_object_arg_reports_real_sibling_mismatch() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = <T>(a: T, b: T, g: (T) => Boolean): Boolean => g(b)
+val rec = { "k": 1 }
+print(f({}, rec, (x: { String: Int32 }) => true))
+"#);
+    assert!(err.contains("Argument 2 has type"), "expected the sibling mismatch, got: {err}");
+    assert!(!err.contains("cannot infer the value type"), "got: {err}");
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = <T>(a: T, b: T, g: (T) => Boolean): Boolean => g(b)
+val j: AnyVal = { "k": 1 }
+print(f({}, j, (x: { String: Int32 }) => true))
+"#);
+    assert!(err.contains("Argument 2 has type AnyVal"), "expected the sibling mismatch, got: {err}");
+    assert!(!err.contains("cannot infer the value type"), "got: {err}");
+}
+
+// ADR-058 amendment: when the resolved param is a union with several array arms, an empty `[]`
+// adopts the arm whose declared form mentions the type parameter (`T[]`, not `String[]`).
+#[test]
+fn test_empty_array_arg_into_multi_array_union_param() {
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+val h = <T>(a: T[] | String[], b: T[], g: (T) => Boolean): Int32 => length(a) + length(b)
+val u: UInt8[] = [1, 2]
+print(h([], u, (x: Int64) => x > 1))
+"#);
+    assert_eq!(output, vec!["2"]);
+}
+
+// An array literal into a union param with BOTH a tuple arm and a plain array arm keeps its
+// bottom-up array typing when that fits; the tuple arm is used only when the bottom-up typing fits
+// no arm (`["x", 5]` into `[String, Int64] | Int64[]`, `[1, 5]` into `[Int64, Int64] | String[]`).
+#[test]
+fn test_array_literal_into_tuple_or_array_union_param() {
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+val f = <T>(a: T, b: [Int32, Int32] | Int32[]): Int32 => length(b)
+print(f(1, [1, 2]))
+print(f(1, [1, 2, 3]))
+val g = <T>(a: T, b: [String, Int64] | Int64[]): T => a
+print(g(1, ["x", 5]))
+val k = <T>(a: T, b: [Int64, Int64] | String[]): T => a
+print(k(2, [1, 5]))
+"#);
+    assert_eq!(output, vec!["2", "3", "1", "2"]);
+}
+
+// ADR-058 amendment: a `[]` typed at a sibling's width (`UInt8`) before the callback rebinds `T`
+// to `Int64` must end up with the callee's `Int64[]` representation (pushing a wide value back
+// in the caller reads it intact).
+#[test]
+fn test_empty_array_arg_width_follows_callback_rebinding() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
+  arr.push(item)
+  arr.push(item)
+  arr
+val u: UInt8 = 200
+val r = f([], u, (x: Int64) => x > 1)
+val big: Int64 = 5000000000
+r.push(big)
+print(r)
+print(r[2])
+"#);
+    assert_eq!(output, vec!["[200, 200, 5000000000]", "5000000000"]);
+}
+
+// ADR-058 amendment: a type parameter resolved to a UNION (`U = { String: Int32 } | Null`) still
+// gives an empty `{}` seed its map arm.
+#[test]
+fn test_empty_object_seed_into_nullable_map_accumulator() {
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val m = ["a", "b"].reduce({}, (acc: { String: Int32 } | Null, w) =>
+  if acc == null then null else
+    acc[w] = 1
+    acc
+)
+print(m)
+"#);
+    assert_eq!(output, vec![r#"{"a": 1, "b": 1}"#]);
+}
+
+// A tuple literal with an unannotated lambda element pushed onto a tuple-array accumulator, and
+// an `Int32`-inferred literal flowing into an `Int64[]` union arm, both read back correctly.
+#[test]
+fn test_tuple_lambda_element_and_wide_union_array_arm() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+type I64s = Int64[]
+val handlers: [String, (Int32) => Int32][] = []
+handlers.push(["click", (e) => e + 1])
+print(handlers[0][1](41))
+val show = (b: Int64[]) => b.for(x => print(x * 1000000000))
+val k = <T>(a: T, b: [Int64, Int64] | Int64[]): Null =>
+  if b is I64s then show(b) else print("tuple")
+k(1, [1, 5])
+"#);
+    assert_eq!(output, vec!["42", "1000000000", "5000000000"]);
+}
+
+// ADR-058 amendment: with no annotation anywhere, the hint does not fire and behaviour is
+// unchanged. An empty `{}` seed keeps its bottom-up empty-record typing — it is NOT a
+// `{ String: Int32 }` map, so a map-style body still fails to check — and an un-annotated `[]`
+// seed keeps being solved from the callback body as before.
+#[test]
+fn test_empty_seed_without_callback_annotation_unchanged() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val freq = ["a"].reduce({}, (acc, id) =>
+  acc[id] = (acc[id] ?? 0) + 1
+  acc
+)
+print(freq)
+"#);
+    assert!(err.contains("Error"), "expected a compile error, got: {err}");
+    assert!(
+        !err.contains("panicked"),
+        "expected a type error, not a compiler crash, got: {err}"
+    );
+    let output = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+import { push } from "std/array"
+val rec = ["a"].reduce({}, (acc, id) => acc)
+print(rec)
+val out = ["a"].reduce([], (acc, x) =>
+  acc.push(x)
+  acc
+)
+print(out)
+"#);
+    assert_eq!(output, vec!["{}", r#"["a"]"#]);
+}
+
 // ---------------------------------------------------------------------------
 // Destructuring lambda parameters (ADR-079) — bare + parenthesized, array + object.
 // ---------------------------------------------------------------------------

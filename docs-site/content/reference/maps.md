@@ -44,9 +44,12 @@ smaller than a string map; `0`, negatives, and large sparse keys all work.
 function / handle key types. A map has exactly one key kind — you cannot mix
 string and integer keys in one map.
 
-> An empty `{}` literal infers its map type from context (an annotated binding or
-> return type). An evidence-free empty `{}` — no annotation, no contextual type,
-> no contents — is a compile error; annotate it, e.g. `var m: { String: Int32 } = {}`.
+> An empty `{}` literal infers its map type from context: an annotated binding or
+> return type, or — in a generic call — an annotated parameter of a callback
+> argument in the same call, e.g. `words.reduce({}, (acc: { String: Int32 }, w) => …)`
+> (the `acc` annotation types the `{}` seed). An evidence-free empty `{}` — no
+> annotation, no contextual type, no contents — is a compile error; annotate it,
+> e.g. `var m: { String: Int32 } = {}`.
 
 ## Reading a map: `m[k] : V | Null`
 

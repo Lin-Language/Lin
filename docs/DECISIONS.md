@@ -1933,6 +1933,35 @@ their `(AnyVal, …)` signatures for now.
 pre-existing escaping-object bug, and NOT `{ String: T }`, which switches to the hashed `LinMap`
 backing and changes `toString`/`keys` behavior.
 
+**Amendment — an empty literal adopts its generic param's resolved type (e.g. from an annotated
+callback parameter).** `nums.reduce({}, (acc: { String: Int32 }, id) => …)` previously failed: the
+`{}` was inferred bottom-up as an empty record and bound `reduce`'s `U` to it, so the
+`{ String: Int32 }` the callback then established for `U` no longer matched the seed. The rule is
+deliberately a *last resort* (`retype_degenerate_empty_literal_args` in `checker/call.rs`): after
+ALL other inference for the call — sibling arguments, int-literal defaults, the expected-result
+seed (ADR-085), and every callback argument — an empty `{}` / `[]` argument of a GENERIC parameter
+whose type disagrees with the settled one (a `[]` whose element type differs — its degenerate
+`Array(Never)`, or a width an earlier pass gave it before a callback rebound the type parameter; a
+`{}` whose empty-record typing does not fit the param) is re-checked against the parameter's now fully-resolved type. It never retargets or
+overrides a binding; it only adopts the type the call already settled on. The target is that type
+when it has the literal's shape (`{ K: V }` map for `{}`, array for `[]`), or the single such arm
+of a union (the declared union's arms, and a type parameter's resolved union's arms, e.g.
+`U = { String: Int32 } | Null`) — when several arms match, the unique arm whose declared form mentions a type
+parameter (`a: T[] | String[]` → the `T[]` arm). No unique fully-determined target → the literal is
+left as is and the usual diagnostics apply. Consequences: a genuinely incompatible sibling (a
+record, or an `AnyVal`, flowing into a param the callback made a map) is now reported as the
+sibling's mismatch rather than as "add a type annotation" at the `{}`; and a suffixless integer
+literal's `Int32` default still binds `T` before the callback is checked (`f([], 5, (x: Int64) =>
+…)` remains an error — annotate the literal, e.g. `5i64`). Side effect: an `[]` seed whose
+accumulator is a flat scalar array (`reduce([], (acc: Int64[], x) => …)`, `map([], (x: Int64) =>
+…)`) previously type-checked with an `Array(Never)` seed whose representation disagreed with the
+flat `Int64[]` the callee uses (wrong element reads / codegen panics); it is now typed `Int64[]`.
+
+This replaced an earlier design that harvested lambda-annotation bindings into a separate hint map
+and directed the literal *before* sibling inference; that required an accumulating set of special
+cases (sibling precedence, union-arm retargeting, conflicting annotations, solved-var pollution) and
+was dropped in favour of the single "adopt the settled type" rule above.
+
 ## ADR-059: Generic `push`/`append`/`prepend` (`<T>(arr: T[], item: T)`) — Phase 2 delivered
 
 **Status**: Accepted. (Delivers Phase 2 deferred by ADR-058; depends on ADR-058's empty-literal
