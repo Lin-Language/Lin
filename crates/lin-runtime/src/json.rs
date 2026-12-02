@@ -406,6 +406,8 @@ pub unsafe fn tagged_to_json(tv: *const u8) -> serde_json::Value {
         TAG_INT64 => serde_json::json!(payload as i64),
         crate::tagged::TAG_UINT64 => serde_json::json!(payload),
         TAG_FLOAT64 => serde_json::json!(f64::from_bits(payload)),
+        // Float32 (boxed scalar or flat-array element): shortest f32 round-trip decimal, never null.
+        crate::tagged::TAG_FLOAT32 => serde_json::json!(crate::string::f32_display_f64(f32::from_bits(payload as u32))),
         TAG_STR => {
             let s = payload as *const LinString;
             let slice = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);

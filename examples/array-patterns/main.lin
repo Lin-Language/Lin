@@ -1,0 +1,19 @@
+import { print } from "std/io"
+
+// Literal elements are value constraints; type names are per-element `is T` tests.
+val describe = (x: AnyVal): String =>
+  match x
+    is [1, y] => "starts with one, then ${y}"
+    is [Int32, String] => "an Int32 then a String"
+    is [-1, ...rest] => "minus one then ${rest}"
+    else => "something else"
+
+print(describe([1, 5]))
+print(describe([2, "a"]))
+print(describe([-1, 2, 3]))
+print(describe([2, 5]))
+
+// The same patterns work in expression form.
+val pair: AnyVal = [1, 2]
+print(pair is [1, y])
+print(pair has [1, ...r])

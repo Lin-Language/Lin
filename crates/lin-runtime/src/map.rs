@@ -976,6 +976,40 @@ unsafe fn note_value_tag(map: *mut LinMap, vtag: u8) {
     let _ = &VK_SLOT_BYTES_HOMO;
 }
 
+/// Re-tag a HOMOGENEOUS float map between Float32 and Float64 in place so its `value_kind` equals
+/// `want` (the statically-typed element tag). Data decoded from JSON (`fromJson` is zero-copy) holds
+/// TAG_FLOAT64 payloads even when the static type is `{ String: Float32 }`; the get-set-fusion
+/// codegen reads/writes the raw 8-byte slot payload under the STATIC tag, so the payload encoding
+/// must match it (f32 bits in the low 32 vs f64 bits). The slot width is 8 bytes either way, so the
+/// layout is unchanged — only payloads are converted (f64 -> f32 rounds, as the Float32 type
+/// demands; f32 -> f64 is exact). No-op for any other `value_kind`.
+unsafe fn normalize_float_kind(map: *mut LinMap, want: u8) {
+    use crate::tagged::{TAG_FLOAT32, TAG_FLOAT64};
+    let vk = (*map).value_kind;
+    if (want != TAG_FLOAT32 && want != TAG_FLOAT64)
+        || (vk != TAG_FLOAT32 as u32 && vk != TAG_FLOAT64 as u32)
+        || vk == want as u32
+    {
+        return;
+    }
+    if !(*map).ctrl.is_null() {
+        let stride = slot_stride(vk);
+        let ctrl = (*map).ctrl;
+        for i in 0..(*map).cap as usize {
+            if *ctrl.add(i) == CTRL_EMPTY {
+                continue;
+            }
+            let p = slot_at((*map).slots, i, stride).add(SLOT_VAL_OFF) as *mut u64;
+            *p = if want == TAG_FLOAT32 {
+                (f64::from_bits(*p) as f32).to_bits() as u64
+            } else {
+                (f32::from_bits(*p as u32) as f64).to_bits()
+            };
+        }
+    }
+    (*map).value_kind = want as u32;
+}
+
 /// Ensure `ctrl` + `slots` are allocated and have room for one more entry.
 #[inline]
 unsafe fn ensure_capacity(map: *mut LinMap) {
@@ -1351,6 +1385,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
         *is_new_out = 0;
         return std::ptr::null_mut();
     }
+    normalize_float_kind(map, value_tag);
     note_value_tag(map, value_tag);
     ensure_capacity(map);
     let bytes = std::slice::from_raw_parts(key_ptr, key_len as usize);
@@ -2460,6 +2495,39 @@ mod tests {
                 lin_map_release(*inner);
             }
             lin_map_release(outer);
+        }
+    }
+
+    /// Get-set fusion reads/writes the raw slot payload under the STATIC element tag. A map
+    /// decoded from JSON (zero-copy) holds TAG_FLOAT64 payloads even when the static type is
+    /// `{ String: Float32 }`; the upsert must re-tag the map to TAG_FLOAT32 (f32 bits) instead of
+    /// converting it to MIXED (24-byte slots) while codegen still writes 8 bytes at slot+8.
+    #[test]
+    fn upsert_slot_bytes_normalizes_float64_map_to_float32() {
+        use crate::tagged::{TAG_FLOAT32, TAG_FLOAT64};
+        unsafe {
+            let m = lin_map_alloc(4, KEY_KIND_STRING);
+            let k = str_key("a");
+            let v = TaggedVal { tag: TAG_FLOAT64, _pad: [0; 7], payload: 1.5f64.to_bits() };
+            lin_map_set(m, k, &v);
+            assert_eq!((*m).value_kind, TAG_FLOAT64 as u32);
+            let mut is_new = 0u8;
+            let slot = lin_map_upsert_slot_bytes(m, b"a".as_ptr(), 1, TAG_FLOAT32, &mut is_new);
+            assert_eq!(is_new, 0);
+            assert_eq!((*m).value_kind, TAG_FLOAT32 as u32, "must stay homogeneous, not MIXED");
+            let payload = *(slot.add(SLOT_VAL_OFF) as *const u64);
+            assert_eq!(f32::from_bits(payload as u32), 1.5f32, "payload must be re-encoded as f32 bits");
+            // The fused write (8 bytes at slot+8) then lands in a correctly-sized slot.
+            *(slot.add(SLOT_VAL_OFF) as *mut u64) = 2.5f32.to_bits() as u64;
+            let got = lin_map_get_bytes(m, b"a".as_ptr(), 1);
+            assert_eq!((*got).tag, TAG_FLOAT32);
+            assert_eq!(f32::from_bits((*got).payload as u32), 2.5f32);
+            // And the reverse: a Float32 map upserted under Float64 widens exactly.
+            let _ = lin_map_upsert_slot_bytes(m, b"a".as_ptr(), 1, TAG_FLOAT64, &mut is_new);
+            assert_eq!((*m).value_kind, TAG_FLOAT64 as u32);
+            let got = lin_map_get_bytes(m, b"a".as_ptr(), 1);
+            assert_eq!(f64::from_bits((*got).payload), 2.5f64);
+            lin_map_release(m);
         }
     }
 }

@@ -310,7 +310,9 @@ export val fromUtf8 = (bytes: UInt8[]): String | Error =>
 
 // Render any JSON value as its string representation.
 // @param x  the value to stringify.
-// @returns the string form of `x`.
+// @returns the string form of `x`. Floats use the shortest round-trip decimal at their own
+//   precision (a `Float32` `0.1` shows `0.1`) and whole floats keep `.0` (`1.0`), also when nested
+//   in objects, maps and arrays.
 // @example toString(42)        // "42"
 // @example toString(true)      // "true"
 // @example toString([1, 2])    // "[1, 2]"

@@ -185,7 +185,33 @@ pub(crate) struct NarrowTest {
 }
 
 impl Checker {
+    /// Whether `expr`'s own tail-position status is inherited by (some of) its subexpressions.
+    /// Only calls (which decide for themselves and clear it for their arguments), `if`/`match`
+    /// arms, blocks and a parenthesised single expression qualify. EVERY other form (arrays,
+    /// spreads, interpolation, objects, index, operators, `is`/`has`, ...) wraps its children in
+    /// a construction that a tail-call jump would discard, so children are never in tail
+    /// position there. Clearing by default (rather than per-form) keeps new forms safe (#101).
+    fn inherits_tail_position(expr: &Expr) -> bool {
+        match expr {
+            Expr::Call { .. } | Expr::DotCall { .. } | Expr::If { .. } | Expr::Match { .. }
+            | Expr::Coalesce { .. }
+            | Expr::Block(..) | Expr::Function { .. } => true,
+            Expr::TupleArgs(exprs, _) => exprs.len() == 1,
+            _ => false,
+        }
+    }
+
     pub(crate) fn check_expr(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        if self.in_tail_position && !Self::inherits_tail_position(expr) {
+            self.in_tail_position = false;
+            let r = self.check_expr_node(expr, expected);
+            self.in_tail_position = true;
+            return r;
+        }
+        self.check_expr_node(expr, expected)
+    }
+
+    fn check_expr_node(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         // For function expressions with a known expected function type, use the expected
         // param types to guide inference (bidirectional type checking).
         if let (Expr::Function { type_params, params, return_type, body, span, full_span: _ }, Type::Function { params: expected_params, ret: expected_ret, .. }) = (expr, expected) {
@@ -274,7 +300,23 @@ impl Checker {
                         let te = self.infer_expr(e)?;
                         let spread_ty = te.ty();
                         match &spread_ty {
-                            Type::Array(_) => {}
+                            Type::Array(spread_elem) => {
+                                // The spread's elements are copied without conversion, so they must
+                                // already be the expected element type: a different-but-compatible
+                                // numeric width would be reinterpreted, an incompatible type is wrong.
+                                let differing_numeric = spread_elem.is_numeric()
+                                    && expected_elem.is_numeric()
+                                    && spread_elem != expected_elem;
+                                if differing_numeric || !self.types_compatible(spread_elem, expected_elem) {
+                                    return Err(Diagnostic::error(
+                                        e.span(),
+                                        format!(
+                                            "spread of `{}` cannot be used in an array literal of `{}` elements (spread elements are copied without conversion)",
+                                            spread_ty, expected_elem
+                                        ),
+                                    ));
+                                }
+                            }
                             _ => return Err(Diagnostic::error(
                                 e.span(),
                                 format!("spread element must be an array, but got `{}`", spread_ty),
@@ -415,6 +457,7 @@ impl Checker {
                 if vs.iter().any(|v| matches!(v, Type::Null))
                     && vs.iter().any(|v| matches!(v, Type::Map { .. })));
             if expected_pushes_into_branches(expected)
+                && array_branches_pushable(expected, expr)
                 && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target)
             {
                 let in_tail = self.in_tail_position;
@@ -481,7 +524,7 @@ impl Checker {
         // arm declared `: R` was inferred independently, unioned into `Json | {concrete}`, and
         // that union rejected against `R`). Each arm is now checked against `R` directly.
         if let Expr::Match { scrutinee, arms, span, .. } = expr {
-            if expected_pushes_into_branches(expected) {
+            if expected_pushes_into_branches(expected) && array_branches_pushable(expected, expr) {
                 return self.check_match(scrutinee, arms, expected, *span);
             }
         }
@@ -522,7 +565,7 @@ impl Checker {
             let block_tail = self.in_tail_position;
             self.in_tail_position = false;
             for stmt in stmts {
-                typed_stmts.push(self.check_stmt(stmt)?);
+                self.check_stmt_into(stmt, &mut typed_stmts)?;
             }
             self.in_tail_position = block_tail;
             let typed_final = self.check_expr(final_expr, expected)?;
@@ -679,6 +722,16 @@ impl Checker {
     }
 
     fn infer_expr_node(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
+        if self.in_tail_position && !Self::inherits_tail_position(expr) {
+            self.in_tail_position = false;
+            let r = self.infer_expr_dispatch(expr);
+            self.in_tail_position = true;
+            return r;
+        }
+        self.infer_expr_dispatch(expr)
+    }
+
+    fn infer_expr_dispatch(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
         match expr {
             // Integer literal with no surrounding context. An explicit suffix pins the type
             // (spec §2.6). Otherwise the literal defaults to Int32 (spec §21) when it fits,
@@ -1166,6 +1219,14 @@ impl Checker {
             let mut out: Vec<Type> = vs.clone();
             out.push(Type::Null);
             return Type::flatten_union(out);
+        }
+        // Any other concrete, non-record body (a recursive MAP alias `type Tree = { String: Tree }`,
+        // an array alias, ...): spell it out too. Left as `Named | Null`, `is_named_nullable_union`
+        // misclassifies it as a raw nullable sealed pointer and the read is boxed as a record.
+        if !matches!(body, Type::Named(_) | Type::Object { .. }) {
+            return Type::Union(
+                members.iter().map(|m| if matches!(m, Type::Null) { Type::Null } else { body.clone() }).collect(),
+            );
         }
         ty
     }
@@ -1847,7 +1908,13 @@ impl Checker {
     /// proven if/else + `!= null` lowering, ownership, and RC-reconciliation paths verbatim
     /// instead of hand-rolling union-temp RC (the #1 source of leaks/UAF here).
     pub(crate) fn infer_coalesce(&mut self, left: &Expr, right: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
-        let typed_left = self.infer_expr(left)?;
+        // `a ?? b` desugars to `if tmp != null then tmp else b`: `b` inherits tail position, `a`
+        // never does.
+        let outer_tail = self.in_tail_position;
+        self.in_tail_position = false;
+        let typed_left = self.infer_expr(left);
+        self.in_tail_position = outer_tail;
+        let typed_left = typed_left?;
         let left_ty = typed_left.ty();
 
         // The left type must be able to be Null. `Json` is dynamically nullable; a bare `Null` is
@@ -2059,7 +2126,11 @@ impl Checker {
         expected: &Type,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
-        let typed_scrutinee = self.infer_expr(scrutinee)?;
+        let outer_tail = self.in_tail_position;
+        self.in_tail_position = false;
+        let typed_scrutinee = self.infer_expr(scrutinee);
+        self.in_tail_position = outer_tail;
+        let typed_scrutinee = typed_scrutinee?;
         let scrutinee_ty = typed_scrutinee.ty();
         let scrutinee_name = if let Expr::Ident(name, _) = scrutinee {
             Some(name.as_str())
@@ -2103,7 +2174,11 @@ impl Checker {
     }
 
     pub(crate) fn infer_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Result<TypedExpr, Diagnostic> {
-        let typed_scrutinee = self.infer_expr(scrutinee)?;
+        let outer_tail = self.in_tail_position;
+        self.in_tail_position = false;
+        let typed_scrutinee = self.infer_expr(scrutinee);
+        self.in_tail_position = outer_tail;
+        let typed_scrutinee = typed_scrutinee?;
         let scrutinee_ty = typed_scrutinee.ty();
         // Extract the scrutinee variable name for narrowing, if it's a simple identifier.
         let scrutinee_name = if let Expr::Ident(name, _) = scrutinee {
@@ -2163,8 +2238,8 @@ impl Checker {
         let block_tail = self.in_tail_position;
         self.in_tail_position = false;
         for stmt in stmts {
-            match self.check_stmt(stmt) {
-                Ok(ts) => typed_stmts.push(ts),
+            match self.check_stmt_into(stmt, &mut typed_stmts) {
+                Ok(()) => {}
                 Err(diag) => { self.env.pop_scope(); self.index_narrowings.truncate(index_narrow_base); return Err(diag); }
             }
         }
@@ -2531,6 +2606,11 @@ impl Checker {
                         _ => None,
                     })
                     .collect();
+                // A non-string-literal key (mixed-key literal) is not directed: fall back to the
+                // undirected path rather than raising the record-key error from the directed one.
+                if fields.iter().any(|f| matches!(f, ObjectField::Pair(k, _) if !matches!(k, Expr::StringLit(..)))) {
+                    return Ok(None);
+                }
                 let omits_required = expected_fields.iter().any(|(k, ft)| {
                     !present.contains(k.as_str())
                         && !crate::compat::is_compatible(&Type::Null, ft)
@@ -3199,11 +3279,41 @@ impl Checker {
 /// bidirectional checking: a structured object, a named (alias) type, a union, or anything that
 /// mentions a `StrLit` singleton (ADR-034). Plain scalars / arrays / iterators / `Json` keep the
 /// old inference-then-unify path (pushing into them buys nothing and risks behaviour changes).
+/// An `Array` pushes when its element type would (sized scalar, record, map, nested array...), so
+/// array literals adopt the element type; `if`/`match` additionally require literal-only branch
+/// tails for an array target (`array_branches_pushable`).
 pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
     match ty {
-        Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) => true,
+        Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) | Type::Map { .. } => true,
+        // An array pushes only when its element type would (sized scalar, record, map, nested
+        // array, ...), so literals in it adopt the element type; `Int32[]` / `Json[]` keep the
+        // old infer-then-check path (no behaviour change without a non-default expected element).
+        Type::Array(elem) => expected_pushes_into_branches(elem),
         _ => expected_pushes_scalar_width(ty) || type_mentions_strlit(ty),
     }
+}
+
+/// For an expected `Array` type, pushing it into `if`/`match` branches is only sound when every
+/// branch tail is an array LITERAL (which adopts the element type). A branch that is an existing
+/// array value keeps its own width (`Int32[]`), and merging it with a literal branch pushed to
+/// `Int64[]` would form a union of array widths; those keep the infer-then-unify path, whose
+/// result is converted at the binding/return boundary exactly like a plain `val v: Int64[] = xs`.
+/// Non-array expected types are unaffected.
+fn array_branches_pushable(expected: &Type, expr: &lin_parse::ast::Expr) -> bool {
+    use lin_parse::ast::Expr;
+    if !matches!(expected, Type::Array(_)) {
+        return true;
+    }
+    fn lit_tail(e: &Expr) -> bool {
+        match e {
+            Expr::Array(..) => true,
+            Expr::If { then_branch, else_branch, .. } => lit_tail(then_branch) && lit_tail(else_branch),
+            Expr::Match { arms, .. } => arms.iter().all(|a| lit_tail(&a.body)),
+            Expr::Block(_, tail, _, _) => lit_tail(tail),
+            _ => false,
+        }
+    }
+    lit_tail(expr)
 }
 
 /// Return the final (tail) expression of a `Block`, or `None` if the expression is not a block.
@@ -3290,6 +3400,9 @@ pub(crate) fn type_is_streamish(ty: &Type) -> bool {
 pub(crate) fn expected_field_needs_directing(ty: &Type) -> bool {
     match ty {
         Type::StrLit(_) | Type::Map { .. } => true,
+        // A non-default sized scalar field: direct the literal so a suffixless numeric literal
+        // adopts the field width (`{ "k": -1 }` against `{ "k": Int8 }`).
+        t if expected_pushes_scalar_width(t) => true,
         Type::Object { sealed: true, .. } => true,
         Type::Object { fields, sealed: false, .. } => fields.values().any(expected_field_needs_directing),
         Type::Array(elem) | Type::Iterator(elem) | Type::Shared(elem) | Type::Stream(elem) => {
@@ -3537,9 +3650,10 @@ impl Checker {
                 return Err(Diagnostic::error(
                     *s,
                     format!(
-                        "this spread's values have type `{t}`, but the map's value type is `{value_ty}` — \
-                         spread values are copied without conversion, so they must already be `{value_ty}` \
-                         (convert the other values, or the source, to one type)"
+                        "this spread's values have type `{t}`, but this literal's map value type is `{value_ty}` \
+                         (inferred from its entries) — spread values are copied without conversion, so they \
+                         must already be `{value_ty}`. Give the literal a map type so its entries are checked \
+                         against it, e.g. `val x: {{ {key_ty}: {t} }} = …`"
                     ),
                 ));
             }

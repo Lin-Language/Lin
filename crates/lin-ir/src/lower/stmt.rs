@@ -209,6 +209,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                     };
                     let dst = lower_expr(&idx, builder, ctx);
                     builder.slots.insert(*binding_slot, dst);
+                    publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
                     continue;
                 }
                 let _key_temp = builder.const_temp(Const::Str(field_name.clone()));
@@ -221,6 +222,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                     result_ty: field_ty.clone(),
                 });
                 builder.slots.insert(*binding_slot, dst);
+                publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
             }
             // `...rest` binds a new object with all fields except the destructured ones.
             if let Some(rest_slot) = rest {
@@ -234,6 +236,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                 });
                 builder.register_owned(dst, rest_ty);
                 builder.slots.insert(*rest_slot, dst);
+                publish_destructured_global(*rest_slot, dst, &Type::TypeVar(u32::MAX), builder, ctx);
             }
         }
         TypedStmt::ArrayDestructure {
@@ -247,6 +250,21 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
             let arr_obj_ty = value.ty();
             let arr_temp = lower_expr(value, builder, ctx);
             builder.slots.insert(*arr_slot, arr_temp);
+            // A boxed (AnyVal / union) source has no static array layout: dispatch on its runtime
+            // tag. A non-array is a clean runtime error, never a bad-layout read (#118).
+            let boxed_src = is_union_ty(&arr_obj_ty);
+            if boxed_src {
+                let is_arr = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::ArrayLenCheck { dst: is_arr, val: arr_temp, n: 0, at_least: true });
+                let ok_block = builder.alloc_block("destr_arr_ok");
+                let bad_block = builder.alloc_block("destr_arr_bad");
+                builder.terminate(Terminator::CondJump { cond: is_arr, then_block: ok_block, else_block: bad_block });
+                builder.switch_to(bad_block);
+                let msg = builder.const_temp(Const::Str("cannot destructure a non-array value as an array".to_string()));
+                builder.emit(Instruction::Panic { msg });
+                builder.terminate(Terminator::Unreachable);
+                builder.switch_to(ok_block);
+            }
             for (index, binding_slot, field_ty) in elements {
                 let idx_temp = builder.const_temp(Const::Int(*index as i64, Type::Int64));
                 let dst = builder.alloc_temp(field_ty.clone());
@@ -261,23 +279,40 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                 proven_inbounds: false,
                 });
                 builder.slots.insert(*binding_slot, dst);
+                publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
             }
             if let Some((rest_slot, rest_ty)) = rest {
-                // rest = arr[elements.len() .. length(arr)] via lin_array_slice_tagged.
+                // rest = arr[elements.len() .. length(arr)] via lin_array_slice_as (layout from rest_ty).
                 let start = builder.const_temp(Const::Int(elements.len() as i64, Type::Int64));
+                // Unbox a boxed source to a raw array for length + slicing.
+                let arr_temp = if boxed_src {
+                    let raw_ty = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
+                    let raw = builder.alloc_temp(raw_ty.clone());
+                    builder.emit(Instruction::Coerce {
+                        dst: raw, src: arr_temp, from_ty: arr_obj_ty.clone(), to_ty: raw_ty,
+                    });
+                    raw
+                } else {
+                    arr_temp
+                };
                 let len = builder.alloc_temp(Type::Int64);
                 builder.emit(Instruction::CallIntrinsic {
                     dst: len, intrinsic: Intrinsic::Length, args: vec![arr_temp], ret_ty: Type::Int64,
                 });
                 let dst = builder.alloc_temp(rest_ty.clone());
+                // The rest array's static type decides its physical layout (flat-scalar elements
+                // MUST be flat: consumers such as interpolation read by static type).
+                // `lin_array_slice_as` checks the source's REAL layout and converts if needed.
+                let tag = builder.const_temp(Const::Int(rest_elem_tag(rest_ty) as i64, Type::UInt8));
                 builder.emit(Instruction::Call {
                     dst,
-                    callee: CallTarget::Named("lin_array_slice_tagged".to_string()),
-                    args: vec![arr_temp, start, len],
+                    callee: CallTarget::Named("lin_array_slice_as".to_string()),
+                    args: vec![arr_temp, start, len, tag],
                     ret_ty: rest_ty.clone(),
                 });
                 builder.register_owned(dst, rest_ty.clone());
                 builder.slots.insert(*rest_slot, dst);
+                publish_destructured_global(*rest_slot, dst, rest_ty, builder, ctx);
             }
             let _ = elem_ty;
         }
@@ -287,7 +322,40 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
     }
 }
 
+/// A top-level destructured binding is an immutable module global (like a top-level `val`), so
+/// closures and functions can read it. No-op for local destructures (slot not in the global map).
+/// In an imported module the global is initialised lazily and the init function releases its
+/// scope temps, so the global must own its own +1 reference (as a top-level `var` does).
+fn publish_destructured_global(slot: usize, t: Temp, ty: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
+    if ctx.global_val_slots.contains_key(&slot) {
+        let gv = if ctx.lazy_global_init { own_for_store(t, ty, builder) } else { t };
+        builder.emit(Instruction::GlobalValSet { slot, value: gv, ty: ty.clone(), immutable: !ctx.lazy_global_init });
+    }
+}
+
 // -------------------------------------------------------------------------
 // Expression lowering
 // -------------------------------------------------------------------------
 
+
+/// Runtime `elem_tag` the `...rest` array must have for static type `ty`: the flat-scalar tag
+/// for a flat-scalar element type, else 0xFF (tagged).
+pub(crate) fn rest_elem_tag(ty: &Type) -> u8 {
+    use lin_common::tags::*;
+    match ty {
+        Type::Array(e) => match &**e {
+            Type::Int8 => TAG_INT8,
+            Type::UInt8 => TAG_UINT8,
+            Type::Int16 => TAG_INT16,
+            Type::UInt16 => TAG_UINT16,
+            Type::Int32 => TAG_INT32,
+            Type::UInt32 => TAG_UINT32,
+            Type::Int64 => TAG_INT64,
+            Type::UInt64 => TAG_UINT64,
+            Type::Float32 => TAG_FLOAT32,
+            Type::Float64 => TAG_FLOAT64,
+            _ => 0xFF,
+        },
+        _ => 0xFF,
+    }
+}

@@ -732,6 +732,24 @@ impl std::fmt::Write for StackBuf {
     }
 }
 
+/// Float32 DISPLAY rule: a Float32 shows as the shortest decimal that round-trips at f32
+/// precision (`0.1`, not the f64 widening `0.10000000149011612`). Used ONLY by display /
+/// serialisation (the returned f64 is the shortest decimal re-parsed, never a stored value):
+/// boxed Float32 scalars are exact (TAG_FLOAT32, f32 bits), so arithmetic/eq/cmp are unaffected.
+pub fn f32_display_f64(f: f32) -> f64 {
+    if !f.is_finite() { return f as f64; }
+    use std::fmt::Write as _;
+    let mut buf = StackBuf::new();
+    let _ = write!(buf, "{:e}", f);
+    std::str::from_utf8(buf.as_bytes()).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(f as f64)
+}
+
+/// `toString` of a statically-typed Float32: shortest f32 round-trip decimal, `.0` kept.
+#[no_mangle]
+pub extern "C" fn lin_float32_to_string(f: f32) -> *mut LinString {
+    lin_float_to_string(f32_display_f64(f))
+}
+
 #[no_mangle]
 pub extern "C" fn lin_float_to_string(f: f64) -> *mut LinString {
     use std::fmt::Write as _;
@@ -1049,12 +1067,11 @@ pub unsafe fn tagged_to_json_string(tagged: *const TaggedVal) -> String {
     out
 }
 
-/// Display float formatting for a scalar (TAG_FLOAT32/64) box: plain `{}`, no `.1` handling.
-/// (Kept distinct from the flat-array float path, which DOES apply `.1` — preserving the
-/// pre-existing behavioural split between the two.)
+/// Display float formatting for a scalar (TAG_FLOAT32/64) box. Same rule as the flat-array
+/// path (`push_display_float_dot1`): whole floats keep `.0` everywhere (issue #111).
+/// A Float32 must be passed through `f32_display_f64` first so it shows at f32 precision.
 fn push_display_float_plain(out: &mut String, f: f64) {
-    use std::fmt::Write as _;
-    let _ = write!(out, "{}", f);
+    push_display_float_dot1(out, f);
 }
 
 /// Display float formatting for a flat scalar-array element: integral magnitudes < 1e15 render
@@ -1082,7 +1099,7 @@ unsafe fn push_display_value(out: &mut String, tagged: *const TaggedVal) {
     if tag == TAG_INT64 { let _ = write!(out, "{}", payload as i64); return; }
     if tag == crate::tagged::TAG_UINT64 { let _ = write!(out, "{}", payload); return; }
     if tag == TAG_FLOAT32 {
-        push_display_float_plain(out, f32::from_bits(payload as u32) as f64);
+        push_display_float_plain(out, f32_display_f64(f32::from_bits(payload as u32)));
         return;
     }
     if tag == TAG_FLOAT64 {
@@ -1155,7 +1172,7 @@ unsafe fn push_display_array(out: &mut String, arr: *const crate::array::LinArra
             }
             TAG_INT32 => { let _ = write!(out, "{}", *((*arr).data as *const i32).add(i)); }
             TAG_INT64 => { let _ = write!(out, "{}", *((*arr).data as *const i64).add(i)); }
-            TAG_FLOAT32 => push_display_float_dot1(out, *((*arr).data as *const f32).add(i) as f64),
+            TAG_FLOAT32 => push_display_float_dot1(out, f32_display_f64(*((*arr).data as *const f32).add(i))),
             TAG_FLOAT64 => push_display_float_dot1(out, *((*arr).data as *const f64).add(i)),
             TAG_BOOL => out.push_str(if *((*arr).data as *const u8).add(i) != 0 { "true" } else { "false" }),
             TAG_UINT8 => { let _ = write!(out, "{}", *((*arr).data as *const u8).add(i)); }
@@ -1267,7 +1284,8 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
         TAG_INT32 => format!("i:{}", payload as i32),
         TAG_INT64 => format!("I:{}", payload as i64),
         TAG_UINT64 => format!("U:{}", payload),
-        TAG_FLOAT32 => format!("f:{}", f32::from_bits(payload as u32)),
+        // Width-independent: an exact Float32 widens losslessly, so equal values share a key.
+        TAG_FLOAT32 => format!("F:{}", f32::from_bits(payload as u32) as f64),
         TAG_FLOAT64 => format!("F:{}", f64::from_bits(payload)),
         TAG_STR => {
             let s = payload as *const LinString;
@@ -1291,7 +1309,7 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
                     }
                     TAG_INT32 => format!("i:{}", *((*arr).data as *const i32).add(i)),
                     TAG_INT64 => format!("I:{}", *((*arr).data as *const i64).add(i)),
-                    TAG_FLOAT32 => format!("f:{}", *((*arr).data as *const f32).add(i)),
+                    TAG_FLOAT32 => format!("F:{}", *((*arr).data as *const f32).add(i) as f64),
                     TAG_FLOAT64 => format!("F:{}", *((*arr).data as *const f64).add(i)),
                     TAG_BOOL => format!("b:{}", if *((*arr).data as *const u8).add(i) != 0 { "true" } else { "false" }),
                     TAG_UINT8 => format!("i:{}", *((*arr).data as *const u8).add(i)),
@@ -1447,7 +1465,7 @@ pub unsafe extern "C" fn lin_tagged_to_string(tagged: *const TaggedVal) -> *mut 
         lin_uint_to_string(payload)
     } else if tag == TAG_FLOAT32 {
         let f = f32::from_bits(payload as u32);
-        lin_float_to_string(f as f64)
+        lin_float_to_string(f32_display_f64(f))
     } else if tag == TAG_FLOAT64 {
         let f = f64::from_bits(payload);
         lin_float_to_string(f)
@@ -1516,7 +1534,7 @@ unsafe fn push_json_value(out: &mut String, tagged: *const TaggedVal) {
         TAG_INT32 => out.push_str(&(payload as i32).to_string()),
         TAG_INT64 => out.push_str(&(payload as i64).to_string()),
         TAG_UINT64 => out.push_str(&payload.to_string()),
-        TAG_FLOAT32 => push_json_float(out, f32::from_bits(payload as u32) as f64),
+        TAG_FLOAT32 => push_json_float(out, f32_display_f64(f32::from_bits(payload as u32))),
         TAG_FLOAT64 => push_json_float(out, f64::from_bits(payload)),
         TAG_STR => {
             let s = payload as *const LinString;
@@ -1593,7 +1611,7 @@ unsafe fn push_json_array(out: &mut String, arr: *const crate::array::LinArray) 
             }
             TAG_INT32 => out.push_str(&(*((*arr).data as *const i32).add(i)).to_string()),
             TAG_INT64 => out.push_str(&(*((*arr).data as *const i64).add(i)).to_string()),
-            TAG_FLOAT32 => push_json_float(out, *((*arr).data as *const f32).add(i) as f64),
+            TAG_FLOAT32 => push_json_float(out, f32_display_f64(*((*arr).data as *const f32).add(i))),
             TAG_FLOAT64 => push_json_float(out, *((*arr).data as *const f64).add(i)),
             TAG_BOOL => out.push_str(if *((*arr).data as *const u8).add(i) != 0 { "true" } else { "false" }),
             TAG_UINT8 => out.push_str(&(*((*arr).data as *const u8).add(i)).to_string()),

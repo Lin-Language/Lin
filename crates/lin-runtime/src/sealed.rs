@@ -443,6 +443,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32,
                     TAG_INT64 | TAG_UINT64 => payload as i64 as i32,
                     TAG_FLOAT64 => f64::from_bits(payload) as i32,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i32,
                     _ => 0,
                 };
                 *(dst as *mut i32) = v;
@@ -453,6 +454,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as i16,
                     TAG_INT64 | TAG_UINT64 => payload as i64 as i16,
                     TAG_FLOAT64 => f64::from_bits(payload) as i16,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i16,
                     _ => 0,
                 };
                 *(dst as *mut i16) = v;
@@ -462,6 +464,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as i8,
                     TAG_INT64 | TAG_UINT64 => payload as i64 as i8,
                     TAG_FLOAT64 => f64::from_bits(payload) as i8,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i8,
                     _ => 0,
                 };
                 *(dst as *mut i8) = v;
@@ -471,6 +474,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as i64,
                     TAG_INT64 | TAG_UINT64 => payload as i64,
                     TAG_FLOAT64 => f64::from_bits(payload) as i64,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i64,
                     _ => 0,
                 };
                 *(dst as *mut i64) = v;
@@ -481,6 +485,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as u32,
                     TAG_INT64 | TAG_UINT64 => payload as u32,
                     TAG_FLOAT64 => f64::from_bits(payload) as u32,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as u32,
                     _ => 0,
                 };
                 *(dst as *mut u32) = v;
@@ -490,6 +495,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as u16,
                     TAG_INT64 | TAG_UINT64 => payload as u16,
                     TAG_FLOAT64 => f64::from_bits(payload) as u16,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as u16,
                     _ => 0,
                 };
                 *(dst as *mut u16) = v;
@@ -499,6 +505,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as u8,
                     TAG_INT64 | TAG_UINT64 => payload as u8,
                     TAG_FLOAT64 => f64::from_bits(payload) as u8,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as u8,
                     _ => 0,
                 };
                 *dst = v;
@@ -508,6 +515,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as i64 as u64,
                     TAG_INT64 | TAG_UINT64 => payload,
                     TAG_FLOAT64 => f64::from_bits(payload) as u64,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as u64,
                     _ => 0,
                 };
                 *(dst as *mut u64) = v;
@@ -785,8 +793,8 @@ pub(crate) unsafe fn box_field_value(
             alloc_tagged(TAG_FLOAT64, v.to_bits())
         }
         NKIND_FLOAT32 => {
-            let v = *(slot as *const f32) as f64;
-            alloc_tagged(TAG_FLOAT64, v.to_bits())
+            let v = *(slot as *const f32);
+            alloc_tagged(crate::tagged::TAG_FLOAT32, v.to_bits() as u64)
         }
         NKIND_BOOL => {
             let v = *(slot as *const u8);
@@ -1198,17 +1206,17 @@ mod named_desc_tests {
             *(sptr.add(24) as *mut f32) = 1.5f32;
             *(sptr.add(28) as *mut f32) = 2.25f32;
 
-            // Verify Float32 fields are boxed as TAG_FLOAT64 via lin_record_get_field.
+            // Verify Float32 fields are boxed exactly as TAG_FLOAT32 via lin_record_get_field.
             let ka = crate::string::lin_string_from_bytes(b"a".as_ptr(), 1);
             let kb = crate::string::lin_string_from_bytes(b"b".as_ptr(), 1);
             let fa = lin_record_get_field(sptr as *const u8, ka) as *const crate::tagged::TaggedVal;
             let fb = lin_record_get_field(sptr as *const u8, kb) as *const crate::tagged::TaggedVal;
             assert!(!fa.is_null(), "field 'a' missing");
             assert!(!fb.is_null(), "field 'b' missing");
-            assert_eq!((*fa).tag, TAG_FLOAT64, "Float32 field must box as TAG_FLOAT64");
-            assert_eq!((*fb).tag, TAG_FLOAT64, "Float32 field must box as TAG_FLOAT64");
-            let va = f64::from_bits((*fa).payload);
-            let vb = f64::from_bits((*fb).payload);
+            assert_eq!((*fa).tag, crate::tagged::TAG_FLOAT32, "Float32 field must box as TAG_FLOAT32");
+            assert_eq!((*fb).tag, crate::tagged::TAG_FLOAT32, "Float32 field must box as TAG_FLOAT32");
+            let va = f32::from_bits((*fa).payload as u32) as f64;
+            let vb = f32::from_bits((*fb).payload as u32) as f64;
             assert!((va - 1.5f64).abs() < 1e-9, "a should be 1.5, got {va}");
             assert!((vb - 2.25f64).abs() < 1e-9, "b should be 2.25, got {vb}");
             crate::tagged::lin_tagged_release(fa as *mut u8);

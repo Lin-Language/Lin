@@ -446,6 +446,8 @@ pub enum TypedPattern {
     Array {
         elements: Vec<TypedPattern>,
         rest: Option<usize>,
+        /// Static type of the `...rest` binding (an array type); `Array(Never)` when no rest.
+        rest_ty: Type,
         span: Span,
     },
     Binding(usize, Type, Span),
