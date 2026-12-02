@@ -29345,29 +29345,6 @@ print(toString(f(100000)))
     assert_eq!(out, vec!["199999"]);
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn test_object_pattern_match_no_leak() {
-    // #132: field-value object patterns fetched the field (+1 box) and boxed the literal without
-    // reclaiming either, leaking per match.
-    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
-import { range, for } from "std/iter"
-import { toString } from "std/string"
-
-type S = { "k": String, "n": Int32 }
-
-val a: S = { "k": "ab", "n": 70000 }
-val f = (n: Int32): Int32 =>
-  var t = 0
-  range(0, n).for(i =>
-    val r = match a
-      is { "k": "ab", "n": 70000 } => 1
-      else => 0
-    t = t + r)
-  t
-print(toString(f(20000000)))
-"##, FLAT_NULLABLE_VMEM_CAP_KB);
-    assert_eq!(out, vec!["20000000"]);
 #[test]
 fn test_named_narrowed_rebind_to_nullable_no_double_release() {
     // `is m` over a `Node | Null` narrows `m` to `Named("Node")`; rebinding it to a
@@ -29397,15 +29374,56 @@ print(toString(f(50000)))
 
 #[cfg(target_os = "linux")]
 #[test]
+fn test_nullable_record_var_reassign_tail_recursive_no_leak() {
+    // Reassigning a `var r: P | Null` from a record-or-null before a self tail call: the
+    // projected struct must be released on every tail-call back-edge.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val go = (i: Int32, n: Int32, acc: Int32): Int32 =>
+  var r: P | Null = null
+  r = if i % 2 == 0 then { "x": i, "y": i } else null
+  val a = acc + (if r == null then 0 else 1)
+  if i >= n then a else go(i + 1, n, a)
+print(toString(go(0, 20000000, 0)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000001"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_object_pattern_match_no_leak() {
+    // #132: field-value object patterns fetched the field (+1 box) and boxed the literal without
+    // reclaiming either, leaking per match.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type S = { "k": String, "n": Int32 }
+
+val a: S = { "k": "ab", "n": 70000 }
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    val r = match a
+      is { "k": "ab", "n": 70000 } => 1
+      else => 0
+    t = t + r)
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["20000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn test_nullable_record_call_arg_no_leak() {
     // A boxed record-or-null value passed to a `T | Null` param is projected into a fresh struct
     // that the call's arg scope must release.
     let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
 import { range, for } from "std/iter"
-fn test_nullable_record_var_reassign_tail_recursive_no_leak() {
-    // Reassigning a `var r: P | Null` from a record-or-null before a self tail call: the
-    // projected struct must be released on every tail-call back-edge.
-    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
 import { toString } from "std/string"
 
 type P = { "x": Int32, "y": Int32 }
@@ -29419,12 +29437,4 @@ val f = (n: Int32): Int32 =>
 print(toString(f(20000000)))
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["10000000"]);
-val go = (i: Int32, n: Int32, acc: Int32): Int32 =>
-  var r: P | Null = null
-  r = if i % 2 == 0 then { "x": i, "y": i } else null
-  val a = acc + (if r == null then 0 else 1)
-  if i >= n then a else go(i + 1, n, a)
-print(toString(go(0, 20000000, 0)))
-"##, FLAT_NULLABLE_VMEM_CAP_KB);
-    assert_eq!(out, vec!["10000001"]);
 }
