@@ -27848,3 +27848,70 @@ fn test_anyval_in_union_alias_fixed_and_record_not_assignable_to_concrete() {
         assert!(err.contains("Expected type"), "expected rejection for:\n{src}\ngot: {err}");
     }
 }
+
+// -----------------------------------------------------------------------------
+// Issue #53: union/AnyVal-key indexing (owned/borrowed mismatch leak, union with an array arm),
+// and typed string-map object patterns.
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_anyval_key_index_both_arms_owned_in_loop() {
+    // `j[k]` with `j`, `k` both `AnyVal`: the int arm returns an owned box, the string arm used to
+    // return a borrowed slot (and the convention said Borrow), leaking the int arm's box per call.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+val get = (j: AnyVal, k: AnyVal): AnyVal => j[k]
+val arr: AnyVal = ["abcdefgh", "ijklmnop"]
+val obj: AnyVal = { "a": "xyz" }
+var n = 0
+range(0, 200000).for(i =>
+  val v = get(arr, 1)
+  val w = get(obj, "a")
+  n = n + 1
+)
+print("${n}")
+print("${ get(arr, 1) } ${ get(obj, "a") } ${ get(obj, "zz") } ${ get(null, "a") }")
+"#);
+    assert_eq!(output, vec!["200000", "ijklmnop xyz null null"]);
+}
+
+#[test]
+fn test_union_with_array_arm_int_key_on_map_value() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (o: Int32[] | { Int32: Int32 }, k: AnyVal): AnyVal => o[k]
+val m: { Int32: Int32 } = { 1: 5 }
+val a: Int32[] = [7, 8]
+print("${ f(a, 1) }")
+print("${ f(m, 1) }")
+print("${ f(m, 2) }")
+"#);
+    assert_eq!(output, vec!["8", "5", "null"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_binds_value_or_null() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 4 }
+val { "a": x, "b": y } = m
+print("${x} ${y}")
+val f = ({ "a": a, "b": b }: { String: Int32 }) => "${a} ${b}"
+print(f(m))
+val g = (v: { String: Int32 }) =>
+  match v
+    is { "a": a } => "${a}"
+    else => "none"
+print(g(m))
+"#);
+    assert_eq!(output, vec!["4 null", "4 null", "4"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_field_is_nullable() {
+    let (ok, msg) = check_source("\
+val m: { String: Int32 } = { \"a\": 4 }
+val { \"a\": x } = m
+val z: Int32 = x
+");
+    assert!(!ok);
+    assert!(msg.contains("Int32 | Null"), "got: {msg}");
+}

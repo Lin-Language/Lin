@@ -431,6 +431,15 @@ pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
             return Borrow;
         }
     }
+    // Union/AnyVal receiver that could be an array, indexed by a union/AnyVal KEY: `compile_ir_index`
+    // dispatches on the key's runtime tag (int → `lin_union_get_int`, string → `map_get`) and
+    // normalises BOTH arms to an OWNED +1 box (the map arm clones its borrowed slot).
+    let obj_could_be_array = obj_ty.is_any_val()
+        || matches!(obj_ty, Type::Union(vs)
+            if vs.iter().any(|v| matches!(v, Type::Array(_) | Type::FixedArray(_)) || v.is_any_val()));
+    if crate::lower::is_union_ty(obj_ty) && crate::lower::is_union_ty(key_ty) && obj_could_be_array {
+        return Own;
+    }
     if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || key_ty.is_numeric() {
         Own
     } else if crate::lower::is_union_ty(obj_ty) && matches!(key_ty, Type::Str | Type::StrLit(_)) {

@@ -162,13 +162,14 @@ impl<'ctx> Codegen<'ctx> {
             // int key → array get (always returns a valid TaggedVal*).
             self.builder.position_at_end(int_b);
             let idx = self.unbox_value(key, &Type::Int64).into_int_value();
-            let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
-                ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
-            let arr_res = if obj_ty.is_any_val() {
+            // `lin_union_get_int` dispatches on the receiver's RUNTIME tag (array / map / other) and
+            // returns an OWNED +1 box. The receiver could be an array but is not statically known to
+            // be one, so `lin_array_get_tagged` on the unboxed container would misread a map arm.
+            // Both key arms return OWNED boxes (the string arm clones its borrowed `map_get` slot);
+            // `index_result_convention` mirrors this as `Own`.
+            let arr_res = {
                 let f = self.get_or_declare_fn("lin_union_get_int", ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 self.builder.call(f, &[obj.into(), idx.into()], "ir_idx_any_iget").try_as_basic_value().unwrap_basic()
-            } else {
-                self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_idx_aget").try_as_basic_value().unwrap_basic()
             };
             let int_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(mrg);
@@ -182,7 +183,10 @@ impl<'ctx> Codegen<'ctx> {
             let omrg = self.context.append_basic_block(llvm_fn, "ir_idx_omrg");
             self.builder.conditional_branch(is_map, mget_b, onull_b);
             self.builder.position_at_end(mget_b);
-            let mget = self.builder.call(self.rt.map_get, &[container.into(), key_raw.into()], "ir_idx_msget").try_as_basic_value().unwrap_basic();
+            let mget_borrowed = self.builder.call(self.rt.map_get, &[container.into(), key_raw.into()], "ir_idx_msget").try_as_basic_value().unwrap_basic();
+            // Normalise to OWNED (+1) so both key arms agree (null stays null).
+            let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+            let mget = self.builder.call(clone_fn, &[mget_borrowed.into()], "ir_idx_msclone").try_as_basic_value().unwrap_basic();
             let mget_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(omrg);
             self.builder.position_at_end(onull_b);
