@@ -529,7 +529,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // v6 (refactor/opaque-type): `Type::TarEntry` (unit variant) replaced by `Type::Opaque(String)`
 // (newtype variant). The bincode discriminant shifts for every variant after `Promise`, and the
 // payload of what was `TarEntry` changes from unit → string. Stale v5 caches must be rejected.
-const CACHE_FORMAT_VERSION: u32 = 6;
+// v7 (feat/computed-key-int-maps): `TypedExpr::MakeObject` gained `order: Vec<ObjEntry>`
+// (source-order object-literal entries, ADR-092); bincode is not self-describing, so bump.
+const CACHE_FORMAT_VERSION: u32 = 7;
 
 /// Magic prefix written at the head of every `.typed`/`.sig` cache file. Combined with the
 /// compiler version and `CACHE_FORMAT_VERSION`, this is the on-disk compatibility stamp checked

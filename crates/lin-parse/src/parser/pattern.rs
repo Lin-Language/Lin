@@ -1,3 +1,4 @@
+use lin_common::Diagnostic;
 use lin_lex::TokenKind;
 use crate::ast::*;
 use super::Parser;
@@ -25,7 +26,32 @@ impl Parser {
                 MatchPattern::Else
             }
             _ => {
-                self.advance();
+                // Not `is`/`has`/`else`: a bare token such as `true =>`, `0 =>` or `_ =>` is NOT a
+                // catch-all. Report it, then skip to the arrow/guard so the rest of the match (and
+                // later errors) still parse. Recover as `else` to avoid cascading diagnostics.
+                let span = self.current_span();
+                let help = match self.peek_kind() {
+                    TokenKind::Ident(n) if n == "_" => "use `else =>` for a catch-all arm".to_string(),
+                    TokenKind::True => "did you mean `is true =>`?".to_string(),
+                    TokenKind::False => "did you mean `is false =>`?".to_string(),
+                    TokenKind::Null => "did you mean `is null =>`?".to_string(),
+                    TokenKind::IntLit(v, _) => format!("did you mean `is {} =>`?", v),
+                    TokenKind::StringLit(s) => format!("did you mean `is {:?} =>`?", s),
+                    TokenKind::FloatLit(v, _) => format!("did you mean `is {} =>`?", v),
+                    _ => "write `is <pattern> =>`, `has <pattern> =>` or `else =>`".to_string(),
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(span, "a match arm must start with `is`, `has` or `else`")
+                        .with_help(help),
+                );
+                while !self.is_at_end()
+                    && !self.check(TokenKind::Arrow)
+                    && !self.check(TokenKind::When)
+                    && !self.check(TokenKind::Newline)
+                    && !self.check(TokenKind::Dedent)
+                {
+                    self.advance();
+                }
                 MatchPattern::Else
             }
         };
@@ -246,5 +272,63 @@ impl Parser {
                 Pattern::Wildcard(span)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bare_match_arm_tests {
+    use super::*;
+    use lin_lex::Lexer;
+
+    fn diags(source: &str) -> Vec<Diagnostic> {
+        let tokens = Lexer::new(source, 0).tokenize();
+        let mut parser = Parser::new(tokens);
+        let _ = parser.parse_module();
+        parser.diagnostics
+    }
+
+    fn arm_src(arm: &str) -> String {
+        format!("val f = (x: Int) =>\n  match x\n    {arm} => 1\n    else => 2\n")
+    }
+
+    fn assert_bad(arm: &str, help: &str) {
+        let d = diags(&arm_src(arm));
+        assert_eq!(d.len(), 1, "`{arm} =>`: expected exactly one diagnostic, got {d:?}");
+        assert!(d[0].message.contains("must start with `is`, `has` or `else`"), "{:?}", d[0]);
+        let h = d[0].help.as_deref().unwrap_or("");
+        assert!(h.contains(help), "`{arm} =>`: help {h:?} should contain {help:?}");
+    }
+
+    #[test]
+    fn bare_true_is_an_error() {
+        assert_bad("true", "is true =>");
+    }
+    #[test]
+    fn bare_int_is_an_error() {
+        assert_bad("0", "is 0 =>");
+    }
+    #[test]
+    fn bare_string_is_an_error() {
+        assert_bad("\"x\"", "is \"x\" =>");
+    }
+    #[test]
+    fn bare_underscore_is_an_error() {
+        assert_bad("_", "use `else =>`");
+    }
+    #[test]
+    fn bare_array_pattern_is_an_error() {
+        assert_bad("[a]", "is <pattern> =>");
+    }
+
+    #[test]
+    fn later_arms_still_parse_after_a_bad_arm() {
+        let src = "val f = (x: Int) =>\n  match x\n    0 => 1\n    is 1 => 2\n    \"x\" => 3\n    else => 4\n";
+        assert_eq!(diags(src).len(), 2, "both bad arms should be reported");
+    }
+
+    #[test]
+    fn valid_arms_have_no_diagnostics() {
+        let src = "val f = (x: Int) =>\n  match x\n    is 0 => 1\n    has 1 => 2\n    is Int when x > 5 => 3\n    else => 4\n";
+        assert!(diags(src).is_empty(), "{:?}", diags(src));
     }
 }
