@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-> **Numbering note.** ADRs run **ADR-001 … ADR-090**, assigned in rough chronological
+> **Numbering note.** ADRs run **ADR-001 … ADR-092**, assigned in rough chronological
 > order; the numbering is **not** contiguous by topic and a few records appear out of
 > sequence (ADR-076/077/079). A 2026 rationalisation removed the bodies of records whose
 > decisions were later **reversed or abandoned** and folded same-topic records into the
@@ -3189,7 +3189,7 @@ The representation-reset campaign (Stages 1–6) dissolved this fusion. Records 
 
 **Related**: ADR-017 (runtime as a static archive), ADR-021 (`import foreign`).
 
-## ADR-090: Computed object keys `{ [expr]: v }` take their key type from the key expression; object-literal entries apply in source order
+## ADR-092: Computed object keys `{ [expr]: v }` take their key type from the key expression; object-literal entries apply in source order
 
 **Status**: Accepted.
 

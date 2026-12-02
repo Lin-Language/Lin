@@ -409,7 +409,7 @@ impl Checker {
         // forming `Json | {concrete}` and rejecting that union against the declared return.
         if let Expr::If { condition, then_branch, else_branch, span, .. } = expr {
             // An explicit `else null` is normally left to inference; but against a nullable MAP
-            // type (`{ K: V } | Null`, e.g. a map-spread source — ADR-090) the object literal in
+            // type (`{ K: V } | Null`, e.g. a map-spread source — ADR-092) the object literal in
             // the other branch must be directed at the map so its values are stored as `V`.
             let nullable_map_target = matches!(expected, Type::Union(vs)
                 if vs.iter().any(|v| matches!(v, Type::Null))
@@ -2200,7 +2200,7 @@ impl Checker {
         for entry in entries {
             match entry {
                 MapLitEntry::Str(key, typed_val, _) => {
-                    // Source order (ADR-090): a later field/spread overrides an earlier one, in the
+                    // Source order (ADR-092): a later field/spread overrides an earlier one, in the
                     // type as at runtime.
                     obj_type.insert(key.clone(), typed_val.ty());
                     order.push(ObjEntry::Field(typed_fields.len()));
@@ -2277,7 +2277,7 @@ impl Checker {
     ///
     /// The result is a `Type::Map { K: V }` (see `finish_map_literal`): `K` is inferred from the
     /// keys and spread sources (`infer_computed_map_key_type`), `V` is the join of all value
-    /// types. Entries keep their source order (ADR-090).
+    /// types. Entries keep their source order (ADR-092).
     ///
     /// For example:
     ///   `{ [k]: v }` (k: String) → `{ String: typeof(v) }`
@@ -2378,7 +2378,7 @@ impl Checker {
                     .any(|ft| !crate::compat::is_compatible(&Type::Null, ft));
                 if has_computed && !has_required_field {
                     // `{}` (or a record of only optional fields) — a map may satisfy it: defer to
-                    // ordinary inference + structural compatibility, as before ADR-090.
+                    // ordinary inference + structural compatibility, as before ADR-092.
                     return Ok(None);
                 }
                 if has_computed {
@@ -2479,7 +2479,7 @@ impl Checker {
                 let mut typed_fields = Vec::new();
                 let mut computed_fields: Vec<(TypedExpr, TypedExpr)> = Vec::new();
                 let mut spreads: Vec<TypedExpr> = Vec::new();
-                // Source order of the entries (ADR-090): later entries override earlier ones.
+                // Source order of the entries (ADR-092): later entries override earlier ones.
                 let mut order: Vec<ObjEntry> = Vec::new();
                 if map_key_ty.is_integer() {
                     // Integer-keyed map: each key is an integer literal (static, stored as its
@@ -3400,7 +3400,7 @@ fn strip_null(ty: &Type) -> Type {
 impl Checker {
     /// Build a `{ K: V }` map-literal `MakeObject` from its inferred entries: infer `K` from the keys
     /// and spread sources (`infer_computed_map_key_type`), join every value type into `V`, and record
-    /// the entries' source order (ADR-090) so later entries override earlier ones at runtime.
+    /// the entries' source order (ADR-092) so later entries override earlier ones at runtime.
     fn finish_map_literal(&self, entries: Vec<MapLitEntry>, span: Span) -> Result<TypedExpr, Diagnostic> {
         let mut keys: Vec<(Type, Span, bool)> = Vec::new();
         let mut val_types: Vec<Type> = Vec::new();
@@ -3464,7 +3464,7 @@ impl Checker {
         })
     }
 
-    /// Check a spread `...expr` inside a literal checked against `{ K: V }` (ADR-090).
+    /// Check a spread `...expr` inside a literal checked against `{ K: V }` (ADR-092).
     ///
     /// A spread is MERGED VERBATIM at runtime (`lin_map_merge` copies each tagged value — no
     /// per-value conversion), so the source's values must already have `V`'s exact

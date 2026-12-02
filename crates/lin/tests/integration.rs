@@ -24945,7 +24945,7 @@ if q != null then print(q["y"])
 fn test_record_spreads_under_expected_string_map() {
     // Under an annotated `{ String: V }`, a spread may be an inline record literal (checked
     // against the map itself), a record value or named record whose fields fit `V`, or a
-    // nullable map — the same sources the unannotated form accepts (ADR-090).
+    // nullable map — the same sources the unannotated form accepts (ADR-092).
     let output = run(r#"import { print } from "std/io"
 val k = "b"
 val s: { String: Int32 } = { ...{ "a": 1 }, [k]: 2 }

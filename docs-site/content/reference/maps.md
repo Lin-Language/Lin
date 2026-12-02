@@ -85,7 +85,7 @@ counts["apple"] = 3          // ok: key is String, value is Int32
 ## Building a map with computed keys: `{ [k]: v }`
 
 An object literal key written in square brackets is a **computed key**: it is
-evaluated at runtime (spec §3.3, ADR-090). A literal with a computed key always
+evaluated at runtime (spec §3.3, ADR-092). A literal with a computed key always
 builds a map `{ K: V }`, never a record — its key set is not known statically.
 Combined with a spread it gives an expression-style "copy with one entry
 changed":

@@ -100,7 +100,7 @@ TypedExpr::IntLit(i64, Type, Span)
          | Function { params, body, ret_type, captures, span }
          | MakeObject { fields, spreads, computed_fields, order, ty, span }
                                                          -- computed_fields: `[k]: v` entries (maps only);
-                                                         -- order: entries in source order (ADR-090)
+                                                         -- order: entries in source order (ADR-092)
          | MakeArray { elements, ty, span }
          | Index { object, key, result_type, span }
          | IndexSet { object, key, value, span }          -- arr[i] = v / obj[k] = v
