@@ -351,6 +351,12 @@ impl Checker {
 
                     let type_test = match &type_pat {
                         Some(tp) => Some(Box::new(self.check_pattern(tp, &field_ty)?)),
+                        // A nested object/array sub-pattern (`{ "p": [a, b] }`, `{ "o": { "k": v } }`):
+                        // recorded in `type_test` too — it is tested against (and binds from) the
+                        // fetched field value, exactly like a type-name sub-pattern.
+                        None if matches!(&field.pattern, Pattern::Object(..) | Pattern::Array(..)) => {
+                            Some(Box::new(self.check_pattern(&field.pattern, &field_ty)?))
+                        }
                         None => None,
                     };
 
@@ -389,6 +395,7 @@ impl Checker {
                     typed_elements.push(self.check_pattern(elem, &elem_ty)?);
                 }
 
+                let mut rest_ty = Type::Array(Box::new(Type::Never));
                 let rest_slot = if let Some(name) = rest {
                     self.check_shadowing(name, *span);
                     let elem_ty = if let Type::Array(ref inner) = scrutinee_ty {
@@ -396,6 +403,7 @@ impl Checker {
                     } else {
                         Type::Array(Box::new(self.env.fresh_type_var()))
                     };
+                    rest_ty = elem_ty.clone();
                     Some(self.env.define(name.clone(), elem_ty, false))
                 } else {
                     None
@@ -404,6 +412,7 @@ impl Checker {
                 Ok(TypedPattern::Array {
                     elements: typed_elements,
                     rest: rest_slot,
+                    rest_ty,
                     span: *span,
                 })
             }

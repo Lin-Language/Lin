@@ -245,7 +245,8 @@ fn zonk_pattern(pat: &mut TypedPattern, subs: &HashMap<u32, Type>) {
                 if let Some(tt) = f.type_test.as_mut() { zonk_pattern(tt, subs); }
             }
         }
-        TypedPattern::Array { elements, .. } => {
+        TypedPattern::Array { elements, rest_ty, .. } => {
+            *rest_ty = zonk_type(rest_ty, subs);
             for e in elements { zonk_pattern(e, subs); }
         }
         TypedPattern::Wildcard(_) => {}
