@@ -32,38 +32,47 @@ pub fn check_exhaustiveness(
 ) -> Vec<Diagnostic> {
     // A guarded arm (`... when cond`) may not be selected even when its pattern matches, so it
     // never contributes to coverage: a guarded `else` is not a catch-all and a guarded `is X`
-    // does not cover X.
-    if arms.iter().any(|a| a.guard.is_some()) {
-        let unguarded: Vec<TypedMatchArm> =
-            arms.iter().filter(|a| a.guard.is_none()).cloned().collect();
-        let guarded_else = arms
-            .iter()
-            .any(|a| a.guard.is_some() && matches!(a.pattern, TypedMatchPattern::Else));
-        let hint = "the `else when ...` arm has a guard; add a final `else =>`";
-        let mut diags = check_exhaustiveness(scrutinee_ty, &unguarded, span);
-        if guarded_else {
-            let closed = matches!(scrutinee_ty, Type::Union(_) | Type::Bool | Type::IntLit(_));
-            let has_plain_else = unguarded
-                .iter()
-                .any(|a| matches!(a.pattern, TypedMatchPattern::Else));
-            if diags.is_empty() && !closed && !has_plain_else {
-                // Open type: only a guard-free `else` can make the match total.
-                diags.push(Diagnostic::error(span, format!("match is not exhaustive: {hint}")));
-            } else {
-                for d in diags.iter_mut() {
-                    d.message = format!("{} ({hint})", d.message);
-                }
-            }
-        }
-        return diags;
-    }
-    let has_else = arms.iter().any(|a| matches!(a.pattern, TypedMatchPattern::Else));
-
-    // An `else` arm makes the match trivially exhaustive.
-    if has_else {
+    // does not cover X. Coverage is computed over the guard-free arms only.
+    let all: Vec<&TypedMatchArm> = arms.iter().collect();
+    let unguarded: Vec<&TypedMatchArm> = arms.iter().filter(|a| a.guard.is_none()).collect();
+    let has_plain_else = unguarded.iter().any(|a| matches!(a.pattern, TypedMatchPattern::Else));
+    if has_plain_else {
         return Vec::new();
     }
+    let mut diags = check_unguarded(scrutinee_ty, &unguarded, &all, span);
 
+    // Rule: if the only catch-all is a guarded `else`, the match must be provably covered by its
+    // guard-free arms (a closed type, fully covered); otherwise it is an error.
+    let guarded_else = arms
+        .iter()
+        .any(|a| a.guard.is_some() && matches!(a.pattern, TypedMatchPattern::Else));
+    if guarded_else {
+        let hint = "the `else when ...` arm has a guard, so it is not a catch-all; add a final `else =>`";
+        let closed = matches!(scrutinee_ty, Type::Union(_) | Type::Bool | Type::IntLit(_));
+        if !(closed && diags.is_empty()) {
+            if diags.iter().any(|d| matches!(d.severity, lin_common::Severity::Error)) {
+                for d in diags.iter_mut() {
+                    d.help = Some(match d.help.take() {
+                        Some(h) => format!("{h} Note: {hint}."),
+                        None => hint.to_string(),
+                    });
+                }
+            } else {
+                diags = vec![Diagnostic::error(span, "match is not exhaustive").with_help(hint)];
+            }
+        }
+    }
+    diags
+}
+
+/// Coverage check over the guard-free arms. `all` includes guarded arms and is only used to decide
+/// whether an open-type match with no catch-all deserves the "may be non-exhaustive" warning.
+fn check_unguarded(
+    scrutinee_ty: &Type,
+    arms: &[&TypedMatchArm],
+    all: &[&TypedMatchArm],
+    span: Span,
+) -> Vec<Diagnostic> {
     match scrutinee_ty {
         Type::Union(variants) => check_union_exhaustiveness(scrutinee_ty, variants, arms, span),
         Type::Bool => check_bool_exhaustiveness(arms, span),
@@ -73,13 +82,13 @@ pub fn check_exhaustiveness(
         _ => {
             // For non-union types, only warn if there are pattern arms that could miss.
             // We cannot prove completeness without an else arm or full type coverage.
-            let all_patterns_are_is = arms.iter().all(|a| {
+            let all_patterns_are_is = all.iter().all(|a| {
                 matches!(a.pattern,
                     TypedMatchPattern::Is(_) |
                     TypedMatchPattern::Has(_)
                 )
             });
-            if all_patterns_are_is && !arms.is_empty() {
+            if all_patterns_are_is && !all.is_empty() {
                 vec![Diagnostic::warning(
                     span,
                     "match may be non-exhaustive: no `else` arm. Add `else => ...` to handle unmatched cases.",
@@ -96,7 +105,7 @@ pub fn check_exhaustiveness(
 /// `IntLit(n)` variant iff it is a `Literal(IntLit(n, _, _))`.
 fn check_int_lit_union_exhaustiveness(
     variants: &[Type],
-    arms: &[TypedMatchArm],
+    arms: &[&TypedMatchArm],
     span: Span,
 ) -> Vec<Diagnostic> {
     // Collect all integer values explicitly covered by literal arms.
@@ -143,7 +152,7 @@ fn check_int_lit_union_exhaustiveness(
 fn check_union_exhaustiveness(
     scrutinee_ty: &Type,
     variants: &[Type],
-    arms: &[TypedMatchArm],
+    arms: &[&TypedMatchArm],
     span: Span,
 ) -> Vec<Diagnostic> {
     // For a closed int-literal union — a union whose every member is an `IntLit` — match arms use
@@ -229,7 +238,7 @@ fn check_union_exhaustiveness(
 }
 
 /// Check that both `true` and `false` are covered in a Boolean match.
-fn check_bool_exhaustiveness(arms: &[TypedMatchArm], span: Span) -> Vec<Diagnostic> {
+fn check_bool_exhaustiveness(arms: &[&TypedMatchArm], span: Span) -> Vec<Diagnostic> {
     let covers_true = arms.iter().any(|a| {
         if let TypedMatchPattern::Is(TypedPattern::Literal(lit)) = &a.pattern {
             matches!(lit.as_ref(), crate::typed_ir::TypedExpr::BoolLit(true, _))
