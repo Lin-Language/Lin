@@ -1191,6 +1191,17 @@ impl FuncBuilder {
         }
     }
 
+    /// Drop only the MOST RECENT registration of `t` (innermost frame, last entry), leaving any
+    /// earlier registrations (e.g. a `val` binding's own +1 under a later read-retain) intact.
+    fn unregister_owned_once(&mut self, t: Temp) {
+        for frame in self.scope_owned.iter_mut().rev() {
+            if let Some(pos) = frame.iter().rposition(|(owned, _)| *owned == t) {
+                frame.remove(pos);
+                return;
+            }
+        }
+    }
+
     /// True if `t` is registered as owned (holds an independent +1) in any live scope frame.
     /// Used at the function return boundary to distinguish a value the scope already owns
     /// (fresh alloc, retained projection, cloned cell/global read — return it as-is) from a

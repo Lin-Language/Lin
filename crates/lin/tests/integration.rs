@@ -31151,3 +31151,192 @@ fn test_array_pattern_dead_literal_warns() {
     let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[]): String =>\n  match x\n    is [\"a\", y] => \"a\"\n    else => \"b\"\nprint(f([1, 2]))\nval z: Int32 = \"force error\"\n");
     assert!(err.contains("can never match"), "{err}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_object_pattern_match_no_leak() {
+    // #132: field-value object patterns fetched the field (+1 box) and boxed the literal without
+    // reclaiming either, leaking per match.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type S = { "k": String, "n": Int32 }
+
+val a: S = { "k": "ab", "n": 70000 }
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    val r = match a
+      is { "k": "ab", "n": 70000 } => 1
+      else => 0
+    t = t + r)
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["20000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_call_arg_no_leak() {
+    // A boxed record-or-null value passed to a `T | Null` param is projected into a fresh struct
+    // that the call's arg scope must release.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val inc = (r: P | Null): Int32 => if r == null then 0 else 1
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    t = t + inc(if i % 2 == 0 then { "x": i, "y": i } else null))
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[test]
+fn test_nullable_record_identity_call_returns_owned() {
+    // #136: returning a `T | Null` sealed-record param was an unretained borrowed pointer, so the
+    // caller's release of the result freed the producer's record (segfault).
+    let out = run(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val mk = (i: Int32): P | Null => if i % 2 == 0 then { "x": i, "y": i } else null
+val id = (r: P | Null): P | Null => r
+val f = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i =>
+    val q: P | Null = id(mk(i))
+    s = s + (if q == null then 0 else 1))
+  s
+print(toString(f(1000)))
+"##);
+    assert_eq!(out, vec!["500"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_match_binding_no_leak() {
+    // #137: `match p is m` over a self-recursive `Node | Null` projected a fresh struct for `m`
+    // and then retained it again, leaking one record per match.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type Node = { "v": Int32, "next": Node | Null }
+
+val f = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i =>
+    val p: Node | Null = { "v": i, "next": null }
+    val k = match p
+      is m => if m == null then 0 else 1
+      else => 0
+    s = s + k)
+  s
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["20000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_inline_for_elem_binding_no_leak() {
+    // A tagged-array element bound to a `T | Null` sealed-record callback param is a fresh
+    // projection; the inline body scope must release it (leaked one record per element).
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { length } from "std/array"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val show = (r: P | Null): Null => null
+val mkAny = (i: Int32): AnyVal => if i % 2 == 0 then { "x": i, "y": i } else null
+val xs: AnyVal[] = range(0, 1000).map(mkAny)
+range(0, 60000).for(k => xs.for(show))
+print(toString(xs.length()))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["1000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_boxed_return_no_leak() {
+    // `(r: P | Null): AnyVal => r` boxes with `lin_box_record` (retains); the owned read of the
+    // param must be released, not kept (leaked one reference per call).
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val g = (r: P | Null): AnyVal => r
+val f = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i =>
+    val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
+    val j = g(r)
+    s = s + (if j == null then 0 else 1))
+  s
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_match_arm_yields_scrutinee_no_leak() {
+    // `else => r` over a `T | Null` scrutinee: the arm re-reads the scrutinee slot; transferring
+    // (unregistering) its registrations leaked a reference per match.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val f = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i =>
+    val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
+    val y = match r
+      is P => 1
+      else => r
+    s = s + (if y == null then 0 else 1))
+  s
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[test]
+fn test_nullable_record_tail_call_narrowed_walk() {
+    // Self tail call threading a value narrowed out of a `Node | Null` match: exact output.
+    let out = run(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type Node = { "v": Int32, "next": Node | Null }
+
+val walk = (n: Node, k: Int32): Int32 =>
+  if k == 0 then n["v"] else
+    val nx: Node | Null = n["next"]
+    match nx
+      is Null => k
+      is Node => walk(nx, k - 1)
+val chain: Node = { "v": 7, "next": { "v": 6, "next": { "v": 5, "next": null } } }
+var s = 0
+range(0, 1000).for(i =>
+  s = s + walk(chain, 2))
+print(toString(s))
+"##);
+    assert_eq!(out, vec!["5000"]);
+}
