@@ -29121,13 +29121,23 @@ fn test_imported_module_toplevel_destructure_visible_to_exports() {
     let mod_path = ws.join(format!("target/{}.lin", mod_name));
     fs::write(
         &mod_path,
-        "val m = { \"a\": 5, \"b\": 7 }\nval { \"a\": ea, \"b\": eb } = m\nval [e0, e1] = [10, 20]\nexport val h = () => ea + eb + e0 + e1\nexport val k = (): Int32 => ea + e1\n",
+        concat!(
+            "val m = { \"a\": 5, \"b\": 7, \"s\": \"a${1 + 1}\", \"n\": [1, 2] }\n",
+            "val { \"a\": ea, \"b\": eb, \"s\": es, ...orest } = m\n",
+            "val [e0, e1] = [10, 20]\n",
+            "val [xs, ys, ...tl] = [[1], [2], 3, 4]\n",
+            "export val h = () => ea + eb + e0 + e1\n",
+            "export val k = (): Int32 => ea + e1\n",
+            "export val str = () => \"${es} ${orest}\"\n",
+            "export val nest = () => \"${xs} ${ys}\"\n",
+            "export val tail = () => tl\n",
+        ),
     )
     .unwrap();
     let output = run_rc_strict(&format!(
-        "import {{ print }} from \"std/io\"\nimport {{ h, k }} from \"./{}\"\nprint(h())\nprint(k())\n",
+        "import {{ print }} from \"std/io\"\nimport {{ h, k, str, nest, tail }} from \"./{}\"\nprint(h())\nprint(k())\nprint(str())\nprint(nest())\nprint(tail())\n",
         mod_name
     ));
     let _ = fs::remove_file(&mod_path);
-    assert_eq!(output, vec!["42", "25"]);
+    assert_eq!(output, vec!["42", "25", r#"a2 {"n": [1, 2]}"#, "[1] [2]", "[3, 4]"]);
 }

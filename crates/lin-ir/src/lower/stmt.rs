@@ -266,15 +266,18 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
     }
 }
 
+/// A top-level destructured binding is an immutable module global (like a top-level `val`), so
+/// closures and functions can read it. No-op for local destructures (slot not in the global map).
+/// In an imported module the global is initialised lazily and the init function releases its
+/// scope temps, so the global must own its own +1 reference (as a top-level `var` does).
+fn publish_destructured_global(slot: usize, t: Temp, ty: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
+    if ctx.global_val_slots.contains_key(&slot) {
+        let gv = if ctx.lazy_global_init { own_for_store(t, ty, builder) } else { t };
+        builder.emit(Instruction::GlobalValSet { slot, value: gv, ty: ty.clone(), immutable: !ctx.lazy_global_init });
+    }
+}
+
 // -------------------------------------------------------------------------
 // Expression lowering
 // -------------------------------------------------------------------------
 
-
-/// A top-level destructured binding is an immutable module global (like a top-level `val`), so
-/// closures and functions can read it. No-op for local destructures (slot not in the global map).
-fn publish_destructured_global(slot: usize, t: Temp, ty: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
-    if ctx.global_val_slots.contains_key(&slot) {
-        builder.emit(Instruction::GlobalValSet { slot, value: t, ty: ty.clone(), immutable: !ctx.lazy_global_init });
-    }
-}
