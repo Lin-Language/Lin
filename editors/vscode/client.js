@@ -1384,14 +1384,18 @@ function rememberLinEditor(editor) {
 }
 
 // Configuration scope for reads/writes of a language/resource setting: the `lin` language plus the
-// active (else most recent) Lin document's URI, else the first workspace folder.
+// active (else most recent) Lin document's URI, else the workspace folder when there is exactly
+// one. With several folders and no Lin document ever seen there is no right folder to pick, so we
+// use no resource URI: reads see user/workspace values and writes land at Workspace (or Global)
+// scope instead of silently targeting the first folder. Hover links and Undo share this scope
+// (Undo replays the scope captured by `writeSetting`).
 function linConfigScope() {
   const ed = window.activeTextEditor;
   const folders = workspace.workspaceFolders;
   const uri =
     (ed && ed.document && ed.document.languageId === "lin" && ed.document.uri) ||
     lastLinUri ||
-    (folders && folders.length > 0 ? folders[0].uri : undefined);
+    (folders && folders.length === 1 ? folders[0].uri : undefined);
   return uri ? { uri, languageId: "lin" } : { languageId: "lin" };
 }
 

@@ -1086,7 +1086,8 @@ impl<'ctx> Codegen<'ctx> {
                     let arr_ptr = if Self::is_union_type(&arr_ty) {
                         self.builder.call(self.rt.unbox_ptr, &[args[0].into()], "set_arr").try_as_basic_value().unwrap_basic()
                     } else { args[0] };
-                    let idx_i64 = self.index_value_to_i64(args[1]);
+                    let idx_ty = arg_tys.get(1).cloned().unwrap_or(Type::Int32);
+                    let idx_i64 = self.array_index_to_i64(args[1], &idx_ty);
                     self.emit_array_set(arr_ptr, idx_i64, args[2], &val_ty);
                 }
                 ptr_ty.const_null().into()

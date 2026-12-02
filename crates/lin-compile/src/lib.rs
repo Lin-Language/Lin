@@ -342,7 +342,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         let imp_module = imported_modules.get(path).unwrap();
         let src = if opts.coverage { import_sources.get(path) } else { None };
         let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
-        cg.compile_import_from_ir(path, imp_module, src, &imported_modules, replaced);
+        cg.compile_import_from_ir(path, imp_module, src, &imported_modules, replaced, &replaced_by_path);
     }
 
     // Compile the main module through LinIR.
@@ -356,7 +356,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
                 }
             }
         }
-        let (mut ir_module, mono_diags) = lower_module_with_imports(&typed_module, &imported_modules);
+        let (mut ir_module, mono_diags) = lower_module_with_imports(&typed_module, &imported_modules, &replaced_by_path);
         // Monomorphization diagnostics: errors (e.g. an uninferrable type parameter) abort the
         // build; warnings (e.g. specialization-budget overflow → boxed fallback) are rendered but
         // do not stop compilation, since the fallback still produces a correct program.

@@ -191,6 +191,20 @@ impl<'ctx> Codegen<'ctx> {
                 phi.add_incoming(&[(&null_box, null_pred), (&node_box, node_pred)]);
                 phi.as_basic_value()
             }
+            // A self-recursive NAMED nullable record (`Tree | Null`, `Union([Named, Null])`): a raw
+            // nullable packed-struct pointer (the type system's invariant: such a `Named` IS a sealed
+            // record — `is_sealed_heap_field`). Box it as TAG_RECORD (null -> TAG_NULL) so every dynamic
+            // consumer reads a real tag. ALWAYS a fresh +1 box over a RETAINED struct
+            // (`box_value_yields_fresh_owned`); callers release with `lin_tagged_release`. Without
+            // this the generic Union arm below returned the raw struct pointer verbatim.
+            Type::Union(_) if Self::is_named_nullable_union(val_ty) => {
+                assert!(
+                    val.is_pointer_value(),
+                    "ICE: box_value of Named-nullable record {val_ty:?} expects a nullable struct pointer, got {val:?}"
+                );
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                self.box_nullable_record(val.into_pointer_value(), llvm_fn)
+            }
             // Union type — if value is a pointer, box as object (most common case).
             // If it's already a tagged pointer, return as-is.
             Type::Union(variants) => {
@@ -361,9 +375,17 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.int_z_extend(val.into_int_value(), i64_ty, "bext")
                 } else { i64_ty.const_zero() }
             }
-            Type::Int8 | Type::Int16 | Type::Int32 | Type::IntLit(_) | Type::UInt8 | Type::UInt16 | Type::UInt32 => {
+            // Signed narrow ints are tagged `TAG_INT32` (`type_tag`) and the runtime stores that
+            // payload SIGN-extended (`lin_box_int32`: `v as i64`). Zero-extending here turned an
+            // `Int8` -100 (0x9C) into 156 for every reader that takes the low 32 bits.
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::IntLit(_) => {
                 if val.is_int_value() {
-                    self.builder.int_z_extend_or_bit_cast(val.into_int_value(), i64_ty, "iext")
+                    self.builder.int_s_extend_or_bit_cast(val.into_int_value(), i64_ty, "iext")
+                } else { i64_ty.const_zero() }
+            }
+            Type::UInt8 | Type::UInt16 | Type::UInt32 => {
+                if val.is_int_value() {
+                    self.builder.int_z_extend_or_bit_cast(val.into_int_value(), i64_ty, "uext")
                 } else { i64_ty.const_zero() }
             }
             Type::Int64 | Type::UInt64 => {

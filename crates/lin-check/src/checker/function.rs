@@ -385,7 +385,26 @@ impl Checker {
         body: &Expr,
         span: Span,
         fn_name: Option<&str>,
+        // ADR-094: the signature (param types, return type) of the function-TYPE annotation of the
+        // `val` this literal is bound to. When present the literal is checked AGAINST it: the
+        // emitted function takes exactly this signature (the binding's type, which every caller
+        // uses), and any difference in the literal's own annotated types is bridged at the function
+        // boundary — an ABI parameter of the annotated type plus an entry `val` coercing it to the
+        // literal's declared param type, and a return coercion to the annotated return.
+        expected_sig: Option<(&[Type], &Type)>,
     ) -> Result<TypedExpr, Diagnostic> {
+        let sig_params: &[Type] = expected_sig.map(|(p, _)| p).unwrap_or(&[]);
+        let sig_ret: Option<&Type> = expected_sig.map(|(_, r)| r);
+        if expected_sig.is_some() && params.len() > sig_params.len() {
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "function literal takes {} parameter(s) but its type annotation has {}",
+                    params.len(),
+                    sig_params.len()
+                ),
+            ).with_help("callers use the annotated type, so the literal cannot require more parameters than it declares (a literal may take FEWER)".to_string()));
+        }
         // Record scope depth before pushing function scope, so LocalGet can detect captures.
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
@@ -409,8 +428,56 @@ impl Checker {
         let mut seen_default = false;
 
         for (i, param) in params.iter().enumerate() {
+            let sig_param: Option<&Type> = sig_params.get(i);
+            // ADR-094: the ABI type of this parameter when it must differ from the literal's own
+            // declared type (set below; `None` = the parameter IS the ABI slot).
+            let mut abi_ty: Option<Type> = None;
             let ty = if let Some(ref type_ann) = param.type_ann {
-                self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?
+                let lit_ty = match sig_param {
+                    // A bare `Number` param under a numeric annotated param simply takes it.
+                    Some(p) if Self::is_bare_number(type_ann) && p.is_numeric() => p.clone(),
+                    _ => self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?,
+                };
+                if let Some(p) = sig_param {
+                    if &lit_ty != p {
+                        let pspan = match &param.pattern { Pattern::Ident(_, s) => *s, _ => span };
+                        // Nothing adapts one function value to another signature, so a
+                        // function-typed boundary param must match the annotation exactly.
+                        let mentions_fn = |t: &Type| format!("{:?}", t).contains("Function {");
+                        let semantically_equal = self.types_compatible(p, &lit_ty) && self.types_compatible(&lit_ty, p);
+                        if (mentions_fn(p) || mentions_fn(&lit_ty)) && !semantically_equal {
+                            return Err(Diagnostic::error(
+                                pspan,
+                                format!(
+                                    "parameter type {} must equal the annotated parameter type {} (function-typed parameters are not adapted)",
+                                    lit_ty, p
+                                ),
+                            ));
+                        }
+                        if !self.types_compatible(p, &lit_ty) {
+                            return Err(Diagnostic::error(
+                                pspan,
+                                format!(
+                                    "parameter type {} does not accept the annotated parameter type {}",
+                                    lit_ty, p
+                                ),
+                            ).with_help("the binding's function type annotation fixes what callers pass; the literal's parameter must be the same or wider".to_string()));
+                        }
+                        if param.default.is_some() {
+                            return Err(Diagnostic::error(
+                                pspan,
+                                format!(
+                                    "a parameter with a default value must have exactly the annotated type {} (found {})",
+                                    p, lit_ty
+                                ),
+                            ));
+                        }
+                        abi_ty = Some(p.clone());
+                    }
+                }
+                lit_ty
+            } else if let Some(p) = sig_param {
+                p.clone()
             } else {
                 self.env.fresh_type_var()
             };
@@ -456,18 +523,50 @@ impl Checker {
             if let Some(ns) = name_span {
                 self.param_def_span_types.push((ns, ty.clone()));
             }
-            typed_params.push(TypedParam {
-                slot,
-                name,
-                ty: ty.clone(),
-                default: typed_default,
-            });
+            if let Some(abi) = abi_ty {
+                // ADR-094 entry coercion: the emitted function's parameter has the ANNOTATED type
+                // (so callers and the function agree); a leading `val` binds the literal's own
+                // (wider) parameter from it through the ordinary slot-store coercion.
+                let abi_slot = self.env.define(format!("__abi{}", i), abi.clone(), false);
+                typed_params.push(TypedParam { slot: abi_slot, name: format!("__abi{}", i), ty: abi.clone(), default: None });
+                param_destr_stmts.push(TypedStmt::Val {
+                    slot,
+                    name: None,
+                    value: TypedExpr::LocalGet { slot: abi_slot, ty: abi, span },
+                    ty: ty.clone(),
+                    span,
+                });
+            } else {
+                typed_params.push(TypedParam {
+                    slot,
+                    name,
+                    ty: ty.clone(),
+                    default: typed_default,
+                });
+            }
 
             // For destructuring patterns, emit synthetic Destructure/ArrayDestructure stmts into
             // the body preamble. Shares the `val`-destructuring code path (bind_destructure_param),
             // which also runs the inner-scope shadowing check (ADR-078) on each bound name.
-            let param_slot = typed_params.last().unwrap().slot;
+            let param_slot = slot;
             self.bind_destructure_param(&param.pattern, param_slot, &ty, span, &mut param_destr_stmts)?;
+        }
+
+        // ADR-094: a literal with FEWER parameters than its annotation (arity-width subtyping, as
+        // for `var`): callers still pass every annotated argument, so the emitted function gains
+        // trailing unused parameters of the annotated types.
+        if expected_sig.is_some() && params.len() < sig_params.len() {
+            if params.iter().any(|p| p.default.is_some()) {
+                return Err(Diagnostic::error(
+                    span,
+                    "a function literal with default parameters must declare every parameter of its type annotation".to_string(),
+                ));
+            }
+            for (k, extra) in sig_params[params.len()..].iter().enumerate() {
+                let name = format!("__idx{}", k);
+                let slot = self.env.define(name.clone(), extra.clone(), false);
+                typed_params.push(TypedParam { slot, name, ty: extra.clone(), default: None });
+            }
         }
 
         let prev_fn = self.current_function.take();
@@ -497,7 +596,13 @@ impl Checker {
             Some(rt) if !Self::is_bare_number(rt) => {
                 Some(self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?)
             }
-            _ => None,
+            // ADR-094: no written return type, but the binding's annotation fixes a concrete one —
+            // check the body against it (so literals adopt its width, string-literal singletons
+            // refine, etc.) exactly as if it had been written on the literal.
+            _ => match sig_ret {
+                Some(r) if !number_return && !r.contains_type_var() => Some(r.clone()),
+                _ => None,
+            },
         };
         // CHECK the body bidirectionally against the declared return type when that type is
         // structured (an object/named/union, or one mentioning a `StrLit` singleton). This pushes
@@ -692,6 +797,7 @@ impl Checker {
             }
         };
         let body_ty = typed_body.ty();
+        if let Some(d) = &declared_ret { self.warn_unsigned_sub_widened(&typed_body, d); }
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;
@@ -756,6 +862,23 @@ impl Checker {
             body_ty
         };
 
+        // ADR-094: the emitted function returns the ANNOTATED type (what every caller expects).
+        // A literal whose own return type differs (a narrower numeric, a concrete type under a
+        // union/AnyVal annotation) is widened by the function's return coercion; one that cannot
+        // flow into the annotation is a clean type error.
+        let ret_type = match sig_ret {
+            Some(r) if &ret_type != r => {
+                if !self.types_compatible(&ret_type, r) {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!("Function returns {}, but its type annotation declares return type {}", ret_type, r),
+                    ));
+                }
+                r.clone()
+            }
+            _ => ret_type,
+        };
+
         let lambda_id = self.next_lambda_id();
         Ok(TypedExpr::Function {
             name: None,
@@ -781,6 +904,7 @@ impl Checker {
         expected_params: &[Type],
         expected_ret: &Type,
     ) -> Result<TypedExpr, Diagnostic> {
+        let declared_concrete = self.callback_declared_concrete.take();
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
         self.capture_stack.push(std::collections::HashMap::new());
@@ -920,6 +1044,7 @@ impl Checker {
             if !expected_params.is_empty()
                 && i == expected_params.len() - 1
                 && matches!(expected_params[i], Type::Int32)
+                && declared_concrete.as_ref().map_or(true, |d| d.get(i).copied().unwrap_or(true))
                 && param.type_ann.is_some()
                 && !matches!(typed_params[i].ty, Type::Int32)
             {
@@ -1063,6 +1188,7 @@ impl Checker {
             }
         };
         let body_ty = typed_body.ty();
+        if let Some(d) = &declared_ret { self.warn_unsigned_sub_widened(&typed_body, d); } else { self.warn_unsigned_sub_widened(&typed_body, expected_ret); }
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;
@@ -1138,6 +1264,19 @@ impl Checker {
             // polymorphic slot). Use TypeVar so codegen boxes the concrete result — ensures a
             // consistent tagged calling convention when the closure is called through a
             // polymorphic slot.
+            expected_ret.clone()
+        } else if expected_ret.is_numeric()
+            && body_ty.is_numeric()
+            && body_ty != *expected_ret
+            && self.types_compatible(&body_ty, expected_ret)
+        {
+            // Implicit numeric WIDENING at the lambda's return (spec §21, ADR-091): the expected
+            // function type declares a wider numeric return (a `([Int32, UInt8], …) => Int32` sort
+            // comparator whose body is a `UInt8` subtraction). Record the EXPECTED type as the
+            // lambda's return so its signature matches the slot it flows into; lowering then
+            // materialises the zext/sext/fpext on the return path (`lower_function_expr_with_id`'s
+            // return coercion). Recording the narrower body type left the closure returning an
+            // `i8` where the caller reads an `i32` (`lin_box_int32(i8)` — invalid LLVM).
             expected_ret.clone()
         } else {
             body_ty

@@ -1,0 +1,28 @@
+import { print } from "std/io"
+
+// A `val` function literal is checked against its function-type annotation (ADR-094).
+
+// Unannotated params take the annotated types.
+val inc: (Int32) => Int32 = (x) => x + 1
+
+// A literal may declare a wider parameter type or a narrower numeric return; the function
+// boundary widens to the annotated signature.
+val widen: (Int8) => Int32 = (x: Int32): Int32 => x + 1
+val promote: (UInt8) => Int32 = (x: UInt8): UInt8 => x
+
+// A literal may take fewer parameters than its annotation.
+val first: (Int32, Int32) => Int32 = (x) => x
+
+// Self-recursion keeps its tail-call optimisation.
+val count: (Int32, Int32) => Int64 = (n, acc) => if n == 0 then acc else count(n - 1, acc + 1)
+
+// The opaque `Function` type accepts any literal and stays callable at any type.
+val id: Function = (x) => x
+
+print(inc(3))
+print(widen(3))
+print(promote(200))
+print(first(7, 9))
+print(count(1000000, 0))
+print(id(1))
+print(id("a"))

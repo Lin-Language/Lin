@@ -318,6 +318,87 @@ val result = match x
     assert!(result.is_ok(), "Fully covered union match should be ok: {:?}", result.err());
 }
 
+#[test]
+fn test_match_guarded_else_only_rejected() {
+    let src = r#"
+val n: Int32 = 5
+val r = match n
+  else when n > 0 => "pos"
+"#;
+    let err = format!("{:?}", parse_and_check(src).err());
+    assert!(err.contains("has a guard"), "guarded else alone must be rejected: {err}");
+}
+
+#[test]
+fn test_match_guarded_else_then_plain_else_ok() {
+    let src = r#"
+val n: Int32 = 5
+val r = match n
+  else when n > 0 => "pos"
+  else => "other"
+"#;
+    let result = parse_and_check(src);
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+#[test]
+fn test_match_guarded_is_does_not_cover_variant() {
+    let src = r#"
+val x: Int32 | String = 42
+val r = match x
+  is Int32 when x > 0 => "pos"
+  is String => "s"
+"#;
+    let err = format!("{:?}", parse_and_check(src).err());
+    assert!(err.contains("non-exhaustive"), "guarded `is` must not cover its variant: {err}");
+}
+
+#[test]
+fn test_match_guarded_is_with_unguarded_sibling_ok() {
+    let src = r#"
+val x: Int32 | String = 42
+val r = match x
+  is Int32 when x > 0 => "pos"
+  is Int32 => "nonpos"
+  is String => "s"
+"#;
+    let result = parse_and_check(src);
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+fn match_diag_text(src: &str) -> String {
+    let (checker, result) = parse_and_check_with_checker(src);
+    let mut out = String::new();
+    for d in checker.diagnostics().iter().chain(result.err().iter().flatten()) {
+        out.push_str(&format!("{:?} {} {:?}\n", d.severity, d.message, d.help));
+    }
+    out
+}
+
+#[test]
+fn test_match_all_guarded_open_type_still_warns() {
+    let out = match_diag_text("val n: Int32 = 5\nval r = match n\n  is Int32 when n > 0 => \"pos\"\n");
+    assert!(out.contains("may be non-exhaustive"), "{out}");
+}
+
+#[test]
+fn test_match_guarded_else_with_unguarded_is_open_type_rejected() {
+    let out = match_diag_text("val n: Int32 = 5\nval r = match n\n  is 1 => \"one\"\n  else when n > 0 => \"pos\"\n");
+    assert!(out.contains("Error") && out.contains("add a final `else =>`"), "{out}");
+}
+
+#[test]
+fn test_match_guarded_else_only_bool_rejected() {
+    let out = match_diag_text("val b: Boolean = true\nval r = match b\n  else when b => 1\n");
+    assert!(out.contains("Error") && out.contains("add a final `else =>`"), "{out}");
+}
+
+#[test]
+fn test_match_guarded_else_after_full_cover_ok() {
+    let out = match_diag_text("val b: Boolean = true\nval r = match b\n  is true => 1\n  is false => 2\n  else when b => 3\n");
+    assert!(!out.contains("Error"), "{out}");
+}
+
 // M17: Transferability check
 #[test]
 fn test_async_function_return_type_rejected() {

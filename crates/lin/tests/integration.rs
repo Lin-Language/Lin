@@ -5650,6 +5650,56 @@ fn test_intrinsic_rejected_in_user_code() {
     );
 }
 
+/// Issue #37: an unsigned subtraction (computed at its own width, wraps on underflow) that is
+/// widened into a signed slot warns; it never fails `lin check`.
+#[test]
+fn test_unsigned_subtraction_into_signed_warns() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let check = |name: &str, src: &str| -> (bool, String) {
+        let p = ws.join(format!("target/lin_test_usub_{}_{}.lin", id, name));
+        fs::write(&p, src).unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout),
+        )
+    };
+    let msg = "wraps on underflow";
+
+    // Comparator: lambda return expected signed.
+    let (ok, o) = check(
+        "cmp",
+        "val apply = (f: (UInt8, UInt8) => Int32): Int32 => f(1, 5)\nval r = apply((a, b) => b - a)\n",
+    );
+    assert!(ok, "warnings must not fail check: {o}");
+    assert!(o.contains(msg), "comparator should warn: {o}");
+
+    // Annotated signed val.
+    let (ok, o) = check("val", "val a: UInt8 = 1\nval b: UInt8 = 5\nval d: Int32 = a - b\n");
+    assert!(ok && o.contains(msg), "annotated val should warn: {o}");
+
+    // Argument to a signed param.
+    let (ok, o) = check(
+        "arg",
+        "val k = (n: Int32): Int32 => n\nval a: UInt8 = 1\nval b: UInt8 = 5\nval z = k(a - b)\n",
+    );
+    assert!(ok && o.contains(msg), "signed param arg should warn: {o}");
+
+    // No warning: unsigned into unsigned, signed operands, literal-only subtraction.
+    let (ok, o) = check("uu", "val a: UInt8 = 1\nval b: UInt8 = 5\nval d: UInt8 = a - b\n");
+    assert!(ok && !o.contains(msg), "UInt8 into UInt8 must not warn: {o}");
+    let (ok, o) = check("ss", "val a: Int32 = 1\nval b: Int32 = 5\nval d: Int32 = a - b\n");
+    assert!(ok && !o.contains(msg), "Int32 operands must not warn: {o}");
+    let (ok, o) = check("lit", "val d: Int32 = 200 - 5\n");
+    assert!(ok && !o.contains(msg), "literal subtraction must not warn: {o}");
+}
+
 #[test]
 fn test_default_args_trailing_comma_still_curries() {
     // A trailing comma requests partial application even when defaults exist,
@@ -11860,7 +11910,10 @@ fn test_fmt_val_run_eq_alignment_preserved() {
 fn is_self_contained(source: &str) -> bool {
     !source.lines().any(|l| {
         let t = l.trim_start();
-        t.starts_with("import") && (t.contains("\"./") || t.contains("\"../"))
+        // A top-level `replace` (ADR-046) is only legal in a `*.test.lin`, which the temp-file
+        // check cannot reproduce.
+        t.starts_with("replace ")
+            || (t.starts_with("import") && (t.contains("\"./") || t.contains("\"../")))
     })
 }
 
@@ -16595,6 +16648,52 @@ print(readFile("x"))
         "expected test-only rejection, got:\n{}",
         err
     );
+}
+
+// ADR-046 amendment (#58): exports the compiler lowers inline (never a swappable `Named` call) used
+// to have `replace` silently ignored; they are now a compile error. Ordinary exports stay mockable.
+fn check_test_lin(body: &str) -> (bool, String) {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let path = ws.join(format!("target/lin_replace_inline_{}.test.lin", id));
+    fs::write(&path, body).unwrap();
+    let out = lin_cmd()
+        .args(["check", path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&path);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    (out.status.success(), combined)
+}
+
+#[test]
+fn test_replace_inline_lowered_exports_rejected() {
+    let cases = [
+        ("std/iter", "reduce", "<T, U>(arr: T[], init: U, f: (U, T, Int32) => U): U => init"),
+        ("std/iter", "map", "<T, U>(arr: T[], f: (T) => U): U[] => []"),
+        ("std/array", "length", "(x: AnyVal): Int32 => 0"),
+    ];
+    for (module, name, mock) in cases {
+        let (ok, out) = check_test_lin(&format!("import {{ {name} }} from \"{module}\"\nreplace {name} = {mock}\n"));
+        assert!(
+            !ok && out.contains(&format!("`{name}` from `{module}` is lowered inline")),
+            "{module} {name}: got:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn test_replace_ordinary_std_iter_export_still_allowed() {
+    let (ok, out) = check_test_lin(
+        "import { repeat } from \"std/iter\"\nreplace repeat = <T>(value: T, n: Int32 = -1): Stream => repeat(value, n)\n",
+    );
+    assert!(!out.contains("lowered inline"), "repeat wrongly rejected:\n{out}");
+    let _ = ok;
 }
 
 // -----------------------------------------------------------------------------
@@ -25051,6 +25150,95 @@ print(viaIfNull)
 }
 
 #[test]
+fn test_map_spread_recursive_nullable_record() {
+    // Issue #48: a self-recursive record (`l: Tree | Null`) spread into a map must materialize the
+    // Named-nullable child field (not box it as a raw pointer/garbage), and null stays a no-op.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val leaf: Tree = { "v": 2, "l": null }
+val t: Tree = { "v": 1, "l": leaf }
+val tn: Tree | Null = t
+val nn: Tree | Null = null
+val k = "a"
+val sp = (x: Tree | Null) => { ...x, [k]: 9 }
+print({ ...tn, [k]: 9 })
+print({ ...nn, [k]: 9 })
+print({ ...t, [k]: 9 })
+print({ ...leaf, [k]: 9 })
+print(sp(t))
+print(sp(null))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "l": {"v": 2, "l": null}, "a": 9}"#,
+            r#"{"a": 9}"#,
+            r#"{"v": 1, "l": {"v": 2, "l": null}, "a": 9}"#,
+            r#"{"v": 2, "l": null, "a": 9}"#,
+            r#"{"v": 1, "l": {"v": 2, "l": null}, "a": 9}"#,
+            r#"{"a": 9}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_map_spread_recursive_record_depth3_outlives_source() {
+    // Issue #48 review: a depth-3 recursive record (`l.l` non-null) spread into a map, where the
+    // map OUTLIVES the source tree (the tree is a function-local freed on return), so the
+    // materialized nested children must own their own references (TAG_RECORD box retains).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val k = "a"
+val build = () =>
+  val l3: Tree = { "v": 3, "l": null }
+  val l2: Tree = { "v": 2, "l": l3 }
+  val l1: Tree = { "v": 1, "l": l2 }
+  val n: Tree | Null = l1
+  { ...n, [k]: 9 }
+val m = build()
+val m2 = build()
+print(m)
+print(m2)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}, "a": 9}"#,
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}, "a": 9}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_map_spread_union_of_sealed_records() {
+    // Issue #48 (not reproducible as a crash; locked in as a regression): spreading a `P | Q`
+    // (optionally `| Null`) union of different sealed records into a map.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "x": Int32 }
+type Q = { "y": Int32 }
+val k = "a"
+val f = (b: Boolean): P | Q => if b then { "x": 1 } else { "y": 2 }
+val g = (b: Boolean): P | Q | Null => if b then { "x": 1 } else null
+val h = (u: P | Q): { String: Int32 } => { ...u, [k]: 1 }
+print({ ...f(true), [k]: 1 })
+print({ ...f(false), [k]: 1 })
+print({ ...g(true), [k]: 1 })
+print({ ...g(false), [k]: 1 })
+print(h(f(false)))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"x": 1, "a": 1}"#,
+            r#"{"y": 2, "a": 1}"#,
+            r#"{"x": 1, "a": 1}"#,
+            r#"{"a": 1}"#,
+            r#"{"y": 2, "a": 1}"#,
+        ]
+    );
+}
+
+#[test]
 fn test_computed_key_reduce_string_frequency() {
     // `{ ...acc, [id]: … }` in a reduce callback with a `{ String: Int32 }` seed.
     let output = run(r#"import { print } from "std/io"
@@ -25584,6 +25772,25 @@ val m = { [w]: 1 }
 m.entries(([k, v]) => print("${k}=${v}"))
 "#);
     assert_eq!(output, vec!["18446744073709551615=1"]);
+}
+
+#[test]
+fn test_uint64_map_inlined_entries_key_is_unsigned() {
+    // Annotated `{ UInt64: V }` receiver + an inlinable capturing lambda: this takes the
+    // `lower_entries_inline` slot-walk (`lin_map_raw_key_at`). Verified to FAIL when the
+    // TAG_UINT64 boxing in `lin_map_raw_key_at` is reverted.
+    let output = run(r#"import { print } from "std/io"
+import { entries } from "std/object"
+val w: UInt64 = 18446744073709551615
+val m: { UInt64: Int32 } = { [w]: 1 }
+var total = 0
+m.entries(([k, v]) =>
+  total = total + v
+  print("${k}=${v}")
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["18446744073709551615=1", "1"]);
 }
 
 #[test]
@@ -27379,6 +27586,158 @@ fn test_file_that_never_calls_run_fails() {
     assert!(stderr.contains("no tests ran"), "got:\n{}", stderr);
 }
 
+// ── Implicit numeric widening at return / call / literal positions ──────────────────────────────
+
+#[test]
+fn test_lambda_return_widens_unsigned_to_expected_int32() {
+    // A sort comparator whose body is `UInt8` arithmetic flows into the callback's declared
+    // `Int32` return. The lambda return used to skip the int-width coercion, so codegen boxed an
+    // `i8` as `lin_box_int32(i8)` (invalid LLVM). NOTE `y - x` on `UInt8` still WRAPS (spec §21:
+    // same-width arithmetic computes at that width), so the order of the first sort is wrong by
+    // design; widening each operand first gives the intended descending order.
+    let output = run(r#"import { print } from "std/io"
+import { sort } from "std/array"
+val toWide = (v: UInt8): Int32 => v
+val pairs: [Int32, UInt8][] = [[1, 5], [2, 9], [3, 1]]
+print(pairs.sort(([a, x], [b, y]) => y - x))
+print(pairs.sort(([a, x], [b, y]) => toWide(y) - toWide(x)))
+"#);
+    assert_eq!(output, vec!["[[3, 1], [2, 9], [1, 5]]", "[[2, 9], [1, 5], [3, 1]]"]);
+}
+
+#[test]
+fn test_numeric_widening_at_every_value_position() {
+    // Narrow signed/unsigned ints flowing into wider declared slots: call args, annotated
+    // returns, a lambda passed to a user HOF (callback return widening), array/tuple/record/map
+    // literal elements, `if` and `match` arms.
+    let output = run(r#"import { print } from "std/io"
+val u: UInt8 = 200
+val s: Int8 = -100
+val takeI64 = (n: Int64): Int64 => n * 2
+print(takeI64(u))
+print(takeI64(s))
+val retU = (x: UInt8): Int32 => x
+val retS = (x: Int8): Int64 => x
+print(retU(u))
+print(retS(s))
+val apply = (g: (UInt8) => Int32, v: UInt8): Int32 => g(v)
+print(apply(x => x, u))
+val arr: Int64[] = [u, s]
+print(arr)
+val tup: [Int32, Int64] = [u, s]
+print(tup)
+val obj: { "a": Int32, "b": Int64 } = { "a": u, "b": s }
+print(obj)
+val mp: { String: Int32 } = { "a": u, "b": s }
+print(mp)
+val i3 = (b: Boolean): Int32 => if b then u else s
+print(i3(true))
+print(i3(false))
+val m2 = (n: Int32): Int64 => match n
+  is 0 => s
+  else => u
+print(m2(0))
+print(m2(1))
+"#);
+    assert_eq!(output, vec![
+        "400", "-200", "200", "-100", "200", "[200, -100]", "[200, -100]",
+        r#"{"a": 200, "b": -100}"#, r#"{"a": 200, "b": -100}"#, "200", "-100", "-100", "200",
+    ]);
+}
+
+#[test]
+fn test_signed_narrow_int_record_field_keeps_sign() {
+    // An `Int8`/`Int16` stored into a record field was ZERO-extended into the TAG_INT32 payload,
+    // so -100 read back as 156 (and as 65436 for Int16).
+    let output = run(r#"import { print } from "std/io"
+val s: Int8 = -100
+val w: Int16 = -100
+val o = { "b": s, "c": w }
+print(o)
+print(o["b"])
+val o64: { "b": Int64 } = { "b": s }
+print(o64["b"])
+"#);
+    assert_eq!(output, vec![r#"{"b": -100, "c": -100}"#, "-100", "-100"]);
+}
+
+#[test]
+fn test_unsigned_array_index_zero_extends() {
+    // Unsigned indexes >= the same-width signed max were SIGN-extended (`b: UInt8 = 200` indexed
+    // -56 → out of bounds). Covers get/set on flat-scalar, string and record arrays (incl. the
+    // fused `arr[i]["field"]` read) with UInt8/UInt16 indexes, and a UInt32 index >= 2^31 that
+    // must report its real (unsigned) value in the out-of-bounds error.
+    let output = run(r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+val ints: Int32[] = range(0, 70000).map(i => i)
+val strs: String[] = range(0, 300).map(i => "s${i}")
+val recs: { "v": Int32 }[] = range(0, 300).map(i => { "v": i })
+val b: UInt8 = 200
+val h: UInt16 = 40000
+print(ints[b])
+print(ints[h])
+print(strs[b])
+print(recs[b]["v"])
+ints[b] = -1
+ints[h] = -2
+strs[b] = "x"
+print(ints[b])
+print(ints[h])
+print(strs[b])
+"#);
+    assert_eq!(output, vec!["200", "40000", "s200", "200", "-1", "-2", "x"]);
+    let err = run_expect_err(r#"import { print } from "std/io"
+val w: UInt32 = 3000000000
+val small: Int32[] = [1, 2, 3]
+print(small[w])
+"#);
+    assert!(err.contains("array index 3000000000 out of bounds"), "{err}");
+}
+
+// ── Safe bracket access on typed maps: `m[k]` is `V | Null` for every key type (§6.1) ───────────
+
+#[test]
+fn test_map_index_is_nullable_for_every_key_type() {
+    for key_ty in ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64"] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+val m: {{ {key_ty}: Int32 }} = {{ 1: 10, 2: 20 }}
+val hit: {key_ty} = 1
+val miss: {key_ty} = 3
+print(m[miss])
+print(m[hit])
+print(m[miss] ?? -1)
+print(m[miss] == null)
+val x = m[hit]
+if x != null then print(x + 1) else print("none")
+val bytes: {{ {key_ty}: UInt8 }} = {{ 1: 0 }}
+print(bytes[hit])
+print(bytes[hit] == null)
+print(bytes[miss] == null)
+"#
+        );
+        let output = run(&src);
+        assert_eq!(
+            output,
+            vec!["null", "10", "-1", "true", "11", "0", "false", "true"],
+            "key type {key_ty}"
+        );
+        let err = run_expect_err(&format!(
+            "val m: {{ {key_ty}: Int32 }} = {{ 1: 10 }}\nval k: {key_ty} = 1\nval v: Int32 = m[k]\n"
+        ));
+        assert!(err.contains("Int32 | Null"), "key type {key_ty}: {err}");
+    }
+    let output = run(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 1 }
+val k = "zz"
+print(m[k])
+print(m[k] ?? -1)
+"#);
+    assert_eq!(output, vec!["null", "-1"]);
+    let err = run_expect_err("val m: { String: Int32 } = {}\nval k = \"a\"\nval v: Int32 = m[k]\n");
+    assert!(err.contains("Int32 | Null"), "{err}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Bundled link toolchain (ADR-089): lld + static musl, no system C compiler needed.
 //
@@ -27768,6 +28127,148 @@ fn test_int_keyed_map_object_pattern_rejected_in_params_and_match_and_aliases() 
     }
 }
 
+// ---------------------------------------------------------------------------
+// ADR-094: a `val` function literal is checked AGAINST its function-type annotation (issue #38)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_val_fn_annotation_unannotated_params_take_annotation_types() {
+    let out = run(r#"import { print } from "std/io"
+val inc: (Int32) => Int32 = (x) => x + 1
+type H = (Int32, Int32) => Int32
+val add: H = (x, y) => x + y
+val first: H = (x) => x
+val h: (Int32, Int32) => Null = (x) => print(x)
+print(inc(3))
+print(add(1, 2))
+print(first(7, 9))
+h(5, 6)
+"#);
+    assert_eq!(out, vec!["4", "3", "7", "5"]);
+}
+
+#[test]
+fn test_val_fn_annotation_numeric_widening_at_boundary() {
+    let out = run(r#"import { print } from "std/io"
+val w: (Int8) => Int32 = (x: Int32): Int32 => x + 1
+val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x
+val f: (Int32) => Float64 = (x) => x
+val u: (Int32) => Int32 | String = (x) => x
+val g: (Int32, Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y
+print(w(3))
+print(k(200))
+print(f(2))
+print(u(3))
+print(g(3, 4))
+"#);
+    assert_eq!(out, vec!["4", "200", "2.0", "3", "7"]);
+}
+
+#[test]
+fn test_val_fn_annotation_function_alias_and_anyval_thunks() {
+    let out = run(r#"import { print } from "std/io"
+val f: Function = (a: Int32): Int32 => a + 1
+val a: () => AnyVal = () => 5
+val b: () => AnyVal = () => "s"
+val ts: (() => AnyVal)[] = [a, b]
+print(f(1))
+print(ts[0]())
+print(ts[1]())
+"#);
+    assert_eq!(out, vec!["2", "5", "s"]);
+}
+
+#[test]
+fn test_val_fn_annotation_self_and_mutual_recursion_keep_tco() {
+    let out = run(r#"import { print } from "std/io"
+val loop: (Int32, Int32) => Int64 = (n, acc) => if n == 0 then acc else loop(n - 1, acc + 1)
+val wl: (Int8, Int32) => Int64 = (n: Int32, acc: Int32): Int64 => if n == 0 then acc else wl(0, acc + 1)
+val isEven: (Int32) => Boolean = (n) => if n == 0 then true else isOdd(n - 1)
+val isOdd: (Int32) => Boolean = (n: Int32): Boolean => if n == 0 then false else isEven(n - 1)
+print(loop(10000000, 0))
+print(wl(5, 0))
+print(isEven(10))
+"#);
+    assert_eq!(out, vec!["10000000", "1", "true"]);
+}
+
+#[test]
+fn test_val_fn_annotation_incompatible_literals_are_clean_errors() {
+    for src in [
+        // return String vs Int32 (inferred and declared)
+        "val f: (Int32) => Int32 = (x) => \"s\"\n",
+        "val s: (Int32) => Int32 = (x: Int32): String => \"a\"\n",
+        // narrower annotated return than the literal's
+        "val n: (Int8) => Int8 = (x: Int32): Int32 => x\n",
+        // literal parameter narrower than / unrelated to the annotated one
+        "val e: (Int32) => Boolean = (n: UInt8) => true\n",
+        "val e: (Int32) => Int32 = (x: String): Int32 => 1\n",
+        // more parameters than the annotation (callers could never supply them)
+        "val g: (Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y\n",
+        "val g: (Int32) => Int32 = (x: Int32, y: Int32): Int32 => x + y\n",
+        // default value under a different annotated parameter type
+        "val g: (Int32) => Int32 = (x: Int64 = 1) => 0\n",
+        // generic literal under a concrete annotation
+        "val f: (Int32) => Int32 = <T>(a: T): String => \"s\"\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{}print(1)\n", src));
+        assert!(!err.contains("panicked"), "crash instead of a clean error for:\n{}\n{}", src, err);
+        assert!(!err.contains("codegen error"), "codegen error instead of a type error for:\n{}\n{}", src, err);
+        assert!(!err.is_empty(), "expected a type error for:\n{}", src);
+    }
+}
+
+#[test]
+fn test_map_spread_if_of_differently_typed_maps_is_rejected() {
+    // `if c then a else b` over `{String: Int32}` / `{String: Int64}` must not be accepted into a
+    // `{String: Int64}` map: spreads copy values unconverted, so the Int32 values would be misread.
+    let err = run_expect_err(r#"val f = (c: Boolean, a: { String: Int32 }, b: { String: Int64 }) =>
+  val m: { String: Int64 } = { ...(if c then a else b) }
+  m
+"#);
+    assert!(err.contains("not exactly"), "got: {err}");
+}
+
+#[test]
+fn test_int_literal_with_annotated_callback_is_not_an_index_param_error() {
+    // Issue #36: `T` bound to Int32 by the literal `5` must not make an `Int64`-annotated callback
+    // parameter look like a (wrongly annotated) iterator index. It type-checks, builds and runs.
+    let out = run(r#"import { print } from "std/io"
+val f = <T>(arr: T[], item: T, g: (T) => Boolean) => g(item)
+print(f([], 5, (x: Int64) => x > 1))
+print(f([], 0, (x: Int64) => x > 1))
+"#);
+    assert_eq!(out, vec!["true", "false"]);
+
+    // A T pinned by a NON-literal argument is not rebound by the annotation: still rejected.
+    let err_pinned = run_expect_err(r#"import { print } from "std/io"
+val f = <T>(arr: T[], g: (T) => Boolean) => g(arr[0])
+val xs: Int32[] = [1, 2]
+print(f(xs, (x: Int64) => x > 1))
+"#);
+    assert!(!err_pinned.is_empty(), "expected a rejection");
+
+    // A genuine wrong index annotation still gets the dedicated message.
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { map } from "std/iter"
+print(map([1, 2, 3], (x, i: String) => x))
+"#);
+    assert!(
+        err.contains("index parameter of an iterator callback must be Int32"),
+        "got: {}",
+        err
+    );
+    let err2 = run_expect_err(r#"
+val apply = (f: (Int32, Int32) => Int32) => f(1, 2)
+val r = apply((x, i: String) => x)
+"#);
+    assert!(
+        err2.contains("index parameter of an iterator callback must be Int32"),
+        "got: {}",
+        err2
+    );
+}
+
 #[test]
 fn test_anyval_map_not_assignable_to_concrete_map() {
     // Issue #30 / ADR-093: `{ String: AnyVal } -> { String: Int64 }` does no value conversion,
@@ -27847,6 +28348,65 @@ fn test_anyval_in_union_alias_fixed_and_record_not_assignable_to_concrete() {
         let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{src}print(1)\n"));
         assert!(err.contains("Expected type"), "expected rejection for:\n{src}\ngot: {err}");
     }
+}
+
+#[test]
+fn test_val_fn_annotation_function_alias_keeps_unannotated_literal_generic() {
+    // `val id: Function = (x) => x` must stay callable at several types (as before ADR-094).
+    let out = run(r#"import { print } from "std/io"
+val id: Function = (x) => x
+print(id(1))
+print(id("a"))
+"#);
+    assert_eq!(out, vec!["1", "a"]);
+}
+
+#[test]
+fn test_val_fn_annotation_alias_of_anyval_fn_type_is_not_opaque() {
+    // `type Handler = (AnyVal) => AnyVal` resolves to the same shape as `Function` but is a
+    // written signature: the literal is checked against it, not treated as opaque.
+    let out = run(r#"import { print } from "std/io"
+type Handler = (AnyVal) => AnyVal
+val h: Handler = (x: Int32): Int32 => x + 1
+val g: Handler = (x) => x
+print(h(1))
+print(g("s"))
+"#);
+    assert_eq!(out, vec!["2", "s"]);
+}
+
+#[test]
+fn test_val_fn_annotation_function_typed_param_must_match_exactly() {
+    for src in [
+        "val apply: ((Int32) => Int32) => Int64 = (g: (Int64) => Int64) => g(5)\n",
+        "val apply: ((Int32) => Int32) => Int64 = (g: (Int32) => Int64) => g(5)\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{}print(1)\n", src));
+        assert!(err.contains("function-typed parameters"), "got:\n{}", err);
+    }
+    let out = run(r#"import { print } from "std/io"
+val apply: ((Int32) => Int32) => Int32 = (g: (Int32) => Int32) => g(5)
+val inc: (Int32) => Int32 = (x) => x + 1
+print(apply(inc))
+"#);
+    assert_eq!(out, vec!["6"]);
+}
+
+#[test]
+fn test_unannotated_fn_widening_int_return_is_coerced() {
+    let out = run(r#"import { print } from "std/io"
+val f = (x: Int8): Int32 => x
+val h = (x: UInt8): Int16 => x
+print(f(3))
+print(h(200))
+"#);
+    assert_eq!(out, vec!["3", "200"]);
+}
+
+#[test]
+fn test_example_annotated_fn_vals() {
+    let out = run(&fs::read_to_string(workspace_root().join("examples/annotated-fn-vals/main.lin")).unwrap());
+    assert_eq!(out, vec!["4", "4", "200", "7", "1000000", "1", "a"]);
 }
 
 // -----------------------------------------------------------------------------

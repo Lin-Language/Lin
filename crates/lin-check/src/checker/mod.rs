@@ -44,6 +44,9 @@ pub struct Checker {
     /// failure, so a half-typed file still yields the types of what did check). The span pair
     /// identifies the AST node; the LSP uses it to type a dot-completion receiver.
     pub expr_types: Vec<(Span, Span, String)>,
+    /// The zonked `Type` behind each `expr_types` entry (same order). LSP only: lets it ask the
+    /// compat check (`compat::is_compatible_env`) about a receiver instead of comparing rendered names.
+    pub expr_types_raw: Vec<(Span, Span, Type)>,
     /// Pre-resolved import types: (module_path, export_name) -> Type.
     /// When set, used instead of fresh TypeVars for import bindings.
     pub import_types: std::collections::HashMap<(String, String), Type>,
@@ -73,6 +76,11 @@ pub struct Checker {
     protected_type_vars: std::collections::HashSet<u32>,
     /// Slots of mutable global (`var`) bindings. Used by the async var-capture check.
     mutable_global_slots: std::collections::HashMap<usize, String>,
+    /// Set by a call site just before checking a callback argument: for each declared callback
+    /// parameter, whether the iterator index-parameter check applies (`false` = skip: a type
+    /// variable bound only by a literal default). Set only for a bare lambda argument and taken at
+    /// the start of `infer_function_with_hints` (issue #36). `None` = unknown, apply the check.
+    pub(crate) callback_declared_concrete: Option<Vec<bool>>,
     /// Affine resource tracking (streams brief §7): slots of `Stream`-typed `val` bindings that
     /// have already been CONSUMED (read as a value). A `Stream` is use-at-most-once; reading the
     /// same binding twice is a use-after-move ERROR. Flow-sensitive: if/match snapshot this set
@@ -202,6 +210,7 @@ impl Checker {
             record_expr_types: false,
             expr_type_records: Vec::new(),
             expr_types: Vec::new(),
+            expr_types_raw: Vec::new(),
             import_types: std::collections::HashMap::new(),
             import_overloads: std::collections::HashMap::new(),
             stdlib_export_index: std::collections::HashMap::new(),
@@ -210,6 +219,7 @@ impl Checker {
             solved_type_vars: std::collections::HashMap::new(),
             protected_type_vars: std::collections::HashSet::new(),
             mutable_global_slots: std::collections::HashMap::new(),
+            callback_declared_concrete: None,
             consumed_streams: std::collections::HashSet::new(),
             lenient_json: false,
             allow_intrinsics: false,
@@ -343,8 +353,9 @@ impl Checker {
         // a type var solved after the expression was inferred renders concretely. Done before the
         // error check: a file with errors still reports the types of what did check.
         for (span, full_span, ty) in std::mem::take(&mut self.expr_type_records) {
-            let rendered = crate::zonk::zonk_type(&ty, &self.solved_type_vars).to_string();
-            self.expr_types.push((span, full_span, rendered));
+            let zonked = crate::zonk::zonk_type(&ty, &self.solved_type_vars);
+            self.expr_types.push((span, full_span, zonked.to_string()));
+            self.expr_types_raw.push((span, full_span, zonked));
         }
 
         if self.diagnostics.iter().any(|d| d.severity == lin_common::Severity::Error) {
@@ -589,6 +600,11 @@ impl Checker {
         }
     }
 
+    /// The type environment (named `type` decls), for compat queries against recorded types.
+    pub fn type_env(&self) -> &TypeEnv {
+        &self.env
+    }
+
     pub(crate) fn define_intrinsic(&mut self, name: &str, ty: Type) {
         let slot = self.env.define(name.to_string(), ty, false);
         self.intrinsic_slots.insert(slot, name.to_string());
@@ -681,7 +697,7 @@ impl Checker {
     /// hoisting of inner function literals within a closure or function body.
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
         for stmt in stmts {
-            if let Stmt::Val { pattern, value, .. } = stmt {
+            if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
                 if let Expr::Function { type_params, params, return_type, .. } = value {
                     let name_and_span = match pattern {
                         lin_parse::ast::Pattern::Ident(n, sp) => Some((n.clone(), *sp)),
@@ -721,12 +737,33 @@ impl Checker {
                             _ => Type::TypeVar(self.env.next_slot() as u32),
                         };
                         let required = params.iter().filter(|p| p.default.is_none()).count();
-                        let fn_type = Type::Function {
+                        let mut fn_type = Type::Function {
                             params: param_types,
                             ret: Box::new(ret_type),
                             required,
                             lset: crate::types::LambdaSet::Top,
                         };
+                        // ADR-094: a `val` binding annotated with a (non-opaque) function type is
+                        // typed by that ANNOTATION everywhere — callers, self-recursive calls inside
+                        // the body, exports — so the forward-declared signature is the annotation,
+                        // not the literal's own parameter list. The literal is then checked against
+                        // it in `check_stmt` (`infer_function`'s `expected_sig`).
+                        if type_params.is_empty() {
+                            if let Some(ann) = type_ann {
+                                if let Ok(Type::Function { params: ap, ret: ar, required: areq, .. }) =
+                                    resolve_type_spanned(ann, &env_for_resolve)
+                                {
+                                    if !fn_annotation_is_opaque(ann, &ap, &ar) {
+                                        fn_type = Type::Function {
+                                            params: ap,
+                                            ret: ar,
+                                            required: areq,
+                                            lset: crate::types::LambdaSet::Top,
+                                        };
+                                    }
+                                }
+                            }
+                        }
                         // ADR-074: register as a function overload. A name with several function
                         // definitions in this scope forms an overload set; resolution at the call
                         // site selects by argument types. The first definition is the primary.
@@ -761,4 +798,15 @@ impl Checker {
     fn forward_declare_functions(&mut self, module: &Module) {
         self.forward_declare_functions_in(&module.statements);
     }
+}
+
+/// True when a `val` annotation denotes the opaque `Function` type. Decided from SYNTAX, not the
+/// resolved shape: only the bare name `Function`. A written function type — and an alias of one,
+/// even `type Handler = (AnyVal) => AnyVal`, which resolves to the same shape — has a definite
+/// arity and calling convention and is checked against like any other signature.
+pub(crate) fn fn_annotation_is_opaque(ann: &lin_parse::ast::TypeExpr, params: &[Type], ret: &Type) -> bool {
+    matches!(ann, lin_parse::ast::TypeExpr::Named(n, _) if n == "Function")
+        && params.len() == 1
+        && matches!(params[0], Type::TypeVar(n) if n == u32::MAX)
+        && matches!(ret, Type::TypeVar(n) if *n == u32::MAX)
 }

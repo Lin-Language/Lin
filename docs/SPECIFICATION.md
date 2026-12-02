@@ -549,7 +549,13 @@ key alias from one to the other changes the type. See ADR-055.
 
 - `m[k]` requires `k` to match the map's **key type** (`String` for a `{ String: T }` map, the
   integer family for a `{ Int: T }` map) and yields `T | Null` (a missing key is `Null`, consistent
-  with the §6.1 safe-bracket rule). A key of the wrong kind — a numeric key into a `{ String: T }`
+  with the §6.1 safe-bracket rule). This holds for **every** key type: `String` and all eight
+  integer families, including the compact unsigned-key maps (`{ UInt8: T }` and so on). A missing
+  key reads back as `Null`, never as `0` or a stale value, even when `T` is itself a narrow scalar.
+  The one refinement is flow narrowing. Inside `if m[k] != null then …`, or after a write
+  `m[k] = v` where `m` and `k` are plain identifiers or string literals, a re-read of the *same*
+  `m[k]` is narrowed to `T` until `m` or `k` is reassigned or a call intervenes. A different key
+  expression is not narrowed. A key of the wrong kind — a numeric key into a `{ String: T }`
   map, or a string key into a `{ Int: T }` map — is a compile-time error; the read and write key
   rules are symmetric. For the *defaulted* read, `m[k] ?? default` uses the built-in null-coalescing operator
   `??` (§8.3); for a keyed default the dot-applicable `object.get(m, k, default)` (`std/object`)
@@ -974,7 +980,7 @@ Dot syntax is not used for JSON field access.
 
 Destructuring an integer-keyed map `{ Int: V }` with an object pattern (`val { "k": v, ...rest } = m`) (naming at least one field) is a compile-time error — in `val`, function parameters and `match` arms alike: its keys are not strings. Rest-only `{ ...r }` is allowed. Read entries with `m[k]`.
 
-**`[]` array indexing is positive-only.** A negative index `arr[-1]` is a runtime out-of-bounds error, not a wrap-around. Use `std/array`'s `at(arr, -1)` for safe negative/wraparound access (e.g. `arr.at(-1)` returns the last element, `arr.at(-5, default)` returns the default when out of range).
+**`[]` array indexing is positive-only.** An index may be any integer type, and it is read by its numeric value: an unsigned index is never reinterpreted as negative, so `arr[b]` with `b: UInt8 = 200` reads element 200. A negative index `arr[-1]` is a runtime out-of-bounds error, not a wrap-around. Use `std/array`'s `at(arr, -1)` for safe negative/wraparound access (e.g. `arr.at(-1)` returns the last element, `arr.at(-5, default)` returns the default when out of range).
 
 Because `Null` propagates, you may chain accesses through unknown structures without intermediate checks:
 
@@ -1351,7 +1357,7 @@ A `match` that omits `else` must exhaustively cover the static type of the scrut
 - For closed unions whose arms are all `is` patterns over primitive types, `Null`, or literal values, exhaustiveness is a **compile-time error** when not covered.
 - For all other patterns (`has`, structural shapes, tagged unions, mixed arms), exhaustiveness is a **warning** only.
 
-Adding `else` always satisfies exhaustiveness.
+Adding a guard-free `else` always satisfies exhaustiveness. Guarded arms (`else when cond =>`, `is T when cond =>`) never count towards coverage, because the guard may be false: a guarded `else` is not a catch-all and a guarded `is T` does not cover `T`. If the only catch-all is a guarded `else` and the guard-free arms do not fully cover a closed type (a union or `Boolean`), the match is a compile-time error ("match is not exhaustive", help: add a final `else =>`). A match whose arms are all guarded with no `else` receives the ordinary non-exhaustive diagnostic for its scrutinee type.
 
 ## 13. Type Narrowing
 
@@ -1443,6 +1449,15 @@ last. See §15.6 for the full semantics.
 val greet = (name: String, greeting: String = "Hello") =>
   "${greeting}, ${name}"
 ```
+
+A `val` bound to a function-type annotation is checked against it (as `var` is):
+unannotated parameters take the annotated types, the body must produce the annotated
+return type, and callers always see the annotation. The literal may declare wider
+parameter types (`(x: Int32)` under `(Int8) => …`) or a narrower numeric return (widened
+at the boundary), and may take fewer parameters than the annotation; it may not take more,
+declare a parameter that does not accept the annotated one, or return something not
+assignable to the annotated return type — those are type errors. The opaque `Function`
+annotation imposes no signature (the binding keeps the literal's own function type).
 
 ### 14.6 Function Overloading
 
@@ -2088,6 +2103,8 @@ Numeric values automatically widen between numeric types when used in arithmetic
 - An integer combined with a floating-point value widens to a floating-point type large enough to hold the integer exactly when possible, otherwise to the larger floating-point family.
 - Two floating-point values widen to the larger.
 
+**Unsigned subtraction warning.** Arithmetic on two same-width narrow operands is computed at that width, so `a - b` over `UInt8` values wraps on underflow (`1 - 5 = 252`) *before* any widening to the destination. When such a subtraction — both operands an unsigned integer type, and not both integer literals — flows into a **signed** integer slot (an annotated `val`, a function/lambda return whose expected type is signed, or an argument to a signed parameter), the checker emits a **warning** (not an error; `lin check` still succeeds). The classic case is a sort comparator `([a, x], [b, y]) => y - x` over `UInt8` values, which silently sorts wrongly. Widen the operands first, e.g. `val dy: Int32 = y; val dx: Int32 = x; dy - dx`. Unsigned-to-unsigned and signed-operand subtractions never warn.
+
 Explicit narrowing — assigning a wider numeric to a narrower one, or any floating-point to an integer — requires an explicit cast via stdlib and is a runtime error if the value cannot be represented exactly (for the float→int casts). Implicit narrowing is a compile-time error.
 
 The explicit-narrowing mechanism is a family of `std/number` cast functions, each truncating to the named width with two's-complement (`as`-cast) semantics:
@@ -2115,6 +2132,20 @@ Each integer-narrowing name is an **overload pair** distinguished by the argumen
 Both overloads produce identical low bits with the same two's-complement (`as`-cast) truncation; the argument type only records whether the source was unsigned or signed. Truncation never fails — an out-of-range value silently keeps its low bits. `toInt32` follows the same shape with a `Float64` overload in place of the unsigned one: `(Float64) => Int32` truncates a float toward zero, `(Int64) => Int32` truncates a wide signed integer to its low 32 bits. These casts are the byte-extraction primitives used by `std/bytes` (§27.3) and are generally useful wherever explicit width control is needed.
 
 > **Caution.** Reading a narrow integer field *back* into wide arithmetic does **not** auto-widen the expression: a suffixless literal next to a narrow operand adopts that operand's width (per the literal-inference rule below), so `153 * month` with `month: UInt8` computes at `UInt8` width and silently overflows. Either widen the field read first (`val m: Int64 = d["month"]`) or keep hot-path numeric fields at `Int64` and narrow only at the storage boundary.
+
+**Where widening applies.** A narrower numeric value widens implicitly wherever it flows into a slot declared wider: a `val`/`var` annotation, a call argument, an annotated function's return, a lambda's return when the expected function type declares a wider return (e.g. a `sort` comparator's `Int32`), array/tuple/record/map literal elements, and `if`/`match` arms. An unsigned value zero-extends and a signed value sign-extends. The widening applies to the *result* of an expression, not its operands (see the caution above). So same-width unsigned arithmetic **wraps** before it widens:
+
+```lin
+import { sort } from "std/array"
+val pairs: [Int32, UInt8][] = [[1, 5], [2, 9], [3, 1]]
+val wrong = pairs.sort(([a, x], [b, y]) => y - x)   // UInt8 1 - 5 = 252: wrong order
+val right = pairs.sort(([a, x], [b, y]) =>
+  val dy: Int32 = y
+  val dx: Int32 = x
+  dy - dx)
+```
+
+Widen the operands first, as in `right`, whenever the arithmetic can go negative or overflow at the narrow width (ADR-091).
 
 Literal inference: a numeric literal with an explicit type suffix (e.g. `5i64`, `3.14f32`, §2.6) is fixed at that type, overriding context — assigning it where an incompatible type is expected is a type error. A suffixless literal takes the type required by its surrounding context if one exists; otherwise integer literals default to `Int32` and floating-point literals default to `Float64`. An integer literal whose value exceeds `Int32`'s range but has no wider context does **not** truncate: its default widens to the smallest type that preserves the value (`Int64`, or `UInt64` for a decimal above `Int64`'s max). A literal that does not fit its required (context or suffix) type is a compile-time error, never a silent truncation.
 

@@ -116,6 +116,8 @@ match x
 
 The arm matches if the pattern matches **and** the guard is `true`. If the guard fails, matching continues to the next arm.
 
+Because a guard can fail, a guarded arm never counts towards exhaustiveness: `else when cond =>` is not a catch-all, and `is T when cond =>` does not cover `T`. See [Exhaustiveness](#exhaustiveness).
+
 ## `else` catch-all
 
 `else` always matches. It must be the last arm:
@@ -134,7 +136,7 @@ For closed unions matched entirely with `is` patterns over primitive types (`is 
 
 For all other patterns (`has`, structural shapes, tagged unions, mixed arms), exhaustiveness is checked at runtime: a non-exhaustive `match` with no `else` terminates the program when no arm matches.
 
-Adding `else` always satisfies exhaustiveness.
+Adding a guard-free `else` always satisfies exhaustiveness. Guarded arms are ignored when checking coverage. If the only catch-all is a guarded `else when ...` arm and the guard-free arms do not fully cover a closed type (a union or `Boolean`), the match is a compile error ("match is not exhaustive", with a hint to add a final `else =>`). A match whose arms are all guarded and has no `else` gets the usual "may be non-exhaustive" warning.
 
 ## Narrowing
 

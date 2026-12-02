@@ -616,6 +616,7 @@ impl Checker {
         }
 
         if &actual_ty != expected && actual_ty.is_numeric() && expected.is_numeric() {
+            self.warn_unsigned_sub_widened(&inferred, expected);
             Ok(TypedExpr::Coerce {
                 span: inferred.span(),
                 from: actual_ty,
@@ -624,6 +625,43 @@ impl Checker {
             })
         } else {
             Ok(inferred)
+        }
+    }
+
+    /// Warn when a subtraction of two UNSIGNED integers (computed at their own width, spec §21, so
+    /// it wraps on underflow) is widened into a SIGNED integer slot — the classic
+    /// `(a, b) => b - a` sort comparator over `UInt8` that silently mis-sorts. A subtraction whose
+    /// operands are both integer literals is exempt.
+    pub(crate) fn warn_unsigned_sub_widened(&mut self, inferred: &TypedExpr, expected: &Type) {
+        if !expected.is_signed() {
+            return;
+        }
+        // Look through a block's tail expression (a lambda body like `{ val q = ..; a - b }`).
+        let mut inferred = inferred;
+        while let TypedExpr::Block { expr, .. } = inferred {
+            inferred = expr;
+        }
+        let actual = &inferred.ty();
+        if !actual.is_unsigned() {
+            return;
+        }
+        if let TypedExpr::BinaryOp { left, op: BinOp::Sub, right, span, .. } = inferred {
+            let both_lits = matches!(**left, TypedExpr::IntLit(..)) && matches!(**right, TypedExpr::IntLit(..));
+            if left.ty().is_unsigned() && right.ty().is_unsigned() && !both_lits {
+                self.diagnostics.push(
+                    Diagnostic::warning(
+                        *span,
+                        format!(
+                            "this subtraction is computed as {} and wraps on underflow before widening to {}",
+                            actual, expected
+                        ),
+                    )
+                    .with_help(format!(
+                        "widen the operands first (e.g. `val x: {0} = a; val y: {0} = b; x - y`)",
+                        expected
+                    )),
+                );
+            }
         }
     }
 
@@ -719,7 +757,7 @@ impl Checker {
             Expr::If { condition, then_branch, else_branch, span, .. } => self.infer_if(condition, then_branch, else_branch, *span),
             Expr::Match { scrutinee, arms, span, .. }     => self.infer_match(scrutinee, arms, *span),
             Expr::Block(stmts, final_expr, span, _)      => self.infer_block(stmts, final_expr, *span),
-            Expr::Function { type_params, params, return_type, body, span, .. } => self.infer_function(type_params, params, return_type, body, *span, None),
+            Expr::Function { type_params, params, return_type, body, span, .. } => self.infer_function(type_params, params, return_type, body, *span, None, None),
             Expr::Object(fields, span, _)                => self.infer_object(fields, *span),
             Expr::Array(elements, span, _)               => self.infer_array(elements, *span),
             Expr::Assign { target, value, span }      => self.infer_assign(target, value, *span),
@@ -3633,6 +3671,12 @@ impl Checker {
 
 /// The static type of a spread SOURCE as it exists at runtime: a checker-inserted `Coerce`
 /// does not convert a map/record spread's entries, so look through it to the source type.
+///
+/// Only a TOP-LEVEL `Coerce` is looked through, deliberately: a `Coerce` nested inside an
+/// `if`/`match` branch is not expected to reach here. `check_branch_against` only requires a
+/// branch to be compatible with the expected type (it does not wrap map/record branches in a
+/// `Coerce`), and the branch types flow into the `if`'s `result_type` unchanged. No program
+/// reaching the nested case was found.
 fn spread_source_ty(t: &TypedExpr) -> Type {
     match t {
         TypedExpr::Coerce { from, .. } => from.clone(),
