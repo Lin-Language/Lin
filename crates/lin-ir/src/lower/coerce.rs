@@ -684,6 +684,12 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         if is_sealed_scalar_repr(param_ty) {
             builder.register_owned(dst, param_ty.clone());
         }
+        // A `*SumNode` arg flowing into a NON-sum union param (`S | Null`, Json): codegen MATERIALIZES
+        // it into a fresh boxed map (`TaggedVal*` + `LinObject`) the callee only borrows. Register
+        // it owned so the call scope releases it, else every call leaks the whole subtree (#159).
+        if crate::repr::sum_type_eligible(arg_ty) && is_union_ty(param_ty) && !crate::repr::sum_type_eligible(param_ty) {
+            builder.register_owned(dst, param_ty.clone());
+        }
         return dst;
     }
     arg
@@ -1261,6 +1267,14 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
         builder.unregister_owned(t);
         builder.register_owned(coerced, slot_ty.clone());
     } else if made_fresh_array && coerced != t {
+        builder.register_owned(coerced, slot_ty.clone());
+    } else if coerced != t
+        && crate::repr::sum_type_eligible(value_ty)
+        && !crate::repr::sum_type_eligible(slot_ty)
+        && is_union_ty(slot_ty)
+    {
+        // `*SumNode` bound into a non-sum union slot (`val o: Ex | Null = e`): codegen MATERIALIZES a
+        // fresh independent boxed map; the source node keeps its own scope. Own the box (#159).
         builder.register_owned(coerced, slot_ty.clone());
     } else {
         register_nr_projection(t, coerced, value_ty, slot_ty, builder);

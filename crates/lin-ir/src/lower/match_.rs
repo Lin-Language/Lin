@@ -789,6 +789,8 @@ pub(crate) fn lower_match(
     // Collect (arm_result, predecessor_block) for a Phi in the merge block — a shared
     // Copy target would be overwritten per-arm by the single-pass codegen.
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
+    let mut sum_mat_arms = 0usize;
+    let mut other_arms = 0usize;
 
     for (i, arm) in arms.iter().enumerate() {
         let is_last = i == arms.len() - 1;
@@ -886,8 +888,24 @@ pub(crate) fn lower_match(
                 // registration, a read-retain, and the `lin_box_record` box registered above.
                 builder.unregister_owned_once(raw_scrut);
             }
+            // A `*SumNode` arm value flowing into a NON-sum union result is MATERIALIZED to a fresh,
+            // independent boxed map by the coerce (#159): the merge owns the box, and the raw node
+            // stays with this arm's scope, so release it with the arm instead of keeping it.
+            let sum_materialized = arm_val != arm_raw
+                && crate::repr::sum_type_eligible(&arm_ty)
+                && !crate::repr::sum_type_eligible(result_type)
+                && is_union_ty(result_type);
+            if sum_materialized {
+                sum_mat_arms += 1;
+            } else if !matches!(arm_ty, Type::Null) {
+                other_arms += 1;
+            }
             // Release this arm's owned temps, keeping the result and its raw pre-coercion temp.
-            builder.pop_scope_releasing_keep(&[arm_val, arm_raw]);
+            if sum_materialized {
+                builder.pop_scope_releasing_keep(&[arm_val]);
+            } else {
+                builder.pop_scope_releasing_keep(&[arm_val, arm_raw]);
+            }
             incomings.push((arm_val, builder.current_block));
             builder.terminate(Terminator::Jump(merge_block));
         } else {
@@ -913,6 +931,10 @@ pub(crate) fn lower_match(
     // Only CONCRETE rc merge results are owned (see lower_if): a boxed-union match-result may be
     // a borrowed arm value (carrying no +1), so registering+releasing it would double-free.
     if is_rc_type(result_type) {
+        builder.register_owned(result_dst, result_type.clone());
+    } else if sum_mat_arms > 0 && other_arms == 0 && is_union_ty(result_type) {
+        // Every non-Null arm produced a FRESH materialized box (sum -> non-sum union, #159) and Null
+        // arms are immortal cached boxes, so the merged box is solely owned here.
         builder.register_owned(result_dst, result_type.clone());
     }
     result_dst

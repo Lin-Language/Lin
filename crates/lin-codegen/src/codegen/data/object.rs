@@ -904,7 +904,11 @@ impl<'ctx> Codegen<'ctx> {
                 continue;
             }
             let v = self.unbox_tagged_val_to_type(tagged, &fty);
-            let owned = matches!(fty, Type::Object { .. }) && Self::sealed_fields(&fty).is_some();
+            // A sum-typed field is read back via `sumnode_project_from_boxed`, which returns a FRESH +1
+            // `*SumNode` (kp: unwrap+retain; map: projector alloc) — the struct takes it verbatim.
+            // Retaining it again leaked the whole child subtree per projection (#159).
+            let owned = (matches!(fty, Type::Object { .. }) && Self::sealed_fields(&fty).is_some())
+                || Self::is_sum_type(&fty);
             vals.push((k.clone(), v, fty, owned));
         }
         self.sealed_construct(target_fields, &vals)
@@ -1128,7 +1132,11 @@ impl<'ctx> Codegen<'ctx> {
                 continue;
             }
             let v = self.unbox_tagged_val_to_type(tagged, &fty);
-            let owned = matches!(fty, Type::Object { .. }) && Self::sealed_fields(&fty).is_some();
+            // A sum-typed field is read back via `sumnode_project_from_boxed`, which returns a FRESH +1
+            // `*SumNode` (kp: unwrap+retain; map: projector alloc) — the struct takes it verbatim.
+            // Retaining it again leaked the whole child subtree per projection (#159).
+            let owned = (matches!(fty, Type::Object { .. }) && Self::sealed_fields(&fty).is_some())
+                || Self::is_sum_type(&fty);
             vals.push((k.clone(), v, fty, owned));
         }
         self.sealed_construct(target_fields, &vals)

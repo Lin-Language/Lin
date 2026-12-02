@@ -743,7 +743,16 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // the `match trip is Trip => trip["dep"]` arm-narrowing leak (ASan-confirmed, both
                 // recursive and non-recursive).
                 let narrowed_to_sealed = narrowed && is_sealed_scalar_repr(ty);
-                let t = if narrowed || narrowed_from_nullable {
+                // A boxed union (`Ex | Error`, `Ex | Null`) read at a narrower SUM-eligible union (`Ex`,
+                // after `is Error`/`is Null` narrowing) is physically a boxed value but the use
+                // site's type says `*SumNode` — without a projection every consumer reads the
+                // `TaggedVal*` as a node (#159: `Ex.fromJson(..)` narrowed into `Ex | Null` took the
+                // `else` arm / read garbage). Project into a fresh +1 `*SumNode`, registered owned.
+                let narrowed_to_sum = !narrowed
+                    && is_union_ty(&stored_ty)
+                    && crate::repr::sum_type_eligible(ty)
+                    && !crate::repr::sum_type_eligible(&stored_ty);
+                let t = if narrowed || narrowed_from_nullable || narrowed_to_sum {
                     let dst = builder.alloc_temp(ty.clone());
                     builder.emit(Instruction::Coerce {
                         dst, src: t, from_ty: stored_ty, to_ty: ty.clone(),
@@ -752,7 +761,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 } else {
                     t
                 };
-                if narrowed_to_sealed {
+                if narrowed_to_sum {
+                    builder.register_owned(t, ty.clone());
+                } else if narrowed_to_sealed {
                     // Fresh +1 projection: register for scope-exit release, no retain.
                     builder.register_owned(t, ty.clone());
                 } else if narrowed && is_fresh_nr_projection(&stored_ty_for_proj, ty) {
