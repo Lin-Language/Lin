@@ -1505,6 +1505,7 @@ impl FuncBuilder {
             //    cleared the registration. (Unlike a UNION temp, whose `narrowed_to_sealed`
             //    registration can be phantom — those are excluded: `Type::Array` is concrete-rc.)
             let per_registration = is_sealed_scalar_repr(&ty)
+                || is_nullable_sealed_record(&ty)
                 || matches!(ty, Type::Str | Type::StrLit(_))
                 || matches!(ty, Type::Array(_) | Type::FixedArray(_));
             if !args.contains(&t) && !per_registration {
