@@ -379,7 +379,7 @@ pub(crate) fn lower_container_base_borrowed(
             return None;
         }
         let dst = builder.alloc_temp(gty.clone());
-        builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty, immutable: true });
+        builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty, immutable: !ctx.lazy_global_init });
         return Some(dst);
     }
     // Mutably-captured `var` (heap cell): plain load through the cell, no owning clone.

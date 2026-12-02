@@ -29337,6 +29337,56 @@ print(m3["a"])
 }
 
 #[test]
+fn test_toplevel_destructure_visible_to_closures_and_functions() {
+    // Issue #94: top-level object/array destructuring bindings must be published as module
+    // globals so closures and top-level functions can read them.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val m = { "a": 5, "b": "hi", "c": 1 }
+val { "a": x, "b": y, ...rest } = m
+val arr = [1, 2, 3, 4]
+val [p, q, ...tail] = arr
+val f = () => x + p
+val g = (): Int32 => x + q
+val h = (): String => "${y}-${rest}"
+val t = () => tail
+print(f())
+print(g())
+print(h())
+print(t())
+"#);
+    assert_eq!(output, vec!["6", "7", r#"hi-{"c": 1}"#, "[3, 4]"]);
+}
+
+#[test]
+fn test_imported_module_toplevel_destructure_visible_to_exports() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let mod_name = format!("lin_test_dmod_{}", id);
+    let mod_path = ws.join(format!("target/{}.lin", mod_name));
+    fs::write(
+        &mod_path,
+        concat!(
+            "val m = { \"a\": 5, \"b\": 7, \"s\": \"a${1 + 1}\", \"n\": [1, 2] }\n",
+            "val { \"a\": ea, \"b\": eb, \"s\": es, ...orest } = m\n",
+            "val [e0, e1] = [10, 20]\n",
+            "val [xs, ys, ...tl] = [[1], [2], 3, 4]\n",
+            "export val h = () => ea + eb + e0 + e1\n",
+            "export val k = (): Int32 => ea + e1\n",
+            "export val str = () => \"${es} ${orest}\"\n",
+            "export val nest = () => \"${xs} ${ys}\"\n",
+            "export val tail = () => tl\n",
+        ),
+    )
+    .unwrap();
+    let output = run_rc_strict(&format!(
+        "import {{ print }} from \"std/io\"\nimport {{ h, k, str, nest, tail }} from \"./{}\"\nprint(h())\nprint(k())\nprint(str())\nprint(nest())\nprint(tail())\n",
+        mod_name
+    ));
+    let _ = fs::remove_file(&mod_path);
+    assert_eq!(output, vec!["42", "25", r#"a2 {"n": [1, 2]}"#, "[1] [2]", "[3, 4]"]);
+}
+
+#[test]
 fn test_string_map_object_pattern_int32() {
     // Issue #82: `val { "a": x } = m` over `{ String: Int32 }` binds `x: Int32 | Null`
     // (also for param destructuring); a match `is { "a": a }` arm binds `a: Int32` (key present).
@@ -29441,6 +29491,19 @@ print(st({ "k": { "name": "al", "n": 4 } }))
             r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
         ]
     );
+}
+
+#[test]
+fn test_toplevel_string_map_destructure_visible_to_closures() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 5, "b": 6 }
+val { "a": x, "b": y, "z": zz } = m
+val f = () => (x ?? 0) + (y ?? 0)
+val g = () => zz
+print(f())
+print(g())
+"#);
+    assert_eq!(output, vec!["11", "null"]);
 }
 
 #[test]
