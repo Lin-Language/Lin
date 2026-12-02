@@ -3352,3 +3352,15 @@ the SumNode descriptor treated as a nullable sealed record (segfault).
 **Not done / follow-ups.** Nullable `*SumNode` children (`E | Null` staying unboxed); destructuring
 patterns that bind a recursive child still see the un-unrolled `Named | Null` type; an object pattern
 `is { "c": null }` matches a record whose `c` is non-null (separate pattern-semantics question).
+
+## ADR-096: Integer arithmetic widens to the expected type before computing (contextual widening)
+
+**Status**: Accepted (issue #77). Supersedes the "same-width arithmetic is unchanged" paragraph of ADR-091 for the case where an expected wider integer type exists, and removes the #56/#37 unsigned-subtraction warning.
+
+**Context.** Spec §21 computes narrow arithmetic at the operands' width and widens only the result, so a sort comparator `([a, x], [b, y]) => y - x` over `UInt8` values returning `Int32` computed `1 - 5 = 252` and silently sorted wrong. #56 added a warning; the issue asked for it to just work.
+
+**Decision.** When an integer arithmetic tree (`+ - * /`; unary `-` is lowered as `0 - x` so it is included) is checked against an expected integer type that the tree's result type widens into losslessly (same signedness and no narrower, or unsigned into a strictly wider signed type), every operand is widened to the expected type and the arithmetic is computed there, recursively through nested arithmetic nodes and block tails. A narrow expected type, or no expected type, keeps today's wrapping semantics. The rewrite is all-or-nothing (`Checker::widen_arith_to` in `checker/ops.rs`): it applies only if every leaf is an integer that widens into the target, otherwise the tree is untouched.
+
+**Mechanism.** The checker still infers the expression bottom-up, then rewrites the typed tree: leaves get a `Coerce` to the target (integer literals are retyped), arithmetic nodes get `result_type = target`. It is applied at the four "checked against" sites: `check_expr`'s numeric tail (annotated `val`/`var`, assignments, branch bodies), a function's declared return, a lambda's expected return (`infer_function_with_hints`), and call arguments against concrete integer parameters (`call.rs`). Lowering and codegen already handle `Coerce` on operands, so no backend change was needed. Because it works on the typed tree it needs no overload-resolution changes: overloads are selected from the un-rewritten argument types before widening.
+
+**Consequences.** The `warn_unsigned_sub_widened` warning is deleted: every case it flagged now widens, so the wrap cannot happen. `val c: UInt8 = a - b` and `val x = a - b` still wrap. Only arithmetic nodes are recomputed: a call, field read, shift or bitwise operand is widened as a value. Mixed-signedness targets where the result type does not widen into the target (e.g. `UInt8` into `Int8`) are unchanged. An integer literal that is out of range for a narrow operand (`a - 300`) is still rejected during inference, as before. The existing stdlib and example suites run unchanged.

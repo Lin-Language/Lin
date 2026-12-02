@@ -47,6 +47,87 @@ impl Checker {
         Ok(())
     }
 
+    /// Contextual integer widening (ADR-096, spec §21). When `typed` is an integer arithmetic tree
+    /// (`+ - * /`, incl. the `0 - x` unary-negation form) whose result type is NARROWER than — or
+    /// unsigned where `target` is signed — the integer `target` it is being checked against,
+    /// rewrite the tree so every operand is widened to `target` FIRST and the arithmetic is
+    /// computed there. Recurses through nested arithmetic and a block's tail. Any other shape
+    /// (non-integer leaf, already-equal type, no lossless widening) is returned unchanged, so a
+    /// narrow context (`val c: UInt8 = a - b`) keeps its wraparound.
+    pub(crate) fn widen_arith_to(typed: TypedExpr, target: &Type) -> TypedExpr {
+        if !target.is_integer() || !Self::arith_widenable(&typed, target) {
+            return typed;
+        }
+        Self::rewrite_arith(typed, target)
+    }
+
+    /// Lossless integer widening `from` -> `to` (same signedness and no narrower, or unsigned into a
+    /// strictly wider signed type).
+    fn int_widens_into(from: &Type, to: &Type) -> bool {
+        let (Some(fw), Some(tw)) = (from.bit_width(), to.bit_width()) else { return false };
+        from.is_integer()
+            && to.is_integer()
+            && if from.is_signed() == to.is_signed() { fw <= tw } else { !from.is_signed() && fw < tw }
+    }
+
+    fn is_arith_node(t: &TypedExpr, target: &Type) -> bool {
+        matches!(t, TypedExpr::BinaryOp { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, result_type, .. } if result_type.is_integer() && result_type != target)
+    }
+
+    fn arith_widenable(t: &TypedExpr, target: &Type) -> bool {
+        match t {
+            TypedExpr::Block { expr, .. } => Self::arith_widenable(expr, target),
+            TypedExpr::BinaryOp { left, result_type, right, .. } if Self::is_arith_node(t, target) => {
+                Self::int_widens_into(result_type, target)
+                    && Self::arith_operand_ok(left, target)
+                    && Self::arith_operand_ok(right, target)
+            }
+            _ => false,
+        }
+    }
+
+    fn arith_operand_ok(t: &TypedExpr, target: &Type) -> bool {
+        if Self::is_arith_node(t, target) {
+            return Self::arith_widenable(t, target);
+        }
+        let ty = t.ty();
+        ty.is_integer() && (&ty == target || Self::int_widens_into(&ty, target))
+    }
+
+    fn rewrite_arith(t: TypedExpr, target: &Type) -> TypedExpr {
+        match t {
+            TypedExpr::Block { stmts, expr, span, .. } => {
+                let e = Self::rewrite_arith(*expr, target);
+                TypedExpr::Block { stmts, ty: e.ty(), expr: Box::new(e), span }
+            }
+            TypedExpr::BinaryOp { left, op, right, span, .. } => TypedExpr::BinaryOp {
+                left: Box::new(Self::rewrite_operand(*left, target)),
+                op,
+                right: Box::new(Self::rewrite_operand(*right, target)),
+                result_type: target.clone(),
+                span,
+            },
+            other => other,
+        }
+    }
+
+    fn rewrite_operand(t: TypedExpr, target: &Type) -> TypedExpr {
+        if Self::is_arith_node(&t, target) {
+            return Self::rewrite_arith(t, target);
+        }
+        match t {
+            TypedExpr::IntLit(v, _, s) => TypedExpr::IntLit(v, target.clone(), s),
+            other => {
+                let from = other.ty();
+                if &from == target {
+                    other
+                } else {
+                    TypedExpr::Coerce { span: other.span(), from, to: target.clone(), expr: Box::new(other) }
+                }
+            }
+        }
+    }
+
     pub(crate) fn infer_binary_op(
         &mut self,
         left: &Expr,

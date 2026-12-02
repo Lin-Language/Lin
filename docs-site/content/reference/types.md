@@ -290,22 +290,20 @@ val sum: Int64 = a + b     // Int32 + UInt8 → Int64 (not Int32)
 
 A narrower value also widens wherever it flows into a wider declared slot: a binding annotation, a call argument, a function's declared return, a lambda's return when the expected function type is wider (such as a `sort` comparator's `Int32`), literal elements, and `if`/`match` arms. Unsigned values zero-extend and signed values sign-extend.
 
-**Same-width arithmetic does not widen.** Two operands of the *same* type compute at that type, and only the result is widened afterwards. So unsigned subtraction wraps:
+**Contextual integer widening.** With no type context, two operands of the *same* type compute at that type, so unsigned subtraction wraps (`val x = a - b` over `UInt8` is `252` for `1 - 5`). But when integer arithmetic (`+ - * /`, unary `-`) is checked against an expected integer type that is wider than the operands, or signed while the operands are unsigned, the operands are widened to the expected type *first* and the arithmetic is computed there, recursively through sub-expressions:
 
 ```lin
 val x: UInt8 = 5
 val y: UInt8 = 1
-val d: Int32 = y - x       // 252, not -4: UInt8 1 - 5 wraps, then widens
-val dy: Int32 = y
-val dx: Int32 = x
-val ok: Int32 = dy - dx    // -4: widen the operands first
+val d: Int32 = y - x          // -4: computed in Int32
+val e: Int32 = (y - x) * 2    // -8: the whole expression is Int32
+val w: UInt8 = y - x          // 252: narrow context keeps wraparound
+val u = y - x                 // 252: no context, unchanged
 ```
 
-Widen the operands first whenever narrow arithmetic can go negative or overflow, for example in a comparator over `UInt8` fields.
+The expected type comes from an annotation, a function's declared return, a lambda's expected return (so a `sort` comparator `([a, x], [b, y]) => y - x` over `UInt8` values returning `Int32` sorts correctly), or a call argument's parameter type. Byte maths and checksums whose context is the narrow type still wrap.
 
-### Unsigned subtraction warning
-
-Narrow arithmetic computes at its own width, so subtracting two unsigned values wraps on underflow (`1 - 5` over `UInt8` is `252`) before any widening. When a subtraction of two unsigned integers (not both literals) flows into a **signed** integer slot — an annotated `val`, a signed function/lambda return, or a signed parameter — the checker emits a warning (`lin check` still succeeds). This catches sort comparators like `([a, x], [b, y]) => y - x` over `UInt8` values, which otherwise sort silently wrong. Widen the operands first: `val dy: Int32 = y; val dx: Int32 = x; dy - dx`.
+Only arithmetic nodes are recomputed in the wider type. A call, field read, shift or bitwise operand is widened as a value. Widen explicitly (`val dy: Int32 = y`) when the context is not enough.
 
 ## Explicit numeric narrowing
 

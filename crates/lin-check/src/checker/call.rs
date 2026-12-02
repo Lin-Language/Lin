@@ -1239,15 +1239,20 @@ impl Checker {
                 // `concat`'s SECOND stream arg. A non-stream argument is NOT streamish, so it is still
                 // checked exactly as before; and a stream flowing into a genuinely non-stream-accepting
                 // param is still rejected.
+                // Contextual integer widening (ADR-096): an arithmetic argument bound for a wider /
+                // signed integer param computes in the param's type, not at the operands' width.
+                for (i, param_ty) in concrete_params.iter().enumerate() {
+                    if param_ty.is_integer() && i < typed_args.len() && typed_args[i].ty().is_integer() && typed_args[i].ty() != *param_ty {
+                        let a = std::mem::replace(&mut typed_args[i], TypedExpr::NullLit(args[i].span()));
+                        typed_args[i] = Self::widen_arith_to(a, param_ty);
+                    }
+                }
                 for (i, (arg, param_ty)) in
                     typed_args.iter().zip(concrete_params.iter()).enumerate()
                 {
                     let arg_ty = arg.ty();
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
-                    }
-                    if param_ty.is_signed() && arg_ty.is_unsigned() {
-                        self.warn_unsigned_sub_widened(arg, param_ty);
                     }
                     // A record / `AnyVal` into a generic-keyed `{ K: V }` param (ADR-086/090). It is
                     // admitted ONLY by std/object's read-only `keys`/`values`/`entries` wrappers,
