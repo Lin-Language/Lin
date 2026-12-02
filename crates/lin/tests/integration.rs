@@ -32139,16 +32139,16 @@ print(big)
 
 #[test]
 fn test_anyval_flat_array_nonmatching_set_faults_clearly() {
-    // `var j: AnyVal = [1, 2]` builds a flat Int32 array. Storing a non-number (or a float) used to
-    // silently store 0 / truncate; the representation of a possibly-shared array cannot change, so it
-    // is now a clear runtime fault. Numeric stores and TAGGED (mixed) arrays still work.
+    // A typed `Int32[]` viewed through `AnyVal` is a flat Int32 array. Storing a non-number (or a
+    // float) used to silently store 0 / truncate; the representation of a possibly-shared array
+    // cannot change, so it is a clear runtime fault. (A bare literal bound to AnyVal is tagged: #154.)
     for (stmt, what) in [
         (r#"j[0] = "s""#, "a String into a flat Int32 array"),
         (r#"j[1] = { "a": 1 }"#, "a Object into a flat Int32 array"),
         ("j[0] = null", "a Null into a flat Int32 array"),
         ("j[0] = 2.5", "a Float64 into a flat Int32 array"),
     ] {
-        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nvar j: AnyVal = [1, 2]\n{}\nprint(j)\n", stmt));
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nval xs: Int32[] = [1, 2]\nvar j: AnyVal = xs\n{}\nprint(j)\n", stmt));
         assert!(err.contains(what), "stmt {}: got {}", stmt, err);
     }
     let output = run_rc_strict(r#"import { print } from "std/io"
@@ -32162,6 +32162,193 @@ j[5] = "oob"
 print(j)
 "#);
     assert_eq!(output, vec![r#"["s", {"a": 1}]"#, "[7, 2]"]);
+}
+
+#[test]
+fn test_anyval_literal_is_tagged_dynamic_store_works() {
+    // #154: a fresh array literal flowing into an AnyVal var/val, return, `AnyVal[]` element or
+    // `{ String: AnyVal }` value is built tagged, so a non-number store just works. Block / if /
+    // match tails are covered too.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val g = (): AnyVal => [1, 2]
+val h = (): AnyVal[] => [[1, 2], [3]]
+val gb = (b: Boolean): AnyVal => if b then [1, 2] else [3, 4]
+val gm = (b: Boolean): AnyVal =>
+  match b
+    is true => [1, 2]
+    else => [3]
+var j: AnyVal = [1, 2]
+j[0] = "s"
+print(j)
+val k: AnyVal = [1, 2]
+k[1] = "t"
+print(k)
+val r = g()
+r[1] = "z"
+print(r)
+val e: AnyVal[] = [[1, 2], [3]]
+e[0][0] = "n"
+print(e)
+val m: { String: AnyVal } = { "a": [1, 2] }
+m["a"][1] = "w"
+print(m)
+val n: AnyVal = [[1, 2], [3]]
+n[1][0] = "d"
+print(n)
+val hh = h()
+hh[1][0] = "r"
+print(hh)
+val b1 = gb(true)
+b1[0] = "i"
+print(b1)
+val b2 = gm(true)
+b2[0] = "m"
+print(b2)
+val bl: AnyVal =
+  val q = 1
+  [q, 2]
+bl[0] = "blk"
+print(bl)
+"#);
+    assert_eq!(output, vec![
+        r#"["s", 2]"#,
+        r#"[1, "t"]"#,
+        r#"[1, "z"]"#,
+        r#"[["n", 2], [3]]"#,
+        r#"{"a": [1, "w"]}"#,
+        r#"[[1, 2], ["d"]]"#,
+        r#"[[1, 2], ["r"]]"#,
+        r#"["i", 2]"#,
+        r#"["m", 2]"#,
+        r#"["blk", 2]"#,
+    ]);
+}
+
+#[test]
+fn test_anyval_literal_regressions_compile_and_run_as_before() {
+    // Review of the checker-level attempt at #154: none of these may change. Thunk / promise
+    // literals in an AnyVal context compile, `parallel` still runs, an opaque `Function` callee
+    // still reads its `Int32[]` argument flat, and `[1, 2.5]` keeps its unified Float64 values.
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+import { toString } from "std/string"
+import { parallel, async, await } from "std/async"
+val a = (): Int32 => 1
+val b = (): Int32 => 2
+val tasks: AnyVal = [() => a(), () => b()]
+print(tasks.length())
+val ret = (): AnyVal => [() => 1]
+print(ret().length())
+val tk = [() => 10, () => 20]
+print(toString(parallel(tk)))
+val ps = [async(() => 7)]
+print(toString(await(ps[0])))
+val apply = (f: Function): Int32 => f([4, 5, 6])
+print(apply((xs: Int32[]) => xs[2]))
+val mixed = [1, 2.5]
+print(mixed)
+val mx: AnyVal = [1, 2.5]
+print(mx)
+"#);
+    assert_eq!(output, vec!["2", "1", "[10, 20]", "7", "6", "[1.0, 2.5]", "[1.0, 2.5]"]);
+}
+
+#[test]
+fn test_anyval_array_read_back_as_typed_flat_array() {
+    // #154 review: an AnyVal holding a TAGGED array (a literal bound to AnyVal, or parsed JSON) read
+    // back as `Int32[]` / `Float64[]` must convert to a flat array, not read 16-byte tagged slots at
+    // the flat stride. Covers val bindings, args, returns, var assignment, a same-kind alias (shared
+    // buffer), and parsed JSON.
+    let json_path = workspace_root().join("target/anyval_readback.json");
+    let src = r#"import { print } from "std/io"
+import { writeFile, readJson } from "std/fs"
+val k: AnyVal = [1, 2, 3]
+val xs: Int32[] = k
+print(xs[1] + 1)
+val g = (): AnyVal => [1, 2]
+val ys: Int32[] = g()
+print(ys[0] + ys[1])
+val f = (a: Int32[]): Int32 => a[0]
+print(f(k))
+val back = (v: AnyVal): Int32[] => v
+print(back(k)[2])
+var vv: Int32[] = [9]
+vv = k
+print(vv[0])
+val jf: AnyVal = [1.5, 2.5]
+val fs: Float64[] = jf
+print(fs[1])
+val e: AnyVal = [1, 2]
+val ew: Int64[] = e
+print(ew[0] + 10000000000)
+val flat: Int32[] = [5, 6]
+val fa: AnyVal = flat
+val fb: Int32[] = fa
+fb[0] = 50
+print(flat)
+writeFile("JSONPATH", "[10, 20, 30]")
+val parsed: AnyVal = readJson("JSONPATH")
+val pj: Int32[] = parsed
+print(pj[1] + pj[2])
+"#.replace("JSONPATH", &json_path.display().to_string());
+    let output = run_rc_strict(&src);
+    assert_eq!(output, vec!["3", "3", "1", "3", "1", "2.5", "10000000001", "[50, 6]", "50"]);
+}
+
+#[test]
+fn test_anyval_array_read_back_non_number_element_faults() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val mixed: AnyVal = [1, "a"]
+val bad: Int32[] = mixed
+print(bad)
+"#);
+    assert!(err.contains("cannot convert a String element to a flat Int32 array"), "got: {}", err);
+}
+
+#[test]
+fn test_anyval_literal_retag_reassign_field_index_and_local_fn() {
+    // #154 nits: reassignment, record field typed AnyVal, index store into `AnyVal[]` /
+    // `{ String: AnyVal }`, and a local AnyVal-returning function.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+var j: AnyVal = [1, 2]
+j = [3, 4]
+j[0] = "re"
+print(j)
+val r: { "a": AnyVal } = { "a": [1, 2] }
+r["a"][0] = "fld"
+print(r)
+var arr: AnyVal[] = ["x"]
+arr[0] = [1, 2]
+arr[0][1] = "ix"
+print(arr)
+val m: { String: AnyVal } = { "k": "v" }
+m["k"] = [5, 6]
+m["k"][0] = "mp"
+print(m)
+val loc = (): AnyVal => [9, 10]
+val ru = loc()
+ru[0] = "loc"
+print(ru)
+"#);
+    assert_eq!(output, vec![
+        r#"["re", 4]"#,
+        r#"{"a": ["fld", 2]}"#,
+        r#"[[1, "ix"]]"#,
+        r#"{"k": ["mp", 6]}"#,
+        r#"["loc", 10]"#,
+    ]);
+}
+
+#[test]
+fn test_typed_array_stays_flat_and_alias_store_still_faults() {
+    // #154: typed `Int32[]` stays flat; viewing it through AnyVal and storing a non-number faults.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2]
+val v: AnyVal = xs
+v[0] = "bad"
+print(xs)
+"#);
+    assert!(err.contains("cannot store a String into a flat Int32 array"), "got: {}", err);
 }
 
 #[test]

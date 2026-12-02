@@ -1388,3 +1388,89 @@ pub(crate) fn const_type(c: &Const) -> Type {
         Const::Str(_) => Type::Str,
     }
 }
+
+/// #154: a FRESH array literal that flows directly into a dynamic (`AnyVal`) slot has no typed
+/// alias, so it is rebuilt as a TAGGED `AnyVal[]` instead of a flat scalar array, and a later
+/// dynamic non-number store (`j[0] = "s"`) just works. Looks through block / if / match tails and
+/// nested literals. Only literals made purely of scalar elements (or nested such literals) are
+/// retagged; anything else (functions, streams, strings, records, spreads, existing variables) is
+/// left exactly as it was, so behaviour matches the un-retagged lowering.
+pub(crate) fn retag_fresh_literal_for_anyval(expr: &TypedExpr) -> Option<TypedExpr> {
+    let any_arr = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
+    match expr {
+        TypedExpr::MakeArray { elements, spreads, span, ty } if spreads.is_empty() && !elements.is_empty() => {
+            let orig_elem = match ty { Type::Array(i) => (**i).clone(), _ => return None };
+            let mut out = Vec::with_capacity(elements.len());
+            for e in elements {
+                let t = e.ty();
+                if t.is_numeric() || matches!(t, Type::Bool) {
+                    // Mixed numerics (`[1, 2.5]`) are unified to one width by the flat array; keep
+                    // that behaviour by only retagging when every element already has the array's
+                    // element type (otherwise leave the literal as inferred).
+                    if t != orig_elem {
+                        return None;
+                    }
+                    out.push(e.clone());
+                } else {
+                    out.push(retag_fresh_literal_for_anyval(e)?);
+                }
+            }
+            Some(TypedExpr::MakeArray { elements: out, spreads: vec![], ty: any_arr, span: *span })
+        }
+        TypedExpr::Block { stmts, expr: tail, span, .. } => {
+            let t = retag_fresh_literal_for_anyval(tail)?;
+            Some(TypedExpr::Block { stmts: stmts.clone(), expr: Box::new(t), ty: any_arr, span: *span })
+        }
+        TypedExpr::If { cond, then_br, else_br, span, .. } => {
+            let t = retag_fresh_literal_for_anyval(then_br)?;
+            let e = retag_fresh_literal_for_anyval(else_br)?;
+            Some(TypedExpr::If { cond: cond.clone(), then_br: Box::new(t), else_br: Box::new(e), result_type: any_arr, span: *span })
+        }
+        TypedExpr::Match { scrutinee, arms, span, .. } => {
+            let mut new_arms = Vec::with_capacity(arms.len());
+            for a in arms {
+                let mut a2 = a.clone();
+                a2.body = retag_fresh_literal_for_anyval(&a.body)?;
+                new_arms.push(a2);
+            }
+            Some(TypedExpr::Match { scrutinee: scrutinee.clone(), arms: new_arms, result_type: any_arr, span: *span })
+        }
+        _ => None,
+    }
+}
+
+/// #154: an object literal coerced to a record type whose field is `AnyVal` (or `AnyVal[]`): retag
+/// each such field's fresh scalar array literal so it is built tagged. Returns `None` when nothing
+/// changes.
+pub(crate) fn retag_object_literal_fields(expr: &TypedExpr, to: &Type) -> Option<TypedExpr> {
+    let (TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span }, Type::Object { fields: tf, .. }) = (expr, to) else {
+        return None;
+    };
+    let mut changed = false;
+    let mut new_ty = ty.clone();
+    let mut new_fields = Vec::with_capacity(fields.len());
+    for (k, v) in fields {
+        let slot_any = tf.get(k).is_some_and(|t| t.is_any_val() || matches!(t, Type::Array(i) if i.is_any_val()));
+        match slot_any.then(|| retag_fresh_literal_for_anyval(v)).flatten() {
+            Some(re) => {
+                changed = true;
+                if let Type::Object { fields: nf, .. } = &mut new_ty {
+                    nf.insert(k.clone(), re.ty());
+                }
+                new_fields.push((k.clone(), re));
+            }
+            None => new_fields.push((k.clone(), v.clone())),
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(TypedExpr::MakeObject {
+        fields: new_fields,
+        spreads: spreads.clone(),
+        computed_fields: computed_fields.clone(),
+        order: order.clone(),
+        ty: new_ty,
+        span: *span,
+    })
+}
