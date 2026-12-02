@@ -263,10 +263,6 @@ jobs:
       # GENERATED code are caught (not just in the runtime). The whole integration suite runs this
       # way. Leak detection is off (the stdlib retains program-lifetime globals) and the tests'
       # `ulimit -v` leak caps are lifted by the harness (ASan reserves terabytes of shadow).
-      #
-      # Skipped (real UAFs this mode found; remove the --skip once fixed):
-      #   test_nested_literal_in_recursive_record_array_field   #165
-      #   test_mutually_recursive_records_all_operations        #166
       - name: Run the integration suite with generated code instrumented (LIN_SANITIZE=address)
         env:
           LIN_SANITIZE: address
@@ -276,8 +272,6 @@ jobs:
         # - Sanitizer builds always use the system linker, which conflicts with forcing LIN_LINKER=bundled.
         run: |
           cargo test -p lin --test integration --no-fail-fast -- \
-            --skip test_nested_literal_in_recursive_record_array_field \
-            --skip test_mutually_recursive_records_all_operations \
             --skip forced_bundled_linker_rejects_foreign_libraries_clearly \
             --skip test_flat_producer_specs_read_flat_not_tagged \
             --skip test_literal_union_narrowing_match_has_no_tagged_dispatch \
@@ -291,8 +285,7 @@ jobs:
           LIN_SANITIZE: address
           ASAN_OPTIONS: detect_leaks=0
         run: |
-          # crates/lin/tests/sumnode_null is skipped: heap-buffer-overflow, #167.
-          dirs=$(ls -d crates/lin/tests/*/ | grep -v sumnode_null)
+          dirs=$(ls -d crates/lin/tests/*/)
           ./target/debug/lin test stdlib/ examples/ $dirs --timeout 300
 
       # Runtime unit tests under AddressSanitizer. The stdlib-test leg above is the
