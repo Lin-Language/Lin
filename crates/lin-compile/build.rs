@@ -16,6 +16,7 @@ use std::process::Command;
 
 fn main() {
     runtime_stamp();
+    compiler_fingerprint();
     if std::env::var_os("CARGO_FEATURE_EMBEDDED_LLD").is_some() {
         build_lld_shim();
     }
@@ -28,6 +29,62 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
         if p.is_dir() {
             collect_files(&p, out);
         } else {
+            out.push(p);
+        }
+    }
+}
+
+/// Hashes every input that can change a cached `TypedModule`/`ModuleSignature` (the front-end
+/// crates, the stdlib sources, Cargo.lock) into `LIN_COMPILER_FINGERPRINT`, which is folded into
+/// the module cache key and stamp so a cache written by a different compiler build is never
+/// reused (issue #138).
+fn compiler_fingerprint() {
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let crates = manifest.parent().unwrap().to_path_buf();
+    let workspace = crates.parent().unwrap().to_path_buf();
+    let mut files = Vec::new();
+    for krate in ["lin-common", "lin-lex", "lin-parse", "lin-check", "lin-ir", "lin-compile"] {
+        let root = crates.join(krate);
+        collect_filtered(&root.join("src"), "rs", &mut files);
+        files.push(root.join("Cargo.toml"));
+    }
+    // Stdlib sources (the `include_str!` targets). Only `*.lin`, never dot-dirs: `lin test
+    // stdlib/` writes `stdlib/.lin-cache/`, which must not perturb the fingerprint.
+    collect_filtered(&workspace.join("stdlib"), "lin", &mut files);
+    files.push(workspace.join("Cargo.toml"));
+    files.push(workspace.join("Cargo.lock"));
+    files.retain(|f| f.exists());
+    for f in &files {
+        println!("cargo:rerun-if-changed={}", f.display());
+    }
+    files.sort();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for f in &files {
+        let rel = f.strip_prefix(&workspace).unwrap_or(f);
+        let mut bytes = rel.to_string_lossy().replace('\\', "/").into_bytes();
+        bytes.push(0);
+        bytes.extend(fs::read(f).unwrap_or_default());
+        bytes.push(0);
+        for b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    println!("cargo:rustc-env=LIN_COMPILER_FINGERPRINT={:016x}", h);
+}
+
+/// Collect files with extension `ext` under `dir`, skipping dot-directories and dot-files
+/// (editor swap files, `.lin-cache`).
+fn collect_filtered(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            collect_filtered(&p, ext, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(p);
         }
     }
