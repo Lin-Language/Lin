@@ -2090,6 +2090,8 @@ Numeric values automatically widen between numeric types when used in arithmetic
 - An integer combined with a floating-point value widens to a floating-point type large enough to hold the integer exactly when possible, otherwise to the larger floating-point family.
 - Two floating-point values widen to the larger.
 
+**Unsigned subtraction warning.** Arithmetic on two same-width narrow operands is computed at that width, so `a - b` over `UInt8` values wraps on underflow (`1 - 5 = 252`) *before* any widening to the destination. When such a subtraction — both operands an unsigned integer type, and not both integer literals — flows into a **signed** integer slot (an annotated `val`, a function/lambda return whose expected type is signed, or an argument to a signed parameter), the checker emits a **warning** (not an error; `lin check` still succeeds). The classic case is a sort comparator `([a, x], [b, y]) => y - x` over `UInt8` values, which silently sorts wrongly. Widen the operands first, e.g. `val dy: Int32 = y; val dx: Int32 = x; dy - dx`. Unsigned-to-unsigned and signed-operand subtractions never warn.
+
 Explicit narrowing — assigning a wider numeric to a narrower one, or any floating-point to an integer — requires an explicit cast via stdlib and is a runtime error if the value cannot be represented exactly (for the float→int casts). Implicit narrowing is a compile-time error.
 
 The explicit-narrowing mechanism is a family of `std/number` cast functions, each truncating to the named width with two's-complement (`as`-cast) semantics:

@@ -1246,6 +1246,9 @@ impl Checker {
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
                     }
+                    if param_ty.is_signed() && arg_ty.is_unsigned() {
+                        self.warn_unsigned_sub_widened(arg, param_ty);
+                    }
                     // A record / `AnyVal` into a generic-keyed `{ K: V }` param (ADR-086/090). It is
                     // admitted ONLY by std/object's read-only `keys`/`values`/`entries` wrappers,
                     // whose `K`/`V` occur nowhere else in the params, so the value is read through a
