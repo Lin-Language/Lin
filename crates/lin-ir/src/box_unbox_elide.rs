@@ -383,7 +383,7 @@ fn all_term_uses(term: &Terminator) -> Vec<Temp> {
         Terminator::Return(Some(v)) => vec![*v],
         Terminator::CondJump { cond, .. } => vec![*cond],
         Terminator::Switch { val, .. } => vec![*val],
-        Terminator::TailCall { args } => args.clone(),
+        Terminator::TailCall { args, .. } => args.clone(),
         Terminator::Return(None) | Terminator::Jump(_) | Terminator::Unreachable => vec![],
     }
 }
