@@ -3633,6 +3633,12 @@ impl Checker {
 
 /// The static type of a spread SOURCE as it exists at runtime: a checker-inserted `Coerce`
 /// does not convert a map/record spread's entries, so look through it to the source type.
+///
+/// Only a TOP-LEVEL `Coerce` is looked through, deliberately: a `Coerce` nested inside an
+/// `if`/`match` branch is not expected to reach here. `check_branch_against` only requires a
+/// branch to be compatible with the expected type (it does not wrap map/record branches in a
+/// `Coerce`), and the branch types flow into the `if`'s `result_type` unchanged. No program
+/// reaching the nested case was found.
 fn spread_source_ty(t: &TypedExpr) -> Type {
     match t {
         TypedExpr::Coerce { from, .. } => from.clone(),

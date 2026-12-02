@@ -25679,6 +25679,25 @@ m.entries(([k, v]) => print("${k}=${v}"))
 }
 
 #[test]
+fn test_uint64_map_inlined_entries_key_is_unsigned() {
+    // Annotated `{ UInt64: V }` receiver + an inlinable capturing lambda: this takes the
+    // `lower_entries_inline` slot-walk (`lin_map_raw_key_at`). Verified to FAIL when the
+    // TAG_UINT64 boxing in `lin_map_raw_key_at` is reverted.
+    let output = run(r#"import { print } from "std/io"
+import { entries } from "std/object"
+val w: UInt64 = 18446744073709551615
+val m: { UInt64: Int32 } = { [w]: 1 }
+var total = 0
+m.entries(([k, v]) =>
+  total = total + v
+  print("${k}=${v}")
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["18446744073709551615=1", "1"]);
+}
+
+#[test]
 fn test_anonymous_record_spread_is_open() {
     // An anonymous (unsealed) record type may carry extra runtime fields via width subtyping,
     // and a spread copies them verbatim: it fits only `{ String: AnyVal }` (annotated) / makes V
@@ -27910,6 +27929,17 @@ fn missing_c_compiler_gives_actionable_error() {
     assert!(!out.status.success());
     assert!(msg.contains("no C compiler was found"), "got:\n{msg}");
     assert!(!msg.contains("os error"), "got:\n{msg}");
+}
+
+#[test]
+fn test_map_spread_if_of_differently_typed_maps_is_rejected() {
+    // `if c then a else b` over `{String: Int32}` / `{String: Int64}` must not be accepted into a
+    // `{String: Int64}` map: spreads copy values unconverted, so the Int32 values would be misread.
+    let err = run_expect_err(r#"val f = (c: Boolean, a: { String: Int32 }, b: { String: Int64 }) =>
+  val m: { String: Int64 } = { ...(if c then a else b) }
+  m
+"#);
+    assert!(err.contains("not exactly"), "got: {err}");
 }
 
 #[test]
