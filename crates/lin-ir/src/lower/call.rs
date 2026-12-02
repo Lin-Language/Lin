@@ -926,29 +926,7 @@ pub(crate) fn stream_combinator_intrinsic_name(sym: &str, args: &[TypedExpr]) ->
     if !arg0_is_stream {
         return None;
     }
-    Some(match export {
-        "map" => "lin_stream_map",
-        "filter" => "lin_stream_filter",
-        "take" => "lin_stream_take",
-        "drop" => "lin_stream_drop",
-        "takeWhile" => "lin_stream_take_while",
-        "dropWhile" => "lin_stream_drop_while",
-        "flatMap" => "lin_stream_flat_map",
-        "flatten" => "lin_stream_flatten",
-        "concat" => "lin_stream_concat",
-        "sliding" => "lin_stream_sliding",
-        "pairwise" => "lin_stream_pairwise",
-        "intersperse" => "lin_stream_intersperse",
-        "dedup" => "lin_stream_dedup",
-        "zipWith" => "lin_stream_zip_with",
-        "reduce" => "lin_stream_reduce",
-        "find" => "lin_stream_find",
-        "some" => "lin_stream_some",
-        "every" => "lin_stream_every",
-        "while" => "lin_stream_while",
-        "for" => "lin_stream_for",
-        _ => return None,
-    })
+    lin_common::inline_lowered::std_iter_stream_intrinsic(export)
 }
 
 /// PATH-1 in-place packed-array op dispatch (mechanism (a), representation-dispatched lowering).
@@ -1114,3 +1092,23 @@ pub(crate) fn callback_signature(expr: &TypedExpr) -> (Vec<Type>, Type) {
     }
 }
 
+
+#[cfg(test)]
+mod inline_lowered_tests {
+    use lin_common::inline_lowered::is_inline_lowered_export;
+
+    // Every export a redirect function above can fire on must be in the shared list, so
+    // `replace` of it is rejected by lin-check instead of being silently ignored (#58).
+    #[test]
+    fn redirects_are_listed() {
+        for n in ["for", "some", "every", "find", "while", "range", "length"] {
+            assert!(is_inline_lowered_export("std/iter", n), "std/iter {n}");
+        }
+        for n in ["length", "push"] {
+            assert!(is_inline_lowered_export("std/array", n), "std/array {n}");
+        }
+        for n in ["repeat", "count", "cycle", "iter", "iterOf"] {
+            assert!(!is_inline_lowered_export("std/iter", n), "std/iter {n}");
+        }
+    }
+}

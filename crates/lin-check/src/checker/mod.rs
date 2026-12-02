@@ -687,7 +687,7 @@ impl Checker {
     /// hoisting of inner function literals within a closure or function body.
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
         for stmt in stmts {
-            if let Stmt::Val { pattern, value, .. } = stmt {
+            if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
                 if let Expr::Function { type_params, params, return_type, .. } = value {
                     let name_and_span = match pattern {
                         lin_parse::ast::Pattern::Ident(n, sp) => Some((n.clone(), *sp)),
@@ -727,12 +727,33 @@ impl Checker {
                             _ => Type::TypeVar(self.env.next_slot() as u32),
                         };
                         let required = params.iter().filter(|p| p.default.is_none()).count();
-                        let fn_type = Type::Function {
+                        let mut fn_type = Type::Function {
                             params: param_types,
                             ret: Box::new(ret_type),
                             required,
                             lset: crate::types::LambdaSet::Top,
                         };
+                        // ADR-094: a `val` binding annotated with a (non-opaque) function type is
+                        // typed by that ANNOTATION everywhere — callers, self-recursive calls inside
+                        // the body, exports — so the forward-declared signature is the annotation,
+                        // not the literal's own parameter list. The literal is then checked against
+                        // it in `check_stmt` (`infer_function`'s `expected_sig`).
+                        if type_params.is_empty() {
+                            if let Some(ann) = type_ann {
+                                if let Ok(Type::Function { params: ap, ret: ar, required: areq, .. }) =
+                                    resolve_type_spanned(ann, &env_for_resolve)
+                                {
+                                    if !fn_annotation_is_opaque(ann, &ap, &ar) {
+                                        fn_type = Type::Function {
+                                            params: ap,
+                                            ret: ar,
+                                            required: areq,
+                                            lset: crate::types::LambdaSet::Top,
+                                        };
+                                    }
+                                }
+                            }
+                        }
                         // ADR-074: register as a function overload. A name with several function
                         // definitions in this scope forms an overload set; resolution at the call
                         // site selects by argument types. The first definition is the primary.
@@ -767,4 +788,15 @@ impl Checker {
     fn forward_declare_functions(&mut self, module: &Module) {
         self.forward_declare_functions_in(&module.statements);
     }
+}
+
+/// True when a `val` annotation denotes the opaque `Function` type. Decided from SYNTAX, not the
+/// resolved shape: only the bare name `Function`. A written function type — and an alias of one,
+/// even `type Handler = (AnyVal) => AnyVal`, which resolves to the same shape — has a definite
+/// arity and calling convention and is checked against like any other signature.
+pub(crate) fn fn_annotation_is_opaque(ann: &lin_parse::ast::TypeExpr, params: &[Type], ret: &Type) -> bool {
+    matches!(ann, lin_parse::ast::TypeExpr::Named(n, _) if n == "Function")
+        && params.len() == 1
+        && matches!(params[0], Type::TypeVar(n) if n == u32::MAX)
+        && matches!(ret, Type::TypeVar(n) if *n == u32::MAX)
 }

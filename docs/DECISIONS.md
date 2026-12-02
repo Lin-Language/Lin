@@ -1056,6 +1056,24 @@ ignored for a typed-map argument). A mock for a generic export should be written
 the export's declared signature); it is not specialised. Non-test builds have no `replace`, the
 force-boxed set is empty, and output is unchanged.
 
+**Amendment (#58): cross-module scope.** `replace` is global to the test build (Option A above
+stands): every lowered module that imports the replaced export sees the mock, not just the test file
+and its same-module siblings. The generic force-boxed marking is derived per lowered module from the
+program-wide `replaced_by_path` map (`monomorphize_import_with_imports` receives it for each import),
+so e.g. `replace keys` reaches `std/encoding.buildQuery`; covered by
+`examples/replace-generic/cross-module.test.lin`. Non-generic replaces already routed every module
+through the canonical symbol. The exception is any export the compiler lowers INLINE: lowering redirects calls to an intrinsic or
+fused loop keyed on the import symbol (`stream_combinator_intrinsic_name`, `range`/`for` fusion,
+`array_op_intrinsic_name`, ...), so they never reach a swapped `Named` definition and a `replace` was
+silently ignored, even for the test file's own call. These are `std/iter`'s `map`/`filter`/`reduce`/
+`for`/`while`/`find`/`some`/`every`/`take`/`drop`/... /`range`/`length` and `std/array`'s `length`/`push`
+(the shared list lives in `lin-common/src/inline_lowered.rs`; `stream_combinator_intrinsic_name` is
+built from it and a lin-ir test pins the rest). `replace` of one is rejected at check time ("`<name>`
+from `<module>` is lowered inline by the compiler and cannot be mocked with `replace`"). Other
+exports (`count`, `repeat`, `cycle`, `iter`, ...) are ordinary compiled symbols and stay mockable. Note
+`intersperse`/`dedup`/`zipWith` are in the list because they ARE redirected for a `Stream` receiver.
+Non-test builds are unaffected (no `replace`, empty sets).
+
 **Consequences.** Mocking is a compile-time, abs-path-keyed, type-checked symbol override scoped to a
 single test program — no runtime cost, no cross-test leakage, works for user modules and stdlib
 wrappers alike. Lifecycle leans on Lin's functional/DI grain rather than new syntax. Implementation
@@ -3267,6 +3285,22 @@ The representation problem is the same as ADR-086's, but wider. A statically `V[
 8. **Spread values are copied verbatim** — `lin_map_merge` copies each tagged value with no per-value conversion — so a spread is sound only if its values already have `V`'s exact representation (`spread_value_fits`: equal types, a literal singleton of its base type, a member of a union `V`, or `V = AnyVal`). Compatibility is NOT enough: an `Int32` value read back from an `{ String: Int64 }` slot is the wrong number (`-1` → `4294967295`). Under an expected `{ K: V }`, `check_map_spread` checks an inline object literal against the map itself; any other source is checked speculatively against `{ K: V } | Null` (so the expected type reaches e.g. the literals in an `if … else null`; a `{ K: V } | Null` target also pushes into an explicit `else null`) and falls back to inference, and the resulting source type (looking through a checker `Coerce`) must fit (`map_spread_source_problem`): a map with key `K` and fitting values, `Null`, for String keys a non-empty record whose fields all fit, or a union of fitting members. An open `{}` record, a generic `T`, `AnyVal`, or a value of an ANONYMOUS (unsealed) record type — which width subtyping lets carry extra runtime fields that a verbatim merge would copy — fits only `{ String: AnyVal }` (inferred path: contributes `AnyVal`); a sealed (named) record, or a record literal / `if`-of-literals source (`is_exact_record_source`), has exactly its declared fields. In the inferred path every spread's individual value types (a record's fields are no longer pre-joined) must fit the final `V`, else an error; an empty-record spread contributes `AnyVal`. Rejecting rather than converting keeps the runtime merge a single verbatim copy; a per-value conversion merge is a possible future extension.
 
 **Consequences**: integer-keyed frequency/index maps can be built functionally (`reduce` + spread + computed key; see `examples/computed-keys`). `{ "a": 1, ...o }` now yields `o`'s `a` (it previously kept the explicit field) — the spec's documented semantics, and what the checker's inferred type already said. Programs that previously compiled a non-String computed key, a mixed-kind spread or an unannotated key now get the right map or a diagnostic. No stdlib/example code relied on the old behaviour.
+
+## ADR-094: A `val` function literal is checked against its function-type annotation
+
+**Status**: Accepted.
+
+**Context**: `val f: (Int32) => Int32 = <literal>` was checked with plain `infer_function`, ignoring the annotation, while the binding and every call site were typed BY the annotation. Whenever the literal's own signature differed (unannotated params, a different declared param/return width, fewer/more params, a union/`AnyVal` return, ...) callers and the emitted function disagreed: codegen panics ("Found PointerValue"), LLVM "Call parameter type does not match", wrong argument counts, or silent wrong values (`(UInt8): UInt8` under `(UInt8) => Int32` printed -56). `var` worked because it checks the literal against the annotation and calls go through the boxed closure ABI. Two earlier attempts (an AST-rewriting adapter; a boundary-only variant) were reverted for regressions (lost TCO, `Number` params, defaulted params).
+
+**Decision**: no AST synthesis and no change to what the binding's type is — it stays the annotation.
+1. `forward_declare_functions_in` registers a `val` whose annotation is a written-out function type with the ANNOTATION's signature (so self-recursive/mutual calls in the body see it).
+2. `check_stmt` passes the annotation's `(params, ret)` to `infer_function` (`expected_sig`). Unannotated literal params take the annotated types; an unannotated return is checked against the annotated one (as if written); a bare `Number` param under a numeric annotated param takes it.
+3. The emitted function takes EXACTLY the annotated signature. Where the literal declares a different (wider) parameter type, the function gets an ABI parameter of the annotated type plus a leading typed-IR `val` binding the literal's parameter from it (the ordinary slot-store coercion does the widening/boxing); the function's `ret_type` is the annotated return and lowering's existing return coercion bridges the body (integer width changes now also coerce on return: `int_width_repr_differs`). Calls, TCO, default-fill adapters and exports are untouched because the ABI is the binding's type.
+4. A literal with FEWER params than the annotation gains unused trailing ABI params (arity-width subtyping, as `var`); a literal with defaults must declare all annotated params.
+5. The opaque `Function` annotation is decided from SYNTAX: only the bare name `Function`. A written `(AnyVal) => AnyVal` / `() => AnyVal`, or an alias of one (`type Handler = (AnyVal) => AnyVal`), is an ordinary signature with a definite arity and convention. `Function` carries no signature: when the literal's type is fully determined (all params annotated) the binding takes that type; a literal with unannotated params keeps the opaque `Function` binding (so `val id: Function = (x) => x` stays callable at any type, as before).
+6. Clean type errors (never a crash): literal return not assignable to the annotated return; literal param type that does not accept the annotated one (`String` vs `Int32`, a narrower `UInt8` for `Int32`); more literal params than annotated; a defaulted param whose type differs from the annotated one; a generic literal under a concrete annotation; a function-typed literal param that is not semantically equal to the annotated param (nothing adapts one function value to another signature).
+
+**Consequences**: everything master handled with equal signatures compiles to the same IR (no preamble, no padding, no return coercion is introduced when types are equal). The cases above that crashed or miscomputed now work or are rejected. Not supported (clean error): a literal needing MORE parameters than the annotation — including extra DEFAULTED params, e.g. `(x, y = 1)` under a 1-param annotation, which also failed on master (not a regression); defaulted params under a differing type; generic literals under concrete annotations; function-typed params that differ from the annotation (master accepted some by luck, e.g. `(g: (Int32) => Int64)` under `((Int32) => Int32)`). The new return-path integer widening (`int_width_repr_differs`) is gated to strict widening: any narrowing/equal-width case previously produced invalid LLVM, so no working path changes.
 
 ## ADR-093: No implicit `AnyVal` -> concrete coercion inside maps and arrays
 
