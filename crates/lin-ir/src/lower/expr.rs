@@ -683,8 +683,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // struct so the owning read balances against the scope-exit release.
                     builder.emit(Instruction::Retain { val: t, ty: ty.clone() });
                     builder.register_owned(t, ty.clone());
-                } else if is_rc_type(ty) {
+                } else if is_rc_type(ty) || is_nullable_sealed_record(ty) {
                     // Pessimistically retain heap values on every read — rc_elide removes redundant pairs.
+                    // A `T | Null` sealed record is a raw nullable heap pointer: it needs the same owning
+                    // read, else returning a param (`(r: P | Null): P | Null => r`) hands the caller an
+                    // unretained pointer it then releases (#136).
                     builder.emit(Instruction::Retain { val: t, ty: ty.clone() });
                     builder.register_owned(t, ty.clone());
                 }

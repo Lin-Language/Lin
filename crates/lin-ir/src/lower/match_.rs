@@ -1186,6 +1186,7 @@ pub(crate) fn lower_typed_pattern_bindings(
             let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
             let t = builder.alloc_temp(ty.clone());
             if is_union_ty(&scrut_ty) && !is_union_ty(ty) {
+                let scrut_ty_for_bind = scrut_ty.clone();
                 builder.emit(Instruction::Coerce {
                     dst: t, src: scrut, from_ty: scrut_ty, to_ty: ty.clone(),
                 });
@@ -1198,7 +1199,14 @@ pub(crate) fn lower_typed_pattern_bindings(
                 // read at lower.rs ~2891: retain the inner in place + register owned so it is freed
                 // at scope exit. (`own_for_read` is a no-op for scalars, so the `is n: Int32` case is
                 // unaffected.)
-                let owned = own_for_read(t, ty, builder);
+                // A boxed union narrowed to a `T | Null` sealed record is a FRESH +1 projection
+                // (`nr_proj`), like `narrowed_to_sealed`: own it without a further retain (#137).
+                let owned = if is_fresh_nr_projection(&scrut_ty_for_bind, ty) {
+                    builder.register_owned(t, ty.clone());
+                    t
+                } else {
+                    own_for_read(t, ty, builder)
+                };
                 builder.slots.insert(*slot, owned);
                 return;
             } else {

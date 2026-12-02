@@ -1154,9 +1154,8 @@ pub(crate) fn anon_object_slot_repr_differs(from: &Type, to: &Type) -> bool {
 /// Register it for scope-exit release. No-op when `coerced` is not such a fresh projection: a
 /// `T | Null` / `Named | Null` source is a raw pointer that codegen forwards unchanged
 /// (`nr_like_src` identity), so registering it would double-release.
-pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) {
-    if coerced != t
-        && is_nullable_sealed_record(slot_ty)
+pub(crate) fn is_fresh_nr_projection(value_ty: &Type, slot_ty: &Type) -> bool {
+    is_nullable_sealed_record(slot_ty)
         // Only a genuinely BOXED source (Json wildcard / a multi-member union). A bare `Named(..)`
         // (e.g. a `match x is n` narrowing of a self-recursive record) is physically the raw
         // sealed pointer, which codegen forwards unchanged (`nr_like_src` / reverse branch) --
@@ -1165,7 +1164,10 @@ pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, sl
         && !is_nullable_sealed_record(value_ty)
         && !crate::repr::is_named_nullable_union(value_ty)
         && !crate::repr::sum_type_eligible(value_ty)
-    {
+}
+
+pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) {
+    if coerced != t && is_fresh_nr_projection(value_ty, slot_ty) {
         builder.register_owned(coerced, slot_ty.clone());
     }
 }
