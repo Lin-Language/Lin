@@ -3250,6 +3250,31 @@ fn subst_pattern(pat: &mut TypedPattern, subs: &HashMap<u32, Type>) {
     }
 }
 
+/// ADR-096: re-widen `v` against the (concrete) declared `target`: an integer target recomputes
+/// integer arithmetic in it; a record/array literal is descended so each field/element is widened
+/// against its declared field/element type.
+fn widen_value_to_type(v: &mut TypedExpr, target: &Type) {
+    if target.is_integer() {
+        if v.ty().is_integer() {
+            let span = v.span();
+            let taken = std::mem::replace(v, TypedExpr::NullLit(span));
+            *v = lin_check::Checker::widen_arith_to(taken, target);
+        }
+        return;
+    }
+    match (v, target) {
+        (TypedExpr::MakeObject { fields, .. }, Type::Object { fields: tf, .. }) => {
+            for (name, fv) in fields.iter_mut() {
+                if let Some(t) = tf.get(name) { widen_value_to_type(fv, t); }
+            }
+        }
+        (TypedExpr::MakeArray { elements, .. }, Type::Array(te)) => {
+            for ev in elements.iter_mut() { widen_value_to_type(ev, te); }
+        }
+        _ => {}
+    }
+}
+
 fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // A Function whose WRITTEN/expected return was a concrete type (not a generic var) keeps that
     // return after substitution; its body is then re-widened to it below (ADR-096). A generic-var
@@ -3318,17 +3343,61 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // reads it as the concrete type → a representation mismatch and a misaligned-pointer crash.
     // ADR-096: remember which annotated bindings had a CONCRETE (non-generic-var) written type, so
     // their value can be re-widened to it once the value's operand types are concrete (below).
-    let mut widen_stmts: Vec<bool> = Vec::new();
+    // Compound targets (record/array literals, indexed stores): snapshot the pre-substitution type so
+    // only slots whose written type was concrete are re-widened.
+    let pre_ty: Option<Type> = match &*expr {
+        TypedExpr::MakeObject { ty, .. } | TypedExpr::MakeArray { ty, .. } => Some(ty.clone()),
+        TypedExpr::IndexSet { obj_ty, .. } => Some(obj_ty.clone()),
+        _ => None,
+    };
     if let TypedExpr::Block { stmts, .. } = expr {
         for s in stmts.iter_mut() {
-            widen_stmts.push(matches!(s,
-                TypedStmt::Val { annotated: true, ty, .. } | TypedStmt::Var { annotated: true, ty, .. }
-                    if !matches!(ty, Type::TypeVar(_))));
             subst_stmt_types(s, subs);
         }
     }
     // Recurse into children to substitute nested types.
     for_each_child_mut(expr, &mut |c| subst_expr(c, subs));
+
+    // ADR-096: record/array literal entries and indexed stores checked against a concrete integer
+    // slot type (`val r: { "d": Int64 } = { "d": x - y }`, `arr[i] = x - y` with `arr: Int64[]`).
+    if let Some(pre) = &pre_ty {
+        fn widen_into(v: &mut TypedExpr, target: &Type) {
+            if target.is_integer() && v.ty().is_integer() {
+                let span = v.span();
+                let taken = std::mem::replace(v, TypedExpr::NullLit(span));
+                *v = lin_check::Checker::widen_arith_to(taken, target);
+            }
+        }
+        match expr {
+            TypedExpr::MakeObject { fields, computed_fields, ty, .. } => match (pre, &*ty) {
+                (Type::Object { fields: pf, .. }, Type::Object { fields: tf, .. }) => {
+                    for (name, v) in fields.iter_mut() {
+                        if let (Some(p), Some(t)) = (pf.get(name), tf.get(name)) {
+                            if !p.contains_type_var() { widen_into(v, t); }
+                        }
+                    }
+                }
+                (Type::Map { value: pv, .. }, Type::Map { value: tv, .. }) if !pv.contains_type_var() => {
+                    for (_, v) in fields.iter_mut() { widen_into(v, tv); }
+                    for (_, v) in computed_fields.iter_mut() { widen_into(v, tv); }
+                }
+                _ => {}
+            },
+            TypedExpr::MakeArray { elements, ty, .. } => {
+                if let (Type::Array(pe), Type::Array(te)) = (pre, &*ty) {
+                    if !pe.contains_type_var() {
+                        for v in elements.iter_mut() { widen_into(v, te); }
+                    }
+                }
+            }
+            TypedExpr::IndexSet { value, obj_ty, .. } => match (pre, &*obj_ty) {
+                (Type::Array(pe), Type::Array(te)) if !pe.contains_type_var() => widen_into(value, te),
+                (Type::Map { value: pv, .. }, Type::Map { value: tv, .. }) if !pv.contains_type_var() => widen_into(value, tv),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
 
     // ADR-096: reassignment of a var whose written type was concrete (`e = x - y`, `e: Int64`).
     if let TypedExpr::LocalSet { value, ty, .. } = expr {
@@ -3344,14 +3413,11 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // concrete; re-apply the rewrite. Unannotated bindings are skipped (their type is re-synced from
     // the body); std/number cast args stay narrow (they are Calls, whose args are pinned).
     if let TypedExpr::Block { stmts, .. } = expr {
-        for (s, concrete) in stmts.iter_mut().zip(widen_stmts) {
-            if !concrete { continue; }
-            if let TypedStmt::Val { ty, value, .. } | TypedStmt::Var { ty, value, .. } = s {
-                if ty.is_integer() && value.ty().is_integer() {
-                    let span = value.span();
-                    let taken = std::mem::replace(value, TypedExpr::NullLit(span));
-                    *value = lin_check::Checker::widen_arith_to(taken, ty);
-                }
+        for s in stmts.iter_mut() {
+            if let TypedStmt::Val { ty, value, annotated: true, .. }
+                | TypedStmt::Var { ty, value, annotated: true, .. } = s
+            {
+                widen_value_to_type(value, ty);
             }
         }
     }
