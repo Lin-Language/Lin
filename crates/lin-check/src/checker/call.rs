@@ -1567,7 +1567,8 @@ impl Checker {
         // exactly as `consumed_streams` is handled.
         let index_narrow_snap = self.index_narrowings.clone();
         let snap = self.checker_state_snapshot();
-        let mut arg_inference_failed = false; // only a stream-consumption error counts
+        let mut arg_inference_failed = false; // stream-consumption error: fall back to primary overload
+        let mut arg_diag: Option<Diagnostic> = None; // first other arg failure (reported if selection fails)
         let arg_tys: Vec<Option<Type>> = args
             .iter()
             .map(|a| {
@@ -1579,6 +1580,8 @@ impl Checker {
                         Err(d) => {
                             if d.message.contains("used after it was consumed") {
                                 arg_inference_failed = true;
+                            } else if arg_diag.is_none() {
+                                arg_diag = Some(d);
                             }
                             None
                         }
@@ -1598,7 +1601,13 @@ impl Checker {
                 return Ok(first.clone());
             }
         }
-        self.select_overload(&candidates, &arg_tys, partial, name, span)
+        // An argument that failed inference on its own (e.g. an undefined variable) has a genuine
+        // error independent of the overload: if selection can't proceed, report THAT instead of a
+        // misleading "no matching overload" (#85).
+        match self.select_overload(&candidates, &arg_tys, partial, name, span) {
+            Err(_) if arg_diag.is_some() => Err(arg_diag.unwrap()),
+            r => r,
+        }
     }
 
     /// Pure overload-resolution core (ADR-074): pick the unique most-specific applicable candidate.
