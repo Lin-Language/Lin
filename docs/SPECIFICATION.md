@@ -1273,6 +1273,8 @@ match input
     "${label}: ${name}"
 ```
 
+Every arm must begin with `is`, `has` or `else`. A bare literal or wildcard such as `true =>`, `0 =>`, `"x" =>` or `_ =>` is **not** a pattern and is a parse error (it is never silently treated as `else`). Write `is true =>` / `is 0 =>` for a literal, or `else =>` for a catch-all (there is no `_` arm).
+
 ### 12.6 Match Exhaustiveness
 
 A `match` that omits `else` must exhaustively cover the static type of the scrutinee. Exhaustiveness is enforced as follows:

@@ -82,6 +82,10 @@ match person
 
 Bare identifiers in `has` patterns are shorthand for `{ "key": key }` — they bind the field value to a local variable.
 
+### Arms must start with `is`, `has` or `else`
+
+A bare literal or wildcard is not a pattern. `true => ...`, `0 => ...`, `"x" => ...` and `_ => ...` are parse errors ("a match arm must start with `is`, `has` or `else`"), with a hint such as `did you mean `is 0 =>`?` or, for `_`, `use `else =>``. Use `is <literal> =>` to match a literal and `else =>` as the catch-all.
+
 ### Tagged union matching
 
 ```lin
