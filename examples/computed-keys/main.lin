@@ -1,0 +1,43 @@
+import { print } from "std/io"
+import { reduce } from "std/iter"
+
+// Computed object keys `{ [expr]: value }` (spec §3.3) build an index-signature
+// map `{ K: V }` whose key type follows the key expression.
+
+// --- String keys: word frequency with reduce + spread + computed key ---
+val words = [
+  "the",
+  "cat",
+  "the",
+  "hat",
+  "the"
+]
+val noWords: { String: Int32 } = {}
+val wordCount = words.reduce(noWords, (acc, w) => { ...acc, [w]: (acc[w] ?? 0) + 1 })
+print(wordCount)
+print(wordCount["the"] ?? 0)
+
+// --- Integer keys: the same fold over numbers gives an `{ Int32: Int32 }` ---
+val rolls: Int32[] = [
+  3,
+  6,
+  3,
+  1,
+  6,
+  6
+]
+val noRolls: { Int32: Int32 } = {}
+val rollCount = rolls.reduce(noRolls, (acc, r) => { ...acc, [r]: (acc[r] ?? 0) + 1 })
+print(rollCount[6] ?? 0)
+print(rollCount[2] ?? 0)
+
+// --- Entries apply left to right: a later entry overrides an earlier one ---
+val defaults: { String: String } = { "colour": "red", "size": "m" }
+val key = "size"
+print({ ...defaults, [key]: "xl" })
+print({ [key]: "xl", ...defaults })
+
+// --- Unsigned keys keep their value ---
+val level: UInt8 = 200
+val byLevel = { [level]: "high" }
+print(byLevel[level])

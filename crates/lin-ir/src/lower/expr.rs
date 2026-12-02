@@ -247,6 +247,7 @@ fn lower_index_get_or_create(
         fields: Vec::new(),
         spreads: Vec::new(),
         computed_fields: Vec::new(),
+        order: Vec::new(),
         ty: level_map_ty.clone(),
         stack: false,
     });
@@ -1134,7 +1135,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             lower_function_expr(name.as_deref(), params, body, ret_type, captures, builder, ctx)
         }
 
-        TypedExpr::MakeObject { fields, spreads, computed_fields, ty, .. } => {
+        TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, .. } => {
             // Fast path: when `ty` is a sealed record and the literal has no spreads or computed
             // fields, construct the packed struct directly via `try_lower_sealed_literal`.
             // This handles MakeObject nodes that the checker produced WITHOUT a wrapping Coerce
@@ -1153,76 +1154,109 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // record is a packed struct, NOT a LinMap; storing it raw under TAG_RECORD makes the
             // object's serialize/release walk it as map entries → heap corruption. MATERIALIZE
             // each sealed field value to a boxed LinMap (sealed→Json Coerce) first.
-            let lowered_fields: Vec<(String, Temp)> = fields
-                .iter()
-                .map(|(k, v)| {
-                    let t = lower_expr(v, builder, ctx);
-                    let vty = v.ty();
-                    let target = match ty {
-                        Type::Object { fields, .. } => fields.get(k),
-                        _ => None,
-                    };
-                    let t = coerce_tuple_field_to_flat(t, &vty, target, builder);
-                    if is_sealed_scalar_repr(&vty) {
-                        let to = Type::object(match &vty {
-                            Type::Object { fields, .. } => fields.clone(),
-                            _ => unreachable!(),
-                        });
-                        let dst = builder.alloc_temp(to.clone());
-                        builder.emit(Instruction::Coerce {
-                            dst, src: t, from_ty: vty.clone(), to_ty: to.clone(),
-                        });
-                        builder.register_owned(dst, to);
-                        (k.clone(), dst)
-                    } else {
-                        (k.clone(), t)
+            // Entries are LOWERED (evaluated) in source order (ADR-092); an empty `order` (a
+            // synthesized literal) uses the legacy spreads → fields → computed order.
+            let entry_order = if order.is_empty() {
+                lin_check::typed_ir::default_obj_entry_order(fields.len(), spreads.len(), computed_fields.len())
+            } else {
+                order.clone()
+            };
+            let mut lowered_fields_opt: Vec<Option<(String, Temp)>> = vec![None; fields.len()];
+            let mut lowered_spreads_opt: Vec<Option<Temp>> = vec![None; spreads.len()];
+            let mut lowered_computed_opt: Vec<Option<(Temp, Temp)>> = vec![None; computed_fields.len()];
+            for entry in &entry_order {
+                match *entry {
+                    lin_check::typed_ir::ObjEntry::Field(fi) => {
+                        let (k, v) = &fields[fi];
+                        let t = lower_expr(v, builder, ctx);
+                        let vty = v.ty();
+                        let target = match ty {
+                            Type::Object { fields, .. } => fields.get(k),
+                            _ => None,
+                        };
+                        let t = coerce_tuple_field_to_flat(t, &vty, target, builder);
+                        if is_sealed_scalar_repr(&vty) {
+                            let to = Type::object(match &vty {
+                                Type::Object { fields, .. } => fields.clone(),
+                                _ => unreachable!(),
+                            });
+                            let dst = builder.alloc_temp(to.clone());
+                            builder.emit(Instruction::Coerce {
+                                dst, src: t, from_ty: vty.clone(), to_ty: to.clone(),
+                            });
+                            builder.register_owned(dst, to);
+                            lowered_fields_opt[fi] = Some((k.clone(), dst));
+                        } else {
+                            lowered_fields_opt[fi] = Some((k.clone(), t));
+                        }
                     }
-                })
-                .collect();
-            // A spread source that is a SEALED scalar record is a packed struct, NOT a LinObject;
-            // the MakeObject spread codegen (`lin_object_extend`/spread) walks it as a LinObject
-            // → null-ptr/heap corruption. MATERIALIZE it to a boxed LinObject first (sealed→Json
-            // Coerce), so the spread sees the universal object representation. Stage 1 keeps
-            // spread on the "convert-to-boxed-view" path (design §3.5/§5).
-            let lowered_spreads: Vec<Temp> = spreads
-                .iter()
-                .map(|s| {
-                    let st = lower_expr(s, builder, ctx);
-                    let sty = s.ty();
-                    if is_sealed_scalar_repr(&sty) {
-                        let to = Type::object(match &sty {
-                            Type::Object { fields, .. } => fields.clone(),
-                            _ => unreachable!(),
-                        });
-                        let dst = builder.alloc_temp(to.clone());
-                        builder.emit(Instruction::Coerce {
-                            dst,
-                            src: st,
-                            from_ty: sty.clone(),
-                            to_ty: to.clone(),
-                        });
-                        builder.register_owned(dst, to);
-                        dst
-                    } else {
-                        st
+                    // A spread source that is a SEALED scalar record is a packed struct, NOT a LinObject;
+                    // the MakeObject spread codegen (`lin_object_extend`/spread) walks it as a LinObject
+                    // → null-ptr/heap corruption. MATERIALIZE it to a boxed LinObject first (sealed→Json
+                    // Coerce), so the spread sees the universal object representation. Stage 1 keeps
+                    // spread on the "convert-to-boxed-view" path (design §3.5/§5).
+                    lin_check::typed_ir::ObjEntry::Spread(si) => {
+                        let s = &spreads[si];
+                        let st = lower_expr(s, builder, ctx);
+                        let sty = s.ty();
+                        if is_sealed_scalar_repr(&sty) {
+                            let to = Type::object(match &sty {
+                                Type::Object { fields, .. } => fields.clone(),
+                                _ => unreachable!(),
+                            });
+                            let dst = builder.alloc_temp(to.clone());
+                            builder.emit(Instruction::Coerce {
+                                dst,
+                                src: st,
+                                from_ty: sty.clone(),
+                                to_ty: to.clone(),
+                            });
+                            builder.register_owned(dst, to);
+                            lowered_spreads_opt[si] = Some(dst);
+                        } else {
+                            lowered_spreads_opt[si] = Some(st);
+                        }
                     }
-                })
-                .collect();
-            // Lower runtime-computed key–value pairs (only present for Map-typed literals).
-            let lowered_computed: Vec<(Temp, Temp)> = computed_fields
-                .iter()
-                .map(|(key_expr, val_expr)| {
-                    let kt = lower_expr(key_expr, builder, ctx);
-                    let vt = lower_expr(val_expr, builder, ctx);
-                    (kt, vt)
-                })
-                .collect();
+                    // Runtime-computed key–value pairs (only present for Map-typed literals).
+                    lin_check::typed_ir::ObjEntry::Computed(ci) => {
+                        let (key_expr, val_expr) = &computed_fields[ci];
+                        let kt = lower_expr(key_expr, builder, ctx);
+                        let vt = lower_expr(val_expr, builder, ctx);
+                        // Like a static field value: a SEALED scalar record value is a packed
+                        // struct, not a LinMap — materialize it (sealed→Json Coerce) before it is
+                        // stored in the map slot, or the slot holds raw packed bytes.
+                        let vty = val_expr.ty();
+                        let vt = if is_sealed_scalar_repr(&vty) {
+                            let to = Type::object(match &vty {
+                                Type::Object { fields, .. } => fields.clone(),
+                                _ => unreachable!(),
+                            });
+                            let dst = builder.alloc_temp(to.clone());
+                            builder.emit(Instruction::Coerce {
+                                dst, src: vt, from_ty: vty.clone(), to_ty: to.clone(),
+                            });
+                            builder.register_owned(dst, to);
+                            dst
+                        } else {
+                            vt
+                        };
+                        lowered_computed_opt[ci] = Some((kt, vt));
+                    }
+                }
+            }
+            let lowered_fields: Vec<(String, Temp)> = lowered_fields_opt.into_iter()
+                .map(|f| f.expect("MakeObject order must cover every field")).collect();
+            let lowered_spreads: Vec<Temp> = lowered_spreads_opt.into_iter()
+                .map(|s| s.expect("MakeObject order must cover every spread")).collect();
+            let lowered_computed: Vec<(Temp, Temp)> = lowered_computed_opt.into_iter()
+                .map(|c| c.expect("MakeObject order must cover every computed field")).collect();
             let dst = builder.alloc_temp(ty.clone());
             builder.emit(Instruction::MakeObject {
                 dst,
                 fields: lowered_fields,
                 spreads: lowered_spreads,
                 computed_fields: lowered_computed,
+                order: entry_order,
                 ty: ty.clone(),
                 // Default heap; the escape-analysis pass (escape.rs) flips this to `true` only for
                 // an all-scalar sealed record it PROVES non-escaping.
