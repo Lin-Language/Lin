@@ -32,6 +32,13 @@ in milliseconds. Results land in `benchmarks/results/<LABEL>.txt`.
 > and a name filter only writes the matching rows. For a complete baseline run it
 > with no filter.
 
+## A/B across two compilers
+
+`benchmarks/ab.sh <lin-binary> <out.tsv> [name-filter]` builds every benchmark with the given `lin`
+(all builds first, then timing) and writes `name  min_ms  max_rss_kb  binary_bytes` (`RUNS=5` by default,
+runs under `ulimit -v 8000000`). Run it once per compiler and compare the TSVs; `SRCS="a.lin b.lin"` overrides
+the benchmark list (e.g. `benchmarks/compare/*/*.lin`). Build `-p lin-runtime -p lin` in each tree first.
+
 ## Comparing before/after a change
 
 ```bash
@@ -69,6 +76,8 @@ changed.
 | `worker_roundtrip.lin` | `Worker` request/reply: mailbox send + handler dispatch + oneshot reply, per blocking `request`, over a long-lived worker thread. |
 | `sum_nullable_child.lin` | A recursive sum type with nullable children (`Expr | Null`, issue #87): build a depth-22 tree and sum it through an `Expr | Null` param. Tracks the boxed-union fallback vs the unboxed `SumNode` representation (time and RSS). |
 | `sum_nullable_param.lin` | An unboxed recursive sum (`Expr`, non-nullable children) walked through an `Expr | Null` param (issue #87 stage 1, ADR-099): a depth-20 tree summed five times. `Expr | Null` is a raw nullable `*SumNode`; before ADR-099 every call materialized the child subtree. |
+
+| `micro_*.lin` | 2026-12-02 audit micro-benchmarks targeting the day's correctness changes: `micro_tailrec_walk` (TCO + `P \| Null` build/match), `micro_match_nullable`, `micro_map_rmw` (map read-modify-write), `micro_array_push_index` (flat + record arrays), `micro_string_interp`, `micro_closure_loop` (closure creation + indirect calls), `micro_fromjson_map` (`fromJson` of a 50k map + record array), `micro_float32_anyval` (Float32 through `AnyVal[]`). |
 
 These map to the performance findings in the project's perf review (RC traffic,
 boxing at polymorphic boundaries, O(n) object field access, no SSO) plus the

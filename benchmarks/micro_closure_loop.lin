@@ -1,0 +1,12 @@
+// Micro: closures created and called in a loop (capturing scalar values).
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+val mk = (k: Int64): (Int64) => Int64 =>
+  (x: Int64): Int64 => x + k + 1
+var total: Int64 = 0
+range(0, 3000000).for(i =>
+  val f = mk(i)
+  total = total + f(i) + f(1)
+)
+print(toString(total))

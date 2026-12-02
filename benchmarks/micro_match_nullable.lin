@@ -1,0 +1,21 @@
+// Micro: match on `T | Null` records, with the nullable passed through a non-inlined function
+// param. (Reading the nullable out of a `(P | Null)[]` array segfaults today — see audit notes —
+// so the values come from a function return instead.)
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type P = { "x": Int64, "y": Int64 }
+val mk = (i: Int64): P | Null =>
+  if i % 3 == 0 then
+    null
+  else
+    { "x": i, "y": i * 2 }
+val score = (p: P | Null): Int64 =>
+  match p
+    is P => p["x"] + p["y"]
+    else => 1
+var total: Int64 = 0
+range(0, 20000000).for(i =>
+  total = total + score(mk(i))
+)
+print(toString(total))
