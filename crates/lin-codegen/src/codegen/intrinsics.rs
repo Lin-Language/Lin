@@ -1522,6 +1522,7 @@ impl<'ctx> Codegen<'ctx> {
 //   KIND_FIXED  (7)  u32 len, then len * u32 offsets
 //   KIND_OBJECT (8)  u32 nfields, then nfields * { u16 key_len, key_bytes, u8 nullable, u32 off }
 //   KIND_UNION  (9)  u32 nvariants, then nvariants * u32 offsets
+//   KIND_MAP    (11) u32 value_offset           string-keyed `{ String: T }`; values validated + converted
 //   KIND_STRLIT (10) u16 lit_len, lit_bytes      value must be a string equal to this literal
 const KIND_JSON: u8 = 0;
 const KIND_NULL: u8 = 1;
@@ -1534,6 +1535,7 @@ const KIND_FIXED: u8 = 7;
 const KIND_OBJECT: u8 = 8;
 const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
+const KIND_MAP: u8 = 11;
 
 struct DescEncoder<'a> {
     buf: Vec<u8>,
@@ -1646,12 +1648,16 @@ impl<'a> DescEncoder<'a> {
             // `Promise<T>` is likewise opaque and never a `fromJson` target — accept-any.
             | Type::Promise(_)
             // Opaque handles (e.g. `TarEntry`) are never `fromJson` targets — accept-any.
-            | Type::Opaque(_)
-            // A typed index-signature map `{ String: T }` (ADR-055) is NOT a v1 `fromJson` decode
-            // target — the decoder produces a `LinObject`, not a `LinMap`, so decoding INTO a map
-            // would yield the wrong representation. Treated as accept-any here only for
-            // exhaustiveness; a `fromJson<{String:T}>` is not part of v1 (see ADR-055).
-            | Type::Map { .. } => self.put_u8(KIND_JSON),
+            | Type::Opaque(_) => self.put_u8(KIND_JSON),
+            // String-keyed `{ String: T }` (#148): validate every value against `T` and convert.
+            Type::Map { key, value, .. } if !key.is_integer() => {
+                self.put_u8(KIND_MAP);
+                let slot = self.reserve_u32();
+                let off = self.encode(value);
+                self.patch_u32(slot, off);
+            }
+            // An integer-keyed map is not a fromJson target (JSON keys are strings): accept-any.
+            Type::Map { .. } => self.put_u8(KIND_JSON),
             Type::Array(inner) => {
                 self.put_u8(KIND_ARRAY);
                 let slot = self.reserve_u32();

@@ -266,6 +266,7 @@ impl Checker {
                 }
             }
             Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) => self.collect_named_defs(inner, seen, out),
+            Type::Map { value, .. } => self.collect_named_defs(value, seen, out),
             Type::FixedArray(elems) => {
                 for e in elems {
                     self.collect_named_defs(e, seen, out);

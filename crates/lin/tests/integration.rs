@@ -31375,8 +31375,74 @@ print(raw is M)
         out,
         vec![
             "false", "true", r#"{"a": 1, "b": 2}"#, "2",
-            "false", "true", r#"{"a": 1, "b": 2}"#,
+            "false", "true", r#"{"a": 1.0, "b": 2.0}"#,
             "false", "true",
+        ]
+    );
+}
+
+// #148: `fromJson` / `is` on `{ String: T }` validate every value and convert numerics.
+#[test]
+fn from_json_string_map_validates_and_converts_issue_148() {
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type F = { String: Float64 }
+type I = { String: Int64 }
+type S = { String: String }
+type U = { String: Int64 } | Int32
+type N = { String: { String: Float64 } }
+type Rec = { "a": Int32, "b": Int32 }
+val raw: AnyVal = { "a": 1, "b": 2 }
+val r = F.fromJson(raw)
+match r
+  is Error => print("err")
+  else => print((r["a"] ?? 0.0) + 0.5)
+print(r)
+val fl: AnyVal = { "a": 2.0, "b": 3.5 }
+print(I.fromJson(fl) is Error)
+val fl2: AnyVal = { "a": 2.0 }
+val r3 = I.fromJson(fl2)
+match r3
+  is Error => print("err")
+  else => print((r3["a"] ?? 0) + 1)
+val rec: Rec = { "a": 1, "b": 2 }
+val recAny: AnyVal = rec
+val r4 = F.fromJson(recAny)
+match r4
+  is Error => print("err")
+  else => print((r4["b"] ?? 0.0) + 0.25)
+val im: { Int32: Int32 } = { 1: 2 }
+val imAny: AnyVal = im
+print(imAny is S)
+print(F.fromJson(imAny) is Error)
+val e: AnyVal = { "type": "error", "message": "x" }
+print(e is S)
+print(S.fromJson(e) is Error)
+val strs: AnyVal = { "a": "x" }
+print(strs is S)
+print(strs is F)
+print(F.fromJson(strs) is Error)
+print(raw is U)
+print(strs is U)
+print(5 is U)
+val nested: AnyVal = { "o": { "p": 1 } }
+val rn = N.fromJson(nested)
+match rn
+  is Error => print("err")
+  else => print(((rn["o"] ?? {})["p"] ?? 0.0) + 0.5)
+val bad: AnyVal = { "o": { "p": "x" } }
+print(N.fromJson(bad) is Error)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "1.5", r#"{"a": 1.0, "b": 2.0}"#,
+            "true", "3", "2.25",
+            "false", "true",
+            "false", "true",
+            "true", "false", "true",
+            "true", "false", "true",
+            "1.5", "true",
         ]
     );
 }

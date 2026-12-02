@@ -2807,6 +2807,21 @@ else
   `AnyVal`/unconstrained target accepts any number as-is.
 - Recursive types (e.g. `type Tree = { "value": Int32, "children": Tree[] }`) are supported.
 
+- **String-keyed maps** (`type M = { String: T }`, #148): the value must be object-shaped with
+  string keys (an int-keyed or dense map is rejected, and so is the decode `Error` object, the
+  same discriminant `is Error` uses), and **every value** is validated against `T`. The result is a
+  freshly built map carrying `T`'s representation: integers decoded into `{ String: Float64 }` /
+  `Float32` are stored as floats, an integral float into an integer map becomes an integer
+  (non-integral is an error), and a sealed record input is materialised to a real map. A map whose
+  values need no conversion (`String`, `Boolean`, records, arrays, `AnyVal`) is returned zero-copy.
+  Conversion applies to maps (including maps nested in maps and union members); a map reached
+  through a record field or array element is validated but not rebuilt.
+
+`x is M` for `M = { String: T }` follows `is` on records (SPECIFICATION §11.1): it deep-checks
+every value against `T` with the same validator (no conversion; O(n)). When `T` is `AnyVal` the
+per-value walk is skipped and the test stays O(1) structural (object-shaped, string keys, not the
+decode `Error`).
+
 Array, fixed-array, and union targets must be named via a `type` alias (the receiver must be a
 bare type name): `type IntArr = Int32[]; IntArr.fromJson([1, 2, 3])`.
 
