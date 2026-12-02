@@ -102,7 +102,11 @@ impl Checker {
         };
 
         let typed_guard = if let Some(ref guard) = arm.guard {
-            Some(self.check_expr(guard, &Type::Bool)?)
+            let outer_tail = self.in_tail_position;
+            self.in_tail_position = false;
+            let g = self.check_expr(guard, &Type::Bool);
+            self.in_tail_position = outer_tail;
+            Some(g?)
         } else {
             None
         };
@@ -185,7 +189,11 @@ impl Checker {
         };
 
         let typed_guard = if let Some(ref guard) = arm.guard {
-            Some(self.check_expr(guard, &Type::Bool)?)
+            let outer_tail = self.in_tail_position;
+            self.in_tail_position = false;
+            let g = self.check_expr(guard, &Type::Bool);
+            self.in_tail_position = outer_tail;
+            Some(g?)
         } else {
             None
         };
@@ -327,7 +335,16 @@ impl Checker {
                     };
 
                     let value_pattern = if let Some(ref vp) = field.value_pattern {
-                        Some(Box::new(self.infer_expr(vp)?))
+                        let typed_vp = self.infer_expr(vp)?;
+                        if matches!(scrutinee_ty, Type::Object { fields: f, .. } if f.contains_key(&key)) {
+                            self.warn_dead_literal_field(&key, &field_ty, &typed_vp);
+                        } else if let Some(mt) = self.string_map_field_ty(scrutinee_ty) {
+                            // String map: the key may be absent, so `null` can match (`V | Null`).
+                            if !matches!(scrutinee_ty, Type::Object { .. }) {
+                                self.warn_dead_literal_field(&key, &mt, &typed_vp);
+                            }
+                        }
+                        Some(Box::new(typed_vp))
                     } else {
                         None
                     };
@@ -717,5 +734,69 @@ impl Checker {
             ));
         }
         Ok(())
+    }
+}
+
+/// Can a literal value of this kind ever equal a value of type `field`? Conservative: unknown
+/// or dynamic field types (AnyVal, type variables, named/opaque types) answer `true`.
+fn literal_can_match(lit: &TypedExpr, field: &Type) -> bool {
+    match field {
+        Type::Union(ms) => return ms.iter().any(|m| literal_can_match(lit, m)),
+        Type::TypeVar(_) | Type::Named(_) | Type::Opaque(_) | Type::Never => return true,
+        _ => {}
+    }
+    let is_num = matches!(
+        field,
+        Type::Int8
+            | Type::Int16
+            | Type::Int32
+            | Type::Int64
+            | Type::UInt8
+            | Type::UInt16
+            | Type::UInt32
+            | Type::UInt64
+            | Type::Float32
+            | Type::Float64
+    );
+    match lit {
+        TypedExpr::NullLit(_) => matches!(field, Type::Null),
+        TypedExpr::BoolLit(..) => matches!(field, Type::Bool),
+        TypedExpr::StringLit(s, ..) => match field {
+            Type::Str => true,
+            Type::StrLit(v) => v == s,
+            _ => false,
+        },
+        TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) => is_num || matches!(field, Type::IntLit(_)),
+        _ => true,
+    }
+}
+
+impl Checker {
+    /// Warn when an object-pattern literal constraint can never equal the field's type (#84).
+    fn warn_dead_literal_field(&mut self, key: &str, field_ty: &Type, lit: &TypedExpr) {
+        let is_lit = matches!(
+            lit,
+            TypedExpr::NullLit(_)
+                | TypedExpr::BoolLit(..)
+                | TypedExpr::StringLit(..)
+                | TypedExpr::IntLit(..)
+                | TypedExpr::FloatLit(..)
+        );
+        if !is_lit || literal_can_match(lit, field_ty) {
+            return;
+        }
+        let required = match lit {
+            TypedExpr::NullLit(_) => "null".to_string(),
+            TypedExpr::BoolLit(b, _) => b.to_string(),
+            TypedExpr::StringLit(s, ..) => format!("\"{}\"", s),
+            _ => lit.ty().to_string(),
+        };
+        self.diagnostics.push(lin_common::Diagnostic::warning(
+            lit.span(),
+            format!(
+                "this pattern can never match: field `{}` is `{}`, but the pattern requires `{}`",
+                key, field_ty, required
+            ),
+        ));
     }
 }
