@@ -25,7 +25,7 @@
 //! deferred. When a module uses no generic function (the common case) this pass is a no-op and
 //! leaves the module byte-identical (the no-op invariant — see `module_uses_generic`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lin_check::typed_ir::*;
 use lin_check::types::Type;
@@ -869,7 +869,7 @@ pub fn module_uses_generic(module: &TypedModule, imports: &HashMap<String, Typed
 ///     overflow instantiations take the boxed fallback and emit a one-time diagnostic.
 pub fn monomorphize(module: &mut TypedModule) -> Vec<Diagnostic> {
     let no_imports: HashMap<String, TypedModule> = HashMap::new();
-    monomorphize_inner(module, &no_imports, false)
+    monomorphize_inner(module, &no_imports, false, &ReplacedExports::new(), &HashSet::new())
 }
 
 /// Cross-module entry point: like `monomorphize`, but also discovers generic functions reachable
@@ -884,8 +884,9 @@ pub fn monomorphize(module: &mut TypedModule) -> Vec<Diagnostic> {
 pub fn monomorphize_with_imports(
     module: &mut TypedModule,
     imports: &HashMap<String, TypedModule>,
+    replaced: &ReplacedExports,
 ) -> Vec<Diagnostic> {
-    monomorphize_inner(module, imports, false)
+    monomorphize_inner(module, imports, false, replaced, &HashSet::new())
 }
 
 /// Like `monomorphize_with_imports`, but compiling a module that is itself being lowered as an
@@ -898,26 +899,44 @@ pub fn monomorphize_with_imports(
 pub fn monomorphize_import_with_imports(
     module: &mut TypedModule,
     imports: &HashMap<String, TypedModule>,
+    replaced: &ReplacedExports,
+    own_replaced: &HashSet<String>,
 ) -> Vec<Diagnostic> {
-    monomorphize_inner(module, imports, true)
+    monomorphize_inner(module, imports, true, replaced, own_replaced)
 }
+
+/// ADR-046: test `replace` targets, `module path -> export names`. A replaced export must never be
+/// specialised from its original generic body (the specialised copy would bypass the mock); calls to
+/// it stay as `Named` calls to the canonical symbol, which the test program defines as the mock.
+pub type ReplacedExports = HashMap<String, HashSet<String>>;
 
 fn monomorphize_inner(
     module: &mut TypedModule,
     imports: &HashMap<String, TypedModule>,
     keep_all_originals: bool,
+    replaced: &ReplacedExports,
+    own_replaced: &HashSet<String>,
 ) -> Vec<Diagnostic> {
     // 1. Discover top-level generic functions defined in THIS module (slot -> GenericFn).
     let mut generics: HashMap<usize, GenericFn> = HashMap::new();
     // D3: also discover functions with anonymous structural parameters.
     let mut anon_fns: HashMap<usize, AnonFn> = HashMap::new();
+    // ADR-046: generic slots whose export is mocked by a test `replace`. They stay registered so a
+    // call keeps the generic (boxed) ABI the mock is lowered with, but every call is forced through
+    // `boxed_fallback_call` instead of being specialised from the original body.
+    let mut force_boxed: HashSet<usize> = HashSet::new();
     for stmt in &module.statements {
         if let TypedStmt::Val { slot, name: Some(name), value, .. } = stmt {
             if let TypedExpr::Function { params, ret_type, .. } = value {
                 let is_generic = params.iter().any(|p| mentions_generic_tv(&p.ty))
                     || mentions_generic_tv(ret_type);
+                // ADR-046: a replaced export keeps its original single compilation (the mock owns
+                // the symbol); never specialise from the original body.
                 if is_generic {
                     generics.insert(*slot, GenericFn { name: name.clone(), func: value.clone(), origin: None });
+                    if own_replaced.contains(name) {
+                        force_boxed.insert(*slot);
+                    }
                 }
                 // D3: a function with any anon-structural param is eligible for layout specialisation.
                 // A function that is ALSO generic is handled by the generic path (its TypeVar subs
@@ -939,6 +958,7 @@ fn monomorphize_inner(
         if let TypedStmt::Import { path, bindings, .. } = stmt {
             let Some(origin) = imports.get(path) else { continue };
             for b in bindings {
+                let is_replaced = replaced.get(path).is_some_and(|s| s.contains(&b.name));
                 // ADR-074: for an overload member `b.symbol` holds the exact mangled LLVM symbol;
                 // pass it to `find_exported_fn` so overloads with the same source name are
                 // resolved to the correct body, not the first same-named member.
@@ -957,6 +977,9 @@ fn monomorphize_inner(
                                 b.slot,
                                 GenericFn { name: b.name.clone(), func, origin: Some(path.clone()) },
                             );
+                            if is_replaced {
+                                force_boxed.insert(b.slot);
+                            }
                         } else if params.iter().any(|p| is_anon_struct_param(&p.ty)) {
                             // D3 cross-module: imported function with anon-structural param(s).
                             // Register keyed by the IMPORTER's binding slot; origin path drives re-homing.
@@ -1009,6 +1032,7 @@ fn monomorphize_inner(
         worklist: Vec::new(),
         per_generic_count: HashMap::new(),
         boxed_fallback_used: std::collections::HashSet::new(),
+        force_boxed,
         next_slot,
         used_generic_slots: std::collections::HashSet::new(),
         diagnostics: Vec::new(),
@@ -1834,6 +1858,8 @@ struct MonoState<'a> {
     per_generic_count: HashMap<usize, usize>,
     /// Generic slots that have emitted the one-time budget-overflow diagnostic.
     boxed_fallback_used: std::collections::HashSet<usize>,
+    /// ADR-046: generic slots mocked by a test `replace`; calls always take the boxed fallback.
+    force_boxed: HashSet<usize>,
     next_slot: usize,
     /// Generic slots still referenced as plain first-class values (kept, not dropped).
     used_generic_slots: std::collections::HashSet<usize>,
@@ -2463,7 +2489,13 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         && matches!(g_name(state, gslot).as_str(), "keys" | "values" | "entries" | "fromEntries")
                         && !object_entries_inline;
 
-                    if fully_concrete && object_entries_inline {
+                    if fully_concrete && state.force_boxed.contains(&gslot) {
+                        // ADR-046: the mock owns the canonical symbol and is lowered with the
+                        // generic (boxed) ABI — box args / unbox the result, never specialise.
+                        // Checked first so it also wins over the std/object special cases.
+                        state.boxed_fallback_used.insert(gslot);
+                        boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
+                    } else if fully_concrete && object_entries_inline {
                         state.boxed_fallback_used.insert(gslot);
                         boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
                     } else if fully_concrete && refs_origin_global {

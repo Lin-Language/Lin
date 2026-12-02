@@ -562,6 +562,7 @@ pub(crate) fn lower_function_expr_with_id(
     let ret_temp = if !inner_builder.is_current_block_terminated()
         && (type_repr_differs(&body_ty, &effective_ret)
             || scalar_numeric_repr_differs(&body_ty, &effective_ret)
+            || int_width_repr_differs(&body_ty, &effective_ret)
             || flat_scalar_array_repr_differs(&body_ty, &effective_ret)
             || anon_object_slot_repr_differs(&body_ty, &effective_ret))
     {

@@ -775,6 +775,8 @@ impl<'ctx> Codegen<'ctx> {
         // boxes as TAG_MAP → fresh +1. Same lifecycle as sealed-record materialization.
         (matches!(ty, Type::Object { .. }) && Self::sealed_fields(ty).is_some())
             || (matches!(ty, Type::Union(_)) && Self::is_sum_type(ty))
+            // Self-recursive Named nullable record: `box_value` wraps a retained struct as TAG_RECORD.
+            || Self::is_named_nullable_union(ty)
     }
 
     /// THE sealed-record-ARRAY gate. Delegates to the canonical `Type::sealed_array_elem`

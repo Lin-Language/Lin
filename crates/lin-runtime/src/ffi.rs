@@ -29,7 +29,7 @@ pub unsafe extern "C" fn lin_ffi_cstr(s: *const LinString) -> *mut u8 {
     let len = (*s).len as usize;
     let src = (*s).data.as_ptr();
     // malloc(len + 1) for the trailing NUL.
-    let buf = libc_malloc(len + 1);
+    let buf = libc_malloc(len + 1) as *mut u8;
     if buf.is_null() {
         return std::ptr::null_mut();
     }
@@ -46,14 +46,14 @@ pub unsafe extern "C" fn lin_ffi_alloc(n: i64) -> *mut u8 {
     if n <= 0 {
         return std::ptr::null_mut();
     }
-    libc_malloc(n as usize)
+    libc_malloc(n as usize) as *mut u8
 }
 
 /// Free a buffer previously returned by `lin_ffi_alloc` (or `lin_ffi_cstr`). No-op on null.
 #[no_mangle]
 pub unsafe extern "C" fn lin_ffi_free(p: *mut u8) {
     if !p.is_null() {
-        libc_free(p);
+        libc_free(p as *mut core::ffi::c_void);
     }
 }
 
@@ -181,7 +181,7 @@ pub unsafe extern "C" fn lin_ffi_poke_ptr(p: i64, off: i64, v: i64) {
 // freed symmetrically, and so a leaked cstr is owned by the same allocator a C library would use.
 extern "C" {
     #[link_name = "malloc"]
-    fn libc_malloc(size: usize) -> *mut u8;
+    fn libc_malloc(size: usize) -> *mut core::ffi::c_void;
     #[link_name = "free"]
-    fn libc_free(ptr: *mut u8);
+    fn libc_free(ptr: *mut core::ffi::c_void);
 }

@@ -405,6 +405,7 @@ impl<'ctx> Codegen<'ctx> {
         // ADR-046: export names of THIS module that a test `replace` overrides. Their bodies are
         // not emitted here; the main module supplies the canonical symbol instead.
         replaced_exports: &std::collections::HashSet<String>,
+        all_replaced: &HashMap<String, std::collections::HashSet<String>>,
     ) {
         // Merge the imported module's intrinsic slot map (same as register_import) so the
         // importer's lowering still recognises re-exported intrinsics.
@@ -417,7 +418,7 @@ impl<'ctx> Codegen<'ctx> {
         // `examples/report` → `std/array.reduce`) are specialized here, not left as a boxed
         // type-erased call that crashes a concrete use site.
         let mut ir_module =
-            lin_ir::lower_import_module_with_imports(module, &module_key, imports, replaced_exports);
+            lin_ir::lower_import_module_with_imports(module, &module_key, imports, replaced_exports, all_replaced);
         // Ownership conventions (Path-10/11 Leg 1) — SHADOW MODE for imported/stdlib modules too,
         // so the corpus run covers std/* and example imports. Inference is pure data; the verifier
         // (gated by LIN_OWNERSHIP_SHADOW) is report-only. Neither changes codegen output.
@@ -2779,6 +2780,11 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::SealedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
+                                // Unsigned index → zero-extend (the helper's own widening is signed).
+                                let idx_v = match func.temp_types.get(index) {
+                                    Some(t) if t.is_unsigned() && idx_v.is_int_value() => self.array_index_to_i64(idx_v, t).into(),
+                                    _ => idx_v,
+                                };
                                 let arr_repr = func.repr_of(*array);
                                 let result = self.compile_ir_sealed_array_field_get(arr_v, idx_v, field, arr_ty, result_ty, &arr_repr);
                                 temp_map.insert(*dst, result);
@@ -2786,6 +2792,11 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::BoxedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
+                                // Unsigned index → zero-extend (the helper's own widening is signed).
+                                let idx_v = match func.temp_types.get(index) {
+                                    Some(t) if t.is_unsigned() && idx_v.is_int_value() => self.array_index_to_i64(idx_v, t).into(),
+                                    _ => idx_v,
+                                };
                                 let result = self.compile_ir_boxed_array_field_get(arr_v, idx_v, field, arr_ty, result_ty);
                                 temp_map.insert(*dst, result);
                             }
