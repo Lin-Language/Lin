@@ -1257,6 +1257,15 @@ pub(crate) fn lower_typed_pattern_bindings(
                         obj_ty: scrut_ty.clone(),
                         result_ty: field.ty.clone(),
                     });
+                    // #82: a field read out of a string-keyed map's TaggedVal slot is a BORROWED
+                    // interior value (a sealed record / RC payload aliasing the map). The binding
+                    // must own its own reference, or returning/storing it outlives the scrutinee.
+                    let is_map_scrut = match &scrut_ty {
+                        Type::Map { key, .. } => !key.is_integer(),
+                        Type::Union(vs) => vs.iter().any(|v| matches!(v, Type::Map { key, .. } if !key.is_integer())),
+                        _ => false,
+                    };
+                    let t = if is_map_scrut && !is_union_ty(&field.ty) { own_for_read(t, &field.ty, builder) } else { t };
                     builder.slots.insert(slot, t);
                 }
                 // Nested object/array sub-pattern: bind its names from the fetched field value.

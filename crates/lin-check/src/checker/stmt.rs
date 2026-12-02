@@ -223,6 +223,8 @@ impl Checker {
                         ));
                     }
                 }
+                        // #82: a string-map scrutinee is recorded alias-peeled so lowering sees the Map.
+                        let ty = self.string_map_peeled(&ty).map(|(p, _)| p).unwrap_or(ty);
                         // First store the whole object in a temp slot.
                         let obj_slot = self.env.define("__destr_obj".to_string(), ty.clone(), false);
                         let mut typed_fields = Vec::new();
@@ -234,6 +236,8 @@ impl Checker {
                             }).unwrap_or_default();
                             let field_ty = if let Type::Object { fields: ref obj_fields, .. } = ty {
                                 obj_fields.get(&key).cloned().unwrap_or(Type::Null)
+                            } else if let Some(t) = self.string_map_field_ty(&ty) {
+                                t
                             } else { Type::TypeVar(u32::MAX) };
                             let slot = match &f.pattern {
                                 lin_parse::ast::Pattern::Ident(name, name_span) => {
