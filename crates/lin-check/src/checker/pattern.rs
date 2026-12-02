@@ -102,7 +102,11 @@ impl Checker {
         };
 
         let typed_guard = if let Some(ref guard) = arm.guard {
-            Some(self.check_expr(guard, &Type::Bool)?)
+            let outer_tail = self.in_tail_position;
+            self.in_tail_position = false;
+            let g = self.check_expr(guard, &Type::Bool);
+            self.in_tail_position = outer_tail;
+            Some(g?)
         } else {
             None
         };
@@ -185,7 +189,11 @@ impl Checker {
         };
 
         let typed_guard = if let Some(ref guard) = arm.guard {
-            Some(self.check_expr(guard, &Type::Bool)?)
+            let outer_tail = self.in_tail_position;
+            self.in_tail_position = false;
+            let g = self.check_expr(guard, &Type::Bool);
+            self.in_tail_position = outer_tail;
+            Some(g?)
         } else {
             None
         };

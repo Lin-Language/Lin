@@ -194,6 +194,7 @@ impl Checker {
     fn inherits_tail_position(expr: &Expr) -> bool {
         match expr {
             Expr::Call { .. } | Expr::DotCall { .. } | Expr::If { .. } | Expr::Match { .. }
+            | Expr::Coalesce { .. }
             | Expr::Block(..) | Expr::Function { .. } => true,
             Expr::TupleArgs(exprs, _) => exprs.len() == 1,
             _ => false,
@@ -1882,7 +1883,13 @@ impl Checker {
     /// proven if/else + `!= null` lowering, ownership, and RC-reconciliation paths verbatim
     /// instead of hand-rolling union-temp RC (the #1 source of leaks/UAF here).
     pub(crate) fn infer_coalesce(&mut self, left: &Expr, right: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
-        let typed_left = self.infer_expr(left)?;
+        // `a ?? b` desugars to `if tmp != null then tmp else b`: `b` inherits tail position, `a`
+        // never does.
+        let outer_tail = self.in_tail_position;
+        self.in_tail_position = false;
+        let typed_left = self.infer_expr(left);
+        self.in_tail_position = outer_tail;
+        let typed_left = typed_left?;
         let left_ty = typed_left.ty();
 
         // The left type must be able to be Null. `Json` is dynamically nullable; a bare `Null` is
@@ -2093,7 +2100,11 @@ impl Checker {
         expected: &Type,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
-        let typed_scrutinee = self.infer_expr(scrutinee)?;
+        let outer_tail = self.in_tail_position;
+        self.in_tail_position = false;
+        let typed_scrutinee = self.infer_expr(scrutinee);
+        self.in_tail_position = outer_tail;
+        let typed_scrutinee = typed_scrutinee?;
         let scrutinee_ty = typed_scrutinee.ty();
         let scrutinee_name = if let Expr::Ident(name, _) = scrutinee {
             Some(name.as_str())
@@ -2137,7 +2148,11 @@ impl Checker {
     }
 
     pub(crate) fn infer_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Result<TypedExpr, Diagnostic> {
-        let typed_scrutinee = self.infer_expr(scrutinee)?;
+        let outer_tail = self.in_tail_position;
+        self.in_tail_position = false;
+        let typed_scrutinee = self.infer_expr(scrutinee);
+        self.in_tail_position = outer_tail;
+        let typed_scrutinee = typed_scrutinee?;
         let scrutinee_ty = typed_scrutinee.ty();
         // Extract the scrutinee variable name for narrowing, if it's a simple identifier.
         let scrutinee_name = if let Expr::Ident(name, _) = scrutinee {

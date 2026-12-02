@@ -29224,3 +29224,35 @@ print(viaNested(10000000, 0))
 "#);
     assert_eq!(out, vec!["10000000", "20000000", "10000000", "10000000"]);
 }
+
+#[test]
+fn nested_self_call_not_tail_match_scrutinee_guard_and_fromjson() {
+    let out = run(r#"import { print } from "std/io"
+val p = (n: Int32): Int32 => if n == 0 then 0 else match p(n - 1)
+  is 0 => 1
+  else => 2
+print(p(1))
+print(p(2))
+val gd = (n: Int32): Int32 => if n == 0 then 0 else match n
+  is Int32 when gd(n - 1) == 0 => 10
+  else => 20
+print(gd(1))
+print(gd(2))
+type T = { "a": Int32 }
+val fj = (n: Int32): AnyVal => if n == 0 then { "a": 7 } else fromJson(T, fj(n - 1))
+print(fj(2))
+val fj2 = (n: Int32): AnyVal => if n == 0 then { "a": 7 } else T.fromJson(fj2(n - 1))
+print(fj2(2))
+"#);
+    assert_eq!(out, vec!["1", "2", "10", "20", r#"{"a": 7}"#, r#"{"a": 7}"#]);
+}
+
+#[test]
+fn coalesce_right_operand_still_tail_calls_no_opt() {
+    let out = run_no_opt(r#"import { print } from "std/io"
+val lookup = (i: Int32): Int32 | Null => if i >= 10000000 then 42 else null
+val find = (i: Int32): Int32 | Null => lookup(i) ?? find(i + 1)
+print(find(0))
+"#);
+    assert_eq!(out, vec!["42"]);
+}

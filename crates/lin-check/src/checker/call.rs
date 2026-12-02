@@ -209,7 +209,11 @@ impl Checker {
         };
 
         // Infer the value argument as a value; it must be Json-compatible.
-        let typed_value = match self.infer_expr(value_arg) {
+        // The value is wrapped by the conversion, so a call inside it is never a tail call.
+        let outer_tail = std::mem::replace(&mut self.in_tail_position, false);
+        let typed_value = self.infer_expr(value_arg);
+        self.in_tail_position = outer_tail;
+        let typed_value = match typed_value {
             Ok(t) => t,
             Err(e) => return Some(Err(e)),
         };
