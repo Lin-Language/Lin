@@ -635,7 +635,9 @@ impl Checker {
 
                 // Exports the compiler lowers inline (redirected to intrinsics / fused loops keyed on
                 // the symbol) never reach a swapped `Named` definition, so a `replace` would be
-                // silently ignored (#58). The list is shared with lin-ir's redirect functions.
+                // silently ignored (#58). The list is shared with lin-ir's redirect functions. Names that are
+                // redirected only for a Stream receiver (`STD_ITER_STREAM_ONLY`) are accepted here; a
+                // Stream-receiver call of one is rejected at module end (#89).
                 if lin_common::inline_lowered::is_inline_lowered_export(&module_path, &export_name) {
                     return Err(Diagnostic::error(
                         *span,
