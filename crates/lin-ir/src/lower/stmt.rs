@@ -195,6 +195,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                     result_ty: field_ty.clone(),
                 });
                 builder.slots.insert(*binding_slot, dst);
+                publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
             }
             // `...rest` binds a new object with all fields except the destructured ones.
             if let Some(rest_slot) = rest {
@@ -208,6 +209,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                 });
                 builder.register_owned(dst, rest_ty);
                 builder.slots.insert(*rest_slot, dst);
+                publish_destructured_global(*rest_slot, dst, &Type::TypeVar(u32::MAX), builder, ctx);
             }
             let _ = obj_ty;
         }
@@ -236,6 +238,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                 proven_inbounds: false,
                 });
                 builder.slots.insert(*binding_slot, dst);
+                publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
             }
             if let Some((rest_slot, rest_ty)) = rest {
                 // rest = arr[elements.len() .. length(arr)] via lin_array_slice_tagged.
@@ -253,6 +256,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                 });
                 builder.register_owned(dst, rest_ty.clone());
                 builder.slots.insert(*rest_slot, dst);
+                publish_destructured_global(*rest_slot, dst, rest_ty, builder, ctx);
             }
             let _ = elem_ty;
         }
@@ -266,3 +270,11 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
 // Expression lowering
 // -------------------------------------------------------------------------
 
+
+/// A top-level destructured binding is an immutable module global (like a top-level `val`), so
+/// closures and functions can read it. No-op for local destructures (slot not in the global map).
+fn publish_destructured_global(slot: usize, t: Temp, ty: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
+    if ctx.global_val_slots.contains_key(&slot) {
+        builder.emit(Instruction::GlobalValSet { slot, value: t, ty: ty.clone(), immutable: !ctx.lazy_global_init });
+    }
+}
