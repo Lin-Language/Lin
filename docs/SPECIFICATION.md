@@ -2141,7 +2141,7 @@ val pairs: [Int32, UInt8][] = [[1, 5], [2, 9], [3, 1]]
 val desc = pairs.sort(([a, x], [b, y]) => y - x)   // computed in Int32: correct order
 val a: UInt8 = 1
 val b: UInt8 = 5
-val c: UInt8 = a - b                                // narrow context: still wraps (251)
+val c: UInt8 = a - b                                // narrow context: still wraps (252)
 ```
 
 Literal inference: a numeric literal with an explicit type suffix (e.g. `5i64`, `3.14f32`, §2.6) is fixed at that type, overriding context — assigning it where an incompatible type is expected is a type error. A suffixless literal takes the type required by its surrounding context if one exists; otherwise integer literals default to `Int32` and floating-point literals default to `Float64`. An integer literal whose value exceeds `Int32`'s range but has no wider context does **not** truncate: its default widens to the smallest type that preserves the value (`Int64`, or `UInt64` for a decimal above `Int64`'s max). A literal that does not fit its required (context or suffix) type is a compile-time error, never a silent truncation.
