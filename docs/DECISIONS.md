@@ -1045,6 +1045,17 @@ common cases, and DI/combinators cover the rest:
   would require deferring test bodies (store thunks, run setup/body/teardown in `run`) — deferred as
   a later option if the combinator proves insufficient.
 
+**Amendment (#34): generics.** A replaced generic export is never specialised from the original
+body. The specialiser keeps the binding registered but marks it force-boxed (in the main module and in
+every lowered import, including siblings that call it), so EVERY call goes through the type-erased
+boxed fallback: arguments are boxed, the call targets the canonical symbol (the mock), and the result
+is unboxed by a `Coerce`. This matters because the mock is lowered with the generic (boxed) ABI;
+leaving the call concrete would pass/return scalars in the wrong representation. Previously the
+specialised copy was cloned from the original body and silently bypassed the mock (e.g. `replace keys`
+ignored for a typed-map argument). A mock for a generic export should be written generically (or match
+the export's declared signature); it is not specialised. Non-test builds have no `replace`, the
+force-boxed set is empty, and output is unchanged.
+
 **Consequences.** Mocking is a compile-time, abs-path-keyed, type-checked symbol override scoped to a
 single test program — no runtime cost, no cross-test leakage, works for user modules and stdlib
 wrappers alike. Lifecycle leans on Lin's functional/DI grain rather than new syntax. Implementation

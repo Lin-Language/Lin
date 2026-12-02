@@ -11860,7 +11860,10 @@ fn test_fmt_val_run_eq_alignment_preserved() {
 fn is_self_contained(source: &str) -> bool {
     !source.lines().any(|l| {
         let t = l.trim_start();
-        t.starts_with("import") && (t.contains("\"./") || t.contains("\"../"))
+        // A top-level `replace` (ADR-046) is only legal in a `*.test.lin`, which the temp-file
+        // check cannot reproduce.
+        t.starts_with("replace ")
+            || (t.starts_with("import") && (t.contains("\"./") || t.contains("\"../")))
     })
 }
 
