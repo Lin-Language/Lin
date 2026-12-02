@@ -29487,4 +29487,42 @@ fn test_array_pattern_literal_in_destructure_is_error() {
 fn test_array_pattern_literal_arms_not_exhaustive() {
     let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[] | Null): String =>\n  match x\n    is [1, 2] => \"a\"\n    is Null => \"n\"\nprint(f([1, 2]))\n");
     assert!(err.contains("exhaustive"), "{err}");
+
+fn test_nested_val_destructure_of_non_destructurable_is_compile_error() {
+    // Review of #120: a nested sub-pattern over a scalar / missing field used to be accepted and
+    // read the value with the wrong layout.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val [[a, b], c] = [1, 2]
+print("${a}")
+"#);
+    assert!(err.contains("Cannot destructure non-array type"), "got: {err}");
+    let err = run_expect_err(r#"import { print } from "std/io"
+val { "p": [a, b] } = { "q": 1 }
+print("${a}")
+"#);
+    assert!(err.contains("Cannot destructure non-array type"), "got: {err}");
+    let err = run_expect_err(r#"import { print } from "std/io"
+val { "p": { "x": x } } = { "p": 5 }
+print("${x}")
+"#);
+    assert!(err.contains("Cannot destructure non-object type"), "got: {err}");
+}
+
+#[test]
+fn test_match_nested_object_rest_binding() {
+    // Review of #120: `...rest` of an object pattern in a match arm is bound (was unbound), also
+    // when nested.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (x: AnyVal): AnyVal =>
+  match x
+    is { "o": { "a": a, ...r } } => r
+    else => null
+print(f({ "o": { "a": 1, "b": 2 } }))
+val g = (x: AnyVal): AnyVal =>
+  match x
+    is { "a": a, ...r } => r
+    else => null
+print(g({ "a": 1, "b": 2, "c": 3 }))
+"#);
+    assert_eq!(output, vec![r#"{"b": 2}"#, r#"{"b": 2, "c": 3}"#]);
 }
