@@ -1113,7 +1113,7 @@ impl Checker {
     /// indexable layer at the top) returns `None` rather than looping forever. Generic named types
     /// (params non-empty) and unknown names also return `None`. Returns the resolved body for any
     /// other (non-Named) starting type unchanged.
-    fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
+    pub(crate) fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
         let mut current = ty.clone();
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {

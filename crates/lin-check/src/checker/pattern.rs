@@ -271,6 +271,7 @@ impl Checker {
                 Ok(TypedPattern::Binding(slot, ty, *span))
             }
             Pattern::Object(fields, rest, span) => {
+                self.reject_object_pattern_on_int_map(scrutinee_ty, !fields.is_empty(), *span)?;
                 let mut typed_fields = Vec::new();
                 for field in fields {
                     let key = field
@@ -443,6 +444,7 @@ impl Checker {
             }
             Pattern::Wildcard(_) => Ok(self.env.define("_".to_string(), ty.clone(), false)),
             Pattern::Object(fields, rest, span) => {
+                self.reject_object_pattern_on_int_map(ty, !fields.is_empty(), *span)?;
                 for field in fields {
                     let key = field
                         .key
@@ -598,5 +600,42 @@ impl Checker {
             Type::Union(variants) => variants.iter().any(Self::type_includes_null),
             _ => false,
         }
+    }
+}
+
+impl Checker {
+    /// An object pattern that names fields can never match an integer-keyed map `{ Int: V }` (its
+    /// keys are not strings), and would otherwise bind untyped Nulls. Reject it (issue #32). Aliases
+    /// are peeled via `resolve_named_body` (chains), and `| Null` is ignored: the pattern is rejected
+    /// only when EVERY non-Null variant of the scrutinee type is an int-keyed map, so a union that also
+    /// has a record/AnyVal variant (which the pattern may legitimately target) is left alone. A
+    /// rest-only pattern (`{ ...r }`) names no keys and is not rejected here.
+    pub(crate) fn reject_object_pattern_on_int_map(&self, ty: &Type, names_fields: bool, span: lin_common::Span) -> Result<(), Diagnostic> {
+        if !names_fields {
+            return Ok(());
+        }
+        let variants: Vec<Type> = match self.resolve_named_body(ty) {
+            Some(Type::Union(vs)) => vs,
+            Some(other) => vec![other],
+            None => return Ok(()),
+        };
+        let mut saw_map = false;
+        for v in &variants {
+            match self.resolve_named_body(v) {
+                Some(Type::Null) => {}
+                Some(Type::Map { key, .. }) if key.is_integer() => saw_map = true,
+                _ => return Ok(()),
+            }
+        }
+        if saw_map {
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "cannot destructure an integer-keyed map `{}` with an object pattern: its keys are not strings (use `m[k]` to read an entry)",
+                    ty
+                ),
+            ));
+        }
+        Ok(())
     }
 }

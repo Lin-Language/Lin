@@ -269,9 +269,10 @@ impl Checker {
         value_ty: &Type,
         span: Span,
         out: &mut Vec<TypedStmt>,
-    ) {
+    ) -> Result<(), Diagnostic> {
         match pattern {
             Pattern::Object(fields, obj_rest, _) => {
+                self.reject_object_pattern_on_int_map(value_ty, !fields.is_empty(), span)?;
                 let mut typed_fields = Vec::new();
                 // Sub-patterns that are themselves destructuring need their own preamble emitted
                 // AFTER this Destructure has bound the field slot. Collected and recursed below.
@@ -317,7 +318,7 @@ impl Checker {
                     span,
                 });
                 for (s, pat, ty) in nested {
-                    self.bind_destructure_param(&pat, s, &ty, span, out);
+                    self.bind_destructure_param(&pat, s, &ty, span, out)?;
                 }
             }
             Pattern::Array(elements, arr_rest, _) => {
@@ -367,12 +368,13 @@ impl Checker {
                     span,
                 });
                 for (s, pat, ty) in nested {
-                    self.bind_destructure_param(&pat, s, &ty, span, out);
+                    self.bind_destructure_param(&pat, s, &ty, span, out)?;
                 }
             }
             // Ident/Wildcard params bind their name via the param slot itself — no preamble.
             _ => {}
         }
+        Ok(())
     }
 
     pub(crate) fn infer_function(
@@ -465,7 +467,7 @@ impl Checker {
             // the body preamble. Shares the `val`-destructuring code path (bind_destructure_param),
             // which also runs the inner-scope shadowing check (ADR-078) on each bound name.
             let param_slot = typed_params.last().unwrap().slot;
-            self.bind_destructure_param(&param.pattern, param_slot, &ty, span, &mut param_destr_stmts);
+            self.bind_destructure_param(&param.pattern, param_slot, &ty, span, &mut param_destr_stmts)?;
         }
 
         let prev_fn = self.current_function.take();
@@ -873,7 +875,7 @@ impl Checker {
             // Destructuring param → preamble stmts, via the shared val-destructuring code path
             // (also runs the inner-scope shadowing check, ADR-078, on each bound name).
             let param_slot = typed_params.last().unwrap().slot;
-            self.bind_destructure_param(&param.pattern, param_slot, &ty, span, &mut param_destr_stmts);
+            self.bind_destructure_param(&param.pattern, param_slot, &ty, span, &mut param_destr_stmts)?;
         }
 
         // OPTIONAL ITERATOR-CALLBACK INDEX PARAM (arity-width subtyping, in-place adapter).

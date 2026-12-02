@@ -1048,7 +1048,15 @@ pub unsafe extern "C-unwind" fn lin_union_get_int(tv: *const u8, idx: i64) -> *m
     let tag = (*(tv as *const TaggedVal)).tag;
     let payload = (*(tv as *const TaggedVal)).payload;
     match tag {
-        TAG_ARRAY => crate::array::lin_array_get_tagged(payload as *const crate::array::LinArray, idx) as *mut u8,
+        TAG_ARRAY => {
+            // Array indexing is positive-only (spec §7.1): a negative index is out of bounds, not a
+            // wrap-around (`lin_array_get_tagged` itself wraps negatives for `at`-style callers).
+            if idx < 0 {
+                let len = (*(payload as *const crate::array::LinArray)).len;
+                crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
+            }
+            crate::array::lin_array_get_tagged(payload as *const crate::array::LinArray, idx) as *mut u8
+        }
         TAG_MAP => {
             let map = payload as *const crate::map::LinMap;
             if map.is_null() {

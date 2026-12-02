@@ -105,6 +105,13 @@ impl<'ctx> Codegen<'ctx> {
         // map/object, `Null`, or a scalar at runtime — dispatch on its RUNTIME tag (spec §7.1) rather
         // than assuming an array. `lin_union_get_int` returns an OWNED +1 box (null = `Null`).
         if obj_ty.is_any_val() && !Self::is_union_type(key_ty) && (key_ty.is_numeric() || key.is_int_value()) {
+            // Only an INTEGER key can index: a Float or Bool key (`j[1.5]`, `j[true]`) matches no
+            // array element / map key, so it is `Null` (safe-bracket §7.1) — never unbox a raw f64
+            // as an integer, nor sign-extend an i1.
+            let is_bool_key = key.is_int_value() && key.into_int_value().get_type().get_bit_width() == 1;
+            if key.is_float_value() || key_ty.is_float() || is_bool_key {
+                return ptr_ty.const_null().into();
+            }
             let idx = if key.is_int_value() {
                 self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_anyidx")
             } else {

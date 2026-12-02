@@ -27305,3 +27305,56 @@ print(z)
     assert!(!ok);
     assert!(msg.contains("cannot destructure an integer-keyed map"), "got: {msg}");
 }
+
+#[test]
+fn test_anyval_float_and_bool_index_is_null() {
+    let source = "\
+import { print } from \"std/io\"
+val byFloat = (j: AnyVal): AnyVal => j[1.5]
+val byBool = (j: AnyVal): AnyVal => j[true]
+print(\"${ byFloat([1, 2]) }\")
+print(\"${ byBool([1, 2]) }\")
+";
+    assert_eq!(run(source), vec!["null", "null"]);
+}
+
+#[test]
+fn test_anyval_negative_int_index_on_array_errors() {
+    let source = "\
+import { print } from \"std/io\"
+val f = (j: AnyVal): AnyVal => j[-1]
+print(\"${ f([1, 2]) }\")
+";
+    let err = run_expect_err(source);
+    assert!(err.contains("out of bounds"), "got: {err}");
+}
+
+#[test]
+fn test_rest_only_destructure_of_int_keyed_map_is_allowed() {
+    let source = "\
+import { print } from \"std/io\"
+val m: { Int32: String } = { 1: \"one\" }
+val { ...copy } = m
+print(\"${ copy[1] }\")
+";
+    assert_eq!(run(source), vec!["one"]);
+}
+
+#[test]
+fn test_int_keyed_map_object_pattern_rejected_in_params_and_match_and_aliases() {
+    let cases = [
+        // function parameter
+        "type M = { Int32: String }\nval f = ({ \"a\": a }: M) => a\n",
+        // alias chain
+        "type A = { Int32: String }\ntype B = A\nval m: B = { 1: \"one\" }\nval { \"a\": a } = m\n",
+        // `| Null` union through an alias
+        "type A = { Int32: String }\nval m: A | Null = { 1: \"one\" }\nval { \"a\": a } = m\n",
+        // match arm
+        "val m: { Int32: String } = { 1: \"one\" }\nval r = match m\n  is { \"a\": a } => a\n  else => \"none\"\n",
+    ];
+    for src in cases {
+        let (ok, msg) = check_source(src);
+        assert!(!ok, "expected a type error for:\n{src}\ngot ok: {msg}");
+        assert!(msg.contains("cannot destructure an integer-keyed map"), "src:\n{src}\ngot: {msg}");
+    }
+}
