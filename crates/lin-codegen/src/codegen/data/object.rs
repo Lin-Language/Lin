@@ -693,11 +693,21 @@ impl<'ctx> Codegen<'ctx> {
             // box_value(heap) wraps the BORROWED pointer (no retain); box_value(scalar) wraps the
             // scalar (cached/heap box). For a nested sealed field, box_value materializes it to its
             // own boxed LinMap (a fresh +1), which map_set then retains — handled below.
-            let boxed = self.box_value(v, &fld_ty);
+            // A `T | Null` field (T a sealed record, e.g. the `B | Null` of a mutually recursive
+            // pair, #125) read out of the struct is a raw nullable struct pointer: box it as
+            // TAG_RECORD / TAG_NULL (a fresh +1). The generic `box_value` Union arm would return the
+            // raw pointer verbatim.
+            let raw_nullable = Self::nullable_sealed_record_type(&fld_ty).is_some() && v.is_pointer_value();
+            let boxed = if raw_nullable {
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                self.box_nullable_record(v.into_pointer_value(), llvm_fn)
+            } else {
+                self.box_value(v, &fld_ty)
+            };
             let key_str = self.compile_string_lit(k).into_pointer_value();
             self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
             if boxed.is_pointer_value() {
-                if is_heap && Self::box_value_yields_fresh_owned(&fld_ty) {
+                if is_heap && (raw_nullable || Self::box_value_yields_fresh_owned(&fld_ty)) {
                     // box_value produced a FRESH +1 value (a nested SEALED record materialized to a
                     // boxed LinMap, OR a sealed-record ARRAY materialized to a fresh tagged
                     // `Object[]` via `sealed_array_to_tagged`). map_set retained it (+2 on
@@ -727,6 +737,113 @@ impl<'ctx> Codegen<'ctx> {
     /// is read by whatever representation it has:
     ///   - another sealed scalar record → field copy by offset;
     ///   - a boxed `LinObject` / Json TaggedVal → `lin_object_get` per target field, unbox, store.
+    /// Harvest every NAMED sealed record reachable in `ty` into `named_records`, so a
+    /// `Named(n) | Null` field can later be resolved to record `n`'s fields.
+    pub(crate) fn register_named_records(&mut self, ty: &Type, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        match ty {
+            Type::Object { fields, name, .. } => {
+                if let Some(n) = name {
+                    if Self::sealed_fields(ty).is_some() && !self.named_records.contains_key(n) {
+                        self.named_records.insert(n.clone(), fields.clone());
+                    }
+                }
+                for f in fields.values() {
+                    self.register_named_records(f, depth + 1);
+                }
+            }
+            Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) => {
+                self.register_named_records(e, depth + 1)
+            }
+            Type::Map { value, .. } => self.register_named_records(value, depth + 1),
+            Type::FixedArray(es) | Type::Union(es) => {
+                for e in es {
+                    self.register_named_records(e, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The record behind a nullable-record field type: `Named(n) | Null` when `n` is a known sealed
+    /// record, or the already-resolved `{..sealed..} | Null` form. Returns a label and its fields.
+    fn named_nullable_record(&self, fty: &Type) -> Option<(String, indexmap::IndexMap<String, Type>)> {
+        if let Some(f) = Self::nullable_sealed_record_type(fty) {
+            return Some(("anon".to_string(), f.clone()));
+        }
+        if !Self::is_named_nullable_union(fty) {
+            return None;
+        }
+        let Type::Union(ms) = fty else { return None };
+        let n = ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n.clone()) } else { None })?;
+        let f = self.named_records.get(&n)?.clone();
+        Some((n, f))
+    }
+
+    /// Project one `Named(n) | Null` field read from a boxed container into the raw nullable
+    /// sealed pointer its slot holds: TAG_NULL -> null, otherwise a fresh +1 sealed child of record
+    /// `n` (NOT the record being projected: `n` may be an outer or mutually recursive record).
+    /// `tagged` is a BORROWED `TaggedVal*`. The per-record projection is emitted once as a helper
+    /// function (`ptr(TaggedVal*) -> sealed*`) so recursion terminates.
+    fn project_named_nullable_field(
+        &mut self,
+        tagged: BasicValueEnum<'ctx>,
+        n: &str,
+        rec_fields: &indexmap::IndexMap<String, Type>,
+    ) -> BasicValueEnum<'ctx> {
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i8t = self.context.i8_type();
+        let tag = self.builder.call(self.rt.get_tag, &[tagged.into()], "snr_tag")
+            .try_as_basic_value().unwrap_basic().into_int_value();
+        let is_null = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, tag, i8t.const_int(lin_common::tags::TAG_NULL as u64, false), "snr_isnull");
+        let null_bb = self.context.append_basic_block(llvm_fn, "snr_null");
+        let nn_bb = self.context.append_basic_block(llvm_fn, "snr_nn");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "snr_merge");
+        self.builder.conditional_branch(is_null, null_bb, nn_bb);
+        self.builder.position_at_end(null_bb);
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(nn_bb);
+        let fname = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{:?}", rec_fields).hash(&mut h);
+            format!("__lin_sproj_{}_{:x}", n, h.finish())
+        };
+        let f = match self.module.get_function(&fname) {
+            Some(f) => f,
+            None => {
+                let f = self.module.add_function(&fname, ptr_ty.fn_type(&[ptr_ty.into()], false), None);
+                let saved_bb = self.builder.get_insert_block().unwrap();
+                // The helper has no subprogram of its own: drop the caller's DILocation while
+                // emitting its body (a stale `!dbg` pointing at another subprogram fails the
+                // verifier after inlining) and restore it afterwards.
+                let saved_loc = if self.debug_info.is_some() { self.builder.get_current_debug_location() } else { None };
+                self.builder.unset_current_debug_location();
+                let entry = self.context.append_basic_block(f, "entry");
+                self.builder.position_at_end(entry);
+                let arg = f.get_nth_param(0).unwrap();
+                let body = self.sealed_project_from_hint(arg, &Type::TypeVar(u32::MAX), rec_fields, None);
+                self.builder.build_return(Some(&body)).unwrap();
+                self.builder.position_at_end(saved_bb);
+                if let Some(loc) = saved_loc {
+                    self.builder.set_current_debug_location(loc);
+                }
+                f
+            }
+        };
+        let proj = self.builder.call(f, &[tagged.into()], "snr_proj").try_as_basic_value().unwrap_basic();
+        let nn_pred = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty, "snr_phi");
+        phi.add_incoming(&[(&ptr_ty.const_null(), null_bb), (&proj, nn_pred)]);
+        phi.as_basic_value()
+    }
+
     /// Emit the sealed-projection field loop reading from a raw `container` (`LinObject*` or
     /// `LinMap*`) via `getter` (`lin_object_get` / `lin_map_get`, both `(container, key) -> BORROWED
     /// TaggedVal*`). Per-field RC is the borrowed-interior model (`already_owned=false` ⇒
@@ -756,6 +873,11 @@ impl<'ctx> Codegen<'ctx> {
                 let i32_val = self.builder.call(self.rt.unbox_int32, &[tagged.into()], "ilu_proj_i32")
                     .try_as_basic_value().unwrap_basic();
                 vals.push((k.clone(), i32_val, fty, false));
+                continue;
+            }
+            if let Some((rn, rf)) = self.named_nullable_record(&fty) {
+                let child = self.project_named_nullable_field(tagged, &rn, &rf);
+                vals.push((k.clone(), child, fty, true));
                 continue;
             }
             let v = self.unbox_tagged_val_to_type(tagged, &fty);
@@ -975,6 +1097,11 @@ impl<'ctx> Codegen<'ctx> {
                 let i32_val = self.builder.call(self.rt.unbox_int32, &[tagged.into()], "ilu_mproj_i32")
                     .try_as_basic_value().unwrap_basic();
                 vals.push((k.clone(), i32_val, fty, false));
+                continue;
+            }
+            if let Some((rn, rf)) = self.named_nullable_record(&fty) {
+                let child = self.project_named_nullable_field(tagged, &rn, &rf);
+                vals.push((k.clone(), child, fty, true));
                 continue;
             }
             let v = self.unbox_tagged_val_to_type(tagged, &fty);
