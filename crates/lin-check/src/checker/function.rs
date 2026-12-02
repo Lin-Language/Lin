@@ -779,6 +779,7 @@ impl Checker {
         expected_params: &[Type],
         expected_ret: &Type,
     ) -> Result<TypedExpr, Diagnostic> {
+        let declared_concrete = self.callback_declared_concrete.take();
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
         self.capture_stack.push(std::collections::HashMap::new());
@@ -918,6 +919,7 @@ impl Checker {
             if !expected_params.is_empty()
                 && i == expected_params.len() - 1
                 && matches!(expected_params[i], Type::Int32)
+                && declared_concrete.as_ref().map_or(true, |d| d.get(i).copied().unwrap_or(true))
                 && param.type_ann.is_some()
                 && !matches!(typed_params[i].ty, Type::Int32)
             {
@@ -1136,6 +1138,19 @@ impl Checker {
             // polymorphic slot). Use TypeVar so codegen boxes the concrete result — ensures a
             // consistent tagged calling convention when the closure is called through a
             // polymorphic slot.
+            expected_ret.clone()
+        } else if expected_ret.is_numeric()
+            && body_ty.is_numeric()
+            && body_ty != *expected_ret
+            && self.types_compatible(&body_ty, expected_ret)
+        {
+            // Implicit numeric WIDENING at the lambda's return (spec §21, ADR-091): the expected
+            // function type declares a wider numeric return (a `([Int32, UInt8], …) => Int32` sort
+            // comparator whose body is a `UInt8` subtraction). Record the EXPECTED type as the
+            // lambda's return so its signature matches the slot it flows into; lowering then
+            // materialises the zext/sext/fpext on the return path (`lower_function_expr_with_id`'s
+            // return coercion). Recording the narrower body type left the closure returning an
+            // `i8` where the caller reads an `i32` (`lin_box_int32(i8)` — invalid LLVM).
             expected_ret.clone()
         } else {
             body_ty
