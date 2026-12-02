@@ -29091,3 +29091,74 @@ print(sane({ "d": 1 }))
 "#);
     assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
+
+#[test]
+fn test_map_nullable_record_value_null_and_missing() {
+    // Issue #103: reading a stored `null` (literal or assigned) or a missing key from a
+    // `{ K: T | Null }` map must yield a null pointer, not dereference the stored TAG_NULL.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type T = { "v": Int32, "w": Int32 }
+val m: { String: T | Null } = { "a": { "v": 1, "w": 2 }, "b": null }
+print(m["a"])
+print(m["b"])
+print(m["zz"])
+print(m["b"] == null)
+var m2: { String: T | Null } = { "a": { "v": 1, "w": 2 } }
+m2["a"] = null
+print(m2["a"])
+m2["c"] = { "v": 3, "w": 4 }
+print(m2["c"])
+val im: { Int32: T | Null } = { 1: null, 2: { "v": 7, "w": 8 } }
+print(im[1])
+print(im[2])
+print(im[5])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "w": 2}"#,
+            "null",
+            "null",
+            "true",
+            "null",
+            r#"{"v": 3, "w": 4}"#,
+            "null",
+            r#"{"v": 7, "w": 8}"#,
+            "null",
+        ]
+    );
+}
+
+#[test]
+fn test_nullable_record_array_field_and_iteration() {
+    // Issue #103: `T | Null` read out of arrays, record fields, `values()` and `entries()`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+import { for } from "std/iter"
+type T = { "v": Int32, "w": Int32 }
+type H = { "x": T | Null }
+val m: { String: T | Null } = { "a": { "v": 1, "w": 2 }, "b": null }
+val arr: (T | Null)[] = [{ "v": 1, "w": 2 }, null]
+print(arr[0])
+print(arr[1])
+val h: H = { "x": null }
+print(h["x"])
+val h2: H = { "x": { "v": 5, "w": 6 } }
+print(h2["x"])
+m.values().for(v => print(v))
+m.entries().for(e => print(e))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "w": 2}"#,
+            "null",
+            "null",
+            r#"{"v": 5, "w": 6}"#,
+            r#"{"v": 1, "w": 2}"#,
+            "null",
+            r#"["a", {"v": 1, "w": 2}]"#,
+            r#"["b", null]"#,
+        ]
+    );
+}
