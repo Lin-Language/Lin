@@ -818,25 +818,7 @@ impl Checker {
                             matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                                 && matches!(&substituted_param, Type::Array(_))
                                 && !super::expr::type_mentions_generic_tv(&substituted_param);
-                        // A NON-EMPTY object literal into a `{ String: V }` param whose value type is
-                        // still generic (`cnt({ "a": 1u8 })`, issue #113): spec §5.1.1 makes the
-                        // literal a map literal against an index-signature param, as for a concrete
-                        // `{ String: T }`. Directed speculatively; failure falls back to bottom-up.
-                        let object_lit_against_generic_string_map =
-                            matches!(arg, Expr::Object(fields, ..) if !fields.is_empty())
-                                && matches!(param_ty, Type::Map { key, value, .. }
-                                    if !super::expr::type_mentions_generic_tv(key)
-                                        && super::expr::type_mentions_generic_tv(value));
-                        let typed = if object_lit_against_generic_string_map {
-                            let snap = self.checker_state_snapshot();
-                            match self.check_expr(arg, param_ty) {
-                                Ok(t) => t,
-                                Err(_) => {
-                                    self.restore_checker_state(snap);
-                                    self.infer_expr(arg)?
-                                }
-                            }
-                        } else if array_lit_against_concrete_array
+                        let typed = if array_lit_against_concrete_array
                             || object_lit_against_concrete_record
                             || array_lit_against_tuple_array
                         {
@@ -904,7 +886,7 @@ impl Checker {
                         // or `Opt<T>`): the same hazard — it would pin `T = Never[]` ahead of a
                         // sibling that determines `T` (issue #113). Deferred; falls back to its
                         // bottom-up type below only if no sibling binds the variable.
-                        let defer_empty_generic_sub = empty_literal_kind(arg).is_some()
+                        let defer_empty_generic_sub = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                             && !defer_empty_array_sub
                             && !defer_empty_object_map_sub
                             && super::expr::type_mentions_generic_tv(param_ty);
@@ -937,31 +919,22 @@ impl Checker {
                         }
                     }
                 }
-                // Deferred empty literals into a generic param (#113): when no sibling bound the
-                // param's type variables, fall back to the literal's bottom-up type.
-                for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
-                    if empty_literal_kind(arg).is_some()
-                        && !matches!(param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX))
-                        && !super::helpers::is_generic_keyed_map(param_ty)
-                        && super::expr::type_mentions_generic_tv(param_ty)
-                        && super::expr::type_mentions_generic_tv(&apply_type_subs(param_ty, &subs))
-                    {
-                        if let Some(typed) = &partially_typed[i] {
-                            self.collect_and_save_subs_no_clobber(param_ty, &typed.ty(), &mut subs);
-                        }
-                    }
-                }
                 // Re-check each deferred EMPTY array literal against the now-resolved `T[]` param so
                 // its element type is concrete (the codegen-representation fix). If `T` is still
                 // unbound (no concrete sibling), leave it as the bottom-up `Array(Never)` and let the
                 // later compatibility/empty-literal-annotation gate report it.
                 for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     let is_empty_array = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty());
-                    let is_empty_obj = matches!(empty_literal_kind(arg), Some(super::helpers::EmptyLiteralKind::Object))
-                        && !super::helpers::is_generic_keyed_map(param_ty);
-                    if is_empty_array || is_empty_obj {
-                        let resolved = apply_type_subs(param_ty, &subs);
-                        if matches!((&resolved, is_empty_array), (Type::Array(_), true) | (Type::Map { .. }, false)) {
+                    if is_empty_array {
+                        let mut resolved = apply_type_subs(param_ty, &subs);
+                        // `T = Int8[] | Null`: the unique array arm is the literal's target.
+                        if let Type::Union(arms) = &resolved {
+                            let mut m = arms.iter().filter(|t| matches!(t, Type::Array(_)));
+                            if let (Some(t), None) = (m.next(), m.next()) {
+                                resolved = t.clone();
+                            }
+                        }
+                        if let Type::Array(_) = &resolved {
                             if !resolved.contains_type_var() {
                                 if let Ok(rechecked) = self.check_expr(arg, &resolved) {
                                     self.collect_and_save_subs(param_ty, &rechecked.ty(), &mut subs);
@@ -1176,6 +1149,20 @@ impl Checker {
                                 self.restore_checker_state(snap);
                                 return Err(e);
                             }
+                        }
+                    }
+                }
+
+                // Deferred empty `[]` into a generic param (#113): only now, after siblings AND
+                // callbacks had their say, fall back to the literal's bottom-up type for any
+                // type variable still unbound.
+                for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+                    if matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
+                        && !matches!(param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX))
+                        && super::expr::type_mentions_generic_tv(&apply_type_subs(param_ty, &subs))
+                    {
+                        if let Some(t) = typed_args.get(i) {
+                            self.collect_and_save_subs_no_clobber(param_ty, &t.ty(), &mut subs);
                         }
                     }
                 }

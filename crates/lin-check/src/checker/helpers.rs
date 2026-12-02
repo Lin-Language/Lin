@@ -166,8 +166,13 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
                     // arm; arms of another shape contribute nothing. A bare `T` arm still binds
                     // the whole actual.
                     (Type::TypeVar(_), _) => collect_type_subs(pt, actual, subs),
-                    (Type::Object { .. }, Type::Union(ats)) => {
-                        for at in ats { collect_type_subs(pt, at, subs); }
+                    // Only the `X | Null` actual (an optional): unify with the single non-Null arm.
+                    (Type::Object { .. } | Type::Array(_), Type::Union(ats))
+                        if ats.len() == 2 && ats.iter().any(|a| matches!(a, Type::Null)) =>
+                    {
+                        if let Some(at) = ats.iter().find(|a| !matches!(a, Type::Null)) {
+                            collect_type_subs(pt, at, subs);
+                        }
                     }
                     _ => collect_type_subs(pt, actual, subs),
                 }

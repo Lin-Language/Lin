@@ -29125,6 +29125,67 @@ print(sane({ "d": 1 }))
 }
 
 #[test]
+fn test_nested_literal_in_recursive_record_array_field() {
+    // Issue #104: a record literal nested in a recursive record's array field must be built like
+    // the bind-first path, not as `null`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type N = { "v": String, "kids": N[] }
+val t: N = { "v": "a", "kids": [{ "v": "b", "kids": [{ "v": "c", "kids": [] }] }] }
+print(t)
+val k = t["kids"][0]
+print(k["v"])
+print(k["kids"][0]["v"])
+val c: N = { "v": "c", "kids": [] }
+val b: N = { "v": "b", "kids": [c] }
+print(t == { "v": "a", "kids": [b] })
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": "a", "kids": [{"v": "b", "kids": [{"v": "c", "kids": []}]}]}"#,
+            "b",
+            "c",
+            "true",
+        ]
+    );
+}
+
+#[test]
+fn test_sum_and_recursive_record_values_in_map_literal() {
+    // Issue #105: sum-type values in a map literal printed garbage; a recursive record read back
+    // from a map lost its child (`"l": {}`) and compared unequal.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Shape = { "kind": "circle", "r": Float64 } | { "kind": "rect", "w": Float64 }
+val s: Shape = { "kind": "circle", "r": 1.5 }
+val m: { String: Shape } = { "a": s }
+print(m)
+val m1: { String: Shape } = {}
+m1["a"] = s
+print(m1 == m)
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null } } }
+val m2: { String: T } = { "a": t }
+print(m2["a"] == t)
+print(m2["a"])
+val m3: { String: T } = {}
+m3["a"] = t
+print(m3["a"] == t)
+print(m3["a"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"a": {"kind": "circle", "r": 1.5}}"#,
+            "true",
+            "true",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            "true",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+        ]
+    );
+}
+
+#[test]
 fn test_string_map_object_pattern_int32() {
     // Issue #82: `val { "a": x } = m` over `{ String: Int32 }` binds `x: Int32 | Null`
     // (also for param destructuring); a match `is { "a": a }` arm binds `a: Int32` (key present).
@@ -29231,10 +29292,55 @@ print(st({ "k": { "name": "al", "n": 4 } }))
     );
 }
 
-// Issue #113: an empty `[]` / `{}` argument must not pin a type variable that a sibling binds, and
-// an object literal checks against a `{ String: V }` parameter (spec 5.1.1).
+
 #[test]
-fn test_generic_inference_empty_literal_sibling_and_map_literal_arg() {
+fn test_recursive_record_projection_with_debug_info() {
+    // PR #122 review: the generated projection helper must not inherit the caller's DILocation
+    // (the LLVM verifier rejects a `!dbg` pointing at another subprogram). Project a recursive
+    // record read from a map in two different functions under `--debug`.
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, r#"import { print } from "std/io"
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null } } }
+val m: { String: T } = { "a": t }
+val first = (k: String): Int32 =>
+  val x = m[k]
+  if x == null then 0 else x["v"]
+val second = (k: String): Int32 =>
+  val y = m[k]
+  print(y)
+  1
+print(first("a"))
+print(second("a"))
+"#).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", "--debug", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "debug build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "1",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            "1",
+        ]
+    );
+}
+
+// Issue #113: an empty `[]` argument must not pin a type variable that a sibling binds.
+#[test]
+fn test_generic_inference_empty_array_defers_to_sibling() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { length } from "std/array"
@@ -29243,8 +29349,29 @@ val get = <T>(o: Opt<T>, d: T): T => if o == null then d else o["v"]
 val c: Opt<Int8[]> = null
 val r = get(c, [])
 print(toString(length(r)))
-val cnt = <V>(m: { String: V }): Int32 => 7
-print(toString(cnt({ "a": 1u8 })))
+val cn: Int8[] | Null = null
+val pick = <T>(a: T, b: T): T => a
+val r2 = pick(cn, [])
+print(toString(r2 == null))
+// callback annotation still wins over the deferred literal
+val h = <T>(init: T | Null, f: (T) => T): T => f(init ?? f(init))
+val hr: Int32[] = h([], (x: Int32[]) => x)
+print("ok")
 "#);
-    assert_eq!(output, vec!["0", "7"]);
+    assert_eq!(output, vec!["0", "true", "ok"]);
+}
+
+// Issue #113 review: `{}` still binds like before, and `Either`-shaped unions are not mis-unified.
+#[test]
+fn test_generic_inference_empty_object_and_union_regressions() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(a: T, b: T): Int32 => 1
+print(toString(f({}, { "x": 1 })))
+type Either<L, R> = { "left": L } | { "right": R }
+val fromLeft = <L, R>(e: Either<L, R>, d: L): L => if e["left"] != null then e["left"] else d
+val e: Either<Int32, String> = { "left": 3 }
+print(toString(fromLeft(e, 0)))
+"#);
+    assert_eq!(output, vec!["1", "3"]);
 }
