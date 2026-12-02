@@ -886,3 +886,47 @@ fn test_computed_key_rejects_non_key_types() {
         assert!(parse_and_check(src).is_err(), "expected an error for:\n{src}");
     }
 }
+
+// --- Exhaustiveness (#109) ---
+
+const TAGGED: &str = "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\n";
+
+#[test]
+fn test_exhaustive_discriminant_literal_arms() {
+    for kw in ["is", "has"] {
+        let src = format!(
+            "{TAGGED}val f = (r: R): String =>\n  match r\n    {kw} {{ \"type\": \"a\", v }} => \"a\"\n    {kw} {{ \"type\": \"b\", w }} => w\n"
+        );
+        assert!(parse_and_check(&src).is_ok(), "{kw}: {:?}", parse_and_check(&src).err());
+    }
+}
+
+#[test]
+fn test_missing_discriminant_variant_is_error_for_is_arms() {
+    let src = format!("{TAGGED}val f = (r: R): String =>\n  match r\n    is {{ \"type\": \"a\", v }} => \"a\"\n");
+    assert!(parse_and_check(&src).is_err());
+}
+
+#[test]
+fn test_guarded_discriminant_arm_does_not_cover() {
+    let src = format!(
+        "{TAGGED}val f = (r: R): String =>\n  match r\n    is {{ \"type\": \"a\", v }} when v > 0 => \"a\"\n    is {{ \"type\": \"b\", w }} => w\n"
+    );
+    assert!(parse_and_check(&src).is_err());
+}
+
+#[test]
+fn test_boolean_literal_arms_in_union() {
+    let ok = "val f = (x: Boolean | Null): String =>\n  match x\n    is true => \"t\"\n    is false => \"f\"\n    is Null => \"n\"\n";
+    assert!(parse_and_check(ok).is_ok(), "{:?}", parse_and_check(ok).err());
+    let bad = "val f = (x: Boolean | Null): String =>\n  match x\n    is true => \"t\"\n    is Null => \"n\"\n";
+    assert!(parse_and_check(bad).is_err());
+}
+
+#[test]
+fn test_tuple_arity_arms() {
+    let ok = "val f = (x: [Int32] | [Int32, Int32]): Int32 =>\n  match x\n    is [a] => a\n    is [a, b] => a + b\n";
+    assert!(parse_and_check(ok).is_ok(), "{:?}", parse_and_check(ok).err());
+    let bad = "val f = (x: [Int32] | [Int32, Int32]): Int32 =>\n  match x\n    is [a] => a\n";
+    assert!(parse_and_check(bad).is_err());
+}

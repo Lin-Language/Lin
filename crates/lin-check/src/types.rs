@@ -281,6 +281,30 @@ impl Type {
         Type::Function { params, ret: Box::new(ret), required, lset: LambdaSet::Top }
     }
 
+    /// For a SELF-recursive named map alias (`type Tree = { String: Tree }`, or with a wrapped
+    /// self-reference `{ String: Tree | Null }`), whose stored value type holds the cycle-breaking
+    /// opaque `Named(self)`: the value type with each `Named(self)` replaced by the (named) map
+    /// itself, i.e. one level unrolled. Binding a generic's value TypeVar to this instead of the
+    /// opaque `Named` keeps `Named | Null` from being misread as a raw nullable sealed-record
+    /// pointer. Shared by lin-check's `collect_type_subs` and lin-ir's `collect_subs` so caller
+    /// and specialisation agree. `None` when `self` is not such a map.
+    pub fn unrolled_self_map_value(&self) -> Option<Type> {
+        let Type::Map { value, name: Some(n), .. } = self else { return None };
+        fn subst(t: &Type, n: &str, map: &Type, hit: &mut bool) -> Type {
+            match t {
+                Type::Named(m) if m == n => {
+                    *hit = true;
+                    map.clone()
+                }
+                Type::Union(ms) => Type::flatten_union(ms.iter().map(|m| subst(m, n, map, hit)).collect()),
+                other => other.clone(),
+            }
+        }
+        let mut hit = false;
+        let out = subst(value, n, self, &mut hit);
+        hit.then_some(out)
+    }
+
     /// Recursively rewrite every `Type::Function`'s lambda set to `Top`. Used to canonicalize a
     /// type before it is turned into a monomorphization key (`instantiation_key` uses `Debug`), so
     /// the lambda-set metadata can never split or merge specializations — i.e. it is byte-identical
