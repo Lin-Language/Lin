@@ -29347,3 +29347,43 @@ fn test_array_map_literals_expected_type_rejects_out_of_range() {
         assert!(err.contains(msg), "for {src}: got {err}");
     }
 }
+
+// Issue #106 review: a spread into an expected-typed array literal must already have the
+// expected element type (it is copied without conversion).
+#[test]
+fn test_array_literal_expected_type_rejects_mismatched_spread() {
+    for src in [
+        "val strs = [\"a\"]\nval f = (): Int8[] => [...strs]\n",
+        "val i32s: Int32[] = [1, 300]\nval f = (): Int8[] => [...i32s]\n",
+        "val strs = [\"a\"]\nval o: { \"xs\": UInt8[] } = { \"xs\": [...strs] }\n",
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains("cannot be used in an array literal"), "for {src}: got {err}");
+    }
+    let out = run(
+        "import { print } from \"std/io\"\nval a: Int8[] = [1, -2]\nval f = (): Int8[] => [...a, 3]\nprint(f())\n",
+    );
+    assert_eq!(out, vec!["[1, -2, 3]"]);
+}
+
+// Issue #106 review: an if/match with an array-VALUE branch checked against a wider numeric
+// array keeps the infer-then-convert path (no union of array widths, no reinterpretation).
+#[test]
+fn test_array_branch_value_widens_to_expected_array() {
+    let out = run(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2, 3]
+val c = true
+val f = (): Int64[] => if c then xs else [3]
+val v: Int64[] = if c then xs else [3]
+val w: Int64[] = if c then [1, 2] else [3]
+val m = (): Int64[] =>
+  match c
+    is true => xs
+    else => [3]
+print(f()[2] * 4000000000)
+print(v[2] * 4000000000)
+print(w[1] * 4000000000)
+print(m()[2] * 4000000000)
+"#);
+    assert_eq!(out, vec!["12000000000", "12000000000", "8000000000", "12000000000"]);
+}
