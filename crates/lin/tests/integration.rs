@@ -28382,3 +28382,36 @@ print(mp(m))
         ]
     );
 }
+
+// Literal value sub-patterns bind nothing (no shadowing of an enclosing `n`/`ok`) and accept
+// negative numeric literals.
+#[test]
+fn test_object_pattern_literal_no_binding_and_negative() {
+    let out = run(r#"import { print } from "std/io"
+type S = { "n": Int32, "f": Float64 }
+val ok = 1
+val f = (n: Int32, s: S): String =>
+  match s
+    is { "n": -1, "f": -2.5 } => "neg"
+    is { "n": 0 } => "zero"
+    else => "other"
+print(f(5, { "n": -1, "f": -2.5 }))
+print(f(5, { "n": 0, "f": 1.0 }))
+print(f(5, { "n": 3, "f": 1.0 }))
+val g = (x: AnyVal): String =>
+  match x
+    is { "ok": true } => "yes"
+    else => "no"
+print(g({ "ok": true }))
+print(g({ "ok": false }))
+"#);
+    assert_eq!(out, vec!["neg", "zero", "other", "yes", "no"]);
+}
+
+#[test]
+fn test_object_pattern_literal_rejected_in_destructuring() {
+    let err = run_expect_err(r#"val obj = { "n": 0 }
+val { "n": 0 } = obj
+"#);
+    assert!(err.contains("only allowed in `match`"), "{err}");
+}

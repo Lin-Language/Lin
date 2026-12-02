@@ -443,6 +443,14 @@ impl Checker {
             }
             Pattern::Wildcard(_) => Ok(self.env.define("_".to_string(), ty.clone(), false)),
             Pattern::Object(fields, rest, span) => {
+            for f in fields.iter() {
+                    if let Some(vp) = &f.value_pattern {
+                        self.diagnostics.push(Diagnostic::error(
+                            vp.span(),
+                            "literal value patterns are only allowed in `match`/`is` patterns; a destructuring binding must always match".to_string(),
+                        ));
+                    }
+                }
                 for field in fields {
                     let key = field
                         .key
