@@ -32799,3 +32799,57 @@ print(n)
         r#"{"k": [1, 7, 999999]}"#.to_string(),
     ]);
 }
+
+#[test]
+fn test_nullable_sum_param_does_not_leak() {
+    // Issue #159: reading a child off a boxed sum arm and passing it to an `S | Null` param leaked a
+    // whole subtree per call (the projected SumNode children and the materialized box were never
+    // released). Under the 70 MB cap the leak aborts the run.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+val build = (d: Int32): Expr =>
+  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+val sumOpt = (e: Expr | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => sumOpt(e["l"]) + sumOpt(e["r"])
+  else => 0
+val t = build(8)
+var total: Int64 = 0
+range(0, 3000).for(i =>
+  total = total + sumOpt(t)
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["768000"]);
+}
+
+#[test]
+fn test_fromjson_sum_narrowed_into_nullable_sum() {
+    // Issue #159: `Ex.fromJson(any)` narrowed (`is Error` else-arm) into `Ex | Null` read the boxed
+    // value as a SumNode, taking the `else` arm (100) instead of evaluating the tree (2).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Add
+val evN = (e: Ex | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => evN(e["l"]) + evN(e["r"])
+  else => 100
+val a: AnyVal = { "k": "add", "l": { "k": "num", "v": 1 }, "r": { "k": "num", "v": 1 } }
+val back = Ex.fromJson(a)
+val opt: Ex | Null = match back
+  is Error => null
+  else => back
+print(evN(opt))
+val kind = match opt
+  is Num => 1
+  is Add => 2
+  else => 3
+print(kind)
+"#);
+    assert_eq!(output, vec!["2", "2"]);
+}
