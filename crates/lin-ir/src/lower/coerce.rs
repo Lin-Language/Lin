@@ -651,6 +651,9 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // the alias: their box genuinely shares the inner pointer threaded into the slot.)
         // [Both the UNBOX and this WIDEN decision are made by the single `escape_alias_convention`
         // call above — the predicate it evaluates is exactly the union of these two conditions.]
+        // A boxed union arg into a `T | Null` sealed-record param is PROJECTED into a fresh +1
+        // struct (#123 family): reclaim it with the call's arg scope.
+        register_nr_projection(arg, dst, arg_ty, param_ty, builder);
         return dst;
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array
@@ -1151,9 +1154,8 @@ pub(crate) fn anon_object_slot_repr_differs(from: &Type, to: &Type) -> bool {
 /// Register it for scope-exit release. No-op when `coerced` is not such a fresh projection: a
 /// `T | Null` / `Named | Null` source is a raw pointer that codegen forwards unchanged
 /// (`nr_like_src` identity), so registering it would double-release.
-pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) {
-    if coerced != t
-        && is_nullable_sealed_record(slot_ty)
+pub(crate) fn is_fresh_nr_projection(value_ty: &Type, slot_ty: &Type) -> bool {
+    is_nullable_sealed_record(slot_ty)
         // Only a genuinely BOXED source (Json wildcard / a multi-member union). A bare `Named(..)`
         // (e.g. a `match x is n` narrowing of a self-recursive record) is physically the raw
         // sealed pointer, which codegen forwards unchanged (`nr_like_src` / reverse branch) --
@@ -1162,7 +1164,10 @@ pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, sl
         && !is_nullable_sealed_record(value_ty)
         && !crate::repr::is_named_nullable_union(value_ty)
         && !crate::repr::sum_type_eligible(value_ty)
-    {
+}
+
+pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) {
+    if coerced != t && is_fresh_nr_projection(value_ty, slot_ty) {
         builder.register_owned(coerced, slot_ty.clone());
     }
 }

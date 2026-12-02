@@ -399,6 +399,9 @@ pub(crate) fn inline_lambda_body_tracking_elem_boxes(
             // element into a concrete scalar param, or box a scalar into a Json param). For the
             // common monomorphic-scalar case the representations already match and this is a no-op.
             let bound = coerce_arg_to_param_repr(*t, arg_ty, &param.ty, builder);
+            // A boxed element bound to a `T | Null` sealed-record param is a FRESH +1 `nr_proj` projection
+            // that the inline body scope must release (no other owner).
+            register_nr_projection(*t, bound, arg_ty, &param.ty, builder);
             // A SCALAR→union bind allocated a fresh box shell (`bound != *t`, arg is a flat scalar,
             // param is a union). Track it so the caller reclaims the shell after the body. Excludes
             // the no-op case (`bound == *t`, same repr) and heap-element coercions (handled elsewhere).
@@ -1966,6 +1969,11 @@ fn call_body_direct(
     builder: &mut FuncBuilder,
 ) -> Temp {
     let n = param_tys.len();
+    // Per-call arg scope: this runs inside a loop body with NO per-iteration scope of its own, so an
+    // arg projection/box registered here (e.g. a boxed value projected into a `T | Null` param)
+    // would otherwise be released in a block that does not dominate it (or leak per iteration).
+    // Release them right after the Call instead.
+    builder.push_scope();
     let mut arg_shell_boxes: Vec<Temp> = Vec::new();
     let call_args: Vec<Temp> = raw_args
         .iter()
@@ -1992,6 +2000,7 @@ fn call_body_direct(
     for shell in &arg_shell_boxes {
         builder.emit(Instruction::FreeBoxShellIfDistinct { val: *shell, other: dst });
     }
+    builder.pop_scope_releasing_keep(&[dst]);
     dst
 }
 
@@ -3463,7 +3472,9 @@ pub(crate) fn free_combinator_elem_box_full(elem: Temp, elem_ty: &Type, builder:
 /// the struct's own field references are reclaimed and the (separately owned) source/result
 /// references are untouched — never a double-free. No-op unless the element is a sealed scalar repr.
 pub(crate) fn free_combinator_sealed_elem(elem: Temp, _iterable_ty: &Type, elem_ty: &Type, builder: &mut FuncBuilder) {
-    if is_sealed_scalar_repr(elem_ty) {
+    // A `T | Null` sealed-record element read from a TAGGED array is likewise a FRESH +1 `nr_proj`
+    // projection of the boxed element (null-safe release), so it is reclaimed the same way.
+    if is_sealed_scalar_repr(elem_ty) || is_nullable_sealed_record(elem_ty) {
         builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
     }
 }
@@ -5724,6 +5735,7 @@ pub(crate) fn lower_map_join(
                 };
                 if let Some((t, arg_ty)) = arg_pair {
                     let bound = coerce_arg_to_param_repr(t, &arg_ty, &param.ty, b);
+                    register_nr_projection(t, bound, &arg_ty, &param.ty, b);
                     b.slots.insert(param.slot, bound);
                 }
             }
