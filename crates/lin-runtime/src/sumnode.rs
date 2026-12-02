@@ -164,11 +164,15 @@ unsafe fn release_field(payload: *mut u8, kind: u32) {
 /// Walk the variant-indexed `SumDesc` for the node's current tag and release every heap field. Called
 /// by `lin_sumnode_release` exactly once when the refcount reaches zero, BEFORE freeing the block.
 /// No-op when the descriptor pointer is NULL (no variant has a heap field — every Stage-1 sum type).
+///
+/// Returns ONE non-null recursive child (`KIND_SUMNODE`) that was NOT released: the caller releases
+/// it iteratively, so dropping a deep chain (`{ "k": "pair", "l": acc, "r": null }` built 20000
+/// deep) does not recurse once per level and overflow the stack. Null when there is none.
 #[inline]
-unsafe fn release_heap_fields(ptr: *mut u8) {
+unsafe fn release_heap_fields(ptr: *mut u8) -> *mut u8 {
     let desc = desc_of(ptr);
     if desc.is_null() {
-        return;
+        return std::ptr::null_mut();
     }
     // SumDesc layout (keep-packed-through-record-fields extension): an 8-byte materializer fn-ptr
     // PRECEDES the heap-field drop table, so `variant_count` and the VariantDesc blocks start at byte
@@ -177,7 +181,7 @@ unsafe fn release_heap_fields(ptr: *mut u8) {
     let variant_count = *(table as *const u32);
     let tag = tag_of(ptr);
     if tag >= variant_count {
-        return; // defensively: an out-of-range tag indexes nothing.
+        return std::ptr::null_mut(); // defensively: an out-of-range tag indexes nothing.
     }
     // Locate this variant's VariantDesc. The table is a u32 count followed by `variant_count`
     // VariantDescs; each VariantDesc is a variable-length `[u32 heap_count | {u32 off, u32 kind}*]`.
@@ -189,14 +193,25 @@ unsafe fn release_heap_fields(ptr: *mut u8) {
     }
     let heap_count = *(cur as *const u32) as usize;
     let entries = cur.add(4);
+    let mut deferred: *mut u8 = std::ptr::null_mut();
     for i in 0..heap_count {
         let ent = entries.add(i * 8);
         let offset = *(ent as *const u32) as usize;
         let kind = *((ent.add(4)) as *const u32);
         // The field slot holds an owned heap-payload pointer (8 bytes), at a node-relative offset.
         let slot = ptr.add(offset) as *mut *mut u8;
-        release_field(*slot, kind);
+        let payload = *slot;
+        if kind == KIND_SUMNODE && !payload.is_null() {
+            // Defer the last non-null child to the caller's loop; release any earlier one now.
+            if !deferred.is_null() {
+                lin_sumnode_release_self(deferred);
+            }
+            deferred = payload;
+            continue;
+        }
+        release_field(payload, kind);
     }
+    deferred
 }
 
 /// Immortal-seal a `*SumNode` and (recursively) every heap field of its current variant — the
@@ -263,23 +278,35 @@ pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
 /// sum type the descriptor is NULL and this is just a refcount decrement + free.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sumnode_release(ptr: *mut u8, size: usize) {
-    if ptr.is_null() {
-        return;
-    }
-    let rc = ptr as *mut u32;
-    if *rc == 0 {
-        return;
-    }
-    // Mirror the sealed/string IMMORTAL_RC stack sentinel: an immortal node is inert to RC.
-    if *rc >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    *rc -= 1;
-    if *rc == 0 {
-        release_heap_fields(ptr);
-        let size = size.max(SUMNODE_HEADER);
-        let layout = Layout::from_size_align_unchecked(size, 8);
+    let mut ptr = ptr;
+    let mut size = size;
+    // Iterative over one recursive child per node (see `release_heap_fields`): a chain is dropped
+    // in constant stack depth.
+    loop {
+        if ptr.is_null() {
+            return;
+        }
+        let rc = ptr as *mut u32;
+        if *rc == 0 {
+            return;
+        }
+        // Mirror the sealed/string IMMORTAL_RC stack sentinel: an immortal node is inert to RC.
+        if *rc >= crate::string::IMMORTAL_RC {
+            return;
+        }
+        *rc -= 1;
+        if *rc != 0 {
+            return;
+        }
+        let next = release_heap_fields(ptr);
+        let sz = size.max(SUMNODE_HEADER);
+        let layout = Layout::from_size_align_unchecked(sz, 8);
         dealloc(ptr, layout);
+        if next.is_null() {
+            return;
+        }
+        ptr = next;
+        size = *((ptr as *const u32).add(1)) as usize;
     }
 }
 

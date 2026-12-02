@@ -545,7 +545,8 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // NOTE: `COMPILER_FINGERPRINT` (a build.rs hash of the lex/parse/check/ir/stdlib sources, issue
 // #138; covers lin-common/lex/parse/check/ir/compile + stdlib `*.lin`) is folded into both the stamp and the key salt, so ordinary compiler changes invalidate
 // the cache automatically. `CACHE_FORMAT_VERSION` is now only a belt-and-braces layout marker.
-const CACHE_FORMAT_VERSION: u32 = 11;
+// v12 (perf/nullable-sum-child-slots, ADR-100): `TypedModule` gained `sum_aliases`.
+const CACHE_FORMAT_VERSION: u32 = 12;
 
 /// Hash of the compiler sources that affect typed output, computed by `build.rs`.
 const COMPILER_FINGERPRINT: &str = env!("LIN_COMPILER_FINGERPRINT");
@@ -1286,6 +1287,8 @@ fn resolve_singleton(
 
     // Cache fast path.
     if let Some(cached) = load_cache(&key, &m.base_dir) {
+        // Re-register the sum aliases a fresh check of this module would have (ADR-100).
+        lin_check::types::Type::restore_sum_aliases(&cached.sum_aliases);
         let sig = load_signature(&key, &m.base_dir)
             .unwrap_or_else(|| ModuleSignature::from_module(&cached));
         save_signature(&key, &sig, &m.base_dir);

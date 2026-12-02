@@ -168,10 +168,15 @@ fn run_fn(func: &mut LinFunction) {
                             // a retain). Own-result reads produce a fresh +1 box per call; aliasing
                             // via Copy would double-release. This subsumes the is_array_like guard
                             // (array numeric-key reads also have Own convention).
+                            // A SUM-typed result (`S`, or ADR-099 `S | Null`) is PROJECTED by codegen
+                            // into a fresh +1 node on every Index path, and the lowerer registers it
+                            // owned — sharing it would release one node twice (`m["h"]` read twice).
                             let result_is_own = matches!(
                                 crate::ownership_verify::index_result_convention(obj_ty, key_ty),
                                 crate::ir::Convention::Own
-                            );
+                            ) || crate::repr::sum_type_eligible(result_ty)
+                                || crate::repr::nullable_sum(result_ty).is_some()
+                                || crate::repr::nullable_sum(obj_ty).is_some();
                             if !result_is_own {
                                 let _ = key_ty;
                                 avail.insert(map_key, AvailRead { dst: *dst, obj: *object, key: read_key.clone() });
@@ -190,7 +195,13 @@ fn run_fn(func: &mut LinFunction) {
                     alias_map.entry(*dst).or_insert(*dst);
                 }
 
-                Instruction::FieldGet { dst, object, field, result_ty, .. } => {
+                Instruction::FieldGet { dst, object, field, result_ty, obj_ty } => {
+                    // An `S | Null` read off a boxed object is a fresh +1 projection (ADR-099): not
+                    // shareable. (Off a SumNode — `obj_ty` the sum — it is a borrowed child slot.)
+                    if crate::repr::nullable_sum(result_ty).is_some() && !crate::repr::sum_type_eligible(obj_ty) {
+                        alias_map.insert(*dst, *dst);
+                        continue;
+                    }
                     let obj_root = alias_root(*object, &alias_map);
                     let read_key = ReadKey::Field(field.clone());
                     let repr = result_repr(result_ty);

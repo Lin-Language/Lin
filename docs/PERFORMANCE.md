@@ -1087,7 +1087,19 @@ Stage 0 (ADR-098) fixed the RC bugs the representation change sits on (a TCO use
 | depth 14 (16K leaves) | 2.28 s, 1.02 GB | 0.00 s, 6.8 MB | — |
 | depth 20 (1M leaves) | segfault at the 4 GB `ulimit -v` cap after 11.1 s | 0.29 s, 105 MB | 0.29 s, 105 MB |
 
-The nullable walk now costs the same as the non-nullable one. Map reads (`{ String: Expr }` → `Expr | Null`) and `Expr | Null` returns take the same path: a single projection (or a pointer pass) instead of a materialize per boundary. Unchanged: `(S | Null)[]` / `S[]` elements are still stored as materialized boxes and re-projected on every read, and `benchmarks/sum_nullable_child.lin` (nullable CHILDREN, ADR-095 rule 4) still runs on the boxed union until stage 2.
+The nullable walk now costs the same as the non-nullable one. Map reads (`{ String: Expr }` → `Expr | Null`) and `Expr | Null` returns take the same path: a single projection (or a pointer pass) instead of a materialize per boundary. Unchanged: `(S | Null)[]` / `S[]` elements are still stored as materialized boxes and re-projected on every read, and `benchmarks/sum_nullable_child.lin` (nullable CHILDREN, ADR-095 rule 4) still runs on the boxed union until stage 2 (done: §5.20).
+
+### 5.20 Nullable sum children as inline `*SumNode` slots (issue #87 stage 2, ADR-100) — 2026-12-02
+
+`benchmarks/sum_nullable_child.lin` builds a depth-22 binary tree (4.2M leaves) whose `Add` children are typed `Expr | Null`, then sums it through an `Expr | Null` parameter. Before ADR-100 the nullable child made the whole sum ineligible (ADR-095 rule 4), so every node was a boxed string-keyed map. Now a nullable child is an 8-byte slot holding a raw `*SumNode` or null, and a child read is a borrowed pointer load. Debug `lin`, default O2, `ulimit -v 4000000`:
+
+| Variant | Time | Max RSS |
+|---|---|---|
+| children `Expr \| Null`, before (boxed union) | 11.7 s | 2.96 GB |
+| children `Expr \| Null`, after (SumNode, nullable slots) | 0.94 s | 0.40 GB |
+| children `Expr` (non-nullable SumNode, reference) | 0.97 s | 0.40 GB |
+
+The nullable tree now costs the same as the non-nullable one. Still boxed: a variant record's own nullable alias (`type B = { "k": "b", "c": B | Null }` inside `A | B`) and `P | Null` record fields inside a variant (stage 3). An un-narrowed child read (`z["c"]` without matching the variant first) still materializes the receiver's subtree.
 
 ## 6. Guidance for writing fast Lin
 

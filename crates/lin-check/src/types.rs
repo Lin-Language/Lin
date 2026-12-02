@@ -795,9 +795,28 @@ impl Type {
                     // descriptor/construct/materialize paths only know `*SumNode` children and
                     // non-null heap fields, so a nullable-record slot inside a SumNode variant
                     // built garbage / crashed. Such a sum falls back to the boxed union.
-                    let is_nullable_self = self_name.as_deref().is_some_and(|n| Type::is_nullable_named(fty, n))
-                        || Type::nullable_sealed_record(fty).is_some();
-                    if is_nullable_self || (!fty.is_sealed_field() && !is_recursive_child) {
+                    //
+                    // EXCEPTION (ADR-100, issue #87 stage 2): a nullable self-reference whose `Named(n)`
+                    // provably names THIS sum — `n` is a resolved sum alias registered with exactly
+                    // this union's discriminant list — is a NULLABLE CHILD SLOT (a raw `*SumNode` or
+                    // null). A `Named(n) | Null` whose `n` is a variant record's own alias
+                    // (`type B = { "k": "b", "c": B | Null }`) is not, and still goes boxed.
+                    let is_nullable_named_self = self_name.as_deref().is_some_and(|n| Type::is_nullable_named(fty, n));
+                    if is_nullable_named_self {
+                        let n = self_name.as_deref().unwrap();
+                        let tags: Option<Vec<String>> = recs
+                            .iter()
+                            .map(|r| match r.get(key) {
+                                Some(Type::StrLit(s)) => Some(s.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        if tags.is_some_and(|t| Type::sum_alias_has_tags(n, &t)) {
+                            continue;
+                        }
+                        return None;
+                    }
+                    if Type::nullable_sealed_record(fty).is_some() || (!fty.is_sealed_field() && !is_recursive_child) {
                         return None;
                     }
                 }
@@ -869,14 +888,87 @@ impl Type {
     /// Record the discriminant list of a resolved type alias whose body is an eligible sum (called
     /// by the resolver when it expands `type n = …`). See [`Type::sum_self_alias_consistent`].
     pub fn register_sum_alias(name: &str, ty: &Type) {
-        if !Type::sum_type_eligible(ty) {
-            return;
+        // A sum with NULLABLE self-children (`Expr | Null` inside a variant, ADR-100) is only
+        // eligible once its alias is registered (the gate checks the registry to tell a nullable
+        // sum child from a variant record's own nullable self-reference), so register the
+        // CANDIDATE discriminant list first and withdraw it if the sum turns out ineligible.
+        let Some(tags) = Type::candidate_sum_tags(ty) else { return };
+        let fresh = !Type::sum_alias_has_tags(name, &tags);
+        if fresh {
+            Type::insert_sum_alias(name, tags.clone());
         }
-        if let Some(tags) = Type::sum_tags_of(ty) {
-            SUM_ALIASES.with(|m| {
-                m.borrow_mut().insert(name.to_string(), tags);
-            });
+        if !Type::sum_type_eligible(ty) || Type::sum_tags_of(ty).as_ref() != Some(&tags) {
+            if fresh {
+                SUM_ALIASES.with(|m| {
+                    if let Some(v) = m.borrow_mut().get_mut(name) {
+                        v.retain(|t| *t != tags);
+                    }
+                });
+            }
         }
+    }
+
+    fn insert_sum_alias(name: &str, tags: Vec<String>) {
+        SUM_ALIASES.with(|m| {
+            let mut m = m.borrow_mut();
+            let v = m.entry(name.to_string()).or_default();
+            if !v.contains(&tags) {
+                v.push(tags);
+            }
+        });
+    }
+
+    /// True iff a sum alias `name` was registered with exactly the discriminant list `tags`.
+    pub fn sum_alias_has_tags(name: &str, tags: &[String]) -> bool {
+        SUM_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| v.iter().any(|t| t == tags)))
+    }
+
+    /// Every registered sum alias (name, discriminant list) — persisted with a `TypedModule` so a
+    /// cache hit re-registers what a fresh check would have (see `restore_sum_aliases`).
+    pub fn sum_alias_snapshot() -> Vec<(String, Vec<String>)> {
+        SUM_ALIASES.with(|m| {
+            let mut out: Vec<(String, Vec<String>)> = m
+                .borrow()
+                .iter()
+                .flat_map(|(n, v)| v.iter().map(move |t| (n.clone(), t.clone())))
+                .collect();
+            out.sort();
+            out
+        })
+    }
+
+    /// Re-register sum aliases recorded by [`Type::sum_alias_snapshot`] (a cached module load).
+    pub fn restore_sum_aliases(entries: &[(String, Vec<String>)]) {
+        for (n, t) in entries {
+            Type::insert_sum_alias(n, t.clone());
+        }
+    }
+
+    /// The discriminant list a union WOULD have as a sum (the first key every member carries as a
+    /// distinct `StrLit`), without checking the payload fields. `None` when there is no such key.
+    fn candidate_sum_tags(ty: &Type) -> Option<Vec<String>> {
+        let Type::Union(vs) = ty else { return None };
+        if vs.len() < 2 {
+            return None;
+        }
+        let Type::Object { fields: first, .. } = &vs[0] else { return None };
+        'keys: for (key, kty) in first.iter() {
+            if !matches!(kty, Type::StrLit(_)) {
+                continue;
+            }
+            let mut tags: Vec<String> = Vec::with_capacity(vs.len());
+            for v in vs {
+                match v {
+                    Type::Object { fields, .. } => match fields.get(key) {
+                        Some(Type::StrLit(s)) if !tags.contains(s) => tags.push(s.clone()),
+                        _ => continue 'keys,
+                    },
+                    _ => return None,
+                }
+            }
+            return Some(tags);
+        }
+        None
     }
 
     /// Forget every registered sum alias (a new compilation starts).
@@ -892,7 +984,7 @@ impl Type {
     pub fn sum_self_alias_consistent(sum: &Type) -> bool {
         let Some(n) = Type::sum_recursive_self_name(sum) else { return true };
         let Some(tags) = Type::sum_tags_of(sum) else { return false };
-        SUM_ALIASES.with(|m| m.borrow().get(&n).is_some_and(|t| *t == tags))
+        Type::sum_alias_has_tags(&n, &tags)
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -957,7 +1049,9 @@ impl Type {
 thread_local! {
     /// Resolved sum-type aliases (`type Ex = Num | Neg | Add`) → their discriminant lists, filled by
     /// the resolver and read by [`Type::sum_self_alias_consistent`] (#163, ADR-099).
-    static SUM_ALIASES: RefCell<std::collections::HashMap<String, Vec<String>>> =
+    /// A name maps to every discriminant list registered under it (two modules may each define
+    /// an `Expr`), so the registry only grows during a compilation.
+    static SUM_ALIASES: RefCell<std::collections::HashMap<String, Vec<Vec<String>>>> =
         RefCell::new(std::collections::HashMap::new());
 }
 

@@ -1452,7 +1452,12 @@ impl<'ctx> Codegen<'ctx> {
                                 // with `lin_tagged_eq`, and release the fresh boxes.
                                 let l_ns = lrepr.nullable_sumnode_sum_ty().cloned();
                                 let r_ns = rrepr.nullable_sumnode_sum_ty().cloned();
-                                if (l_ns.is_some() && lv.is_pointer_value()) || (r_ns.is_some() && rv.is_pointer_value()) {
+                                // A plain SumNode operand takes the same path (its materialized box is a
+                                // fresh +1 released after the compare — the generic union arm below
+                                // leaked it, one tree per `==`).
+                                let l_sn = lrepr.sumnode_sum_ty().is_some() && lv.is_pointer_value();
+                                let r_sn = rrepr.sumnode_sum_ty().is_some() && rv.is_pointer_value();
+                                if (l_ns.is_some() && lv.is_pointer_value()) || (r_ns.is_some() && rv.is_pointer_value()) || l_sn || r_sn {
                                     let lhs_null_ty = matches!(func.temp_types.get(lhs), Some(Type::Null));
                                     let rhs_null_ty = matches!(&rty, Type::Null);
                                     let null_side = if l_ns.is_some() && rhs_null_ty { Some(lv) }

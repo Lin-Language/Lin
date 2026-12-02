@@ -3450,6 +3450,13 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 ///
 /// No-op for a flat-scalar element read (no box was allocated — the read produced a raw scalar).
 pub(crate) fn free_combinator_elem_box(elem: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
+    // A sum-typed element (`S`) is not a box: the read PROJECTED a fresh +1 `*SumNode` (and
+    // released the array's box). It is released by `free_combinator_sealed_elem` /
+    // `free_combinator_sum_elem`; a `FreeBoxShell` on it freed the node's memory without its
+    // children and leaked the box.
+    if crate::repr::sum_type_eligible(elem_ty) {
+        return;
+    }
     // Only a union/Json read allocates a standalone box; flat-scalar reads carry no shell.
     if is_union_ty(elem_ty) {
         builder.emit(Instruction::FreeBoxShell { val: elem });
@@ -3463,6 +3470,11 @@ pub(crate) fn free_combinator_elem_box(elem: Temp, elem_ty: &Type, builder: &mut
 /// KEEP path — there the element's inner was moved/retained into the result (see
 /// `free_combinator_elem_box`, the shell-only counterpart).
 pub(crate) fn free_combinator_elem_box_full(elem: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
+    // A sum element is a projected node, released by `free_combinator_sealed_elem` /
+    // `free_combinator_sum_elem` (see `free_combinator_elem_box`).
+    if crate::repr::sum_type_eligible(elem_ty) {
+        return;
+    }
     if is_union_ty(elem_ty) {
         builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
     }
@@ -3495,7 +3507,32 @@ pub(crate) fn free_combinator_sealed_elem(elem: Temp, _iterable_ty: &Type, elem_
     // A `T | Null` sealed-record element read from a TAGGED array is likewise a FRESH +1 `nr_proj`
     // projection of the boxed element (null-safe release), so it is reclaimed the same way.
     // ADR-099: a `S | Null` element is likewise a FRESH +1 projected node (or null).
-    if is_sealed_scalar_repr(elem_ty) || is_nullable_sealed_record(elem_ty) || is_nullable_sum(elem_ty) {
+    // A sum element (`S`) read from a boxed array is likewise a FRESH +1 projected node: every
+    // consumer (a field read, a push / box, a call) copies or retains what it keeps.
+    if is_sealed_scalar_repr(elem_ty)
+        || is_nullable_sealed_record(elem_ty)
+        || is_nullable_sum(elem_ty)
+        || crate::repr::sum_type_eligible(elem_ty)
+    {
+        builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
+    }
+}
+
+/// A `map` result value that is a FRESH (+1) `*SumNode` / `S | Null` (a call or literal in the
+/// callback) is never moved into the output array: `push_output` stores a MATERIALIZED copy, so
+/// the node is released here (it leaked one tree per `map(x => build(x))` element). Skipped when
+/// the callback returned the element itself (`mapped == elem`), which the element reclaim frees.
+pub(crate) fn release_pushed_sum_result(mapped: Temp, mapped_ty: &Type, elem: Temp, builder: &mut FuncBuilder) {
+    if mapped != elem && (crate::repr::sum_type_eligible(mapped_ty) || is_nullable_sum(mapped_ty)) {
+        builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
+    }
+}
+
+/// Release a sum-typed (`S`) combinator element — the fresh +1 node the element read projected —
+/// at a site that does not also call [`free_combinator_sealed_elem`] (the `filter` keep / drop
+/// paths). No-op for any other element type.
+pub(crate) fn free_combinator_sum_elem(elem: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
+    if crate::repr::sum_type_eligible(elem_ty) {
         builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
     }
 }
@@ -3750,6 +3787,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             let mapped = call_body_direct(
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &cb_ret, b);
             push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
+            release_pushed_sum_result(mapped, &cb_ret, elem, b);
             free_combinator_elem_box(elem, &elem_ty, b);
             free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         });
@@ -3789,6 +3827,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // `mapped` is the lambda's freshly-owned result (+1) — MOVE it into the result array.
             push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
+            release_pushed_sum_result(mapped, &mapped_ty, elem, b);
             free_combinator_elem_box(elem, &elem_ty, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; the body read a
             // copy out of it (scalar field / re-boxed object), so release it or it leaks per element.
@@ -3805,6 +3844,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         let mapped = call_body_closure(f, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &cb_ret, b);
         // `mapped` is the callback's freshly-owned result (+1) — MOVE it into the result array.
         push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
+        release_pushed_sum_result(mapped, &cb_ret, elem, b);
         free_combinator_elem_box(elem, &elem_ty, b);
         free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
     });
@@ -3923,9 +3963,11 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             b.switch_to(keep_block);
             push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
             free_combinator_elem_box(elem, &elem_ty, b);
+            free_combinator_sum_elem(elem, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(drop_block);
             free_combinator_elem_box_full(elem, &elem_ty, b);
+            free_combinator_sum_elem(elem, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
@@ -3966,12 +4008,14 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             // the per-element box's inner; reclaim only the box SHELL (shell-only — see helper doc).
             push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
             free_combinator_elem_box(elem, &elem_ty, b);
+            free_combinator_sum_elem(elem, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(drop_block);
             // SKIP: the element is dropped, nothing owns it — FULLY release the per-element box
             // (shell + the inner +1 that `lin_array_get_tagged` retained), else every skipped
             // element's inner leaks (the `filter`-over-`split` residual).
             free_combinator_elem_box_full(elem, &elem_ty, b);
+            free_combinator_sum_elem(elem, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
@@ -3991,10 +4035,12 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         // KEEP: retain on the tagged concrete-rc push, then reclaim the box shell.
         push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
         free_combinator_elem_box(elem, &elem_ty, b);
+        free_combinator_sum_elem(elem, &elem_ty, b);
         b.terminate(Terminator::Jump(join_block));
         b.switch_to(drop_block);
         // SKIP: fully release the dropped element's box.
         free_combinator_elem_box_full(elem, &elem_ty, b);
+        free_combinator_sum_elem(elem, &elem_ty, b);
         b.terminate(Terminator::Jump(join_block));
         b.switch_to(join_block);
     });

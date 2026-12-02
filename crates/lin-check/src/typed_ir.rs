@@ -36,6 +36,12 @@ pub struct TypedModule {
     /// statement values themselves ignores it.
     #[serde(default)]
     pub spec_origins: HashMap<usize, String>,
+    /// Every sum-type alias (name, discriminant list) registered while this module was checked
+    /// (`Type::sum_alias_snapshot`). A cache hit re-registers them (`Type::restore_sum_aliases`)
+    /// so the sum gate — which consults the registry to admit nullable sum children (ADR-100) —
+    /// decides exactly as it did for a fresh check. Side-channel metadata.
+    #[serde(default)]
+    pub sum_aliases: Vec<(String, Vec<String>)>,
 }
 
 /// One `replace <name> = <expr>` override (ADR-046). See `TypedModule::replacements`.

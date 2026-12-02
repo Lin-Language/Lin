@@ -347,13 +347,23 @@ impl Checker {
         let module_scope_depth = self.env.scope_depth();
         let module_fsd = self.function_scope_depths.len();
         let module_cap = self.capture_stack.len();
-        for stmt in type_decls.into_iter().chain(other_stmts) {
+        let n_type_decls = type_decls.len();
+        let mut aliases_registered = false;
+        for (i, stmt) in type_decls.into_iter().chain(other_stmts).enumerate() {
+            if i == n_type_decls {
+                self.register_module_sum_aliases(module);
+                aliases_registered = true;
+            }
             if let Err(diag) = self.check_stmt_into(stmt, &mut stmts) {
                 self.diagnostics.push(diag);
             }
             self.env.truncate_scopes(module_scope_depth);
             self.function_scope_depths.truncate(module_fsd);
             self.capture_stack.truncate(module_cap);
+        }
+        if !aliases_registered {
+            // Only type decls (or none): register after them.
+            self.register_module_sum_aliases(module);
         }
 
         // #89: a `replace` of a stream-redirected combinator cannot reach a Stream-receiver call.
@@ -432,6 +442,7 @@ impl Checker {
                 exported_types,
                 replacements: self.replacements.clone(),
                 spec_origins: std::collections::HashMap::new(),
+                sum_aliases: Type::sum_alias_snapshot(),
             };
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
             let subs = self.solved_type_vars.clone();
@@ -455,6 +466,27 @@ impl Checker {
                 self.span_type_map.push((name_span, resolved.to_string(), Some(name_span)));
             }
             Ok(typed_module)
+        }
+    }
+
+    /// Register every non-generic top-level sum alias of `module` in the sum-alias registry
+    /// (`Type::register_sum_alias`) once all type decls are resolved, so the sum gate sees them
+    /// before any value is checked or lowered — not only once an annotation names the alias.
+    /// The expansion mirrors the resolver's (`visiting` pre-seeded with the alias' own name).
+    fn register_module_sum_aliases(&mut self, module: &Module) {
+        for stmt in &module.statements {
+            if let Stmt::TypeDecl { name, params, .. } = stmt {
+                if !params.is_empty() {
+                    continue;
+                }
+                if let Some(decl) = self.env.lookup_type(name) {
+                    let mut visiting = std::collections::HashSet::new();
+                    visiting.insert(name.clone());
+                    if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
+                        Type::register_sum_alias(name, &expanded);
+                    }
+                }
+            }
         }
     }
 

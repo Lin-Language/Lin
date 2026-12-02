@@ -829,9 +829,18 @@ impl<'ctx> Codegen<'ctx> {
         Type::sum_recursive_self_name(ty)
     }
 
-    /// True when `fty` is a recursive self-child field (a `Type::Named(self_name)` slot).
+    /// True when `fty` is a recursive self-child field: a `Type::Named(self_name)` slot, or a
+    /// NULLABLE one (`Named(self_name) | Null`, ADR-100) — both are an 8-byte `*SumNode` slot (the
+    /// nullable one may hold null; the drop/freeze/clone walks are null-safe). Use
+    /// [`Self::is_sum_nullable_child`] where null needs its own arm (materialize, project).
     pub(crate) fn is_sum_recursive_child(fty: &Type, self_name: &str) -> bool {
-        matches!(fty, Type::Named(n) if n == self_name)
+        matches!(fty, Type::Named(n) if n == self_name) || Self::is_sum_nullable_child(fty, self_name)
+    }
+
+    /// True when `fty` is a NULLABLE recursive self-child slot (`Named(self_name) | Null`) of an
+    /// eligible sum — the sum gate admits that shape only when `self_name` names the sum itself.
+    pub(crate) fn is_sum_nullable_child(fty: &Type, self_name: &str) -> bool {
+        Type::is_nullable_named(fty, self_name)
     }
 
     /// THE Stage-1 sum-type gate. Delegates to the canonical `Type::sum_type_discriminant`
@@ -891,8 +900,11 @@ impl<'ctx> Codegen<'ctx> {
     /// field (String/Array/nested-sealed, Stage 3) occupies an 8-byte owned pointer slot (same as the
     /// recursive child — both are RC heap pointers). Scalars use their natural width.
     fn sumnode_slot_size(fty: &Type) -> u64 {
-        if matches!(fty, Type::Named(_)) {
-            8 // recursive child: owned *SumNode pointer slot
+        if matches!(fty, Type::Named(_)) || Type::nullable_sum(fty).is_some() {
+            // recursive child: owned *SumNode pointer slot. A NULLABLE child (ADR-100) is the same
+            // slot — `Named(self) | Null` (KIND_SEALED below would agree) or, in a narrowed
+            // variant whose child the checker unrolled, the `S | Null` union itself.
+            8
         } else if Self::sealed_field_kind(fty).is_some() && !Self::is_sum_scalar_field(fty) {
             8 // heap field (String/Array/nested-sealed): owned heap pointer slot (Stage 3)
         } else {
