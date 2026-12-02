@@ -29014,7 +29014,7 @@ fn test_dead_literal_object_pattern_warns() {
             String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout),
         )
     };
-    let msg = "this arm can never match";
+    let msg = "this pattern can never match";
     let warns = [
         ("null_int", "Int32", "null", "field `c` is `Int32`, but the pattern requires `null`"),
         ("int_bool", "Boolean", "1", "field `c` is `Boolean`, but the pattern requires `"),
@@ -29036,9 +29036,25 @@ fn test_dead_literal_object_pattern_warns() {
         ("f64", "Float64", "0"),
         ("str", "String", "\"a\""),
         ("bool", "Boolean", "true"),
+        ("float_int", "Int32", "1.0"),
     ];
     for (n, ty, lit) in quiet {
         let (ok, o) = check(n, ty, lit);
         assert!(ok && !o.contains(msg), "{n}: `{lit}` on `{ty}` must not warn: {o}");
     }
+    // Undeclared key: records allow extra fields (width subtyping), so the arm can match.
+    let p = ws.join(format!("target/lin_test_deadlit_{}_undeclared.lin", id));
+    fs::write(
+        &p,
+        "val f = (r: { \"type\": String }): Int32 =>\n  match r\n    has { \"value\": 1 } => 1\n    else => 0\n",
+    )
+    .unwrap();
+    let out = Command::new(lin_bin())
+        .args(["check", p.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&p);
+    let o = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && !o.contains(msg), "undeclared key must not warn: {o}");
 }

@@ -325,7 +325,10 @@ impl Checker {
 
                     let value_pattern = if let Some(ref vp) = field.value_pattern {
                         let typed_vp = self.infer_expr(vp)?;
-                        self.warn_dead_literal_field(&key, &field_ty, &typed_vp);
+                        let declared = matches!(scrutinee_ty, Type::Object { fields: f, .. } if f.contains_key(&key));
+                        if declared {
+                            self.warn_dead_literal_field(&key, &field_ty, &typed_vp);
+                        }
                         Some(Box::new(typed_vp))
                     } else {
                         None
@@ -711,8 +714,7 @@ fn literal_can_match(lit: &TypedExpr, field: &Type) -> bool {
             Type::StrLit(v) => v == s,
             _ => false,
         },
-        TypedExpr::IntLit(n, ..) => is_num || matches!(field, Type::IntLit(v) if v == n),
-        TypedExpr::FloatLit(..) => matches!(field, Type::Float32 | Type::Float64),
+        TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) => is_num || matches!(field, Type::IntLit(_)),
         _ => true,
     }
 }
@@ -740,7 +742,7 @@ impl Checker {
         self.diagnostics.push(lin_common::Diagnostic::warning(
             lit.span(),
             format!(
-                "this arm can never match: field `{}` is `{}`, but the pattern requires `{}`",
+                "this pattern can never match: field `{}` is `{}`, but the pattern requires `{}`",
                 key, field_ty, required
             ),
         ));
