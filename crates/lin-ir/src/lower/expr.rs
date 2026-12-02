@@ -729,7 +729,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // Reached only when the slot is in global_val_slots but NOT global_var_slots
                 // (the var branch above returns first), i.e. a top-level immutable `val` read
                 // from inside a closure. Foldable: `immutable: true`.
-                builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: true });
+                builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: !ctx.lazy_global_init });
                 own_for_read(dst, &gty, builder)
             } else if let Some(&fid) = ctx.global_fn_slots.get(slot) {
                 // A top-level NAMED function referenced as a VALUE (not in call position):
@@ -767,6 +767,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(cell_ty) = builder.cell_slots.get(slot).cloned() {
                 if let Some(&cell) = builder.slots.get(slot) {
                     let v = coerce_to_slot_type(val_temp, &value.ty(), &cell_ty, builder);
+                    register_nr_projection(val_temp, v, &value.ty(), &cell_ty, builder);
                     // When the slot is a union and the value was concrete, `coerce_to_slot_type`
                     // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
                     // raw value keeps its own +1, released at scope exit). We clone `v` once for the
@@ -813,6 +814,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // to the global's declared representation first.
             if let Some(gty) = ctx.global_val_slots.get(slot).cloned() {
                 let v = coerce_to_slot_type(val_temp, &value.ty(), &gty, builder);
+                register_nr_projection(val_temp, v, &value.ty(), &gty, builder);
                 // When the slot is a union and the value was concrete, `coerce_to_slot_type`
                 // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
                 // raw value keeps its own +1, released at scope exit). Below we clone `v` once for

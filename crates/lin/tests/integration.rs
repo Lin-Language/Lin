@@ -29337,6 +29337,56 @@ print(m3["a"])
 }
 
 #[test]
+fn test_toplevel_destructure_visible_to_closures_and_functions() {
+    // Issue #94: top-level object/array destructuring bindings must be published as module
+    // globals so closures and top-level functions can read them.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val m = { "a": 5, "b": "hi", "c": 1 }
+val { "a": x, "b": y, ...rest } = m
+val arr = [1, 2, 3, 4]
+val [p, q, ...tail] = arr
+val f = () => x + p
+val g = (): Int32 => x + q
+val h = (): String => "${y}-${rest}"
+val t = () => tail
+print(f())
+print(g())
+print(h())
+print(t())
+"#);
+    assert_eq!(output, vec!["6", "7", r#"hi-{"c": 1}"#, "[3, 4]"]);
+}
+
+#[test]
+fn test_imported_module_toplevel_destructure_visible_to_exports() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let mod_name = format!("lin_test_dmod_{}", id);
+    let mod_path = ws.join(format!("target/{}.lin", mod_name));
+    fs::write(
+        &mod_path,
+        concat!(
+            "val m = { \"a\": 5, \"b\": 7, \"s\": \"a${1 + 1}\", \"n\": [1, 2] }\n",
+            "val { \"a\": ea, \"b\": eb, \"s\": es, ...orest } = m\n",
+            "val [e0, e1] = [10, 20]\n",
+            "val [xs, ys, ...tl] = [[1], [2], 3, 4]\n",
+            "export val h = () => ea + eb + e0 + e1\n",
+            "export val k = (): Int32 => ea + e1\n",
+            "export val str = () => \"${es} ${orest}\"\n",
+            "export val nest = () => \"${xs} ${ys}\"\n",
+            "export val tail = () => tl\n",
+        ),
+    )
+    .unwrap();
+    let output = run_rc_strict(&format!(
+        "import {{ print }} from \"std/io\"\nimport {{ h, k, str, nest, tail }} from \"./{}\"\nprint(h())\nprint(k())\nprint(str())\nprint(nest())\nprint(tail())\n",
+        mod_name
+    ));
+    let _ = fs::remove_file(&mod_path);
+    assert_eq!(output, vec!["42", "25", r#"a2 {"n": [1, 2]}"#, "[1] [2]", "[3, 4]"]);
+}
+
+#[test]
 fn test_string_map_object_pattern_int32() {
     // Issue #82: `val { "a": x } = m` over `{ String: Int32 }` binds `x: Int32 | Null`
     // (also for param destructuring); a match `is { "a": a }` arm binds `a: Int32` (key present).
@@ -29441,6 +29491,144 @@ print(st({ "k": { "name": "al", "n": 4 } }))
             r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// #109: exhaustiveness for discriminated unions (is/has), Boolean literals, tuple arities
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_spec_section19_has_arms_exhaustive_and_run() {
+    let out = run(r#"import { print } from "std/io"
+type Result<T, E> =
+  | { "type": "success", "value": T }
+  | { "type": "failure", "error": E }
+val divide = (a: Float64, b: Float64): Result<Float64, String> =>
+  if b == 0.0 then {
+    "type": "failure",
+    "error": "Cannot divide by zero"
+  }
+  else {
+    "type": "success",
+    "value": a / b
+  }
+val message = match divide(10.0, 2.0)
+  has { "type": "success", value } =>
+    "Result: ${value}"
+
+  has { "type": "failure", error } =>
+    "Error: ${error}"
+print(message)
+"#);
+    assert_eq!(out, vec!["Result: 5.0"]);
+}
+
+#[test]
+fn test_is_discriminant_literal_arms_exhaustive_run() {
+    let out = run(r#"import { print } from "std/io"
+type R = { "type": "a", "v": Int32 } | { "type": "b", "w": String }
+val f = (r: R): String =>
+  match r
+    is { "type": "a", v } => "a${v}"
+    is { "type": "b", w } => w
+val x: R = { "type": "a", "v": 1 }
+val y: R = { "type": "b", "w": "bee" }
+print(f(x))
+print(f(y))
+"#);
+    assert_eq!(out, vec!["a1", "bee"]);
+}
+
+#[test]
+fn test_bool_literal_arms_in_union_exhaustive_run() {
+    let out = run(r#"import { print } from "std/io"
+val f = (x: Boolean | Null): String =>
+  match x
+    is true => "t"
+    is false => "f"
+    is Null => "n"
+print(f(true))
+print(f(false))
+print(f(null))
+"#);
+    assert_eq!(out, vec!["t", "f", "n"]);
+}
+
+#[test]
+fn test_tuple_arity_arms_exhaustive_run() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (x: [Int32] | [Int32, Int32]): Int32 =>
+  match x
+    is [a] => a
+    is [a, b] => a + b
+val p: [Int32, Int32] = [1, 2]
+val q: [Int32] = [5]
+print(f(p).toString())
+print(f(q).toString())
+"#);
+    assert_eq!(out, vec!["3", "5"]);
+}
+
+#[test]
+fn test_exhaustiveness_genuine_gaps_still_error() {
+    for src in [
+        // missing discriminant variant (is arms)
+        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    is { \"type\": \"a\", v } => \"a\"\n",
+        // `is true` alone
+        "val f = (x: Boolean | Null): String =>\n  match x\n    is true => \"t\"\n    is Null => \"n\"\n",
+        // missing arity
+        "val f = (x: [Int32] | [Int32, Int32]): Int32 =>\n  match x\n    is [a] => a\n",
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains("non-exhaustive"), "expected error for:\n{src}\ngot: {output}");
+    }
+}
+
+#[test]
+fn test_has_arms_refutable_variant_only_warns() {
+    // Spec §12.6: a `has` arm that names the variant's discriminant but is refutable (so the
+    // variant is not provably covered) only warns.
+    let (ok, output) = check_source("type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    has { \"type\": \"a\", \"v\": 5 } => \"a\"\n    has { \"type\": \"b\", w } => w\n");
+    assert!(ok, "should warn only, got: {output}");
+}
+
+#[test]
+fn test_has_arm_does_not_excuse_unaddressed_members() {
+    // A `has` arm cannot cover primitives or an unnamed discriminated variant: hard errors.
+    for src in [
+        "val f = (x: String | Int32 | { \"k\": Int32 }): String =>\n  match x\n    is String => \"s\"\n    has { \"k\": k } => \"k\"\n",
+        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    has { \"type\": \"a\", v } => \"a\"\n",
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains("non-exhaustive"), "expected error for:\n{src}\ngot: {output}");
+    }
+}
+
+#[test]
+fn test_discriminant_arm_binding_unknown_or_nullable_key_not_covering() {
+    for src in [
+        // `w` is not a field of variant "a"
+        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    is { \"type\": \"a\", w } => \"a\"\n    is { \"type\": \"b\", w } => w\n",
+        // `v` is nullable: an absent key fails the runtime presence test
+        "type R = { \"type\": \"a\", \"v\": Int32 | Null } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    is { \"type\": \"a\", v } => \"a\"\n    is { \"type\": \"b\", w } => w\n",
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains("non-exhaustive"), "expected error for:\n{src}\ngot: {output}");
+    }
+}
+
+#[test]
+fn test_toplevel_string_map_destructure_visible_to_closures() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 5, "b": 6 }
+val { "a": x, "b": y, "z": zz } = m
+val f = () => (x ?? 0) + (y ?? 0)
+val g = () => zz
+print(f())
+print(g())
+"#);
+    assert_eq!(output, vec!["11", "null"]);
 }
 
 #[test]
@@ -29762,6 +29950,711 @@ val find = (i: Int32): Int32 | Null => lookup(i) ?? find(i + 1)
 print(find(0))
 "#);
     assert_eq!(out, vec!["42"]);
+}
+
+// Issue #78: a map literal whose expected type comes from the reduce callback's annotated
+// accumulator (or an explicit return annotation) checks its entry values against `V`, so `1`
+// becomes `UInt8` and the `UInt8` spread no longer clashes with an inferred `Int64`.
+#[test]
+fn test_computed_key_map_literal_uses_expected_value_type() {
+    let body = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val nums: Int32[] = [5, 3, 5, 7, 3, 5, 9, 7, 5]
+"#;
+    for lambda in [
+        "(acc: { Int32: UInt8 }, id) =>",
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>",
+    ] {
+        let src = format!(
+            "{body}val freqs = nums.reduce({{}}, {lambda} {{\n  ...acc,\n  [id]: if acc[id] != null then acc[id] + 1 else 1\n}})\nprint(freqs[5])\nprint(freqs[9])\n"
+        );
+        let output = run(&src);
+        assert_eq!(output, vec!["4", "1"], "for {lambda}");
+    }
+    // No annotation at all: a clear error asking for one, not a mention of an unwritten type.
+    let err = run_expect_err(&format!(
+        "{body}val freqs = nums.reduce({{}}, (acc, id) => {{\n  ...acc,\n  [id]: 1\n}})\n"
+    ));
+    assert!(err.contains("annotate it with a map type"), "got: {err}");
+}
+
+#[test]
+fn test_inferred_map_spread_error_says_where_value_type_came_from() {
+    let err = run_expect_err(
+        "val m: { String: UInt8 } = { \"a\": 1 }\nval i: Int64 = 5\nval s = { ...m, \"b\": i }\n",
+    );
+    assert!(err.contains("inferred from its entries"), "got: {err}");
+    assert!(err.contains("copied without conversion"), "got: {err}");
+}
+
+#[test]
+fn test_map_expected_type_reaches_if_block_and_pinned_init() {
+    let head = "import { print } from \"std/io\"\nimport { reduce } from \"std/iter\"\nval nums: Int32[] = [5, 3, 5]\n";
+    for lambda_and_body in [
+        // `if` body, with and without a return annotation
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        "(acc: { Int32: UInt8 }, id) =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        // multi-statement block body
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  val one: UInt8 = 1\n  { ...acc, [id]: one }",
+    ] {
+        let out = run(&format!("{head}val f = nums.reduce({{}}, {lambda_and_body})\nprint(f[5])\n"));
+        assert_eq!(out, vec!["1"], "for {lambda_and_body}");
+    }
+    // The init pins a concrete map type: the body is checked against it, not a param annotation.
+    let out = run(&format!(
+        "{head}val init: {{ Int32: UInt8 }} = {{}}\nval f = nums.reduce(init, (acc, id) => {{ ...acc, [id]: 1 }})\nprint(f[5])\n"
+    ));
+    assert_eq!(out, vec!["1"]);
+    // A user HOF over AnyVal: the AnyVal sentinel must not be mistaken for a free generic slot.
+    let out = run(
+        "import { print } from \"std/io\"\nval app = (x: AnyVal, f: (AnyVal) => AnyVal): AnyVal => f(x)\nprint(app({ \"a\": 1 }, (r: { String: AnyVal }) => r[\"a\"]))\n",
+    );
+    assert_eq!(out, vec!["1"]);
+}
+
+// Issue #106: expected array/map types reach array and map literals through declared returns,
+// if/match/block tails, nested record fields and arrays of inline records.
+#[test]
+fn test_array_map_literals_take_expected_type() {
+    let out = run(r#"import { print } from "std/io"
+type P = { "a": Int8 }
+val c = true
+val f = (): Int8[] => [-1, -2]
+val g = (): { UInt8: Int8 } => { 200: -5 }
+val l = (): P[] => [{ "a": -1 }]
+val b: UInt8[] = if c then [1, 2] else [3]
+val o: { "xs": UInt8[] } = { "xs": [1, 2] }
+val k: { "k": Int8 }[] = [{ "k": -1 }]
+val m = (): Int8[] =>
+  match c
+    is true => [1]
+    else => [2]
+val bl = (): Int8[] =>
+  val z = 1
+  [-3, 4]
+val lam: () => Int8[] = () => [-7]
+val nested = (): Int8[][] => [[1, -2], [3]]
+print(f())
+print(g())
+print(l())
+print(b)
+print(o)
+print(k)
+print(m())
+print(bl())
+print(lam())
+print(nested())
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "[-1, -2]", "{\"200\": -5}", "[{\"a\": -1}]", "[1, 2]", "{\"xs\": [1, 2]}",
+            "[{\"k\": -1}]", "[1]", "[-3, 4]", "[-7]", "[[1, -2], [3]]",
+        ]
+    );
+}
+
+#[test]
+fn test_array_map_literals_expected_type_rejects_out_of_range() {
+    for (src, msg) in [
+        ("val f = (): Int8[] => [-1, 200]\n", "out of range for type Int8"),
+        ("val g = (): { UInt8: Int8 } => { 300: -5 }\n", "out of range"),
+        ("type P = { \"a\": Int8 }\nval l = (): P[] => [{ \"a\": 500 }]\n", "out of range for type Int8"),
+        ("val c = true\nval b: UInt8[] = if c then [1, 2] else [300]\n", "out of range for type UInt8"),
+        ("val o: { \"xs\": UInt8[] } = { \"xs\": [1, 256] }\n", "out of range for type UInt8"),
+        ("val k: { \"k\": Int8 }[] = [{ \"k\": 128 }]\n", "out of range for type Int8"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains(msg), "for {src}: got {err}");
+    }
+}
+
+// Issue #106 review: a spread into an expected-typed array literal must already have the
+// expected element type (it is copied without conversion).
+#[test]
+fn test_array_literal_expected_type_rejects_mismatched_spread() {
+    for src in [
+        "val strs = [\"a\"]\nval f = (): Int8[] => [...strs]\n",
+        "val i32s: Int32[] = [1, 300]\nval f = (): Int8[] => [...i32s]\n",
+        "val strs = [\"a\"]\nval o: { \"xs\": UInt8[] } = { \"xs\": [...strs] }\n",
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains("cannot be used in an array literal"), "for {src}: got {err}");
+    }
+    let out = run(
+        "import { print } from \"std/io\"\nval a: Int8[] = [1, -2]\nval f = (): Int8[] => [...a, 3]\nprint(f())\n",
+    );
+    assert_eq!(out, vec!["[1, -2, 3]"]);
+}
+
+// Issue #106 review: an if/match with an array-VALUE branch checked against a wider numeric
+// array keeps the infer-then-convert path (no union of array widths, no reinterpretation).
+#[test]
+fn test_array_branch_value_widens_to_expected_array() {
+    let out = run(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2, 3]
+val c = true
+val f = (): Int64[] => if c then xs else [3]
+val v: Int64[] = if c then xs else [3]
+val w: Int64[] = if c then [1, 2] else [3]
+val m = (): Int64[] =>
+  match c
+    is true => xs
+    else => [3]
+print(f()[2] * 4000000000)
+print(v[2] * 4000000000)
+print(w[1] * 4000000000)
+print(m()[2] * 4000000000)
+"#);
+    assert_eq!(out, vec!["12000000000", "12000000000", "8000000000", "12000000000"]);
+}
+
+#[test]
+fn test_int_keyed_map_named_record_values() {
+    // Issue #102: reading a named sealed record out of an integer-keyed map must project the
+    // stored TaggedVal into the packed struct, exactly as the String-keyed path does.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+type P = { "x": Int32 }
+type S = { "kind": "a", "n": Int32 } | { "kind": "b", "s": String }
+val j: { Int32: P } = { 1: { "x": 5 }, 2: { "x": 7 } }
+print(j[1])
+print(j[1]["x"])
+print(j[3])
+print(values(j))
+print(entries(j))
+print(j[1] == { "x": 5 })
+val m = j[2]
+match m
+  is P => print("isP")
+  else => print("notP")
+val u: { UInt8: P } = {}
+u[3] = { "x": 9 }
+print(u[3]["x"])
+val k: { Int64: P } = {}
+k[3] = { "x": 9 }
+print(k[3])
+val q: { Int32: S } = { 1: { "kind": "b", "s": "hi" } }
+print(q[1])
+val s: { String: P } = { "a": { "x": 1 } }
+print(s["a"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"x": 5}"#,
+            "5",
+            "null",
+            r#"[{"x": 5}, {"x": 7}]"#,
+            r#"[[1, {"x": 5}], [2, {"x": 7}]]"#,
+            "true",
+            "isP",
+            "9",
+            r#"{"x": 9}"#,
+            r#"{"kind": "b", "s": "hi"}"#,
+            r#"{"x": 1}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_map_alias_index() {
+    // Issue #97: indexing a directly recursive map alias must not treat `Tree | Null` as a raw
+    // nullable sealed-record pointer.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { String: Tree }
+val t: Tree = { "a": { "b": {} }, "c": {} }
+print(t["a"])
+print(t["a"]["b"])
+print(t["a"]["b"]["z"])
+print(t["zz"])
+type ITree = { Int32: ITree }
+val it: ITree = { 1: { 2: {} } }
+print(it[1])
+print(it[1][2])
+print(it[5])
+type Node = { "v": Int32, "kids": { Int32: Node } }
+val n: Node = { "v": 1, "kids": { 7: { "v": 2, "kids": {} } } }
+print(n["kids"][7]["v"])
+"#);
+    assert_eq!(
+        output,
+        vec![r#"{"b": {}}"#, "{}", "null", "null", r#"{"2": {}}"#, "{}", "null", "2"]
+    );
+}
+
+#[test]
+fn test_recursive_map_alias_generics() {
+    // Issue #116: std/object `values`/`entries`/`keys`/`fromEntries` and a user generic over
+    // `{ K: V }` applied to a self-recursive map alias bound the value TypeVar to the opaque
+    // `Named("Tree")`, so reads were classified as a raw nullable sealed pointer (garbage + abort).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { values, entries, keys, fromEntries } from "std/object"
+import { length } from "std/array"
+type Tree = { String: Tree }
+val leaf: Tree = {}
+val t: Tree = { "a": { "b": { "c": leaf } }, "d": leaf }
+print(keys(t))
+print(values(t))
+print(entries(t))
+t.entries(([k, v]) => print("${ k }=${ v }"))
+val back: Tree = fromEntries(entries(t))
+print(back)
+val firstVal = <K, V>(m: { K: V }): V | Null =>
+  val vs = values(m)
+  if vs.length() == 0 then null else vs[0]
+print(firstVal(t))
+type ITree = { Int32: ITree }
+val il: ITree = {}
+val it: ITree = { 1: { 2: { 3: il } }, 5: il }
+print(keys(it))
+print(values(it))
+print(entries(it))
+it.entries(([k, v]) => print("${ k }=${ v }"))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"["a", "d"]"#,
+            r#"[{"b": {"c": {}}}, {}]"#,
+            r#"[["a", {"b": {"c": {}}}], ["d", {}]]"#,
+            r#"a={"b": {"c": {}}}"#,
+            "d={}",
+            r#"{"a": {"b": {"c": {}}}, "d": {}}"#,
+            r#"{"b": {"c": {}}}"#,
+            "[1, 5]",
+            r#"[{"2": {"3": {}}}, {}]"#,
+            r#"[[1, {"2": {"3": {}}}], [5, {}]]"#,
+            r#"1={"2": {"3": {}}}"#,
+            "5={}",
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_map_alias_generic_result_use() {
+    // Issue #116 review: the result of a generic over `{ K: V }` applied to a recursive map alias
+    // must be usable by the caller (index, null compare, match), a wrapped self-reference
+    // (`Tree | Null`) must work, and so must mutual recursion.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+import { length } from "std/array"
+type Tree = { String: Tree }
+val t: Tree = { "a": { "b": {} }, "d": {} }
+val firstVal = <K, V>(m: { K: V }): V | Null =>
+  val vs = values(m)
+  if vs.length() == 0 then null else vs[0]
+val f = firstVal(t)
+if f != null then print(f["b"])
+print(f == null)
+print(match f
+  is Null => "null"
+  else => "map")
+val e: Tree = {}
+print(firstVal(e) == null)
+type W = { String: W | Null }
+val w: W = { "a": { "b": null }, "c": null }
+print(values(w))
+print(entries(w))
+print(firstVal(w))
+type A = { String: B }
+type B = { String: A }
+val a: A = { "x": { "y": {} } }
+print(values(a))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "{}",
+            "false",
+            "map",
+            "true",
+            r#"[{"b": null}, null]"#,
+            r#"[["a", {"b": null}], ["c", null]]"#,
+            r#"{"b": null}"#,
+            r#"[{"y": {}}]"#,
+        ]
+    );
+}
+
+#[test]
+fn test_array_rest_binding_interpolation_flat_scalars() {
+    // Issue #98: an array-destructure `...rest` of a flat-scalar array must itself be a flat
+    // array (it was built tagged while typed Int32[]), else string interpolation read it with
+    // the wrong element stride and printed garbage.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val [h, ...tail] = [1, 2, 3, 4]
+print(tail)
+print("${tail}")
+print(toString(tail))
+print("x${toString(tail)}y")
+val [hf, ...tf] = [1.5, 2.5, 3.5]
+print("${tf}")
+val f = (): Null =>
+  val [a, ...b] = [1, 2, 3, 4]
+  print("${b}")
+  print(toString(b))
+f()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[2, 3, 4]", "[2, 3, 4]", "[2, 3, 4]", "x[2, 3, 4]y",
+            "[2.5, 3.5]", "[2, 3, 4]", "[2, 3, 4]",
+        ]
+    );
+}
+
+#[test]
+fn test_rest_binding_interpolation_non_scalar() {
+    // Issue #98 companion: string/record array rest and object rest through interpolation,
+    // toString and print.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val [h3, ...t3] = ["a", "b", "c"]
+print("${t3}")
+print(toString(t3))
+val [h4, ...t4] = [{"k": 1}, {"k": 2}, {"k": 3}]
+print("${t4}")
+val { "a": x, ...rest } = { "a": 1, "b": 2, "c": "z" }
+print("${rest}")
+print(toString(rest))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"["b", "c"]"#, r#"["b", "c"]"#, r#"[{"k": 2}, {"k": 3}]"#,
+            r#"{"b": 2, "c": "z"}"#, r#"{"b": 2, "c": "z"}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_match_arm_rest_binding_flat_scalars() {
+    // Issue #98 follow-up: a match-arm `...rest` must match its static type (Int32[]) so
+    // interpolation reads it correctly, and re-destructuring it must not mis-read the layout.
+    // `Id` is an alias element type; the AnyVal arm exercises a tagged rest.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Id = Int32
+val ids: Id[] = [7, 8, 9]
+val [i0, ...irest] = ids
+print("${irest}")
+val m = (a: Int32[]): String =>
+  match a
+    has [h, ...t] => "${t}"
+    else => "none"
+print(m([1, 2, 3]))
+val m2 = (a: Int32[]): String =>
+  match a
+    has [h, ...t] =>
+      val [x, ...y] = t
+      "${y}"
+    else => "none"
+print(m2([1, 2, 3, 4]))
+val mj = (a: AnyVal): String =>
+  match a
+    has [h, ...t] => "${t}"
+    else => "none"
+print(mj([1.5, 2.5, 3.5]))
+"#);
+    assert_eq!(output, vec!["[8, 9]", "[2, 3]", "[3, 4]", "[2.5, 3.5]"]);
+}
+
+#[test]
+fn test_nested_array_patterns_match_and_destructure() {
+    // Issues #108/#118: nested array patterns recurse (shape + bindings) in `match` and `val`
+    // destructuring; length mismatches at any depth fall through to `else`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val fst = (x: Int32[][]): Int32 =>
+  match x
+    is [[a, b], [c]] => a + b + c
+    else => -1
+print(fst([[1, 2], [3]]))
+print(fst([[1, 2], [3, 4]]))
+print(fst([[1, 2]]))
+print(fst([[1], [3]]))
+print(fst([]))
+val [[u, v], w] = [[1, 2], 3]
+print("${u}${v}${w}")
+val [[e1, ...er], [e2]] = [[1, 2, 3], [4]]
+print("${e1} ${er} ${e2}")
+val n = (x: AnyVal): String =>
+  match x
+    is [{ "k": k }, [m1, m2]] => "O ${k} ${m1} ${m2}"
+    is { "xs": [h, t], "n": cnt } => "P ${h} ${t} ${cnt}"
+    is { "o": { "z": z } } => "Q ${z}"
+    else => "none"
+print(n([{ "k": "kk" }, [1, 2]]))
+print(n([{ "k": "kk" }, [1]]))
+print(n({ "xs": [7, 8], "n": 3 }))
+print(n({ "xs": [7], "n": 3 }))
+print(n({ "o": { "z": 4 } }))
+print(n(5))
+val [{ "a": aa }, [bb, cc]] = [{ "a": 1 }, [2, 3]]
+print("${aa}${bb}${cc}")
+val { "p": [p1, p2], "q": { "r": rr } } = { "p": [1, 2], "q": { "r": 3 } }
+print("${p1}${p2}${rr}")
+val hh = ([[x, y], z]: AnyVal) => "${x}${y}${z}"
+print(hh([[1, 2], 3]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "6", "-1", "-1", "-1", "-1", "123", "1 [2, 3] 4",
+            "O kk 1 2", "none", "P 7 8 3", "none", "Q 4", "none",
+            "123", "123", "123",
+        ]
+    );
+}
+
+#[test]
+fn test_array_destructure_anyval_runtime_tag() {
+    // Issue #118: destructuring an AnyVal array dispatches on the runtime tag (it segfaulted).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val j: AnyVal = [1, 2, 3]
+val [q, ...qr] = j
+print("${q} ${qr}")
+val [a, b] = j
+print("${a} ${b}")
+val aj: AnyVal = [[1, 2], [3]]
+val [[a1, a2], [a3]] = aj
+print("${a1}${a2}${a3}")
+val o: AnyVal = { "a": 1, "b": 2 }
+val { "a": oa, "b": ob } = o
+print("${oa} ${ob}")
+val f = ([x, ...r]: AnyVal) => "${x} ${r}"
+print(f([9, 8, 7]))
+"#);
+    assert_eq!(output, vec!["1 [2, 3]", "1 2", "123", "1 2", "9 [8, 7]"]);
+}
+
+#[test]
+fn test_array_destructure_non_array_anyval_is_clean_error() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(
+        &src_path,
+        "import { print } from \"std/io\"\nval n: AnyVal = 5\nprint(\"before\")\nval [z, ...zr] = n\nprint(\"after\")\n",
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "before");
+    assert_eq!(out.status.code(), Some(1), "expected a clean runtime error, not a signal");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot destructure a non-array value"), "stderr: {stderr}");
+}
+
+#[test]
+fn test_nested_val_destructure_of_non_destructurable_is_compile_error() {
+    // Review of #120: a nested sub-pattern over a scalar / missing field used to be accepted and
+    // read the value with the wrong layout.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val [[a, b], c] = [1, 2]
+print("${a}")
+"#);
+    assert!(err.contains("Cannot destructure non-array type"), "got: {err}");
+    let err = run_expect_err(r#"import { print } from "std/io"
+val { "p": [a, b] } = { "q": 1 }
+print("${a}")
+"#);
+    assert!(err.contains("Cannot destructure non-array type"), "got: {err}");
+    let err = run_expect_err(r#"import { print } from "std/io"
+val { "p": { "x": x } } = { "p": 5 }
+print("${x}")
+"#);
+    assert!(err.contains("Cannot destructure non-object type"), "got: {err}");
+}
+
+#[test]
+fn test_match_nested_object_rest_binding() {
+    // Review of #120: `...rest` of an object pattern in a match arm is bound (was unbound), also
+    // when nested.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (x: AnyVal): AnyVal =>
+  match x
+    is { "o": { "a": a, ...r } } => r
+    else => null
+print(f({ "o": { "a": 1, "b": 2 } }))
+val g = (x: AnyVal): AnyVal =>
+  match x
+    is { "a": a, ...r } => r
+    else => null
+print(g({ "a": 1, "b": 2, "c": 3 }))
+"#);
+    assert_eq!(output, vec![r#"{"b": 2}"#, r#"{"b": 2, "c": 3}"#]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_if_else_no_leak() {
+    // #123: `val r: T | Null = if c then { .. } else null` projected the boxed branch union into
+    // a fresh sealed struct that was never released (~56 B per record).
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
+    t = t + (if r == null then 0 else 1))
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_array_pattern_match_no_leak() {
+    // #126: `match a is [x, y]` boxed the scrutinee into a transient 16-byte box that was never
+    // reclaimed, leaking per match.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+val a: Int32[] = [1, 2]
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    val r = match a
+      is [x, y] => x + y
+      else => 0
+    t = t + r)
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["60000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_match_no_leak() {
+    // `match r is P` over a `P | Null` scrutinee boxes it with `lin_box_record` (retains); the box
+    // must be fully released, not just its shell.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
+    val k = match r
+      is P => 1
+      else => 0
+    t = t + k)
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_captured_var_assign_no_leak() {
+    // A `T | Null` var captured by a closure, reassigned from an if/else record-or-null.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val f = (n: Int32): Int32 =>
+  var r: P | Null = null
+  var t = 0
+  range(0, n).for(i =>
+    r = if i % 2 == 0 then { "x": i, "y": i } else null
+    t = t + (if r == null then 0 else 1))
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[test]
+fn test_named_nullable_union_val_bind_no_double_release() {
+    // `val nx: Node | Null = n["next"]` (Named|Null source: codegen forwards the raw pointer) must
+    // not be registered for release a second time; `n` stays in use afterwards.
+    let out = run(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type Node = { "v": Int32, "next": Node | Null }
+
+val f = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i =>
+    val node: Node = { "v": i, "next": { "v": i + 1, "next": null } }
+    val nx: Node | Null = node["next"]
+    s = s + (if nx == null then 0 else 1) + node["v"] % 3)
+  s
+print(toString(f(100000)))
+"##);
+    assert_eq!(out, vec!["199999"]);
+}
+
+#[test]
+fn test_named_narrowed_rebind_to_nullable_no_double_release() {
+    // `is m` over a `Node | Null` narrows `m` to `Named("Node")`; rebinding it to a
+    // `Node | Null` slot forwards the raw pointer (no projection), so it must not be registered
+    // for release again while the parent still owns the node.
+    let out = run(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type Node = { "v": Int32, "next": Node | Null }
+
+val f = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i =>
+    val p: Node | Null = { "v": i, "next": { "v": i + 1, "next": null } }
+    val k = match p
+      is m =>
+        val c: Node | Null = m
+        if c == null then 0 else 1
+      else => 0
+    s = s + k + (if p == null then 0 else 1))
+  s
+print(toString(f(50000)))
+"##);
+    assert_eq!(out, vec!["100000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_var_reassign_tail_recursive_no_leak() {
+    // Reassigning a `var r: P | Null` from a record-or-null before a self tail call: the
+    // projected struct must be released on every tail-call back-edge.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val go = (i: Int32, n: Int32, acc: Int32): Int32 =>
+  var r: P | Null = null
+  r = if i % 2 == 0 then { "x": i, "y": i } else null
+  val a = acc + (if r == null then 0 else 1)
+  if i >= n then a else go(i + 1, n, a)
+print(toString(go(0, 20000000, 0)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000001"]);
 }
 
 // Issue #113: an empty `[]` argument must not pin a type variable that a sibling binds.

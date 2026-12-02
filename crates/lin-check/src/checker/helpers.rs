@@ -126,7 +126,11 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         // unified against the expected `{ String: UInt32 }` binds `T = UInt32` (ADR-085).
         (Type::Map { key: pk, value: pv, .. }, Type::Map { key: ak, value: av, .. }) => {
             collect_type_subs(pk, ak, subs);
-            collect_type_subs(pv, av, subs);
+            // Self-recursive map alias: bind to the unrolled map, same as lin-ir's `collect_subs`.
+            match actual.unrolled_self_map_value() {
+                Some(unrolled) => collect_type_subs(pv, &unrolled, subs),
+                None => collect_type_subs(pv, av, subs),
+            }
         }
         // A generic-keyed map param `{ K: V }` (key a QUANTIFIED type parameter, ≥9001) applied to a
         // fixed record or an `AnyVal` value — the `std/object` `keys`/`values`/`entries` wrappers
