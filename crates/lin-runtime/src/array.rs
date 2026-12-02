@@ -894,6 +894,7 @@ pub unsafe extern "C" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::
                     TAG_INT32 => payload as i32,
                     TAG_INT64 => payload as i32,
                     TAG_FLOAT64 => f64::from_bits(payload) as i32,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i32,
                     _ => 0,
                 };
                 lin_flat_array_push_i32(arr, v);
@@ -903,6 +904,7 @@ pub unsafe extern "C" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::
                     TAG_INT32 => payload as i32 as i64,
                     TAG_INT64 => payload as i64,
                     TAG_FLOAT64 => f64::from_bits(payload) as i64,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i64,
                     _ => 0,
                 };
                 lin_flat_array_push_i64(arr, v);
@@ -930,6 +932,7 @@ pub unsafe extern "C" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::
                     TAG_INT32 => payload as i32,
                     TAG_INT64 => payload as i32,
                     TAG_FLOAT64 => f64::from_bits(payload) as i32,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i32,
                     _ => 0,
                 };
                 if elem_tag == TAG_UINT8 { lin_flat_array_push_u8(arr, v as u8); }
@@ -940,6 +943,7 @@ pub unsafe extern "C" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::
                     TAG_INT32 => payload as i32,
                     TAG_INT64 => payload as i32,
                     TAG_FLOAT64 => f64::from_bits(payload) as i32,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i32,
                     _ => 0,
                 };
                 if elem_tag == TAG_UINT16 { lin_flat_array_push_u16(arr, v as u16); }
@@ -952,6 +956,7 @@ pub unsafe extern "C" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::
                     TAG_INT64 => payload as u32,
                     TAG_UINT64 => payload as u32,
                     TAG_FLOAT64 => f64::from_bits(payload) as u32,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as u32,
                     _ => 0,
                 };
                 lin_flat_array_push_u32(arr, v);
@@ -962,6 +967,7 @@ pub unsafe extern "C" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::
                     TAG_INT64 => payload,
                     TAG_UINT64 => payload,
                     TAG_FLOAT64 => f64::from_bits(payload) as u64,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as u64,
                     _ => 0,
                 };
                 lin_flat_array_push_u64(arr, v);
@@ -1182,11 +1188,11 @@ pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *co
         let payload = if tagged.is_null() { 0u64 } else { (*tagged).payload };
         match elem_tag {
             TAG_INT32 => {
-                let v = match tag { TAG_INT32 => payload as i32, TAG_INT64 => payload as i32, TAG_FLOAT64 => f64::from_bits(payload) as i32, _ => 0 };
+                let v = match tag { TAG_INT32 => payload as i32, TAG_INT64 => payload as i32, TAG_FLOAT64 => f64::from_bits(payload) as i32, TAG_FLOAT32 => f32::from_bits(payload as u32) as i32, _ => 0 };
                 *((*arr).data as *mut i32).add(actual as usize) = v;
             }
             TAG_INT64 => {
-                let v = match tag { TAG_INT32 => payload as i32 as i64, TAG_INT64 => payload as i64, TAG_FLOAT64 => f64::from_bits(payload) as i64, _ => 0 };
+                let v = match tag { TAG_INT32 => payload as i32 as i64, TAG_INT64 => payload as i64, TAG_FLOAT64 => f64::from_bits(payload) as i64, TAG_FLOAT32 => f32::from_bits(payload as u32) as i64, _ => 0 };
                 *((*arr).data as *mut i64).add(actual as usize) = v;
             }
             TAG_FLOAT32 => {
@@ -1198,11 +1204,11 @@ pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *co
                 *((*arr).data as *mut f64).add(actual as usize) = v;
             }
             TAG_UINT8 | TAG_INT8 => {
-                let v = match tag { TAG_INT32 => payload as i32, TAG_INT64 => payload as i32, TAG_FLOAT64 => f64::from_bits(payload) as i32, _ => 0 };
+                let v = match tag { TAG_INT32 => payload as i32, TAG_INT64 => payload as i32, TAG_FLOAT64 => f64::from_bits(payload) as i32, TAG_FLOAT32 => f32::from_bits(payload as u32) as i32, _ => 0 };
                 *((*arr).data as *mut u8).add(actual as usize) = v as u8;
             }
             TAG_UINT16 | TAG_INT16 => {
-                let v = match tag { TAG_INT32 => payload as i32, TAG_INT64 => payload as i32, TAG_FLOAT64 => f64::from_bits(payload) as i32, _ => 0 };
+                let v = match tag { TAG_INT32 => payload as i32, TAG_INT64 => payload as i32, TAG_FLOAT64 => f64::from_bits(payload) as i32, TAG_FLOAT32 => f32::from_bits(payload as u32) as i32, _ => 0 };
                 *((*arr).data as *mut u16).add(actual as usize) = v as u16;
             }
             _ => {}
@@ -1400,6 +1406,96 @@ pub unsafe extern "C" fn lin_array_slice_tagged(arr: *const LinArray, start: i64
         // immutable cached static, which must never be freed) and frees only the shell.
         crate::tagged::lin_tagged_free_box(tv as *mut u8);
     }
+    out
+}
+
+/// Read element `i` of any numeric-bearing array (flat scalar or tagged) as `(int, float, is_float)`.
+unsafe fn array_elem_num(arr: *const LinArray, i: usize) -> (i64, f64, bool) {
+    use crate::tagged::*;
+    let d = (*arr).data as *const u8;
+    match (*arr).elem_tag {
+        TAG_INT8 => (*(d as *const i8).add(i) as i64, 0.0, false),
+        TAG_UINT8 => (*d.add(i) as i64, 0.0, false),
+        TAG_INT16 => (*(d as *const i16).add(i) as i64, 0.0, false),
+        TAG_UINT16 => (*(d as *const u16).add(i) as i64, 0.0, false),
+        TAG_INT32 => (*(d as *const i32).add(i) as i64, 0.0, false),
+        TAG_UINT32 => (*(d as *const u32).add(i) as i64, 0.0, false),
+        TAG_INT64 => (*(d as *const i64).add(i), 0.0, false),
+        TAG_UINT64 => (*(d as *const u64).add(i) as i64, 0.0, false),
+        TAG_FLOAT32 => (0, *(d as *const f32).add(i) as f64, true),
+        TAG_FLOAT64 => (0, *(d as *const f64).add(i), true),
+        _ => {
+            let tv = (*arr).data.add(i) as *const TaggedVal;
+            match (*tv).tag {
+                TAG_INT32 => ((*tv).payload as i32 as i64, 0.0, false),
+                TAG_FLOAT32 => (0, f32::from_bits((*tv).payload as u32) as f64, true),
+                TAG_FLOAT64 => (0, f64::from_bits((*tv).payload), true),
+                _ => ((*tv).payload as i64, 0.0, false),
+            }
+        }
+    }
+}
+
+/// Slice `arr[start..end]` into an array with the REQUESTED physical layout `req_tag`
+/// (a flat-scalar element tag, or 0xFF for tagged). Checks the source's real `elem_tag`:
+/// same flat tag -> raw flat slice; tagged request -> tagged slice (handles any source);
+/// otherwise the elements are converted into a freshly built flat array of `req_tag`.
+/// Used by `...rest` bindings so the result always matches the static type.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_slice_as(arr: *const LinArray, start: i64, end: i64, req_tag: u8) -> *mut LinArray {
+    use crate::tagged::*;
+    if req_tag == 0xFF || !matches!(req_tag, TAG_INT8 | TAG_UINT8 | TAG_INT16 | TAG_UINT16 | TAG_INT32
+        | TAG_UINT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64)
+    {
+        return lin_array_slice_tagged(arr, start, end);
+    }
+    if (*arr).elem_tag == req_tag {
+        return match req_tag {
+            TAG_INT8 => lin_flat_array_slice_i8(arr, start, end),
+            TAG_UINT8 => lin_flat_array_slice_u8(arr, start, end),
+            TAG_INT16 => lin_flat_array_slice_i16(arr, start, end),
+            TAG_UINT16 => lin_flat_array_slice_u16(arr, start, end),
+            TAG_INT32 => lin_flat_array_slice_i32(arr, start, end),
+            TAG_UINT32 => lin_flat_array_slice_u32(arr, start, end),
+            TAG_INT64 => lin_flat_array_slice_i64(arr, start, end),
+            TAG_UINT64 => lin_flat_array_slice_u64(arr, start, end),
+            TAG_FLOAT32 => lin_flat_array_slice_f32(arr, start, end),
+            _ => lin_flat_array_slice_f64(arr, start, end),
+        };
+    }
+    let len = (*arr).len as i64;
+    let start = start.max(0).min(len);
+    let end = end.max(start).min(len);
+    let count = (end - start) as u64;
+    let out = match req_tag {
+        TAG_INT8 => lin_flat_array_alloc_i8(count),
+        TAG_UINT8 => lin_flat_array_alloc_u8(count),
+        TAG_INT16 => lin_flat_array_alloc_i16(count),
+        TAG_UINT16 => lin_flat_array_alloc_u16(count),
+        TAG_INT32 => lin_flat_array_alloc_i32(count),
+        TAG_UINT32 => lin_flat_array_alloc_u32(count),
+        TAG_INT64 => lin_flat_array_alloc_i64(count),
+        TAG_UINT64 => lin_flat_array_alloc_u64(count),
+        TAG_FLOAT32 => lin_flat_array_alloc_f32(count),
+        _ => lin_flat_array_alloc_f64(count),
+    };
+    for k in 0..count as usize {
+        let (iv, fv, is_f) = array_elem_num(arr, start as usize + k);
+        let d = (*out).data as *mut u8;
+        match req_tag {
+            TAG_INT8 => *(d as *mut i8).add(k) = if is_f { fv as i8 } else { iv as i8 },
+            TAG_UINT8 => *d.add(k) = if is_f { fv as u8 } else { iv as u8 },
+            TAG_INT16 => *(d as *mut i16).add(k) = if is_f { fv as i16 } else { iv as i16 },
+            TAG_UINT16 => *(d as *mut u16).add(k) = if is_f { fv as u16 } else { iv as u16 },
+            TAG_INT32 => *(d as *mut i32).add(k) = if is_f { fv as i32 } else { iv as i32 },
+            TAG_UINT32 => *(d as *mut u32).add(k) = if is_f { fv as u32 } else { iv as u32 },
+            TAG_INT64 => *(d as *mut i64).add(k) = if is_f { fv as i64 } else { iv },
+            TAG_UINT64 => *(d as *mut u64).add(k) = if is_f { fv as u64 } else { iv as u64 },
+            TAG_FLOAT32 => *(d as *mut f32).add(k) = if is_f { fv as f32 } else { iv as f32 },
+            _ => *(d as *mut f64).add(k) = if is_f { fv } else { iv as f64 },
+        }
+    }
+    (*out).len = count;
     out
 }
 
@@ -2802,6 +2898,40 @@ mod free_layout_tests {
                 crate::string::lin_string_release(wp);
             }
             lin_array_release(acc);
+        }
+    }
+}
+
+#[cfg(test)]
+mod slice_as_tests {
+    use super::*;
+    use crate::tagged::*;
+
+    #[test]
+    fn slice_as_checks_runtime_layout() {
+        unsafe {
+            // flat i64 source requested as i32 -> converted flat i32
+            let src = lin_flat_array_alloc_i64(4);
+            for v in [1i64, 2, 3, 4] { lin_flat_array_push_i64(src, v); }
+            let out = lin_array_slice_as(src, 1, 4, TAG_INT32);
+            assert_eq!((*out).elem_tag, TAG_INT32);
+            assert_eq!((*out).len, 3);
+            assert_eq!(*((*out).data as *const i32).add(2), 4);
+            // same tag -> raw flat slice
+            let same = lin_array_slice_as(src, 2, 4, TAG_INT64);
+            assert_eq!((*same).elem_tag, TAG_INT64);
+            assert_eq!(*((*same).data as *const i64), 3);
+            // flat f32 source requested as f64
+            let fsrc = lin_flat_array_alloc_f32(2);
+            lin_flat_array_push_f32(fsrc, 1.5);
+            lin_flat_array_push_f32(fsrc, 2.5);
+            let f = lin_array_slice_as(fsrc, 1, 2, TAG_FLOAT64);
+            assert_eq!((*f).elem_tag, TAG_FLOAT64);
+            assert_eq!(*((*f).data as *const f64), 2.5);
+            // tagged request from a flat source
+            let t = lin_array_slice_as(src, 0, 2, 0xFF);
+            assert_eq!((*t).elem_tag, 0xFF);
+            assert_eq!((*t).len, 2);
         }
     }
 }

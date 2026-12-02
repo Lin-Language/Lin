@@ -79,7 +79,7 @@ source (.lin)
     (Linux with bundled toolchain: lld embedded in lin + static musl sysroot; otherwise system cc — ADR-089)
 ```
 
-Imports are resolved recursively before the main module is checked. Each imported module is type-checked once and cached by source hash in `.lin-cache/`. If the cache hit is valid, the `TypedModule` is deserialised instead of re-checked. A separate `ModuleSignature` (`.sig` file) records just the exported name→type map; dependents only need that to verify their own usage, not the full IR.
+Imports are resolved recursively before the main module is checked. Each imported module is type-checked once and cached in `.lin-cache/` by a key of source hash + import signatures + a compiler build fingerprint (build.rs hash of the front-end/stdlib sources), so a rebuilt compiler never reuses stale entries. If the cache hit is valid, the `TypedModule` is deserialised instead of re-checked. A separate `ModuleSignature` (`.sig` file) records just the exported name→type map; dependents only need that to verify their own usage, not the full IR.
 
 ## Key design choices to be aware of
 

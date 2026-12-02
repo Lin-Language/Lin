@@ -311,15 +311,7 @@ impl Checker {
                     // and bindings that merely look like type names keep binding.
                     let type_pat = match &field.pattern {
                         Pattern::TypeName(n, sp) => Some(Pattern::TypeName(n.clone(), *sp)),
-                        Pattern::Ident(n, sp)
-                            if n.chars().next().is_some_and(|c| c.is_uppercase())
-                                && self.env.lookup(n).is_none()
-                                && resolve_type(
-                                    &lin_parse::ast::TypeExpr::Named(n.clone(), *sp),
-                                    &self.env,
-                                )
-                                .is_ok() =>
-                        {
+                        Pattern::Ident(n, sp) if self.ident_names_concrete_type(n, *sp) => {
                             Some(Pattern::TypeName(n.clone(), *sp))
                         }
                         _ => None,
@@ -351,6 +343,12 @@ impl Checker {
 
                     let type_test = match &type_pat {
                         Some(tp) => Some(Box::new(self.check_pattern(tp, &field_ty)?)),
+                        // A nested object/array sub-pattern (`{ "p": [a, b] }`, `{ "o": { "k": v } }`):
+                        // recorded in `type_test` too — it is tested against (and binds from) the
+                        // fetched field value, exactly like a type-name sub-pattern.
+                        None if matches!(&field.pattern, Pattern::Object(..) | Pattern::Array(..)) => {
+                            Some(Box::new(self.check_pattern(&field.pattern, &field_ty)?))
+                        }
                         None => None,
                     };
 
@@ -386,9 +384,32 @@ impl Checker {
                     } else {
                         self.env.fresh_type_var()
                     };
-                    typed_elements.push(self.check_pattern(elem, &elem_ty)?);
+                    // An uppercase identifier naming a type (and not a value in scope) is an
+                    // `is T` element test, not a binding (same rule as object-field sub-patterns).
+                    let elem_pat = match elem {
+                        Pattern::Ident(n, sp) if self.ident_names_concrete_type(n, *sp) => {
+                            Pattern::TypeName(n.clone(), *sp)
+                        }
+                        other => other.clone(),
+                    };
+                    let typed_elem = self.check_pattern(&elem_pat, &elem_ty)?;
+                    if let TypedPattern::Literal(lit) = &typed_elem {
+                        if matches!(scrutinee_ty, Type::Array(_) | Type::FixedArray(_))
+                            && !literal_can_match(lit, &elem_ty)
+                        {
+                            self.diagnostics.push(Diagnostic::warning(
+                                lit.span(),
+                                format!(
+                                    "this pattern can never match: element {} is `{}`, but the pattern requires `{}`",
+                                    i, elem_ty, lit.ty()
+                                ),
+                            ));
+                        }
+                    }
+                    typed_elements.push(typed_elem);
                 }
 
+                let mut rest_ty = Type::Array(Box::new(Type::Never));
                 let rest_slot = if let Some(name) = rest {
                     self.check_shadowing(name, *span);
                     let elem_ty = if let Type::Array(ref inner) = scrutinee_ty {
@@ -396,6 +417,7 @@ impl Checker {
                     } else {
                         Type::Array(Box::new(self.env.fresh_type_var()))
                     };
+                    rest_ty = elem_ty.clone();
                     Some(self.env.define(name.clone(), elem_ty, false))
                 } else {
                     None
@@ -404,10 +426,41 @@ impl Checker {
                 Ok(TypedPattern::Array {
                     elements: typed_elements,
                     rest: rest_slot,
+                    rest_ty,
                     span: *span,
                 })
             }
             Pattern::Wildcard(span) => Ok(TypedPattern::Wildcard(*span)),
+        }
+    }
+
+    /// Whether an uppercase identifier sub-pattern names a concrete type (so it is an `is T` test)
+    /// rather than a binding. A generic type parameter (`<K>`, defined as a `TypeVar`) is NOT a
+    /// type test: such a name keeps binding.
+    fn ident_names_concrete_type(&self, n: &str, sp: lin_common::Span) -> bool {
+        n.chars().next().is_some_and(|c| c.is_uppercase())
+            && self.env.lookup(n).is_none()
+            && matches!(
+                resolve_type(&lin_parse::ast::TypeExpr::Named(n.to_string(), sp), &self.env),
+                Ok(t) if !matches!(t, Type::TypeVar(_))
+            )
+    }
+
+    /// A literal (or `null`) element in an irrefutable destructuring array pattern is an error:
+    /// a destructuring binding must always match (mirrors the object-pattern rule).
+    pub(crate) fn reject_refutable_elements(&mut self, elements: &[Pattern]) {
+        for e in elements {
+            let span = match e {
+                Pattern::Literal(x) => Some(x.span()),
+                Pattern::TypeName(_, sp) => Some(*sp),
+                _ => None,
+            };
+            if let Some(span) = span {
+                self.diagnostics.push(Diagnostic::error(
+                    span,
+                    "literal value patterns are only allowed in `match`/`is` patterns; a destructuring binding must always match".to_string(),
+                ));
+            }
         }
     }
 
@@ -538,6 +591,7 @@ impl Checker {
                 Ok(self.env.next_slot() - 1)
             }
             Pattern::Array(elements, rest, span) => {
+                self.reject_refutable_elements(elements);
                 for (i, elem) in elements.iter().enumerate() {
                     let elem_ty = if let Type::Array(ref inner) = ty {
                         *inner.clone()

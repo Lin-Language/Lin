@@ -25,9 +25,12 @@ impl<'ctx> Codegen<'ctx> {
                 return self.builder.call(self.rt.int_to_string, &[i64_val.into()], "tv_itos")
                     .try_as_basic_value().unwrap_basic();
             } else if val.is_float_value() {
-                let f64_ty = self.context.f64_type();
-                let f64_val = self.builder.float_ext(val.into_float_value(), f64_ty, "tv_fext");
-                return self.builder.call(self.rt.float_to_string, &[f64_val.into()], "tv_ftos")
+                let fv = val.into_float_value();
+                if fv.get_type() == self.context.f32_type() {
+                    return self.builder.call(self.rt.float32_to_string, &[fv.into()], "tv_f32tos")
+                        .try_as_basic_value().unwrap_basic();
+                }
+                return self.builder.call(self.rt.float_to_string, &[fv.into()], "tv_ftos")
                     .try_as_basic_value().unwrap_basic();
             }
         }
@@ -68,8 +71,7 @@ impl<'ctx> Codegen<'ctx> {
                     .try_as_basic_value().unwrap_basic()
             }
             Type::Float32 => {
-                let f64_val = self.builder.float_ext(val.into_float_value(), self.context.f64_type(), "fext");
-                self.builder.call(self.rt.float_to_string, &[f64_val.into()], "ftos")
+                self.builder.call(self.rt.float32_to_string, &[val.into()], "f32tos")
                     .try_as_basic_value().unwrap_basic()
             }
             Type::Float64 => {
@@ -326,8 +328,20 @@ impl<'ctx> Codegen<'ctx> {
                         // The IR emits a scope-exit Release for the SumNode (ContainerInsert::Nothing
                         // leaves it owned), so we must NOT release it here — only release the fresh
                         // TaggedVal shell we created (tagged_release below handles both shell + inner).
-                        let elem_is_fresh_box = !Self::is_union_type(&elem_ty) || Self::is_sum_type(&elem_ty);
-                        let elem_tagged = if elem_is_fresh_box {
+                        // A `T | Null` (sealed record) element is a RAW struct pointer-or-null (ADR-095), not
+                        // a TaggedVal*, though `is_union_type` says union: box it (TAG_RECORD / TAG_NULL).
+                        let elem_repr = arg_reprs.get(1);
+                        let nr_fields = Self::nullable_sealed_record_type(&elem_ty).cloned()
+                            .or_else(|| elem_repr.and_then(|r| r.nullable_record_fields().cloned()));
+                        let elem_is_raw_nr = elem.is_pointer_value()
+                            && (elem_repr.map_or(false, |r| r.nullable_record_fields().is_some())
+                                || (nr_fields.is_some()
+                                    && !matches!(elem_repr, Some(lin_ir::repr::Repr::Boxed(_)))));
+                        let elem_is_fresh_box = !Self::is_union_type(&elem_ty) || Self::is_sum_type(&elem_ty) || elem_is_raw_nr;
+                        let elem_tagged = if elem_is_raw_nr {
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            self.box_nullable_record(elem.into_pointer_value(), llvm_fn)
+                        } else if elem_is_fresh_box {
                             self.box_value(elem, &elem_ty)
                         } else { elem };
                         let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
@@ -335,6 +349,14 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.call(push_dyn_fn, &[arr_raw.into(), elem_tagged.into()], "");
                         if elem_is_fresh_box && elem_tagged.is_pointer_value() {
                             self.builder.call(self.rt.tagged_release, &[elem_tagged.into()], "");
+                        }
+                        // `box_nullable_record` retained the struct (+1) and `lin_push_dyn` retained it
+                        // again (+1) before the shell release dropped one; the IR already gave the
+                        // element's +1 to the array (consuming insert), so drop the surplus reference.
+                        if elem_is_raw_nr {
+                            if let Some(f) = &nr_fields {
+                                self.emit_raw_nullable_record_release(elem.into_pointer_value(), f);
+                            }
                         }
                     } else {
                         // arr is a raw tagged LinArray* of known element type (move semantics).
