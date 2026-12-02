@@ -142,7 +142,7 @@ fn run_fn(func: &mut LinFunction) {
                 Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, .. } => {
                     let obj_root = alias_root(*object, &alias_map);
                     let read_key = classify_key(*key, key_ty, &func.temp_types, &str_consts);
-                    if let Some(read_key) = read_key.filter(|_| read_owns_via_retain(&block.instructions, ii, *dst, result_ty)) {
+                    if let Some(read_key) = read_key.filter(|_| !is_fresh_sealed_dynamic_read(obj_ty, key_ty) && read_owns_via_retain(&block.instructions, ii, *dst, result_ty)) {
                         let repr = result_repr(result_ty);
                         let map_key = (obj_root, read_key.clone(), repr);
                         if let Some(avail_read) = avail.get(&map_key) {
@@ -414,6 +414,15 @@ fn classify_key(key: Temp, key_ty: &lin_check::types::Type, temp_types: &HashMap
 /// Classify the result type of an Index/FieldGet into a coarse representation.
 /// Two reads are only CSE candidates when their reprs match, because different reprs
 /// imply different codegen paths (e.g. lin_unbox_ptr vs. lin_tagged_clone).
+/// A sealed record indexed by a NON-LITERAL key: codegen materializes the record, clones the
+/// looked-up slot into a FRESH +1 box (`lin_tagged_clone`) and registers it owned with NO follow-up
+/// `CloneBox`/`Retain` (lower/expr.rs, `obj_ty_is_sealed && is_union_ty(result_type)`), although
+/// `index_result_convention` still says Borrow. Sharing two such reads would double-free.
+fn is_fresh_sealed_dynamic_read(obj_ty: &lin_check::types::Type, key_ty: &lin_check::types::Type) -> bool {
+    use lin_check::types::Type;
+    matches!(obj_ty, Type::Object { sealed: true, .. }) && !matches!(key_ty, Type::StrLit(_))
+}
+
 /// A redundant read is replaced by a bare `Copy` of the first result, relying on the lowerer's
 /// follow-up `CloneBox` / `Retain` of the second read's `dst` to take the second owning reference.
 /// That only holds when such an instruction actually follows the read. A read whose result is a
@@ -430,6 +439,16 @@ fn read_owns_via_retain(
     use lin_check::types::Type;
     if !matches!(result_ty, Type::Union(_) | Type::TypeVar(_)) && !crate::ir::is_concrete_rc_ty(result_ty) {
         return true; // scalar: no RC
+    }
+    // A union of only scalars + Null (e.g. the `Int32 | Null` a `{String: Int32}` read yields) holds
+    // no heap payload: its box is a borrowed interior slot and RC elision removes the follow-up
+    // `CloneBox`, so the `ii + 1` probe below would wrongly refuse to share the read. Sharing is safe
+    // (this is the pre-#166 behaviour for these types; the `Own`-convention gate in `run_fn` still
+    // applies). Perf: restores `cse_field_reads` (22 -> 6 `lin_map_get` calls).
+    if let Type::Union(members) = result_ty {
+        if members.iter().all(|m| m.is_numeric() || matches!(m, Type::Bool | Type::Null)) {
+            return true;
+        }
     }
     matches!(
         instrs.get(ii + 1),

@@ -1,0 +1,22 @@
+// Micro: tail-recursive walk (TCO loop) that builds a fresh nullable record each step and
+// matches on it: tail call + `P | Null` construction/match + RC on the record per iteration.
+// (A self-referential `Node | Null` linked list is deliberately NOT used: `match ... is Node`
+// on a recursive record type does a deep `lin_matches_schema` walk per step, which is O(n^2)
+// and overflows the stack — see the 2026-12-02 audit in docs/PERFORMANCE.md.)
+import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "x": Int64, "y": Int64 }
+val mk = (i: Int64): P | Null =>
+  if i % 5 == 0 then
+    null
+  else
+    { "x": i, "y": i * 2 }
+val walk = (i: Int64, n: Int64, acc: Int64): Int64 =>
+  if i >= n then
+    acc
+  else
+    val p = mk(i)
+    match p
+      is P => walk(i + 1, n, acc + p["x"] + p["y"])
+      else => walk(i + 1, n, acc + 1)
+print(toString(walk(0, 30000000, 0)))
