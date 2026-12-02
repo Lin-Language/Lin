@@ -25178,6 +25178,25 @@ m.entries(([k, v]) => print("${k}=${v}"))
 }
 
 #[test]
+fn test_uint64_map_inlined_entries_key_is_unsigned() {
+    // Annotated `{ UInt64: V }` receiver + an inlinable capturing lambda: this takes the
+    // `lower_entries_inline` slot-walk (`lin_map_raw_key_at`). Verified to FAIL when the
+    // TAG_UINT64 boxing in `lin_map_raw_key_at` is reverted.
+    let output = run(r#"import { print } from "std/io"
+import { entries } from "std/object"
+val w: UInt64 = 18446744073709551615
+val m: { UInt64: Int32 } = { [w]: 1 }
+var total = 0
+m.entries(([k, v]) =>
+  total = total + v
+  print("${k}=${v}")
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["18446744073709551615=1", "1"]);
+}
+
+#[test]
 fn test_anonymous_record_spread_is_open() {
     // An anonymous (unsealed) record type may carry extra runtime fields via width subtyping,
     // and a spread copies them verbatim: it fits only `{ String: AnyVal }` (annotated) / makes V
@@ -27257,4 +27276,27 @@ fn missing_c_compiler_gives_actionable_error() {
     assert!(!out.status.success());
     assert!(msg.contains("no C compiler was found"), "got:\n{msg}");
     assert!(!msg.contains("os error"), "got:\n{msg}");
+}
+
+#[test]
+fn test_map_spread_deeply_nested_sources_check_quickly() {
+    // Deeply nested `if` spread sources under an annotated map type (issue #33): the checker must
+    // not re-check each level speculatively (the cost used to compound with nesting depth).
+    let mut inner = "base".to_string();
+    for i in 0..8 {
+        inner = format!("if c then {{ ...({inner}), [k]: {i} }} else base");
+    }
+    let src = format!(
+        "import {{ print }} from \"std/io\"\n\
+         val base: {{ String: Int32 }} = {{ \"z\": 9 }}\n\
+         val k = \"k\"\n\
+         val c = true\n\
+         val m: {{ String: Int32 }} = {{ ...({inner}) }}\n\
+         print(m[\"k\"])\n\
+         print(m[\"z\"])\n"
+    );
+    let start = std::time::Instant::now();
+    let output = run(&src);
+    assert_eq!(output, vec!["7", "9"]);
+    assert!(start.elapsed().as_secs() < 60, "nested spread check too slow: {:?}", start.elapsed());
 }
