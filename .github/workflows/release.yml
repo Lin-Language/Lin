@@ -7,6 +7,12 @@ on:
 permissions:
   contents: write
 
+# Only the newest master commit's rolling `latest` prerelease matters.
+# (release-stable.yml deliberately keeps cancel-in-progress: false.)
+concurrency:
+  group: release-latest-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # Compute the rolling-`latest` VSIX version stamp. Shell can't run inside a
   # reusable workflow's `with:` block, so derive the stamp here and pass it on.
