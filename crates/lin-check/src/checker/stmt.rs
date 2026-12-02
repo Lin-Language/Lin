@@ -182,7 +182,13 @@ impl Checker {
                     (Expr::Function { .. }, Some(Type::Function { params: ep, ret: er, .. }), Some(ann))
                         if super::fn_annotation_is_opaque(ann, ep, er)
                 ) && binding_name.is_some();
-                let ty = if opaque_fn_literal && matches!(typed_value, TypedExpr::Function { .. }) {
+                // Only when the literal's type is fully determined (every param annotated and
+                // solved): a literal with unannotated params keeps the opaque `Function` binding,
+                // as before, so `val id: Function = (x) => x` stays callable at any type.
+                let ty = if opaque_fn_literal
+                    && matches!(typed_value, TypedExpr::Function { .. })
+                    && !typed_value.ty().contains_type_var()
+                {
                     typed_value.ty()
                 } else {
                     expected.unwrap_or_else(|| typed_value.ty())

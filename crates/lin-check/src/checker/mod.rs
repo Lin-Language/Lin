@@ -784,12 +784,12 @@ impl Checker {
     }
 }
 
-/// True when a `val` annotation denotes the opaque `Function` type (the bare name or an alias of
-/// it): a single wildcard parameter and wildcard return, as built by `resolve.rs`. A written-out
-/// function type (`(AnyVal) => AnyVal`, `() => AnyVal`) is NEVER opaque — it has a definite
-/// arity and calling convention.
+/// True when a `val` annotation denotes the opaque `Function` type. Decided from SYNTAX, not the
+/// resolved shape: only the bare name `Function`. A written function type — and an alias of one,
+/// even `type Handler = (AnyVal) => AnyVal`, which resolves to the same shape — has a definite
+/// arity and calling convention and is checked against like any other signature.
 pub(crate) fn fn_annotation_is_opaque(ann: &lin_parse::ast::TypeExpr, params: &[Type], ret: &Type) -> bool {
-    !matches!(ann, lin_parse::ast::TypeExpr::Function(..))
+    matches!(ann, lin_parse::ast::TypeExpr::Named(n, _) if n == "Function")
         && params.len() == 1
         && matches!(params[0], Type::TypeVar(n) if n == u32::MAX)
         && matches!(ret, Type::TypeVar(n) if *n == u32::MAX)

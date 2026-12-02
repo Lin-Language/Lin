@@ -439,6 +439,19 @@ impl Checker {
                 if let Some(p) = sig_param {
                     if &lit_ty != p {
                         let pspan = match &param.pattern { Pattern::Ident(_, s) => *s, _ => span };
+                        // Nothing adapts one function value to another signature, so a
+                        // function-typed boundary param must match the annotation exactly.
+                        let mentions_fn = |t: &Type| format!("{:?}", t).contains("Function {");
+                        let semantically_equal = self.types_compatible(p, &lit_ty) && self.types_compatible(&lit_ty, p);
+                        if (mentions_fn(p) || mentions_fn(&lit_ty)) && !semantically_equal {
+                            return Err(Diagnostic::error(
+                                pspan,
+                                format!(
+                                    "parameter type {} must equal the annotated parameter type {} (function-typed parameters are not adapted)",
+                                    lit_ty, p
+                                ),
+                            ));
+                        }
                         if !self.types_compatible(p, &lit_ty) {
                             return Err(Diagnostic::error(
                                 pspan,

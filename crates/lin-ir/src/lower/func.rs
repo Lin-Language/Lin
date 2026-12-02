@@ -564,7 +564,8 @@ pub(crate) fn lower_function_expr_with_id(
             || scalar_numeric_repr_differs(&body_ty, &effective_ret)
             // ADR-094: a literal bound to a function-type annotation returns the ANNOTATED width
             // (e.g. a `(UInt8): UInt8` literal under `(UInt8) => Int32`): zext/sext at return.
-            || int_width_repr_differs(&body_ty, &effective_ret)
+            || (int_width_repr_differs(&body_ty, &effective_ret)
+                && body_ty.bit_width() < effective_ret.bit_width())
             || flat_scalar_array_repr_differs(&body_ty, &effective_ret)
             || anon_object_slot_repr_differs(&body_ty, &effective_ret))
     {

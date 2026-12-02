@@ -27756,6 +27756,8 @@ fn test_val_fn_annotation_incompatible_literals_are_clean_errors() {
         assert!(!err.contains("panicked"), "crash instead of a clean error for:\n{}\n{}", src, err);
         assert!(!err.contains("codegen error"), "codegen error instead of a type error for:\n{}\n{}", src, err);
         assert!(!err.is_empty(), "expected a type error for:\n{}", src);
+    }
+}
 
 #[test]
 fn test_anyval_map_not_assignable_to_concrete_map() {
@@ -27836,4 +27838,63 @@ fn test_anyval_in_union_alias_fixed_and_record_not_assignable_to_concrete() {
         let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{src}print(1)\n"));
         assert!(err.contains("Expected type"), "expected rejection for:\n{src}\ngot: {err}");
     }
+}
+
+#[test]
+fn test_val_fn_annotation_function_alias_keeps_unannotated_literal_generic() {
+    // `val id: Function = (x) => x` must stay callable at several types (as before ADR-094).
+    let out = run(r#"import { print } from "std/io"
+val id: Function = (x) => x
+print(id(1))
+print(id("a"))
+"#);
+    assert_eq!(out, vec!["1", "a"]);
+}
+
+#[test]
+fn test_val_fn_annotation_alias_of_anyval_fn_type_is_not_opaque() {
+    // `type Handler = (AnyVal) => AnyVal` resolves to the same shape as `Function` but is a
+    // written signature: the literal is checked against it, not treated as opaque.
+    let out = run(r#"import { print } from "std/io"
+type Handler = (AnyVal) => AnyVal
+val h: Handler = (x: Int32): Int32 => x + 1
+val g: Handler = (x) => x
+print(h(1))
+print(g("s"))
+"#);
+    assert_eq!(out, vec!["2", "s"]);
+}
+
+#[test]
+fn test_val_fn_annotation_function_typed_param_must_match_exactly() {
+    for src in [
+        "val apply: ((Int32) => Int32) => Int64 = (g: (Int64) => Int64) => g(5)\n",
+        "val apply: ((Int32) => Int32) => Int64 = (g: (Int32) => Int64) => g(5)\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{}print(1)\n", src));
+        assert!(err.contains("function-typed parameters"), "got:\n{}", err);
+    }
+    let out = run(r#"import { print } from "std/io"
+val apply: ((Int32) => Int32) => Int32 = (g: (Int32) => Int32) => g(5)
+val inc: (Int32) => Int32 = (x) => x + 1
+print(apply(inc))
+"#);
+    assert_eq!(out, vec!["6"]);
+}
+
+#[test]
+fn test_unannotated_fn_widening_int_return_is_coerced() {
+    let out = run(r#"import { print } from "std/io"
+val f = (x: Int8): Int32 => x
+val h = (x: UInt8): Int16 => x
+print(f(3))
+print(h(200))
+"#);
+    assert_eq!(out, vec!["3", "200"]);
+}
+
+#[test]
+fn test_example_annotated_fn_vals() {
+    let out = run(&fs::read_to_string(workspace_root().join("examples/annotated-fn-vals/main.lin")).unwrap());
+    assert_eq!(out, vec!["4", "4", "200", "7", "1000000", "1", "a"]);
 }
