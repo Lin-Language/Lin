@@ -443,6 +443,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32,
                     TAG_INT64 | TAG_UINT64 => payload as i64 as i32,
                     TAG_FLOAT64 => f64::from_bits(payload) as i32,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i32,
                     _ => 0,
                 };
                 *(dst as *mut i32) = v;
@@ -453,6 +454,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as i16,
                     TAG_INT64 | TAG_UINT64 => payload as i64 as i16,
                     TAG_FLOAT64 => f64::from_bits(payload) as i16,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i16,
                     _ => 0,
                 };
                 *(dst as *mut i16) = v;
@@ -462,6 +464,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as i8,
                     TAG_INT64 | TAG_UINT64 => payload as i64 as i8,
                     TAG_FLOAT64 => f64::from_bits(payload) as i8,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i8,
                     _ => 0,
                 };
                 *(dst as *mut i8) = v;
@@ -471,6 +474,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as i64,
                     TAG_INT64 | TAG_UINT64 => payload as i64,
                     TAG_FLOAT64 => f64::from_bits(payload) as i64,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as i64,
                     _ => 0,
                 };
                 *(dst as *mut i64) = v;
@@ -481,6 +485,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as u32,
                     TAG_INT64 | TAG_UINT64 => payload as u32,
                     TAG_FLOAT64 => f64::from_bits(payload) as u32,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as u32,
                     _ => 0,
                 };
                 *(dst as *mut u32) = v;
@@ -490,6 +495,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as u16,
                     TAG_INT64 | TAG_UINT64 => payload as u16,
                     TAG_FLOAT64 => f64::from_bits(payload) as u16,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as u16,
                     _ => 0,
                 };
                 *(dst as *mut u16) = v;
@@ -499,6 +505,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as u8,
                     TAG_INT64 | TAG_UINT64 => payload as u8,
                     TAG_FLOAT64 => f64::from_bits(payload) as u8,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as u8,
                     _ => 0,
                 };
                 *dst = v;
@@ -508,6 +515,7 @@ unsafe fn pack_named_payload_impl(
                     TAG_INT32 => payload as i32 as i64 as u64,
                     TAG_INT64 | TAG_UINT64 => payload,
                     TAG_FLOAT64 => f64::from_bits(payload) as u64,
+                    TAG_FLOAT32 => f32::from_bits(payload as u32) as u64,
                     _ => 0,
                 };
                 *(dst as *mut u64) = v;

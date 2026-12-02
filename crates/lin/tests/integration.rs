@@ -29488,3 +29488,44 @@ print(ja[0] * 3.0)
         ]
     );
 }
+
+#[test]
+fn test_float32_value_key_width_independent_and_fused_map() {
+    // PR #134 review: `unique` keys (lin_value_key) must not depend on float width (a boxed
+    // Float32 0.5 equals the Float64 0.5), and the get-set-fused string-map counter must work on a
+    // `{ String: Float32 }` map.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { substring } from "std/string"
+import { while } from "std/iter"
+import { unique } from "std/array"
+val x: Float32 = 0.5
+val y: Float64 = 0.5
+val arr: AnyVal[] = [x, y, 0.25]
+print(unique(arr))
+val fa: Float32[] = [0.5, 0.5, 0.25]
+print(unique(fa))
+val one: Float32 = 1.0
+val seq = "ACGTACGTACGT"
+var counts: { String: Float32 } = {}
+var i = 0
+while(() =>
+  if i >= 8 then
+    false
+  else
+    val key = substring(seq, i, i + 4)
+    val cur = counts[key]
+    counts[key] = if cur == null then one else cur + one
+    i = i + 1
+    true
+)
+print(counts)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "[0.5, 0.25]",
+            "[0.5, 0.25]",
+            r#"{"ACGT": 2.0, "CGTA": 2.0, "GTAC": 2.0, "TACG": 2.0}"#,
+        ]
+    );
+}

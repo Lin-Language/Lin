@@ -1284,7 +1284,8 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
         TAG_INT32 => format!("i:{}", payload as i32),
         TAG_INT64 => format!("I:{}", payload as i64),
         TAG_UINT64 => format!("U:{}", payload),
-        TAG_FLOAT32 => format!("f:{}", f32::from_bits(payload as u32)),
+        // Width-independent: an exact Float32 widens losslessly, so equal values share a key.
+        TAG_FLOAT32 => format!("F:{}", f32::from_bits(payload as u32) as f64),
         TAG_FLOAT64 => format!("F:{}", f64::from_bits(payload)),
         TAG_STR => {
             let s = payload as *const LinString;
@@ -1308,7 +1309,7 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
                     }
                     TAG_INT32 => format!("i:{}", *((*arr).data as *const i32).add(i)),
                     TAG_INT64 => format!("I:{}", *((*arr).data as *const i64).add(i)),
-                    TAG_FLOAT32 => format!("f:{}", *((*arr).data as *const f32).add(i)),
+                    TAG_FLOAT32 => format!("F:{}", *((*arr).data as *const f32).add(i) as f64),
                     TAG_FLOAT64 => format!("F:{}", *((*arr).data as *const f64).add(i)),
                     TAG_BOOL => format!("b:{}", if *((*arr).data as *const u8).add(i) != 0 { "true" } else { "false" }),
                     TAG_UINT8 => format!("i:{}", *((*arr).data as *const u8).add(i)),
