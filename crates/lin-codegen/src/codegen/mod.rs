@@ -2169,7 +2169,7 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, result);
                         }
                         Instruction::MakeObject { dst, fields, spreads, computed_fields, order, ty, stack } => {
-                            // Entries in SOURCE order (ADR-089): a later entry — explicit, computed or
+                            // Entries in SOURCE order (ADR-090): a later entry — explicit, computed or
                             // spread — overrides an earlier one. A synthesized literal with no recorded
                             // order uses the legacy spreads → fields → computed order.
                             let entry_order: Vec<lin_check::typed_ir::ObjEntry> = if order.is_empty() {
@@ -2376,7 +2376,7 @@ impl<'ctx> Codegen<'ctx> {
                                 std::collections::HashMap::new()
                             };
 
-                            // Fields and spreads in SOURCE order (ADR-089): a later spread overrides
+                            // Fields and spreads in SOURCE order (ADR-090): a later spread overrides
                             // an earlier explicit field and vice versa (spec §3.3).
                             for entry in &entry_order {
                                 let idx = match *entry {

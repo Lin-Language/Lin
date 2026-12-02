@@ -16,3 +16,11 @@ lin-runtime = { path = "../lin-runtime" }
 inkwell = { version = "0.9", features = ["llvm22-1"] }
 bincode = { workspace = true }
 sha2 = { workspace = true }
+
+[features]
+# Link LLD's ELF driver into lin so the bundled Linux toolchain (ADR-089) needs no external linker.
+# Requires LLVM 22's static lld libraries + headers (apt.llvm.org `liblld-22-dev`).
+embedded-lld = []
+
+[build-dependencies]
+cc = "1"

@@ -100,7 +100,7 @@ TypedExpr::IntLit(i64, Type, Span)
          | Function { params, body, ret_type, captures, span }
          | MakeObject { fields, spreads, computed_fields, order, ty, span }
                                                          -- computed_fields: `[k]: v` entries (maps only);
-                                                         -- order: entries in source order (ADR-089)
+                                                         -- order: entries in source order (ADR-090)
          | MakeArray { elements, ty, span }
          | Index { object, key, result_type, span }
          | IndexSet { object, key, value, span }          -- arr[i] = v / obj[k] = v
@@ -483,7 +483,12 @@ lin_rc_release(ptr: *u32, size: usize, align: usize) -> void
 
 ## Stage 7 — Linking
 
-After codegen emits a `.o` object file, `lin-compile` invokes `cc` to link it with `liblin_runtime.a` into a standalone native binary. The runtime library is found by searching the standard cargo target directories (`target/debug/`, `target/release/`, etc.).
+After codegen emits a `.o` object file, `lin-compile` links it with the runtime into a standalone native binary, via one of two paths (ADR-089, `crates/lin-compile/src/toolchain.rs`):
+
+- **Bundled toolchain (Linux)** — when a `toolchain/` directory sits next to the `lin` executable (or `LIN_TOOLCHAIN_DIR` names one) and `lin` was built with the `embedded-lld` feature, LLD's ELF driver — linked into `lin` itself, from the same LLVM 22 used for codegen — runs as `lin __lin-lld …` and links the object with the toolchain's musl `liblin_runtime.a`, musl `libc.a`, `libunwind.a` and crt objects into a fully static executable. No system C compiler or linker is involved. The toolchain's `STAMP` must equal `lin __toolchain-stamp` (Lin version + runtime source hash) or it is not used. Release builds ship this toolchain; `scripts/build-toolchain.sh` assembles it.
+- **System `cc`** — otherwise (always on macOS; on Linux for `import foreign` programs, coverage/PGO builds, an explicit `LIN_RUNTIME_LIB`, or `LIN_LINKER=system`), `lin-compile` invokes `cc` to link with the host `liblin_runtime.a`, found next to the executable or by searching the standard cargo target directories (`target/debug/`, `target/release/`, etc.).
+
+`LIN_LINKER=bundled|system|auto` (default `auto`) overrides the choice.
 
 The `.o` file is deleted after a successful link. `LIN_EMIT_IR=1` writes the `.ll` LLVM IR file alongside the binary before linking.
 

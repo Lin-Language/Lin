@@ -15,12 +15,13 @@ streaming API (`rows`/`recordRows`) is a quote-aware row assembler over a byte s
 #### `CsvOptions`
 
 ```lin
-type CsvOptions = { "delimiter": String | Null, "trim": Boolean | Null }
+type CsvOptions = { "delimiter": String | Null, "trim": Boolean | Null, "columns": String[] | Null }
 ```
 
-Parser/serialiser options; both keys optional (an omitted key reads as `Null`, taking the
+Parser/serialiser options; all keys optional (an omitted key reads as `Null`, taking the
 default). `delimiter` must be a single ASCII byte that is not `"`/CR/LF; `trim` strips ASCII
-space/tab from unquoted fields.
+space/tab from unquoted fields. `columns`, when present, limits `recordRows` to only the
+named columns (others are never allocated).
 
 ### eager parse
 
@@ -67,12 +68,12 @@ omit trailing keys, extra fields are dropped).
 #### `stringify`
 
 ```lin
-val stringify = (rows: String[][], opts: CsvOptions = {  }): String
+val stringify = (csvRows: String[][], opts: CsvOptions = {  }): String
 ```
 
 Serialize positional rows to a CSV document. A field is quoted only when it contains the
 delimiter, a `"`, a CR, or an LF (embedded `"` is doubled); rows are LF-terminated.
-- **`rows`** — the rows to render (each a list of String fields).
+- **`csvRows`** — the rows to render (each a list of String fields).
 - **`opts`** — accepts `{ delimiter }`; the delimiter defaults to `,`.
 - **Returns** the CSV text, or "" for no rows.
 
@@ -107,12 +108,14 @@ quoted field may span newlines without splitting the row. Memory is bounded; a m
 #### `recordRows`
 
 ```lin
-val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {  }): Stream
+val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {  }): Stream<{ String: String }>
 ```
 
 Lazily parse a byte stream into a stream of keyed records, using the first row as the header.
 Each subsequent row becomes a record keyed by the header columns. The header is consumed on the
 first pull and held for the life of the pipeline.
 - **`src`** — the source byte stream.
-- **`opts`** — accepts `{ delimiter, trim }`; the delimiter defaults to ",".
+- **`opts`** — accepts `{ delimiter, trim, columns }`; the delimiter defaults to ",". When
+             `columns` is provided, only those header columns are materialized per row (others
+             are never allocated), which reduces memory for files with many unused columns.
 - **Returns** a `Stream` yielding `{ String: String }` records.

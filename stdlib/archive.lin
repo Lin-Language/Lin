@@ -24,10 +24,12 @@
 // (`.toArray()`, `.collect()`) expires every body behind it; the headers survive expiry.
 //
 // Anti-pattern:
+//
 //   val allEntries = s.entries().toArray()  // all bodies are expired at this point
 //   allEntries[0].body().readText()         // ERROR: entry expired
 //
 // Pattern — process bodies inline:
+//
 //   s.entries().for(e =>
 //     val text = e.body().readText()   // drain body while this entry is current
 //   )

@@ -1,0 +1,69 @@
+Third-party components in Lin's bundled link toolchain
+======================================================
+
+This directory (`toolchain/`) is shipped with Lin on Linux so that `lin build` can link programs
+without a system C compiler. The linker itself (LLD, from LLVM, Apache License 2.0 with LLVM
+Exceptions) is built into the `lin` executable. This directory is assembled from the Rust
+project's distribution by `scripts/build-toolchain.sh` and contains:
+
+sysroot/crt1.o, crti.o, crtn.o, libc.a
+    musl libc (https://musl.libc.org/), as built by the Rust project for its
+    `*-unknown-linux-musl` targets.
+    License: MIT (see below).
+
+sysroot/crtbegin.o, crtend.o, libunwind.a
+    LLVM compiler-rt crt objects and LLVM libunwind, as built by the Rust project.
+    License: Apache License 2.0 with LLVM Exceptions.
+
+sysroot/liblin_runtime.a
+    The Lin runtime, built for musl. It statically contains the Rust standard library
+    (MIT OR Apache-2.0) and the Lin runtime's crate dependencies under their own licences.
+
+The Rust project's licence files (COPYRIGHT, LICENSE-APACHE, LICENSE-MIT and, where shipped,
+per-component licence texts) are copied alongside this notice as `rust-*`. The full text of the
+Apache License 2.0 is in `rust-LICENSE-APACHE`.
+
+Programs linked with this toolchain embed parts of musl libc (MIT), libunwind and compiler-rt
+(Apache-2.0 WITH LLVM-exception, whose exception waives the attribution requirement for object
+code produced by compiling/linking), and the Rust standard library (MIT OR Apache-2.0).
+
+
+---- LLVM Exceptions to the Apache 2.0 License ----
+
+As an exception, if, as a result of your compiling your source code, portions
+of this Software are embedded into an Object form of such source code, you
+may redistribute such embedded portions in such Object form without complying
+with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
+
+In addition, if you combine or link compiled forms of this Software with
+software that is licensed under the GPLv2 ("Combined Software") and if a
+court of competent jurisdiction determines that the patent provision (Section
+3), the indemnity provision (Section 9) or other Section of the License
+conflicts with the conditions of the GPLv2, you may retroactively and
+prospectively choose to deem waived or otherwise exclude such Section(s) of
+the License, but only in their entirety and only with respect to the Combined
+Software.
+
+
+---- musl libc ----
+
+Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

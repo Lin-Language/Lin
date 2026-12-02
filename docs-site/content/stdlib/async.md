@@ -25,7 +25,7 @@ lock-free read-only state any thread can share without copying.
 #### `async`
 
 ```lin
-val async = (f: AnyVal): AnyVal
+val async = <T>(f: () => T): Promise<T>
 ```
 
 `async` runs thunk `f` concurrently and returns an opaque `Promise<T>` handle; resolve it with
@@ -40,7 +40,7 @@ match await(p) is Error => print("failed") else => print("${await(p)}")
 #### `await`
 
 ```lin
-val await = <T>(p: T): T | Error
+val await = <T>(p: Promise<T>): T | Error
 ```
 
 Resolve a promise to its value.
@@ -55,8 +55,13 @@ Resolve a promise to its value.
 val parallel = (tasks: AnyVal): AnyVal[]
 ```
 
-Run a list of thunks concurrently and collect their results in order.
-- **`tasks`** — an array of zero-argument thunks (`(() => T)[]`, passed as `AnyVal`).
+Run a list of thunks (or already-spawned promises) concurrently and collect their results in order.
+- **`tasks`** — an array of zero-argument thunks (`(() => T)[]`) or already-spawned `Promise<T>` values
+              (or a mix: the runtime dispatches on each element's tag at runtime). Typed `AnyVal`
+              because the element type is a genuinely heterogeneous thunk-or-promise union the
+              type system can't express, and each element may yield a different result type. The
+              argument is an Array (not a bare Function), so it is unaffected by the Function→AnyVal
+              rejection rule; this is the documented dynamic-escape case, not a smuggled function.
 - **Returns** a `AnyVal[]` of the results, one per task, in input order.
 
 **Example:**
@@ -68,7 +73,7 @@ val [a, b, c] = parallel([() => fetchUsers(), () => fetchPosts(), () => fetchCom
 #### `race`
 
 ```lin
-val race = (promises: AnyVal): AnyVal
+val race = <T>(promises: Promise<T>[]): Promise<T>
 ```
 
 Return a promise that resolves to the first of `promises` to settle.
@@ -84,7 +89,7 @@ val fastest = await(race([async(() => fetchFrom("a")), async(() => fetchFrom("b"
 #### `timeout`
 
 ```lin
-val timeout = (p: AnyVal, ms: Int32): AnyVal
+val timeout = <T>(p: Promise<T>, ms: Int32): Promise<T>
 ```
 
 Return a promise that fails with a timeout `Error` if `p` does not settle within `ms`.
@@ -101,7 +106,7 @@ match await(timeout(longOp, 5000)) is Null => print("timed out") is Error => pri
 #### `retry`
 
 ```lin
-val retry = (f: AnyVal, times: Int32): AnyVal
+val retry = <T>(f: () => T, times: Int32): Promise<T>
 ```
 
 Retry a faulting thunk up to `times` attempts.
@@ -128,7 +133,7 @@ Create a fixed-size pool of worker threads.
 #### `poolAsync`
 
 ```lin
-val poolAsync = (pool: AnyVal, f: AnyVal): AnyVal
+val poolAsync = <T>(pool: AnyVal, f: () => T): Promise<T>
 ```
 
 Submit thunk `f` to a thread pool for execution. A pool bounds concurrency: at most `n` thunks
@@ -153,12 +158,12 @@ val result = await(pool.poolAsync(() => heavyWork()))
 #### `worker`
 
 ```lin
-val worker = (handler: AnyVal, onClose: AnyVal): AnyVal
+val worker = (handler: (AnyVal) => AnyVal, onClose: () => Null): AnyVal
 ```
 
 Spawn a long-lived worker thread that owns thread-confined state.
-- **`handler`** — the per-message handler run on the worker thread.
-- **`onClose`** — a cleanup callback run when the worker shuts down.
+- **`handler`** — the per-message handler run on the worker thread; receives a message and returns a reply.
+- **`onClose`** — a zero-argument cleanup callback run when the worker shuts down.
 - **Returns** an opaque worker handle for `request`/`message`/`close`. Workers may close over `var`
   bindings; being single-threaded, they have no races.
 
@@ -219,45 +224,46 @@ Shut a worker down (drain in-flight work, run its `onClose`, join the thread).
 #### `shared`
 
 ```lin
-val shared = (v: AnyVal): Shared
+val shared = <T>(v: T): Shared<T>
 ```
 
 Box a value into opt-in shared mutable state.
 - **`v`** — the value to share; a private copy is boxed.
-- **Returns** a `Shared` handle. Only the accessors below operate on it; any other operation (push,
-  indexing, and so on) on a `Shared` value is a compile-time type error. A `Shared` box does not
-  auto-unwrap to its inner value — read it with `get` or `withLock`.
+- **Returns** a `Shared<T>` handle that remembers its payload type `T`. Only the accessors below
+  operate on it; any other operation (push, indexing, and so on) on a `Shared` value is a
+  compile-time type error. A `Shared` box does not auto-unwrap to its inner value — read it
+  with `get` or `withLock`.
 
 #### `get`
 
 ```lin
-val get = (s: Shared): AnyVal
+val get = <T>(s: Shared<T>): T
 ```
 
 Snapshot the current value out of a `Shared` cell under the lock.
-- **`s`** — the `Shared` handle.
-- **Returns** a copy of the shared value.
+- **`s`** — the `Shared<T>` handle.
+- **Returns** a copy of the shared value, typed as `T`.
 
 #### `set`
 
 ```lin
-val set = (s: Shared, v: AnyVal): Null
+val set = <T>(s: Shared<T>, v: T): Null
 ```
 
 Copy a new value into a `Shared` cell under the write lock.
-- **`s`** — the `Shared` handle.
-- **`v`** — the new value to store.
+- **`s`** — the `Shared<T>` handle.
+- **`v`** — the new value to store; must match the payload type `T`.
 
 #### `withLock`
 
 ```lin
-val withLock = (s: Shared, f: Function): AnyVal
+val withLock = <T, R>(s: Shared<T>, f: (T) => R): R
 ```
 
 Mutate a `Shared` cell in place under the write lock.
-- **`s`** — the `Shared` handle.
-- **`f`** — a function that mutates the held value while the lock is held.
-- **Returns** whatever `f` returned.
+- **`s`** — the `Shared<T>` handle.
+- **`f`** — a function that receives the held value `T` while the lock is held and returns `R`.
+- **Returns** whatever `f` returned (`R`).
 
 **Example:**
 
@@ -280,7 +286,7 @@ val current = get(counter)     // snapshot copy; set(counter, 100) replaces it
 #### `frozen`
 
 ```lin
-val frozen = (v: AnyVal): AnyVal
+val frozen = <T>(v: T): T
 ```
 
 Deep-freeze a transferable graph into opt-in shared read-only state.

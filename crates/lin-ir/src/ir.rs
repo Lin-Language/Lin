@@ -429,7 +429,7 @@ pub enum Instruction {
         spreads: Vec<Temp>,
         /// Runtime-computed key–value pairs; only present when `ty` is a `Type::Map`.
         computed_fields: Vec<(Temp, Temp)>,
-        /// Source order of all entries (ADR-089); codegen inserts in this order so later entries
+        /// Source order of all entries (ADR-090); codegen inserts in this order so later entries
         /// override earlier ones. Empty ⇒ `default_obj_entry_order` (spreads, fields, computed).
         order: Vec<lin_check::typed_ir::ObjEntry>,
         ty: Type,

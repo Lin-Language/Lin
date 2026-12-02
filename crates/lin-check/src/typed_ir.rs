@@ -135,7 +135,7 @@ pub struct ForeignSlot {
     pub valid: bool,
 }
 
-/// One entry of an object literal, in SOURCE order (ADR-089). Indexes into the corresponding
+/// One entry of an object literal, in SOURCE order (ADR-090). Indexes into the corresponding
 /// `MakeObject` vector: `Field(i)` → `fields[i]`, `Spread(i)` → `spreads[i]`, `Computed(i)` →
 /// `computed_fields[i]`. Entries are evaluated and inserted in this order so a later entry
 /// (explicit, computed, or spread) overrides an earlier one (spec §3.3).
@@ -146,7 +146,7 @@ pub enum ObjEntry {
     Computed(usize),
 }
 
-/// The legacy (pre-ADR-089) entry order — spreads, then static fields, then computed fields —
+/// The legacy (pre-ADR-090) entry order — spreads, then static fields, then computed fields —
 /// used when a `MakeObject` carries no explicit `order` (synthesized literals).
 pub fn default_obj_entry_order(n_fields: usize, n_spreads: usize, n_computed: usize) -> Vec<ObjEntry> {
     (0..n_spreads).map(ObjEntry::Spread)
@@ -261,7 +261,7 @@ pub enum TypedExpr {
         /// infers to a `Type::Map`; static-key fields still go into `fields`.
         #[serde(default)]
         computed_fields: Vec<(TypedExpr, TypedExpr)>,
-        /// Source order of all entries (ADR-089). Empty ⇒ `default_obj_entry_order`.
+        /// Source order of all entries (ADR-090). Empty ⇒ `default_obj_entry_order`.
         #[serde(default)]
         order: Vec<ObjEntry>,
         ty: Type,
