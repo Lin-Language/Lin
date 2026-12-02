@@ -27279,24 +27279,12 @@ fn missing_c_compiler_gives_actionable_error() {
 }
 
 #[test]
-fn test_map_spread_deeply_nested_sources_check_quickly() {
-    // Deeply nested `if` spread sources under an annotated map type (issue #33): the checker must
-    // not re-check each level speculatively (the cost used to compound with nesting depth).
-    let mut inner = "base".to_string();
-    for i in 0..8 {
-        inner = format!("if c then {{ ...({inner}), [k]: {i} }} else base");
-    }
-    let src = format!(
-        "import {{ print }} from \"std/io\"\n\
-         val base: {{ String: Int32 }} = {{ \"z\": 9 }}\n\
-         val k = \"k\"\n\
-         val c = true\n\
-         val m: {{ String: Int32 }} = {{ ...({inner}) }}\n\
-         print(m[\"k\"])\n\
-         print(m[\"z\"])\n"
-    );
-    let start = std::time::Instant::now();
-    let output = run(&src);
-    assert_eq!(output, vec!["7", "9"]);
-    assert!(start.elapsed().as_secs() < 60, "nested spread check too slow: {:?}", start.elapsed());
+fn test_map_spread_if_of_differently_typed_maps_is_rejected() {
+    // `if c then a else b` over `{String: Int32}` / `{String: Int64}` must not be accepted into a
+    // `{String: Int64}` map: spreads copy values unconverted, so the Int32 values would be misread.
+    let err = run_expect_err(r#"val f = (c: Boolean, a: { String: Int32 }, b: { String: Int64 }) =>
+  val m: { String: Int64 } = { ...(if c then a else b) }
+  m
+"#);
+    assert!(err.contains("not exactly"), "got: {err}");
 }

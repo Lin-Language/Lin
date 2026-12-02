@@ -3479,22 +3479,14 @@ impl Checker {
         if matches!(expr, Expr::Object(..)) {
             return self.check_expr(expr, &map_ty);
         }
-        // Only speculate when the expected type can actually change the result (object literals to
-        // direct, or a call/other form whose type may depend on context). A plain variable /
-        // `null` — alone or as the leaves of `if`/`match`/block — is just inferred, which avoids a
-        // wasted check + restore + re-infer pass (and its compounding when sources nest).
-        let typed = if spread_source_needs_expected(expr) {
-            let nullable = Type::flatten_union(vec![map_ty.clone(), Type::Null]);
-            let snap = self.checker_state_snapshot();
-            match self.check_expr(expr, &nullable) {
-                Ok(t) => t,
-                Err(_) => {
-                    self.restore_checker_state(snap);
-                    self.infer_expr(expr)?
-                }
+        let nullable = Type::flatten_union(vec![map_ty.clone(), Type::Null]);
+        let snap = self.checker_state_snapshot();
+        let typed = match self.check_expr(expr, &nullable) {
+            Ok(t) => t,
+            Err(_) => {
+                self.restore_checker_state(snap);
+                self.infer_expr(expr)?
             }
-        } else {
-            self.infer_expr(expr)?
         };
         let ty = spread_source_ty(&typed);
         let exact = is_exact_record_source(&typed);
@@ -3636,23 +3628,6 @@ impl Checker {
             _ => { keys.push((Type::Str, span, true)); vals.push(Type::TypeVar(u32::MAX)); }
         }
         Ok(())
-    }
-}
-
-/// True when checking a spread source against the expected map type can differ from plain
-/// inference: it contains an object literal (to be directed at `{ K: V }`), or is a form
-/// (a call, operator, ...) we conservatively leave to the speculative check. Plain
-/// identifiers / `null` — and `if`/`match`/block forms made only of them — are
-/// context-independent.
-fn spread_source_needs_expected(e: &Expr) -> bool {
-    match e {
-        Expr::Ident(..) | Expr::NullLit(..) => false,
-        Expr::If { then_branch, else_branch, .. } => {
-            spread_source_needs_expected(then_branch) || spread_source_needs_expected(else_branch)
-        }
-        Expr::Match { arms, .. } => arms.iter().any(|a| spread_source_needs_expected(&a.body)),
-        Expr::Block(_, tail, ..) => spread_source_needs_expected(tail),
-        _ => true,
     }
 }
 
