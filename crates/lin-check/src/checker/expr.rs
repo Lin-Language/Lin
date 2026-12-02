@@ -1186,6 +1186,14 @@ impl Checker {
                 members.iter().map(|m| if matches!(m, Type::Null) { Type::Null } else { body.clone() }).collect(),
             );
         }
+        // The alias is a UNION (a boxed sum / discriminated union, e.g. `type E = A | B` read as
+        // `E | Null`): spell it out as a plain boxed union so no consumer mistakes the
+        // `Named | Null` shape for a raw nullable sealed pointer (ADR-095).
+        if let Type::Union(vs) = &body {
+            let mut out: Vec<Type> = vs.clone();
+            out.push(Type::Null);
+            return Type::flatten_union(out);
+        }
         ty
     }
 

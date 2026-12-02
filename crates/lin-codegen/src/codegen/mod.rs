@@ -1496,14 +1496,29 @@ impl<'ctx> Codegen<'ctx> {
                                 if l_nr || r_nr {
                                     let lb = if l_nr { self.box_nullable_record(lv.into_pointer_value(), llvm_fn) } else { self.box_value(lv, operand_ty) };
                                     let rb = if r_nr { self.box_nullable_record(rv.into_pointer_value(), llvm_fn) } else { self.box_value(rv, &rty) };
+                                    // Ownership of each operand box: a NullableRecord side is a FRESH +1 box
+                                    // over a retained struct (full release). The other side went through
+                                    // `box_value`: a union operand is returned UNCHANGED (owned elsewhere —
+                                    // must not be released), a concrete one is a fresh SHELL over a borrowed
+                                    // payload (free the shell only).
+                                    let l_is_union = !l_nr && Self::is_union_type(operand_ty);
+                                    let r_is_union = !r_nr && Self::is_union_type(&rty);
                                     let i8_ty = self.context.i8_type();
                                     let eq_fn = self.get_or_declare_fn("lin_tagged_eq",
                                         i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                                     let eq_u8 = self.builder.call(eq_fn, &[lb.into(), rb.into()], "nr_teq")
                                         .try_as_basic_value().unwrap_basic().into_int_value();
                                     let eq = self.builder.int_truncate(eq_u8, self.context.bool_type(), "nr_teq_b");
-                                    if lb.is_pointer_value() { self.builder.call(self.rt.tagged_release, &[lb.into()], ""); }
-                                    if rb.is_pointer_value() { self.builder.call(self.rt.tagged_release, &[rb.into()], ""); }
+                                    let free_shell = self.get_or_declare_fn("lin_tagged_free_box",
+                                        self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                                    if lb.is_pointer_value() {
+                                        if l_nr { self.builder.call(self.rt.tagged_release, &[lb.into()], ""); }
+                                        else if !l_is_union { self.builder.call(free_shell, &[lb.into()], ""); }
+                                    }
+                                    if rb.is_pointer_value() {
+                                        if r_nr { self.builder.call(self.rt.tagged_release, &[rb.into()], ""); }
+                                        else if !r_is_union { self.builder.call(free_shell, &[rb.into()], ""); }
+                                    }
                                     let res = if matches!(op, lin_parse::ast::BinOp::NotEq) {
                                         self.builder.not(eq, "nr_tne")
                                     } else { eq };

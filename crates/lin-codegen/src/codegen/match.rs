@@ -200,7 +200,40 @@ impl<'ctx> Codegen<'ctx> {
             // to_ty = another NullableRecord form (`Named("T")|Null` -> `T|Null`, the unrolled
             // recursive field read): the same raw nullable pointer carries over unchanged.
             if Self::nullable_sealed_record_type(to_ty).is_some() || Self::is_named_nullable_union(to_ty) {
-                return val;
+                // Both layouts resolved and DIFFERENT (`{v,s} | Null` -> `{s} | Null`): the raw
+                // pointer cannot be reinterpreted. Box null-guarded, then re-project into the
+                // destination layout (a fresh struct), and drop the transient box.
+                let differs = match (Self::nullable_sealed_record_type(from_ty), Self::nullable_sealed_record_type(to_ty)) {
+                    (Some(f), Some(t)) => f != t,
+                    _ => false,
+                } && val.is_pointer_value();
+                if !differs {
+                    return val;
+                }
+                let to_fields = Self::nullable_sealed_record_type(to_ty).unwrap().clone();
+                let inner_from = match from_ty {
+                    Type::Union(ms) => ms.iter().find(|m| !matches!(m, Type::Null)).cloned().unwrap(),
+                    other => other.clone(),
+                };
+                let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                let i64_ty = self.context.i64_type();
+                let pv = val.into_pointer_value();
+                let pi = self.builder.ptr_to_int(pv, i64_ty, "nr_rp_p2i");
+                let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nr_rp_isnull");
+                let null_bb = self.context.append_basic_block(llvm_fn, "nr_rp_null");
+                let nn_bb = self.context.append_basic_block(llvm_fn, "nr_rp_nn");
+                let merge_bb = self.context.append_basic_block(llvm_fn, "nr_rp_merge");
+                self.builder.conditional_branch(is_null, null_bb, nn_bb);
+                self.builder.position_at_end(null_bb);
+                self.builder.unconditional_branch(merge_bb);
+                self.builder.position_at_end(nn_bb);
+                let proj = self.sealed_project_from_hint(val, &inner_from, &to_fields, None);
+                let nn_pred = self.builder.get_insert_block().unwrap();
+                self.builder.unconditional_branch(merge_bb);
+                self.builder.position_at_end(merge_bb);
+                let phi = self.builder.phi(ptr_ty, "nr_rp_phi");
+                phi.add_incoming(&[(&ptr_ty.const_null(), null_bb), (&proj, nn_pred)]);
+                return phi.as_basic_value();
             }
             // to_ty = sealed T → identity (non-null guaranteed by the match branch)
             if Self::sealed_fields(to_ty).is_some() {

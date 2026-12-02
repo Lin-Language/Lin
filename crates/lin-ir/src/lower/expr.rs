@@ -85,10 +85,8 @@ fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
                 // field is `R | Null`) lowers to a `FieldGet` yielding the raw slot pointer
                 // (repr `Packed(NullableRecord)`), so a chained `obj["level1"]["level2"]` must also
                 // take the null-guarded offset path rather than the boxed general Index.
-                || (matches!(key.as_ref(), TypedExpr::StringLit(name, _, _)
-                        if Type::sealed_fields(&container.ty()).is_some_and(|f| f.contains_key(name.as_str())))
-                    && (crate::repr::nullable_sealed_record(&expr.ty()).is_some()
-                        || crate::repr::is_named_nullable_union(&expr.ty())))
+                || matches!(key.as_ref(), TypedExpr::StringLit(name, _, _)
+                    if Type::sealed_fields(&container.ty()).is_some_and(|f| f.contains_key(name.as_str())))
         }
         _ => false,
     }

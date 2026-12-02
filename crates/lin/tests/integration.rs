@@ -25430,6 +25430,109 @@ print(obj2["level1"]["level2"])
 }
 
 #[test]
+fn test_nullable_record_eq_does_not_release_borrowed_operand() {
+    // PR #70 review: `tn == j` released the AnyVal operand's box (UAF / hang / "[object]").
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val leaf: Tree = { "v": 2, "l": null }
+val t1: Tree = { "v": 1, "l": leaf }
+val tn: Tree | Null = t1
+val mk = (n: Int32): AnyVal => if n == 0 then { "v": 1, "l": { "v": 2, "l": null } } else "str"
+val j: AnyVal = mk(0)
+print(tn == j)
+print(j)
+print(tn == j)
+val s: AnyVal = mk(1)
+print(tn == s)
+print(s)
+print(tn == "lit")
+print(tn == "lit")
+"#);
+    assert_eq!(
+        output,
+        vec!["true", r#"{"v": 1, "l": {"v": 2, "l": null}}"#, "true", "false", "str", "false", "false"]
+    );
+}
+
+#[test]
+fn test_sum_type_nullable_child_read() {
+    // PR #70 review: `x["c"]` on a boxed sum with an `E | Null` child was typed as a raw nullable
+    // sealed pointer while the slot held a boxed E (segfault).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type E = { "k": "a" } | { "k": "b", "c": E | Null }
+val a: E = { "k": "a" }
+val z: E = { "k": "b", "c": a }
+val y: E = { "k": "b", "c": null }
+val w: E = { "k": "b", "c": z }
+val f = (e: E): Int32 => match e
+  is { "k": "b" } =>
+    print(e["c"])
+    print(e["c"]["k"])
+    1
+  else => 0
+print(f(z))
+print(f(w))
+print(z["c"])
+print(z["c"]["k"])
+print(y["c"])
+print(y["c"] == null)
+print(w["c"]["c"]["k"])
+print(w["c"] == z)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"k": "a"}"#, "a", "1",
+            r#"{"k": "b", "c": {"k": "a"}}"#, "b", "1",
+            r#"{"k": "a"}"#, "a", "null", "true", "a", "true",
+        ]
+    );
+}
+
+#[test]
+fn test_array_of_packed_records_in_union_slots_outlives_source() {
+    // PR #70 review: the array must own its +1 on a packed record element after the source dies.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "v": Int32, "s": String }
+val mk = (): (P | String)[] =>
+  val p: P = { "v": 1, "s": "q" }
+  val a: (P | String)[] = [p, "x"]
+  a
+val a = mk()
+print(a)
+val mk2 = (n: Int32): (P | Null)[] =>
+  val p: P = { "v": n, "s": "q" }
+  val pn: P | Null = p
+  [pn, null]
+val b = mk2(5)
+print(b)
+"#);
+    assert_eq!(
+        output,
+        vec![r#"[{"v": 1, "s": "q"}, "x"]"#, r#"[{"v": 5, "s": "q"}, null]"#]
+    );
+}
+
+#[test]
+fn test_nullable_record_width_subtyping_reprojects_layout() {
+    // `{v,s} | Null` into `{s} | Null` (binding and call arg): field offsets differ, so the raw
+    // pointer must be re-projected, not reinterpreted.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "v": Int32, "s": String }
+type Q = { "s": String }
+val p: P = { "v": 1, "s": "q" }
+val pn: P | Null = p
+val take = (q: Q | Null): String => if q == null then "none" else q["s"]
+print(take(pn))
+print(take(null))
+val qn: Q | Null = pn
+print(qn)
+print(qn["s"])
+"#);
+    assert_eq!(output, vec!["q", "none", r#"{"s": "q"}"#, "q"]);
+}
+
+#[test]
 fn test_computed_key_reduce_string_frequency() {
     // `{ ...acc, [id]: … }` in a reduce callback with a `{ String: Int32 }` seed.
     let output = run(r#"import { print } from "std/io"
