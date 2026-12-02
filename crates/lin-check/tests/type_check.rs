@@ -769,3 +769,39 @@ val s: String = match r
 "#);
     assert!(result.is_ok(), "expected message to be String in is Error arm: {:?}", result.err());
 }
+
+// ── Computed object-literal keys `{ [expr]: v }` (§3.3) ─────────────────────
+
+#[test]
+fn test_computed_key_infers_key_type_from_expression() {
+    // An Int32 key expression infers `{ Int32: V }`; a String key infers `{ String: V }`.
+    let ok = parse_and_check(
+        "val k: Int32 = 1\nval m = { [k]: \"a\" }\nval n: { Int32: String } = m\n\
+         val s = \"x\"\nval sm = { [s]: 1 }\nval sn: { String: Int32 } = sm",
+    );
+    assert!(ok.is_ok(), "Expected Ok, got: {:?}", ok.err());
+    let err = parse_and_check("val k: Int32 = 1\nval m = { [k]: \"a\" }\nval n: { String: String } = m");
+    assert!(err.is_err(), "an Int32-keyed computed map must not be a String-keyed map");
+}
+
+#[test]
+fn test_computed_key_follows_spread_key_type() {
+    let ok = parse_and_check(
+        "val base: { Int64: Int32 } = {}\nval k: Int64 = 3\nval m = { ...base, [k]: 1 }\n\
+         val n: { Int64: Int32 } = m",
+    );
+    assert!(ok.is_ok(), "Expected Ok, got: {:?}", ok.err());
+}
+
+#[test]
+fn test_computed_key_rejects_non_key_types() {
+    for src in [
+        "val f = 1.5\nval m = { [f]: 1 }",
+        "val b = true\nval m = { [b]: 1 }",
+        "val k: Int32 = 1\nval m = { [k]: 1, \"a\": 2 }",
+        "val k = \"x\"\nval m: { Int32: Int32 } = { [k]: 1 }",
+        "val k = \"x\"\nval p: { \"x\": Int32 } = { [k]: 1 }",
+    ] {
+        assert!(parse_and_check(src).is_err(), "expected an error for:\n{src}");
+    }
+}

@@ -218,14 +218,7 @@ impl<'ctx> Codegen<'ctx> {
                 _ => None,
             };
             if int_map_variant.is_some() {
-                let i64_key = if key.is_int_value() {
-                    self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_nmkey_i64")
-                } else if key.is_pointer_value() {
-                    let unboxed = self.unbox_value(key, &Type::Int64);
-                    unboxed.into_int_value()
-                } else {
-                    self.context.i64_type().const_zero()
-                };
+                let i64_key = self.int_map_key_to_i64(key, key_ty);
                 // lin_map_get_int returns a BORROWED interior `*const TaggedVal`.
                 let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_nmget_int").try_as_basic_value().unwrap_basic();
                 return if Self::is_union_type(result_ty) {
@@ -254,14 +247,7 @@ impl<'ctx> Codegen<'ctx> {
             let _ = map_elem;
             // Int-keyed map: coerce the key to i64 and call lin_map_get_int.
             if map_key_ty.is_int_map_key() {
-                let i64_key = if key.is_int_value() {
-                    self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_mkey_i64")
-                } else if key.is_pointer_value() {
-                    let unboxed = self.unbox_value(key, &Type::Int64);
-                    unboxed.into_int_value()
-                } else {
-                    self.context.i64_type().const_zero()
-                };
+                let i64_key = self.int_map_key_to_i64(key, key_ty);
                 let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_mget_int").try_as_basic_value().unwrap_basic();
                 return if Self::is_union_type(result_ty) {
                     tagged
@@ -375,13 +361,7 @@ impl<'ctx> Codegen<'ctx> {
                 _ => None,
             };
             if let Some(_elem) = int_map_elem {
-                let i64_key = if key.is_int_value() {
-                    self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_umkey_i64")
-                } else if key.is_pointer_value() {
-                    self.unbox_value(key, &Type::Int64).into_int_value()
-                } else {
-                    self.context.i64_type().const_zero()
-                };
+                let i64_key = self.int_map_key_to_i64(key, key_ty);
                 let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_umget_int").try_as_basic_value().unwrap_basic();
                 return if Self::is_union_type(result_ty) {
                     tagged
@@ -1066,8 +1046,8 @@ impl<'ctx> Codegen<'ctx> {
             // slot's TaggedVal, no heap box) and a narrower source value is widened to `V`.
             Type::Map { key: map_key_ty, value: elem, .. } => {
                 if map_key_ty.is_int_map_key() {
-                    // Int-keyed map: coerce key to i64 and call lin_map_set_int.
-                    let i64_key = self.index_value_to_i64(key);
+                    // Int-keyed map: widen key to i64 (zero-extend unsigned) and call lin_map_set_int.
+                    let i64_key = self.int_map_key_to_i64(key, key_ty);
                     self.emit_map_set_int(obj, i64_key.into(), value, val_ty, elem, val_repr);
                 } else if obj.is_pointer_value() && key.is_pointer_value() {
                     let key_str = resolve_obj_key(self, key);
@@ -1181,7 +1161,7 @@ impl<'ctx> Codegen<'ctx> {
                         _ => false,
                     };
                     if has_int_map {
-                        let i64_key = self.index_value_to_i64(key);
+                        let i64_key = self.int_map_key_to_i64(key, key_ty);
                         let elem_ty = match obj_ty {
                             Type::Union(vs) => vs.iter().find_map(|v| match v {
                                 Type::Map { key: k, value: e, .. } if k.is_integer() => Some(e.as_ref().clone()),
@@ -1257,6 +1237,43 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_map_set(container, key_str, value, val_ty, &elem, &lin_ir::repr::Repr::boxed_opaque());
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(mrg);
+    }
+
+    /// Build the `TaggedVal*` a map-literal entry value is inserted with (`lin_map_set[_int]`
+    /// retains the inner, so the literal's own temp keeps its +1):
+    /// - flat-scalar `V`: a stack TaggedVal carrying `V`'s tag/payload, widening a narrower value
+    ///   to `V` first (ADR-055 follow-up) — no heap box, no RC;
+    /// - a union/Json value: already a `TaggedVal*`, passed through;
+    /// - a heap value (String/Array/Object/Map): a stack TaggedVal around the pointer.
+    pub(crate) fn map_literal_value_tagged(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type, elem_ty: &Type) -> inkwell::values::PointerValue<'ctx> {
+        if Self::is_flat_scalar(elem_ty) {
+            let coerced = if val_ty == elem_ty { val } else { self.compile_ir_coerce(val, val_ty, elem_ty) };
+            self.build_tagged_val_alloca(&coerced, elem_ty)
+        } else if Self::is_union_type(val_ty) && val.is_pointer_value() {
+            val.into_pointer_value()
+        } else {
+            self.build_tagged_val_alloca(&val, val_ty)
+        }
+    }
+
+    /// Widen an integer MAP KEY to the runtime's i64 key slot, honouring the key's static
+    /// signedness: an unsigned key (`UInt8`/`UInt16`/`UInt32`) is ZERO-extended, so `200: UInt8`
+    /// is key `200`, not `-56`. Every int-map get/set/insert path uses this, so writes and reads
+    /// agree. A boxed key (pointer) is unboxed as an Int64 payload.
+    pub(crate) fn int_map_key_to_i64(&mut self, key: BasicValueEnum<'ctx>, key_ty: &Type) -> inkwell::values::IntValue<'ctx> {
+        let i64_ty = self.context.i64_type();
+        if key.is_int_value() {
+            let iv = key.into_int_value();
+            if key_ty.is_unsigned() {
+                self.builder.int_z_extend_or_bit_cast(iv, i64_ty, "ir_mkey_u64")
+            } else {
+                self.builder.int_s_extend_or_bit_cast(iv, i64_ty, "ir_mkey_i64")
+            }
+        } else if key.is_pointer_value() {
+            self.unbox_value(key, &Type::Int64).into_int_value()
+        } else {
+            i64_ty.const_zero()
+        }
     }
 
     /// Normalise an index value (raw int or boxed TaggedVal*) to an i64.

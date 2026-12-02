@@ -15,14 +15,24 @@ val person = { "name": "Alice", "age": 30 }
 
 Shorthand `{ name, age }` is sugar for `{ "name": name, "age": age }`. The spread
 form `{ ...base, "age": 31 }` copies `base`'s fields into a new object and then
-applies the listed fields (later fields win), producing a fresh value.
+applies the listed fields, producing a fresh value.
+
+Entries apply **in source order, and later entries win** — including a spread
+written after an explicit field (spec §3.3). `{ ...base, "age": 31 }` overrides
+`base`'s `age`, but `{ "age": 31, ...base }` keeps `base`'s `age`. An overridden
+key keeps its first position. A `null` spread adds nothing.
 
 ```lin
 val name = "Alice"
 val age = 30
 val person = { name, age }              // { "name": "Alice", "age": 30 }
 val older = { ...person, "age": 31 }    // a fresh copy with age overridden
+val same = { "age": 31, ...person }     // age is 30: the later spread wins
 ```
+
+A literal with a computed key `{ [k]: v }`, or one that spreads a typed map
+`{ K: V }`, builds a map rather than a record — see
+[Maps & Collections](/reference/maps.html).
 
 ## Field access
 
