@@ -346,8 +346,20 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
         // An index-signature map param `{ String: T }` unified against a concrete `{ String: A }`
         // value (or the `Json` wildcard): recover the element TypeVar from the value type, exactly
         // like the `Array`/`Iterator` element cases above.
-        (Type::Map { key: pk, value: pv, .. }, Type::Map { key: ak, value: av, .. }) => {
+        (Type::Map { key: pk, value: pv, .. }, Type::Map { key: ak, value: av, name: an }) => {
             collect_subs(pk, ak, subs);
+            // A SELF-recursive map alias (`type Tree = { String: Tree }`) stores its value type as
+            // the cycle-breaking opaque `Named("Tree")`. Binding the value TypeVar to that opaque
+            // name leaves the specialization's `Named | Null` reads classified as a raw nullable
+            // sealed pointer (the IR has no type env to tell a map alias from a record alias).
+            // The map alias IS its own value type, so bind to the (named) map itself: the same
+            // one-level unroll the checker does for an index read.
+            if let (Type::Named(vn), Some(mn)) = (&**av, an) {
+                if vn == mn {
+                    collect_subs(pv, actual, subs);
+                    return;
+                }
+            }
             collect_subs(pv, av, subs);
         }
         (Type::Map { value: p, .. }, Type::TypeVar(id)) if *id == u32::MAX => {

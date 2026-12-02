@@ -29304,3 +29304,51 @@ print(st({ "k": { "name": "al", "n": 4 } }))
         ]
     );
 }
+
+#[test]
+fn test_recursive_map_alias_generics() {
+    // Issue #116: std/object `values`/`entries`/`keys`/`fromEntries` and a user generic over
+    // `{ K: V }` applied to a self-recursive map alias bound the value TypeVar to the opaque
+    // `Named("Tree")`, so reads were classified as a raw nullable sealed pointer (garbage + abort).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { values, entries, keys, fromEntries } from "std/object"
+import { length } from "std/array"
+type Tree = { String: Tree }
+val leaf: Tree = {}
+val t: Tree = { "a": { "b": { "c": leaf } }, "d": leaf }
+print(keys(t))
+print(values(t))
+print(entries(t))
+t.entries(([k, v]) => print("${ k }=${ v }"))
+val back: Tree = fromEntries(entries(t))
+print(back)
+val firstVal = <K, V>(m: { K: V }): V | Null =>
+  val vs = values(m)
+  if vs.length() == 0 then null else vs[0]
+print(firstVal(t))
+type ITree = { Int32: ITree }
+val il: ITree = {}
+val it: ITree = { 1: { 2: { 3: il } }, 5: il }
+print(keys(it))
+print(values(it))
+print(entries(it))
+it.entries(([k, v]) => print("${ k }=${ v }"))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"["a", "d"]"#,
+            r#"[{"b": {"c": {}}}, {}]"#,
+            r#"[["a", {"b": {"c": {}}}], ["d", {}]]"#,
+            r#"a={"b": {"c": {}}}"#,
+            "d={}",
+            r#"{"a": {"b": {"c": {}}}, "d": {}}"#,
+            r#"{"b": {"c": {}}}"#,
+            "[1, 5]",
+            r#"[{"2": {"3": {}}}, {}]"#,
+            r#"[[1, {"2": {"3": {}}}], [5, {}]]"#,
+            r#"1={"2": {"3": {}}}"#,
+            "5={}",
+        ]
+    );
+}
