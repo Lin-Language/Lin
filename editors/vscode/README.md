@@ -13,7 +13,7 @@ The extension bundles the `lin` compiler and `lin-lsp` language server, so there
 - **Syntax highlighting** for `.lin` files.
 - **Diagnostics** — type errors and parse errors shown inline as you type.
 - **Hover types** — hover over any expression to see its inferred type.
-- **Inlay hints** — inferred type annotations shown inline on `val`/`var` bindings (on by default; hold `Ctrl`+`Alt` to toggle).
+- **Inlay hints** — inferred type annotations shown inline on `val`/`var` bindings and unannotated parameters (on by default; hold `Ctrl`+`Alt` to toggle). Hover a hint for one-click **Hide variable type hints** · **Hide parameter type hints** · **Hide all type hints** links; the **Lin: Toggle … Hints** commands turn them back on. Fine-grained control: `lin.inlayHints.variableTypes` / `lin.inlayHints.parameterTypes`.
 - **Semantic highlighting** — type-aware token colouring (variables, parameters, functions, types, namespaces), on by default.
 - **Signature help** — parameter hints while typing a call.
 - **Code actions** — quick fixes and refactors offered inline.
@@ -40,6 +40,10 @@ Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and search for "Lin":
 | **Lin: Test File** / **Lin: Test Project** | Run the active test file, or every suite in the project, via the Test Explorer. |
 | **Lin: Format** | Format the active `.lin` file. |
 | **Lin: Install `lin` on PATH** | Symlink the bundled `lin` into `~/.local/bin` for use in any terminal. |
+| **Lin: Toggle Variable Type Hints** / **Lin: Toggle Parameter Type Hints** | Flip `lin.inlayHints.variableTypes` / `lin.inlayHints.parameterTypes`. |
+| **Lin: Toggle All Inlay Hints** | Flip `editor.inlayHints.enabled` for Lin files only: the default `onUnlessPressed` ↔ `offUnlessPressed` (hold `Ctrl`+`Alt` to peek while off), or `on` ↔ `off` if you use those. |
+
+Settings are written to your user settings, unless a workspace (or folder) value currently overrides them — then that scope is updated so the change takes effect. The hover's **Undo** button restores exactly what was there before.
 
 A **Get Started with Lin** walkthrough (Help → Welcome) guides you through installing `lin`, writing a first program, and running it.
 
