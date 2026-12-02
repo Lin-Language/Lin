@@ -266,10 +266,20 @@ jobs:
         env:
           LIN_SANITIZE: address
           ASAN_OPTIONS: detect_leaks=0
+        # Permanently skipped under ASan, because they don't apply:
+        # - IR-shape tests assert on the exact emitted IR, which ASan instrumentation changes.
+        # - Sanitizer builds always use the system linker, which conflicts with forcing LIN_LINKER=bundled.
         run: |
           cargo test -p lin --test integration --no-fail-fast -- \
             --skip test_nested_literal_in_recursive_record_array_field \
-            --skip test_mutually_recursive_records_all_operations
+            --skip test_mutually_recursive_records_all_operations \
+            --skip forced_bundled_linker_rejects_foreign_libraries_clearly \
+            --skip test_flat_producer_specs_read_flat_not_tagged \
+            --skip test_literal_union_narrowing_match_has_no_tagged_dispatch \
+            --skip test_range_for_fusion_no_tagged_array \
+            --skip test_scalar_match_literal_union_result_uses_native_compare \
+            --skip test_sealed_stack_tco_loop_ir_has_no_rc_or_heap_alloc \
+            --skip test_string_interpolation_parts_alloca_only_in_entry_block
 
       - name: Run stdlib + example suites with generated code instrumented
         env:
