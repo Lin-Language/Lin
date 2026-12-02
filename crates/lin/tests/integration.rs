@@ -25083,6 +25083,34 @@ print(sp(null))
 }
 
 #[test]
+fn test_map_spread_recursive_record_depth3_outlives_source() {
+    // Issue #48 review: a depth-3 recursive record (`l.l` non-null) spread into a map, where the
+    // map OUTLIVES the source tree (the tree is a function-local freed on return), so the
+    // materialized nested children must own their own references (TAG_RECORD box retains).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val k = "a"
+val build = () =>
+  val l3: Tree = { "v": 3, "l": null }
+  val l2: Tree = { "v": 2, "l": l3 }
+  val l1: Tree = { "v": 1, "l": l2 }
+  val n: Tree | Null = l1
+  { ...n, [k]: 9 }
+val m = build()
+val m2 = build()
+print(m)
+print(m2)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}, "a": 9}"#,
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}, "a": 9}"#,
+        ]
+    );
+}
+
+#[test]
 fn test_map_spread_union_of_sealed_records() {
     // Issue #48 (not reproducible as a crash; locked in as a regression): spreading a `P | Q`
     // (optionally `| Null`) union of different sealed records into a map.
