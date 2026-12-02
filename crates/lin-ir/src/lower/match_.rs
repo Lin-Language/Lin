@@ -836,6 +836,16 @@ pub(crate) fn lower_match(
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
     let mut sum_mat_arms = 0usize;
     let mut other_arms = 0usize;
+    // ADR-099: when the result is `S | Null`, or a boxed union that some arm reaches from a
+    // `*SumNode` / `S | Null` (a fresh materialized box), every arm goes through
+    // `coerce_if_branch` (as `lower_if` does) so each yields an independent +1 the merge owns.
+    let branch_owned = is_nullable_sum(result_type)
+        || (is_union_ty(result_type)
+            && !crate::repr::sum_type_eligible(result_type)
+            && arms.iter().any(|a| {
+                let t = a.body.ty();
+                is_nullable_sum(&t) || crate::repr::sum_type_eligible(&t)
+            }));
 
     for (i, arm) in arms.iter().enumerate() {
         let is_last = i == arms.len() - 1;
@@ -910,7 +920,7 @@ pub(crate) fn lower_match(
         if !builder.is_current_block_terminated() {
             // ADR-099: a `S | Null` match result owns an independent +1 per arm (or null).
             let mut ns_keep: Vec<Temp> = Vec::new();
-            let arm_val = if is_nullable_sum(result_type) {
+            let arm_val = if branch_owned {
                 let (v, keep, _owned) = coerce_if_branch(arm_raw, &arm_ty, result_type, builder);
                 ns_keep = keep;
                 v
@@ -935,7 +945,7 @@ pub(crate) fn lower_match(
                 && (is_nullable_sealed_record(&arm_ty) || is_sealed_scalar_repr(&arm_ty)))
                 || is_nullable_sealed_record(&scrut_ty)
                 || is_nullable_sum(&scrut_ty)
-                || is_nullable_sum(result_type);
+                || branch_owned;
             if !retaining_box
                 && (arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut)
             {
@@ -957,7 +967,7 @@ pub(crate) fn lower_match(
                 other_arms += 1;
             }
             // Release this arm's owned temps, keeping the result and its raw pre-coercion temp.
-            if is_nullable_sum(result_type) {
+            if branch_owned {
                 ns_keep.push(arm_val);
                 builder.pop_scope_releasing_keep(&ns_keep);
             } else if sum_materialized {
@@ -990,7 +1000,7 @@ pub(crate) fn lower_match(
     // Only CONCRETE rc merge results are owned (see lower_if): a boxed-union match-result may be
     // a borrowed arm value (carrying no +1), so registering+releasing it would double-free.
     // ADR-099: every `S | Null` arm value carries its own +1 (or is null), so the merge owns it.
-    if is_rc_type(result_type) || is_nullable_sum(result_type) {
+    if is_rc_type(result_type) || branch_owned {
         builder.register_owned(result_dst, result_type.clone());
     } else if sum_mat_arms > 0 && other_arms == 0 && is_union_ty(result_type) {
         // Every non-Null arm produced a FRESH materialized box (sum -> non-sum union, #159) and Null

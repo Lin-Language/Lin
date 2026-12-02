@@ -805,6 +805,12 @@ pub(crate) fn type_repr_differs(from: &Type, to: &Type) -> bool {
         if matches!(from, Type::Null | Type::Named(_)) || matches!(to, Type::Null | Type::Named(_)) {
             return false;
         }
+        // #163: a recursive sub-union whose `Named` children name a different alias cannot be
+        // projected into (its projector would recurse with the wrong layout). Keep the pre-ADR-099
+        // pointer pass-through for it rather than introduce a crash.
+        if crate::repr::sum_type_eligible(to) && !Type::sum_self_alias_consistent(to) {
+            return false;
+        }
         return !Type::same_sum_tags(from, to);
     }
     // A sealed scalar record flowing into (or out of) a `Named` type reference: same physical

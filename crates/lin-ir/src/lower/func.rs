@@ -834,6 +834,14 @@ pub(crate) fn lower_function_expr_with_id(
             // `release_env_copy` would both release the same boxed-stream pointer (double-free /
             // double-close). `unregister_owned` is the established "ownership moved out" hook.
             builder.unregister_owned(base);
+        } else if crate::repr::sum_type_eligible(&cap.ty) {
+            // A `*SumNode` (ADR-064) is a raw refcounted node, not a box: retain it and release
+            // it with the sumnode release (deep-copied across threads by `clone_sumnode`).
+            // `CaptureRelease::Tagged` handed it to `lin_tagged_release` / `lin_transfer_clone`,
+            // which read the node header as a `TaggedVal`.
+            builder.emit(Instruction::Retain { val: base, ty: cap.ty.clone() });
+            capture_temps.push(base);
+            capture_kinds.push(CaptureRelease::SumNode);
         } else if is_union_ty(&cap.ty) {
             // Env owns its own boxed TaggedVal*.
             let owned = builder.alloc_temp(cap.ty.clone());
@@ -852,6 +860,8 @@ pub(crate) fn lower_function_expr_with_id(
                 Type::Object { .. } if is_sealed_scalar_repr(&cap.ty) => CaptureRelease::Sealed,
                 Type::Object { .. } => CaptureRelease::Object,
                 Type::Function { .. } => CaptureRelease::Closure,
+                // ADR-099: a raw nullable `*SumNode`.
+                _ if is_nullable_sum(&cap.ty) => CaptureRelease::SumNode,
                 // is_rc_type covers exactly the above; any other owning type is union (handled).
                 _ => CaptureRelease::None,
             });

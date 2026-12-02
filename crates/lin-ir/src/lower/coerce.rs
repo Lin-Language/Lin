@@ -1407,8 +1407,10 @@ pub(crate) fn coerce_if_branch(
     // variant record) is projected into a fresh +1 node.
     if is_nullable_sum(result_type) {
         if matches!(value_ty, Type::Null) {
+            // The null pointer: releasing it is a no-op, so the merge may own it uniformly with
+            // the other branch (an `if c then e else null` merge must stay registered).
             let v = coerce_to_slot_type(raw, value_ty, result_type, builder);
-            return (v, vec![v, raw], false);
+            return (v, vec![v, raw], true);
         }
         if !type_repr_differs(value_ty, result_type) {
             if builder.is_owned_in_current_scope(raw) {
@@ -1417,6 +1419,13 @@ pub(crate) fn coerce_if_branch(
             builder.emit(Instruction::Retain { val: raw, ty: result_type.clone() });
             return (raw, vec![raw], true);
         }
+        let converted = coerce_to_slot_type(raw, value_ty, result_type, builder);
+        return (converted, vec![converted], true);
+    }
+    // ADR-099: a `S | Null` value merging into a wider BOXED union (`if f then e else "none"`) is
+    // boxed into an INDEPENDENT fresh +1 copy (`box_nullable_sumnode`): the merge owns the box,
+    // the raw node stays with (and is released by) its own scope.
+    if is_nullable_sum(value_ty) && is_union_ty(result_type) {
         let converted = coerce_to_slot_type(raw, value_ty, result_type, builder);
         return (converted, vec![converted], true);
     }

@@ -287,6 +287,8 @@ impl<'ctx> Codegen<'ctx> {
             if Type::same_sum_tags(from_ty, to_ty)
                 || Type::same_sum_tags(&sum_ty, to_ty)
                 || matches!(to_ty, Type::Named(_))
+                // #163: never project into a recursive sub-union (mirrors `type_repr_differs`).
+                || (Self::is_sum_type(to_ty) && !Type::sum_self_alias_consistent(to_ty))
             {
                 return val;
             }

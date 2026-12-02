@@ -26293,6 +26293,176 @@ print(route(null))
 }
 
 #[test]
+fn test_nullable_sumnode_closure_capture_does_not_leak() {
+    // #162 review: a captured `S | Null` (a raw nullable `*SumNode`) is retained on capture and must
+    // be released by `lin_closure_release` (`CaptureRelease::SumNode`); it fell to `None` and leaked
+    // the node on every closure creation.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - evN(e["x"])
+  is Add => evN(e["l"]) + evN(e["r"])
+  else => 0
+val build = (d: Int32): Ex => if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+val pick = (b: Boolean, e: Ex): Ex | Null => if b then e else null
+var total = 0
+range(0, 6000).for(i =>
+  val e = pick(i % 2 == 0, build(8))
+  val f = () => evN(e)
+  total = total + f()
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["768000"]);
+}
+
+#[test]
+fn test_nullable_sumnode_async_capture_deep_copies() {
+    // #162 review: an `async` thunk capturing an `S | Null` (or an `S`) DEEP-copies the node to the
+    // worker (`CAP_SUMNODE` → `clone_sumnode`) instead of sharing its non-atomic refcount; and
+    // `clone_sumnode` now copies the inline tag (every clone read back as variant 0).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - evN(e["x"])
+  is Add => evN(e["l"]) + evN(e["r"])
+  else => 0
+val ev = (e: Ex): Int32 => evN(e)
+val run = (e: Ex | Null, t: Ex) =>
+  val p = async(() => evN(e))
+  print(await(p))
+  val q = async(() => ev(t))
+  print(await(q))
+val t: Ex = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+run(t, t)
+run(null, t)
+"#);
+    assert_eq!(output, vec!["2", "2", "0", "2"]);
+}
+
+#[test]
+fn test_nullable_sumnode_if_null_merge_does_not_leak() {
+    // #162 review: `if c then e else null` into an `S | Null` binding — the null branch counts as
+    // owned, so the merge stays registered and the node is released.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - evN(e["x"])
+  is Add => evN(e["l"]) + evN(e["r"])
+  else => 0
+val build = (d: Int32): Ex => if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+var total = 0
+range(0, 6000).for(i =>
+  val t = build(8)
+  val x: Ex | Null = if i % 2 == 0 then t else null
+  total = total + evN(x)
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["768000"]);
+}
+
+#[test]
+fn test_nullable_sumnode_into_boxed_union_does_not_leak() {
+    // #162 review: an `S | Null` merged into a wider boxed union (`if f then e else "none"`, and the
+    // `match` form) is boxed into an independent copy; the merge owns the box and the raw node is
+    // released (both used to leak the whole subtree).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val build = (d: Int32): Ex => if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+val pick = (b: Boolean, e: Ex): Ex | Null => if b then e else null
+var total = 0
+range(0, 6000).for(i =>
+  val e = pick(i % 2 == 0, build(5))
+  val y = if i % 3 == 0 then e else "none"
+  val z = match i % 2
+    is 0 => e
+    else => "none"
+  total = total + (if toString(y) == "none" then 1 else 2) + (if toString(z) == "none" then 1 else 2)
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["17000"]);
+}
+
+#[test]
+fn test_nullable_sumnode_layout_mismatch_projects() {
+    // #162 review: two sums with the same discriminants but a different variant payload layout are
+    // NOT the same node layout — the `W` value is re-projected into `N | Null` (it printed 99).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A1 = { "k": "a", "x": Int64, "v": Int32 }
+type A2 = { "k": "a", "v": Int32 }
+type B = { "k": "b", "w": Int32 }
+type W = A1 | B
+type N = A2 | B
+val f = (n: N | Null): Int32 => match n
+  is A2 => n["v"]
+  is B => n["w"]
+  else => 0
+val w: W = { "k": "a", "x": 99, "v": 7 }
+print(f(w))
+val wb: W = { "k": "b", "w": 5 }
+print(f(wb))
+"#);
+    assert_eq!(output, vec!["7", "5"]);
+}
+
+#[test]
+fn test_nullable_sumnode_recursive_sub_union_does_not_crash() {
+    // #162 review / #163: a recursive sub-union (`Neg | Add` narrowed out of `Ex`) keeps `Named("Ex")`
+    // children, so projecting into it recursed until the stack overflowed. It is no longer projected
+    // into (and its `| Null` form is not a NullableSumNode). The first two values are still wrong
+    // (#163); only the crash is pinned here.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Op = Neg | Add
+val ev = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+val opN = (o: Op | Null): Int32 => match o
+  is Neg => 1000 + ev(o["x"])
+  is Add => 2000 + ev(o["l"])
+  else => 0
+val route = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Null => 0 - 1
+  else => opN(e)
+val t: Ex = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+val n: Ex = { "k": "neg", "x": { "k": "num", "v": 7 } }
+print(route(t))
+print(route(n))
+print(route(null))
+print(route({ "k": "num", "v": 5 }))
+"#);
+    assert_eq!(output.len(), 4);
+    assert_eq!(&output[2..], &["-1".to_string(), "5".to_string()]);
+}
+
+#[test]
 fn test_nullable_sumnode_loop_does_not_leak() {
     // ADR-099: every `S | Null` producer / consumer in a loop under a 70 MB cap — projections,
     // boxes and retains must all balance (each iteration materializes a 511-node tree).
