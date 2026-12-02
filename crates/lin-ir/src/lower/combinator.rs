@@ -855,8 +855,10 @@ pub(crate) fn type_repr_differs(from: &Type, to: &Type) -> bool {
             // Json/union/boxed → NullableRecord: project.
             return true;
         }
-        // Both NullableRecord: same repr, no coerce (equal types short-circuit before we get here).
-        return false;
+        // Both NullableRecord. Same layout: same repr, no coerce. DIFFERENT record layouts
+        // (`{v,s} | Null` -> `{s} | Null`, width subtyping): the raw pointer cannot be reinterpreted
+        // (field offsets differ) — re-project into the destination layout.
+        return crate::repr::nullable_sealed_record(from) != crate::repr::nullable_sealed_record(to);
     }
     // Named-alias NullableRecord boundary: `Union([Named("T"), Null])` where `Named("T")` is the
     // cycle-breaking opaque ref for a self-recursive sealed record type. Physically this IS a raw

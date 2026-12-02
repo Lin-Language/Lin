@@ -1430,7 +1430,10 @@ impl<'ctx> Codegen<'ctx> {
         // read into an Int64 slot); reconcile via the standard coerce.
         // For pure-IntLit-union: fld_ty == result_ty (both Union) so coerce is skipped — raw i32
         // returned. compile_ir_field_get boxes it to TaggedVal*(TAG_INT32).
-        if &fld_ty == result_ty { loaded } else { self.compile_ir_coerce(loaded, &fld_ty, result_ty) }
+        // A recursive field slot (`Named("T") | Null`) read at the UNROLLED type (`<T body> | Null`,
+        // ADR-095) is the same raw nullable pointer: no conversion.
+        let nr_like = |t: &Type| Self::nullable_sealed_record_type(t).is_some() || Self::is_named_nullable_union(t);
+        if &fld_ty == result_ty || (nr_like(&fld_ty) && nr_like(result_ty)) { loaded } else { self.compile_ir_coerce(loaded, &fld_ty, result_ty) }
     }
 
     /// `rec["field"] = value` over a PACKED SEALED RECORD: a constant-offset packed-struct store, the

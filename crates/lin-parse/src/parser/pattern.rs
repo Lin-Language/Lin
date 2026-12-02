@@ -200,6 +200,56 @@ impl Parser {
                                 None
                             }
                         }
+                        // Other scalar literal sub-patterns (`"n": 0`, `"c": null`, `"ok": true`)
+                        // are value constraints too, exactly like the string case above.
+                        TokenKind::Minus => {
+                            let vs = self.current_span();
+                            self.advance();
+                            match self.peek_kind() {
+                                TokenKind::IntLit(..) => {
+                                    if let TokenKind::IntLit(v, suffix) = self.advance_kind() {
+                                        Some(Expr::IntLit(v.wrapping_neg(), suffix, vs))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                TokenKind::FloatLit(..) => {
+                                    if let TokenKind::FloatLit(v, suffix) = self.advance_kind() {
+                                        Some(Expr::FloatLit(-v, suffix, vs))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }
+                        TokenKind::IntLit(..) => {
+                            let vs = self.current_span();
+                            if let TokenKind::IntLit(v, suffix) = self.advance_kind() {
+                                Some(Expr::IntLit(v, suffix, vs))
+                            } else {
+                                None
+                            }
+                        }
+                        TokenKind::FloatLit(..) => {
+                            let vs = self.current_span();
+                            if let TokenKind::FloatLit(v, suffix) = self.advance_kind() {
+                                Some(Expr::FloatLit(v, suffix, vs))
+                            } else {
+                                None
+                            }
+                        }
+                        TokenKind::True | TokenKind::False => {
+                            let vs = self.current_span();
+                            let b = matches!(self.peek_kind(), TokenKind::True);
+                            self.advance();
+                            Some(Expr::BoolLit(b, vs))
+                        }
+                        TokenKind::Null => {
+                            let vs = self.current_span();
+                            self.advance();
+                            Some(Expr::NullLit(vs))
+                        }
                         _ => {
                             let pat = self.parse_binding_pattern();
                             fields.push(ObjectPatternField { key: Some(key), pattern: pat, value_pattern: None });
@@ -210,8 +260,9 @@ impl Parser {
                     };
                     if let Some(vp) = value_pat {
                         fields.push(ObjectPatternField {
-                            key: Some(key.clone()),
-                            pattern: Pattern::Ident(key, key_span),
+                            key: Some(key),
+                            // A value constraint binds nothing (no hidden `key` binding).
+                            pattern: Pattern::Wildcard(key_span),
                             value_pattern: Some(vp),
                         });
                     }

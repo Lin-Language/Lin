@@ -1056,6 +1056,44 @@ pub(crate) fn lower_object_pattern_test(
     if let TypedPattern::Object { fields, .. } = tp {
         let obj_ty = builder.temp_types.get(&actual_scrut).cloned().unwrap_or(json_ty.clone());
         for field in fields {
+            // Type-name sub-pattern (`{ "c": Int32 }`): fetch the field and run the `is T` test.
+            if let Some(tt) = &field.type_test {
+                let got = builder.alloc_temp(json_ty.clone());
+                let key_temp = builder.const_temp(Const::Str(field.key.clone()));
+                builder.emit(Instruction::Index {
+                    dst: got, object: actual_scrut, key: key_temp,
+                    obj_ty: obj_ty.clone(), key_ty: Type::Str, result_ty: json_ty.clone(),
+                    nonneg: false,
+                    proven_inbounds: false,
+                });
+                let test = match &**tt {
+                    // `is Error` desugars to an object discriminant pattern: test the fetched
+                    // field with the full object-pattern lowering.
+                    TypedPattern::Object { .. } => match lower_object_pattern_test(tt, got, builder, ctx) {
+                        PatternTest::Cond(c) => c,
+                        PatternTest::Always => builder.const_temp(Const::Bool(true)),
+                    },
+                    TypedPattern::TypeCheckDeep(target, named_defs, _) => {
+                        let dst = builder.alloc_temp(Type::Bool);
+                        builder.emit(Instruction::MatchesSchema {
+                            dst, val: got, target: target.clone(), named_defs: named_defs.clone(),
+                        });
+                        dst
+                    }
+                    other => {
+                        let (check_ty, _) = pattern_type_check(other);
+                        let dst = builder.alloc_temp(Type::Bool);
+                        builder.emit(Instruction::IsType { dst, val: got, ty: check_ty });
+                        dst
+                    }
+                };
+                let combined = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::Binary {
+                    dst: combined, op: BinOp::And, lhs: cond, rhs: test,
+                    operand_ty: Type::Bool, ty: Type::Bool,
+                });
+                cond = combined;
+            }
             if let Some(vp) = &field.value_pattern {
                 let lit_ty = vp.ty();
                 let lit_raw = lower_expr(vp, builder, ctx);

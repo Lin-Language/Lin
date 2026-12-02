@@ -28,7 +28,7 @@ players
 
 ---
 
-macOS (Apple Silicon) and Linux (x86_64):
+macOS (Apple Silicon) and Linux (x86_64 and arm64). Linux arm64 prebuilts and VSIX are new: they appear from the next stable release onward. Until then, arm64 users can pin `LIN_VERSION` to a release that has them, or build from source:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Lin-Language/Lin/master/install.sh | sh
@@ -49,7 +49,7 @@ The binary is self-contained — no LLVM installation required. On Linux no C
 compiler is needed either: releases ship a small bundled link toolchain
 (`lin` has the LLD linker built in; `toolchain/` holds a static musl libc and
 runtime), and the programs you
-build are fully static executables that run on any x86_64 Linux. A system C
+build are fully static executables that run on any x86_64 or arm64 Linux. A system C
 compiler (`gcc` or `clang`) is only needed on Linux for programs that use
 `import foreign` libraries, and for `--coverage`/PGO builds (set
 `LIN_LINKER=system` to always use it). On macOS a C linker (`cc`) must be on

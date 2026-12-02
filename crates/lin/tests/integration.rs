@@ -25239,6 +25239,300 @@ print(h(f(false)))
 }
 
 #[test]
+fn test_recursive_nullable_record_literal_into_nullable_target() {
+    // Issue #64: `val t: Tree | Null = { ... "l": leaf }` built the child as an empty record.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val leaf: Tree = { "v": 3, "l": null }
+val mid: Tree = { "v": 2, "l": leaf }
+val t: Tree | Null = { "v": 1, "l": mid }
+print(t)
+print(t["l"]["v"])
+print(t["l"]["l"]["v"])
+print(t["l"]["l"]["l"])
+val u: Tree | Null = { "v": 9, "l": null }
+print(u)
+val mk = (n: Int32): Tree | Null =>
+  if n == 0 then null else { "v": n, "l": mk(n - 1) }
+print(mk(3))
+print(mk(0))
+print(mk(1))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            "2",
+            "3",
+            "null",
+            r#"{"v": 9, "l": null}"#,
+            r#"{"v": 3, "l": {"v": 2, "l": {"v": 1, "l": null}}}"#,
+            "null",
+            r#"{"v": 1, "l": null}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_nullable_record_variable_print_and_eq() {
+    // Issue #64: `print(tn)` / `tn == t1` on a `Tree | Null` variable printed garbage / false.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val l3: Tree = { "v": 3, "l": null }
+val l2: Tree = { "v": 2, "l": l3 }
+val t1: Tree = { "v": 1, "l": l2 }
+val t2: Tree = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null } } }
+val t3: Tree = { "v": 1, "l": { "v": 2, "l": null } }
+val tn: Tree | Null = t1
+val nn: Tree | Null = null
+print(tn)
+print(nn)
+print(tn == t1)
+print(tn == t2)
+print(tn == t3)
+print(t1 == tn)
+print(nn == null)
+print(tn == null)
+print(tn != null)
+print(tn == nn)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            "null",
+            "true",
+            "true",
+            "false",
+            "true",
+            "true",
+            "false",
+            "true",
+            "false",
+        ]
+    );
+}
+
+#[test]
+fn test_array_of_nullable_records() {
+    // Issue #64: `[tn, nn]` stored garbage and crashed at exit (recursive AND plain records).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+type P = { "v": Int32, "s": String }
+val l3: Tree = { "v": 3, "l": null }
+val t1: Tree = { "v": 1, "l": { "v": 2, "l": l3 } }
+val tn: Tree | Null = t1
+val nn: Tree | Null = null
+val a = [tn, nn, tn]
+print(a)
+print(a[2])
+val p: P = { "v": 7, "s": "x" }
+val pn: P | Null = p
+val pnn: P | Null = null
+print([pn, pnn])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}, null, {"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}]"#,
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            r#"[{"v": 7, "s": "x"}, null]"#,
+        ]
+    );
+}
+
+#[test]
+fn test_typed_map_equality_with_recursive_record_values() {
+    // Issue #64: `m == m2` was false for two maps with equal nested record children (typed-map
+    // `==` compared pointers).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val k = "a"
+val l3: Tree = { "v": 3, "l": null }
+val t: Tree = { "v": 1, "l": { "v": 2, "l": l3 } }
+val tn: Tree | Null = t
+val m = { ...tn, [k]: 9 }
+val m2 = { ...tn, [k]: 9 }
+val m3 = { ...t, [k]: 8 }
+print(m == m2)
+print(m == m3)
+print(m != m3)
+val a: { String: Tree } = { "x": t }
+val b: { String: Tree } = { "x": t }
+val c: { String: Tree } = { "x": l3 }
+print(a == b)
+print(a == c)
+val i1: { String: Int32 } = { "a": 1 }
+val i2: { String: Int32 } = { "a": 1 }
+print(i1 == i2)
+"#);
+    assert_eq!(output, vec!["true", "false", "true", "true", "false", "true"]);
+}
+
+#[test]
+fn test_sum_type_with_nullable_record_child_fields() {
+    // Issue #64: a recursive SUM type with an `E | Null` child segfaulted when built; a sum with a
+    // `P | Null` field did too. Such sums now use the boxed union representation.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type E = { "k": "a" } | { "k": "b", "c": E | Null }
+val a: E = { "k": "a" }
+val x: E = { "k": "b", "c": a }
+val y: E = { "k": "b", "c": null }
+val z: E = { "k": "b", "c": x }
+print(x)
+print(y)
+print(z)
+print(x == x)
+print(z == x)
+val mk = (n: Int32): E => if n == 0 then { "k": "a" } else { "k": "b", "c": mk(n - 1) }
+print(mk(3))
+print(mk(2) == mk(2))
+val en: E | Null = x
+print(en)
+print([en, null])
+type P = { "v": Int32 }
+type F = { "k": "a" } | { "k": "b", "c": P | Null }
+val f1: F = { "k": "b", "c": { "v": 1 } }
+val f2: F = { "k": "b", "c": null }
+print(f1)
+print(f2)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"k": "b", "c": {"k": "a"}}"#,
+            r#"{"k": "b", "c": null}"#,
+            r#"{"k": "b", "c": {"k": "b", "c": {"k": "a"}}}"#,
+            "true",
+            "false",
+            r#"{"k": "b", "c": {"k": "b", "c": {"k": "b", "c": {"k": "a"}}}}"#,
+            "true",
+            r#"{"k": "b", "c": {"k": "a"}}"#,
+            r#"[{"k": "b", "c": {"k": "a"}}, null]"#,
+            r#"{"k": "b", "c": {"v": 1}}"#,
+            r#"{"k": "b", "c": null}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_nullable_record_field_chain_read() {
+    // `obj["level1"]["level2"]` over a sealed record whose field is `R | Null` (raw slot pointer).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type MyType = { "level1": { "level2": String } | Null }
+val obj1: MyType = { "level1": { "level2": "str" } }
+val obj2: MyType = { }
+print(obj1)
+print(obj1["level1"]["level2"])
+print(obj2["level1"]["level2"])
+"#);
+    assert_eq!(output, vec![r#"{"level1": {"level2": "str"}}"#, "str", "null"]);
+}
+
+#[test]
+fn test_nullable_record_eq_does_not_release_borrowed_operand() {
+    // PR #70 review: `tn == j` released the AnyVal operand's box (UAF / hang / "[object]").
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val leaf: Tree = { "v": 2, "l": null }
+val t1: Tree = { "v": 1, "l": leaf }
+val tn: Tree | Null = t1
+val mk = (n: Int32): AnyVal => if n == 0 then { "v": 1, "l": { "v": 2, "l": null } } else "str"
+val j: AnyVal = mk(0)
+print(tn == j)
+print(j)
+print(tn == j)
+val s: AnyVal = mk(1)
+print(tn == s)
+print(s)
+print(tn == "lit")
+print(tn == "lit")
+"#);
+    assert_eq!(
+        output,
+        vec!["true", r#"{"v": 1, "l": {"v": 2, "l": null}}"#, "true", "false", "str", "false", "false"]
+    );
+}
+
+#[test]
+fn test_sum_type_nullable_child_read() {
+    // PR #70 review: `x["c"]` on a boxed sum with an `E | Null` child was typed as a raw nullable
+    // sealed pointer while the slot held a boxed E (segfault).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type E = { "k": "a" } | { "k": "b", "c": E | Null }
+val a: E = { "k": "a" }
+val z: E = { "k": "b", "c": a }
+val y: E = { "k": "b", "c": null }
+val w: E = { "k": "b", "c": z }
+val f = (e: E): Int32 => match e
+  is { "k": "b" } =>
+    print(e["c"])
+    print(e["c"]["k"])
+    1
+  else => 0
+print(f(z))
+print(f(w))
+print(z["c"])
+print(z["c"]["k"])
+print(y["c"])
+print(y["c"] == null)
+print(w["c"]["c"]["k"])
+print(w["c"] == z)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"k": "a"}"#, "a", "1",
+            r#"{"k": "b", "c": {"k": "a"}}"#, "b", "1",
+            r#"{"k": "a"}"#, "a", "null", "true", "a", "true",
+        ]
+    );
+}
+
+#[test]
+fn test_array_of_packed_records_in_union_slots_outlives_source() {
+    // PR #70 review: the array must own its +1 on a packed record element after the source dies.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "v": Int32, "s": String }
+val mk = (): (P | String)[] =>
+  val p: P = { "v": 1, "s": "q" }
+  val a: (P | String)[] = [p, "x"]
+  a
+val a = mk()
+print(a)
+val mk2 = (n: Int32): (P | Null)[] =>
+  val p: P = { "v": n, "s": "q" }
+  val pn: P | Null = p
+  [pn, null]
+val b = mk2(5)
+print(b)
+"#);
+    assert_eq!(
+        output,
+        vec![r#"[{"v": 1, "s": "q"}, "x"]"#, r#"[{"v": 5, "s": "q"}, null]"#]
+    );
+}
+
+#[test]
+fn test_nullable_record_width_subtyping_reprojects_layout() {
+    // `{v,s} | Null` into `{s} | Null` (binding and call arg): field offsets differ, so the raw
+    // pointer must be re-projected, not reinterpreted.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "v": Int32, "s": String }
+type Q = { "s": String }
+val p: P = { "v": 1, "s": "q" }
+val pn: P | Null = p
+val take = (q: Q | Null): String => if q == null then "none" else q["s"]
+print(take(pn))
+print(take(null))
+val qn: Q | Null = pn
+print(qn)
+print(qn["s"])
+"#);
+    assert_eq!(output, vec!["q", "none", r#"{"s": "q"}"#, "q"]);
+}
+
+#[test]
 fn test_computed_key_reduce_string_frequency() {
     // `{ ...acc, [id]: … }` in a reduce callback with a `{ String: Int32 }` seed.
     let output = run(r#"import { print } from "std/io"
@@ -28498,4 +28792,202 @@ val get = (j: AnyVal, k: AnyVal): AnyVal => j[k]
 print("${ get(ra, "b") } ${ get(ra, "zz") }")
 "#);
     assert_eq!(output, vec!["200000", "2 null"]);
+}
+
+// Regression (#71): scalar literal sub-patterns in object patterns (`null`, ints, floats,
+// bools) were silently dropped by the parser (only string literals became value constraints),
+// so `is { "c": null }` matched any record that merely had a `c` field.
+#[test]
+fn test_object_pattern_literal_subpatterns() {
+    let out = run(r#"import { print } from "std/io"
+type R = { "c": Int32 | Null }
+type S = { "k": String, "n": Int32 }
+type B = { "c": Int32 | Null, "xs": Int32[] }
+type Fl = { "ok": Boolean, "f": Float64 }
+
+val isNull = (r: R): String =>
+  match r
+    is { "c": null } => "none"
+    else => "some"
+val lit = (s: S): String =>
+  match s
+    is { "n": 0 } => "zero"
+    is { "k": "a" } => "a"
+    else => "other"
+val boxed = (b: B): String =>
+  match b
+    is { "c": null } => "none"
+    else => "some"
+val flags = (x: Fl): String =>
+  match x
+    is { "ok": true, "f": 1.5 } => "t1.5"
+    is { "ok": false } => "f"
+    else => "other"
+val anyv = (r: AnyVal): String =>
+  match r
+    is { "c": null } => "none"
+    is { "c": 7 } => "seven"
+    else => "some"
+val hasNull = (r: AnyVal): String =>
+  match r
+    has { "c": null } => "none"
+    else => "some"
+val mp = (m: { String: Int32 | Null }): String =>
+  match m
+    is { "c": null } => "none"
+    else => "some"
+
+print(isNull({ "c": 1 }))
+print(isNull({ "c": null }))
+print(lit({ "k": "a", "n": 0 }))
+print(lit({ "k": "a", "n": 1 }))
+print(lit({ "k": "b", "n": 1 }))
+print(boxed({ "c": 1, "xs": [1, 2] }))
+print(boxed({ "c": null, "xs": [1] }))
+print(flags({ "ok": true, "f": 1.5 }))
+print(flags({ "ok": true, "f": 2.5 }))
+print(flags({ "ok": false, "f": 2.5 }))
+print(anyv({ "c": 1 }))
+print(anyv({ "c": null }))
+print(anyv({ "c": 7 }))
+print(anyv({ "d": 1 }))
+print(hasNull({ "c": 1 }))
+print(hasNull({ "c": null }))
+val m: { String: Int32 | Null } = {}
+m["c"] = 3
+print(mp(m))
+m["c"] = null
+print(mp(m))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "some", "none", "zero", "a", "other", "some", "none", "t1.5", "other", "f",
+            "some", "none", "seven", "some", "some", "none", "some", "none",
+        ]
+    );
+}
+
+// Regression (#74): type-name sub-patterns in object patterns (`is { "c": Int32 }`) were
+// silently ignored, so the first arm matched whenever the field was present. They are now a
+// per-field `is T` test.
+#[test]
+fn test_object_pattern_type_subpatterns() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type R = { "c": Int32 | String }
+type N = { "c": Int32 | Null }
+type P = { "name": String }
+type W = { "p": P | Int32 }
+
+val kind = (r: R): String =>
+  match r
+    is { "c": Int32 } => "int"
+    is { "c": String } => "str"
+val anyKind = (r: AnyVal): String =>
+  match r
+    is { "c": Int32 } => "int"
+    is { "c": String } => "str"
+    else => "other"
+val nul = (r: N): String =>
+  match r
+    is { "c": Null } => "null"
+    else => "val"
+val nested = (w: W): String =>
+  match w
+    is { "p": P } => "rec"
+    else => "int"
+val bind = (r: R): String =>
+  match r
+    is { "c": c } => "bound ${ toString(c) }"
+
+print(kind({ "c": 1 }))
+print(kind({ "c": "x" }))
+print(anyKind({ "c": 1 }))
+print(anyKind({ "c": "x" }))
+print(anyKind({ "c": true }))
+print(anyKind({ "d": 1 }))
+print(nul({ "c": null }))
+print(nul({ "c": 4 }))
+print(nested({ "p": { "name": "n" } }))
+print(nested({ "p": 3 }))
+print(bind({ "c": 5 }))
+print(bind({ "c": "s" }))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "int", "str", "int", "str", "other", "other", "null", "val", "rec", "int", "bound 5",
+            "bound s",
+        ]
+    );
+}
+
+// Literal value sub-patterns bind nothing (no shadowing of an enclosing `n`/`ok`) and accept
+// negative numeric literals.
+#[test]
+fn test_object_pattern_literal_no_binding_and_negative() {
+    let out = run(r#"import { print } from "std/io"
+type S = { "n": Int32, "f": Float64 }
+val ok = 1
+val f = (n: Int32, s: S): String =>
+  match s
+    is { "n": -1, "f": -2.5 } => "neg"
+    is { "n": 0 } => "zero"
+    else => "other"
+print(f(5, { "n": -1, "f": -2.5 }))
+print(f(5, { "n": 0, "f": 1.0 }))
+print(f(5, { "n": 3, "f": 1.0 }))
+val g = (x: AnyVal): String =>
+  match x
+    is { "ok": true } => "yes"
+    else => "no"
+print(g({ "ok": true }))
+print(g({ "ok": false }))
+"#);
+    assert_eq!(out, vec!["neg", "zero", "other", "yes", "no"]);
+}
+
+#[test]
+fn test_object_pattern_literal_rejected_in_destructuring() {
+    let err = run_expect_err(r#"val obj = { "n": 0 }
+val { "n": 0 } = obj
+"#);
+    assert!(err.contains("only allowed in `match`"), "{err}");
+}
+
+// #74 review follow-ups: uppercase binders keep binding outside type contexts; `Error` and
+// other types work as field type tests; non-object scrutinees fail the test safely.
+#[test]
+fn test_object_pattern_type_subpatterns_edge_cases() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for } from "std/iter"
+
+val { "Count": Count } = { "Count": 3 }
+print(toString(Count))
+val addP = ({ "V": V }: { "V": Int32 }): Int32 => V + 1
+print(toString(addP({ "V": 4 })))
+[{ "K": 7 }].for(({ "K": K }: { "K": Int32 }) => print(toString(K)))
+val m = (x: { "v": Int32 }): String =>
+  match x
+    is { "v": V } => "got ${ toString(V) }"
+val err = (x: AnyVal): String =>
+  match x
+    is { "r": Error } => "err"
+    is { "r": String } => "str"
+    else => "other"
+val sane = (x: AnyVal): String =>
+  match x
+    is { "c": Int32 } => "int"
+    else => "other"
+print(m({ "v": 9 }))
+print(err({ "r": { "type": "error", "message": "m" } }))
+print(err({ "r": { "name": "n" } }))
+print(err({ "r": "s" }))
+print(sane([1, 2]))
+print(sane(5))
+print(sane({ "d": 1 }))
+"#);
+    assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }

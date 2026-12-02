@@ -700,6 +700,7 @@ fn subst_pattern_anon(pat: &mut TypedPattern, anon_subs: &HashMap<String, Type>)
             for f in fields.iter_mut() {
                 f.ty = subst_anon_type(&f.ty, anon_subs);
                 if let Some(vp) = f.value_pattern.as_mut() { subst_expr_anon(vp, anon_subs); }
+                if let Some(tt) = f.type_test.as_mut() { subst_pattern_anon(tt, anon_subs); }
             }
         }
         TypedPattern::Array { elements, .. } => {
@@ -3219,6 +3220,9 @@ fn subst_pattern(pat: &mut TypedPattern, subs: &HashMap<u32, Type>) {
                 f.ty = subst_type(&f.ty, subs);
                 if let Some(vp) = f.value_pattern.as_mut() {
                     subst_expr(vp, subs);
+                }
+                if let Some(tt) = f.type_test.as_mut() {
+                    subst_pattern(tt, subs);
                 }
             }
         }

@@ -25,7 +25,7 @@ on:
         required: false
         default: true
       linux_only:
-        description: "Build only the linux-x64 leg (cheap PR dry run)."
+        description: "Build only the Linux legs (x64 + arm64), dropping macOS (cheaper PR dry run)."
         type: boolean
         required: false
         default: false
@@ -45,11 +45,13 @@ jobs:
         run: |
           # lin_features: link LLD into lin for the bundled no-C-compiler toolchain (ADR-089).
           linux='{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","artifact":"lin-linux-x86_64","vsix_platform":"linux-x64","lin_features":"--features embedded-lld"}'
+          # Native arm64 runner (public repos); build-toolchain.sh picks the aarch64 musl target from `uname -m`.
+          linux_arm='{"os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","artifact":"lin-linux-arm64","vsix_platform":"linux-arm64","lin_features":"--features embedded-lld"}'
           macos='{"os":"macos-latest","target":"aarch64-apple-darwin","artifact":"lin-macos-arm64","vsix_platform":"darwin-arm64","lin_features":""}'
           if [ "$LINUX_ONLY" = "true" ]; then
-            echo "matrix={\"include\":[$linux]}" >> "$GITHUB_OUTPUT"
+            echo "matrix={\"include\":[$linux,$linux_arm]}" >> "$GITHUB_OUTPUT"
           else
-            echo "matrix={\"include\":[$linux,$macos]}" >> "$GITHUB_OUTPUT"
+            echo "matrix={\"include\":[$linux,$linux_arm,$macos]}" >> "$GITHUB_OUTPUT"
           fi
 
   build:
@@ -99,8 +101,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-release-
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-release-
 
       - name: Build release binaries
         run: |
@@ -163,6 +165,13 @@ jobs:
             --target ${{ matrix.vsix_platform }} \
             -o ../../lin-lang-${{ matrix.vsix_platform }}.vsix
 
+      - name: Record VSIX hash
+        # The exact bytes the verify step inspects; re-checked immediately before publishing so the
+        # Marketplace gets precisely the verified VSIX (portable: shasum exists on Linux + macOS).
+        run: |
+          shasum -a 256 lin-lang-${{ matrix.vsix_platform }}.vsix | awk '{print $1}' > "$RUNNER_TEMP/vsix.sha256"
+          echo "Packaged VSIX sha256: $(cat "$RUNNER_TEMP/vsix.sha256")"
+
       - name: Verify packages (Linux)
         # Unpack the tarball + VSIX as a user would and build/test/run programs with them in an
         # environment with no C compiler or linker at all — BEFORE anything is published.
@@ -179,6 +188,13 @@ jobs:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         working-directory: editors/vscode
         run: |
+          expected="$(cat "$RUNNER_TEMP/vsix.sha256")"
+          actual="$(shasum -a 256 ../../lin-lang-${{ matrix.vsix_platform }}.vsix | awk '{print $1}')"
+          if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+            echo "::error::VSIX changed since verification (expected sha256 '$expected', got '$actual'); refusing to publish"
+            exit 1
+          fi
+          echo "VSIX sha256 matches the recorded package hash: $actual"
           npx @vscode/vsce publish \
             --no-dependencies \
             --skip-duplicate \

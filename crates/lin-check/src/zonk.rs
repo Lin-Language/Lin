@@ -240,7 +240,10 @@ fn zonk_pattern(pat: &mut TypedPattern, subs: &HashMap<u32, Type>) {
         TypedPattern::Literal(e) => zonk_expr(e, subs),
         TypedPattern::Binding(_, ty, _) => *ty = zonk_type(ty, subs),
         TypedPattern::Object { fields, .. } => {
-            for f in fields { f.ty = zonk_type(&f.ty, subs); }
+            for f in fields {
+                f.ty = zonk_type(&f.ty, subs);
+                if let Some(tt) = f.type_test.as_mut() { zonk_pattern(tt, subs); }
+            }
         }
         TypedPattern::Array { elements, .. } => {
             for e in elements { zonk_pattern(e, subs); }

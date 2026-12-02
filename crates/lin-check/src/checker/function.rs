@@ -273,6 +273,14 @@ impl Checker {
         match pattern {
             Pattern::Object(fields, obj_rest, _) => {
                 self.reject_object_pattern_on_int_map(value_ty, !fields.is_empty(), span)?;
+            for f in fields.iter() {
+                    if let Some(vp) = &f.value_pattern {
+                        self.diagnostics.push(Diagnostic::error(
+                            vp.span(),
+                            "literal value patterns are only allowed in `match`/`is` patterns; a destructuring binding must always match".to_string(),
+                        ));
+                    }
+                }
                 let mut typed_fields = Vec::new();
                 // Sub-patterns that are themselves destructuring need their own preamble emitted
                 // AFTER this Destructure has bound the field slot. Collected and recursed below.

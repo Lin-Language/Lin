@@ -20,12 +20,14 @@ impl Checker {
                     key: "type".to_string(),
                     binding_slot: None,
                     value_pattern: Some(Box::new(TypedExpr::StringLit("error".to_string(), Type::Str, span))),
+                    type_test: None,
                     ty: Type::Str,
                 },
                 TypedPatternField {
                     key: "message".to_string(),
                     binding_slot: None,
                     value_pattern: None,
+                    type_test: None,
                     ty: Type::Str,
                 },
             ],
@@ -289,7 +291,28 @@ impl Checker {
                         self.env.fresh_type_var()
                     };
 
+                    // `{ "c": Int32 }` / `{ "c": Person }`: an identifier sub-pattern that names a
+                    // type (and is not a value in scope) is a per-field `is T` test, not a
+                    // binding. Decided here (not in the parser) so destructuring `val { "K": K }`
+                    // and bindings that merely look like type names keep binding.
+                    let type_pat = match &field.pattern {
+                        Pattern::TypeName(n, sp) => Some(Pattern::TypeName(n.clone(), *sp)),
+                        Pattern::Ident(n, sp)
+                            if n.chars().next().is_some_and(|c| c.is_uppercase())
+                                && self.env.lookup(n).is_none()
+                                && resolve_type(
+                                    &lin_parse::ast::TypeExpr::Named(n.clone(), *sp),
+                                    &self.env,
+                                )
+                                .is_ok() =>
+                        {
+                            Some(Pattern::TypeName(n.clone(), *sp))
+                        }
+                        _ => None,
+                    };
+
                     let binding_slot = match &field.pattern {
+                        Pattern::Ident(..) if type_pat.is_some() => None,
                         Pattern::Ident(name, name_span) => {
                             self.check_shadowing(name, *name_span);
                             Some(self.env.define(name.clone(), field_ty.clone(), false))
@@ -303,10 +326,16 @@ impl Checker {
                         None
                     };
 
+                    let type_test = match &type_pat {
+                        Some(tp) => Some(Box::new(self.check_pattern(tp, &field_ty)?)),
+                        None => None,
+                    };
+
                     typed_fields.push(TypedPatternField {
                         key,
                         binding_slot,
                         value_pattern,
+                        type_test,
                         ty: field_ty,
                     });
                 }
@@ -445,6 +474,14 @@ impl Checker {
             Pattern::Wildcard(_) => Ok(self.env.define("_".to_string(), ty.clone(), false)),
             Pattern::Object(fields, rest, span) => {
                 self.reject_object_pattern_on_int_map(ty, !fields.is_empty(), *span)?;
+            for f in fields.iter() {
+                    if let Some(vp) = &f.value_pattern {
+                        self.diagnostics.push(Diagnostic::error(
+                            vp.span(),
+                            "literal value patterns are only allowed in `match`/`is` patterns; a destructuring binding must always match".to_string(),
+                        ));
+                    }
+                }
                 for field in fields {
                     let key = field
                         .key

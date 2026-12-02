@@ -73,8 +73,20 @@ fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
     }
     match expr {
         TypedExpr::LocalGet { .. } => true,
-        TypedExpr::Index { object: container, .. } => {
+        TypedExpr::Index { object: container, key, .. } => {
             matches!(container.ty(), Type::Map { .. })
+                // `(T | Null)["field"]` over a raw nullable receiver lowers to the null-guarded
+                // offset FieldGet below, whose merged result is itself a raw nullable pointer
+                // (a chain like `t["l"]["v"]` over a recursive `Tree | Null`, ADR-095).
+                || (matches!(key.as_ref(), TypedExpr::StringLit(..))
+                    && crate::repr::nullable_sealed_record(&container.ty()).is_some()
+                    && is_raw_nullable_ptr_expr(container))
+                // A sealed-record container's nullable-record FIELD read (`obj["level1"]` where the
+                // field is `R | Null`) lowers to a `FieldGet` yielding the raw slot pointer
+                // (repr `Packed(NullableRecord)`), so a chained `obj["level1"]["level2"]` must also
+                // take the null-guarded offset path rather than the boxed general Index.
+                || matches!(key.as_ref(), TypedExpr::StringLit(name, _, _)
+                    if Type::sealed_fields(&container.ty()).is_some_and(|f| f.contains_key(name.as_str())))
         }
         _ => false,
     }

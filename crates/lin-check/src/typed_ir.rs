@@ -449,6 +449,10 @@ pub struct TypedPatternField {
     pub key: String,
     pub binding_slot: Option<usize>,
     pub value_pattern: Option<Box<TypedExpr>>,
+    /// Type-name sub-pattern (`{ "c": Int32 }`): the field value must satisfy this `is T` test
+    /// (a `TypeCheck`/`TypeCheckDeep`). `None` for bindings and literal constraints.
+    #[serde(default)]
+    pub type_test: Option<Box<TypedPattern>>,
     pub ty: Type,
 }
 
