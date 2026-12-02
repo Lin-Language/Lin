@@ -26223,7 +26223,7 @@ print(n)
 val u: { String: Float64 } | Null = if c then { "a": -3 } else null
 print(u)
 "#);
-    assert_eq!(output, vec!["-0.75", r#"{"b": -2.5}"#, r#"{"a": -3}"#]);
+    assert_eq!(output, vec!["-0.75", r#"{"b": -2.5}"#, r#"{"a": -3.0}"#]);
 }
 
 #[test]
@@ -30693,4 +30693,166 @@ val e: Either<Int32, String> = { "left": 3 }
 print(toString(fromLeft(e, 0)))
 "#);
     assert_eq!(output, vec!["1", "3"]);
+}
+
+#[test]
+fn test_float_display_consistent() {
+    // Issue #111: Float32 shows its shortest f32 round-trip decimal; whole floats keep `.0`
+    // everywhere (scalar, interpolation, objects, maps, arrays, JSON).
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+type P = { "x": Float32, "y": Float64 }
+val a: Float32 = 0.1
+val b: Float64 = 1.0
+val c: Float32 = 2.0
+val big: Float32 = 16777216.0
+print(a)
+print(toString(a))
+print("i ${a} ${b} ${c}")
+print(c)
+print(big)
+print(0.1)
+print({ "a": 1.0, "b": a, "c": 0.1 })
+print(toString({ "a": 1.0 }))
+print({ "o": { "a": 1.0 } })
+print([1.0, 2.5])
+val fa: Float32[] = [0.1, 2.0]
+print(fa)
+val m: { String: Float64 } = { "k": 3.0 }
+print(m)
+val mf: { String: Float32 } = { "k": 0.1 }
+print(mf)
+val p: P = { "x": 0.1, "y": 2.0 }
+print(p)
+print(toJson({ "a": 1.0, "b": a }))
+print(toJson(fa))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "0.1",
+            "0.1",
+            "i 0.1 1.0 2.0",
+            "2.0",
+            "16777216.0",
+            "0.1",
+            r#"{"a": 1.0, "b": 0.1, "c": 0.1}"#,
+            r#"{"a": 1.0}"#,
+            r#"{"o": {"a": 1.0}}"#,
+            "[1.0, 2.5]",
+            "[0.1, 2.0]",
+            r#"{"k": 3.0}"#,
+            r#"{"k": 0.1}"#,
+            r#"{"x": 0.1, "y": 2.0}"#,
+            r#"{"a":1.0,"b":0.1}"#,
+            "[0.1,2.0]",
+        ]
+    );
+}
+
+#[test]
+fn test_float32_boxed_agrees_with_static() {
+    // Issue #111 rework: boxing a Float32 is EXACT (TAG_FLOAT32, f32 bits). Only display formats it
+    // at f32 precision, so every boxed (AnyVal / object / union) computation matches the static one.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val a: Float32 = 0.1
+val a2z: Float32 = 0.0
+val j: AnyVal = a
+val o: AnyVal = { "x": a }
+val n: Float32 | Null = a
+print(a * 3.0)
+print(j * 3.0)
+print(o["x"] * 3.0)
+print(a == 0.1)
+print(j == 0.1)
+print({ "x": a } == { "x": 0.1 })
+print(a > 0.1)
+print(j > 0.1)
+print(o["x"] > 0.1)
+print(j == a)
+print(a < 0.2)
+print(j < 0.2)
+val r1 = match n
+  is 0.1 => "lit"
+  is Float32 => "f32"
+  else => "null"
+print(r1)
+val r2 = match j
+  is Float32 => "isf32"
+  else => "no"
+print(r2)
+val un = (v: AnyVal): Float32 =>
+  match v
+    is Float32 => v
+    else => a2z
+val back = un(j)
+print(back == a)
+print(back)
+print(toString(n))
+print("${n}")
+val fa: Float32[] = [0.1, 0.2]
+val ja: AnyVal = fa
+print(ja[0] == a)
+print(ja[0] * 3.0)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            // arithmetic: static == boxed == object field (all exact f32 widened to f64)
+            "0.30000000447034836", "0.30000000447034836", "0.30000000447034836",
+            // equality: Float32 0.1 is not the Float64 literal 0.1, boxed or not
+            "false", "false", "false",
+            // ordering
+            "true", "true", "true", "true", "true", "true",
+            // match on Float32 | Null: literal arm does not match, `is Float32` does
+            "f32", "isf32",
+            // round trip through AnyVal is lossless and displays as f32
+            "true", "0.1", "0.1", "0.1",
+            // flat Float32[] element vs scalar Float32 agree
+            "true", "0.30000000447034836",
+        ]
+    );
+}
+
+#[test]
+fn test_float32_value_key_width_independent_and_fused_map() {
+    // PR #134 review: `unique` keys (lin_value_key) must not depend on float width (a boxed
+    // Float32 0.5 equals the Float64 0.5), and the get-set-fused string-map counter must work on a
+    // `{ String: Float32 }` map.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { substring } from "std/string"
+import { while } from "std/iter"
+import { unique } from "std/array"
+val x: Float32 = 0.5
+val y: Float64 = 0.5
+val arr: AnyVal[] = [x, y, 0.25]
+print(unique(arr))
+val fa: Float32[] = [0.5, 0.5, 0.25]
+print(unique(fa))
+val one: Float32 = 1.0
+val seq = "ACGTACGTACGT"
+var counts: { String: Float32 } = {}
+var i = 0
+while(() =>
+  if i >= 8 then
+    false
+  else
+    val key = substring(seq, i, i + 4)
+    val cur = counts[key]
+    counts[key] = if cur == null then one else cur + one
+    i = i + 1
+    true
+)
+print(counts)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "[0.5, 0.25]",
+            "[0.5, 0.25]",
+            r#"{"ACGT": 2.0, "CGTA": 2.0, "GTAC": 2.0, "TACG": 2.0}"#,
+        ]
+    );
 }

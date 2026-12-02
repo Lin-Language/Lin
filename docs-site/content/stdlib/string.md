@@ -547,7 +547,9 @@ val toString = (x: AnyVal): String
 
 Render any JSON value as its string representation.
 - **`x`** — the value to stringify.
-- **Returns** the string form of `x`.
+- **Returns** the string form of `x`. Floats use the shortest round-trip decimal at their own
+  precision (a `Float32` `0.1` shows `0.1`) and whole floats keep `.0` (`1.0`), also when nested
+  in objects, maps and arrays.
 
 **Example:**
 

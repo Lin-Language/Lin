@@ -1088,12 +1088,14 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.int_z_extend_or_bit_cast(iv, i64_ty, "gs_pay_i64").into()
             }
             lin_check::types::Type::Float32 | lin_check::types::Type::Float64 => {
-                // Floats are stored as f64 bit-cast to u64 in the slot payload.
+                // Float64: f64 bits; Float32: f32 bits (TAG_FLOAT32).
                 let fv = if val.is_float_value() { val.into_float_value() } else { return val; };
-                let f64v = if ty == &lin_check::types::Type::Float32 {
-                    self.builder.float_ext(fv, self.context.f64_type(), "gs_pay_f64")
-                } else { fv };
-                self.builder.bit_cast(f64v, i64_ty, "gs_pay_f64bits").into()
+                if ty == &lin_check::types::Type::Float32 {
+                    // TAG_FLOAT32 slot payload: f32 bits zero-extended (matches type_tag).
+                    let bits = self.builder.bit_cast(fv, self.context.i32_type(), "gs_pay_f32bits").into_int_value();
+                    return self.builder.int_z_extend_or_bit_cast(bits, i64_ty, "gs_pay_f32").into();
+                }
+                self.builder.bit_cast(fv, i64_ty, "gs_pay_f64bits").into()
             }
             _ => val,
         }
