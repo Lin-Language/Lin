@@ -1401,6 +1401,10 @@ function rememberLinEditor(editor) {
   if (editor && editor.document && editor.document.languageId === "lin") lastLinUri = editor.document.uri;
 }
 
+// Drop the remembered Lin document once its workspace folder is gone.
+function forgetStaleLinEditor() {
+  if (lastLinUri && !workspace.getWorkspaceFolder(lastLinUri)) lastLinUri = undefined;
+}
 
 // Configuration scope for reads/writes of a language/resource setting: the `lin` language plus the
 // active (else most recent) Lin document's URI, else the workspace folder when there is exactly
@@ -1413,7 +1417,7 @@ function linConfigScope() {
   const folders = workspace.workspaceFolders;
   const uri =
     (ed && ed.document && ed.document.languageId === "lin" && ed.document.uri) ||
-    lastLinUri ||
+    (lastLinUri && workspace.getWorkspaceFolder(lastLinUri) && lastLinUri) ||
     (folders && folders.length === 1 ? folders[0].uri : undefined);
   return uri ? { uri, languageId: "lin" } : { languageId: "lin" };
 }
@@ -1458,6 +1462,7 @@ function registerInlayHintCommands(context) {
 
   rememberLinEditor(window.activeTextEditor);
   context.subscriptions.push(window.onDidChangeActiveTextEditor(rememberLinEditor));
+  context.subscriptions.push(workspace.onDidChangeWorkspaceFolders(forgetStaleLinEditor));
 
   const announceWithUndo = async (message, rec) => {
     const choice = await window.showInformationMessage(message, "Undo");
@@ -1778,7 +1783,7 @@ module.exports = {
   // These are pure (no VS Code API) and safe to call directly.
   _test: {
     inlayHintTooltipMarkdown, pickSettingScope, nextInlayHintsEnabled, scopeField, decorateInlayHint,
-    provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope, getPlatformDir, findOnPath,
+    provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope, forgetStaleLinEditor, getPlatformDir, findOnPath,
     INLAY_SETTINGS, INLAY_HIDE_CMDS, INLAY_TOGGLE_CMDS, INLAY_TOOLTIP_TRUSTED_COMMANDS,
     discoverLine, unescapeLinString, stripLineComment, isInsideString, firstStringArg, discoverFileStructure, findDescendantById, fileRecordNeedsReporting, findTestFiles },
 };

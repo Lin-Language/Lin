@@ -13,7 +13,7 @@ const path = require("path");
 const { _test } = require(path.join(__dirname, "..", "client.js"));
 const {
   inlayHintTooltipMarkdown, pickSettingScope, nextInlayHintsEnabled, scopeField, decorateInlayHint,
-  provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope, getPlatformDir,
+  provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope, forgetStaleLinEditor, getPlatformDir,
   INLAY_SETTINGS, INLAY_HIDE_CMDS, INLAY_TOGGLE_CMDS, INLAY_TOOLTIP_TRUSTED_COMMANDS,
 } = _test;
 
@@ -282,6 +282,27 @@ test("editor setting is scoped to the most recent Lin document; lin.* is unscope
   assert.deepStrictEqual(configCalls[0], { section: "editor", scope: { uri: linUri, languageId: "lin" } });
   assert.deepStrictEqual(configCalls[1], { section: "lin", scope: undefined });
   vscode.window.activeTextEditor = undefined;
+});
+
+test("stale lastLinUri is ignored once its folder is gone, and cleared on folder removal", () => {
+  resetConfig();
+  const a = { fsPath: "/a/x.lin" };
+  const folderA = { uri: { fsPath: "/a" }, name: "a" };
+  const folderB = { uri: { fsPath: "/b" }, name: "b" };
+  vscode.workspace.workspaceFolders = [folderA, folderB];
+  vscode.workspace.getWorkspaceFolder = (u) => (u === a ? folderA : undefined);
+  rememberLinEditor({ document: { languageId: "lin", uri: a } });
+  assert.deepStrictEqual(linConfigScope(), { uri: a, languageId: "lin" });
+  // Folder A removed: the URI no longer resolves, so multi-root falls back to no folder scope.
+  vscode.workspace.workspaceFolders = [folderB];
+  vscode.workspace.getWorkspaceFolder = () => undefined;
+  assert.deepStrictEqual(linConfigScope(), { uri: folderB.uri, languageId: "lin" });
+  vscode.workspace.workspaceFolders = [folderB, { uri: { fsPath: "/c" }, name: "c" }];
+  assert.deepStrictEqual(linConfigScope(), { languageId: "lin" });
+  // Even if the folder reappears, the change handler cleared the memory.
+  forgetStaleLinEditor();
+  vscode.workspace.getWorkspaceFolder = () => folderA;
+  assert.deepStrictEqual(linConfigScope(), { languageId: "lin" });
 });
 
 test("getPlatformDir: known targets map; unknown archs/platforms are null", () => {
