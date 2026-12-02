@@ -31445,3 +31445,75 @@ print(ha)
     assert_eq!(output, vec!["3000000".to_string(), r#"[{"z": 1, "s": "a fairly long payload string for the record"}, null]"#.to_string()]);
 }
 
+
+#[test]
+fn test_nullable_record_set_into_flat_and_sealed_and_oob_no_leak() {
+    // Re-review of #140: `lin_array_set` only MOVES a box into a tagged (0xFF) in-range slot. A flat
+    // scalar buffer, a sealed record array, and an out-of-range index must not leak the box's struct
+    // reference (the runtime-decided `lin_array_set_owned`).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Z = { "z": Int32, "s": String }
+val mk = (b: Boolean): Z | Null => if b then { "z": 5, "s": "a fairly long payload string for the record" } else null
+var flat: AnyVal = [1, 2]
+val zs: Z[] = [{ "z": 1, "s": "a" }, { "z": 2, "s": "b" }]
+var sealed: AnyVal = zs
+val ha: AnyVal[] = [1, "x"]
+var n = 0
+range(0, 1000000).for(i =>
+  flat[0] = mk(true)
+  sealed[0] = mk(true)
+  sealed[1] = mk(false)
+  ha[5] = mk(true)
+  n = n + 1
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["1000000"]);
+}
+
+#[test]
+fn test_nullable_record_set_into_tuple_slots() {
+    // Re-review of #140: a tuple is always tagged, so a raw `Z | Null` / AnyVal value stored into a
+    // mixed-type tuple slot must be boxed (it previously stored the raw struct pointer).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+val mk = (b: Boolean): Z | Null => if b then { "z": 5 } else null
+val t = [mk(true), 1]
+t[0] = mk(false)
+print(t)
+t[0] = mk(true)
+print(t)
+val u: [AnyVal, Int32] = [1, 2]
+u[0] = mk(true)
+print(u)
+"#);
+    assert_eq!(output, vec![r#"[null, 1]"#, r#"[{"z": 5}, 1]"#, r#"[{"z": 5}, 2]"#]);
+}
+
+#[test]
+fn test_nested_set_into_typed_nullable_record_array_from_map_read() {
+    // Re-review of #140: a nested write into a typed `(Z | Null)[]` reached through a map read
+    // (`(Z | Null)[] | Null` container) must NOT be boxed as if the slot were dynamic (that sent a
+    // TaggedVal to the sealed-array branch: crash / leak / dropped null). NOTE: the nested write
+    // itself is a pre-existing no-op on master (the container is the boxed map-read clone), so this
+    // asserts only that it neither crashes nor leaks, not the stored value.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+type Z = { "z": Int32, "s": String }
+val mk = (b: Boolean): Z | Null => if b then { "z": 5, "s": "a fairly long payload string for the record" } else null
+val m: { String: (Z | Null)[] } = { "k": [mk(true)] }
+m["k"][0] = mk(false)
+print(length(m["k"]))
+var n = 0
+range(0, 1000000).for(i =>
+  m["k"][0] = mk(true)
+  m["k"][0] = mk(false)
+  n = n + 1
+)
+print(n)
+print(length(m["k"]))
+"#);
+    assert_eq!(output, vec!["1", "1000000", "1"]);
+}

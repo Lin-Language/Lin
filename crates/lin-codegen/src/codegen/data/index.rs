@@ -1122,15 +1122,26 @@ impl<'ctx> Codegen<'ctx> {
         // ONLY when the destination SLOT is dynamic (AnyVal / non-nullable-record union). A typed
         // `(T | Null)[]` / `{ K: T | Null }` slot stores the raw struct pointer and must be left alone
         // (also the combinators' own copy-in/merge IndexSets over such arrays).
-        let dyn_slot = |t: &Type| matches!(t, Type::TypeVar(_))
-            || (matches!(t, Type::Union(_)) && Self::nullable_sealed_record_type(t).is_none() && !Self::is_named_nullable_union(t));
-        let dyn_dest = match obj_ty {
-            Type::Array(e) => dyn_slot(e),
-            Type::FixedArray(es) => !es.is_empty() && es.iter().all(|e| dyn_slot(e)),
-            Type::Map { value: e, .. } => dyn_slot(e),
-            Type::Object { sealed: false, .. } | Type::Union(_) | Type::TypeVar(_) => true,
-            _ => false,
-        };
+        fn dyn_slot(t: &Type) -> bool {
+            matches!(t, Type::TypeVar(_))
+                || (matches!(t, Type::Union(_))
+                    && Codegen::nullable_sealed_record_type(t).is_none()
+                    && !Codegen::is_named_nullable_union(t))
+        }
+        // Is the CONTAINER one whose slots are dynamic (boxed)? A union container is dynamic only
+        // when one of its non-Null variants is (a typed `(Z | Null)[] | Null` map read is NOT).
+        fn dyn_container(t: &Type) -> bool {
+            match t {
+                Type::Array(e) => dyn_slot(e),
+                // Tuples are always tagged, whatever their element types.
+                Type::FixedArray(_) => true,
+                Type::Map { value: e, .. } => dyn_slot(e),
+                Type::Object { sealed: false, .. } | Type::TypeVar(_) => true,
+                Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(dyn_container),
+                _ => false,
+            }
+        }
+        let dyn_dest = dyn_container(obj_ty);
         if val_repr.nullable_record_fields().is_some()
             && value.is_pointer_value()
             && Self::nullable_sealed_record_type(val_ty).is_some()
@@ -1138,28 +1149,38 @@ impl<'ctx> Codegen<'ctx> {
         {
             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
             let boxed = self.box_nullable_record(value.into_pointer_value(), llvm_fn);
-            // Does the underlying set MOVE the box (`lin_array_set` raw copy, no inner retain)? A
-            // static array does; so does a union/AnyVal container with a CONCRETE int key that is not
-            // an int-keyed map (the `emit_array_set` arm below). A runtime-typed key retains in the
-            // array branch, and map/object sets retain.
-            let moved = match obj_ty {
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let i64_ty = self.context.i64_type();
+            let owned_set = self.get_or_declare_fn("lin_array_set_owned",
+                self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+            // Array destinations (static array / tuple, or a union/AnyVal container indexed by a
+            // CONCRETE int that is not an int-keyed map) go through `lin_array_set_owned`, which
+            // consumes the box: the RUNTIME decides move (tagged slot) vs copy+release (flat, sealed,
+            // out of range). Everything else (map / object / runtime-typed key) retains the box, so
+            // release ours after.
+            let has_int_map = |vs: &[Type]| vs.iter().any(|v| matches!(v, Type::Map { key: k, .. } if k.is_integer()));
+            let array_dest = match obj_ty {
                 Type::Array(_) | Type::FixedArray(_) => true,
-                Type::Union(vs) => key.is_int_value()
-                    && !vs.iter().any(|v| matches!(v, Type::Map { key: k, .. } if k.is_integer())),
+                Type::Union(vs) => key.is_int_value() && !has_int_map(vs),
                 Type::TypeVar(_) => key.is_int_value(),
                 _ => false,
             };
-            self.compile_ir_index_set(obj, key, boxed, obj_ty, key_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque(), nonneg, proven_inbounds);
-            if moved {
-                // `lin_array_set` raw-copied the 16 bytes (the slot owns the inner struct ref): only
-                // the now-orphaned source shell remains.
-                let free_shell = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[self.context.ptr_type(AddressSpace::default()).into()], false));
-                self.builder.call(free_shell, &[boxed.into()], "");
+            if array_dest {
+                let container = if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+                    obj
+                } else if obj.is_pointer_value() {
+                    self.builder.call(self.rt.unbox_ptr, &[obj.into()], "iset_unbox").try_as_basic_value().unwrap_basic()
+                } else {
+                    obj
+                };
+                let idx = self.array_index_to_i64(key, key_ty);
+                self.builder.call(owned_set, &[container.into(), idx.into(), boxed.into()], "");
             } else {
+                self.compile_ir_index_set(obj, key, boxed, obj_ty, key_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque(), nonneg, proven_inbounds);
                 self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
             }
-            // Consume the container-insert reference the IR put on the struct.
-            self.emit_release_repr(value, val_ty, val_repr);
+            // (The IR takes no container-insert reference for this case — see
+            // `index_set_dynamic_container` in lowering — so the box accounts for the slot.)
             return;
         }
         // Resolve an object key to a raw `LinString*`. A string key that is a callback param
