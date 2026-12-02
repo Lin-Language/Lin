@@ -2027,6 +2027,52 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // `rng["state"] = rng["state"] + rng["inc"]`; reading first is correct).
                         let obj_temp = lower_expr(object, builder, ctx);
                         let val_temp = lower_expr(value, builder, ctx);
+                        let object_full_ty = object.ty();
+                        if is_nullable_sealed_record(&object_full_ty) {
+                            // The container is a raw NULLABLE record pointer (`m["k"]` over a record
+                            // map, or a nullable record field) whose static type was stripped to the
+                            // inner record for this write (#141). Guard on null (a write through an
+                            // absent record is a no-op), then pun the pointer to the packed record
+                            // (identity cast) so the FieldSet's operand repr matches its `obj_ty`.
+                            let null_c = builder.const_temp(Const::Null);
+                            let is_null_t = builder.alloc_temp(Type::Bool);
+                            builder.emit(Instruction::Binary {
+                                dst: is_null_t,
+                                op: BinOp::Eq,
+                                lhs: obj_temp,
+                                rhs: null_c,
+                                operand_ty: object_full_ty.clone(),
+                                ty: Type::Bool,
+                            });
+                            let skip_bb = builder.alloc_block("nr_set_null");
+                            let set_bb = builder.alloc_block("nr_set_hit");
+                            let merge_bb = builder.alloc_block("nr_set_mrg");
+                            builder.terminate(Terminator::CondJump {
+                                cond: is_null_t,
+                                then_block: skip_bb,
+                                else_block: set_bb,
+                            });
+                            builder.switch_to(skip_bb);
+                            builder.terminate(Terminator::Jump(merge_bb));
+                            builder.switch_to(set_bb);
+                            let inner = builder.alloc_temp(obj_ty.clone());
+                            builder.emit(Instruction::Coerce {
+                                dst: inner,
+                                src: obj_temp,
+                                from_ty: object_full_ty,
+                                to_ty: obj_ty.clone(),
+                            });
+                            builder.emit(Instruction::FieldSet {
+                                object: inner,
+                                field: name.clone(),
+                                value: val_temp,
+                                obj_ty: obj_ty.clone(),
+                                val_ty,
+                            });
+                            builder.terminate(Terminator::Jump(merge_bb));
+                            builder.switch_to(merge_bb);
+                            return val_temp;
+                        }
                         builder.emit(Instruction::FieldSet {
                             object: obj_temp,
                             field: name.clone(),

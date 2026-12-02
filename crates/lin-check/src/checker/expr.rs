@@ -3147,6 +3147,16 @@ impl Checker {
             self.clear_index_narrowings_for(root);
         }
         let obj_ty = typed_obj.ty();
+        // Only a nullable field of a RECORD parent (declared string-literal key) is rejected; map
+        // and array element places keep their existing (vivifying / lenient) behaviour.
+        let was_nullable = matches!(&obj_ty, Type::Union(vs) if vs.iter().any(|t| matches!(t, Type::Null)))
+            && match &typed_obj {
+                TypedExpr::Index { object: parent, key: pk, .. } => match (parent.ty(), pk.as_ref()) {
+                    (Type::Object { fields, .. }, TypedExpr::StringLit(name, _, _)) => !fields.is_empty() && fields.contains_key(name),
+                    _ => false,
+                },
+                _ => false,
+            };
         // A nullable map/object slot reached via a (safe) nested index — e.g. `m[k]` typed
         // `Map | Null` from `outer[i]` — is still a writable map/object. Strip the `Null` so the
         // value is checked against the real slot value type (driving tuple/width coercion), rather
@@ -3162,6 +3172,17 @@ impl Checker {
             }
             _ => obj_ty,
         };
+        // A *record* has no vivification (spec §6.1: only absent map levels are created), so a
+        // write through a possibly-null record has nowhere to go. Reject it and ask for narrowing.
+        if was_nullable && matches!(obj_ty, Type::Object { .. }) {
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "cannot assign through a possibly-null value of type `{} | Null`; narrow it first by binding it to a local (e.g. `val x = <place>`, then `if x != null then x[..] = ..`)",
+                    obj_ty
+                ),
+            ));
+        }
         let typed_value = match &obj_ty {
             Type::Object { fields, .. } => {
                 if let TypedExpr::StringLit(ref key_str, _, _) = typed_key {

@@ -31797,3 +31797,117 @@ print(length(m["k"]))
 "#);
     assert_eq!(output, vec!["1", "1000000", "1"]);
 }
+
+#[test]
+fn test_write_through_nullable_record_field_is_compile_error() {
+    // #141: used to panic the repr Stage-2 oracle. A record has no vivification, so a write
+    // through a possibly-null record must be rejected with a request to narrow first.
+    let err = run_expect_err(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+type O = { "i": Z | Null }
+val a: O = { "i": { "z": 1 } }
+a["i"]["z"] = 99
+print(a["i"]["z"])
+"#);
+    assert!(
+        err.contains("cannot assign through a possibly-null value of type `{ \"z\": Int32 } | Null`; narrow it first"),
+        "expected narrow-first diagnostic, got: {}",
+        err
+    );
+    assert!(!err.contains("panicked"), "compiler must not panic: {}", err);
+}
+
+#[test]
+fn test_write_through_inline_nullable_record_field_is_compile_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+var a: { "i": { "z": Int32 } | Null } = { "i": null }
+a["i"]["z"] = 99
+print(a["i"])
+"#);
+    assert!(err.contains("narrow it first"), "got: {}", err);
+    assert!(!err.contains("panicked"), "compiler must not panic: {}", err);
+}
+
+#[test]
+fn test_place_narrowed_nullable_record_field_reads() {
+    // #141: reads under `if rec["i"] != null` null-dereffed at runtime. Cover `+ 1`, a typed
+    // `val`, a call into a function taking the non-null record, and the narrowed write.
+    let output = run(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+type O = { "i": Z | Null }
+val f = (z: Z): Int32 => z["z"] * 10
+val a: O = { "i": { "z": 1 } }
+if a["i"] != null then
+  val s = a["i"]["z"] + 1
+  val n: Int32 = a["i"]["z"]
+  print(s)
+  print(n)
+if a["i"] != null then
+  val r = f(a["i"])
+  print(r)
+if a["i"] != null then
+  a["i"]["z"] = 99
+print(a["i"]["z"])
+val b: O = { "i": null }
+if b["i"] != null then
+  b["i"]["z"] = 7
+print(b["i"])
+"#);
+    assert_eq!(output, vec!["2", "1", "10", "99", "null"]);
+}
+
+#[test]
+fn test_place_narrowed_nullable_union_and_array_fields() {
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+type Z1 = { "k": "a", "z": Int32 }
+type Z2 = { "k": "b", "w": Int32 }
+type U = { "i": Z1 | Z2 | Null }
+val u: U = { "i": { "k": "a", "z": 1 } }
+if u["i"] != null then
+  match u["i"]
+    is Z1 => print(u["i"]["z"])
+    else => print("other")
+type Z = { "z": Int32 }
+type A = { "i": Z[] | Null }
+val a: A = { "i": [{ "z": 5 }, { "z": 6 }] }
+if a["i"] != null then
+  print(length(a["i"]))
+  print(a["i"][1]["z"])
+"#);
+    assert_eq!(output, vec!["1", "2", "6"]);
+}
+
+#[test]
+fn test_place_narrowed_nullable_parent_field() {
+    let output = run(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+type O = { "i": Z | Null }
+type P = { "o": O | Null }
+val b: P = { "o": { "i": { "z": 1 } } }
+if b["o"] != null then
+  print(b["o"]["i"]["z"] ?? 0)
+  val q = b["o"]["i"]
+  if q != null then
+    q["z"] = 5
+print(b["o"]["i"]["z"] ?? 0)
+"#);
+    assert_eq!(output, vec!["1", "5"]);
+}
+
+#[test]
+fn test_map_and_array_record_element_writes_still_compile() {
+    // #141 regression guard: the un-narrowed-write error is only for a nullable record FIELD of a
+    // record; map-value and array-element record writes still compile and run without panicking
+    // (the nested write is a pre-existing value-copy no-op, so the read-back is unchanged).
+    let output = run(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+val m: { String: Z } = { "a": { "z": 1 } }
+m["a"]["z"] = 5
+print(m["a"]["z"] ?? 0)
+val arr: Z[] = [{ "z": 1 }]
+arr[0]["z"] = 3
+print(arr[0]["z"])
+"#);
+    assert_eq!(output, vec!["1", "3"]);
+}
