@@ -29275,3 +29275,72 @@ print(toString(f(20000000)))
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["60000000"]);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_match_no_leak() {
+    // `match r is P` over a `P | Null` scrutinee boxes it with `lin_box_record` (retains); the box
+    // must be fully released, not just its shell.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val f = (n: Int32): Int32 =>
+  var t = 0
+  range(0, n).for(i =>
+    val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
+    val k = match r
+      is P => 1
+      else => 0
+    t = t + k)
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_captured_var_assign_no_leak() {
+    // A `T | Null` var captured by a closure, reassigned from an if/else record-or-null.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val f = (n: Int32): Int32 =>
+  var r: P | Null = null
+  var t = 0
+  range(0, n).for(i =>
+    r = if i % 2 == 0 then { "x": i, "y": i } else null
+    t = t + (if r == null then 0 else 1))
+  t
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[test]
+fn test_named_nullable_union_val_bind_no_double_release() {
+    // `val nx: Node | Null = n["next"]` (Named|Null source: codegen forwards the raw pointer) must
+    // not be registered for release a second time; `n` stays in use afterwards.
+    let out = run(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type Node = { "v": Int32, "next": Node | Null }
+
+val f = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i =>
+    val node: Node = { "v": i, "next": { "v": i + 1, "next": null } }
+    val nx: Node | Null = node["next"]
+    s = s + (if nx == null then 0 else 1) + node["v"] % 3)
+  s
+print(toString(f(100000)))
+"##);
+    assert_eq!(out, vec!["199999"]);
+}

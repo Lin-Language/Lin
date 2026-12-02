@@ -747,7 +747,10 @@ pub(crate) fn lower_match(
         // a union (then it forwards the existing box). Nothing else owns that box, so without
         // this it leaked once per match evaluation (#126; a sealed record leaked the same way).
         if boxed != raw_scrut {
-            if is_sealed_scalar_repr(&scrut_ty) {
+            if is_sealed_scalar_repr(&scrut_ty)
+                || is_nullable_sealed_record(&scrut_ty)
+                || crate::repr::is_named_nullable_union(&scrut_ty)
+            {
                 // The sealed->Json box owns its own +1 of the struct (`lin_box_record` retains,
                 // or a fresh materialised map): release shell AND inner at scope exit.
                 builder.register_owned(boxed, Type::TypeVar(u32::MAX));

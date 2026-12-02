@@ -293,6 +293,7 @@ pub(crate) fn coerce_and_own_store(t: Temp, value_ty: &Type, slot_ty: &Type, bui
     );
     let coerced = coerce_to_slot_type(t, value_ty, slot_ty, builder);
     let stored = own_for_store(coerced, slot_ty, builder);
+    register_nr_projection(t, coerced, value_ty, slot_ty, builder);
     if made_fresh_box {
         builder.emit(Instruction::FreeBoxShell { val: coerced });
     }
