@@ -1891,7 +1891,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // TypeVar/Named), so `is_compatible` is exact rather than permissive.
             // Object patterns and TypeCheckDeep are excluded (they do structural field checks,
             // not just tag checks, so we never elide them here).
-            if !matches!(pattern, TypedPattern::Object { .. } | TypedPattern::Array { .. } | TypedPattern::TypeCheckDeep(..)) {
+            // A `TypeCheckDeep` against a map type IS elidable when the static type already is that
+            // map type (`m is F` with `m: F`): the value conforms by construction, so don't walk it.
+            let elidable = match pattern {
+                TypedPattern::Object { .. } | TypedPattern::Array { .. } => false,
+                TypedPattern::TypeCheckDeep(t, _, _) => matches!(t, Type::Map { .. }),
+                _ => true,
+            };
+            if elidable {
                 let (check_ty, _) = pattern_type_check(pattern);
                 if is_definitely_subtype(&val_ty, &check_ty) {
                     // Lower expr for side-effects; the owned temp (if any) is registered in the

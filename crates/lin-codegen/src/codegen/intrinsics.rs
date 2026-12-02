@@ -1522,7 +1522,8 @@ impl<'ctx> Codegen<'ctx> {
 //   KIND_FIXED  (7)  u32 len, then len * u32 offsets
 //   KIND_OBJECT (8)  u32 nfields, then nfields * { u16 key_len, key_bytes, u8 nullable, u32 off }
 //   KIND_UNION  (9)  u32 nvariants, then nvariants * u32 offsets
-//   KIND_MAP    (11) u32 value_offset           string-keyed `{ String: T }`; values validated + converted
+//   KIND_MAP    (11) u32 value_offset, u8 value_needs_conv   string-keyed `{ String: T }`; values validated + converted
+//   KIND_CONV   (12) u32 inner_offset          wraps a node whose subtree contains a string-keyed map
 //   KIND_STRLIT (10) u16 lit_len, lit_bytes      value must be a string equal to this literal
 const KIND_JSON: u8 = 0;
 const KIND_NULL: u8 = 1;
@@ -1536,6 +1537,7 @@ const KIND_OBJECT: u8 = 8;
 const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
 const KIND_MAP: u8 = 11;
+const KIND_CONV: u8 = 12;
 
 struct DescEncoder<'a> {
     buf: Vec<u8>,
@@ -1609,6 +1611,66 @@ impl<'a> DescEncoder<'a> {
     /// Write the node header for `ty` at the current buffer position (which the caller has
     /// already recorded as this node's offset), appending and back-patching any children.
     fn write_node(&mut self, ty: &Type) {
+        // A subtree containing a string-keyed map may need its decoded value rebuilt (numeric
+        // conversion, TAG_RECORD materialisation): mark it with a KIND_CONV wrapper so the
+        // runtime decoder walks it; subtrees without maps stay on the zero-copy validate path.
+        if self.contains_str_map(ty, &mut Vec::new()) {
+            self.put_u8(KIND_CONV);
+            let slot = self.reserve_u32();
+            let inner = self.buf.len() as u32;
+            self.write_node_inner(ty);
+            self.patch_u32(slot, inner);
+        } else {
+            self.write_node_inner(ty);
+        }
+    }
+
+    /// Does `ty` contain a string-keyed `{ String: T }` map anywhere (cycle-guarded)?
+    fn contains_str_map(&self, ty: &Type, seen: &mut Vec<String>) -> bool {
+        match ty {
+            Type::Map { key, .. } => !key.is_integer(),
+            Type::Array(i) => self.contains_str_map(i, seen),
+            Type::FixedArray(es) => es.iter().any(|e| self.contains_str_map(e, seen)),
+            Type::Union(vs) => vs.iter().any(|v| self.contains_str_map(v, seen)),
+            Type::Object { fields, .. } => fields.values().any(|f| self.contains_str_map(f, seen)),
+            Type::Named(n) => {
+                if seen.contains(n) { return false; }
+                seen.push(n.clone());
+                match self.named.get(n) {
+                    Some(b) => self.contains_str_map(b, seen),
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Can decoding a map VALUE of type `ty` ever require a converted/rebuilt value? True when it
+    /// reaches a numeric leaf (representation conversion) or a nested string-keyed map (record
+    /// materialisation). `{ String: String | Null }` and friends need no per-value decode.
+    fn value_needs_conv(&self, ty: &Type, seen: &mut Vec<String>) -> bool {
+        match ty {
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntLit(_)
+            | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+            | Type::Float32 | Type::Float64 => true,
+            Type::Map { key, .. } => !key.is_integer(),
+            Type::Array(i) => self.value_needs_conv(i, seen),
+            Type::FixedArray(es) => es.iter().any(|e| self.value_needs_conv(e, seen)),
+            Type::Union(vs) => vs.iter().any(|v| self.value_needs_conv(v, seen)),
+            Type::Object { fields, .. } => fields.values().any(|f| self.value_needs_conv(f, seen)),
+            Type::Named(n) => {
+                if seen.contains(n) { return false; }
+                seen.push(n.clone());
+                match self.named.get(n) {
+                    Some(b) => self.value_needs_conv(b, seen),
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn write_node_inner(&mut self, ty: &Type) {
         match ty {
             Type::Null => self.put_u8(KIND_NULL),
             Type::Bool => self.put_u8(KIND_BOOL),
@@ -1653,6 +1715,8 @@ impl<'a> DescEncoder<'a> {
             Type::Map { key, value, .. } if !key.is_integer() => {
                 self.put_u8(KIND_MAP);
                 let slot = self.reserve_u32();
+                let needs = self.value_needs_conv(value, &mut Vec::new());
+                self.put_u8(needs as u8);
                 let off = self.encode(value);
                 self.patch_u32(slot, off);
             }

@@ -2808,19 +2808,24 @@ else
 - Recursive types (e.g. `type Tree = { "value": Int32, "children": Tree[] }`) are supported.
 
 - **String-keyed maps** (`type M = { String: T }`, #148): the value must be object-shaped with
-  string keys (an int-keyed or dense map is rejected, and so is the decode `Error` object, the
-  same discriminant `is Error` uses), and **every value** is validated against `T`. The result is a
-  freshly built map carrying `T`'s representation: integers decoded into `{ String: Float64 }` /
-  `Float32` are stored as floats, an integral float into an integer map becomes an integer
-  (non-integral is an error), and a sealed record input is materialised to a real map. A map whose
-  values need no conversion (`String`, `Boolean`, records, arrays, `AnyVal`) is returned zero-copy.
-  Conversion applies to maps (including maps nested in maps and union members); a map reached
-  through a record field or array element is validated but not rebuilt.
+  string keys (an int-keyed or dense map is rejected), and **every value** is validated against
+  `T`. (A legitimate JSON object that merely looks like the decode `Error` — `"type": "error"` +
+  `"message"` — still decodes; only the `is M` test excludes that shape.) The result carries
+  `T`'s representation, built as a fresh map only when something changed: integers decoded into
+  `{ String: Float64 }` / `Float32` (also through unions such as `Float64 | Null`, nested maps,
+  and maps inside records and arrays) are stored as floats, an integral float into an integer map
+  becomes an integer (non-integral is an error), and a sealed record input is materialised to a
+  real map. Integer tags of another width are left as-is (their 64-bit payload reads exactly). A
+  map needing no change (`String`, `Boolean`, records, `AnyVal` values) is returned zero-copy.
+  Integer targets range-check every integer width (a `UInt32` 4000000000 is rejected by `Int32`).
 
 `x is M` for `M = { String: T }` follows `is` on records (SPECIFICATION §11.1): it deep-checks
-every value against `T` with the same validator (no conversion; O(n)). When `T` is `AnyVal` the
-per-value walk is skipped and the test stays O(1) structural (object-shaped, string keys, not the
-decode `Error`).
+every value against `T` with the same validator (O(n)), but since `is` converts nothing, a numeric
+map value must already have the target representation: a float target requires the exact float
+width (an integer-tagged value is **not** a `Float64` map value), an integer target requires an
+integer tag. The decode `Error` object is not a map. When `T` is `AnyVal` the per-value walk is
+skipped and the test stays O(1) structural. `m is M` with `m` statically of type `M` is folded to
+`true` at compile time.
 
 Array, fixed-array, and union targets must be named via a `type` alias (the receiver must be a
 bare type name): `type IntArr = Int32[]; IntArr.fromJson([1, 2, 3])`.

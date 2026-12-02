@@ -258,7 +258,8 @@ impl Checker {
                     // runtime validator, so the existing path handles scalar members too.
                     Type::Union(ref members) => members.iter().any(|m| {
                         matches!(m, Type::Object { fields, .. } if !fields.is_empty())
-                            || matches!(m, Type::Map { key, .. } if !key.is_integer())
+                            || matches!(m, Type::Map { key, value, .. }
+                                if !key.is_integer() && !matches!(**value, Type::TypeVar(_)))
                     }),
                     _ => false,
                 };

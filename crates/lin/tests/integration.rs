@@ -31479,6 +31479,70 @@ print(N.fromJson(bad) is Error)
     );
 }
 
+// #148 review follow-ups: union/nested conversion, strict `is`, int range, Error-shaped data.
+#[test]
+fn from_json_string_map_review_cases_issue_148() {
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type F = { String: Float64 }
+type FN = { String: Float64 | Null }
+type FS = { String: Float64 | String }
+type SN = { String: String | Null }
+type S = { String: String }
+type R = { "m": { String: Float64 } }
+type A = { String: Float64 }[]
+type I32 = Int32
+type I8 = Int8
+type W = { "inner": S }
+type N2 = { String: S }
+val raw: AnyVal = { "a": 1, "b": 2 }
+val r1 = FN.fromJson(raw)
+match r1
+  is Error => print("err")
+  else => print((r1["a"] ?? 0.0) + 0.5)
+val r2 = FS.fromJson(raw)
+match r2
+  is Error => print("err")
+  else => print(r2["b"] ?? 0.0)
+print(raw is F)
+val rr: AnyVal = { "m": { "a": 1 } }
+val r3 = R.fromJson(rr)
+match r3
+  is Error => print("err")
+  else => print((r3["m"]["a"] ?? 0.0) + 0.5)
+val ra: AnyVal = [{ "a": 1 }]
+val r4 = A.fromJson(ra)
+match r4
+  is Error => print("err")
+  else => print((r4[0]["a"] ?? 0.0) + 0.5)
+val u: UInt32 = 4000000000
+val ua: AnyVal = u
+print(I32.fromJson(ua) is Error)
+val u8: UInt8 = 200
+val u8a: AnyVal = u8
+print(I8.fromJson(u8a) is Error)
+val e: AnyVal = { "type": "error", "message": "x" }
+val w: AnyVal = { "inner": e }
+print(W.fromJson(w) is Error)
+val n2: AnyVal = { "k": e }
+print(N2.fromJson(n2) is Error)
+print(e is S)
+val sn: AnyVal = { "a": "x", "b": null }
+print(SN.fromJson(sn) is Error)
+val m: F = { "a": 1.5 }
+print(m is F)
+val ff: AnyVal = { "a": 1.5 }
+print(ff is F)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "1.5", "2.0", "false", "1.5", "1.5", "true", "true", "false", "false", "false",
+            "false", "true", "true",
+        ]
+    );
+}
+
 #[test]
 fn read_json_decoded_map_narrows_and_assigns_issue_143() {
     let path = std::env::temp_dir().join(format!("lin_issue143_{}.json", std::process::id()));
