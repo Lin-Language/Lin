@@ -207,6 +207,8 @@ impl Checker {
                         ));
                     }
                 }
+                        // #82: a string-map scrutinee is recorded alias-peeled so lowering sees the Map.
+                        let ty = self.string_map_peeled(&ty).map(|(p, _)| p).unwrap_or(ty);
                         // First store the whole object in a temp slot.
                         let obj_slot = self.env.define("__destr_obj".to_string(), ty.clone(), false);
                         let mut typed_fields = Vec::new();

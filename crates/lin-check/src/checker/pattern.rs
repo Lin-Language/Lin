@@ -649,19 +649,34 @@ impl Checker {
 }
 
 impl Checker {
-    /// An object pattern that names fields can never match an integer-keyed map `{ Int: V }` (its
-    /// keys are not strings), and would otherwise bind untyped Nulls. Reject it (issue #32). Aliases
-    /// are peeled via `resolve_named_body` (chains), and `| Null` is ignored: the pattern is rejected
-    /// only when EVERY non-Null variant of the scrutinee type is an int-keyed map, so a union that also
-    /// has a record/AnyVal variant (which the pattern may legitimately target) is left alone. A
-    /// rest-only pattern (`{ ...r }`) names no keys and is not rejected here.
-    /// For a plain string-keyed map `{ String: V }` (possibly via a named alias) returns `V`.
-    /// Object patterns over such a scrutinee read entries by key (#82).
-    pub(crate) fn string_map_value_ty(&self, ty: &Type) -> Option<Type> {
-        match self.resolve_named_body(ty) {
-            Some(Type::Map { key, value, .. }) if !key.is_integer() => Some(*value),
+    /// For a string-keyed map scrutinee `{ String: V }` or `{ String: V } | Null` (aliases peeled via
+    /// `resolve_named_body`), returns `(peeled, V)` where `peeled` is the alias-free scrutinee type
+    /// (the Map, or `Map | Null`). Object patterns over such a scrutinee read entries by key (#82).
+    pub(crate) fn string_map_peeled(&self, ty: &Type) -> Option<(Type, Type)> {
+        let resolved = self.resolve_named_body(ty)?;
+        let (map, nullable) = match &resolved {
+            Type::Union(vs) => {
+                let non_null: Vec<&Type> = vs.iter().filter(|v| **v != Type::Null).collect();
+                if non_null.len() != 1 || non_null.len() == vs.len() {
+                    return None;
+                }
+                (self.resolve_named_body(non_null[0])?, true)
+            }
+            other => (other.clone(), false),
+        };
+        match map {
+            Type::Map { key, value, name } if !key.is_integer() => {
+                let v = (*value).clone();
+                let m = Type::Map { key, value, name };
+                let peeled = if nullable { Type::flatten_union(vec![m, Type::Null]) } else { m };
+                Some((peeled, v))
+            }
             _ => None,
         }
+    }
+
+    pub(crate) fn string_map_value_ty(&self, ty: &Type) -> Option<Type> {
+        self.string_map_peeled(ty).map(|(_, v)| v)
     }
 
     /// Type of a destructured `{ "k": x }` field over a string map: `V | Null` (key may be absent).
@@ -669,6 +684,12 @@ impl Checker {
         self.string_map_value_ty(ty).map(|v| Type::flatten_union(vec![v, Type::Null]))
     }
 
+    /// An object pattern that names fields can never match an integer-keyed map `{ Int: V }` (its
+    /// keys are not strings), and would otherwise bind untyped Nulls. Reject it (issue #32). Aliases
+    /// are peeled via `resolve_named_body` (chains), and `| Null` is ignored: the pattern is rejected
+    /// only when EVERY non-Null variant of the scrutinee type is an int-keyed map, so a union that also
+    /// has a record/AnyVal variant (which the pattern may legitimately target) is left alone. A
+    /// rest-only pattern (`{ ...r }`) names no keys and is not rejected here.
     pub(crate) fn reject_object_pattern_on_int_map(&self, ty: &Type, names_fields: bool, span: lin_common::Span) -> Result<(), Diagnostic> {
         if !names_fields {
             return Ok(());

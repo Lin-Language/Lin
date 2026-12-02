@@ -322,7 +322,7 @@ impl Checker {
                 out.push(TypedStmt::Destructure {
                     obj_slot: value_slot,
                     value: TypedExpr::LocalGet { slot: value_slot, ty: value_ty.clone(), span },
-                    obj_ty: value_ty.clone(),
+                    obj_ty: self.string_map_peeled(value_ty).map(|(p, _)| p).unwrap_or_else(|| value_ty.clone()),
                     fields: typed_fields,
                     rest: rest_slot,
                     span,

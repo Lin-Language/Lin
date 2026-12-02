@@ -29055,3 +29055,46 @@ print(vv)
 "#);
     assert_eq!(out, vec!["101"]);
 }
+
+#[test]
+fn test_string_map_object_pattern_alias_and_nullable() {
+    // PR #93 review: a recursive alias scrutinee and a `{ String: V } | Null` scrutinee/param are
+    // typed `V | Null` by the checker AND lowered through the map read (not a record FieldGet).
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { String: Tree | Int32 }
+val t: Tree = { "a": 5 }
+val { "a": x } = t
+print(x)
+val nm: { String: Int32 } | Null = { "a": 4 }
+val { "a": q } = nm
+print(q)
+val fn = ({ "a": v }: { String: Int32 } | Null) => v ?? -1
+print(fn(nm))
+print(fn(null))
+"#);
+    assert_eq!(out, vec!["5", "4", "4", "-1"]);
+}
+
+#[test]
+fn test_string_map_match_arm_sealed_record_owned() {
+    // PR #93 review: a match-arm binding over `{ String: Rec }` owns its reference, so returning it
+    // or storing it in an array outlives the (temporary) scrutinee. Exercised under strict RC.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Rec = { "name": String, "n": Int32 }
+val ret = (s: { String: Rec }): Rec | Null => match s
+  is { "k": a } => a
+  else => null
+val st = (s: { String: Rec }): Rec[] => match s
+  is { "k": a } => [a, a]
+  else => []
+print(ret({ "k": { "name": "bob", "n": 3 } }))
+print(st({ "k": { "name": "al", "n": 4 } }))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            r#"{"name": "bob", "n": 3}"#,
+            r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
+        ]
+    );
+}
