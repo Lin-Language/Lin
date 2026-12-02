@@ -29091,3 +29091,77 @@ print(sane({ "d": 1 }))
 "#);
     assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
+
+#[test]
+fn test_int_keyed_map_named_record_values() {
+    // Issue #102: reading a named sealed record out of an integer-keyed map must project the
+    // stored TaggedVal into the packed struct, exactly as the String-keyed path does.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+type P = { "x": Int32 }
+type S = { "kind": "a", "n": Int32 } | { "kind": "b", "s": String }
+val j: { Int32: P } = { 1: { "x": 5 }, 2: { "x": 7 } }
+print(j[1])
+print(j[1]["x"])
+print(j[3])
+print(values(j))
+print(entries(j))
+print(j[1] == { "x": 5 })
+val m = j[2]
+match m
+  is P => print("isP")
+  else => print("notP")
+val u: { UInt8: P } = {}
+u[3] = { "x": 9 }
+print(u[3]["x"])
+val k: { Int64: P } = {}
+k[3] = { "x": 9 }
+print(k[3])
+val q: { Int32: S } = { 1: { "kind": "b", "s": "hi" } }
+print(q[1])
+val s: { String: P } = { "a": { "x": 1 } }
+print(s["a"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"x": 5}"#,
+            "5",
+            "null",
+            r#"[{"x": 5}, {"x": 7}]"#,
+            r#"[[1, {"x": 5}], [2, {"x": 7}]]"#,
+            "true",
+            "isP",
+            "9",
+            r#"{"x": 9}"#,
+            r#"{"kind": "b", "s": "hi"}"#,
+            r#"{"x": 1}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_map_alias_index() {
+    // Issue #97: indexing a directly recursive map alias must not treat `Tree | Null` as a raw
+    // nullable sealed-record pointer.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { String: Tree }
+val t: Tree = { "a": { "b": {} }, "c": {} }
+print(t["a"])
+print(t["a"]["b"])
+print(t["a"]["b"]["z"])
+print(t["zz"])
+type ITree = { Int32: ITree }
+val it: ITree = { 1: { 2: {} } }
+print(it[1])
+print(it[1][2])
+print(it[5])
+type Node = { "v": Int32, "kids": { Int32: Node } }
+val n: Node = { "v": 1, "kids": { 7: { "v": 2, "kids": {} } } }
+print(n["kids"][7]["v"])
+"#);
+    assert_eq!(
+        output,
+        vec![r#"{"b": {}}"#, "{}", "null", "null", r#"{"2": {}}"#, "{}", "null", "2"]
+    );
+}
