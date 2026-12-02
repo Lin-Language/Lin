@@ -15,12 +15,30 @@ const { LanguageClient, TransportKind } = require("vscode-languageclient/node");
 
 let client;
 
-function getPlatformDir() {
-  const os = process.platform;
-  const arch = process.arch;
-  if (os === "win32") return "win32-x64";
-  if (os === "darwin") return arch === "arm64" ? "darwin-arm64" : "darwin-x64";
-  return arch === "arm64" ? "linux-arm64" : "linux-x64";
+// Directory name under bin/ for the bundled binaries, or null when this platform/arch has no
+// bundled build (e.g. 32-bit ARM Linux) — callers then fall back to PATH discovery.
+function getPlatformDir(platform = process.platform, arch = process.arch) {
+  if (platform === "win32") return "win32-x64";
+  if (platform === "darwin") return arch === "arm64" ? "darwin-arm64" : "darwin-x64";
+  if (platform === "linux") {
+    if (arch === "arm64") return "linux-arm64";
+    if (arch === "x64") return "linux-x64";
+  }
+  return null;
+}
+
+// True when `name` resolves to an existing file in one of the PATH directories.
+function findOnPath(name) {
+  const exe = exeName(name);
+  return (process.env.PATH || "").split(path.delimiter).some((d) => {
+    if (!d) return false;
+    try {
+      const p = path.join(d, exe);
+      if (!fs.statSync(p).isFile()) return false;
+      if (process.platform !== "win32") fs.accessSync(p, fs.constants.X_OK);
+      return true;
+    } catch (_) { return false; }
+  });
 }
 
 function exeName(name) {
@@ -45,7 +63,9 @@ function shellQuote(arg) {
 // executable, so this directory is what we expose on PATH. Returns null when
 // running from a workspace build (no bundled bin/).
 function bundledBinDir(context) {
-  const dir = path.join(context.extensionPath, "bin", getPlatformDir());
+  const platformDir = getPlatformDir();
+  if (!platformDir) return null;
+  const dir = path.join(context.extensionPath, "bin", platformDir);
   return fs.existsSync(path.join(dir, exeName("lin"))) ? dir : null;
 }
 
@@ -53,8 +73,11 @@ function resolveBin(context, name) {
   const exe = exeName(name);
 
   // 1. Bundled binary (production VSIX install)
-  const bundled = path.join(context.extensionPath, "bin", getPlatformDir(), exe);
-  if (fs.existsSync(bundled)) return bundled;
+  const platformDir = getPlatformDir();
+  if (platformDir) {
+    const bundled = path.join(context.extensionPath, "bin", platformDir, exe);
+    if (fs.existsSync(bundled)) return bundled;
+  }
 
   // 2. Workspace build (contributor workflow)
   const wsFolders = workspace.workspaceFolders;
@@ -1383,6 +1406,18 @@ function rememberLinEditor(editor) {
   if (editor && editor.document && editor.document.languageId === "lin") lastLinUri = editor.document.uri;
 }
 
+// Drop the remembered Lin document when the workspace folder containing it was removed. Files that
+// never belonged to a folder (outside the workspace, untitled) are kept.
+function forgetStaleLinEditor(event) {
+  if (!lastLinUri || !event || !event.removed) return;
+  const p = lastLinUri.fsPath || "";
+  const inRemoved = event.removed.some((f) => {
+    const root = f.uri && f.uri.fsPath;
+    return root && (p === root || p.startsWith(root.endsWith("/") ? root : root + "/"));
+  });
+  if (inRemoved) lastLinUri = undefined;
+}
+
 // Configuration scope for reads/writes of a language/resource setting: the `lin` language plus the
 // active (else most recent) Lin document's URI, else the workspace folder when there is exactly
 // one. With several folders and no Lin document ever seen there is no right folder to pick, so we
@@ -1439,6 +1474,7 @@ function registerInlayHintCommands(context) {
 
   rememberLinEditor(window.activeTextEditor);
   context.subscriptions.push(window.onDidChangeActiveTextEditor(rememberLinEditor));
+  context.subscriptions.push(workspace.onDidChangeWorkspaceFolders(forgetStaleLinEditor));
 
   const announceWithUndo = async (message, rec) => {
     const choice = await window.showInformationMessage(message, "Undo");
@@ -1518,6 +1554,19 @@ function activate(context) {
   const lspBin = resolveBin(context, "lin-lsp");
   const linBin = resolveBin(context, "lin");
 
+  // resolveBin falls back to the bare name when neither a bundled nor a workspace build exists;
+  // if it is also not on PATH there is no language server to start. Only the LanguageClient is
+  // skipped: commands and the task/debug providers still work with just `lin` on PATH.
+  const lspMissing = lspBin === "lin-lsp" && !findOnPath("lin-lsp");
+  if (lspMissing) {
+    window.showErrorMessage(
+      getPlatformDir()
+        ? "Lin: language server `lin-lsp` not found. Reinstall the extension or add it to PATH."
+        : `Lin: unsupported platform (${process.platform}-${process.arch}): no bundled compiler is ` +
+          "available and `lin-lsp` was not found on PATH. Install Lin from source and add it to PATH."
+    );
+  }
+
   // Register the task provider so `lin build|run|test` appear in Run Task and
   // can be authored in tasks.json with the `lin` problem matcher.
   context.subscriptions.push(
@@ -1567,7 +1616,7 @@ function activate(context) {
     },
   };
 
-  client = new LanguageClient("lin-lsp", "Lin Language Server", serverOptions, clientOptions);
+  if (!lspMissing) client = new LanguageClient("lin-lsp", "Lin Language Server", serverOptions, clientOptions);
 
   // The toggles reach the server two ways: `initializationOptions` at startup, and — on any later
   // change — the `workspace/didChangeConfiguration` notification the LanguageClient sends
@@ -1577,12 +1626,14 @@ function activate(context) {
   // LanguageClient advertises support for) and the visible hints redraw immediately.
   registerInlayHintCommands(context);
 
-  client.start().catch((err) => {
-    window.showErrorMessage(
-      `Lin LSP failed to start: ${err.message}. ` +
-      `Install the extension from the marketplace or run 'cargo build -p lin-lsp'.`
-    );
-  });
+  if (client) {
+    client.start().catch((err) => {
+      window.showErrorMessage(
+        `Lin LSP failed to start: ${err.message}. ` +
+        `Install the extension from the marketplace or run 'cargo build -p lin-lsp'.`
+      );
+    });
+  }
 
   // Register Lin compiler commands — run in a terminal so output is visible.
   const runLinCommand = (subcommand) => {
@@ -1750,7 +1801,7 @@ module.exports = {
   // These are pure (no VS Code API) and safe to call directly.
   _test: {
     inlayHintTooltipMarkdown, pickSettingScope, nextInlayHintsEnabled, scopeField, decorateInlayHint,
-    provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope,
+    provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope, forgetStaleLinEditor, getPlatformDir, findOnPath,
     INLAY_SETTINGS, INLAY_HIDE_CMDS, INLAY_TOGGLE_CMDS, INLAY_TOOLTIP_TRUSTED_COMMANDS,
     discoverLine, unescapeLinString, stripLineComment, isInsideString, firstStringArg, discoverFileStructure, findDescendantById, fileRecordNeedsReporting, findTestFiles },
 };
