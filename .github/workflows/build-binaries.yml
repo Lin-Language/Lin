@@ -170,7 +170,7 @@ jobs:
         # Marketplace gets precisely the verified VSIX (portable: shasum exists on Linux + macOS).
         run: |
           shasum -a 256 lin-lang-${{ matrix.vsix_platform }}.vsix | awk '{print $1}' > "$RUNNER_TEMP/vsix.sha256"
-          echo "Verified VSIX sha256: $(cat "$RUNNER_TEMP/vsix.sha256")"
+          echo "Packaged VSIX sha256: $(cat "$RUNNER_TEMP/vsix.sha256")"
 
       - name: Verify packages (Linux)
         # Unpack the tarball + VSIX as a user would and build/test/run programs with them in an
@@ -194,7 +194,7 @@ jobs:
             echo "::error::VSIX changed since verification (expected sha256 '$expected', got '$actual'); refusing to publish"
             exit 1
           fi
-          echo "VSIX sha256 matches the verified package: $actual"
+          echo "VSIX sha256 matches the recorded package hash: $actual"
           npx @vscode/vsce publish \
             --no-dependencies \
             --skip-duplicate \

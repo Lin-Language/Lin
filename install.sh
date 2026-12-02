@@ -97,7 +97,7 @@ info "downloading ${artifact} (${release_label})"
 if ! curl -fSL --progress-bar "$url" -o "$tmp/lin.tar.gz"; then
   error "download failed: $url
        (check that a stable release exists for ${release_label} and you have network access.
-        Set LIN_VERSION=vX.Y.Z to pin a specific stable release.)"
+        Set LIN_VERSION=vX.Y.Z to pin a specific stable release. Note: linux-arm64 builds are new and only exist in releases cut after they were added; on arm64, pin LIN_VERSION to a release that has them or build from source.)"
 fi
 
 info "extracting"

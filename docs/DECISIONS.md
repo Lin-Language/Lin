@@ -3205,6 +3205,7 @@ The representation-reset campaign (Stages 1–6) dissolved this fusion. Records 
 - `LIN_RUNTIME_LIB` / `find_runtime_lib()` only apply to the system-`cc` path; the bundled path always uses `toolchain/sysroot/liblin_runtime.a`.
 - `--debug` builds link statically too; DWARF is preserved (lld does not strip).
 - linux-arm64 is not built in CI; the script supports `aarch64` hosts, so adding that matrix entry is a packaging change only.
+  - Amendment: linux-arm64 is now built in CI (#40, #69).
 
 **Related**: ADR-017 (runtime as a static archive), ADR-021 (`import foreign`).
 
