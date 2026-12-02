@@ -29125,6 +29125,252 @@ print(sane({ "d": 1 }))
 }
 
 #[test]
+fn test_nested_literal_in_recursive_record_array_field() {
+    // Issue #104: a record literal nested in a recursive record's array field must be built like
+    // the bind-first path, not as `null`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type N = { "v": String, "kids": N[] }
+val t: N = { "v": "a", "kids": [{ "v": "b", "kids": [{ "v": "c", "kids": [] }] }] }
+print(t)
+val k = t["kids"][0]
+print(k["v"])
+print(k["kids"][0]["v"])
+val c: N = { "v": "c", "kids": [] }
+val b: N = { "v": "b", "kids": [c] }
+print(t == { "v": "a", "kids": [b] })
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": "a", "kids": [{"v": "b", "kids": [{"v": "c", "kids": []}]}]}"#,
+            "b",
+            "c",
+            "true",
+        ]
+    );
+}
+
+#[test]
+fn test_sum_and_recursive_record_values_in_map_literal() {
+    // Issue #105: sum-type values in a map literal printed garbage; a recursive record read back
+    // from a map lost its child (`"l": {}`) and compared unequal.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Shape = { "kind": "circle", "r": Float64 } | { "kind": "rect", "w": Float64 }
+val s: Shape = { "kind": "circle", "r": 1.5 }
+val m: { String: Shape } = { "a": s }
+print(m)
+val m1: { String: Shape } = {}
+m1["a"] = s
+print(m1 == m)
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null } } }
+val m2: { String: T } = { "a": t }
+print(m2["a"] == t)
+print(m2["a"])
+val m3: { String: T } = {}
+m3["a"] = t
+print(m3["a"] == t)
+print(m3["a"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"a": {"kind": "circle", "r": 1.5}}"#,
+            "true",
+            "true",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            "true",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_string_map_object_pattern_int32() {
+    // Issue #82: `val { "a": x } = m` over `{ String: Int32 }` binds `x: Int32 | Null`
+    // (also for param destructuring); a match `is { "a": a }` arm binds `a: Int32` (key present).
+    let out = run_rc_strict(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 5 }
+val { "a": x, "b": y } = m
+print(x)
+print(y)
+print((x ?? 0) + 1)
+val f = ({ "a": v }: { String: Int32 }) => (v ?? 7) * 2
+print(f(m))
+print(f({ "z": 1 }))
+val k = (s: { String: Int32 }) => match s
+  is { "a": a, "b": b } => a + b + 1
+  else => -1
+print(k({ "a": 1, "b": 2 }))
+print(k({ "a": 1 }))
+"#);
+    assert_eq!(out, vec!["5", "null", "6", "10", "14", "4", "-1"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_sealed_record() {
+    // Issue #82: `{ String: Rec }` with a sealed record value converts the TaggedVal map slot
+    // into the `Rec | Null` raw-pointer layout, both for destructuring and match arms.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Rec = { "name": String, "n": Int32 }
+val rm: { String: Rec } = { "k": { "name": "bob", "n": 3 } }
+val { "k": p, "q": q } = rm
+print(p)
+print(q)
+val n = match p
+  is Rec => p["n"] + 1
+  else => 0
+print(n)
+val h = ({ "k": w }: { String: Rec }) => match w
+  is Rec => w["name"]
+  else => "none"
+print(h(rm))
+print(h({ "x": { "name": "z", "n": 1 } }))
+val g = (s: { String: Rec }) => match s
+  is { "k": a } => a["n"] + 10
+  else => 0
+print(g(rm))
+"#);
+    assert_eq!(out, vec![r#"{"name": "bob", "n": 3}"#, "null", "4", "bob", "none", "13"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_value_constraint_does_not_bind() {
+    // Issue #82 / #73: a value-constrained field `{ "a": 5 }` is a test, not a binding, so it must
+    // not shadow an outer `a`.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+val a = 100
+val sh: { String: Int32 } = { "a": 5 }
+val vv = match sh
+  is { "a": 5 } => a + 1
+  else => -1
+print(vv)
+"#);
+    assert_eq!(out, vec!["101"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_alias_and_nullable() {
+    // PR #93 review: a recursive alias scrutinee and a `{ String: V } | Null` scrutinee/param are
+    // typed `V | Null` by the checker AND lowered through the map read (not a record FieldGet).
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { String: Tree | Int32 }
+val t: Tree = { "a": 5 }
+val { "a": x } = t
+print(x)
+val nm: { String: Int32 } | Null = { "a": 4 }
+val { "a": q } = nm
+print(q)
+val fn = ({ "a": v }: { String: Int32 } | Null) => v ?? -1
+print(fn(nm))
+print(fn(null))
+"#);
+    assert_eq!(out, vec!["5", "4", "4", "-1"]);
+}
+
+#[test]
+fn test_string_map_match_arm_sealed_record_owned() {
+    // PR #93 review: a match-arm binding over `{ String: Rec }` owns its reference, so returning it
+    // or storing it in an array outlives the (temporary) scrutinee. Exercised under strict RC.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Rec = { "name": String, "n": Int32 }
+val ret = (s: { String: Rec }): Rec | Null => match s
+  is { "k": a } => a
+  else => null
+val st = (s: { String: Rec }): Rec[] => match s
+  is { "k": a } => [a, a]
+  else => []
+print(ret({ "k": { "name": "bob", "n": 3 } }))
+print(st({ "k": { "name": "al", "n": 4 } }))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            r#"{"name": "bob", "n": 3}"#,
+            r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_record_projection_outer_reference_and_union_alias() {
+    // PR #122 review: a `Named(n) | Null` field must be rebuilt with record `n`'s fields, not the
+    // fields of whatever record is being projected (outer reference), and a union-alias nullable
+    // field must keep working.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type T = { "v": Int32, "c": { "w": Int32, "up": T | Null } }
+val inner: T = { "v": 1, "c": { "w": 2, "up": null } }
+val t: T = { "v": 5, "c": { "w": 6, "up": inner } }
+val m: { String: T } = { "a": t }
+print(m["a"] == t)
+print(m["a"])
+type E = { "kind": "leaf", "n": Int32 } | { "kind": "node", "next": E | Null }
+type R = { "v": Int32, "e": E | Null }
+val leaf: E = { "kind": "leaf", "n": 4 }
+val nd: E = { "kind": "node", "next": leaf }
+val r: R = { "v": 1, "e": nd }
+val mr: { String: R } = { "k": r }
+print(mr["k"] == r)
+print(mr["k"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "true",
+            r#"{"v": 5, "c": {"w": 6, "up": {"v": 1, "c": {"w": 2, "up": null}}}}"#,
+            "true",
+            r#"{"v": 1, "e": {"kind": "node", "next": {"kind": "leaf", "n": 4}}}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_record_projection_with_debug_info() {
+    // PR #122 review: the generated projection helper must not inherit the caller's DILocation
+    // (the LLVM verifier rejects a `!dbg` pointing at another subprogram). Project a recursive
+    // record read from a map in two different functions under `--debug`.
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, r#"import { print } from "std/io"
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null } } }
+val m: { String: T } = { "a": t }
+val first = (k: String): Int32 =>
+  val x = m[k]
+  if x == null then 0 else x["v"]
+val second = (k: String): Int32 =>
+  val y = m[k]
+  print(y)
+  1
+print(first("a"))
+print(second("a"))
+"#).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", "--debug", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "debug build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "1",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            "1",
+        ]
+    );
+}
+
+
+#[test]
 fn test_array_rest_binding_interpolation_flat_scalars() {
     // Issue #98: an array-destructure `...rest` of a flat-scalar array must itself be a flat
     // array (it was built tagged while typed Int32[]), else string interpolation read it with
@@ -29301,112 +29547,6 @@ fn test_array_destructure_non_array_anyval_is_clean_error() {
     assert_eq!(out.status.code(), Some(1), "expected a clean runtime error, not a signal");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("cannot destructure a non-array value"), "stderr: {stderr}");
-}
-
-fn test_string_map_object_pattern_int32() {
-    // Issue #82: `val { "a": x } = m` over `{ String: Int32 }` binds `x: Int32 | Null`
-    // (also for param destructuring); a match `is { "a": a }` arm binds `a: Int32` (key present).
-    let out = run_rc_strict(r#"import { print } from "std/io"
-val m: { String: Int32 } = { "a": 5 }
-val { "a": x, "b": y } = m
-print(x)
-print(y)
-print((x ?? 0) + 1)
-val f = ({ "a": v }: { String: Int32 }) => (v ?? 7) * 2
-print(f(m))
-print(f({ "z": 1 }))
-val k = (s: { String: Int32 }) => match s
-  is { "a": a, "b": b } => a + b + 1
-  else => -1
-print(k({ "a": 1, "b": 2 }))
-print(k({ "a": 1 }))
-"#);
-    assert_eq!(out, vec!["5", "null", "6", "10", "14", "4", "-1"]);
-}
-
-#[test]
-fn test_string_map_object_pattern_sealed_record() {
-    // Issue #82: `{ String: Rec }` with a sealed record value converts the TaggedVal map slot
-    // into the `Rec | Null` raw-pointer layout, both for destructuring and match arms.
-    let out = run_rc_strict(r#"import { print } from "std/io"
-type Rec = { "name": String, "n": Int32 }
-val rm: { String: Rec } = { "k": { "name": "bob", "n": 3 } }
-val { "k": p, "q": q } = rm
-print(p)
-print(q)
-val n = match p
-  is Rec => p["n"] + 1
-  else => 0
-print(n)
-val h = ({ "k": w }: { String: Rec }) => match w
-  is Rec => w["name"]
-  else => "none"
-print(h(rm))
-print(h({ "x": { "name": "z", "n": 1 } }))
-val g = (s: { String: Rec }) => match s
-  is { "k": a } => a["n"] + 10
-  else => 0
-print(g(rm))
-"#);
-    assert_eq!(out, vec![r#"{"name": "bob", "n": 3}"#, "null", "4", "bob", "none", "13"]);
-}
-
-#[test]
-fn test_string_map_object_pattern_value_constraint_does_not_bind() {
-    // Issue #82 / #73: a value-constrained field `{ "a": 5 }` is a test, not a binding, so it must
-    // not shadow an outer `a`.
-    let out = run_rc_strict(r#"import { print } from "std/io"
-val a = 100
-val sh: { String: Int32 } = { "a": 5 }
-val vv = match sh
-  is { "a": 5 } => a + 1
-  else => -1
-print(vv)
-"#);
-    assert_eq!(out, vec!["101"]);
-}
-
-#[test]
-fn test_string_map_object_pattern_alias_and_nullable() {
-    // PR #93 review: a recursive alias scrutinee and a `{ String: V } | Null` scrutinee/param are
-    // typed `V | Null` by the checker AND lowered through the map read (not a record FieldGet).
-    let out = run_rc_strict(r#"import { print } from "std/io"
-type Tree = { String: Tree | Int32 }
-val t: Tree = { "a": 5 }
-val { "a": x } = t
-print(x)
-val nm: { String: Int32 } | Null = { "a": 4 }
-val { "a": q } = nm
-print(q)
-val fn = ({ "a": v }: { String: Int32 } | Null) => v ?? -1
-print(fn(nm))
-print(fn(null))
-"#);
-    assert_eq!(out, vec!["5", "4", "4", "-1"]);
-}
-
-#[test]
-fn test_string_map_match_arm_sealed_record_owned() {
-    // PR #93 review: a match-arm binding over `{ String: Rec }` owns its reference, so returning it
-    // or storing it in an array outlives the (temporary) scrutinee. Exercised under strict RC.
-    let out = run_rc_strict(r#"import { print } from "std/io"
-type Rec = { "name": String, "n": Int32 }
-val ret = (s: { String: Rec }): Rec | Null => match s
-  is { "k": a } => a
-  else => null
-val st = (s: { String: Rec }): Rec[] => match s
-  is { "k": a } => [a, a]
-  else => []
-print(ret({ "k": { "name": "bob", "n": 3 } }))
-print(st({ "k": { "name": "al", "n": 4 } }))
-"#);
-    assert_eq!(
-        out,
-        vec![
-            r#"{"name": "bob", "n": 3}"#,
-            r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
-        ]
-    );
 }
 
 #[test]

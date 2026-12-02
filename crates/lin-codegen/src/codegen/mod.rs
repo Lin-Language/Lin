@@ -109,6 +109,11 @@ pub struct Codegen<'ctx> {
     array_ptr_type: inkwell::types::PointerType<'ctx>,
     // Named functions (for call resolution and TCO detection)
     named_fns: HashMap<String, FunctionValue<'ctx>>,
+    /// Sealed record bodies by alias name, harvested from every temp type of every compiled module.
+    /// A `Named(n) | Null` field (the cycle-breaking self/outer/mutual reference, ADR-095) hides
+    /// record `n`'s fields from the type it appears in and codegen has no type environment, so a
+    /// projection that must rebuild such a child looks `n` up here (issue #105).
+    named_records: HashMap<String, indexmap::IndexMap<String, Type>>,
     // Intrinsic slot -> name map from type checker
     intrinsic_slots: HashMap<usize, String>,
     // Global function slots: slot -> FunctionValue (top-level named functions)
@@ -203,6 +208,7 @@ impl<'ctx> Codegen<'ctx> {
             string_ptr_type,
             array_ptr_type,
             named_fns: HashMap::new(),
+            named_records: HashMap::new(),
             intrinsic_slots: HashMap::new(),
             closure_count: 0,
             imported_fns: HashMap::new(),
@@ -1009,6 +1015,11 @@ impl<'ctx> Codegen<'ctx> {
     /// This is the sole compilation backend (the legacy TypedAST path has been removed).
     pub fn compile_module_from_ir(&mut self, module: &lir::LinModule) {
         use lir::{Instruction, Const, CallTarget, Terminator};
+        for f in &module.functions {
+            for t in f.temp_types.values() {
+                self.register_named_records(t, 0);
+            }
+        }
         use std::collections::HashMap as StdMap;
 
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -2239,7 +2250,8 @@ impl<'ctx> Codegen<'ctx> {
                                             let (key, val_temp) = &fields[i];
                                             let Some(&val) = temp_map.get(val_temp) else { continue };
                                             let val_ty = func.temp_types.get(val_temp).cloned().unwrap_or(Type::Null);
-                                            let tagged = self.map_literal_value_tagged(val, &val_ty, elem_ty);
+                                            let cur_fn = ir_fn_to_llvm[&func.id];
+                                            let (tagged, release_after) = self.map_literal_value_tagged_repr(val, &val_ty, elem_ty, &func.repr_of(*val_temp), cur_fn);
                                             if map_key_ty.is_int_map_key() {
                                                 // Key was stored as its decimal string representation in
                                                 // the IR; parse it back to an i64 constant for map_set_int.
@@ -2250,6 +2262,9 @@ impl<'ctx> Codegen<'ctx> {
                                                 let key_str = self.compile_string_lit(key).into_pointer_value();
                                                 self.builder.call(self.rt.map_set, &[map_ptr.into(), key_str.into(), tagged.into()], "");
                                             }
+                                            if release_after {
+                                                self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                                            }
                                         }
                                         lin_check::typed_ir::ObjEntry::Computed(i) => {
                                             // Computed (runtime-expression) key: `lin_map_set_int` for
@@ -2258,7 +2273,8 @@ impl<'ctx> Codegen<'ctx> {
                                             let (Some(&key_val), Some(&val)) = (temp_map.get(key_temp), temp_map.get(val_temp)) else { continue };
                                             let val_ty = func.temp_types.get(val_temp).cloned().unwrap_or(Type::Null);
                                             let key_ty = func.temp_types.get(key_temp).cloned().unwrap_or(Type::Str);
-                                            let tagged = self.map_literal_value_tagged(val, &val_ty, elem_ty);
+                                            let cur_fn = ir_fn_to_llvm[&func.id];
+                                            let (tagged, release_after) = self.map_literal_value_tagged_repr(val, &val_ty, elem_ty, &func.repr_of(*val_temp), cur_fn);
                                             if map_key_ty.is_int_map_key() {
                                                 // Same widening as `m[k] = v` / `m[k]` (zero-extends an
                                                 // unsigned key), so the inserted key reads back.
@@ -2276,6 +2292,9 @@ impl<'ctx> Codegen<'ctx> {
                                                     self.compile_ir_coerce(key_val, &key_ty, &Type::Str).into_pointer_value()
                                                 };
                                                 self.builder.call(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), tagged.into()], "");
+                                            }
+                                            if release_after {
+                                                self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
                                             }
                                         }
                                     }
