@@ -29871,6 +29871,22 @@ var arr: (T | Null)[] = []
 arr.push(if true then { "v": 1, "w": 2 } else null)
 arr.push(if false then { "v": 1, "w": 2 } else null)
 print(arr)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "null",
+            r#"{"v": 7, "w": 8}"#,
+            "null",
+            "null",
+            r#"[null, {"v": 7, "w": 8}]"#,
+            r#"[[1, null], [2, {"v": 7, "w": 8}]]"#,
+            r#"[{"v": 1, "w": 2}, null]"#,
+        ]
+    );
+}
+
+#[test]
 fn test_mutually_recursive_records_all_operations() {
     // Issue #125: a record field typed `B | Null` (B recursing back to A, or a non-recursive nullable
     // record) was boxed verbatim as a raw struct pointer when a record was materialized into a map
@@ -29929,13 +29945,6 @@ match jp
     assert_eq!(
         output,
         vec![
-            "null",
-            r#"{"v": 7, "w": 8}"#,
-            "null",
-            "null",
-            r#"[null, {"v": 7, "w": 8}]"#,
-            r#"[[1, null], [2, {"v": 7, "w": 8}]]"#,
-            r#"[{"v": 1, "w": 2}, null]"#,
             r#"{"x": 1, "b": {"y": 2, "a": null}}"#,
             r#"{"x": 3, "b": {"y": 4, "a": null}}"#,
             r#"{"k": {"x": 1, "b": {"y": 2, "a": null}}}"#,
