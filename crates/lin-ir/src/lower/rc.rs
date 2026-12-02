@@ -47,16 +47,39 @@ pub(crate) fn sum_recursive_child_field_ty(obj_ty: &Type, field: &str) -> Option
 /// the `match node is BinOp => evalNode(node["left"])` shape. Returns `None` for anything else (the
 /// caller then falls back to the regular `lower_expr` path). Does NOT add a reference (the FieldGet
 /// site handles the borrowed-child retain-on-escape).
+/// Non-emitting twin of [`lower_sum_scrutinee_raw`]: whether `object` is a slot read that the raw
+/// sum path can serve (a sum or ADR-099 `S | Null` slot).
+pub(crate) fn is_sum_scrutinee_slot(object: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    let TypedExpr::LocalGet { slot, .. } = object else { return false };
+    if ctx.global_var_slots.contains(slot) || builder.cell_slots.contains_key(slot) {
+        return false;
+    }
+    let Some(t) = builder.slots.get(slot) else { return false };
+    let stored_ty = builder.temp_types.get(t).cloned().unwrap_or(Type::Null);
+    crate::repr::sum_type_eligible(&stored_ty) || crate::repr::nullable_sum(&stored_ty).is_some()
+}
+
 pub(crate) fn lower_sum_scrutinee_raw(
     object: &TypedExpr,
     builder: &mut FuncBuilder,
-    _ctx: &mut LowerCtx,
+    ctx: &mut LowerCtx,
 ) -> Option<(Temp, Type)> {
     let TypedExpr::LocalGet { slot, .. } = object else { return None };
+    // A mutable global / captured-cell slot's `slots` entry is not the current value (a global var
+    // is read via `GlobalValGet`, a cell holds a cell pointer): only a plain SSA slot qualifies.
+    if ctx.global_var_slots.contains(slot) || builder.cell_slots.contains_key(slot) {
+        return None;
+    }
     let t = *builder.slots.get(slot)?;
     let stored_ty = builder.temp_types.get(&t).cloned().unwrap_or(Type::Null);
     if crate::repr::sum_type_eligible(&stored_ty) {
         Some((t, stored_ty))
+    } else if let Some(sum_ty) = crate::repr::nullable_sum(&stored_ty) {
+        // ADR-099: a `S | Null` slot read inside a narrowed variant arm is non-null; re-type the
+        // same pointer as the sum (an identity Coerce, borrowed — no reference taken).
+        let dst = builder.alloc_temp(sum_ty.clone());
+        builder.emit(Instruction::Coerce { dst, src: t, from_ty: stored_ty, to_ty: sum_ty.clone() });
+        Some((dst, sum_ty))
     } else {
         None
     }
@@ -193,6 +216,7 @@ pub(crate) fn sealed_record_arg_materialized(arg_ty: &Type, param_ty: &Type) -> 
 pub(crate) fn sum_arg_projected(arg_ty: &Type, param_ty: &Type) -> bool {
     crate::repr::sum_type_eligible(param_ty)
         && !crate::repr::sum_type_eligible(arg_ty)
+        && !is_nullable_sum(arg_ty)
         && !matches!(arg_ty, Type::Named(_))
 }
 
@@ -209,6 +233,8 @@ pub(crate) fn to_contains_sealed_array(ty: &Type) -> bool {
         match ty {
             Type::Array(t) | Type::Iterator(t) | Type::Shared(t) => contains(t),
             Type::Map { value: t, .. } => contains(t),
+            // ADR-099 (mirrors `Codegen::ty_contains_sealed`): a `S | Null` element is boxed.
+            Type::Union(_) if is_nullable_sum(ty) => false,
             Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(contains),
             _ => false,
         }
@@ -249,13 +275,14 @@ pub(crate) fn is_sealed_field_ty(ty: &Type) -> bool {
 /// record (a nested packed struct). See `FuncBuilder::retain_borrowed_tail_args`.
 pub(crate) fn is_packed_child_ty(ty: &Type) -> bool {
     crate::repr::sum_type_eligible(ty)
+        || is_nullable_sum(ty)
         || is_nullable_sealed_record(ty)
         || crate::repr::is_named_nullable_union(ty)
         || is_sealed_scalar_repr(ty)
 }
 
 pub(crate) fn needs_owning(ty: &Type) -> bool {
-    is_rc_type(ty) || is_union_ty(ty) || is_nullable_sealed_record(ty)
+    is_rc_type(ty) || is_union_ty(ty) || is_nullable_sealed_record(ty) || is_nullable_sum(ty)
 }
 
 /// STORE side of the owning model: produce a value the cell/global will OWN.

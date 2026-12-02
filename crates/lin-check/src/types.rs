@@ -842,6 +842,55 @@ impl Type {
         }
         record
     }
+
+    /// NullableSumNode gate (ADR-099): `Some(S)` iff `ty` is exactly an eligible sum type `S` plus
+    /// `Null` — physically a raw `*SumNode` or null. Accepts both the flattened form the checker
+    /// produces for `S | Null` (`Union([V1, …, Vn, Null])`, every `Vi` a variant record of `S`) and
+    /// a nested `Union([S, Null])`. The returned `S` is the sum union in member order (the SumNode
+    /// layout key). FAIL SAFE: `None` → the boxed union path.
+    pub fn nullable_sum(ty: &Type) -> Option<Type> {
+        let Type::Union(members) = ty else { return None };
+        let nulls = members.iter().filter(|m| matches!(m, Type::Null)).count();
+        if nulls != 1 {
+            return None;
+        }
+        let rest: Vec<Type> = members.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect();
+        if rest.len() == 1 {
+            return if Type::sum_type_eligible(&rest[0]) { Some(rest[0].clone()) } else { None };
+        }
+        if !rest.iter().all(|m| matches!(m, Type::Object { .. })) {
+            return None;
+        }
+        let sum = Type::Union(rest);
+        if Type::sum_type_eligible(&sum) { Some(sum) } else { None }
+    }
+
+    /// The ordered discriminant values of a sum-ish type (an eligible sum `S`, or `S | Null`): the
+    /// dense SumNode tag assignment (variant `i` has tag `i`). `None` for anything else.
+    pub fn sum_disc_values(ty: &Type) -> Option<Vec<String>> {
+        let sum = if Type::sum_type_eligible(ty) { ty.clone() } else { Type::nullable_sum(ty)? };
+        let key = Type::sum_type_discriminant(&sum)?;
+        let Type::Union(vs) = &sum else { return None };
+        vs.iter()
+            .map(|v| match v {
+                Type::Object { fields, .. } => match fields.get(&key) {
+                    Some(Type::StrLit(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// True iff `a` and `b` are both sum-ish (`S` / `S | Null`) with the SAME tag assignment, so a
+    /// `*SumNode` of one is a valid `*SumNode` of the other (ADR-099). Different recursive
+    /// expansions of one sum agree; a sub-union (`Num | Neg` of `Num | Neg | Add`) does not.
+    pub fn same_sum_tags(a: &Type, b: &Type) -> bool {
+        match (Type::sum_disc_values(a), Type::sum_disc_values(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for Type {

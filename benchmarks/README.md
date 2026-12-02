@@ -68,6 +68,7 @@ changed.
 | `shared_lock.lin` | `Shared<T>` `RwLock` acquire/release + copy-in/out under real cross-thread write contention (8 threads × many `withLock` RMWs on one box). |
 | `worker_roundtrip.lin` | `Worker` request/reply: mailbox send + handler dispatch + oneshot reply, per blocking `request`, over a long-lived worker thread. |
 | `sum_nullable_child.lin` | A recursive sum type with nullable children (`Expr | Null`, issue #87): build a depth-22 tree and sum it through an `Expr | Null` param. Tracks the boxed-union fallback vs the unboxed `SumNode` representation (time and RSS). |
+| `sum_nullable_param.lin` | An unboxed recursive sum (`Expr`, non-nullable children) walked through an `Expr | Null` param (issue #87 stage 1, ADR-099): a depth-20 tree summed five times. `Expr | Null` is a raw nullable `*SumNode`; before ADR-099 every call materialized the child subtree. |
 
 These map to the performance findings in the project's perf review (RC traffic,
 boxing at polymorphic boundaries, O(n) object field access, no SSO) plus the

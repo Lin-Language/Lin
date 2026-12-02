@@ -21,6 +21,9 @@ impl<'ctx> Codegen<'ctx> {
         match ty {
             Type::Array(t) | Type::Iterator(t) | Type::Shared(t) => Self::ty_contains_sealed(t),
             Type::Map { value: t, .. } => Self::ty_contains_sealed(t),
+            // ADR-099: a `S | Null` value is a raw `*SumNode` / null, stored BOXED in a container —
+            // no packed sealed layout (mirrors the lowerer's `to_contains_sealed_array`).
+            Type::Union(_) if Type::nullable_sum(ty).is_some() => false,
             Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(Self::ty_contains_sealed),
             _ => false,
         }

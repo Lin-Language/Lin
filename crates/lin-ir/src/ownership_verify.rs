@@ -507,6 +507,7 @@ pub fn owning_strategy(ty: &Type) -> OwningStrategy {
 /// (they use Retain, not Clone — a raw nullable ptr, not a TaggedVal shell).
 fn is_union_owning_ty(ty: &Type) -> bool {
     if crate::repr::nullable_sealed_record(ty).is_some() { return false; }
+    if crate::repr::nullable_sum(ty).is_some() { return false; }
     matches!(
         ty,
         Type::Union(_) | Type::TypeVar(_) | Type::Named(_) | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)

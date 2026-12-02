@@ -130,6 +130,80 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
+    /// Box a NullableSumNode value (ADR-099: a raw `*SumNode`, or null) into a `TaggedVal*` for a
+    /// dynamic consumer: null stays the null box (`lin_box_null` is the null pointer), a node is
+    /// MATERIALIZED to a fresh `LinMap` and boxed `TAG_MAP` (the same shape `box_value` gives a
+    /// non-null sum value). The result is a fresh +1 (or null); release with `lin_tagged_release`.
+    pub(crate) fn box_nullable_sumnode(
+        &mut self,
+        p: inkwell::values::PointerValue<'ctx>,
+        sum_ty: &Type,
+        llvm_fn: inkwell::values::FunctionValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let pi = self.builder.ptr_to_int(p, i64_ty, "ns_box_p2i");
+        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "ns_box_isnull");
+        let null_bb = self.context.append_basic_block(llvm_fn, "ns_box_null");
+        let nn_bb = self.context.append_basic_block(llvm_fn, "ns_box_nn");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "ns_box_merge");
+        self.builder.conditional_branch(is_null, null_bb, nn_bb);
+        self.builder.position_at_end(null_bb);
+        let null_box = self.builder.call(self.rt.box_null, &[], "ns_boxnull").try_as_basic_value().unwrap_basic();
+        let null_pred = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(nn_bb);
+        let map = self.sumnode_materialize_to_map(p.into(), sum_ty, llvm_fn);
+        let boxed = self.box_map_of(map);
+        let nn_pred = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty, "ns_box_phi");
+        phi.add_incoming(&[(&null_box, null_pred), (&boxed, nn_pred)]);
+        phi.as_basic_value()
+    }
+
+    /// Project a boxed / Json value (`val`, statically `from_ty`) into a NullableSumNode (ADR-099):
+    /// a null / `TAG_NULL` source becomes the null pointer, anything else goes through
+    /// `sumnode_project_from_boxed` (a kept-packed `TAG_SUMNODE` is unwrapped + retained, a
+    /// `TAG_MAP` is projected into a fresh node). The result is a fresh +1 node, or null.
+    pub(crate) fn project_nullable_sumnode(
+        &mut self,
+        val: BasicValueEnum<'ctx>,
+        from_ty: &Type,
+        sum_ty: &Type,
+        llvm_fn: inkwell::values::FunctionValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        if matches!(from_ty, Type::Null) || !val.is_pointer_value() {
+            return ptr_ty.const_null().into();
+        }
+        // A raw (non-union) object source is a non-null `LinMap*`: project directly.
+        if !Self::is_union_type(from_ty) {
+            return self.sumnode_project_from_boxed(val, from_ty, sum_ty, llvm_fn);
+        }
+        let i8_ty = self.context.i8_type();
+        let tag = self.builder.call(self.rt.get_tag, &[val.into()], "ns_proj_tag")
+            .try_as_basic_value().unwrap_basic().into_int_value();
+        let is_null = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, tag, i8_ty.const_int(TAG_NULL as u64, false), "ns_proj_isnull");
+        let null_bb = self.context.append_basic_block(llvm_fn, "ns_proj_null");
+        let nn_bb = self.context.append_basic_block(llvm_fn, "ns_proj_nn");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "ns_proj_merge");
+        self.builder.conditional_branch(is_null, null_bb, nn_bb);
+        self.builder.position_at_end(null_bb);
+        let null_pred = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(nn_bb);
+        let node = self.sumnode_project_from_boxed(val, from_ty, sum_ty, llvm_fn);
+        let nn_pred = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty, "ns_proj_phi");
+        phi.add_incoming(&[(&ptr_ty.const_null(), null_pred), (&node, nn_pred)]);
+        phi.as_basic_value()
+    }
+
     pub(crate) fn compile_ir_has_pattern(&mut self, val: BasicValueEnum<'ctx>, pattern: &lir::HasDesc) -> inkwell::values::IntValue<'ctx> {
         let bool_ty = self.context.bool_type();
         if !val.is_pointer_value() { return bool_ty.const_zero(); }
@@ -204,6 +278,81 @@ impl<'ctx> Codegen<'ctx> {
         src_repr: &lin_ir::repr::Repr,
         llvm_fn: inkwell::values::FunctionValue<'ctx>,
     ) -> BasicValueEnum<'ctx> {
+        // ADR-099 NullableSumNode SOURCE: a raw `*SumNode` or null.
+        if let Some(sum_ty) = src_repr.nullable_sumnode_sum_ty() {
+            let sum_ty = sum_ty.clone();
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            // → `S | Null` / `S` with the same tag layout, or the `Named` alias (narrowed non-null):
+            // the same pointer.
+            if Type::same_sum_tags(from_ty, to_ty)
+                || Type::same_sum_tags(&sum_ty, to_ty)
+                || matches!(to_ty, Type::Named(_))
+            {
+                return val;
+            }
+            if matches!(to_ty, Type::Null) {
+                return ptr_ty.const_null().into();
+            }
+            // → a sealed VARIANT record (match-arm narrowing; non-null by the arm test).
+            if let Some(tf) = Self::sealed_scalar_fields(to_ty) {
+                let tf = tf.clone();
+                return self.sumnode_project_to_sealed(val, &sum_ty, &tf);
+            }
+            if !val.is_pointer_value() {
+                return val;
+            }
+            // → an unsealed object / map (narrowed non-null): a fresh materialized map.
+            if !Self::is_union_type(to_ty) && !matches!(to_ty, Type::TypeVar(_))
+                && !Self::is_sum_type(to_ty) && Self::nullable_sum_type(to_ty).is_none()
+            {
+                return self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
+            }
+            let boxed = self.box_nullable_sumnode(val.into_pointer_value(), &sum_ty, llvm_fn);
+            // → a different nullable sum layout: re-project from the transient box.
+            if let Some(to_sum) = Self::nullable_sum_type(to_ty) {
+                let proj = self.project_nullable_sumnode(boxed, &Type::TypeVar(u32::MAX), &to_sum, llvm_fn);
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                return proj;
+            }
+            // → a different sum layout (non-null by narrowing).
+            if Self::is_sum_type(to_ty) {
+                let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), to_ty, llvm_fn);
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                return node;
+            }
+            // → Json / union / generic: the fresh +1 box (or null).
+            return boxed;
+        }
+        // ADR-099 NullableSumNode TARGET from a non-NullableSumNode source.
+        if let Some(to_sum) = Self::nullable_sum_type(to_ty) {
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            if let Some(src_sum) = src_repr.sumnode_sum_ty() {
+                if Type::same_sum_tags(src_sum, &to_sum) || !val.is_pointer_value() {
+                    return val; // `*SumNode` → `S | Null`: the same pointer
+                }
+            }
+            if matches!(from_ty, Type::Named(_)) {
+                return val; // the recursive alias of the sum: the same pointer
+            }
+            if matches!(from_ty, Type::Null) || !val.is_pointer_value() {
+                return ptr_ty.const_null().into();
+            }
+            // A `*SumNode` with a DIFFERENT tag layout (a sub-union): materialize, then project
+            // into the destination layout (a fresh +1 node).
+            if let Some(src_sum) = src_repr.sumnode_sum_ty() {
+                let src_sum = src_sum.clone();
+                let obj = self.sumnode_materialize_to_object(val, &src_sum, llvm_fn);
+                let boxed = self.box_map_of(obj);
+                let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), &to_sum, llvm_fn);
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                return node;
+            }
+            // A sealed-variant source goes through the sum projection, non-null.
+            if Self::sealed_scalar_fields(from_ty).is_some() {
+                return self.compile_ir_coerce_with_repr(val, from_ty, &to_sum, src_repr, llvm_fn);
+            }
+            return self.project_nullable_sumnode(val, from_ty, &to_sum, llvm_fn);
+        }
         // Stage 3 NullableRecord: the source is a raw nullable sealed struct pointer.
         // Three coerce directions:
         //   NullableRecord → sealed T (PackedStruct): the match-arm narrowing after `is T` succeeds.

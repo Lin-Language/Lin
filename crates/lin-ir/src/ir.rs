@@ -828,7 +828,8 @@ impl LinModule {
 /// tracked via construction-site `register_owned` + runtime KIND_SUMNODE drop walk, not
 /// via this predicate (adding them would double-retain match scrutinees and leak the tree).
 pub fn is_concrete_rc_ty(ty: &Type) -> bool {
-    if crate::repr::nullable_sealed_record(ty).is_some() {
+    // ADR-099: a `S | Null` sum value is a raw nullable `*SumNode` managed like a NullableRecord.
+    if crate::repr::nullable_sealed_record(ty).is_some() || crate::repr::nullable_sum(ty).is_some() {
         return true;
     }
     matches!(

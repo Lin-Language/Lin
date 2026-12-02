@@ -189,7 +189,7 @@ The **tail-call path** is special: scope-exit releases emitted *after* a `TailCa
 
 ### Codegen (`lin-codegen/src/codegen/rc.rs`)
 
-`Retain`/`Release` are lowered to runtime calls dispatched on the value's **physical representation** (`emit_release_repr`), not just its static type — so a sealed packed record, a packed sealed array (`0xFE`), a columnar array (`0xFC`), a `SumNode`, a nullable-record, a plain map, and a boxed union each get the correct releaser. Non-packed reprs fall back to the type-based `emit_release` (string → `lin_string_release`, array → `lin_array_release`, sealed-scalar object → sealed releaser, other object/map → `lin_map_release`, closure → `lin_closure_release`, union/TypeVar/stream/promise/opaque → `lin_tagged_release`).
+`Retain`/`Release` are lowered to runtime calls dispatched on the value's **physical representation** (`emit_release_repr`), not just its static type — so a sealed packed record, a packed sealed array (`0xFE`), a columnar array (`0xFC`), a `SumNode`, a nullable `SumNode` (`S | Null`, ADR-099: `lin_sumnode_release`, null-safe), a nullable-record, a plain map, and a boxed union each get the correct releaser. Non-packed reprs fall back to the type-based `emit_release` (string → `lin_string_release`, array → `lin_array_release`, sealed-scalar object → sealed releaser, other object/map → `lin_map_release`, closure → `lin_closure_release`, union/TypeVar/stream/promise/opaque → `lin_tagged_release`).
 
 ---
 

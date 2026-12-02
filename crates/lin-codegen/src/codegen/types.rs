@@ -75,6 +75,10 @@ impl<'ctx> Codegen<'ctx> {
     /// included: its runtime value is a boxed `TaggedVal*(TAG_SHARED)`, so box/unbox sites must
     /// treat it as an already-boxed tagged value (never re-box or reinterpret it as a scalar).
     pub(crate) fn is_union_type(ty: &Type) -> bool {
+        // ADR-099: `S | Null` (S an eligible sum) is a raw nullable `*SumNode`, not a TaggedVal.
+        if Type::nullable_sum(ty).is_some() {
+            return false;
+        }
         matches!(ty, Type::Union(_) | Type::TypeVar(_) | Type::Named(_) | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_))
     }
 
@@ -451,6 +455,10 @@ impl<'ctx> Codegen<'ctx> {
     /// the same owning model as `Array`. Omitting it leaked every `range(...)`/combinator-iterator
     /// result, since the lowerer then never released it at scope exit.)
     pub(crate) fn ty_is_concrete_rc(ty: &Type) -> bool {
+        // ADR-099: a `S | Null` sum value is a raw refcounted `*SumNode` (or null).
+        if Type::nullable_sum(ty).is_some() {
+            return true;
+        }
         matches!(
             ty,
             Type::Str
@@ -859,25 +867,10 @@ impl<'ctx> Codegen<'ctx> {
         Type::nullable_sealed_record(ty)
     }
 
-    /// unboxed-sumtype Stage 3: if `ty` is a union of EXACTLY a Stage-eligible sum type plus `Null`
-    /// (e.g. `Expr | Null` — the static type of a `{ String: Expr }` map read, ADR-055 safe-access),
-    /// return that inner sum type. Such a value at runtime is either a `*SumNode` (a real node) or a
-    /// null pointer, so the dynamic-boundary boxing must materialize the SumNode when non-null. The
-    /// flattened union shape is the canonical sum union with a `Type::Null` member appended.
-    pub(crate) fn sum_member_of_nullable_union(ty: &Type) -> Option<Type> {
-        let Type::Union(members) = ty else { return None };
-        let mut sum: Option<Type> = None;
-        for m in members {
-            if matches!(m, Type::Null) {
-                continue;
-            }
-            if Self::is_sum_type(m) && sum.is_none() {
-                sum = Some(m.clone());
-            } else {
-                return None; // any other member → not a bare `sum | Null`
-            }
-        }
-        sum
+    /// ADR-099 NullableSumNode gate: `Some(S)` iff `ty` is an eligible sum `S` plus `Null`
+    /// (flattened or nested). Delegates to the canonical `Type::nullable_sum`.
+    pub(crate) fn nullable_sum_type(ty: &Type) -> Option<Type> {
+        Type::nullable_sum(ty)
     }
 
 /// The PAYLOAD field map of one variant (the discriminant key removed — it is the inline tag).

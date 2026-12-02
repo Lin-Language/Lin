@@ -276,6 +276,18 @@ impl<'ctx> Codegen<'ctx> {
                 );
                 return;
             }
+            // ADR-099 NullableSumNode: `lin_sumnode_release` is null-safe, so a nullable `*SumNode`
+            // releases exactly like a SumNode.
+            Repr::Packed(lin_ir::repr::Layout::NullableSumNode { sum_ty }) => {
+                let total = Self::sumnode_total_size(sum_ty);
+                let i64_ty = self.context.i64_type();
+                self.builder.call(
+                    self.rt.sumnode_release,
+                    &[val.into_pointer_value().into(), i64_ty.const_int(total, false).into()],
+                    "",
+                );
+                return;
+            }
             // Stage 3 NullableRecord: a nullable sealed struct pointer. Release the sealed struct only
             // when non-null (emit a conditional null-check + guarded emit_sealed_release).
             Repr::Packed(lin_ir::repr::Layout::NullableRecord { fields }) => {
@@ -349,6 +361,14 @@ impl<'ctx> Codegen<'ctx> {
             Type::Union(_) if Self::nullable_sealed_record_type(ty).is_some() => {
                 let fields = Self::nullable_sealed_record_type(ty).unwrap().clone();
                 self.emit_raw_nullable_record_release(ptr, &fields);
+            }
+            // ADR-099: a `S | Null` sum value is a raw nullable `*SumNode` (type-determined repr), so a
+            // release by static type (cell/global release-old) goes to the null-safe SumNode release.
+            Type::Union(_) if Self::nullable_sum_type(ty).is_some() => {
+                let sum_ty = Self::nullable_sum_type(ty).unwrap();
+                let total = Self::sumnode_total_size(&sum_ty);
+                let i64_ty = self.context.i64_type();
+                self.builder.call(self.rt.sumnode_release, &[ptr.into(), i64_ty.const_int(total, false).into()], "");
             }
             Type::TypeVar(_) | Type::Union(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
             // Stream<T> is a boxed TaggedVal*(TAG_STREAM); its release dispatches the tag-aware

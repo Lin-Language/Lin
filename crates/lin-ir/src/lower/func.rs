@@ -55,6 +55,7 @@ pub(crate) fn register_default_adapters(
             && !matches!(param_ty, Type::Null)
             && !is_union_ty(param_ty)
             && !is_nullable_sealed_record(param_ty) // NullableRecord is a nullable ptr; null inhabits it
+            && !is_nullable_sum(param_ty) // ADR-099: likewise a nullable `*SumNode`
             && !matches!(param_ty, Type::TypeVar(_))
     }
     let any_default_repr_invalid = params[required..].iter().any(|p| {
@@ -682,7 +683,7 @@ pub(crate) fn lower_function_expr_with_id(
     // call result) keeps its own +1 and must be released at scope exit, not kept (it leaked one
     // reference per call).
     let nullable_record_boxed_return = ret_coerced
-        && is_nullable_sealed_record(&body_ty)
+        && (is_nullable_sealed_record(&body_ty) || is_nullable_sum(&body_ty))
         && is_union_ty(&effective_ret);
     let return_keep: Vec<Temp> = if void_ret {
         // A void (`: Null`/`Never`) function emits `Return(None)` — the body value is NOT returned.

@@ -797,6 +797,16 @@ fn is_flat_union_scalar_nullable(ty: &Type) -> bool {
 }
 
 pub(crate) fn type_repr_differs(from: &Type, to: &Type) -> bool {
+    // ADR-099 NullableSumNode: `S | Null` is a raw nullable `*SumNode`. Between it and `S` (or
+    // another `S | Null`) with the SAME tag assignment, `Null`, or the recursive `Named` alias, the
+    // pointer carries unchanged. Anything else (a boxed union / Json, a variant record, a sum with a
+    // different tag layout) is a real conversion (box / project).
+    if is_nullable_sum(from) || is_nullable_sum(to) {
+        if matches!(from, Type::Null | Type::Named(_)) || matches!(to, Type::Null | Type::Named(_)) {
+            return false;
+        }
+        return !Type::same_sum_tags(from, to);
+    }
     // A sealed scalar record flowing into (or out of) a `Named` type reference: same physical
     // representation (an opaque struct ptr), no conversion. `Named` is treated as union-ish by
     // `is_union_ty` (recursive types are boxed), which would otherwise box/materialize the sealed
@@ -3478,7 +3488,8 @@ pub(crate) fn free_combinator_elem_box_full(elem: Temp, elem_ty: &Type, builder:
 pub(crate) fn free_combinator_sealed_elem(elem: Temp, _iterable_ty: &Type, elem_ty: &Type, builder: &mut FuncBuilder) {
     // A `T | Null` sealed-record element read from a TAGGED array is likewise a FRESH +1 `nr_proj`
     // projection of the boxed element (null-safe release), so it is reclaimed the same way.
-    if is_sealed_scalar_repr(elem_ty) || is_nullable_sealed_record(elem_ty) {
+    // ADR-099: a `S | Null` element is likewise a FRESH +1 projected node (or null).
+    if is_sealed_scalar_repr(elem_ty) || is_nullable_sealed_record(elem_ty) || is_nullable_sum(elem_ty) {
         builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
     }
 }

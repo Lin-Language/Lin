@@ -240,7 +240,7 @@ pub fn mangle_module_key(path: &str) -> String {
 /// so it must not flow through any of the `TaggedVal` boxing/cloning/releasing paths. The repr
 /// pass seeds it as `Packed(NullableRecord)` and codegen dispatches on that repr separately.
 pub(crate) fn is_union_ty(ty: &Type) -> bool {
-    if is_nullable_sealed_record(ty) { return false; }
+    if is_nullable_sealed_record(ty) || is_nullable_sum(ty) { return false; }
     matches!(ty, Type::Union(_) | Type::TypeVar(_) | Type::Named(_) | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_))
 }
 
@@ -249,6 +249,13 @@ pub(crate) fn is_union_ty(ty: &Type) -> bool {
 /// Delegates to `repr::nullable_sealed_record` as the single gate definition.
 pub(crate) fn is_nullable_sealed_record(ty: &Type) -> bool {
     crate::repr::nullable_sealed_record(ty).is_some()
+}
+
+/// True iff `ty` is `S | Null` where `S` is an eligible sum type — the ADR-099 NullableSumNode
+/// repr: physically a raw nullable `*SumNode` (NOT a `TaggedVal*`), so it is excluded from
+/// `is_union_ty` exactly like a NullableRecord. Ownership is the concrete-rc model (Retain).
+pub(crate) fn is_nullable_sum(ty: &Type) -> bool {
+    crate::repr::nullable_sum(ty).is_some()
 }
 
 /// True if `ty` IS a `Stream` or a `Union` containing one. A streamish capture crosses a thread
@@ -346,6 +353,7 @@ pub(crate) fn arg_box_is_caller_owned_scalar_shell(arg_ty: &Type, param_ty: Opti
         Some(p) => is_union_ty(p) && !is_union_ty(arg_ty) && !is_heap_ty(arg_ty)
             && !is_sealed_scalar_repr(arg_ty)
             && !is_nullable_sealed_record(arg_ty)
+            && !is_nullable_sum(arg_ty)
             && !sum_arg_projected(arg_ty, p),
         None => false,
     }
@@ -414,10 +422,12 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     // `Sum | Null` read) keeps the BOXED temp it was read as; only its static type is the sum. Pass
     // the temp's physical type so the sum param projects it instead of reading the box as a node.
     let physical_ty = builder.temp_types.get(&arg).cloned();
+    // (ADR-099: likewise for a `S | Null` param / arg.)
+    let sumish = |t: &Type| crate::repr::sum_type_eligible(t) || is_nullable_sum(t);
     let arg_ty = match &physical_ty {
-        Some(t) if crate::repr::sum_type_eligible(param_ty)
-            && crate::repr::sum_type_eligible(arg_ty)
-            && !crate::repr::sum_type_eligible(t)
+        Some(t) if sumish(param_ty)
+            && sumish(arg_ty)
+            && !sumish(t)
             && is_union_ty(t) => t,
         _ => arg_ty,
     };
@@ -499,6 +509,32 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // the `sealed_array_arg_materialized` branch in the call-site arg loop (matching the existing
         // sealed-array→Json-param `full_release_boxes` path) — NOT registered owned here. The source
         // sealed array keeps its own ownership.
+        return dst;
+    }
+    // ADR-099 NullableSumNode PARAM (`S | Null`): a `*SumNode` (any eligible sum / its `Named`
+    // alias), `null`, or another `S | Null` is the SAME raw nullable pointer — pass it through. Any
+    // other source (a boxed union / Json / a variant record) is PROJECTED into a fresh +1 node (or
+    // null), owned by the call scope.
+    if is_nullable_sum(param_ty) {
+        if !type_repr_differs(arg_ty, param_ty) {
+            return arg;
+        }
+        let dst = builder.alloc_temp(param_ty.clone());
+        builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
+        builder.register_owned(dst, param_ty.clone());
+        return dst;
+    }
+    // ADR-099 NullableSumNode ARG into a non-nullable-sum param. Into a sum param (a narrowed
+    // non-null value) or its `Named` alias it is the same pointer. Into a boxed param (Json / union /
+    // generic) it is boxed: a fresh +1 materialized map box (or the null box), independent of the
+    // source, owned by the call scope.
+    if is_nullable_sum(arg_ty) {
+        if !type_repr_differs(arg_ty, param_ty) {
+            return arg;
+        }
+        let dst = builder.alloc_temp(param_ty.clone());
+        builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
+        builder.register_owned(dst, param_ty.clone());
         return dst;
     }
     // UNBOXED SUM TYPE (unboxed-sumtype Stage 3): a BOXED/Json arg flowing into a sum-typed PARAM
@@ -1161,6 +1197,9 @@ pub(crate) fn anon_object_slot_repr_differs(from: &Type, to: &Type) -> bool {
 /// `T | Null` / `Named | Null` source is a raw pointer that codegen forwards unchanged
 /// (`nr_like_src` identity), so registering it would double-release.
 pub(crate) fn is_fresh_nr_projection(value_ty: &Type, slot_ty: &Type) -> bool {
+    if is_fresh_ns_projection(value_ty, slot_ty) {
+        return true;
+    }
     is_nullable_sealed_record(slot_ty)
         // Only a genuinely BOXED source (Json wildcard / a multi-member union). A bare `Named(..)`
         // (e.g. a `match x is n` narrowing of a self-recursive record) is physically the raw
@@ -1172,7 +1211,23 @@ pub(crate) fn is_fresh_nr_projection(value_ty: &Type, slot_ty: &Type) -> bool {
         && !crate::repr::sum_type_eligible(value_ty)
 }
 
+/// ADR-099: a value coerced INTO a `S | Null` slot from anything that is not already a raw
+/// `*SumNode` (a boxed union / Json, a variant record) is a FRESH +1 projection (or null).
+pub(crate) fn is_fresh_ns_projection(value_ty: &Type, slot_ty: &Type) -> bool {
+    is_nullable_sum(slot_ty) && type_repr_differs(value_ty, slot_ty)
+}
+
+/// ADR-099: a `S | Null` value coerced OUT to a boxed (union / Json) slot is boxed into a FRESH
+/// +1 materialized map (or the null box), independent of the source node.
+pub(crate) fn is_fresh_ns_box(value_ty: &Type, slot_ty: &Type) -> bool {
+    is_nullable_sum(value_ty) && is_union_ty(slot_ty)
+}
+
 pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) {
+    if coerced != t && (is_fresh_ns_projection(value_ty, slot_ty) || is_fresh_ns_box(value_ty, slot_ty)) {
+        builder.register_owned(coerced, slot_ty.clone());
+        return;
+    }
     if coerced != t && is_fresh_nr_projection(value_ty, slot_ty) {
         builder.register_owned(coerced, slot_ty.clone());
     }
@@ -1243,7 +1298,7 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
     // keeps all its own registrations (alloc rc + own_for_read retain); the box adds one MORE owned
     // reference that must be released via lin_tagged_release (decrement inner + free shell).
     // Do NOT unregister_owned(t) — the source's registrations still balance its references.
-    let keep_packed_rec_owned = made_fresh_box && is_sealed_scalar_repr(value_ty);
+    let keep_packed_rec_owned = made_fresh_box && (is_sealed_scalar_repr(value_ty) || is_nullable_sum(value_ty));
     let coerced = coerce_to_slot_type(t, value_ty, slot_ty, builder);
     if sealed_array_reprojected {
         // The reproject builds a new packed buffer that does NOT consume the source: the source
@@ -1345,6 +1400,25 @@ pub(crate) fn coerce_if_branch(
         // owner — do not keep it. The merge owns `unboxed` (+1 concrete rc).
         builder.emit(Instruction::FreeBoxShell { val: cloned });
         return (unboxed, vec![unboxed], true);
+    }
+    // ADR-099 `S | Null` merge result (a raw nullable `*SumNode`). A `*SumNode` / `S | Null` branch
+    // value is the same pointer: transfer its +1 when the branch scope owns it, else retain so the
+    // merge owns an independent reference. `null` carries nothing. Anything else (a boxed union, a
+    // variant record) is projected into a fresh +1 node.
+    if is_nullable_sum(result_type) {
+        if matches!(value_ty, Type::Null) {
+            let v = coerce_to_slot_type(raw, value_ty, result_type, builder);
+            return (v, vec![v, raw], false);
+        }
+        if !type_repr_differs(value_ty, result_type) {
+            if builder.is_owned_in_current_scope(raw) {
+                return (raw, vec![raw], true);
+            }
+            builder.emit(Instruction::Retain { val: raw, ty: result_type.clone() });
+            return (raw, vec![raw], true);
+        }
+        let converted = coerce_to_slot_type(raw, value_ty, result_type, builder);
+        return (converted, vec![converted], true);
     }
     // A sum-typed value (physically a `*SumNode`) merging into a non-sum union result (e.g. an
     // inner `Shape` if-result flowing into a `Shape | Null` merge) is a representation change:

@@ -177,34 +177,12 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.box_map, &[map.into()], "boxsummap")
                     .try_as_basic_value().unwrap_basic()
             }
-            // A `sum | Null` value (e.g. a `{ String: Expr }` map read): physically EITHER a `*SumNode`
-            // or a null pointer. Materialize the node to a boxed LinMap when non-null, else box
-            // Null. Without this the generic Union arm (below) returned the raw `*SumNode` verbatim
-            // (a non-`all_objects` union), so a downstream `map_get`/match read it as a LinMap →
-            // garbage discriminant ("non-exhaustive match"). Runtime-branch on null.
-            Type::Union(_) if Self::sum_member_of_nullable_union(val_ty).is_some() && val.is_pointer_value() => {
-                let sum_ty = Self::sum_member_of_nullable_union(val_ty).unwrap();
+            // ADR-099: a `S | Null` value (flattened or nested) is a raw nullable `*SumNode`: null
+            // box, or a fresh materialized map box.
+            Type::Union(_) if Self::nullable_sum_type(val_ty).is_some() && val.is_pointer_value() => {
+                let sum_ty = Self::nullable_sum_type(val_ty).unwrap();
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                let p = val.into_pointer_value();
-                let pi = self.builder.ptr_to_int(p, self.context.i64_type(), "sumnull_p2i");
-                let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, self.context.i64_type().const_zero(), "sumnull_isnull");
-                let null_bb = self.context.append_basic_block(llvm_fn, "sum_box_null");
-                let node_bb = self.context.append_basic_block(llvm_fn, "sum_box_node");
-                let merge_bb = self.context.append_basic_block(llvm_fn, "sum_box_merge");
-                self.builder.conditional_branch(is_null, null_bb, node_bb);
-                self.builder.position_at_end(null_bb);
-                let null_box = self.builder.call(self.rt.box_null, &[], "sumnull_box").try_as_basic_value().unwrap_basic();
-                let null_pred = self.builder.get_insert_block().unwrap();
-                self.builder.unconditional_branch(merge_bb);
-                self.builder.position_at_end(node_bb);
-                let map = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
-                let node_box = self.builder.call(self.rt.box_map, &[map.into()], "sumnode_mapbox").try_as_basic_value().unwrap_basic();
-                let node_pred = self.builder.get_insert_block().unwrap();
-                self.builder.unconditional_branch(merge_bb);
-                self.builder.position_at_end(merge_bb);
-                let phi = self.builder.phi(self.context.ptr_type(AddressSpace::default()), "sum_box_phi");
-                phi.add_incoming(&[(&null_box, null_pred), (&node_box, node_pred)]);
-                phi.as_basic_value()
+                self.box_nullable_sumnode(val.into_pointer_value(), &sum_ty, llvm_fn)
             }
             // A self-recursive NAMED nullable record (`Tree | Null`, `Union([Named, Null])`): a raw
             // nullable packed-struct pointer (the type system's invariant: such a `Named` IS a sealed
@@ -351,11 +329,12 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.unbox_ptr, &[ptr_val.into()], "uptr")
                     .try_as_basic_value().unwrap_basic()
             }
-            // KEEP-PACKED-THROUGH-RECORD-FIELDS: `sum | Null` union box — materialize TAG_SUMNODE
-            // slots to a real TAG_MAP so dynamic consumers see a valid LinMap*.
-            Type::Union(_) if Self::sum_member_of_nullable_union(target_ty).is_some() => {
-                let sum_ty = Self::sum_member_of_nullable_union(target_ty).unwrap();
-                self.sumnode_box_readback_to_object_box(ptr, &sum_ty)
+            // ADR-099: a boxed value read at `S | Null` is PROJECTED into a raw nullable `*SumNode`
+            // (a fresh +1 node, or null) — the type-determined representation.
+            Type::Union(_) if Self::nullable_sum_type(target_ty).is_some() => {
+                let sum_ty = Self::nullable_sum_type(target_ty).unwrap();
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                self.project_nullable_sumnode(ptr, &Type::TypeVar(u32::MAX), &sum_ty, llvm_fn)
             }
             // Sum-type-eligible Union: the body compiled with Packed(SumNode) repr, so the
             // incoming TaggedVal* (from the stdlib closure-call ABI) must be projected to
@@ -623,16 +602,12 @@ impl<'ctx> Codegen<'ctx> {
             Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Function { .. } | Type::Map { .. } => {
                 self.builder.call(self.rt.unbox_ptr, &[ptr.into()], "ir_uptr").try_as_basic_value().unwrap_basic()
             }
-            // KEEP-PACKED-THROUGH-RECORD-FIELDS read into UNION/Json position: a `sum | Null` result
-            // (the safe-access `cur["node"] : Expr | Null` shape) stays a BOXED union value. If the slot
-            // holds a keep-packed `TAG_SUMNODE`, MATERIALIZE it to a real TAG_MAP box so the dynamic
-            // consumers (toString/eq/json, or a later `is`-narrowing match's `map_get`) see a real
-            // LinMap — NOT a SumNode pointer they cannot interpret. A non-keep-packed box / null passes
-            // through. (A subsequent narrow into a sum PARAM re-projects the materialized box → correct.)
-            // This keeps the keep-packed STORE win while making EVERY read boundary correct + sound.
-            Type::Union(_) if Self::sum_member_of_nullable_union(ty).is_some() => {
-                let sum_ty = Self::sum_member_of_nullable_union(ty).unwrap();
-                self.sumnode_box_readback_to_object_box(tagged, &sum_ty)
+            // ADR-099: a (borrowed) box read at `S | Null` is PROJECTED into a raw nullable
+            // `*SumNode` — a fresh +1 node, or null — the type-determined representation.
+            Type::Union(_) if Self::nullable_sum_type(ty).is_some() => {
+                let sum_ty = Self::nullable_sum_type(ty).unwrap();
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                self.project_nullable_sumnode(tagged, &Type::TypeVar(u32::MAX), &sum_ty, llvm_fn)
             }
             // UNBOXED SUM TYPE (unboxed-sumtype Stage 3): unboxing a boxed Json/object into a sum-typed
             // target is a PROJECTION back into a fresh `*SumNode` — the consumer (a SumNode param / a
