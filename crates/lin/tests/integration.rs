@@ -29230,3 +29230,21 @@ print(st({ "k": { "name": "al", "n": 4 } }))
         ]
     );
 }
+
+// Issue #113: an empty `[]` / `{}` argument must not pin a type variable that a sibling binds, and
+// an object literal checks against a `{ String: V }` parameter (spec 5.1.1).
+#[test]
+fn test_generic_inference_empty_literal_sibling_and_map_literal_arg() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+type Opt<T> = { "v": T } | Null
+val get = <T>(o: Opt<T>, d: T): T => if o == null then d else o["v"]
+val c: Opt<Int8[]> = null
+val r = get(c, [])
+print(toString(length(r)))
+val cnt = <V>(m: { String: V }): Int32 => 7
+print(toString(cnt({ "a": 1u8 })))
+"#);
+    assert_eq!(output, vec!["0", "7"]);
+}

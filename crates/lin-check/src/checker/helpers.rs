@@ -159,7 +159,19 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
             }
         }
         (Type::Union(pts), actual) => {
-            for pt in pts { collect_type_subs(pt, actual, subs); }
+            for pt in pts {
+                match (pt, actual) {
+                    // A structured (non-bare-variable) pattern arm against a union actual
+                    // (`{ "v": T } | Null` vs `{ "v": Int8[] } | Null`) unifies with each actual
+                    // arm; arms of another shape contribute nothing. A bare `T` arm still binds
+                    // the whole actual.
+                    (Type::TypeVar(_), _) => collect_type_subs(pt, actual, subs),
+                    (Type::Object { .. }, Type::Union(ats)) => {
+                        for at in ats { collect_type_subs(pt, at, subs); }
+                    }
+                    _ => collect_type_subs(pt, actual, subs),
+                }
+            }
         }
         (Type::Function { params: pp, ret: pr, .. }, Type::Function { params: ap, ret: ar, .. }) => {
             for (p, a) in pp.iter().zip(ap.iter()) { collect_type_subs(p, a, subs); }
