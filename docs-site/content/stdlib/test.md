@@ -24,6 +24,19 @@ injection — compose it via partial application, e.g. `val withDb = withFixture
 Mocking is the test-only `replace <name> = <expr>` statement (see the Testing tutorial),
 permitted only in a `*.test.lin`.
 
+`report` always prints one `##LINTEST## {"event":"summary","passed":N,"failed":M}` record, whatever
+the reporter mode, so `lin test` can fail a file that ran zero tests.
+
+Three environment variables (all set by `lin test`, none meant to be set by hand):
+- `LIN_TEST_JSON` — emit one `##LINTEST## ` NDJSON record per test result instead of the
+  human-readable summary (`lin test --reporter json`).
+- `LIN_TEST_ONLY` — newline-separated set of test names to run; every other test is skipped
+  without evaluating its body (`lin test --filter-test`).
+- `LIN_TEST_TRACE` — print a `##LINTEST## {"event":"start",…}` marker before each test body.
+  Test bodies run eagerly and nothing is printed until the suite finishes, so this marker is
+  what lets `lin test` name the test that was running when a hanging binary hit its timeout
+  and was killed.
+
 ## Reference
 
 #### `expect`
@@ -144,10 +157,18 @@ beforeEach/afterEach; compose via partial application into a per-fixture helper,
 - **`body`** — receives the fixture and returns an `Assertion[]`.
 - **Returns** the test result record (same as `test`).
 
+#### `Suite`
+
+```lin
+type Suite = { "name": String, "tests": AnyVal[] }
+```
+
+A named group of test result records, as built by `suite`.
+
 #### `suite`
 
 ```lin
-val suite = (name: String, tests: AnyVal[]): AnyVal
+val suite = (name: String, tests: AnyVal[]): Suite
 ```
 
 Group test results into a named suite for `report`/`run`.
@@ -158,7 +179,7 @@ Group test results into a named suite for `report`/`run`.
 #### `report`
 
 ```lin
-val report = (s: AnyVal): Int32
+val report = (s: Suite): Int32
 ```
 
 Print a suite's results and return the failure count. Unlike `run`, does not call `exit`, so
@@ -170,12 +191,31 @@ teardown: `val failures = report(s); cleanup(); if failures > 0 then exit(1)`.
   are suppressed and one NDJSON record is emitted per test (for `lin test --reporter json`); the
   return value is identical in both modes.
 
+#### `report`
+
+```lin
+val report = (suites: Suite[]): Int32
+```
+
+Print every suite's results and return the total failure count across all of them.
+- **`suites`** — the suites from `suite`.
+- **Returns** the total number of failed tests.
+
 #### `run`
 
 ```lin
-val run = (s: AnyVal): Null
+val run = (s: Suite): Null
 ```
 
 Run a suite: print results and `exit(1)` if any test failed (the common case — a non-zero status
 fails CI). For guaranteed post-run teardown even on failure, use `report` instead.
 - **`s`** — the suite from `suite`.
+
+#### `run`
+
+```lin
+val run = (suites: Suite[]): Null
+```
+
+Run several suites: print every suite's results and `exit(1)` if any test in any of them failed.
+- **`suites`** — the suites from `suite`.

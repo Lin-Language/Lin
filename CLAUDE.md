@@ -30,6 +30,9 @@ cargo run -p lin -- test stdlib/ examples/      # run stdlib + example-project t
 Environment variables for `lin build`:
 - `LIN_EMIT_IR=1` — write the LLVM IR (`.ll`) alongside the binary
 - `LIN_NO_OPT=1` — skip LLVM optimisation passes (faster builds, slower output)
+- `LIN_LINKER=auto|bundled|system` — link with the bundled lld + static-musl toolchain or the system `cc` (default `auto`: bundled when present on Linux, except for `import foreign`/coverage builds). ADR-089.
+- `LIN_LINK_VERBOSE=1` — print the exact link command and the linker's raw status/stdout/stderr (the user-facing link error is deliberately jargon-free)
+- `LIN_TOOLCHAIN_DIR=<dir>` — location of the bundled toolchain (default `<dir of lin>/toolchain`). It only works with a `lin` built with `--features embedded-lld` (links LLVM 22's lld into lin; needs `liblld-22-dev`). Assemble one with `cargo build -p lin --features embedded-lld && scripts/build-toolchain.sh` (→ `target/lin-toolchain`; needs rustup's musl target and `musl-tools`). The toolchain is stamped for the exact lin + runtime sources it was built with and rejected otherwise. Dev builds don't have one next to `target/debug/lin` (and the test harness sets `LIN_RUNTIME_LIB`, which forces `cc`), so the test suite links with `cc`; the bundled-toolchain integration tests skip unless a fresh toolchain exists (`LIN_REQUIRE_BUNDLED_TOOLCHAIN=1` turns the skip into a failure, as in CI).
 
 CI runs on GitHub Actions (`.github/workflows/ci.yml`): `cargo build`, `cargo test --workspace`, `lin fmt --check` over `stdlib/`/`examples/`/`benchmarks/`, and all non-network `examples/*.lin` on every push.
 
@@ -72,7 +75,8 @@ source (.lin)
   → lin-codegen: LinModule → LLVM IR (via inkwell)
   → LLVM optimisation passes (default: O2)
   → emit .o object file
-  → cc link with lin-runtime.a → native binary
+  → link with lin-runtime.a → native binary
+    (Linux with bundled toolchain: lld embedded in lin + static musl sysroot; otherwise system cc — ADR-089)
 ```
 
 Imports are resolved recursively before the main module is checked. Each imported module is type-checked once and cached by source hash in `.lin-cache/`. If the cache hit is valid, the `TypedModule` is deserialised instead of re-checked. A separate `ModuleSignature` (`.sig` file) records just the exported name→type map; dependents only need that to verify their own usage, not the full IR.

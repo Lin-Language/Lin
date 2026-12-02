@@ -26033,3 +26033,292 @@ fn test_file_that_never_calls_run_fails() {
     assert!(!ok, "a test file with no run() must fail; got:\n{}", stderr);
     assert!(stderr.contains("no tests ran"), "got:\n{}", stderr);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Bundled link toolchain (ADR-089): lld + static musl, no system C compiler needed.
+//
+// These tests need an assembled toolchain (`scripts/build-toolchain.sh`, default output
+// `target/lin-toolchain`, or `$LIN_TOOLCHAIN_DIR`) and are SKIPPED (pass with a note) when there
+// is none, so a plain `cargo test --workspace` keeps working on machines without the musl target.
+// CI's `bundled-toolchain` job assembles it and runs them for real.
+// ---------------------------------------------------------------------------------------------
+
+fn bundled_toolchain_dir() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let dir = std::env::var_os("LIN_TOOLCHAIN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root().join("target/lin-toolchain"));
+    // The toolchain must be FRESH: built for exactly this lin (runtime stamp) and this lin must
+    // contain the embedded linker. A stale toolchain is skipped (it would link a mismatched
+    // runtime), unless LIN_REQUIRE_BUNDLED_TOOLCHAIN=1 (CI), where any skip is a failure.
+    let check = || -> Result<(), String> {
+        let stamp_out = Command::new(lin_bin())
+            .arg("__toolchain-stamp")
+            .output()
+            .map_err(|e| format!("could not run lin: {e}"))?;
+        let expected = String::from_utf8_lossy(&stamp_out.stdout).trim().to_string();
+        let lld_ok = Command::new(lin_bin())
+            .args(["__lin-lld", "--version"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !lld_ok {
+            return Err("target/debug/lin was built without `--features embedded-lld`".to_string());
+        }
+        match fs::read_to_string(dir.join("STAMP")) {
+            Err(_) => Err(format!("no toolchain at {}", dir.display())),
+            Ok(s) if s.trim() != expected => Err(format!(
+                "toolchain at {} is stale (stamp `{}`, lin expects `{}`)",
+                dir.display(),
+                s.trim(),
+                expected
+            )),
+            Ok(_) => Ok(()),
+        }
+    };
+    let problem = match check() {
+        Ok(()) => return Some(dir),
+        Err(p) => p,
+    };
+    let msg = format!("bundled-toolchain test needs a fresh toolchain: {problem} (run scripts/build-toolchain.sh)");
+    if std::env::var_os("LIN_REQUIRE_BUNDLED_TOOLCHAIN").is_some() {
+        panic!("{msg}");
+    }
+    eprintln!("skipping: {msg}");
+    None
+}
+
+/// An empty directory to use as `PATH`, so no `cc`/`gcc`/`clang`/`ld` can be found.
+fn empty_path_dir() -> PathBuf {
+    let d = workspace_root().join("target/lin_empty_path");
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A directory of POISONED `cc`/`gcc`/`clang`/`ld` shims to PREPEND to the normal `PATH`: each one
+/// records that it was invoked (by touching `<dir>/invoked`) and fails. Lets a test keep ordinary
+/// tools on `PATH` (std/process tests spawn `sh`, `echo`, …) while proving the C toolchain is never
+/// used.
+#[cfg(unix)]
+fn poisoned_cc_path_dir(tag: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let d = workspace_root().join(format!("target/lin_poisoned_cc_{}_{}", tag, std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    for tool in ["cc", "gcc", "clang", "clang-22", "c++", "g++", "ld", "ld.lld", "ld.bfd", "ld.gold"] {
+        let p = d.join(tool);
+        fs::write(&p, format!("#!/bin/sh\ntouch '{}/invoked'\nexit 1\n", d.display())).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    d
+}
+
+/// `lin` with the bundled toolchain selected and the dev-harness runtime override cleared
+/// (`LIN_RUNTIME_LIB` points at the glibc runtime, which the bundled path must not use).
+fn bundled_lin_cmd(toolchain: &Path, path: &std::ffi::OsStr, force: bool) -> Command {
+    let mut cmd = Command::new(lin_bin());
+    cmd.env("PATH", path)
+        .env("LIN_TOOLCHAIN_DIR", toolchain)
+        .env_remove("LIN_RUNTIME_LIB");
+    if force {
+        cmd.env("LIN_LINKER", "bundled");
+    } else {
+        cmd.env_remove("LIN_LINKER");
+    }
+    cmd
+}
+
+/// Assert `path` is a fully static ELF executable: no `PT_INTERP` (dynamic loader) and no
+/// `PT_DYNAMIC` program header. Parsed by hand so the test needs no `file`/`readelf`.
+fn assert_fully_static_elf(path: &Path) {
+    let bytes = fs::read(path).unwrap();
+    assert!(bytes.len() > 64 && &bytes[..4] == b"\x7fELF", "{} is not an ELF file", path.display());
+    assert_eq!(bytes[4], 2, "expected a 64-bit ELF");
+    let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
+    let u32_at = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    let u64_at = |o: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&bytes[o..o + 8]);
+        u64::from_le_bytes(b) as usize
+    };
+    let phoff = u64_at(0x20);
+    let phentsize = u16_at(0x36);
+    let phnum = u16_at(0x38);
+    for i in 0..phnum {
+        let p_type = u32_at(phoff + i * phentsize);
+        assert_ne!(p_type, 3, "{} has PT_INTERP — it is dynamically linked", path.display());
+        assert_ne!(p_type, 2, "{} has PT_DYNAMIC — it is dynamically linked", path.display());
+    }
+}
+
+/// Build `main` twice — bundled toolchain with an EMPTY `PATH`, and system `cc` — run both from the
+/// workspace root, and assert identical exit status + stdout. Returns the (shared) stdout.
+fn assert_bundled_matches_system(tc: &Path, main: &Path, tag: &str, force: bool) -> String {
+    let ws = workspace_root();
+    let bundled_bin = ws.join(format!("target/lin_bundled_{}", tag));
+    let system_bin = ws.join(format!("target/lin_system_{}", tag));
+
+    let b = bundled_lin_cmd(tc, empty_path_dir().as_os_str(), force)
+        .args(["build", main.to_str().unwrap(), "-o", bundled_bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    assert!(
+        b.status.success(),
+        "{tag}: bundled build failed:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&b.stderr),
+        String::from_utf8_lossy(&b.stdout)
+    );
+    assert_fully_static_elf(&bundled_bin);
+
+    let s = lin_cmd()
+        .env("LIN_LINKER", "system")
+        .args(["build", main.to_str().unwrap(), "-o", system_bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    assert!(s.status.success(), "{tag}: system build failed: {}", String::from_utf8_lossy(&s.stderr));
+
+    let rb = Command::new(&bundled_bin).current_dir(&ws).output().unwrap();
+    let rs = Command::new(&system_bin).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&bundled_bin);
+    let _ = fs::remove_file(&system_bin);
+    assert_eq!(
+        rb.status.code(),
+        rs.status.code(),
+        "{tag}: exit status differs (bundled stderr: {})",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    let out_b = String::from_utf8_lossy(&rb.stdout).into_owned();
+    let out_s = String::from_utf8_lossy(&rs.stdout).into_owned();
+    assert_eq!(out_b, out_s, "{tag}: static-musl and system-cc builds printed different output");
+    out_b
+}
+
+#[test]
+fn bundled_toolchain_links_fully_static_binary_without_any_c_compiler() {
+    let Some(tc) = bundled_toolchain_dir() else { return };
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = workspace_root().join(format!("target/lin_bundled_src_{}.lin", id));
+    fs::write(
+        &src,
+        r#"import { print } from "std/io"
+import { map, filter, reduce } from "std/iter"
+import { toUpper } from "std/string"
+
+val words = ["the", "quick", "brown", "fox"]
+print(words.map(w => w.toUpper()))
+print([1, 2, 3, 4, 5, 6].filter(n => n % 2 == 0).reduce(0, (acc, n) => acc + n))
+val obj = { "name": "lin", "version": 2 }
+print(obj)
+print(1.5 * 4.0)
+"#,
+    )
+    .unwrap();
+    // DEFAULT selection (no LIN_LINKER) with an EMPTY PATH: the bundled toolchain must be picked
+    // automatically and nothing from PATH may be needed.
+    let out = assert_bundled_matches_system(&tc, &src, &format!("auto_{}", id), false);
+    let _ = fs::remove_file(&src);
+    assert!(out.contains("QUICK") && out.contains("lin"), "unexpected output:\n{out}");
+}
+
+#[test]
+fn bundled_toolchain_examples_match_system_cc_output() {
+    let Some(tc) = bundled_toolchain_dir() else { return };
+    for example in ["calc", "columnar-poc", "int-lit-types", "int-map", "overloading", "report"] {
+        let main = workspace_root().join(format!("examples/{}/main.lin", example));
+        assert_bundled_matches_system(&tc, &main, &format!("example_{}", example), true);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_toolchain_runs_stdlib_suites() {
+    let Some(tc) = bundled_toolchain_dir() else { return };
+    let poison = poisoned_cc_path_dir("stdlib");
+    let mut path = std::ffi::OsString::from(poison.as_os_str());
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    // Runtime-heavy suites: strings/arrays/objects/iterators, JSON/YAML/regex/templates (big Rust
+    // deps), fs/process/env (syscalls through musl), threads, crypto, compression, ffi memory.
+    let suites = [
+        "string", "array", "object", "iter", "number", "math", "json", "yaml", "regex", "template",
+        "fs", "path", "process", "env", "async", "crypto", "compress", "archive", "bignum",
+        "decimal", "datetime", "time", "encoding", "bytes", "csv", "jq", "ffi", "random", "stream",
+    ];
+    let files: Vec<String> = suites.iter().map(|s| format!("stdlib/{}.test.lin", s)).collect();
+    let out = bundled_lin_cmd(&tc, &path, true)
+        .arg("test")
+        .args(&files)
+        .current_dir(workspace_root())
+        .output()
+        .unwrap();
+    let invoked = poison.join("invoked").exists();
+    let _ = fs::remove_dir_all(&poison);
+    assert!(
+        out.status.success(),
+        "stdlib suites failed with the bundled toolchain:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!invoked, "a system C compiler/linker was invoked despite LIN_LINKER=bundled");
+}
+
+#[test]
+fn forced_bundled_linker_rejects_foreign_libraries_clearly() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    // No toolchain needed: the rejection happens before the toolchain is located.
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_bundled_foreign_{}.lin", id));
+    let bin = ws.join(format!("target/lin_bundled_foreign_{}", id));
+    fs::write(
+        &src_path,
+        r#"import foreign "examples/sdl/clib/libmathlib.a"
+  val gcd: (Int32, Int32) => Int32
+import { print } from "std/io"
+print("unreachable")
+"#,
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .env("LIN_LINKER", "bundled")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&bin);
+    let msg = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert!(!out.status.success());
+    assert!(msg.contains("LIN_LINKER=bundled cannot be used"), "got:\n{msg}");
+    assert!(msg.contains("import foreign"), "got:\n{msg}");
+}
+
+#[test]
+fn missing_c_compiler_gives_actionable_error() {
+    // System linker forced, nothing on PATH: the user must get an install hint, not
+    // "No such file or directory (os error 2)".
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_no_cc_{}.lin", id));
+    let bin = ws.join(format!("target/lin_no_cc_{}", id));
+    fs::write(&src_path, "import { print } from \"std/io\"\nprint(\"hi\")\n").unwrap();
+    let out = lin_cmd()
+        .env("PATH", empty_path_dir())
+        .env("LIN_LINKER", "system")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&bin);
+    let msg = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert!(!out.status.success());
+    assert!(msg.contains("no C compiler was found"), "got:\n{msg}");
+    assert!(!msg.contains("os error"), "got:\n{msg}");
+}

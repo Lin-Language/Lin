@@ -193,14 +193,14 @@ Release the stream's underlying resource explicitly.
 #### `promise`
 
 ```lin
-val promise = (s: Stream): AnyVal
+val promise = (s: Stream): Promise<Null>
 ```
 
 Terminal: drive the pipeline on a worker thread for real concurrency and fault isolation. The
 stream is moved onto the worker, which owns the whole pipeline and drives it to EOF. Run several
 at once with `parallel([...])`.
 - **`s`** — the pipeline to drive off-thread.
-- **Returns** a `Promise<Null | Error>`; awaiting it yields `Null` on success, or an `Error` if a
+- **Returns** a `Promise<Null>`; awaiting it yields `Null` on success, or an `Error` if a
   read/transform faulted (caught at the async boundary). `await` reattaches the `Null | Error`
   union, so the `Error` case must be handled (see std/async).
 

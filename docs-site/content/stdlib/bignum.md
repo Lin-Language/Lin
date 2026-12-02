@@ -15,13 +15,6 @@ across a thread boundary, so bignum math runs on the main thread.
 
 ## Reference
 
-#### `BigInt`
-
-```lin
-type BigInt = AnyVal
-```
-
-
 ### Construction
 
 #### `bigInt`
