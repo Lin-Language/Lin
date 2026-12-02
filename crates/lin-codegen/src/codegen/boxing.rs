@@ -191,6 +191,20 @@ impl<'ctx> Codegen<'ctx> {
                 phi.add_incoming(&[(&null_box, null_pred), (&node_box, node_pred)]);
                 phi.as_basic_value()
             }
+            // A self-recursive NAMED nullable record (`Tree | Null`, `Union([Named, Null])`): a raw
+            // nullable packed-struct pointer (the type system's invariant: such a `Named` IS a sealed
+            // record — `is_sealed_heap_field`). Box it as TAG_RECORD (null -> TAG_NULL) so every dynamic
+            // consumer reads a real tag. ALWAYS a fresh +1 box over a RETAINED struct
+            // (`box_value_yields_fresh_owned`); callers release with `lin_tagged_release`. Without
+            // this the generic Union arm below returned the raw struct pointer verbatim.
+            Type::Union(_) if Self::is_named_nullable_union(val_ty) => {
+                assert!(
+                    val.is_pointer_value(),
+                    "ICE: box_value of Named-nullable record {val_ty:?} expects a nullable struct pointer, got {val:?}"
+                );
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                self.box_nullable_record(val.into_pointer_value(), llvm_fn)
+            }
             // Union type — if value is a pointer, box as object (most common case).
             // If it's already a tagged pointer, return as-is.
             Type::Union(variants) => {

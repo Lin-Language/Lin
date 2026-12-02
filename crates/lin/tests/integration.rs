@@ -25054,6 +25054,95 @@ print(viaIfNull)
 }
 
 #[test]
+fn test_map_spread_recursive_nullable_record() {
+    // Issue #48: a self-recursive record (`l: Tree | Null`) spread into a map must materialize the
+    // Named-nullable child field (not box it as a raw pointer/garbage), and null stays a no-op.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val leaf: Tree = { "v": 2, "l": null }
+val t: Tree = { "v": 1, "l": leaf }
+val tn: Tree | Null = t
+val nn: Tree | Null = null
+val k = "a"
+val sp = (x: Tree | Null) => { ...x, [k]: 9 }
+print({ ...tn, [k]: 9 })
+print({ ...nn, [k]: 9 })
+print({ ...t, [k]: 9 })
+print({ ...leaf, [k]: 9 })
+print(sp(t))
+print(sp(null))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "l": {"v": 2, "l": null}, "a": 9}"#,
+            r#"{"a": 9}"#,
+            r#"{"v": 1, "l": {"v": 2, "l": null}, "a": 9}"#,
+            r#"{"v": 2, "l": null, "a": 9}"#,
+            r#"{"v": 1, "l": {"v": 2, "l": null}, "a": 9}"#,
+            r#"{"a": 9}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_map_spread_recursive_record_depth3_outlives_source() {
+    // Issue #48 review: a depth-3 recursive record (`l.l` non-null) spread into a map, where the
+    // map OUTLIVES the source tree (the tree is a function-local freed on return), so the
+    // materialized nested children must own their own references (TAG_RECORD box retains).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val k = "a"
+val build = () =>
+  val l3: Tree = { "v": 3, "l": null }
+  val l2: Tree = { "v": 2, "l": l3 }
+  val l1: Tree = { "v": 1, "l": l2 }
+  val n: Tree | Null = l1
+  { ...n, [k]: 9 }
+val m = build()
+val m2 = build()
+print(m)
+print(m2)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}, "a": 9}"#,
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}, "a": 9}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_map_spread_union_of_sealed_records() {
+    // Issue #48 (not reproducible as a crash; locked in as a regression): spreading a `P | Q`
+    // (optionally `| Null`) union of different sealed records into a map.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "x": Int32 }
+type Q = { "y": Int32 }
+val k = "a"
+val f = (b: Boolean): P | Q => if b then { "x": 1 } else { "y": 2 }
+val g = (b: Boolean): P | Q | Null => if b then { "x": 1 } else null
+val h = (u: P | Q): { String: Int32 } => { ...u, [k]: 1 }
+print({ ...f(true), [k]: 1 })
+print({ ...f(false), [k]: 1 })
+print({ ...g(true), [k]: 1 })
+print({ ...g(false), [k]: 1 })
+print(h(f(false)))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"x": 1, "a": 1}"#,
+            r#"{"y": 2, "a": 1}"#,
+            r#"{"x": 1, "a": 1}"#,
+            r#"{"a": 1}"#,
+            r#"{"y": 2, "a": 1}"#,
+        ]
+    );
+}
+
+#[test]
 fn test_computed_key_reduce_string_frequency() {
     // `{ ...acc, [id]: … }` in a reduce callback with a `{ String: Int32 }` seed.
     let output = run(r#"import { print } from "std/io"
