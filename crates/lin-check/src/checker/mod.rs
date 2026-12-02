@@ -74,9 +74,9 @@ pub struct Checker {
     /// Slots of mutable global (`var`) bindings. Used by the async var-capture check.
     mutable_global_slots: std::collections::HashMap<usize, String>,
     /// Set by a call site just before checking a callback argument: for each declared callback
-    /// parameter, whether it is concrete (non-generic). Taken at the start of
-    /// `infer_function_with_hints`; lets the index-parameter check skip type variables that were
-    /// merely substituted to `Int32` (issue #36). `None` = unknown, apply the check.
+    /// parameter, whether the iterator index-parameter check applies (`false` = skip: a type
+    /// variable bound only by a literal default). Set only for a bare lambda argument and taken at
+    /// the start of `infer_function_with_hints` (issue #36). `None` = unknown, apply the check.
     pub(crate) callback_declared_concrete: Option<Vec<bool>>,
     /// Affine resource tracking (streams brief §7): slots of `Stream`-typed `val` bindings that
     /// have already been CONSUMED (read as a value). A `Stream` is use-at-most-once; reading the

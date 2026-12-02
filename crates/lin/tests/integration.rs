@@ -27270,6 +27270,14 @@ print(f([], 0, (x: Int64) => x > 1))
 "#);
     assert_eq!(out, vec!["true", "false"]);
 
+    // A T pinned by a NON-literal argument is not rebound by the annotation: still rejected.
+    let err_pinned = run_expect_err(r#"import { print } from "std/io"
+val f = <T>(arr: T[], g: (T) => Boolean) => g(arr[0])
+val xs: Int32[] = [1, 2]
+print(f(xs, (x: Int64) => x > 1))
+"#);
+    assert!(!err_pinned.is_empty(), "expected a rejection");
+
     // A genuine wrong index annotation still gets the dedicated message.
     let err = run_expect_err(r#"import { print } from "std/io"
 import { map } from "std/iter"

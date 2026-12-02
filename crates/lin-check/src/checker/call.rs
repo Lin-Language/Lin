@@ -927,10 +927,34 @@ impl Checker {
                                 // unresolved generic, fall back to plain inference so it stays free
                                 // for the call site to solve.
                                 if expected_fn_params_fully_pinned(&expected) {
-                                    if let Type::Function { params: dp, .. } = &params[i] {
-                                        self.callback_declared_concrete = Some(
-                                            dp.iter().map(|t| !t.contains_type_var()).collect(),
-                                        );
+                                    // Issue #36: only a BARE lambda consumes this (see
+                                    // `callback_apply_index_check`), so set it only then and always
+                                    // clear it after the check.
+                                    if let (Expr::Function { .. }, Type::Function { params: dp, .. }) = (arg, &params[i]) {
+                                        let flags: Vec<bool> = dp
+                                            .iter()
+                                            .map(|t| match t {
+                                                // A slot declared as a bare type variable bound ONLY by
+                                                // suffixless integer literals / empty `[]` (whose Int32
+                                                // default is merely a default) is not an index slot: the
+                                                // annotation wins. Skip the index check for it.
+                                                Type::TypeVar(id) if *id != u32::MAX => {
+                                                    let probe: std::collections::HashMap<u32, Type> =
+                                                        [(*id, Type::Int8)].into_iter().collect();
+                                                    let literal_only = args.iter().enumerate().all(|(j, a)| {
+                                                        j == i
+                                                            || params.get(j).map_or(true, |pj| {
+                                                                apply_type_subs(pj, &probe) == *pj
+                                                            })
+                                                            || matches!(a, Expr::IntLit(_, None, _))
+                                                            || matches!(a, Expr::Array(es, _, _) if es.is_empty())
+                                                    });
+                                                    !literal_only
+                                                }
+                                                _ => true,
+                                            })
+                                            .collect();
+                                        self.callback_declared_concrete = Some(flags);
                                     }
                                     let r = self.check_expr(arg, &expected);
                                     self.callback_declared_concrete = None;
