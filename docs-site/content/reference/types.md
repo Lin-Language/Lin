@@ -146,7 +146,7 @@ val n = counts["apple"]      // Int32 | Null  (a missing key reads as Null)
 
 - `m[k]` yields `T | Null` (a missing key is `Null`). For a defaulted read, use `object.get(m, k, default)` from `std/object`.
 - `m[k] = v` accepts any string key `k` and requires `v : T`.
-- `keys(m) : String[]`, `values(m) : T[]`, and `entries(m)` are available via `std/object`.
+- `keys(m) : String[]`, `values(m) : T[]`, and `entries(m) : [String, T][]` are available via `std/object`. For a map of any key type `{ K: V }` they return `K[]`, `V[]` and `[K, V][]` in the native types (see [Maps](/reference/maps.html)).
 - A hashmap is backed at runtime by a hashed container giving **O(1) average** lookup/insert — unlike a dynamic `AnyVal` object, whose small association-list layout is O(n) per access. Reach for `{ String: T }` whenever you have a genuinely large or open-keyed dictionary.
 - There is no implicit `AnyVal → { String: T }` coercion — decode a `AnyVal` value through `fromJson` or narrow it, exactly as for any other concrete type.
 

@@ -227,6 +227,23 @@ impl<'ctx> Codegen<'ctx> {
         // maps to the language Null.
         if let Type::Map { key: map_key_ty, value: map_elem, .. } = obj_ty {
             let _ = map_elem;
+            // GENERIC-keyed map `{ K: V }` read in a type-erased (boxed) generic body (ADR-090):
+            // the key's static type is a TypeVar, so whether the map is String- or Int-keyed is
+            // only known at runtime. Dispatch on the boxed key's tag (`lin_map_get_tagged_key`)
+            // rather than assuming a String key, which would read an int key box as a LinString.
+            let generic_key = matches!(map_key_ty.as_ref(), Type::TypeVar(_))
+                && !key_ty.is_string_ish()
+                && key.is_pointer_value();
+            if generic_key {
+                let f = self.get_or_declare_fn("lin_map_get_tagged_key",
+                    ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                let tagged = self.builder.call(f, &[container.into(), key.into()], "ir_mget_gk").try_as_basic_value().unwrap_basic();
+                return if Self::is_union_type(result_ty) {
+                    tagged
+                } else {
+                    self.unbox_tagged_val_to_type(tagged, result_ty)
+                };
+            }
             // Int-keyed map: coerce the key to i64 and call lin_map_get_int.
             if map_key_ty.is_int_map_key() {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
@@ -1027,7 +1044,23 @@ impl<'ctx> Codegen<'ctx> {
             // Pass the map's value type `V` so a flat-scalar `V` is stored UNBOXED (inline in the
             // slot's TaggedVal, no heap box) and a narrower source value is widened to `V`.
             Type::Map { key: map_key_ty, value: elem, .. } => {
-                if map_key_ty.is_int_map_key() {
+                // GENERIC-keyed map in a type-erased generic body (ADR-090): dispatch on the boxed
+                // key's runtime tag (the set twin of the `lin_map_get_tagged_key` read).
+                if matches!(map_key_ty.as_ref(), Type::TypeVar(_))
+                    && !key_ty.is_string_ish()
+                    && obj.is_pointer_value()
+                    && key.is_pointer_value()
+                {
+                    let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                    let val_is_fresh_box = !Self::is_union_type(val_ty);
+                    let val_tagged = if val_is_fresh_box { self.box_value(value, val_ty) } else { value };
+                    let f = self.get_or_declare_fn("lin_map_set_tagged_key",
+                        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+                    self.builder.call(f, &[obj.into(), key.into(), val_tagged.into()], "");
+                    if val_is_fresh_box && val_tagged.is_pointer_value() {
+                        self.builder.call(self.rt.tagged_release, &[val_tagged.into()], "");
+                    }
+                } else if map_key_ty.is_int_map_key() {
                     // Int-keyed map: widen key to i64 (zero-extend unsigned) and call lin_map_set_int.
                     let i64_key = self.int_map_key_to_i64(key, key_ty);
                     self.emit_map_set_int(obj, i64_key.into(), value, val_ty, elem, val_repr);
