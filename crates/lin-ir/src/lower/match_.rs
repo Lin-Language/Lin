@@ -1021,7 +1021,7 @@ pub(crate) fn lower_match_pattern(
 /// sub-pattern (nested array/object, literal, type test) must match its element. Element
 /// sub-tests only run once the length check has passed (branch + Phi) so an out-of-range index is
 /// never evaluated.
-fn lower_array_pattern_test(
+pub(crate) fn lower_array_pattern_test(
     elements: &[TypedPattern],
     at_least: bool,
     scrut: Temp,
@@ -1329,6 +1329,13 @@ pub(crate) fn lower_typed_pattern_bindings(
             // KEEP: same defensive fallback — AnyVal causes tagged Index path which is safe.
             let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
             for (i, elem_pat) in elements.iter().enumerate() {
+                // Literal / type-test / wildcard elements bind nothing: nothing to fetch.
+                if matches!(
+                    elem_pat,
+                    TypedPattern::Literal(_) | TypedPattern::TypeCheck(..) | TypedPattern::TypeCheckDeep(..) | TypedPattern::Wildcard(_)
+                ) {
+                    continue;
+                }
                 let idx_temp = builder.const_temp(Const::Int(i as i64, Type::Int64));
                 // We need the element type; infer from the pattern.
                 let elem_ty = match elem_pat {

@@ -356,6 +356,7 @@ impl Checker {
                 }
             }
             Pattern::Array(elements, arr_rest, _) => {
+                self.reject_refutable_elements(elements);
                 // Element type: positional from a tuple/FixedArray (`[T0, T1]`), else the array's
                 // element (`T[]` → T). Unknown for any other param type → Json wildcard.
                 let elem_ty_at = |i: usize| -> Type {

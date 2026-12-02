@@ -30856,3 +30856,120 @@ print(counts)
         ]
     );
 }
+
+#[test]
+fn test_array_pattern_literals_and_nested_subpatterns() {
+    // Issue #107: literal elements and nested sub-patterns in array patterns are tested, not
+    // ignored; type-name elements are per-element `is T` tests; literals bind nothing.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val a = (x: AnyVal): String =>
+  match x
+    is [1, 2] => "12"
+    else => "x"
+print(a([1, 2]))
+print(a([1, 5]))
+print(a([1, 2, 3]))
+val s = (x: AnyVal): String =>
+  match x
+    is ["a", true, null] => "S"
+    is [-1, -2.5] => "N"
+    is [0, y] => "Z ${y}"
+    else => "x"
+print(s(["a", true, null]))
+print(s(["a", false, null]))
+print(s(["b", true, null]))
+print(s([-1, -2.5]))
+print(s([-1, 2.5]))
+print(s([0, 9]))
+print(s([1, 9]))
+val h = (x: AnyVal): String =>
+  match x
+    has { "a": { "b": 1 } } => "B1"
+    has { "a": [1, 2] } => "A12"
+    has { "a": [1, q] } => "A1 ${q}"
+    else => "x"
+print(h({ "a": { "b": 1 } }))
+print(h({ "a": { "b": 2 } }))
+print(h({ "a": [1, 2] }))
+print(h({ "a": [3, 4] }))
+print(h({ "a": [1, 7] }))
+val t = (x: AnyVal): String =>
+  match x
+    is [Int32, String] => "IS"
+    is [String, [1, z]] => "SN ${z}"
+    else => "x"
+print(t([1, "a"]))
+print(t(["a", 1]))
+print(t(["a", [1, 5]]))
+print(t(["a", [2, 5]]))
+val ty = (x: Int32[]): String =>
+  match x
+    is [1, 2] => "12"
+    is [3, ...r] => "3 ${r}"
+    else => "x"
+print(ty([1, 2]))
+print(ty([1, 5]))
+print(ty([3, 4, 5]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "12", "x", "x",
+            "S", "x", "x", "N", "x", "Z 9", "x",
+            "B1", "x", "A12", "x", "A1 7",
+            "IS", "x", "SN 5", "x",
+            "12", "x", "3 [4, 5]",
+        ]
+    );
+}
+
+#[test]
+fn test_array_pattern_literal_in_destructure_is_error() {
+    let err = run_expect_err("import { print } from \"std/io\"\nval [1, b] = [1, 2]\nprint(b)\n");
+    assert!(err.contains("destructuring binding must always match"), "{err}");
+    let err = run_expect_err("import { print } from \"std/io\"\nval f = ([\"a\", b]: AnyVal) => b\nprint(f([\"a\", 1]))\n");
+    assert!(err.contains("destructuring binding must always match"), "{err}");
+}
+
+#[test]
+fn test_array_pattern_literal_arms_not_exhaustive() {
+    let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[] | Null): String =>\n  match x\n    is [1, 2] => \"a\"\n    is Null => \"n\"\nprint(f([1, 2]))\n");
+    assert!(err.contains("exhaustive"), "{err}");
+}
+
+#[test]
+fn test_array_pattern_expression_forms_and_generic_param() {
+    // PR #124 review: `x is [..]` / `x has [..]` expression forms test the array; an uppercase
+    // generic type parameter in an array pattern still binds; object-field sub-pattern too.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val p: AnyVal = [1, 2]
+print(p is [1, y])
+print(p is [2, y])
+print(p is [1, 2, 3])
+print(p has [1, ...r])
+print(p has [3, ...r])
+val g = <K>(x: AnyVal): AnyVal =>
+  match x
+    is [K, v] => K
+    else => null
+print(g([7, 8]))
+val g2 = <K>(x: AnyVal): AnyVal =>
+  match x
+    is { "a": K } => K
+    else => null
+print(g2({ "a": 5 }))
+"#);
+    assert_eq!(output, vec!["true", "false", "false", "true", "false", "7", "5"]);
+}
+
+#[test]
+fn test_array_pattern_dangling_minus_is_error() {
+    let err = run_expect_err("import { print } from \"std/io\"\nval n = 1\nval f = (x: AnyVal): String =>\n  match x\n    is [-n, y] => \"a\"\n    else => \"b\"\nprint(f([1, 2]))\n");
+    assert!(err.contains("must be followed by a number literal"), "{err}");
+}
+
+#[test]
+fn test_array_pattern_dead_literal_warns() {
+    let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[]): String =>\n  match x\n    is [\"a\", y] => \"a\"\n    else => \"b\"\nprint(f([1, 2]))\nval z: Int32 = \"force error\"\n");
+    assert!(err.contains("can never match"), "{err}");
+}
