@@ -535,7 +535,14 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // (per-field `is T` test in object patterns); bincode is not self-describing, so bump.
 // v9 (feat/contextual-int-widening, ADR-096): integer arithmetic checked against a wider/signed
 // expected type is now computed in that type; cached typed modules carry the old semantics.
+//
+// NOTE: `COMPILER_FINGERPRINT` (a build.rs hash of the lex/parse/check/ir/stdlib sources, issue
+// #138) is folded into both the stamp and the key salt, so ordinary compiler changes invalidate
+// the cache automatically. `CACHE_FORMAT_VERSION` is now only a belt-and-braces layout marker.
 const CACHE_FORMAT_VERSION: u32 = 10;
+
+/// Hash of the compiler sources that affect typed output, computed by `build.rs`.
+const COMPILER_FINGERPRINT: &str = env!("LIN_COMPILER_FINGERPRINT");
 
 /// Magic prefix written at the head of every `.typed`/`.sig` cache file. Combined with the
 /// compiler version and `CACHE_FORMAT_VERSION`, this is the on-disk compatibility stamp checked
@@ -546,12 +553,18 @@ const CACHE_MAGIC: &[u8] = b"LINC";
 /// compiler package version. Any mismatch (older binary, layout bump, different `lin` build)
 /// rejects the cache entry at read time.
 fn cache_stamp() -> Vec<u8> {
+    cache_stamp_for(COMPILER_FINGERPRINT)
+}
+
+fn cache_stamp_for(fingerprint: &str) -> Vec<u8> {
     let mut stamp = Vec::new();
     stamp.extend_from_slice(CACHE_MAGIC);
     stamp.extend_from_slice(&CACHE_FORMAT_VERSION.to_le_bytes());
     let pkg = env!("CARGO_PKG_VERSION").as_bytes();
     stamp.extend_from_slice(&(pkg.len() as u32).to_le_bytes());
     stamp.extend_from_slice(pkg);
+    stamp.extend_from_slice(&(fingerprint.len() as u32).to_le_bytes());
+    stamp.extend_from_slice(fingerprint.as_bytes());
     stamp
 }
 
@@ -560,7 +573,7 @@ fn cache_stamp() -> Vec<u8> {
 /// changes the *filename* so a key computed by an incompatible binary never even names the same
 /// file. Kept in sync with the stamp components.
 fn cache_key_salt() -> String {
-    format!("linc:v{}:{}", CACHE_FORMAT_VERSION, env!("CARGO_PKG_VERSION"))
+    format!("linc:v{}:{}:{}", CACHE_FORMAT_VERSION, env!("CARGO_PKG_VERSION"), COMPILER_FINGERPRINT)
 }
 
 /// Compute a module's cache key. Folds in (a) the module's own source bytes, (b) a stable,
@@ -2267,6 +2280,16 @@ fn find_runtime_bc() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod link_error_tests {
+    #[test]
+    fn cache_entry_from_different_compiler_fingerprint_is_ignored() {
+        let payload = b"payload";
+        let mine = with_stamp(payload);
+        assert_eq!(verify_stamp(&mine), Some(&payload[..]));
+        let mut foreign = cache_stamp_for("0000000000000000");
+        foreign.extend_from_slice(payload);
+        assert!(verify_stamp(&foreign).is_none(), "foreign-fingerprint cache must be a miss");
+    }
+
     use super::*;
 
     #[test]

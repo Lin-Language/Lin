@@ -143,7 +143,7 @@ For undefined variables, the checker computes the Wagner-Fischer edit distance b
   <sha256(source)>.sig      -- bincode-serialised ModuleSignature
 ```
 
-Every cache file starts with a stamp (magic + `CACHE_FORMAT_VERSION` + compiler version); a mismatched stamp is a cache miss. `CACHE_FORMAT_VERSION` is bumped whenever a serialised type changes shape (bincode is not self-describing) — it is currently 7 (`MakeObject.order`).
+Every cache file starts with a stamp (magic + `CACHE_FORMAT_VERSION` + compiler version + compiler fingerprint); a mismatched stamp is a cache miss. `CACHE_FORMAT_VERSION` is bumped whenever a serialised type changes shape (bincode is not self-describing) — it is currently 10. The compiler fingerprint (`LIN_COMPILER_FINGERPRINT`, hashed by `lin-compile/build.rs` over the lex/parse/check/ir/common sources, `stdlib/`, and `Cargo.lock`) is also folded into the cache key and stamp, so any ordinary compiler or stdlib change invalidates old caches automatically (issue #138).
 
 A `ModuleSignature` is just the exported `name → Type` map. Dependents only need the signature to verify their own usage; if the signature is unchanged after a source edit, dependents are not re-checked even if the implementation changed (analogous to Haskell `.hi` files).
 
