@@ -3352,3 +3352,16 @@ the SumNode descriptor treated as a nullable sealed record (segfault).
 **Not done / follow-ups.** Nullable `*SumNode` children (`E | Null` staying unboxed); destructuring
 patterns that bind a recursive child still see the un-unrolled `Named | Null` type; an object pattern
 `is { "c": null }` matches a record whose `c` is non-null (separate pattern-semantics question).
+
+
+## ADR-097: Stream sources defer open errors; `collect` is overloaded on the element type
+
+**Status**: Accepted. Refines ADR-047/ADR-051/ADR-074. (GitHub issue #76.)
+
+**Context**: `readStream` was typed `Stream<UInt8[]> | Error` although every doc example chained `.lines()`/`.reduce()` directly and matched `Error` only at the terminal. The runtime already behaved the documented way (a failed `lin_fs_open` returns an Error object that every adapter latches via `stream_arg_error` and every terminal returns as its `| Error` arm); only the checker signature disagreed, so `readStream(f).lines()` was rejected. `collect` was a byte drain only, with no way to gather typed items.
+
+**Decision**:
+1. `lin_fs_open` (hence `readStream`/`openRead`) is typed as a bare `Stream<UInt8[]>`. The open failure is deferred to the terminal op, consistent with a mid-stream read fault ("errors thread in-band"). The other sources (`tcpStream`, `stdoutStream`, `stdinStream`) were already typed infallible.
+2. `std/stream.collect` is an **overload set** (ADR-074): `(Stream<UInt8[]>) -> UInt8[] | Error` concatenates byte chunks (unchanged behaviour for every existing byte caller), and `<T>(Stream<T>) -> T[] | Error` gathers items. The byte overload is more specific, so it wins for byte streams. Consequence: `lines().collect()` now yields `String[]` rather than the previous (accidental) byte-concatenation of the lines; use `readText` for concatenated text.
+3. Supporting fixes: the monomorphizer now skips native specialisation for a stream-receiver call only when the callee is a `std/iter` combinator (it previously skipped any generic, so a user `<T>(s: Stream<T>)` function silently evaluated to `null`); and element-preserving stream adapters (`filter`/`take`/`drop`/`takeWhile`/`dropWhile`/`dedup`/`intersperse`) take their element type from the receiver so overload selection downstream is not ambiguous.
+4. Overload-resolution refinements (review follow-ups): a `Stream` argument whose element is a wildcard or contains an unresolved type variable (opaque `(s: Stream)`, `pairwise`, `intersperse`) takes the generic `collect<T>` rather than the byte overload, so the byte overload applies only to a genuine `Stream<UInt8[]>`; `intersperse`/`pairwise` type their element as dynamic, `sliding` as `T[]`; a parameter with a type variable ranks below a concrete one only when the concrete type is assignable to it; and the "fall back to the first overload" rule applies only when an argument failed to infer because a stream was already consumed. `is Error` on a bare stream narrows the binding to the Error shape.
