@@ -1056,6 +1056,24 @@ ignored for a typed-map argument). A mock for a generic export should be written
 the export's declared signature); it is not specialised. Non-test builds have no `replace`, the
 force-boxed set is empty, and output is unchanged.
 
+**Amendment (#58): cross-module scope.** `replace` is global to the test build (Option A above
+stands): every lowered module that imports the replaced export sees the mock, not just the test file
+and its same-module siblings. The generic force-boxed marking is derived per lowered module from the
+program-wide `replaced_by_path` map (`monomorphize_import_with_imports` receives it for each import),
+so e.g. `replace keys` reaches `std/encoding.buildQuery`; covered by
+`examples/replace-generic/cross-module.test.lin`. Non-generic replaces already routed every module
+through the canonical symbol. The exception is any export the compiler lowers INLINE: lowering redirects calls to an intrinsic or
+fused loop keyed on the import symbol (`stream_combinator_intrinsic_name`, `range`/`for` fusion,
+`array_op_intrinsic_name`, ...), so they never reach a swapped `Named` definition and a `replace` was
+silently ignored, even for the test file's own call. These are `std/iter`'s `map`/`filter`/`reduce`/
+`for`/`while`/`find`/`some`/`every`/`take`/`drop`/... /`range`/`length` and `std/array`'s `length`/`push`
+(the shared list lives in `lin-common/src/inline_lowered.rs`; `stream_combinator_intrinsic_name` is
+built from it and a lin-ir test pins the rest). `replace` of one is rejected at check time ("`<name>`
+from `<module>` is lowered inline by the compiler and cannot be mocked with `replace`"). Other
+exports (`count`, `repeat`, `cycle`, `iter`, ...) are ordinary compiled symbols and stay mockable. Note
+`intersperse`/`dedup`/`zipWith` are in the list because they ARE redirected for a `Stream` receiver.
+Non-test builds are unaffected (no `replace`, empty sets).
+
 **Consequences.** Mocking is a compile-time, abs-path-keyed, type-checked symbol override scoped to a
 single test program — no runtime cost, no cross-test leakage, works for user modules and stdlib
 wrappers alike. Lifecycle leans on Lin's functional/DI grain rather than new syntax. Implementation

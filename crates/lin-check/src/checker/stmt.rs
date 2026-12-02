@@ -540,6 +540,19 @@ impl Checker {
                     }
                 }
 
+                // Exports the compiler lowers inline (redirected to intrinsics / fused loops keyed on
+                // the symbol) never reach a swapped `Named` definition, so a `replace` would be
+                // silently ignored (#58). The list is shared with lin-ir's redirect functions.
+                if lin_common::inline_lowered::is_inline_lowered_export(&module_path, &export_name) {
+                    return Err(Diagnostic::error(
+                        *span,
+                        format!(
+                            "`{}` from `{}` is lowered inline by the compiler and cannot be mocked with `replace` (ADR-046).",
+                            export_name, module_path
+                        ),
+                    ));
+                }
+
                 // The export's declared type (the contract the mock must satisfy).
                 let expected = self
                     .import_types

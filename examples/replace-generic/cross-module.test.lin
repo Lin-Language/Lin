@@ -1,0 +1,28 @@
+import { expect, toBe, test, suite, run } from "std/test"
+import { keys } from "std/object"
+import { length } from "std/array"
+import { buildQuery } from "std/encoding"
+
+// ADR-046 amendment (#58): `replace` applies to EVERY importer in the test build. `std/encoding`'s
+// `buildQuery` imports and calls std/object's generic `keys`; it must see the mock, not just the
+// test file.
+replace keys = <K, V>(obj: { K: V }): K[] => []
+
+val params: { String: String[] } = { "a": ["1"], "b": ["2"] }
+val counts: { String: Int32 } = { "a": 1 }
+
+val s = suite("replace generic across modules", [
+  test("test file call sees the mock", () =>
+    [
+      expect(counts.keys().length()).toBe(0)
+    ]
+  ),
+
+  test("another module's call to the replaced generic sees the mock", () =>
+    [
+      expect(buildQuery(params)).toBe("")
+    ]
+  )
+])
+
+run(s)
