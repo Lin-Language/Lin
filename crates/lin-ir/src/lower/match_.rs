@@ -743,13 +743,14 @@ pub(crate) fn lower_match(
     // native integer compare and the box is pure overhead (see `scrutinee_needs_boxing`).
     let scrut_temp = if scrutinee_needs_boxing(&scrut_ty, arms) {
         let boxed = box_to_json(raw_scrut, &scrut_ty, builder);
-        // `box_to_json` allocates a FRESH transient 16-byte box unless the scrutinee was already
-        // a union (then it forwards the existing box). Nothing else owns that box, so without
+        // `box_to_json` allocates a FRESH transient 16-byte box unless `is_union_ty` holds for the
+        // scrutinee (then it forwards the existing box). A resolved `T | Null` sealed record is NOT
+        // `is_union_ty` (raw nullable pointer), so it is boxed here via `lin_box_record`, which
+        // RETAINS the struct. Nothing else owns that box, so without
         // this it leaked once per match evaluation (#126; a sealed record leaked the same way).
         if boxed != raw_scrut {
             if is_sealed_scalar_repr(&scrut_ty)
                 || is_nullable_sealed_record(&scrut_ty)
-                || crate::repr::is_named_nullable_union(&scrut_ty)
             {
                 // The sealed->Json box owns its own +1 of the struct (`lin_box_record` retains,
                 // or a fresh materialised map): release shell AND inner at scope exit.
