@@ -25595,15 +25595,15 @@ g(m)
 
 #[test]
 fn test_uint64_map_entries_and_keys_are_unsigned() {
-    // The untyped `entries`/`keys` bridges box an unsigned-keyed map's keys as UInt64 (was
-    // Int64), so std/object's key stringification yields the unsigned decimal (was "-1").
+    // An unsigned-keyed map's keys are UInt64, not Int64 (was "-1"). Since ADR-090 `entries`
+    // returns the NATIVE key type (`[UInt64, Int32][]`), so the key prints as an unsigned integer.
     let output = run(r#"import { print } from "std/io"
 import { entries } from "std/object"
 val w: UInt64 = 18446744073709551615
 val m = { [w]: 1 }
 print(m.entries())
 "#);
-    assert_eq!(output, vec![r#"[["18446744073709551615", 1]]"#]);
+    assert_eq!(output, vec![r#"[[18446744073709551615, 1]]"#]);
 }
 
 #[test]
