@@ -1117,6 +1117,7 @@ fn monomorphize_inner(
             name: Some(spec_name),
             value: func,
             ty,
+            annotated: false,
             span,
         });
     }
@@ -1168,6 +1169,7 @@ fn monomorphize_inner(
             name: Some(spec_name),
             value: func,
             ty,
+            annotated: false,
             span,
         });
     }
@@ -3253,6 +3255,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // return after substitution; its body is then re-widened to it below (ADR-096). A generic-var
     // return is instead re-synced from the body by the `Number` fix further down.
     let ret_was_generic = matches!(expr, TypedExpr::Function { ret_type: Type::TypeVar(_), .. });
+    let set_was_generic = matches!(expr, TypedExpr::LocalSet { ty: Type::TypeVar(_), .. });
     match expr {
         TypedExpr::IntLit(_, ty, _)
         | TypedExpr::FloatLit(_, ty, _)
@@ -3313,13 +3316,45 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // a `var acc: U = …` inside a generic body keeps its `ty: TypeVar(U)` after substitution. That
     // would make the lowered cell a boxed union while the (substituted) closure that captures it
     // reads it as the concrete type → a representation mismatch and a misaligned-pointer crash.
+    // ADR-096: remember which annotated bindings had a CONCRETE (non-generic-var) written type, so
+    // their value can be re-widened to it once the value's operand types are concrete (below).
+    let mut widen_stmts: Vec<bool> = Vec::new();
     if let TypedExpr::Block { stmts, .. } = expr {
         for s in stmts.iter_mut() {
+            widen_stmts.push(matches!(s,
+                TypedStmt::Val { annotated: true, ty, .. } | TypedStmt::Var { annotated: true, ty, .. }
+                    if !matches!(ty, Type::TypeVar(_))));
             subst_stmt_types(s, subs);
         }
     }
     // Recurse into children to substitute nested types.
     for_each_child_mut(expr, &mut |c| subst_expr(c, subs));
+
+    // ADR-096: reassignment of a var whose written type was concrete (`e = x - y`, `e: Int64`).
+    if let TypedExpr::LocalSet { value, ty, .. } = expr {
+        if !set_was_generic && ty.is_integer() && value.ty().is_integer() {
+            let span = value.span();
+            let taken = std::mem::replace(&mut **value, TypedExpr::NullLit(span));
+            **value = lin_check::Checker::widen_arith_to(taken, ty);
+        }
+    }
+
+    // ADR-096 for annotated `val`/`var` in generic bodies: `val d: Int64 = x - y` with `x, y: Number`
+    // had a TypeVar-typed value at check time so it could not be widened. Now the operands are
+    // concrete; re-apply the rewrite. Unannotated bindings are skipped (their type is re-synced from
+    // the body); std/number cast args stay narrow (they are Calls, whose args are pinned).
+    if let TypedExpr::Block { stmts, .. } = expr {
+        for (s, concrete) in stmts.iter_mut().zip(widen_stmts) {
+            if !concrete { continue; }
+            if let TypedStmt::Val { ty, value, .. } | TypedStmt::Var { ty, value, .. } = s {
+                if ty.is_integer() && value.ty().is_integer() {
+                    let span = value.span();
+                    let taken = std::mem::replace(value, TypedExpr::NullLit(span));
+                    *value = lin_check::Checker::widen_arith_to(taken, ty);
+                }
+            }
+        }
+    }
 
     // ADR-014 (reversed) mixed-family fix: a `Number` arithmetic op's result type was recorded by
     // the checker as ONE of its bounded operand vars (e.g. `a + b` with `a: TypeVar(9001)`,

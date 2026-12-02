@@ -329,6 +329,7 @@ impl Checker {
                     name: stmt_name,
                     value: typed_value,
                     ty,
+                    annotated: type_ann.is_some(),
                     span: *span,
                 })
             }
@@ -386,6 +387,7 @@ impl Checker {
                     name: Some(name.clone()),
                     value: typed_value,
                     ty,
+                    annotated: type_ann.is_some(),
                     span: *span,
                 })
             }
