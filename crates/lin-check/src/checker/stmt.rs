@@ -198,6 +198,14 @@ impl Checker {
                 // by emitting a Destructure statement that codegen handles properly.
                 match pattern {
                     lin_parse::ast::Pattern::Object(fields, obj_rest, _) => {
+                for f in fields.iter() {
+                    if let Some(vp) = &f.value_pattern {
+                        self.diagnostics.push(Diagnostic::error(
+                            vp.span(),
+                            "literal value patterns are only allowed in `match`/`is` patterns; a destructuring binding must always match".to_string(),
+                        ));
+                    }
+                }
                         // First store the whole object in a temp slot.
                         let obj_slot = self.env.define("__destr_obj".to_string(), ty.clone(), false);
                         let mut typed_fields = Vec::new();

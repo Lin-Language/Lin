@@ -28602,3 +28602,110 @@ fn test_example_annotated_fn_vals() {
     let out = run(&fs::read_to_string(workspace_root().join("examples/annotated-fn-vals/main.lin")).unwrap());
     assert_eq!(out, vec!["4", "4", "200", "7", "1000000", "1", "a"]);
 }
+
+// Regression (#71): scalar literal sub-patterns in object patterns (`null`, ints, floats,
+// bools) were silently dropped by the parser (only string literals became value constraints),
+// so `is { "c": null }` matched any record that merely had a `c` field.
+#[test]
+fn test_object_pattern_literal_subpatterns() {
+    let out = run(r#"import { print } from "std/io"
+type R = { "c": Int32 | Null }
+type S = { "k": String, "n": Int32 }
+type B = { "c": Int32 | Null, "xs": Int32[] }
+type Fl = { "ok": Boolean, "f": Float64 }
+
+val isNull = (r: R): String =>
+  match r
+    is { "c": null } => "none"
+    else => "some"
+val lit = (s: S): String =>
+  match s
+    is { "n": 0 } => "zero"
+    is { "k": "a" } => "a"
+    else => "other"
+val boxed = (b: B): String =>
+  match b
+    is { "c": null } => "none"
+    else => "some"
+val flags = (x: Fl): String =>
+  match x
+    is { "ok": true, "f": 1.5 } => "t1.5"
+    is { "ok": false } => "f"
+    else => "other"
+val anyv = (r: AnyVal): String =>
+  match r
+    is { "c": null } => "none"
+    is { "c": 7 } => "seven"
+    else => "some"
+val hasNull = (r: AnyVal): String =>
+  match r
+    has { "c": null } => "none"
+    else => "some"
+val mp = (m: { String: Int32 | Null }): String =>
+  match m
+    is { "c": null } => "none"
+    else => "some"
+
+print(isNull({ "c": 1 }))
+print(isNull({ "c": null }))
+print(lit({ "k": "a", "n": 0 }))
+print(lit({ "k": "a", "n": 1 }))
+print(lit({ "k": "b", "n": 1 }))
+print(boxed({ "c": 1, "xs": [1, 2] }))
+print(boxed({ "c": null, "xs": [1] }))
+print(flags({ "ok": true, "f": 1.5 }))
+print(flags({ "ok": true, "f": 2.5 }))
+print(flags({ "ok": false, "f": 2.5 }))
+print(anyv({ "c": 1 }))
+print(anyv({ "c": null }))
+print(anyv({ "c": 7 }))
+print(anyv({ "d": 1 }))
+print(hasNull({ "c": 1 }))
+print(hasNull({ "c": null }))
+val m: { String: Int32 | Null } = {}
+m["c"] = 3
+print(mp(m))
+m["c"] = null
+print(mp(m))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "some", "none", "zero", "a", "other", "some", "none", "t1.5", "other", "f",
+            "some", "none", "seven", "some", "some", "none", "some", "none",
+        ]
+    );
+}
+
+// Literal value sub-patterns bind nothing (no shadowing of an enclosing `n`/`ok`) and accept
+// negative numeric literals.
+#[test]
+fn test_object_pattern_literal_no_binding_and_negative() {
+    let out = run(r#"import { print } from "std/io"
+type S = { "n": Int32, "f": Float64 }
+val ok = 1
+val f = (n: Int32, s: S): String =>
+  match s
+    is { "n": -1, "f": -2.5 } => "neg"
+    is { "n": 0 } => "zero"
+    else => "other"
+print(f(5, { "n": -1, "f": -2.5 }))
+print(f(5, { "n": 0, "f": 1.0 }))
+print(f(5, { "n": 3, "f": 1.0 }))
+val g = (x: AnyVal): String =>
+  match x
+    is { "ok": true } => "yes"
+    else => "no"
+print(g({ "ok": true }))
+print(g({ "ok": false }))
+"#);
+    assert_eq!(out, vec!["neg", "zero", "other", "yes", "no"]);
+}
+
+#[test]
+fn test_object_pattern_literal_rejected_in_destructuring() {
+    let err = run_expect_err(r#"val obj = { "n": 0 }
+val { "n": 0 } = obj
+"#);
+    assert!(err.contains("only allowed in `match`"), "{err}");
+}
