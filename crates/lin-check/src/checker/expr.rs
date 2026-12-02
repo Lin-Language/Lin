@@ -1220,6 +1220,14 @@ impl Checker {
             out.push(Type::Null);
             return Type::flatten_union(out);
         }
+        // Any other concrete, non-record body (a recursive MAP alias `type Tree = { String: Tree }`,
+        // an array alias, ...): spell it out too. Left as `Named | Null`, `is_named_nullable_union`
+        // misclassifies it as a raw nullable sealed pointer and the read is boxed as a record.
+        if !matches!(body, Type::Named(_) | Type::Object { .. }) {
+            return Type::Union(
+                members.iter().map(|m| if matches!(m, Type::Null) { Type::Null } else { body.clone() }).collect(),
+            );
+        }
         ty
     }
 
