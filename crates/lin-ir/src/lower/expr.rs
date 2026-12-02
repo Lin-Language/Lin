@@ -648,6 +648,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // type — e.g. a Json param narrowed to String inside a match arm — unbox it.
                 let stored_ty = builder.temp_types.get(&t).cloned().unwrap_or_else(|| ty.clone());
                 let narrowed = is_union_ty(&stored_ty) && !is_union_ty(ty);
+                let stored_ty_for_proj = stored_ty.clone();
                 // Stage 3 NullableRecord: a `T | Null` slot read at type `T` (the non-null
                 // branch after a `?? default` or explicit null-check). The Coerce is an identity
                 // ptr cast (NullableRecord → PackedStruct carry the same raw pointer; the branch
@@ -677,6 +678,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 };
                 if narrowed_to_sealed {
                     // Fresh +1 projection: register for scope-exit release, no retain.
+                    builder.register_owned(t, ty.clone());
+                } else if narrowed && is_fresh_nr_projection(&stored_ty_for_proj, ty) {
+                    // A boxed union read at a `T | Null` sealed-record type is a FRESH +1 `nr_proj`
+                    // projection, exactly like `narrowed_to_sealed`: register it, no extra retain.
                     builder.register_owned(t, ty.clone());
                 } else if narrowed_from_nullable {
                     // Identity ptr cast (NullableRecord → PackedStruct); retain the underlying

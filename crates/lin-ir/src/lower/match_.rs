@@ -848,9 +848,24 @@ pub(crate) fn lower_match(
             // (also registered owned at the merge) would double-own it → the enclosing
             // scope-exit release frees the still-live result. Drop it from the enclosing scope
             // so exactly one owner (the match result) remains.
-            if arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut {
-                builder.unregister_owned(scrut_temp);
-                builder.unregister_owned(raw_scrut);
+            // EXCEPT when the arm result is a BOX of the scrutinee built by a RETAINING boxer
+            // (`lin_box_record` for a `T | Null` / sealed record): that box carries its OWN +1, so the
+            // scrutinee's registrations must all stay to be released normally (transferring one
+            // would leak a reference per match).
+            // Likewise when the scrutinee itself is a `T | Null` sealed record: its reads now take an
+            // owning retain, so an arm that merely re-reads it (often narrowed to `Null`, no new
+            // registration of its own) transfers nothing -- `arm_raw == raw_scrut` is just the same
+            // slot temp.
+            let retaining_box = (arm_val != arm_raw
+                && (is_nullable_sealed_record(&arm_ty) || is_sealed_scalar_repr(&arm_ty)))
+                || is_nullable_sealed_record(&scrut_ty);
+            if !retaining_box
+                && (arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut)
+            {
+                // Transfer exactly ONE registration (the scrutinee evaluation's own +1) into the
+                // match result. `unregister_owned` would also drop an enclosing `val`'s own
+                // registration, a read-retain, and the `lin_box_record` box registered above.
+                builder.unregister_owned_once(raw_scrut);
             }
             // Release this arm's owned temps, keeping the result and its raw pre-coercion temp.
             builder.pop_scope_releasing_keep(&[arm_val, arm_raw]);
@@ -1143,11 +1158,7 @@ pub(crate) fn lower_object_pattern_test(
                     nonneg: false,
                     proven_inbounds: false,
                 });
-<<<<<<< HEAD
-                // The Json-result `Index` yields a fresh +1 owned box; reclaim it with this scope.
-=======
                 // Fresh +1 boxed fetch: released with this test's scope.
->>>>>>> origin/master
                 builder.register_owned(got, json_ty.clone());
                 let test = match &**tt {
                     // `is Error` desugars to an object discriminant pattern: test the fetched

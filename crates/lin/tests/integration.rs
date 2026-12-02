@@ -31237,3 +31237,97 @@ print(toString(f(20000000)))
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["20000000"]);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_inline_for_elem_binding_no_leak() {
+    // A tagged-array element bound to a `T | Null` sealed-record callback param is a fresh
+    // projection; the inline body scope must release it (leaked one record per element).
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { length } from "std/array"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val show = (r: P | Null): Null => null
+val mkAny = (i: Int32): AnyVal => if i % 2 == 0 then { "x": i, "y": i } else null
+val xs: AnyVal[] = range(0, 1000).map(mkAny)
+range(0, 60000).for(k => xs.for(show))
+print(toString(xs.length()))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["1000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_boxed_return_no_leak() {
+    // `(r: P | Null): AnyVal => r` boxes with `lin_box_record` (retains); the owned read of the
+    // param must be released, not kept (leaked one reference per call).
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val g = (r: P | Null): AnyVal => r
+val f = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i =>
+    val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
+    val j = g(r)
+    s = s + (if j == null then 0 else 1))
+  s
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_match_arm_yields_scrutinee_no_leak() {
+    // `else => r` over a `T | Null` scrutinee: the arm re-reads the scrutinee slot; transferring
+    // (unregistering) its registrations leaked a reference per match.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "y": Int32 }
+
+val f = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i =>
+    val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
+    val y = match r
+      is P => 1
+      else => r
+    s = s + (if y == null then 0 else 1))
+  s
+print(toString(f(20000000)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000000"]);
+}
+
+#[test]
+fn test_nullable_record_tail_call_narrowed_walk() {
+    // Self tail call threading a value narrowed out of a `Node | Null` match: exact output.
+    let out = run(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type Node = { "v": Int32, "next": Node | Null }
+
+val walk = (n: Node, k: Int32): Int32 =>
+  if k == 0 then n["v"] else
+    val nx: Node | Null = n["next"]
+    match nx
+      is Null => k
+      is Node => walk(nx, k - 1)
+val chain: Node = { "v": 7, "next": { "v": 6, "next": { "v": 5, "next": null } } }
+var s = 0
+range(0, 1000).for(i =>
+  s = s + walk(chain, 2))
+print(toString(s))
+"##);
+    assert_eq!(out, vec!["5000"]);
+}
