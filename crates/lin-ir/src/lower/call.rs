@@ -234,8 +234,9 @@ pub(crate) fn lower_call(
                 }
             }
             // ENTRIES INLINE: `obj.entries(f)` over a typed `{ K: V }` map receiver (Type::Map)
-            // with an inlinable capturing lambda. Bypasses the stdlib body that materializes a full
-            // entries array via `lin_entries_any(obj).for(f)`, replacing it with a direct LinMap
+            // with an inlinable capturing lambda (monomorphize keeps this call on the generic symbol,
+            // ADR-090). Bypasses the stdlib body (a `lin_keys` loop with a per-key lookup + pair build),
+            // replacing it with a direct LinMap
             // slot-walk loop driven by `lin_map_raw_len`/`lin_map_raw_key_at`/`lin_map_raw_value_at`.
             // Falls through to the Named-call path when the receiver is not a Type::Map or the
             // callback is not inlinable — the guard is conservative (sound fallback).
