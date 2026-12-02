@@ -1084,3 +1084,60 @@ pub unsafe extern "C-unwind" fn lin_union_get_int(tv: *const u8, idx: i64) -> *m
         _ => std::ptr::null_mut(),
     }
 }
+
+/// Cheap structural test for `is <MapAlias>` on a string-keyed `{ String: T }` (#143): `1` iff the
+/// boxed value is an object-shaped value (a string-keyed `LinMap`, a sealed record, or a keep-packed
+/// sum node) that is NOT the decode `Error` shape (`"type": "error"` + `"message"`, the same
+/// discriminant `is Error` uses). Values are NOT validated against `T`. Borrows `tagged`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_is_string_map(tagged: *const u8) -> u8 {
+    if tagged.is_null() {
+        return 0;
+    }
+    let tv = tagged as *const TaggedVal;
+    match (*tv).tag {
+        TAG_MAP => {
+            let map = (*tv).payload as *const crate::map::LinMap;
+            if map.is_null() {
+                return 1;
+            }
+            if (*map).len != 0 && (*map).key_kind != crate::map::KEY_KIND_STRING {
+                return 0;
+            }
+            let t = crate::map::lin_map_get_bytes(map, b"type".as_ptr(), 4);
+            if t.is_null() || (*t).tag != TAG_STR {
+                return 1;
+            }
+            let s = &*((*t).payload as *const crate::string::LinString);
+            let m = crate::map::lin_map_get_bytes(map, b"message".as_ptr(), 7);
+            (!(s.as_str() == "error" && !m.is_null())) as u8
+        }
+        TAG_RECORD => {
+            let sealed = (*tv).payload as *const u8;
+            if sealed.is_null() {
+                return 1;
+            }
+            let kt = crate::string::lin_string_literal(b"type".as_ptr(), 4);
+            let t = crate::sealed::lin_record_get_field(sealed, kt);
+            if t.is_null() {
+                return 1;
+            }
+            let ttv = &*(t as *const TaggedVal);
+            let is_err_type = ttv.tag == TAG_STR
+                && (*(ttv.payload as *const crate::string::LinString)).as_str() == "error";
+            lin_tagged_release(t);
+            if !is_err_type {
+                return 1;
+            }
+            let km = crate::string::lin_string_literal(b"message".as_ptr(), 7);
+            let m = crate::sealed::lin_record_get_field(sealed, km);
+            let has_msg = !m.is_null();
+            if has_msg {
+                lin_tagged_release(m);
+            }
+            (!has_msg) as u8
+        }
+        TAG_SUMNODE => 1,
+        _ => 0,
+    }
+}

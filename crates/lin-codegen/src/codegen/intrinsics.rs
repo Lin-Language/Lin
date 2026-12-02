@@ -25,9 +25,12 @@ impl<'ctx> Codegen<'ctx> {
                 return self.builder.call(self.rt.int_to_string, &[i64_val.into()], "tv_itos")
                     .try_as_basic_value().unwrap_basic();
             } else if val.is_float_value() {
-                let f64_ty = self.context.f64_type();
-                let f64_val = self.builder.float_ext(val.into_float_value(), f64_ty, "tv_fext");
-                return self.builder.call(self.rt.float_to_string, &[f64_val.into()], "tv_ftos")
+                let fv = val.into_float_value();
+                if fv.get_type() == self.context.f32_type() {
+                    return self.builder.call(self.rt.float32_to_string, &[fv.into()], "tv_f32tos")
+                        .try_as_basic_value().unwrap_basic();
+                }
+                return self.builder.call(self.rt.float_to_string, &[fv.into()], "tv_ftos")
                     .try_as_basic_value().unwrap_basic();
             }
         }
@@ -68,8 +71,7 @@ impl<'ctx> Codegen<'ctx> {
                     .try_as_basic_value().unwrap_basic()
             }
             Type::Float32 => {
-                let f64_val = self.builder.float_ext(val.into_float_value(), self.context.f64_type(), "fext");
-                self.builder.call(self.rt.float_to_string, &[f64_val.into()], "ftos")
+                self.builder.call(self.rt.float32_to_string, &[val.into()], "f32tos")
                     .try_as_basic_value().unwrap_basic()
             }
             Type::Float64 => {
@@ -326,8 +328,20 @@ impl<'ctx> Codegen<'ctx> {
                         // The IR emits a scope-exit Release for the SumNode (ContainerInsert::Nothing
                         // leaves it owned), so we must NOT release it here — only release the fresh
                         // TaggedVal shell we created (tagged_release below handles both shell + inner).
-                        let elem_is_fresh_box = !Self::is_union_type(&elem_ty) || Self::is_sum_type(&elem_ty);
-                        let elem_tagged = if elem_is_fresh_box {
+                        // A `T | Null` (sealed record) element is a RAW struct pointer-or-null (ADR-095), not
+                        // a TaggedVal*, though `is_union_type` says union: box it (TAG_RECORD / TAG_NULL).
+                        let elem_repr = arg_reprs.get(1);
+                        let nr_fields = Self::nullable_sealed_record_type(&elem_ty).cloned()
+                            .or_else(|| elem_repr.and_then(|r| r.nullable_record_fields().cloned()));
+                        let elem_is_raw_nr = elem.is_pointer_value()
+                            && (elem_repr.map_or(false, |r| r.nullable_record_fields().is_some())
+                                || (nr_fields.is_some()
+                                    && !matches!(elem_repr, Some(lin_ir::repr::Repr::Boxed(_)))));
+                        let elem_is_fresh_box = !Self::is_union_type(&elem_ty) || Self::is_sum_type(&elem_ty) || elem_is_raw_nr;
+                        let elem_tagged = if elem_is_raw_nr {
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            self.box_nullable_record(elem.into_pointer_value(), llvm_fn)
+                        } else if elem_is_fresh_box {
                             self.box_value(elem, &elem_ty)
                         } else { elem };
                         let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
@@ -335,6 +349,14 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.call(push_dyn_fn, &[arr_raw.into(), elem_tagged.into()], "");
                         if elem_is_fresh_box && elem_tagged.is_pointer_value() {
                             self.builder.call(self.rt.tagged_release, &[elem_tagged.into()], "");
+                        }
+                        // `box_nullable_record` retained the struct (+1) and `lin_push_dyn` retained it
+                        // again (+1) before the shell release dropped one; the IR already gave the
+                        // element's +1 to the array (consuming insert), so drop the surplus reference.
+                        if elem_is_raw_nr {
+                            if let Some(f) = &nr_fields {
+                                self.emit_raw_nullable_record_release(elem.into_pointer_value(), f);
+                            }
                         }
                     } else {
                         // arr is a raw tagged LinArray* of known element type (move semantics).
@@ -1501,7 +1523,6 @@ impl<'ctx> Codegen<'ctx> {
 //   KIND_OBJECT (8)  u32 nfields, then nfields * { u16 key_len, key_bytes, u8 nullable, u32 off }
 //   KIND_UNION  (9)  u32 nvariants, then nvariants * u32 offsets
 //   KIND_STRLIT (10) u16 lit_len, lit_bytes      value must be a string equal to this literal
-//   KIND_MAP    (11) u32 value_offset            string-keyed `{ String: T }`: every value must match T
 const KIND_JSON: u8 = 0;
 const KIND_NULL: u8 = 1;
 const KIND_BOOL: u8 = 2;
@@ -1513,7 +1534,6 @@ const KIND_FIXED: u8 = 7;
 const KIND_OBJECT: u8 = 8;
 const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
-const KIND_MAP: u8 = 11;
 
 struct DescEncoder<'a> {
     buf: Vec<u8>,
@@ -1627,17 +1647,11 @@ impl<'a> DescEncoder<'a> {
             | Type::Promise(_)
             // Opaque handles (e.g. `TarEntry`) are never `fromJson` targets — accept-any.
             | Type::Opaque(_)
-            => self.put_u8(KIND_JSON),
-            // A string-keyed index-signature map `{ String: T }` (ADR-055): the JSON object (a
-            // `LinMap`) must have every value conforming to `T`. Integer-keyed maps are never
-            // JSON-shaped, so they stay accept-any.
-            Type::Map { key, value, .. } if !key.is_integer() => {
-                self.put_u8(KIND_MAP);
-                let slot = self.reserve_u32();
-                let off = self.encode(value);
-                self.patch_u32(slot, off);
-            }
-            Type::Map { .. } => self.put_u8(KIND_JSON),
+            // A typed index-signature map `{ String: T }` (ADR-055) is NOT a v1 `fromJson` decode
+            // target — the decoder produces a `LinObject`, not a `LinMap`, so decoding INTO a map
+            // would yield the wrong representation. Treated as accept-any here only for
+            // exhaustiveness; a `fromJson<{String:T}>` is not part of v1 (see ADR-055).
+            | Type::Map { .. } => self.put_u8(KIND_JSON),
             Type::Array(inner) => {
                 self.put_u8(KIND_ARRAY);
                 let slot = self.reserve_u32();

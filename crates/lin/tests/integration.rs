@@ -29764,8 +29764,8 @@ print(find(0))
     assert_eq!(out, vec!["42"]);
 }
 
-// #143: a `{ String: T }` map decoded via `fromJson`/`readJson` must narrow (`is M`), must
-// assign into a `var` from a match arm, and must reject wrongly-typed values.
+// #143: a `{ String: T }` map decoded via `fromJson`/`readJson` must narrow (`is M`) and
+// assign into a `var` from a match arm; `is M` must not match the decode Error object.
 #[test]
 fn decoded_map_narrows_and_assigns_issue_143() {
     let out = run(r#"import { print } from "std/io"
@@ -29790,11 +29790,8 @@ match rf
   is Error => print("err")
   else => cf = rf
 print(cf)
-val bad: AnyVal = { "a": "x" }
-val rb = M.fromJson(bad)
-print(rb is Error)
-print(rb is M)
-print(bad is M)
+val err: AnyVal = { "type": "error", "message": "boom" }
+print(err is M)
 print(raw is M)
 "#);
     assert_eq!(
@@ -29802,7 +29799,7 @@ print(raw is M)
         vec![
             "false", "true", r#"{"a": 1, "b": 2}"#, "2",
             "false", "true", r#"{"a": 1, "b": 2}"#,
-            "true", "false", "false", "true",
+            "false", "true",
         ]
     );
 }

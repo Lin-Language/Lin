@@ -26,6 +26,20 @@ impl<'ctx> Codegen<'ctx> {
         if !val.is_pointer_value() {
             return bool_ty.const_zero();
         }
+        // `is <MapAlias>` over a string-keyed `{ String: T }` (#143): a cheap structural test (an
+        // object-shaped value with string keys that is not the decode `Error`), NOT a bare tag
+        // compare — a decoded map may be TAG_RECORD, and an Error object must not match. Values
+        // are not validated against `T`.
+        if let Type::Map { key, .. } = ty {
+            if !key.is_integer() {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let i8_ty = self.context.i8_type();
+                let f = self.get_or_declare_fn("lin_is_string_map", i8_ty.fn_type(&[ptr_ty.into()], false));
+                let r = self.builder.call(f, &[val.into()], "ir_is_smap")
+                    .try_as_basic_value().unwrap_basic().into_int_value();
+                return self.builder.int_truncate_or_bit_cast(r, bool_ty, "ir_is_smap_b");
+            }
+        }
         let tag = self
             .builder
             .call(self.rt.get_tag, &[val.into()], "ir_tag")
