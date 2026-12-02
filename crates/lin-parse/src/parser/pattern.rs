@@ -230,7 +230,14 @@ impl Parser {
                             Some(Expr::NullLit(vs))
                         }
                         _ => {
-                            let pat = self.parse_binding_pattern();
+                            // An uppercase identifier is a type-name sub-pattern (`"c": Int32`,
+                            // `"p": Person`): a per-field `is T` test, not a binding.
+                            let pat = match self.parse_binding_pattern() {
+                                Pattern::Ident(n, sp) if n.chars().next().is_some_and(|c| c.is_uppercase()) => {
+                                    Pattern::TypeName(n, sp)
+                                }
+                                other => other,
+                            };
                             fields.push(ObjectPatternField { key: Some(key), pattern: pat, value_pattern: None });
                             if self.check(TokenKind::Comma) { self.advance(); }
                             self.skip_newlines();

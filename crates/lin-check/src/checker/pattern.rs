@@ -20,12 +20,14 @@ impl Checker {
                     key: "type".to_string(),
                     binding_slot: None,
                     value_pattern: Some(Box::new(TypedExpr::StringLit("error".to_string(), Type::Str, span))),
+                    type_test: None,
                     ty: Type::Str,
                 },
                 TypedPatternField {
                     key: "message".to_string(),
                     binding_slot: None,
                     value_pattern: None,
+                    type_test: None,
                     ty: Type::Str,
                 },
             ],
@@ -302,10 +304,18 @@ impl Checker {
                         None
                     };
 
+                    // `{ "c": Int32 }` / `{ "c": Person }`: a per-field `is T` test.
+                    let type_test = if let Pattern::TypeName(..) = &field.pattern {
+                        Some(Box::new(self.check_pattern(&field.pattern, &field_ty)?))
+                    } else {
+                        None
+                    };
+
                     typed_fields.push(TypedPatternField {
                         key,
                         binding_slot,
                         value_pattern,
+                        type_test,
                         ty: field_ty,
                     });
                 }
