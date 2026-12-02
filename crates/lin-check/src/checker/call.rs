@@ -373,6 +373,16 @@ impl Checker {
         matches!(typed_func, TypedExpr::LocalGet { slot, .. } if self.object_map_reader_slots.contains(slot))
     }
 
+    /// True when `func` is a direct reference to one of std/number's numeric cast functions.
+    fn callee_is_numeric_cast(&self, func: &Expr) -> bool {
+        let Expr::Ident(name, _) = func else { return false };
+        matches!(self.import_origins.get(name),
+            Some((m, e)) if m == "std/number" && matches!(e.as_str(),
+                "toInt8" | "toInt16" | "toInt32" | "toInt64"
+                | "toUInt8" | "toUInt16" | "toUInt32" | "toUInt64"
+                | "toFloat32" | "toFloat64"))
+    }
+
     fn callee_routes_to_stream_op(&self, local_name: &str) -> bool {
         let Some((module_path, export_name)) = self.import_origins.get(local_name) else {
             return false;
@@ -1222,18 +1232,27 @@ impl Checker {
 
                 // Contextual integer widening (ADR-096): an arithmetic argument bound for a wider /
                 // signed integer param computes in the param's type, not at the operands' width.
-                // EXCEPT when the call's result is an integer NARROWER than the param: that is an
-                // explicit narrowing cast (`toUInt8(x)` takes a 64-bit param), which asks for the
-                // narrow, truncating semantics of its argument.
-                let ret_bits = {
-                    let r = apply_type_subs(ret, &subs);
-                    if r.is_integer() { r.bit_width() } else { None }
-                };
+                // EXCEPT for arguments to the std/number numeric CAST functions (`toUInt8`..`toUInt64`,
+                // `toInt8`..`toInt64`, `toFloat32/64`): a cast asks for the value of its argument at
+                // the argument's own width. Identified by resolved import origin, not by width.
+                let is_cast = self.callee_is_numeric_cast(func);
                 for (i, param_ty) in concrete_params.iter().enumerate() {
-                    let is_narrowing_call = matches!((ret_bits, param_ty.bit_width()), (Some(rb), Some(pb)) if rb < pb);
-                    if param_ty.is_integer() && !is_narrowing_call && i < typed_args.len() && typed_args[i].ty().is_integer() {
+                    if param_ty.is_integer() && !is_cast && i < typed_args.len() && typed_args[i].ty().is_integer() {
                         let a = std::mem::replace(&mut typed_args[i], TypedExpr::NullLit(args[i].span()));
                         typed_args[i] = Self::widen_arith_to(a, param_ty);
+                    }
+                }
+                // A cast argument whose type is still a generic `Number` var (generic body) is pinned
+                // with an identity coercion so the monomorphizer (which re-applies ADR-096 once types
+                // are concrete) recognises it as a cast argument and leaves it narrow.
+                if is_cast {
+                    for i in 0..typed_args.len() {
+                        let numeric_tv = matches!(typed_args[i].ty(), Type::TypeVar(id) if self.numeric_tvs.contains(&id));
+                        if numeric_tv && matches!(typed_args[i], TypedExpr::BinaryOp { .. }) {
+                            let a = std::mem::replace(&mut typed_args[i], TypedExpr::NullLit(args[i].span()));
+                            let ty = a.ty();
+                            typed_args[i] = TypedExpr::Coerce { span: a.span(), from: ty.clone(), to: ty, expr: Box::new(a) };
+                        }
                     }
                 }
                 // Check argument compatibility against concrete params.

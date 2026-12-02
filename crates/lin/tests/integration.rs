@@ -5718,6 +5718,38 @@ print(toString(xs.sort(([i1, f1], [i2, f2]) => if i1 == i2 then f1 - f2 else f2 
     );
 }
 
+/// ADR-096 re-review: std/number casts keep their argument's own width (same-width casts included),
+/// user functions with a wider param DO widen, generic concrete-declared returns widen, and a
+/// generic `takes32((x - y) + z)` with a non-fitting operand compiles and keeps narrow semantics.
+#[test]
+fn test_contextual_int_widening_casts_user_fns_generics() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toUInt64, toInt64, toFloat64, toInt32 } from "std/number"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+print(toString(toUInt64(a - b)))
+print(toString(toInt64(a - b)))
+print(toString(toFloat64(a - b)))
+val w = (d: Int64): Int32 => 7
+val w2 = (d: Int64): Int32 => toInt32(d)
+print(toString(w2(a - b)))
+val g = (x: Number, y: Number): Int64 => x - y
+print(toString(g(a, b)))
+val takes32 = (n: Int32): Int32 => n
+val h = (x: Number, y: Number, z: Number) => takes32((x - y) + z)
+val z: UInt32 = 10
+print(toString(h(a, b, z)))
+val gc = (x: Number, y: Number) => toFloat64(x - y)
+print(toString(gc(a, b)))
+"#);
+    assert_eq!(
+        output,
+        vec!["253", "253", "253.0", "-3", "-3", "263", "253.0"]
+    );
+}
+
 /// ADR-096: a narrow expected type, or no expected type, keeps wraparound semantics.
 #[test]
 fn test_contextual_int_widening_narrow_context_still_wraps() {
