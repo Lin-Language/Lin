@@ -5718,6 +5718,71 @@ print(toString(xs.sort(([i1, f1], [i2, f2]) => if i1 == i2 then f1 - f2 else f2 
     );
 }
 
+/// Issue #83 (ADR-096): annotated `val`/`var` (and reassignment) of a concrete integer type inside a
+/// generic body widen after monomorphisation; unannotated bindings and cast arguments stay narrow.
+#[test]
+fn test_contextual_int_widening_generic_annotated_bindings() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toInt64 } from "std/number"
+
+val gen = (x: Number, y: Number) =>
+  val d: Int64 = x - y
+  d
+val genVar = (x: Number, y: Number) =>
+  var e: Int64 = x - y
+  e
+val genSet = (x: Number, y: Number) =>
+  var e: Int64 = 0
+  e = x - y
+  e
+val genPlain = (x: Number, y: Number) =>
+  val d = x - y
+  d
+val genCast = (x: Number, y: Number) =>
+  val d: Int64 = toInt64(x - y)
+  d
+val a: UInt8 = 1
+val b: UInt8 = 4
+print(toString(gen(a, b)))
+print(toString(genVar(a, b)))
+print(toString(genSet(a, b)))
+print(toString(genPlain(a, b)))
+print(toString(genCast(a, b)))
+"#);
+    assert_eq!(output, vec!["-3", "-3", "-3", "253", "253"]);
+}
+
+/// Issue #83 follow-up: record-literal fields, array elements and indexed stores checked against a
+/// concrete integer slot inside a generic body widen too; an unannotated record stays narrow.
+#[test]
+fn test_contextual_int_widening_generic_compound_targets() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val rec = (x: Number, y: Number) =>
+  val r: { "d": Int64 } = { "d": x - y }
+  r["d"]
+val arrSet = (x: Number, y: Number) =>
+  var a: Int64[] = [0, 0]
+  a[1] = x - y
+  a[1]
+val arrLit = (x: Number, y: Number) =>
+  val a: Int64[] = [x - y, 0]
+  a[0]
+val recPlain = (x: Number, y: Number) =>
+  val r = { "d": x - y }
+  r["d"]
+val a: UInt8 = 1
+val b: UInt8 = 4
+print(toString(rec(a, b)))
+print(toString(arrSet(a, b)))
+print(toString(arrLit(a, b)))
+print(toString(recPlain(a, b)))
+"#);
+    assert_eq!(output, vec!["-3", "-3", "-3", "253"]);
+}
+
 /// ADR-096 re-review: std/number casts keep their argument's own width (same-width casts included),
 /// user functions with a wider param DO widen, generic concrete-declared returns widen, and a
 /// generic `takes32((x - y) + z)` with a non-fitting operand compiles and keeps narrow semantics.
