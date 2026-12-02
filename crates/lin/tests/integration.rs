@@ -16854,6 +16854,15 @@ fn test_replace_inline_lowered_exports_rejected() {
 }
 
 #[test]
+fn test_replace_stream_only_redirected_exports_allowed() {
+    // intersperse/dedup/zipWith are redirected only for a Stream receiver (#89), so arrays can mock them.
+    for name in ["intersperse", "dedup", "zipWith"] {
+        let (_ok, out) = check_test_lin(&format!("import {{ {name} }} from \"std/iter\"\nreplace {name} = 1\n"));
+        assert!(!out.contains("lowered inline"), "{name} wrongly rejected:\n{out}");
+    }
+}
+
+#[test]
 fn test_replace_ordinary_std_iter_export_still_allowed() {
     let (ok, out) = check_test_lin(
         "import { repeat } from \"std/iter\"\nreplace repeat = <T>(value: T, n: Int32 = -1): Stream => repeat(value, n)\n",

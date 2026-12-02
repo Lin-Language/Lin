@@ -1,0 +1,36 @@
+import { expect, toBe, test, suite, run } from "std/test"
+import { toString } from "std/string"
+import { intersperse, dedup, zipWith, count, take, for } from "std/iter"
+import { push } from "std/array"
+
+// `replace` mocks for the std/iter combinators that are only inline-lowered for a Stream receiver
+// (#89). On arrays they are ordinary symbols, so the mock applies; a Stream receiver still takes
+// the lazy intrinsic. Kept in its own file because `replace` is file-wide.
+replace intersperse = <T>(src: T[] | Iterator | Stream, sep: T): T[] => [sep]
+replace dedup = <T>(src: T[] | Iterator | Stream): T[] => []
+replace zipWith = <A, B, C>(a: A[] | Stream, b: B[], f: (A, B) => C): C[] => []
+
+val s = suite("std/iter mocking of stream-redirected combinators", [
+  test("intersperse can be replaced for arrays", () => [
+    expect([1, 2, 3].intersperse(0).toString()).toBe("[0]")
+  ]),
+
+  test("dedup can be replaced for arrays", () => [
+    expect([1, 1, 2].dedup().toString()).toBe("[]")
+  ]),
+
+  test("zipWith can be replaced for arrays", () => [
+    expect([1, 2].zipWith([3, 4], (x, y) => x + y).toString()).toBe("[]")
+  ]),
+
+  test("a Stream receiver still uses the lazy intrinsic", () =>
+    val acc: Int32[] = []
+    count(0)
+      .take(3)
+      .dedup()
+      .for(x => push(acc, x))
+    [expect(acc.toString()).toBe("[0, 1, 2]")]
+  )
+])
+
+run(s)

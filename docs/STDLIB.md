@@ -5374,6 +5374,9 @@ replace readFile = (path: String): AnyVal => "mock contents of ${path}"
 - **Stdlib is mockable** at the Lin-API level (`std/fs.readFile`, `std/time.now`,
   …). The polymorphic intrinsics (`print`, `map`, `filter`, `reduce`, `for`,
   `length`, `toString`, the async family) are **not** replaceable.
+  `std/iter` `intersperse`, `dedup` and `zipWith` are mockable for array/iterator
+  receivers; a call on a `Stream` receiver still takes the lazy built-in path and
+  ignores the mock.
 - **Type-checked.** The replacement body is checked against the export's real
   signature; a mismatch is a compile error.
 - **Vals too.** `replace maxRetries = 99` overrides a non-function export.

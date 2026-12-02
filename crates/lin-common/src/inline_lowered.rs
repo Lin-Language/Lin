@@ -31,6 +31,11 @@ pub const STD_ITER_STREAM_REDIRECTS: &[(&str, &str)] = &[
     ("for", "lin_stream_for"),
 ];
 
+/// Exports in `STD_ITER_STREAM_REDIRECTS` that are redirected ONLY for a definite `Stream` receiver;
+/// on an array / iterator they are ordinary compiled symbols, so `replace` can mock them (#89). A
+/// mock applies to non-stream calls; a call on a `Stream` receiver still takes the lazy intrinsic.
+pub const STD_ITER_STREAM_ONLY: &[&str] = &["intersperse", "dedup", "zipWith"];
+
 /// Other `std/iter` exports lowered inline: `range` (fused into `for`), `length` (packed arrays).
 pub const STD_ITER_OTHER_INLINE: &[&str] = &["range", "length"];
 
@@ -46,7 +51,7 @@ pub fn std_iter_stream_intrinsic(export: &str) -> Option<&'static str> {
 /// True when lowering may redirect calls to `export` of `module` away from the compiled symbol.
 pub fn is_inline_lowered_export(module: &str, export: &str) -> bool {
     match module {
-        "std/iter" => std_iter_stream_intrinsic(export).is_some() || STD_ITER_OTHER_INLINE.contains(&export),
+        "std/iter" => (std_iter_stream_intrinsic(export).is_some() && !STD_ITER_STREAM_ONLY.contains(&export)) || STD_ITER_OTHER_INLINE.contains(&export),
         "std/array" => STD_ARRAY_INLINE.contains(&export),
         _ => false,
     }
