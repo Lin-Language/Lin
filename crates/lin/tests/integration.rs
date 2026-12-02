@@ -30151,3 +30151,222 @@ print(values(a))
         ]
     );
 }
+
+#[test]
+fn test_array_rest_binding_interpolation_flat_scalars() {
+    // Issue #98: an array-destructure `...rest` of a flat-scalar array must itself be a flat
+    // array (it was built tagged while typed Int32[]), else string interpolation read it with
+    // the wrong element stride and printed garbage.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val [h, ...tail] = [1, 2, 3, 4]
+print(tail)
+print("${tail}")
+print(toString(tail))
+print("x${toString(tail)}y")
+val [hf, ...tf] = [1.5, 2.5, 3.5]
+print("${tf}")
+val f = (): Null =>
+  val [a, ...b] = [1, 2, 3, 4]
+  print("${b}")
+  print(toString(b))
+f()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[2, 3, 4]", "[2, 3, 4]", "[2, 3, 4]", "x[2, 3, 4]y",
+            "[2.5, 3.5]", "[2, 3, 4]", "[2, 3, 4]",
+        ]
+    );
+}
+
+#[test]
+fn test_rest_binding_interpolation_non_scalar() {
+    // Issue #98 companion: string/record array rest and object rest through interpolation,
+    // toString and print.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val [h3, ...t3] = ["a", "b", "c"]
+print("${t3}")
+print(toString(t3))
+val [h4, ...t4] = [{"k": 1}, {"k": 2}, {"k": 3}]
+print("${t4}")
+val { "a": x, ...rest } = { "a": 1, "b": 2, "c": "z" }
+print("${rest}")
+print(toString(rest))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"["b", "c"]"#, r#"["b", "c"]"#, r#"[{"k": 2}, {"k": 3}]"#,
+            r#"{"b": 2, "c": "z"}"#, r#"{"b": 2, "c": "z"}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_match_arm_rest_binding_flat_scalars() {
+    // Issue #98 follow-up: a match-arm `...rest` must match its static type (Int32[]) so
+    // interpolation reads it correctly, and re-destructuring it must not mis-read the layout.
+    // `Id` is an alias element type; the AnyVal arm exercises a tagged rest.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Id = Int32
+val ids: Id[] = [7, 8, 9]
+val [i0, ...irest] = ids
+print("${irest}")
+val m = (a: Int32[]): String =>
+  match a
+    has [h, ...t] => "${t}"
+    else => "none"
+print(m([1, 2, 3]))
+val m2 = (a: Int32[]): String =>
+  match a
+    has [h, ...t] =>
+      val [x, ...y] = t
+      "${y}"
+    else => "none"
+print(m2([1, 2, 3, 4]))
+val mj = (a: AnyVal): String =>
+  match a
+    has [h, ...t] => "${t}"
+    else => "none"
+print(mj([1.5, 2.5, 3.5]))
+"#);
+    assert_eq!(output, vec!["[8, 9]", "[2, 3]", "[3, 4]", "[2.5, 3.5]"]);
+}
+
+#[test]
+fn test_nested_array_patterns_match_and_destructure() {
+    // Issues #108/#118: nested array patterns recurse (shape + bindings) in `match` and `val`
+    // destructuring; length mismatches at any depth fall through to `else`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val fst = (x: Int32[][]): Int32 =>
+  match x
+    is [[a, b], [c]] => a + b + c
+    else => -1
+print(fst([[1, 2], [3]]))
+print(fst([[1, 2], [3, 4]]))
+print(fst([[1, 2]]))
+print(fst([[1], [3]]))
+print(fst([]))
+val [[u, v], w] = [[1, 2], 3]
+print("${u}${v}${w}")
+val [[e1, ...er], [e2]] = [[1, 2, 3], [4]]
+print("${e1} ${er} ${e2}")
+val n = (x: AnyVal): String =>
+  match x
+    is [{ "k": k }, [m1, m2]] => "O ${k} ${m1} ${m2}"
+    is { "xs": [h, t], "n": cnt } => "P ${h} ${t} ${cnt}"
+    is { "o": { "z": z } } => "Q ${z}"
+    else => "none"
+print(n([{ "k": "kk" }, [1, 2]]))
+print(n([{ "k": "kk" }, [1]]))
+print(n({ "xs": [7, 8], "n": 3 }))
+print(n({ "xs": [7], "n": 3 }))
+print(n({ "o": { "z": 4 } }))
+print(n(5))
+val [{ "a": aa }, [bb, cc]] = [{ "a": 1 }, [2, 3]]
+print("${aa}${bb}${cc}")
+val { "p": [p1, p2], "q": { "r": rr } } = { "p": [1, 2], "q": { "r": 3 } }
+print("${p1}${p2}${rr}")
+val hh = ([[x, y], z]: AnyVal) => "${x}${y}${z}"
+print(hh([[1, 2], 3]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "6", "-1", "-1", "-1", "-1", "123", "1 [2, 3] 4",
+            "O kk 1 2", "none", "P 7 8 3", "none", "Q 4", "none",
+            "123", "123", "123",
+        ]
+    );
+}
+
+#[test]
+fn test_array_destructure_anyval_runtime_tag() {
+    // Issue #118: destructuring an AnyVal array dispatches on the runtime tag (it segfaulted).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val j: AnyVal = [1, 2, 3]
+val [q, ...qr] = j
+print("${q} ${qr}")
+val [a, b] = j
+print("${a} ${b}")
+val aj: AnyVal = [[1, 2], [3]]
+val [[a1, a2], [a3]] = aj
+print("${a1}${a2}${a3}")
+val o: AnyVal = { "a": 1, "b": 2 }
+val { "a": oa, "b": ob } = o
+print("${oa} ${ob}")
+val f = ([x, ...r]: AnyVal) => "${x} ${r}"
+print(f([9, 8, 7]))
+"#);
+    assert_eq!(output, vec!["1 [2, 3]", "1 2", "123", "1 2", "9 [8, 7]"]);
+}
+
+#[test]
+fn test_array_destructure_non_array_anyval_is_clean_error() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(
+        &src_path,
+        "import { print } from \"std/io\"\nval n: AnyVal = 5\nprint(\"before\")\nval [z, ...zr] = n\nprint(\"after\")\n",
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "before");
+    assert_eq!(out.status.code(), Some(1), "expected a clean runtime error, not a signal");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot destructure a non-array value"), "stderr: {stderr}");
+}
+
+#[test]
+fn test_nested_val_destructure_of_non_destructurable_is_compile_error() {
+    // Review of #120: a nested sub-pattern over a scalar / missing field used to be accepted and
+    // read the value with the wrong layout.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val [[a, b], c] = [1, 2]
+print("${a}")
+"#);
+    assert!(err.contains("Cannot destructure non-array type"), "got: {err}");
+    let err = run_expect_err(r#"import { print } from "std/io"
+val { "p": [a, b] } = { "q": 1 }
+print("${a}")
+"#);
+    assert!(err.contains("Cannot destructure non-array type"), "got: {err}");
+    let err = run_expect_err(r#"import { print } from "std/io"
+val { "p": { "x": x } } = { "p": 5 }
+print("${x}")
+"#);
+    assert!(err.contains("Cannot destructure non-object type"), "got: {err}");
+}
+
+#[test]
+fn test_match_nested_object_rest_binding() {
+    // Review of #120: `...rest` of an object pattern in a match arm is bound (was unbound), also
+    // when nested.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (x: AnyVal): AnyVal =>
+  match x
+    is { "o": { "a": a, ...r } } => r
+    else => null
+print(f({ "o": { "a": 1, "b": 2 } }))
+val g = (x: AnyVal): AnyVal =>
+  match x
+    is { "a": a, ...r } => r
+    else => null
+print(g({ "a": 1, "b": 2, "c": 3 }))
+"#);
+    assert_eq!(output, vec![r#"{"b": 2}"#, r#"{"b": 2, "c": 3}"#]);
+}
