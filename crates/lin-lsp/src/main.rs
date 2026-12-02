@@ -402,19 +402,14 @@ impl LanguageServer for Backend {
             );
         // The receiver's callee name when it is itself a call (`expect(x)` -> `expect`,
         // `expect(x).toBe(1)` -> `toBe`) — used to keep std/test matchers off non-asserters.
-        let mut receiver_canonical: Option<String> = if in_dot_context {
+        let receiver_node = if in_dot_context {
             dot_receiver_node(&analysis.module, &source, offset)
-                .and_then(|n| receiver_strict_name(&analysis, &n))
         } else {
             None
         };
-        let receiver_callee: Option<String> = if in_dot_context {
-            dot_receiver_node(&analysis.module, &source, offset)
-                .as_ref()
-                .and_then(callee_name)
-        } else {
-            None
-        };
+        let mut receiver_canonical: Option<String> =
+            receiver_node.as_ref().and_then(|n| receiver_strict_name(&analysis, n));
+        let receiver_callee: Option<String> = receiver_node.as_ref().and_then(callee_name);
         // std/test dot candidates are only offered in a test context — see `std_test_dot_allowed`.
         let in_test_context = is_runnable_test_file(uri)
             || analysis.imported_names.iter().any(|i| i.module == "std/test");
@@ -1395,6 +1390,7 @@ struct Analysis {
     /// The resolved `Type` behind each `expr_types` entry, and the checker's type env, for
     /// structural (compat-based) receiver queries.
     expr_types_raw: Vec<(lin_common::Span, lin_common::Span, Type)>,
+    /// Only the type declarations (no scopes): all the structural receiver queries need.
     type_env: lin_check::env::TypeEnv,
     /// Names this file imports (local name as it appears in scope), each with its module
     /// path and resolved type signature when known. Derived from the file's `import` statements
@@ -1517,7 +1513,7 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
         })
         .collect();
 
-    let type_env = checker.type_env().clone();
+    let type_env = lin_check::env::TypeEnv::from_type_decls(checker.take_type_decls());
     Analysis {
         diagnostics: diags,
         span_type_map: checker.span_type_map,
@@ -2195,13 +2191,18 @@ fn receiver_strict_name(analysis: &Analysis, node: &lin_parse::ast::Expr) -> Opt
 
 /// The std/test `Suite` record type, resolved once through the real import path.
 fn std_test_suite_type() -> Option<&'static Type> {
-    static SUITE: std::sync::OnceLock<Option<Type>> = std::sync::OnceLock::new();
-    SUITE
-        .get_or_init(|| {
-            let a = analyse("import { Suite } from \"std/test\"\n", None);
-            a.type_env.lookup_type("Suite").map(|d| d.body.clone())
-        })
-        .as_ref()
+    static SUITE: std::sync::OnceLock<Type> = std::sync::OnceLock::new();
+    // Only a successful lookup is cached: a failed analysis is retried on the next call.
+    if let Some(t) = SUITE.get() {
+        return Some(t);
+    }
+    let ty = suite_type_from_source("import { Suite } from \"std/test\"\n")?;
+    Some(SUITE.get_or_init(|| ty))
+}
+
+fn suite_type_from_source(src: &str) -> Option<Type> {
+    let a = analyse(src, None);
+    a.type_env.lookup_type("Suite").map(|d| d.body.clone())
 }
 
 /// `Some("Suite")` / `Some("Suite[]")` when `ty` (aliases/named types unfolded, array depth
@@ -11924,8 +11925,8 @@ export val thingCount = 7
             &analysis.expr_types,
         );
         assert!(in_dot, "expected a dot context after {:?}", cursor_after);
-        let mut canonical = dot_receiver_node(&analysis.module, src, offset)
-            .and_then(|n| receiver_strict_name(&analysis, &n));
+        let receiver_node = dot_receiver_node(&analysis.module, src, offset);
+        let mut canonical = receiver_node.as_ref().and_then(|n| receiver_strict_name(&analysis, n));
         if precise.is_none() {
             if let Some((ty, canon)) = repaired_receiver(src, offset, None) {
                 cat = Some(type_to_category(&ty).to_string());
@@ -11936,8 +11937,7 @@ export val thingCount = 7
         let already: HashSet<String> =
             analysis.imported_names.iter().map(|i| i.name.clone()).collect();
         let in_test_context = analysis.imported_names.iter().any(|i| i.module == "std/test");
-        let receiver_callee =
-            dot_receiver_node(&analysis.module, src, offset).as_ref().and_then(callee_name);
+        let receiver_callee = receiver_node.as_ref().and_then(callee_name);
         filter_std_test_dot_items(
             stdlib_dot_completion_items_with(
                 STDLIB_DOT_CANDIDATES.iter(),
@@ -11982,6 +11982,13 @@ export val thingCount = 7
                 .starts_with("import { test, suite, expect, toBe } from \"std/test\"\n"),
             "toBe must merge into the existing std/test import"
         );
+    }
+
+    /// A failed Suite lookup is not cached: the next call resolves it afresh.
+    #[test]
+    fn failed_suite_lookup_is_not_cached() {
+        assert!(suite_type_from_source("val x = 1\n").is_none());
+        assert!(std_test_suite_type().is_some());
     }
 
     /// `run`/`report` are gated on structural compatibility with `Suite` (the checker's compat
