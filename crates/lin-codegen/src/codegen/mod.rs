@@ -109,10 +109,11 @@ pub struct Codegen<'ctx> {
     array_ptr_type: inkwell::types::PointerType<'ctx>,
     // Named functions (for call resolution and TCO detection)
     named_fns: HashMap<String, FunctionValue<'ctx>>,
-    /// The record whose fields a sealed projection is currently building. A `Named(n) | Null`
-    /// field inside it is the cycle-breaking self-reference (ADR-095), whose body codegen cannot
-    /// look up; the projection recurses with these fields instead (issue #105).
-    proj_self_fields: Option<indexmap::IndexMap<String, Type>>,
+    /// Sealed record bodies by alias name, harvested from every temp type of every compiled module.
+    /// A `Named(n) | Null` field (the cycle-breaking self/outer/mutual reference, ADR-095) hides
+    /// record `n`'s fields from the type it appears in and codegen has no type environment, so a
+    /// projection that must rebuild such a child looks `n` up here (issue #105).
+    named_records: HashMap<String, indexmap::IndexMap<String, Type>>,
     // Intrinsic slot -> name map from type checker
     intrinsic_slots: HashMap<usize, String>,
     // Global function slots: slot -> FunctionValue (top-level named functions)
@@ -207,7 +208,7 @@ impl<'ctx> Codegen<'ctx> {
             string_ptr_type,
             array_ptr_type,
             named_fns: HashMap::new(),
-            proj_self_fields: None,
+            named_records: HashMap::new(),
             intrinsic_slots: HashMap::new(),
             closure_count: 0,
             imported_fns: HashMap::new(),
@@ -1014,6 +1015,11 @@ impl<'ctx> Codegen<'ctx> {
     /// This is the sole compilation backend (the legacy TypedAST path has been removed).
     pub fn compile_module_from_ir(&mut self, module: &lir::LinModule) {
         use lir::{Instruction, Const, CallTarget, Terminator};
+        for f in &module.functions {
+            for t in f.temp_types.values() {
+                self.register_named_records(t, 0);
+            }
+        }
         use std::collections::HashMap as StdMap;
 
         let ptr_ty = self.context.ptr_type(AddressSpace::default());

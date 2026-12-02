@@ -727,14 +727,61 @@ impl<'ctx> Codegen<'ctx> {
     /// is read by whatever representation it has:
     ///   - another sealed scalar record → field copy by offset;
     ///   - a boxed `LinObject` / Json TaggedVal → `lin_object_get` per target field, unbox, store.
-    /// Project one `Named(n) | Null` (self-recursive nullable record) field read from a boxed
-    /// container into the raw nullable sealed pointer its slot holds: TAG_NULL / absent -> null,
-    /// otherwise a fresh +1 sealed child projected with the enclosing record's own fields
-    /// (the `Named` is the cycle-breaking self-reference). `tagged` is a BORROWED `TaggedVal*`.
-    fn project_self_nullable_field(
+    /// Harvest every NAMED sealed record reachable in `ty` into `named_records`, so a
+    /// `Named(n) | Null` field can later be resolved to record `n`'s fields.
+    pub(crate) fn register_named_records(&mut self, ty: &Type, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        match ty {
+            Type::Object { fields, name, .. } => {
+                if let Some(n) = name {
+                    if Self::sealed_fields(ty).is_some() && !self.named_records.contains_key(n) {
+                        self.named_records.insert(n.clone(), fields.clone());
+                    }
+                }
+                for f in fields.values() {
+                    self.register_named_records(f, depth + 1);
+                }
+            }
+            Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) => {
+                self.register_named_records(e, depth + 1)
+            }
+            Type::Map { value, .. } => self.register_named_records(value, depth + 1),
+            Type::FixedArray(es) | Type::Union(es) => {
+                for e in es {
+                    self.register_named_records(e, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The record behind a nullable-record field type: `Named(n) | Null` when `n` is a known sealed
+    /// record, or the already-resolved `{..sealed..} | Null` form. Returns a label and its fields.
+    fn named_nullable_record(&self, fty: &Type) -> Option<(String, indexmap::IndexMap<String, Type>)> {
+        if let Some(f) = Self::nullable_sealed_record_type(fty) {
+            return Some(("anon".to_string(), f.clone()));
+        }
+        if !Self::is_named_nullable_union(fty) {
+            return None;
+        }
+        let Type::Union(ms) = fty else { return None };
+        let n = ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n.clone()) } else { None })?;
+        let f = self.named_records.get(&n)?.clone();
+        Some((n, f))
+    }
+
+    /// Project one `Named(n) | Null` field read from a boxed container into the raw nullable
+    /// sealed pointer its slot holds: TAG_NULL -> null, otherwise a fresh +1 sealed child of record
+    /// `n` (NOT the record being projected: `n` may be an outer or mutually recursive record).
+    /// `tagged` is a BORROWED `TaggedVal*`. The per-record projection is emitted once as a helper
+    /// function (`ptr(TaggedVal*) -> sealed*`) so recursion terminates.
+    fn project_named_nullable_field(
         &mut self,
         tagged: BasicValueEnum<'ctx>,
-        self_fields: &indexmap::IndexMap<String, Type>,
+        n: &str,
+        rec_fields: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
@@ -750,28 +797,31 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(null_bb);
         self.builder.unconditional_branch(merge_bb);
         self.builder.position_at_end(nn_bb);
-        // The projection of a self-referential record is itself recursive, so it is emitted ONCE
-        // as a function (`ptr(TaggedVal*) -> sealed*`) that calls itself for the child — inlining
-        // it would unroll forever.
         let fname = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{:?}", self_fields).hash(&mut h);
-            format!("__lin_sproj_self_{:x}", h.finish())
+            format!("{:?}", rec_fields).hash(&mut h);
+            format!("__lin_sproj_{}_{:x}", n, h.finish())
         };
         let f = match self.module.get_function(&fname) {
             Some(f) => f,
             None => {
                 let f = self.module.add_function(&fname, ptr_ty.fn_type(&[ptr_ty.into()], false), None);
                 let saved_bb = self.builder.get_insert_block().unwrap();
+                // The helper has no subprogram of its own: drop the caller's DILocation while
+                // emitting its body (a stale `!dbg` pointing at another subprogram fails the
+                // verifier after inlining) and restore it afterwards.
+                let saved_loc = if self.debug_info.is_some() { self.builder.get_current_debug_location() } else { None };
+                self.builder.unset_current_debug_location();
                 let entry = self.context.append_basic_block(f, "entry");
                 self.builder.position_at_end(entry);
                 let arg = f.get_nth_param(0).unwrap();
-                let saved_ctx = self.proj_self_fields.replace(self_fields.clone());
-                let body = self.sealed_project_from_hint_inner(arg, &Type::TypeVar(u32::MAX), self_fields, None);
-                self.proj_self_fields = saved_ctx;
+                let body = self.sealed_project_from_hint(arg, &Type::TypeVar(u32::MAX), rec_fields, None);
                 self.builder.build_return(Some(&body)).unwrap();
                 self.builder.position_at_end(saved_bb);
+                if let Some(loc) = saved_loc {
+                    self.builder.set_current_debug_location(loc);
+                }
                 f
             }
         };
@@ -815,12 +865,10 @@ impl<'ctx> Codegen<'ctx> {
                 vals.push((k.clone(), i32_val, fty, false));
                 continue;
             }
-            if Self::is_named_nullable_union(&fty) {
-                if let Some(sf) = self.proj_self_fields.clone() {
-                    let child = self.project_self_nullable_field(tagged, &sf);
-                    vals.push((k.clone(), child, fty, true));
-                    continue;
-                }
+            if let Some((rn, rf)) = self.named_nullable_record(&fty) {
+                let child = self.project_named_nullable_field(tagged, &rn, &rf);
+                vals.push((k.clone(), child, fty, true));
+                continue;
             }
             let v = self.unbox_tagged_val_to_type(tagged, &fty);
             let owned = matches!(fty, Type::Object { .. }) && Self::sealed_fields(&fty).is_some();
@@ -875,27 +923,6 @@ impl<'ctx> Codegen<'ctx> {
     /// field name exists in `sf` with a compatible type — the caller is responsible for verifying
     /// this (passing `None` always falls back to the safe by-name walk).
     pub(crate) fn sealed_project_from_hint(
-        &mut self,
-        src: BasicValueEnum<'ctx>,
-        src_ty: &Type,
-        target_fields: &indexmap::IndexMap<String, Type>,
-        src_fields_hint: Option<&indexmap::IndexMap<String, Type>>,
-    ) -> BasicValueEnum<'ctx> {
-        // A record with a `Named | Null` self-reference field recurses into itself.
-        let has_self_ref = target_fields.values().any(Self::is_named_nullable_union);
-        let saved = if has_self_ref {
-            Some(self.proj_self_fields.replace(target_fields.clone()))
-        } else {
-            None
-        };
-        let r = self.sealed_project_from_hint_inner(src, src_ty, target_fields, src_fields_hint);
-        if let Some(prev) = saved {
-            self.proj_self_fields = prev;
-        }
-        r
-    }
-
-    fn sealed_project_from_hint_inner(
         &mut self,
         src: BasicValueEnum<'ctx>,
         src_ty: &Type,
@@ -1062,12 +1089,10 @@ impl<'ctx> Codegen<'ctx> {
                 vals.push((k.clone(), i32_val, fty, false));
                 continue;
             }
-            if Self::is_named_nullable_union(&fty) {
-                if let Some(sf) = self.proj_self_fields.clone() {
-                    let child = self.project_self_nullable_field(tagged, &sf);
-                    vals.push((k.clone(), child, fty, true));
-                    continue;
-                }
+            if let Some((rn, rf)) = self.named_nullable_record(&fty) {
+                let child = self.project_named_nullable_field(tagged, &rn, &rf);
+                vals.push((k.clone(), child, fty, true));
+                continue;
             }
             let v = self.unbox_tagged_val_to_type(tagged, &fty);
             let owned = matches!(fty, Type::Object { .. }) && Self::sealed_fields(&fty).is_some();

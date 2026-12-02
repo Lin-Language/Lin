@@ -2421,8 +2421,12 @@ impl Checker {
                         // nested literal against that so it has the same representation as its
                         // sealed parent (issue #104: `[{..}]` in a recursive record's array field
                         // was built unsealed and read back as null).
-                        if let Some(r @ (Type::Object { .. } | Type::Union(_))) = self.expand_alias_record(n) {
-                            return self.check_object_against(fields, &r, span);
+                        // Only for aliases whose body still refers to itself: non-recursive aliases
+                        // keep the (unchanged) stored-body path.
+                        if type_mentions_named(&body, n) {
+                            if let Some(r @ (Type::Object { .. } | Type::Union(_))) = self.expand_alias_record(n) {
+                                return self.check_object_against(fields, &r, span);
+                            }
                         }
                         // Guard against a self-referential body (the opaque `Named(n)` sentinel):
                         // unfolding it and retrying would loop forever. Defer to inference.
@@ -3312,6 +3316,20 @@ pub(crate) fn is_discriminated_sum_union(ty: &Type) -> bool {
         Type::Object { fields, .. } => fields.values().any(|t| matches!(t, Type::StrLit(_))),
         _ => false,
     })
+}
+
+/// True when `ty` mentions `Named(name)` anywhere (a self-referential alias body).
+pub(crate) fn type_mentions_named(ty: &Type, name: &str) -> bool {
+    match ty {
+        Type::Named(n) => n == name,
+        Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => {
+            type_mentions_named(inner, name)
+        }
+        Type::FixedArray(elems) | Type::Union(elems) => elems.iter().any(|e| type_mentions_named(e, name)),
+        Type::Object { fields, .. } => fields.values().any(|f| type_mentions_named(f, name)),
+        Type::Map { value, .. } => type_mentions_named(value, name),
+        _ => false,
+    }
 }
 
 pub(crate) fn type_mentions_strlit(ty: &Type) -> bool {

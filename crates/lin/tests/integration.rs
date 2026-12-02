@@ -29181,7 +29181,11 @@ print(m3["a"])
             r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
             "true",
             r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+        ]
+    );
+}
 
+#[test]
 fn test_string_map_object_pattern_int32() {
     // Issue #82: `val { "a": x } = m` over `{ String: Int32 }` binds `x: Int32 | Null`
     // (also for param destructuring); a match `is { "a": a }` arm binds `a: Int32` (key present).
@@ -29284,6 +29288,83 @@ print(st({ "k": { "name": "al", "n": 4 } }))
         vec![
             r#"{"name": "bob", "n": 3}"#,
             r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_record_projection_outer_reference_and_union_alias() {
+    // PR #122 review: a `Named(n) | Null` field must be rebuilt with record `n`'s fields, not the
+    // fields of whatever record is being projected (outer reference), and a union-alias nullable
+    // field must keep working.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type T = { "v": Int32, "c": { "w": Int32, "up": T | Null } }
+val inner: T = { "v": 1, "c": { "w": 2, "up": null } }
+val t: T = { "v": 5, "c": { "w": 6, "up": inner } }
+val m: { String: T } = { "a": t }
+print(m["a"] == t)
+print(m["a"])
+type E = { "kind": "leaf", "n": Int32 } | { "kind": "node", "next": E | Null }
+type R = { "v": Int32, "e": E | Null }
+val leaf: E = { "kind": "leaf", "n": 4 }
+val nd: E = { "kind": "node", "next": leaf }
+val r: R = { "v": 1, "e": nd }
+val mr: { String: R } = { "k": r }
+print(mr["k"] == r)
+print(mr["k"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "true",
+            r#"{"v": 5, "c": {"w": 6, "up": {"v": 1, "c": {"w": 2, "up": null}}}}"#,
+            "true",
+            r#"{"v": 1, "e": {"kind": "node", "next": {"kind": "leaf", "n": 4}}}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_record_projection_with_debug_info() {
+    // PR #122 review: the generated projection helper must not inherit the caller's DILocation
+    // (the LLVM verifier rejects a `!dbg` pointing at another subprogram). Project a recursive
+    // record read from a map in two different functions under `--debug`.
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, r#"import { print } from "std/io"
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null } } }
+val m: { String: T } = { "a": t }
+val first = (k: String): Int32 =>
+  val x = m[k]
+  if x == null then 0 else x["v"]
+val second = (k: String): Int32 =>
+  val y = m[k]
+  print(y)
+  1
+print(first("a"))
+print(second("a"))
+"#).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", "--debug", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "debug build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "1",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            "1",
         ]
     );
 }
