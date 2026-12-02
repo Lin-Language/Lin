@@ -23207,7 +23207,7 @@ fn test_overload_anyval_argument_ambiguous_is_error() {
 #[test]
 fn test_overload_anyval_narrowed_record_runs() {
     let src = format!(
-        "{}val v: AnyVal = {{ \"n\": 5 }}\nval a = A.fromJson(v)\nmatch a\n  is A => print(f(a))\n  _ => print(-1)\n",
+        "{}val v: AnyVal = {{ \"n\": 5 }}\nval a = A.fromJson(v)\nmatch a\n  is A => print(f(a))\n  else => print(-1)\n",
         ANYVAL_OVERLOAD_PRELUDE
     );
     assert_eq!(run(&src), vec!["5"]);
@@ -23216,7 +23216,7 @@ fn test_overload_anyval_narrowed_record_runs() {
 #[test]
 fn test_overload_anyval_narrowed_array_runs() {
     let src = format!(
-        "{}val v: AnyVal = [{{ \"n\": 1 }}, {{ \"n\": 2 }}]\nval a = As.fromJson(v)\nmatch a\n  is As => print(f(a))\n  _ => print(-1)\n",
+        "{}val v: AnyVal = [{{ \"n\": 1 }}, {{ \"n\": 2 }}]\nval a = As.fromJson(v)\nmatch a\n  is As => print(f(a))\n  else => print(-1)\n",
         ANYVAL_OVERLOAD_PRELUDE
     );
     assert_eq!(run(&src), vec!["2"]);
