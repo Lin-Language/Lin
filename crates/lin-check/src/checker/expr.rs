@@ -3509,9 +3509,11 @@ impl Checker {
                 return Err(Diagnostic::error(
                     *s,
                     format!(
-                        "this spread's values have type `{t}`, but the map's value type is `{value_ty}` — \
-                         spread values are copied without conversion, so they must already be `{value_ty}` \
-                         (convert the other values, or the source, to one type)"
+                        "this spread's values have type `{t}`, but the map's value type is `{value_ty}` \
+                         (inferred from the other entries of this literal, since no map type was expected \
+                         here) — spread values are copied without conversion, so they must already be \
+                         `{value_ty}`. Annotate the expected map type, e.g. `(acc: {{ K: {t} }}, x): {{ K: {t} }} => …` \
+                         or `val m: {{ K: {t} }} = …`, so the entries are checked against it"
                     ),
                 ));
             }

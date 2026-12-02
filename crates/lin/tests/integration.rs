@@ -29018,3 +29018,38 @@ print(sane({ "d": 1 }))
 "#);
     assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
+
+// Issue #78: a map literal whose expected type comes from the reduce callback's annotated
+// accumulator (or an explicit return annotation) checks its entry values against `V`, so `1`
+// becomes `UInt8` and the `UInt8` spread no longer clashes with an inferred `Int64`.
+#[test]
+fn test_computed_key_map_literal_uses_expected_value_type() {
+    let body = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val nums: Int32[] = [5, 3, 5, 7, 3, 5, 9, 7, 5]
+"#;
+    for lambda in [
+        "(acc: { Int32: UInt8 }, id) =>",
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>",
+    ] {
+        let src = format!(
+            "{body}val freqs = nums.reduce({{}}, {lambda} {{\n  ...acc,\n  [id]: if acc[id] != null then acc[id] + 1 else 1\n}})\nprint(freqs[5])\nprint(freqs[9])\n"
+        );
+        let output = run(&src);
+        assert_eq!(output, vec!["4", "1"], "for {lambda}");
+    }
+    // No annotation at all: a clear error asking for one, not a mention of an unwritten type.
+    let err = run_expect_err(&format!(
+        "{body}val freqs = nums.reduce({{}}, (acc, id) => {{\n  ...acc,\n  [id]: 1\n}})\n"
+    ));
+    assert!(err.contains("annotate it with a map type"), "got: {err}");
+}
+
+#[test]
+fn test_inferred_map_spread_error_says_where_value_type_came_from() {
+    let err = run_expect_err(
+        "val m: { String: UInt8 } = { \"a\": 1 }\nval i: Int64 = 5\nval s = { ...m, \"b\": i }\n",
+    );
+    assert!(err.contains("inferred from the other entries"), "got: {err}");
+    assert!(err.contains("copied without conversion"), "got: {err}");
+}
