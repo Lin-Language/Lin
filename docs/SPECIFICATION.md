@@ -444,7 +444,7 @@ fixed record *or* an index-signature map, never both.
 There is **no implicit `AnyVal` → `{ String: T }` coercion**, neither for a whole `AnyVal` value nor
 for a map whose *values* are `AnyVal`: `{ String: AnyVal }` is **not** assignable to
 `{ String: Int64 }` (and likewise `AnyVal[]` is not assignable to `Int64[]`), because assignment
-does not convert the contents and they would be read back in the wrong representation (ADR-090).
+does not convert the contents and they would be read back in the wrong representation (ADR-093).
 Decode with `fromJson` or narrow each value. The reverse direction (`{ String: T }` → `{ String: AnyVal }`)
 remains allowed.
 

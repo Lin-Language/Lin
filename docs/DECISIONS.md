@@ -3191,7 +3191,7 @@ The representation-reset campaign (Stages 1–6) dissolved this fusion. Records 
 
 **Related**: ADR-017 (runtime as a static archive), ADR-021 (`import foreign`).
 
-## ADR-090: No implicit `AnyVal` -> concrete coercion inside maps and arrays
+## ADR-093: No implicit `AnyVal` -> concrete coercion inside maps and arrays
 
 **Status**: Accepted.
 

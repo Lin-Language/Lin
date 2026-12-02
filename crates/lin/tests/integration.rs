@@ -26590,7 +26590,7 @@ fn missing_c_compiler_gives_actionable_error() {
 
 #[test]
 fn test_anyval_map_not_assignable_to_concrete_map() {
-    // Issue #30 / ADR-090: `{ String: AnyVal } -> { String: Int64 }` does no value conversion,
+    // Issue #30 / ADR-093: `{ String: AnyVal } -> { String: Int64 }` does no value conversion,
     // so it must be rejected (the string would be read back as an Int64).
     let err = run_expect_err(r#"import { print } from "std/io"
 val m: { String: AnyVal } = { "q": "str" }
