@@ -32958,3 +32958,26 @@ print(total)
 "#);
     assert_eq!(output, vec!["30000000"]);
 }
+
+/// #158 review: returning a `T | Null` param from a TCO loop, and passing back an if-merge of the
+/// param with a fresh record, must not free the returned/stored value (no UAF / double free).
+#[test]
+fn test_tail_call_nullable_param_return_and_merge_158() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "x": Int32, "s": String }
+val go = (n: Int32, cur: P | Null): P | Null => if n == 0 then cur else go(n - 1, { "x": n, "s": "hello world string" })
+val r = go(3, null)
+match r
+  is Null => print("none")
+  else => print(r["s"])
+val go2 = (n: Int32, cur: P | Null): Int32 => if n == 0 then 0 else go2(n - 1, if n % 2 == 0 then cur else { "x": n, "s": "hello world string" })
+print(go2(5, null))
+type T = { "v": Int32, "c": T | Null }
+val go3 = (n: Int32, cur: T | Null): T | Null => if n == 0 then cur else go3(n - 1, if n % 2 == 0 then cur else { "v": n, "c": null })
+val r3 = go3(5, { "v": 9, "c": null })
+match r3
+  is Null => print("none")
+  else => print(r3["v"])
+"#);
+    assert_eq!(output, vec!["hello world string", "0", "1"]);
+}

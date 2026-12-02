@@ -1443,9 +1443,12 @@ impl FuncBuilder {
             if param_temps.contains(&a) {
                 continue;
             }
-            // Every other arg carries its own +1 into the slot (a transferred owned value or the
-            // retain below), so it is `fresh` even when it is not retained here.
-            fresh.push(i);
+            // An arg is `fresh` only when it demonstrably carries its own +1 into the slot: it
+            // is registered owned (a transferred value) or retained below. A borrowed value with
+            // no +1 must stay under the codegen alias guard (#158).
+            if self.is_owned_in_scope(a) {
+                fresh.push(i);
+            }
             let ty = self.temp_types.get(&a).cloned().unwrap_or(Type::Null);
             if !is_packed_child_ty(&ty) {
                 continue;
@@ -1462,6 +1465,9 @@ impl FuncBuilder {
                 continue;
             }
             self.emit(Instruction::Retain { val: a, ty });
+            if !fresh.contains(&i) {
+                fresh.push(i);
+            }
         }
         fresh
     }
