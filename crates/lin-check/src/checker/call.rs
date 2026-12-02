@@ -143,6 +143,44 @@ fn arg_satisfies_numeric_bound(arg_ty: &Type) -> bool {
 }
 
 impl Checker {
+    /// Issue #36: a callback annotated with a different integer type than the one a bare integer
+    /// literal defaulted a shared type parameter to (`f([], 5, (x: Int64) => ..)` with
+    /// `<T>(arr: T[], item: T, g: (T) => Boolean)`) trips the iterator-callback "index parameter
+    /// must be Int32" check, because `T` was substituted to `Int32`. That message is only right when
+    /// the callback's FORMAL trailing parameter is a literal `Int32` slot; when it is a type
+    /// variable bound by a suffixless integer literal argument, rewrite the diagnostic to name the
+    /// real conflict. Diagnostic-only: typing rules are unchanged.
+    pub(crate) fn explain_literal_callback_conflict(
+        d: Diagnostic,
+        formals: &[Type],
+        cb_idx: usize,
+        args: &[Expr],
+    ) -> Diagnostic {
+        if d.message != "the index parameter of an iterator callback must be Int32" {
+            return d;
+        }
+        let Some(Type::Function { params: fps, .. }) = formals.get(cb_idx) else { return d };
+        let Some(Type::TypeVar(tv)) = fps.last() else { return d };
+        let Some((lit_span, n)) = args.iter().enumerate().find_map(|(j, a)| match (a, formals.get(j)) {
+            (Expr::IntLit(n, None, sp), Some(Type::TypeVar(id))) if id == tv => Some((*sp, *n)),
+            _ => None,
+        }) else { return d };
+        Diagnostic::error(
+            lit_span,
+            format!(
+                "the type parameter is Int32 from the integer literal `{}`, but the callback parameter is annotated with a different type",
+                n
+            ),
+        )
+        .with_note(d.span, "callback parameter annotated here")
+        .with_help(format!(
+            "write `{}i64` (or the suffix matching the annotation) so the literal has that type, or change the annotation to Int32",
+            n
+        ))
+    }
+}
+
+impl Checker {
     /// Replace every `Type::Named(n)` whose alias resolves to a structural type with that resolved
     /// type, recursing into containers. Repairs a forward-declared function's return type that
     /// still carries an unresolved `Named` placeholder (mutual-recursion forward declaration). A
@@ -927,7 +965,8 @@ impl Checker {
                                 // unresolved generic, fall back to plain inference so it stays free
                                 // for the call site to solve.
                                 if expected_fn_params_fully_pinned(&expected) {
-                                    self.check_expr(arg, &expected)?
+                                    self.check_expr(arg, &expected)
+                                        .map_err(|d| Self::explain_literal_callback_conflict(d, &params, i, args))?
                                 } else {
                                     // SPECULATIVE check: if checking the callback against the
                                     // (possibly-incomplete) hint fails, we DISCARD it and re-infer

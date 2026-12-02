@@ -27258,3 +27258,30 @@ fn missing_c_compiler_gives_actionable_error() {
     assert!(msg.contains("no C compiler was found"), "got:\n{msg}");
     assert!(!msg.contains("os error"), "got:\n{msg}");
 }
+
+#[test]
+fn test_int_literal_vs_annotated_callback_names_the_conflict() {
+    // Issue #36: the literal `5` defaults `T` to Int32 while the callback annotates Int64. The
+    // diagnostic must name that conflict, not the (inapplicable) "index parameter" message.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = <T>(arr: T[], item: T, g: (T) => Boolean) => g(item)
+print(f([], 5, (x: Int64) => x > 1))
+"#);
+    assert!(
+        err.contains("Int32 from the integer literal `5`") && err.contains("callback parameter annotated here"),
+        "got: {}",
+        err
+    );
+    assert!(!err.contains("index parameter"), "got: {}", err);
+
+    // A genuine wrong index annotation still gets the dedicated message.
+    let err2 = run_expect_err(r#"
+val apply = (f: (Int32, Int32) => Int32) => f(1, 2)
+val r = apply((x, i: String) => x)
+"#);
+    assert!(
+        err2.contains("index parameter of an iterator callback must be Int32"),
+        "got: {}",
+        err2
+    );
+}
