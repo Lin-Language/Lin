@@ -29610,12 +29610,13 @@ match jp
 
 #[test]
 fn test_box_inline_nullable_record_through_dynamic_callers() {
-    // #130: an inline `{ "z": Int32 } | Null` (null and non-null) through array elements, AnyVal bindings, toString/print/==, closures.
+    // #130: an inline `Z | Null` (null and non-null) through array elements, AnyVal bindings, toString/print/==, closures.
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { toString } from "std/string"
-val mk = (b: Boolean): { "z": Int32 } | Null => if b then { "z": 5 } else null
+type Z = { "z": Int32 }
+val mk = (b: Boolean): Z | Null => if b then { "z": 5 } else null
 val f = (x: AnyVal): String => toString(x)
-val n = (x: { "z": Int32 } | Null): Int32 =>
+val n = (x: Z | Null): Int32 =>
   val a: AnyVal = x
   print(a)
   1
@@ -29638,7 +29639,7 @@ n(r1)
 n(r0)
 val o: AnyVal = { "k": r1, "j": r0 }
 print(o)
-val cl = (q: { "z": Int32 } | Null) => (() => toString(q))
+val cl = (q: Z | Null) => (() => toString(q))
 print(cl(r1)())
 print(cl(r0)())
 "#);
@@ -29837,6 +29838,7 @@ print(m["n"]["i"])
             "null",
         ]
     );
+}
 
 #[test]
 fn nested_self_call_not_tail_interpolation() {
@@ -29994,4 +29996,88 @@ val find = (i: Int32): Int32 | Null => lookup(i) ?? find(i + 1)
 print(find(0))
 "#);
     assert_eq!(out, vec!["42"]);
+}
+
+// ── #130 review follow-ups: ownership of a raw nullable record stored into a dynamic slot ──
+
+/// Like `run_rc_strict`, but runs the binary under a 70 MB virtual-memory cap so a per-iteration
+/// reference/shell leak (invisible to the STATIC strict verifier) aborts the run instead of passing.
+fn run_rc_strict_mem_capped_130(source: &str) -> Vec<String> {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "strict build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -v 70000; exec {}", bin_path.to_str().unwrap()))
+        .output()
+        .expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed (leak under memory cap?): {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect()
+}
+
+#[test]
+fn test_nullable_record_set_into_dynamic_slots_dyn_int_key() {
+    // Review of #140: `var j: AnyVal = [1,2]; j[0] = <raw nullable record>` (TypeVar/Union int key).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+val mk = (b: Boolean): Z | Null => if b then { "z": 5 } else null
+var j: AnyVal = [1, "s"]
+j[0] = mk(true)
+j[1] = mk(false)
+print(j)
+j[0] = mk(true)
+print(j)
+"#);
+    assert_eq!(output, vec![r#"[{"z": 5}, null]"#, r#"[{"z": 5}, null]"#]);
+}
+
+#[test]
+fn test_nullable_record_array_set_overwrite_and_sort_no_uaf() {
+    // Review of #140: overwriting a record element, and `sort` over a `(T | Null)[]` (the
+    // combinator's own copy-in/merge IndexSets must NOT get the dynamic-slot boxing).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { sort } from "std/array"
+type Z = { "z": Int32 }
+val mk = (b: Boolean): Z | Null => if b then { "z": 5 } else null
+val s = [mk(true), mk(false)].sort((a, b) => 0)
+print(s)
+val ha: AnyVal[] = [1, 2]
+ha[0] = mk(true)
+ha[0] = mk(true)
+ha[0] = mk(false)
+ha[1] = mk(true)
+print(ha)
+"#);
+    assert_eq!(output, vec![r#"[{"z": 5}, null]"#, r#"[null, {"z": 5}]"#]);
+}
+
+#[test]
+fn test_nullable_record_set_into_anyval_array_loop_no_leak() {
+    // Review of #140: `ha[0] = o["i"]` in a hot loop must not leak a shell/struct per store.
+    let output = run_rc_strict_mem_capped_130(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type O = { "i": { "z": Int32, "s": String } | Null }
+val o: O = { "i": { "z": 1, "s": "a fairly long payload string for the record" } }
+val ha: AnyVal[] = [1, 2]
+var n = 0
+range(0, 3000000).for(i =>
+  ha[0] = o["i"]
+  ha[1] = null
+  n = n + 1
+)
+print(n)
+print(ha)
+"#);
+    assert_eq!(output, vec!["3000000".to_string(), r#"[{"z": 1, "s": "a fairly long payload string for the record"}, null]"#.to_string()]);
 }

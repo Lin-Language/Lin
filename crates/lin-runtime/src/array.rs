@@ -1074,6 +1074,8 @@ pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *co
             TAG_ARRAY => lin_array_release(old.payload as *mut LinArray),
             TAG_MAP => crate::map::lin_map_release(old.payload as *mut crate::map::LinMap),
             TAG_FUNCTION => crate::memory::lin_closure_release(old.payload as *mut u8),
+            TAG_RECORD => crate::sealed::lin_sealed_release_self(old.payload as *mut u8),
+            TAG_SUMNODE => crate::sumnode::lin_sumnode_release_self(old.payload as *mut u8),
             _ => {}
         }
         // A null `TaggedVal*` is the boxed `Null` (`lin_box_null`): store a TAG_NULL slot (all-zero
