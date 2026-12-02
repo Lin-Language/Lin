@@ -3229,6 +3229,26 @@ The representation problem is the same as ADR-086's, but wider. A statically `V[
 
 **Related**: ADR-086 (`keys`), ADR-085 (expected-result seeding), ADR-074 (overloads), ADR-055 (typed maps), ADR-088 (records are not maps).
 
+## ADR-091: Implicit numeric widening is materialised at every value position; same-width arithmetic keeps its width
+
+**Status**: Accepted.
+
+**Context**: Spec §21 (and summary rule 26) says numeric widening "is applied everywhere (operators, calls, returns, assignments)". The checker accepted those widenings, but several positions never emitted the physical conversion (zext/sext/fpext), producing invalid LLVM or wrong values:
+
+1. **Lambda returns.** `pairs.sort(([a, x], [b, y]) => y - x)` with `x, y: UInt8`: the comparator's declared return is `Int32`, the body is `UInt8`. The checker recorded the lambda's return as the body type (`UInt8`), and the closure-return coercion in `lower_function_expr_with_id` checked int↔float and float-width changes but not **int-width** changes, so codegen boxed an `i8` via `lin_box_int32(i32)` ("Call parameter type does not match function signature").
+2. **Signed narrow ints in tagged payloads.** `tagged_payload_i64` (record fields and other inline `TaggedVal` stores) ZERO-extended `Int8`/`Int16`, while the tag is `TAG_INT32` and the runtime stores that payload sign-extended (`lin_box_int32`). So `{ "b": s }` with `s: Int8 = -100` printed `156`.
+3. **Unsigned array indexes.** Every array get/set path sign-extended the index, so `arr[b]` with `b: UInt8 = 200` indexed `-56` (out of bounds). A boxed index went through `lin_unbox_int32`, which truncated a `UInt32` index of 2^31 or more.
+
+**Decision**:
+
+- `infer_function_with_hints`: when the expected return is a concrete numeric type and the body is a *different* numeric type compatible with it, record the **expected** type as the lambda's return. `lower_function_expr_with_id` adds `int_width_repr_differs` to its return-coercion predicate, so the return emits a `Coerce` (zext for an unsigned source, sext for a signed one, as `compile_ir_coerce` already does).
+- `tagged_payload_i64` sign-extends signed ints and zero-extends unsigned ones, matching `box_value` and `flat_union_scalar_value`.
+- New `Codegen::array_index_to_i64(key, key_ty)` is the array twin of the integer-map `int_map_key_to_i64` (ADR-092): it zero-extends unsigned indexes, sign-extends signed ones, and unboxes a boxed index as `Int64`. It is used by the array get path, the `Array`/`FixedArray`/union `IndexSet` paths and `ArraySetDyn`. The fused `SealedArrayFieldGet`/`BoxedArrayFieldGet` dispatch pre-widens an unsigned index the same way.
+
+**Same-width arithmetic is unchanged (deliberate).** Two operands of the *same* type compute at that type (§21 "Caution"), so `y - x` on `UInt8` with `x = 5, y = 1` is `252`, even when the result then widens into an `Int32` slot. The spec already documents that narrow arithmetic does not auto-widen from its context, so retyping `UInt - UInt` to a signed type is a language change, not a bug fix, and is out of scope here. The recommended idiom is to widen the operands first (`val dy: Int32 = y`). A future lint could flag unsigned subtraction whose result flows into a signed slot.
+
+**Consequences**: a lambda's recorded return type can now be wider than its body type. This only happens when the expected return is a concrete numeric type, never a generic `U` (the generic-return arm still records the body type, so call sites can bind `U`). Function-typed `val`/`var` **annotations are out of scope** here: a literal whose own signature differs from its binding's annotation keeps master's behaviour (several such shapes crash codegen on master and are tracked separately). Regression tests: `test_lambda_return_widens_unsigned_to_expected_int32`, `test_numeric_widening_at_every_value_position`, `test_signed_narrow_int_record_field_keeps_sign`, `test_unsigned_array_index_zero_extends`, `test_map_index_is_nullable_for_every_key_type`.
+
 ## ADR-092: Computed object keys `{ [expr]: v }` take their key type from the key expression; object-literal entries apply in source order
 
 **Status**: Accepted.
