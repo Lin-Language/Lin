@@ -729,7 +729,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // Reached only when the slot is in global_val_slots but NOT global_var_slots
                 // (the var branch above returns first), i.e. a top-level immutable `val` read
                 // from inside a closure. Foldable: `immutable: true`.
-                builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: true });
+                builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: !ctx.lazy_global_init });
                 own_for_read(dst, &gty, builder)
             } else if let Some(&fid) = ctx.global_fn_slots.get(slot) {
                 // A top-level NAMED function referenced as a VALUE (not in call position):
@@ -767,6 +767,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(cell_ty) = builder.cell_slots.get(slot).cloned() {
                 if let Some(&cell) = builder.slots.get(slot) {
                     let v = coerce_to_slot_type(val_temp, &value.ty(), &cell_ty, builder);
+                    register_nr_projection(val_temp, v, &value.ty(), &cell_ty, builder);
                     // When the slot is a union and the value was concrete, `coerce_to_slot_type`
                     // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
                     // raw value keeps its own +1, released at scope exit). We clone `v` once for the
@@ -813,6 +814,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // to the global's declared representation first.
             if let Some(gty) = ctx.global_val_slots.get(slot).cloned() {
                 let v = coerce_to_slot_type(val_temp, &value.ty(), &gty, builder);
+                register_nr_projection(val_temp, v, &value.ty(), &gty, builder);
                 // When the slot is a union and the value was concrete, `coerce_to_slot_type`
                 // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
                 // raw value keeps its own +1, released at scope exit). Below we clone `v` once for
@@ -1881,7 +1883,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // TypeVar/Named), so `is_compatible` is exact rather than permissive.
             // Object patterns and TypeCheckDeep are excluded (they do structural field checks,
             // not just tag checks, so we never elide them here).
-            if !matches!(pattern, TypedPattern::Object { .. } | TypedPattern::TypeCheckDeep(..)) {
+            if !matches!(pattern, TypedPattern::Object { .. } | TypedPattern::Array { .. } | TypedPattern::TypeCheckDeep(..)) {
                 let (check_ty, _) = pattern_type_check(pattern);
                 if is_definitely_subtype(&val_ty, &check_ty) {
                     // Lower expr for side-effects; the owned temp (if any) is registered in the
@@ -1912,6 +1914,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // an object pattern to `Type::Never` (tag 0xFF) which would never match — route it
             // through the shared object-pattern test (field presence + discriminant equality),
             // the same path match-arm `is { .. }` uses.
+            if let TypedPattern::Array { elements, rest, .. } = pattern {
+                // `x is [1, y]`: shape + element sub-tests, as the match-arm path does.
+                return match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
+                    PatternTest::Cond(t) => t,
+                    PatternTest::Always => builder.const_temp(Const::Bool(true)),
+                };
+            }
             if matches!(pattern, TypedPattern::Object { .. }) {
                 return match lower_object_pattern_test(pattern, val_temp, builder, ctx) {
                     PatternTest::Cond(t) => t,
@@ -1970,6 +1979,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             } else {
                 box_to_json(raw, &val_ty, builder)
             };
+            if let TypedPattern::Array { elements, rest, .. } = pattern {
+                return match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
+                    PatternTest::Cond(t) => t,
+                    PatternTest::Always => builder.const_temp(Const::Bool(true)),
+                };
+            }
             let dst = builder.alloc_temp(Type::Bool);
             let required_fields = pattern_required_fields(pattern);
             builder.emit(Instruction::HasPattern {

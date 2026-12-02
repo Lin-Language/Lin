@@ -117,6 +117,30 @@ impl<'ctx> Codegen<'ctx> {
         unboxed
     }
 
+    /// Convert a BORROWED map-slot `TaggedVal*` (from `lin_map_get_int` / `lin_map_get_tagged_key`,
+    /// null on a miss) into the static `result_ty` representation. Mirrors the String-key path's
+    /// post-lookup handling so int-keyed and string-keyed maps agree for every value representation
+    /// (packed sealed array, bare sealed record, nullable sealed record, union, scalar).
+    fn map_slot_to_result(&mut self, tagged: BasicValueEnum<'ctx>, result_ty: &Type) -> BasicValueEnum<'ctx> {
+        if Self::sealed_array_elem(result_ty).is_some() {
+            return self.compile_ir_unbox_keep_packed(tagged, /*arr=*/true);
+        }
+        if let Some(fields) = Self::sealed_fields(result_ty) {
+            let fields = fields.clone();
+            return self.sealed_project_from(tagged, &Type::TypeVar(u32::MAX), &fields);
+        }
+        if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
+            // A stored TAG_NULL (not only a missing key) must become a null raw pointer (#119).
+            let fields = fields.clone();
+            return self.nullable_record_from_borrowed_tagged(tagged, &fields);
+        }
+        if Self::is_union_type(result_ty) {
+            tagged
+        } else {
+            self.unbox_tagged_val_to_type(tagged, result_ty)
+        }
+    }
+
     pub(crate) fn compile_ir_index(&mut self, obj: BasicValueEnum<'ctx>, key: BasicValueEnum<'ctx>, obj_ty: &Type, key_ty: &Type, result_ty: &Type, obj_repr: &lin_ir::repr::Repr, nonneg: bool, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         if !obj.is_pointer_value() {
@@ -350,29 +374,13 @@ impl<'ctx> Codegen<'ctx> {
                 let f = self.get_or_declare_fn("lin_map_get_tagged_key",
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let tagged = self.builder.call(f, &[container.into(), key.into()], "ir_mget_gk").try_as_basic_value().unwrap_basic();
-                if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
-                    let fields = fields.clone();
-                    return self.nullable_record_from_borrowed_tagged(tagged, &fields);
-                }
-                return if Self::is_union_type(result_ty) {
-                    tagged
-                } else {
-                    self.unbox_tagged_val_to_type(tagged, result_ty)
-                };
+                return self.map_slot_to_result(tagged, result_ty);
             }
             // Int-keyed map: coerce the key to i64 and call lin_map_get_int.
             if map_key_ty.is_int_map_key() {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
                 let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_mget_int").try_as_basic_value().unwrap_basic();
-                if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
-                    let fields = fields.clone();
-                    return self.nullable_record_from_borrowed_tagged(tagged, &fields);
-                }
-                return if Self::is_union_type(result_ty) {
-                    tagged
-                } else {
-                    self.unbox_tagged_val_to_type(tagged, result_ty)
-                };
+                return self.map_slot_to_result(tagged, result_ty);
             }
             // String-keyed map path (existing logic).
             // unboxed-sumtype Stage 3: a `{ String: Expr }` map slot holds a KEEP-PACKED `TAG_SUMNODE`
@@ -463,15 +471,7 @@ impl<'ctx> Codegen<'ctx> {
             if let Some(_elem) = int_map_elem {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
                 let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_umget_int").try_as_basic_value().unwrap_basic();
-                if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
-                    let fields = fields.clone();
-                    return self.nullable_record_from_borrowed_tagged(tagged, &fields);
-                }
-                return if Self::is_union_type(result_ty) {
-                    tagged
-                } else {
-                    self.unbox_tagged_val_to_type(tagged, result_ty)
-                };
+                return self.map_slot_to_result(tagged, result_ty);
             }
         }
         // Array indexing when the object is an array type or the key is numeric (any int
@@ -1090,12 +1090,14 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.int_z_extend_or_bit_cast(iv, i64_ty, "gs_pay_i64").into()
             }
             lin_check::types::Type::Float32 | lin_check::types::Type::Float64 => {
-                // Floats are stored as f64 bit-cast to u64 in the slot payload.
+                // Float64: f64 bits; Float32: f32 bits (TAG_FLOAT32).
                 let fv = if val.is_float_value() { val.into_float_value() } else { return val; };
-                let f64v = if ty == &lin_check::types::Type::Float32 {
-                    self.builder.float_ext(fv, self.context.f64_type(), "gs_pay_f64")
-                } else { fv };
-                self.builder.bit_cast(f64v, i64_ty, "gs_pay_f64bits").into()
+                if ty == &lin_check::types::Type::Float32 {
+                    // TAG_FLOAT32 slot payload: f32 bits zero-extended (matches type_tag).
+                    let bits = self.builder.bit_cast(fv, self.context.i32_type(), "gs_pay_f32bits").into_int_value();
+                    return self.builder.int_z_extend_or_bit_cast(bits, i64_ty, "gs_pay_f32").into();
+                }
+                self.builder.bit_cast(fv, i64_ty, "gs_pay_f64bits").into()
             }
             _ => val,
         }

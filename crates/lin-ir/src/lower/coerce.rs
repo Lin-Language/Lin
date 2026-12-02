@@ -1144,6 +1144,30 @@ pub(crate) fn anon_object_slot_repr_differs(from: &Type, to: &Type) -> bool {
         if ff != tf && !tf.is_empty())
 }
 
+/// A BOXED union value (e.g. `if c then { .. } else null`, whose branches build a boxed map)
+/// coerced into a `T | Null` sealed-record slot: codegen's `nr_proj` PROJECTS it into a FRESH +1
+/// packed struct (null on the null path; release is null-safe). The source box keeps its own
+/// owner, so nothing else reclaims the projection -- it leaked ~one record per evaluation (#123).
+/// Register it for scope-exit release. No-op when `coerced` is not such a fresh projection: a
+/// `T | Null` / `Named | Null` source is a raw pointer that codegen forwards unchanged
+/// (`nr_like_src` identity), so registering it would double-release.
+pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) {
+    if coerced != t
+        && is_nullable_sealed_record(slot_ty)
+        // Only a genuinely BOXED source (Json wildcard / a multi-member union). A bare `Named(..)`
+        // (e.g. a `match x is n` narrowing of a self-recursive record) is physically the raw
+        // sealed pointer, which codegen forwards unchanged (`nr_like_src` / reverse branch) --
+        // `is_union_ty` is true for it, so it must be excluded explicitly.
+        && matches!(value_ty, Type::Union(_) | Type::TypeVar(_))
+        && !is_nullable_sealed_record(value_ty)
+        && !crate::repr::is_named_nullable_union(value_ty)
+        && !crate::repr::sum_type_eligible(value_ty)
+    {
+        builder.register_owned(coerced, slot_ty.clone());
+    }
+}
+
+
 /// Coerce a value into a (plain, non-cell) local/global SLOT the binding will OWN, transferring
 /// ownership of any transient coercion box into the scope's owned set so scope-exit reclaims it.
 ///
@@ -1233,6 +1257,8 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
         builder.register_owned(coerced, slot_ty.clone());
     } else if made_fresh_array && coerced != t {
         builder.register_owned(coerced, slot_ty.clone());
+    } else {
+        register_nr_projection(t, coerced, value_ty, slot_ty, builder);
     }
     coerced
 }

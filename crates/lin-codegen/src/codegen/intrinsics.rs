@@ -25,9 +25,12 @@ impl<'ctx> Codegen<'ctx> {
                 return self.builder.call(self.rt.int_to_string, &[i64_val.into()], "tv_itos")
                     .try_as_basic_value().unwrap_basic();
             } else if val.is_float_value() {
-                let f64_ty = self.context.f64_type();
-                let f64_val = self.builder.float_ext(val.into_float_value(), f64_ty, "tv_fext");
-                return self.builder.call(self.rt.float_to_string, &[f64_val.into()], "tv_ftos")
+                let fv = val.into_float_value();
+                if fv.get_type() == self.context.f32_type() {
+                    return self.builder.call(self.rt.float32_to_string, &[fv.into()], "tv_f32tos")
+                        .try_as_basic_value().unwrap_basic();
+                }
+                return self.builder.call(self.rt.float_to_string, &[fv.into()], "tv_ftos")
                     .try_as_basic_value().unwrap_basic();
             }
         }
@@ -68,8 +71,7 @@ impl<'ctx> Codegen<'ctx> {
                     .try_as_basic_value().unwrap_basic()
             }
             Type::Float32 => {
-                let f64_val = self.builder.float_ext(val.into_float_value(), self.context.f64_type(), "fext");
-                self.builder.call(self.rt.float_to_string, &[f64_val.into()], "ftos")
+                self.builder.call(self.rt.float32_to_string, &[val.into()], "f32tos")
                     .try_as_basic_value().unwrap_basic()
             }
             Type::Float64 => {

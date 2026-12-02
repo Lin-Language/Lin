@@ -126,7 +126,11 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         // unified against the expected `{ String: UInt32 }` binds `T = UInt32` (ADR-085).
         (Type::Map { key: pk, value: pv, .. }, Type::Map { key: ak, value: av, .. }) => {
             collect_type_subs(pk, ak, subs);
-            collect_type_subs(pv, av, subs);
+            // Self-recursive map alias: bind to the unrolled map, same as lin-ir's `collect_subs`.
+            match actual.unrolled_self_map_value() {
+                Some(unrolled) => collect_type_subs(pv, &unrolled, subs),
+                None => collect_type_subs(pv, av, subs),
+            }
         }
         // A generic-keyed map param `{ K: V }` (key a QUANTIFIED type parameter, ≥9001) applied to a
         // fixed record or an `AnyVal` value — the `std/object` `keys`/`values`/`entries` wrappers
@@ -159,7 +163,24 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
             }
         }
         (Type::Union(pts), actual) => {
-            for pt in pts { collect_type_subs(pt, actual, subs); }
+            for pt in pts {
+                match (pt, actual) {
+                    // A structured (non-bare-variable) pattern arm against a union actual
+                    // (`{ "v": T } | Null` vs `{ "v": Int8[] } | Null`) unifies with each actual
+                    // arm; arms of another shape contribute nothing. A bare `T` arm still binds
+                    // the whole actual.
+                    (Type::TypeVar(_), _) => collect_type_subs(pt, actual, subs),
+                    // Only the `X | Null` actual (an optional): unify with the single non-Null arm.
+                    (Type::Object { .. } | Type::Array(_), Type::Union(ats))
+                        if ats.len() == 2 && ats.iter().any(|a| matches!(a, Type::Null)) =>
+                    {
+                        if let Some(at) = ats.iter().find(|a| !matches!(a, Type::Null)) {
+                            collect_type_subs(pt, at, subs);
+                        }
+                    }
+                    _ => collect_type_subs(pt, actual, subs),
+                }
+            }
         }
         (Type::Function { params: pp, ret: pr, .. }, Type::Function { params: ap, ret: ar, .. }) => {
             for (p, a) in pp.iter().zip(ap.iter()) { collect_type_subs(p, a, subs); }

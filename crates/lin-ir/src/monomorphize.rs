@@ -348,6 +348,16 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
         // like the `Array`/`Iterator` element cases above.
         (Type::Map { key: pk, value: pv, .. }, Type::Map { key: ak, value: av, .. }) => {
             collect_subs(pk, ak, subs);
+            // A SELF-recursive map alias (`type Tree = { String: Tree }`) stores its value type as
+            // the cycle-breaking opaque `Named("Tree")`. Binding the value TypeVar to that opaque
+            // name leaves the specialization's `Named | Null` reads classified as a raw nullable
+            // sealed pointer (the IR has no type env to tell a map alias from a record alias).
+            // The map alias IS its own value type, so bind to the (named) map itself: the same
+            // one-level unroll the checker does for an index read.
+            if let Some(unrolled) = actual.unrolled_self_map_value() {
+                collect_subs(pv, &unrolled, subs);
+                return;
+            }
             collect_subs(pv, av, subs);
         }
         (Type::Map { value: p, .. }, Type::TypeVar(id)) if *id == u32::MAX => {
@@ -703,7 +713,8 @@ fn subst_pattern_anon(pat: &mut TypedPattern, anon_subs: &HashMap<String, Type>)
                 if let Some(tt) = f.type_test.as_mut() { subst_pattern_anon(tt, anon_subs); }
             }
         }
-        TypedPattern::Array { elements, .. } => {
+        TypedPattern::Array { elements, rest_ty, .. } => {
+            *rest_ty = subst_anon_type(rest_ty, anon_subs);
             for e in elements.iter_mut() { subst_pattern_anon(e, anon_subs); }
         }
         TypedPattern::Binding(_, ty, _) => *ty = subst_anon_type(ty, anon_subs),
@@ -1533,6 +1544,7 @@ fn pattern_slots(pat: &TypedPattern, f: &mut dyn FnMut(usize)) {
         TypedPattern::Object { fields, rest, .. } => {
             for fld in fields {
                 if let Some(s) = fld.binding_slot { f(s); }
+                if let Some(tt) = &fld.type_test { pattern_slots(tt, f); }
             }
             if let Some(s) = rest { f(*s); }
         }
@@ -1550,6 +1562,7 @@ fn pattern_slots_mut(pat: &mut TypedPattern, f: &mut dyn FnMut(&mut usize)) {
         TypedPattern::Object { fields, rest, .. } => {
             for fld in fields {
                 if let Some(s) = fld.binding_slot.as_mut() { f(s); }
+                if let Some(tt) = fld.type_test.as_mut() { pattern_slots_mut(tt, f); }
             }
             if let Some(s) = rest { f(s); }
         }
@@ -3240,7 +3253,8 @@ fn subst_pattern(pat: &mut TypedPattern, subs: &HashMap<u32, Type>) {
                 }
             }
         }
-        TypedPattern::Array { elements, .. } => {
+        TypedPattern::Array { elements, rest_ty, .. } => {
+            *rest_ty = subst_type(rest_ty, subs);
             for e in elements.iter_mut() {
                 subst_pattern(e, subs);
             }
