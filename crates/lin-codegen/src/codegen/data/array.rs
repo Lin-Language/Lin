@@ -248,6 +248,27 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(rt_push_tagged, &[arr.into(), val_ptr.into()], "");
     }
 
+    /// Push a RAW sealed-record pointer-or-null (a `NullableRecord` / `PackedStruct` temp whose static
+    /// type is `T | Null`) into a tagged LinArray* slot as `(TAG_RECORD, ptr)` / `(TAG_NULL, 0)`.
+    /// The slot takes over the caller's +1 on the struct (the IR `Retain` emitted before MakeArray);
+    /// no box shell is allocated. Reading it as a boxed `TaggedVal*` instead (the generic union path)
+    /// treats the struct header as a tag byte and stores garbage (ADR-095).
+    pub(crate) fn push_raw_nullable_record(&mut self, arr: BasicValueEnum<'ctx>, ptr: inkwell::values::PointerValue<'ctx>) {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let pi = self.builder.ptr_to_int(ptr, i64_ty, "nr_push_p2i");
+        let is_null = self.builder.int_compare(IntPredicate::EQ, pi, i64_ty.const_zero(), "nr_push_isnull");
+        let tag = self.builder.select(
+            is_null,
+            i8_ty.const_int(lin_common::tags::TAG_NULL as u64, false),
+            i8_ty.const_int(lin_common::tags::TAG_RECORD as u64, false),
+            "nr_push_tag").into_int_value();
+        let cell = self.entry_alloca(ptr_ty, "arr_cell");
+        self.builder.store(cell, ptr);
+        self.builder.call(self.rt.array_push, &[arr.into(), cell.into(), tag.into()], "arr_push");
+    }
+
     /// Push a value into a tagged LinArray* always using tagged format (never flat).
     /// Use this when the array was allocated with rt_array_alloc (tagged format).
     pub(crate) fn tagged_array_push_value(&mut self, arr: BasicValueEnum<'ctx>, val: BasicValueEnum<'ctx>, val_ty: &Type) {

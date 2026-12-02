@@ -1142,6 +1142,7 @@ impl Checker {
                 ));
             }
         };
+        let result_type = self.unroll_named_nullable_record(result_type);
         Ok(TypedExpr::Index { object: Box::new(typed_obj), key: Box::new(typed_key), result_type, span })
     }
 
@@ -1151,6 +1152,51 @@ impl Checker {
     /// indexable layer at the top) returns `None` rather than looping forever. Generic named types
     /// (params non-empty) and unknown names also return `None`. Returns the resolved body for any
     /// other (non-Named) starting type unchanged.
+    /// The fully-expanded record type behind a (possibly self-recursive) type alias `n`, e.g.
+    /// `Tree` -> `Object { v, l: Named("Tree") | Null, sealed, name: "Tree" }`. A recursive alias's
+    /// stored declaration body can be the opaque `Named(n)` cycle sentinel, so this re-runs the
+    /// resolver's cycle-safe expansion instead of reading `decl.body`. `None` for generics / unknowns.
+    pub(crate) fn expand_alias_record(&self, n: &str) -> Option<Type> {
+        let decl = self.env.lookup_type(n)?;
+        if !decl.params.is_empty() {
+            return None;
+        }
+        let mut visiting = std::collections::HashSet::new();
+        crate::resolve::expand_named_body(&Type::Named(n.to_string()), &self.env, &mut visiting).ok()
+    }
+
+    /// ADR-095: a recursive record's self-reference field (`type Tree = { "l": Tree | Null }`)
+    /// is stored as the cycle-breaking `Union([Named("Tree"), Null])`. Reading it out gives a
+    /// value whose static type hides the record's fields, so every downstream gate that dispatches
+    /// on the fields (`nullable_sealed_record`, the NullableRecord field-read fast path, repr
+    /// seeding, equality/boxing) treated it differently from the non-recursive `Trip | Null`.
+    /// Unroll ONE level at the read: `Named("Tree") | Null` becomes `Union([<Tree body>, Null])`
+    /// (the body's own recursive field stays `Named`, so the unrolling is finite and happens
+    /// again at the next read).
+    pub(crate) fn unroll_named_nullable_record(&self, ty: Type) -> Type {
+        let Type::Union(members) = &ty else { return ty };
+        if members.len() != 2 || !members.iter().any(|m| matches!(m, Type::Null)) {
+            return ty;
+        }
+        let Some(Type::Named(n)) = members.iter().find(|m| !matches!(m, Type::Null)) else { return ty };
+        // Fully expand the alias (cycle-safe: the body's own self-references stay `Named`).
+        let Some(body) = self.expand_alias_record(n) else { return ty };
+        if matches!(body, Type::Object { sealed: true, .. }) && Type::sealed_fields(&body).is_some() {
+            return Type::Union(
+                members.iter().map(|m| if matches!(m, Type::Null) { Type::Null } else { body.clone() }).collect(),
+            );
+        }
+        // The alias is a UNION (a boxed sum / discriminated union, e.g. `type E = A | B` read as
+        // `E | Null`): spell it out as a plain boxed union so no consumer mistakes the
+        // `Named | Null` shape for a raw nullable sealed pointer (ADR-095).
+        if let Type::Union(vs) = &body {
+            let mut out: Vec<Type> = vs.clone();
+            out.push(Type::Null);
+            return Type::flatten_union(out);
+        }
+        ty
+    }
+
     fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
         let mut current = ty.clone();
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1388,6 +1434,7 @@ impl Checker {
                 ));
             }
         };
+        let result_type = self.unroll_named_nullable_record(result_type);
         Ok(TypedExpr::Index { object: Box::new(typed_obj), key: Box::new(typed_key), result_type, span })
     }
 
@@ -2620,6 +2667,25 @@ impl Checker {
                         return self.check_object_against(fields, &map_variants[0], span);
                     }
                     return Ok(None);
+                }
+                // `R | Null` where `R` is a SEALED record (a NullableRecord target, ADR-095): the
+                // literal can only be that record, so direct it against `R` itself. Building it
+                // through the generic structural path below produced an UNSEALED literal whose
+                // nested record fields (a recursive `Tree | Null` child) were coerced to an
+                // unsealed shape and read back empty (`"l": {}`).
+                {
+                    let non_null: Vec<&Type> = variants.iter().filter(|v| !matches!(v, Type::Null)).collect();
+                    if non_null.len() == 1 && variants.len() == 2 {
+                        let resolved = match non_null[0] {
+                            Type::Named(n) => self.expand_alias_record(n),
+                            other => Some(other.clone()),
+                        };
+                        if let Some(r @ Type::Object { sealed: true, .. }) = resolved {
+                            if Type::sealed_fields(&r).is_some() {
+                                return self.check_object_against(fields, &r, span);
+                            }
+                        }
+                    }
                 }
                 // Discriminant selection: find the variant whose literal-typed field matches a
                 // matching literal field in the object. Only consider variants that have a
