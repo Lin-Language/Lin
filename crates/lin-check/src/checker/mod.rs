@@ -44,6 +44,9 @@ pub struct Checker {
     /// failure, so a half-typed file still yields the types of what did check). The span pair
     /// identifies the AST node; the LSP uses it to type a dot-completion receiver.
     pub expr_types: Vec<(Span, Span, String)>,
+    /// The zonked `Type` behind each `expr_types` entry (same order). LSP only: lets it ask the
+    /// compat check (`compat::is_compatible_env`) about a receiver instead of comparing rendered names.
+    pub expr_types_raw: Vec<(Span, Span, Type)>,
     /// Pre-resolved import types: (module_path, export_name) -> Type.
     /// When set, used instead of fresh TypeVars for import bindings.
     pub import_types: std::collections::HashMap<(String, String), Type>,
@@ -207,6 +210,7 @@ impl Checker {
             record_expr_types: false,
             expr_type_records: Vec::new(),
             expr_types: Vec::new(),
+            expr_types_raw: Vec::new(),
             import_types: std::collections::HashMap::new(),
             import_overloads: std::collections::HashMap::new(),
             stdlib_export_index: std::collections::HashMap::new(),
@@ -349,8 +353,9 @@ impl Checker {
         // a type var solved after the expression was inferred renders concretely. Done before the
         // error check: a file with errors still reports the types of what did check.
         for (span, full_span, ty) in std::mem::take(&mut self.expr_type_records) {
-            let rendered = crate::zonk::zonk_type(&ty, &self.solved_type_vars).to_string();
-            self.expr_types.push((span, full_span, rendered));
+            let zonked = crate::zonk::zonk_type(&ty, &self.solved_type_vars);
+            self.expr_types.push((span, full_span, zonked.to_string()));
+            self.expr_types_raw.push((span, full_span, zonked));
         }
 
         if self.diagnostics.iter().any(|d| d.severity == lin_common::Severity::Error) {
@@ -593,6 +598,11 @@ impl Checker {
         for ty in &types {
             Self::collect_typevar_ids(ty, &mut self.protected_type_vars);
         }
+    }
+
+    /// The type environment (named `type` decls), for compat queries against recorded types.
+    pub fn type_env(&self) -> &TypeEnv {
+        &self.env
     }
 
     pub(crate) fn define_intrinsic(&mut self, name: &str, ty: Type) {
