@@ -1027,6 +1027,7 @@ name = "lin-compile"
 version = "1.2.1"
 dependencies = [
  "bincode",
+ "cc",
  "inkwell",
  "lin-check",
  "lin-codegen",

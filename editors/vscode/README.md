@@ -84,7 +84,7 @@ When stopped at a breakpoint, the **Variables** and **Watch** panels show *logic
 
 ## Requirements
 
-A C linker (`cc`) must be on your `$PATH` to link compiled programs — on macOS this comes with the Xcode Command Line Tools; on Linux install `gcc` or `clang`. No LLVM installation is required; it is bundled inside `lin`.
+No LLVM installation is required; it is bundled inside `lin`. On Linux no C compiler is needed either — the extension ships a self-contained link toolchain and builds fully static programs (a system `gcc`/`clang` is only needed for programs using `import foreign` libraries). On macOS a C linker (`cc`) must be on your `$PATH`; it comes with the Xcode Command Line Tools.
 
 For debugging, the **CodeLLDB** extension (`vadimcn.vscode-lldb`) is required. It is not installed automatically — the extension prompts you to install it the first time you start a debug session (press F5) if it isn't already present.
 
