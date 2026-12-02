@@ -300,7 +300,23 @@ impl Checker {
                         let te = self.infer_expr(e)?;
                         let spread_ty = te.ty();
                         match &spread_ty {
-                            Type::Array(_) => {}
+                            Type::Array(spread_elem) => {
+                                // The spread's elements are copied without conversion, so they must
+                                // already be the expected element type: a different-but-compatible
+                                // numeric width would be reinterpreted, an incompatible type is wrong.
+                                let differing_numeric = spread_elem.is_numeric()
+                                    && expected_elem.is_numeric()
+                                    && spread_elem != expected_elem;
+                                if differing_numeric || !self.types_compatible(spread_elem, expected_elem) {
+                                    return Err(Diagnostic::error(
+                                        e.span(),
+                                        format!(
+                                            "spread of `{}` cannot be used in an array literal of `{}` elements (spread elements are copied without conversion)",
+                                            spread_ty, expected_elem
+                                        ),
+                                    ));
+                                }
+                            }
                             _ => return Err(Diagnostic::error(
                                 e.span(),
                                 format!("spread element must be an array, but got `{}`", spread_ty),
@@ -441,6 +457,7 @@ impl Checker {
                 if vs.iter().any(|v| matches!(v, Type::Null))
                     && vs.iter().any(|v| matches!(v, Type::Map { .. })));
             if expected_pushes_into_branches(expected)
+                && array_branches_pushable(expected, expr)
                 && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target)
             {
                 let in_tail = self.in_tail_position;
@@ -507,7 +524,7 @@ impl Checker {
         // arm declared `: R` was inferred independently, unioned into `Json | {concrete}`, and
         // that union rejected against `R`). Each arm is now checked against `R` directly.
         if let Expr::Match { scrutinee, arms, span, .. } = expr {
-            if expected_pushes_into_branches(expected) {
+            if expected_pushes_into_branches(expected) && array_branches_pushable(expected, expr) {
                 return self.check_match(scrutinee, arms, expected, *span);
             }
         }
@@ -1202,6 +1219,14 @@ impl Checker {
             let mut out: Vec<Type> = vs.clone();
             out.push(Type::Null);
             return Type::flatten_union(out);
+        }
+        // Any other concrete, non-record body (a recursive MAP alias `type Tree = { String: Tree }`,
+        // an array alias, ...): spell it out too. Left as `Named | Null`, `is_named_nullable_union`
+        // misclassifies it as a raw nullable sealed pointer and the read is boxed as a record.
+        if !matches!(body, Type::Named(_) | Type::Object { .. }) {
+            return Type::Union(
+                members.iter().map(|m| if matches!(m, Type::Null) { Type::Null } else { body.clone() }).collect(),
+            );
         }
         ty
     }
@@ -2581,6 +2606,11 @@ impl Checker {
                         _ => None,
                     })
                     .collect();
+                // A non-string-literal key (mixed-key literal) is not directed: fall back to the
+                // undirected path rather than raising the record-key error from the directed one.
+                if fields.iter().any(|f| matches!(f, ObjectField::Pair(k, _) if !matches!(k, Expr::StringLit(..)))) {
+                    return Ok(None);
+                }
                 let omits_required = expected_fields.iter().any(|(k, ft)| {
                     !present.contains(k.as_str())
                         && !crate::compat::is_compatible(&Type::Null, ft)
@@ -3249,11 +3279,41 @@ impl Checker {
 /// bidirectional checking: a structured object, a named (alias) type, a union, or anything that
 /// mentions a `StrLit` singleton (ADR-034). Plain scalars / arrays / iterators / `Json` keep the
 /// old inference-then-unify path (pushing into them buys nothing and risks behaviour changes).
+/// An `Array` pushes when its element type would (sized scalar, record, map, nested array...), so
+/// array literals adopt the element type; `if`/`match` additionally require literal-only branch
+/// tails for an array target (`array_branches_pushable`).
 pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
     match ty {
-        Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) => true,
+        Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) | Type::Map { .. } => true,
+        // An array pushes only when its element type would (sized scalar, record, map, nested
+        // array, ...), so literals in it adopt the element type; `Int32[]` / `Json[]` keep the
+        // old infer-then-check path (no behaviour change without a non-default expected element).
+        Type::Array(elem) => expected_pushes_into_branches(elem),
         _ => expected_pushes_scalar_width(ty) || type_mentions_strlit(ty),
     }
+}
+
+/// For an expected `Array` type, pushing it into `if`/`match` branches is only sound when every
+/// branch tail is an array LITERAL (which adopts the element type). A branch that is an existing
+/// array value keeps its own width (`Int32[]`), and merging it with a literal branch pushed to
+/// `Int64[]` would form a union of array widths; those keep the infer-then-unify path, whose
+/// result is converted at the binding/return boundary exactly like a plain `val v: Int64[] = xs`.
+/// Non-array expected types are unaffected.
+fn array_branches_pushable(expected: &Type, expr: &lin_parse::ast::Expr) -> bool {
+    use lin_parse::ast::Expr;
+    if !matches!(expected, Type::Array(_)) {
+        return true;
+    }
+    fn lit_tail(e: &Expr) -> bool {
+        match e {
+            Expr::Array(..) => true,
+            Expr::If { then_branch, else_branch, .. } => lit_tail(then_branch) && lit_tail(else_branch),
+            Expr::Match { arms, .. } => arms.iter().all(|a| lit_tail(&a.body)),
+            Expr::Block(_, tail, _, _) => lit_tail(tail),
+            _ => false,
+        }
+    }
+    lit_tail(expr)
 }
 
 /// Return the final (tail) expression of a `Block`, or `None` if the expression is not a block.
@@ -3340,6 +3400,9 @@ pub(crate) fn type_is_streamish(ty: &Type) -> bool {
 pub(crate) fn expected_field_needs_directing(ty: &Type) -> bool {
     match ty {
         Type::StrLit(_) | Type::Map { .. } => true,
+        // A non-default sized scalar field: direct the literal so a suffixless numeric literal
+        // adopts the field width (`{ "k": -1 }` against `{ "k": Int8 }`).
+        t if expected_pushes_scalar_width(t) => true,
         Type::Object { sealed: true, .. } => true,
         Type::Object { fields, sealed: false, .. } => fields.values().any(expected_field_needs_directing),
         Type::Array(elem) | Type::Iterator(elem) | Type::Shared(elem) | Type::Stream(elem) => {
@@ -3587,9 +3650,10 @@ impl Checker {
                 return Err(Diagnostic::error(
                     *s,
                     format!(
-                        "this spread's values have type `{t}`, but the map's value type is `{value_ty}` — \
-                         spread values are copied without conversion, so they must already be `{value_ty}` \
-                         (convert the other values, or the source, to one type)"
+                        "this spread's values have type `{t}`, but this literal's map value type is `{value_ty}` \
+                         (inferred from its entries) — spread values are copied without conversion, so they \
+                         must already be `{value_ty}`. Give the literal a map type so its entries are checked \
+                         against it, e.g. `val x: {{ {key_ty}: {t} }} = …`"
                     ),
                 ));
             }

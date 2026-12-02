@@ -167,6 +167,24 @@ pub fn lower_module_with_imports(
                 ctx.global_val_slots.insert(*slot, ty.clone());
                 ctx.global_var_slots.insert(*slot);
             }
+            // Destructured bindings (and `...rest`) are immutable top-level vals too: publish
+            // them as globals so closures/functions can read them (issue #94).
+            TypedStmt::Destructure { fields, rest, .. } => {
+                for (_, slot, ty) in fields {
+                    ctx.global_val_slots.insert(*slot, ty.clone());
+                }
+                if let Some(rs) = rest {
+                    ctx.global_val_slots.insert(*rs, Type::TypeVar(u32::MAX));
+                }
+            }
+            TypedStmt::ArrayDestructure { elements, rest, .. } => {
+                for (_, slot, ty) in elements {
+                    ctx.global_val_slots.insert(*slot, ty.clone());
+                }
+                if let Some((rs, rty)) = rest {
+                    ctx.global_val_slots.insert(*rs, rty.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -450,7 +468,28 @@ pub fn lower_import_module_with_imports(
             ctx.global_var_slots.insert(*slot);
             import_var_slots.push(*slot);
         }
+        // Top-level destructurings are initialised by the same once-guarded init function:
+        // their bindings become (lazily-initialised) module globals read by exported
+        // functions/closures (issue #94). They are not exported and are never reassigned.
+        let bound: Vec<(usize, Type)> = match stmt {
+            TypedStmt::Destructure { fields, rest, .. } => fields
+                .iter()
+                .map(|(_, sl, t)| (*sl, t.clone()))
+                .chain(rest.iter().map(|sl| (*sl, Type::TypeVar(u32::MAX))))
+                .collect(),
+            TypedStmt::ArrayDestructure { elements, rest, .. } => elements
+                .iter()
+                .map(|(_, sl, t)| (*sl, t.clone()))
+                .chain(rest.iter().map(|(sl, t)| (*sl, t.clone())))
+                .collect(),
+            _ => continue,
+        };
+        for (sl, t) in bound {
+            ctx.global_val_slots.insert(sl, t);
+            import_var_slots.push(sl);
+        }
     }
+    ctx.lazy_global_init = true;
 
     // Resolve this module's OWN imports/foreign bindings into the slot maps so function
     // bodies can call them. We run the relevant arms of `lower_stmt` against a throwaway
@@ -511,7 +550,10 @@ pub fn lower_import_module_with_imports(
         ib.emit(Instruction::GlobalValSet { slot: VAR_INIT_FLAG_SLOT, value: t, ty: Type::Bool, immutable: false });
         ib.push_scope();
         for stmt in &module.statements {
-            if matches!(stmt, TypedStmt::Var { .. }) {
+            if matches!(
+                stmt,
+                TypedStmt::Var { .. } | TypedStmt::Destructure { .. } | TypedStmt::ArrayDestructure { .. }
+            ) {
                 lower_stmt(stmt, &mut ib, &mut ctx);
             }
         }
@@ -726,6 +768,9 @@ pub(crate) struct LowerCtx {
     /// exported entry point reads them. Cleared (taken) after one prologue is emitted so
     /// nested closures within the body do not re-run init.
     import_var_init_prologue: Option<String>,
+    /// Imported module: top-level globals are initialised lazily by the once-guarded init
+    /// function, so reads must not be folded as link-time constants.
+    lazy_global_init: bool,
     /// Slots of CROSS-MODULE generic monomorphization specs (e.g. `push$Obj_type_String` cloned
     /// from `std/array`). Populated from `module.spec_origins`. Used by D3b: when calling a
     /// cross-module spec with a wider unsealed object arg than the param type, project-copy the
@@ -786,6 +831,7 @@ impl LowerCtx {
             safe_callback_depth: 0,
             packed_elem_slots: HashMap::new(),
             import_var_init_prologue: None,
+            lazy_global_init: false,
             spec_origin_slots: std::collections::HashSet::new(),
         }
     }
