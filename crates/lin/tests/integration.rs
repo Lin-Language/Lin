@@ -16600,6 +16600,32 @@ print(readFile("x"))
     );
 }
 
+// ADR-046 amendment (#58): a `std/iter` combinator is lowered inline (never a swappable `Named`
+// call), so `replace reduce` used to be silently ignored; it is now a compile error.
+#[test]
+fn test_replace_std_iter_combinator_rejected() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let path = ws.join(format!("target/lin_replace_iter_{}.test.lin", id));
+    fs::write(
+        &path,
+        "import { reduce } from \"std/iter\"\nreplace reduce = <T, U>(arr: T[], init: U, f: (U, T, Int32) => U): U => init\n",
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .args(["check", path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&path);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!out.status.success() && combined.contains("`std/iter` combinator"), "got:\n{}", combined);
+}
+
 // -----------------------------------------------------------------------------
 // `lin check` resolves imports (regression: it previously type-checked the bare
 // parsed module without loading imports, so any error that depended on an

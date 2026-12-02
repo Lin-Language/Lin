@@ -540,6 +540,20 @@ impl Checker {
                     }
                 }
 
+                // `std/iter` exports are receiver-dispatched (eager array vs lazy stream, ADR-051) and
+                // lowered inline by the compiler (fusion, devirtualisation, stream redirect) keyed on
+                // the symbol, so a call never reaches a swapped `Named` definition. A `replace` there
+                // would be silently ignored (#58), so reject it like an intrinsic.
+                if module_path == "std/iter" {
+                    return Err(Diagnostic::error(
+                        *span,
+                        format!(
+                            "`replace {}` targets a `std/iter` combinator, which the compiler lowers inline and cannot be mocked. Mock the function that calls it, or pass a stub callback instead (ADR-046).",
+                            name
+                        ),
+                    ));
+                }
+
                 // The export's declared type (the contract the mock must satisfy).
                 let expected = self
                     .import_types

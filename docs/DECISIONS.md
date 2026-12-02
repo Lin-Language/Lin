@@ -1056,6 +1056,18 @@ ignored for a typed-map argument). A mock for a generic export should be written
 the export's declared signature); it is not specialised. Non-test builds have no `replace`, the
 force-boxed set is empty, and output is unchanged.
 
+**Amendment (#58): cross-module scope.** `replace` is global to the test build (Option A above
+stands): every lowered module that imports the replaced export sees the mock, not just the test file
+and its same-module siblings. The generic force-boxed marking is derived per lowered module from the
+program-wide `replaced_by_path` map (`monomorphize_import_with_imports` receives it for each import),
+so e.g. `replace keys` reaches `std/encoding.buildQuery`; covered by
+`examples/replace-generic/cross-module.test.lin`. Non-generic replaces already routed every module
+through the canonical symbol. The one exception is `std/iter`: its exports are receiver-dispatched and
+lowered inline by the compiler (fusion/devirtualisation/stream redirect keyed on the symbol), so a
+`replace` of any `std/iter` export (`reduce`, `map`, `for`, ...) never reached ANY caller, including
+the test file. It is now rejected at check time, like an intrinsic, rather than silently ignored.
+Non-test builds are unaffected (no `replace`, empty sets).
+
 **Consequences.** Mocking is a compile-time, abs-path-keyed, type-checked symbol override scoped to a
 single test program — no runtime cost, no cross-test leakage, works for user modules and stdlib
 wrappers alike. Lifecycle leans on Lin's functional/DI grain rather than new syntax. Implementation
