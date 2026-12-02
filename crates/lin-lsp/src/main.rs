@@ -30,6 +30,9 @@ struct Backend {
     /// Whether to emit inferred-type inlay hints on unannotated function/lambda parameters. Mirrors
     /// `lin.inlayHints.parameterTypes`; defaults true. Captured/refreshed alongside the above.
     inlay_parameter_types: AtomicBool,
+    /// Whether the client advertised `workspace.inlayHint.refreshSupport`. When true, a change to
+    /// either toggle above sends `workspace/inlayHint/refresh` so visible hints update immediately.
+    inlay_refresh_support: AtomicBool,
     /// Newest `update` ticket seen per document — the staleness guard for concurrent edits.
     ///
     /// tower-lsp processes up to four messages CONCURRENTLY (`DEFAULT_MAX_CONCURRENCY`), so two
@@ -87,6 +90,14 @@ impl LanguageServer for Backend {
         let (var_hints, param_hints) = parse_inlay_hint_options(params.initialization_options.as_ref());
         self.inlay_variable_types.store(var_hints, Ordering::Relaxed);
         self.inlay_parameter_types.store(param_hints, Ordering::Relaxed);
+        let inlay_refresh = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|w| w.inlay_hint.as_ref())
+            .and_then(|ih| ih.refresh_support)
+            .unwrap_or(false);
+        self.inlay_refresh_support.store(inlay_refresh, Ordering::Relaxed);
 
         // Build the cross-file index: seed stdlib, then enumerate + index every
         // `*.lin` file under the workspace root. Files are re-indexed on edit, and
@@ -201,11 +212,23 @@ impl LanguageServer for Backend {
     /// Live-update the inlay-hint toggles when the user changes `lin.inlayHints.*`. The VSCode
     /// client pushes the whole `lin` settings tree here (via `synchronize.configurationSection`),
     /// so we re-parse the same `inlayHints.{variableTypes,parameterTypes}` shape used at startup.
-    /// VSCode re-requests inlay hints on a configuration change, so no explicit refresh is needed.
+    /// VS Code only re-requests inlay hints by itself when `editor.inlayHints.*` changes, not on a
+    /// `lin.*` change, so when either toggle actually flips we send `workspace/inlayHint/refresh`
+    /// (if the client supports it) to redraw the visible hints immediately.
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
         let (var_hints, param_hints) = parse_inlay_hint_settings(&params.settings);
-        self.inlay_variable_types.store(var_hints, Ordering::Relaxed);
-        self.inlay_parameter_types.store(param_hints, Ordering::Relaxed);
+        let old_var = self.inlay_variable_types.swap(var_hints, Ordering::Relaxed);
+        let old_param = self.inlay_parameter_types.swap(param_hints, Ordering::Relaxed);
+        if (old_var != var_hints || old_param != param_hints)
+            && self.inlay_refresh_support.load(Ordering::Relaxed)
+        {
+            // Best-effort and off the notification path (it's a server->client request awaiting a
+            // response): a failed refresh just means hints update on the next edit/scroll.
+            let client = self.client.clone();
+            tokio::spawn(async move {
+                let _ = client.inlay_hint_refresh().await;
+            });
+        }
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -977,14 +1000,15 @@ impl LanguageServer for Backend {
 
         // Only emit hints whose anchor falls inside the requested range — clients re-request as the
         // viewport scrolls, so honouring the range keeps the response small.
-        let range = params.range;
         let var_hints = self.inlay_variable_types.load(Ordering::Relaxed);
         let param_hints = self.inlay_parameter_types.load(Ordering::Relaxed);
-        let hints: Vec<InlayHint> = inlay_hints(&source, &analysis, var_hints, param_hints)
-            .into_iter()
-            .filter(|h| position_in_range(h.position, range))
-            .collect();
-        Ok(Some(hints))
+        Ok(Some(inlay_hints_in_range(
+            &source,
+            &analysis,
+            var_hints,
+            param_hints,
+            Some(params.range),
+        )))
     }
 
     async fn semantic_tokens_full(
@@ -6502,20 +6526,34 @@ fn parse_inlay_hints_object(inlay: Option<&serde_json::Value>) -> (bool, bool) {
 /// `val`/`var` bindings; `parameter_types` gates the inferred-type hints on unannotated
 /// function/lambda parameters. With both `false` the result is empty. The two hint kinds anchor at
 /// disjoint spans (binder identifier vs. param identifier), so they never collide.
+#[cfg(test)]
 fn inlay_hints(
     source: &str,
     analysis: &Analysis,
     variable_types: bool,
     parameter_types: bool,
 ) -> Vec<InlayHint> {
+    inlay_hints_in_range(source, analysis, variable_types, parameter_types, None)
+}
+
+/// As `inlay_hints`, keeping only hints anchored inside `range` (when given). The range filter
+/// runs before any per-hint allocation (label, `data` tag), so a viewport request over a large
+/// document only pays for the hints it returns.
+fn inlay_hints_in_range(
+    source: &str,
+    analysis: &Analysis,
+    variable_types: bool,
+    parameter_types: bool,
+    range: Option<Range>,
+) -> Vec<InlayHint> {
     let Some(typed) = analysis.typed.as_ref() else {
         return Vec::new();
     };
 
-    // Each anchor is `(identifier_name_span, inferred_type_string)`; we emit a `: <Type>` hint at
-    // the end of the identifier. Variable and parameter anchors are gathered into one list and
-    // rendered uniformly below.
-    let mut anchors: Vec<(lin_common::Span, String)> = Vec::new();
+    // Each anchor is `(identifier_name_span, inferred_type_string, hint_kind)`; we emit a
+    // `: <Type>` hint at the end of the identifier, tagged with the toggle that governs it.
+    let mut anchors: Vec<(lin_common::Span, String, &'static str)> = Vec::new();
+    let mut scratch: Vec<(lin_common::Span, String)> = Vec::new();
 
     if variable_types {
         // Map every `val`/`var` binding's STATEMENT span to its inferred type. The AST and typed
@@ -6523,22 +6561,27 @@ fn inlay_hints(
         let mut ty_by_stmt: HashMap<(u32, u32), String> = HashMap::new();
         collect_binding_types(&typed.statements, &mut ty_by_stmt);
         // Walk the AST for unannotated `val`/`var` bindings and pair each with the inferred type.
-        collect_unannotated_bindings(&analysis.module.statements, &ty_by_stmt, &mut anchors);
+        collect_unannotated_bindings(&analysis.module.statements, &ty_by_stmt, &mut scratch);
+        anchors.extend(scratch.drain(..).map(|(sp, ty)| (sp, ty, INLAY_KIND_VARIABLE)));
     }
 
     if parameter_types {
         // Walk the AST for unannotated function/lambda params and resolve each param's inferred
         // type from its def-site `span_type_map` entry (recorded by the checker at the name span).
-        collect_unannotated_params(&analysis.module.statements, &analysis.span_type_map, &mut anchors);
+        collect_unannotated_params(&analysis.module.statements, &analysis.span_type_map, &mut scratch);
+        anchors.extend(scratch.drain(..).map(|(sp, ty)| (sp, ty, INLAY_KIND_PARAMETER)));
     }
 
     let mut hints = Vec::new();
-    for (name_span, ty_str) in anchors {
+    for (name_span, ty_str, hint_kind) in anchors {
+        let position = offset_to_position(source, name_span.end as usize);
+        if range.is_some_and(|r| !position_in_range(position, r)) {
+            continue;
+        }
         // Render raw solver type-var ids into readable generic names (`?T9004` → `T`, the `Json`
         // marker → `Json`) so an inferred generic/Json binding shows a clean hint instead of being
         // suppressed. `clean_type_string` is a no-op on already-concrete types.
         let ty_str = clean_type_string(&ty_str);
-        let position = offset_to_position(source, name_span.end as usize);
         hints.push(InlayHint {
             position,
             label: InlayHintLabel::String(format!(": {}", ty_str)),
@@ -6547,11 +6590,20 @@ fn inlay_hints(
             tooltip: None,
             padding_left: Some(false),
             padding_right: Some(false),
-            data: None,
+            // Which toggle governs this hint (`lin.inlayHints.variableTypes` vs `parameterTypes`).
+            // The VS Code client reads it to build a trusted hover tooltip whose first "Hide ..."
+            // link matches the hint. Plain data with no command URIs, so other clients ignore it.
+            // (We don't advertise `inlayHint/resolve`, so `data` is never round-tripped.)
+            data: Some(serde_json::json!({ "linHintKind": hint_kind })),
         });
     }
     hints
 }
+
+/// `InlayHint.data.linHintKind` for a hint on an unannotated `val`/`var` binding.
+const INLAY_KIND_VARIABLE: &str = "variable";
+/// `InlayHint.data.linHintKind` for a hint on an unannotated function/lambda parameter.
+const INLAY_KIND_PARAMETER: &str = "parameter";
 
 /// Resolve an identifier's inferred type from its def-site `span_type_map` entry. The checker
 /// records a `(span, type, Some(def_span))` self-entry whose `span == def_span == name_span` for
@@ -7797,6 +7849,7 @@ async fn main() {
         snippet_support: AtomicBool::new(false),
         inlay_variable_types: AtomicBool::new(true),
         inlay_parameter_types: AtomicBool::new(true),
+        inlay_refresh_support: AtomicBool::new(false),
     });
     Server::new(stdin, stdout, socket).serve(service).await;
 }
@@ -9184,6 +9237,47 @@ export val thingCount = 7
         // Both off -> empty.
         let none = inlay_hints(src, &analysis, false, false);
         assert!(none.is_empty(), "both off should yield no hints, got {:?}", hint_labels(&none));
+    }
+
+    /// Each hint carries `data.linHintKind` ("variable" / "parameter") so the VS Code client can
+    /// lead its hover tooltip with the matching "Hide ..." link. The server itself emits no tooltip
+    /// (and so never any `command:` URI), and the label stays the bare `: <Type>`.
+    #[test]
+    fn inlay_hints_tag_kind_in_data() {
+        let src = "val f = (n) =>\n  val y = n\n  y\n";
+        let analysis = analyse(src, None);
+        let param_pos = offset_to_position(src, src.find("(n)").unwrap() + 2);
+        let var_pos = offset_to_position(src, src.find("val y").unwrap() + "val y".len());
+
+        let hints = inlay_hints(src, &analysis, true, true);
+        let kind_at = |pos: Position| {
+            hints
+                .iter()
+                .find(|h| h.position == pos)
+                .and_then(|h| h.data.as_ref())
+                .and_then(|d| d.get("linHintKind"))
+                .and_then(|k| k.as_str())
+                .map(str::to_string)
+        };
+        assert_eq!(kind_at(param_pos).as_deref(), Some("parameter"), "{:?}", hints);
+        assert_eq!(kind_at(var_pos).as_deref(), Some("variable"), "{:?}", hints);
+
+        // The range filter (applied before tagging) keeps only hints inside the viewport.
+        let line0 = Range {
+            start: Position { line: 0, character: 0 },
+            end: Position { line: 0, character: 100 },
+        };
+        let ranged = inlay_hints_in_range(src, &analysis, true, true, Some(line0));
+        assert!(ranged.iter().any(|h| h.position == param_pos), "{:?}", ranged);
+        assert!(ranged.iter().all(|h| h.position.line == 0), "{:?}", ranged);
+        for h in &hints {
+            assert!(h.tooltip.is_none(), "server must not emit a tooltip: {:?}", h);
+            assert!(
+                matches!(&h.label, InlayHintLabel::String(s) if s.starts_with(": ")),
+                "label must stay `: <Type>`: {:?}",
+                h.label
+            );
+        }
     }
 
     /// FEATURE 2: parsing the granular toggles from `initializationOptions` JSON. Absent/malformed
