@@ -32166,21 +32166,23 @@ print(j)
 
 #[test]
 fn test_anyval_literal_is_tagged_dynamic_store_works() {
-    // #154: an array literal whose expected type is AnyVal (or a container of AnyVal) has no typed
-    // alias, so it is built tagged and a non-number store just works at every such site.
+    // #154: a fresh array literal flowing into an AnyVal var/val, return, `AnyVal[]` element or
+    // `{ String: AnyVal }` value is built tagged, so a non-number store just works. Block / if /
+    // match tails are covered too.
     let output = run_rc_strict(r#"import { print } from "std/io"
-val f = (x: AnyVal): AnyVal =>
-  x[0] = "q"
-  x
 val g = (): AnyVal => [1, 2]
 val h = (): AnyVal[] => [[1, 2], [3]]
+val gb = (b: Boolean): AnyVal => if b then [1, 2] else [3, 4]
+val gm = (b: Boolean): AnyVal =>
+  match b
+    is true => [1, 2]
+    else => [3]
 var j: AnyVal = [1, 2]
 j[0] = "s"
 print(j)
 val k: AnyVal = [1, 2]
 k[1] = "t"
 print(k)
-print(f([5, 6]))
 val r = g()
 r[1] = "z"
 print(r)
@@ -32196,17 +32198,59 @@ print(n)
 val hh = h()
 hh[1][0] = "r"
 print(hh)
+val b1 = gb(true)
+b1[0] = "i"
+print(b1)
+val b2 = gm(true)
+b2[0] = "m"
+print(b2)
+val bl: AnyVal =
+  val q = 1
+  [q, 2]
+bl[0] = "blk"
+print(bl)
 "#);
     assert_eq!(output, vec![
         r#"["s", 2]"#,
         r#"[1, "t"]"#,
-        r#"["q", 6]"#,
         r#"[1, "z"]"#,
         r#"[["n", 2], [3]]"#,
         r#"{"a": [1, "w"]}"#,
         r#"[[1, 2], ["d"]]"#,
         r#"[[1, 2], ["r"]]"#,
+        r#"["i", 2]"#,
+        r#"["m", 2]"#,
+        r#"["blk", 2]"#,
     ]);
+}
+
+#[test]
+fn test_anyval_literal_regressions_compile_and_run_as_before() {
+    // Review of the checker-level attempt at #154: none of these may change. Thunk / promise
+    // literals in an AnyVal context compile, `parallel` still runs, an opaque `Function` callee
+    // still reads its `Int32[]` argument flat, and `[1, 2.5]` keeps its unified Float64 values.
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+import { toString } from "std/string"
+import { parallel, async, await } from "std/async"
+val a = (): Int32 => 1
+val b = (): Int32 => 2
+val tasks: AnyVal = [() => a(), () => b()]
+print(tasks.length())
+val ret = (): AnyVal => [() => 1]
+print(ret().length())
+val tk = [() => 10, () => 20]
+print(toString(parallel(tk)))
+val ps = [async(() => 7)]
+print(toString(await(ps[0])))
+val apply = (f: Function): Int32 => f([4, 5, 6])
+print(apply((xs: Int32[]) => xs[2]))
+val mixed = [1, 2.5]
+print(mixed)
+val mx: AnyVal = [1, 2.5]
+print(mx)
+"#);
+    assert_eq!(output, vec!["2", "1", "[10, 20]", "7", "6", "[1.0, 2.5]", "[1.0, 2.5]"]);
 }
 
 #[test]

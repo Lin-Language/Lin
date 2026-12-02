@@ -651,15 +651,8 @@ impl Checker {
                 let is_opaque = all_params_json && ret_is_typevar_max;
                 if is_opaque {
                     let mut typed_args = Vec::new();
-                    for (i, arg) in args.iter().enumerate() {
-                        // An array literal passed for an `AnyVal` param is built tagged (#154).
-                        // (Opaque `Function` accepts more args than params: index, don't zip.)
-                        let param_ty = params.get(i);
-                        if let (Expr::Array(..), Some(param_ty)) = (arg, param_ty.filter(|p| p.is_any_val())) {
-                            typed_args.push(self.check_anyval_literal_or_infer(arg, param_ty)?);
-                        } else {
-                            typed_args.push(self.infer_expr(arg)?);
-                        }
+                    for arg in args {
+                        typed_args.push(self.infer_expr(arg)?);
                     }
                     self.in_tail_position = prev_tail;
                     let result_type = self.env.fresh_type_var();
@@ -720,11 +713,9 @@ impl Checker {
                         // plain inference — there is no concrete expected type to check
                         // against, and `collect_and_save_subs` below still needs the
                         // bottom-up arg type to drive substitution.
-                        // `AnyVal` (and containers of it) is not a generic hole: a literal against it is
-                        // built tagged so dynamic non-number stores work (#154).
                         let array_lit_against_concrete_array = matches!(arg, Expr::Array(..))
-                            && (matches!(param_ty, Type::Array(_) | Type::FixedArray(_)) || param_ty.is_any_val())
-                            && !super::expr::type_mentions_generic_tv(param_ty);
+                            && matches!(param_ty, Type::Array(_) | Type::FixedArray(_))
+                            && !param_ty.contains_type_var();
                         // Same hazard for an object literal against a typed index-signature
                         // map `{ String: T }` (`Type::Map`): an empty `{}` infers bottom-up to
                         // an empty `Object` (no fields to fix a value type), which then fails to
@@ -747,7 +738,7 @@ impl Checker {
                         // substitution reasons as arrays/maps.
                         let object_lit_against_concrete_record = matches!(arg, Expr::Object(..))
                             && matches!(param_ty, Type::Map { .. } | Type::Object { .. })
-                            && !super::expr::type_mentions_generic_tv(param_ty);
+                            && !param_ty.contains_type_var();
                         // Array-of-TUPLE param (`[String, T][]`, i.e. `Array(FixedArray([...]))`)
                         // where a type parameter is nested inside the tuple. A 2+-element literal
                         // `["a", 1]` infers bottom-up to the unioned `(String | Int32)[]` (a plain
@@ -836,11 +827,7 @@ impl Checker {
                             || object_lit_against_concrete_record
                             || array_lit_against_tuple_array
                         {
-                            if param_ty.is_any_val() {
-                                self.check_anyval_literal_or_infer(arg, param_ty)?
-                            } else {
-                                self.check_expr(arg, param_ty)?
-                            }
+                            self.check_expr(arg, param_ty)?
                         } else if let Some(target) = &tuple_lit_target {
                             let snap = self.checker_state_snapshot();
                             // Speculative: a bottom-up failure (e.g. an unannotated lambda element

@@ -5,6 +5,23 @@ use super::*;
 // -------------------------------------------------------------------------
 
 pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut LowerCtx) {
+    // #154: a fresh scalar array literal bound to an `AnyVal` var/val is built tagged (no typed
+    // alias can exist), so dynamic non-number stores work.
+    if let TypedStmt::Val { ty, value, .. } | TypedStmt::Var { ty, value, .. } = stmt {
+        if ty.is_any_val() || matches!(ty, Type::Array(i) if i.is_any_val()) {
+            if let Some(re) = super::coerce::retag_fresh_literal_for_anyval(value) {
+                let mut s2 = stmt.clone();
+                if let TypedStmt::Val { value: v, .. } | TypedStmt::Var { value: v, .. } = &mut s2 {
+                    *v = re;
+                }
+                return lower_stmt_inner(&s2, builder, ctx);
+            }
+        }
+    }
+    lower_stmt_inner(stmt, builder, ctx)
+}
+
+fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut LowerCtx) {
     match stmt {
         TypedStmt::Val { slot, value, ty, name, span, .. } => {
             // A top-level function val was pre-assigned a FuncId in `global_fn_slots`

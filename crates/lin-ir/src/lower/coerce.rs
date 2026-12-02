@@ -1388,3 +1388,53 @@ pub(crate) fn const_type(c: &Const) -> Type {
         Const::Str(_) => Type::Str,
     }
 }
+
+/// #154: a FRESH array literal that flows directly into a dynamic (`AnyVal`) slot has no typed
+/// alias, so it is rebuilt as a TAGGED `AnyVal[]` instead of a flat scalar array, and a later
+/// dynamic non-number store (`j[0] = "s"`) just works. Looks through block / if / match tails and
+/// nested literals. Only literals made purely of scalar elements (or nested such literals) are
+/// retagged; anything else (functions, streams, strings, records, spreads, existing variables) is
+/// left exactly as it was, so behaviour matches the un-retagged lowering.
+pub(crate) fn retag_fresh_literal_for_anyval(expr: &TypedExpr) -> Option<TypedExpr> {
+    let any_arr = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
+    match expr {
+        TypedExpr::MakeArray { elements, spreads, span, ty } if spreads.is_empty() && !elements.is_empty() => {
+            let orig_elem = match ty { Type::Array(i) => (**i).clone(), _ => return None };
+            let mut out = Vec::with_capacity(elements.len());
+            for e in elements {
+                let t = e.ty();
+                if t.is_numeric() || matches!(t, Type::Bool) {
+                    // Mixed numerics (`[1, 2.5]`) are unified to one width by the flat array; keep
+                    // that behaviour by only retagging when every element already has the array's
+                    // element type (otherwise leave the literal as inferred).
+                    if t != orig_elem {
+                        return None;
+                    }
+                    out.push(e.clone());
+                } else {
+                    out.push(retag_fresh_literal_for_anyval(e)?);
+                }
+            }
+            Some(TypedExpr::MakeArray { elements: out, spreads: vec![], ty: any_arr, span: *span })
+        }
+        TypedExpr::Block { stmts, expr: tail, span, .. } => {
+            let t = retag_fresh_literal_for_anyval(tail)?;
+            Some(TypedExpr::Block { stmts: stmts.clone(), expr: Box::new(t), ty: any_arr, span: *span })
+        }
+        TypedExpr::If { cond, then_br, else_br, span, .. } => {
+            let t = retag_fresh_literal_for_anyval(then_br)?;
+            let e = retag_fresh_literal_for_anyval(else_br)?;
+            Some(TypedExpr::If { cond: cond.clone(), then_br: Box::new(t), else_br: Box::new(e), result_type: any_arr, span: *span })
+        }
+        TypedExpr::Match { scrutinee, arms, span, .. } => {
+            let mut new_arms = Vec::with_capacity(arms.len());
+            for a in arms {
+                let mut a2 = a.clone();
+                a2.body = retag_fresh_literal_for_anyval(&a.body)?;
+                new_arms.push(a2);
+            }
+            Some(TypedExpr::Match { scrutinee: scrutinee.clone(), arms: new_arms, result_type: any_arr, span: *span })
+        }
+        _ => None,
+    }
+}

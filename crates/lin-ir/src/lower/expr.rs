@@ -1126,12 +1126,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(t) = try_lower_sealed_literal(expr, to, builder, ctx) {
                 return t;
             }
-            let src = lower_expr(expr, builder, ctx);
+            // #154: a fresh scalar array literal coerced to `AnyVal` is built tagged (no typed alias
+            // can exist), so dynamic non-number stores work.
+            let retagged = if to.is_any_val() { super::coerce::retag_fresh_literal_for_anyval(expr) } else { None };
+            let (src, from_ty) = match &retagged {
+                Some(re) => (lower_expr(re, builder, ctx), re.ty()),
+                None => (lower_expr(expr, builder, ctx), from.clone()),
+            };
             let dst = builder.alloc_temp(to.clone());
             builder.emit(Instruction::Coerce {
                 dst,
                 src,
-                from_ty: from.clone(),
+                from_ty,
                 to_ty: to.clone(),
             });
             // A projection / materialization Coerce that PRODUCES a sealed scalar record allocates
@@ -1266,6 +1272,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 match *entry {
                     lin_check::typed_ir::ObjEntry::Field(fi) => {
                         let (k, v) = &fields[fi];
+                        // #154: a fresh scalar array literal stored into a `{ String: AnyVal }` value
+                        // slot is built tagged.
+                        let retagged_v = if matches!(ty, Type::Map { value, .. } if value.is_any_val()) {
+                            super::coerce::retag_fresh_literal_for_anyval(v)
+                        } else {
+                            None
+                        };
+                        let v = retagged_v.as_ref().unwrap_or(v);
                         let t = lower_expr(v, builder, ctx);
                         let vty = v.ty();
                         let target = match ty {
@@ -1365,6 +1379,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::MakeArray { elements, spreads, ty, .. } => {
+            // #154: nested fresh scalar array literals inside an `AnyVal[]` literal are built tagged.
+            let retagged_elems: Option<Vec<TypedExpr>> = if matches!(ty, Type::Array(i) if i.is_any_val()) {
+                Some(elements.iter().map(|e| super::coerce::retag_fresh_literal_for_anyval(e).unwrap_or_else(|| e.clone())).collect())
+            } else {
+                None
+            };
+            let elements = retagged_elems.as_ref().unwrap_or(elements);
             let elem_ty = match ty {
                 // Arrays of ALL-SCALAR sealed records (Stage 3): contiguous UNBOXED elements. Keep
                 // the SEALED element type so each element is lowered to its packed-struct

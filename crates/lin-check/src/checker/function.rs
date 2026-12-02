@@ -766,15 +766,6 @@ impl Checker {
             // `expr.rs` handles both bare array literals (direct `(Expr::Array, Type::FixedArray)`
             // match) and block-ending-in-array-literal (the `block_push` special case for FixedArray
             // + array-literal tail in `check_expr`'s Block handling).
-            // `AnyVal` / `AnyVal[]` / `{ String: AnyVal }` declared return with a literal body:
-            // check against it so the literal is built tagged (#154).
-            Some(declared)
-                if super::expr::is_anyval_container(declared)
-                    && matches!(Self::body_tail_expr(body), Some(Expr::Array(..) | Expr::Object(..))) =>
-            {
-                checked_against_declared = true;
-                self.check_expr(body, declared)?
-            }
             Some(declared @ Type::FixedArray(_)) if Self::body_tail_is_array_literal(body) => {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
