@@ -67,6 +67,7 @@ changed.
 | `thread_pool.lin` | `ThreadPool` enqueue + dispatch + result collection for many short tasks on a bounded pool (queue contention among workers), vs async's spawn-per-call. |
 | `shared_lock.lin` | `Shared<T>` `RwLock` acquire/release + copy-in/out under real cross-thread write contention (8 threads × many `withLock` RMWs on one box). |
 | `worker_roundtrip.lin` | `Worker` request/reply: mailbox send + handler dispatch + oneshot reply, per blocking `request`, over a long-lived worker thread. |
+| `sum_nullable_child.lin` | A recursive sum type with nullable children (`Expr | Null`, issue #87): build a depth-22 tree and sum it through an `Expr | Null` param. Tracks the boxed-union fallback vs the unboxed `SumNode` representation (time and RSS). |
 
 These map to the performance findings in the project's perf review (RC traffic,
 boxing at polymorphic boundaries, O(n) object field access, no SSO) plus the

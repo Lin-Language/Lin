@@ -25720,6 +25720,264 @@ print(w["c"] == z)
 }
 
 #[test]
+fn test_sum_nullable_children_construct_read_eq_containers() {
+    // Issue #87: a recursive sum whose variant children are `Expr | Null`. Exact-output coverage of the
+    // shapes the unboxed nullable-child representation must preserve: construction (nested literals
+    // against `Expr | Null`, null children, built in a function), match + child reads, `== null`,
+    // structural `==`, print/toString, arrays and maps, AnyVal round-trip, `fromJson`, depth >= 3 and
+    // a tail-recursive walk.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { fromJson } from "std/json"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
+type Expr = Num | Add
+val build = (d: Int32): Expr =>
+  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+val sumN = (e: Expr | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => sumN(e["l"]) + sumN(e["r"])
+  else => 0
+val sumE = (e: Expr): Int64 => match e
+  is Num => e["v"]
+  is Add =>
+    val l = e["l"]
+    val r = e["r"]
+    val a = if l == null then 0 else sumE(l)
+    val b = if r == null then 0 else sumE(r)
+    a + b
+val depth = (e: Expr | Null, acc: Int32): Int32 => match e
+  is Add => depth(e["l"], acc + 1)
+  else => acc
+val leftOf = (e: Expr): Expr | Null => match e
+  is Add => e["l"]
+  else => null
+val t = build(3)
+print(sumN(t))
+print(sumE(t))
+print(depth(t, 0))
+val half: Expr = { "k": "add", "l": { "k": "num", "v": 5 }, "r": null }
+print(half)
+print(toString(half))
+print(sumN(half))
+print(sumE(half))
+print(leftOf(half))
+print(leftOf(half) == null)
+print(leftOf({ "k": "num", "v": 2 }) == null)
+val both: Expr = { "k": "add", "l": null, "r": null }
+print(both)
+print(sumE(both))
+val half2: Expr = { "k": "add", "l": { "k": "num", "v": 5 }, "r": null }
+print(half == half2)
+print(half == both)
+print(build(2) == build(2))
+val n: Expr | Null = null
+print(n)
+print(sumN(n))
+val xs: Expr[] = [half, both, build(1)]
+print(xs)
+var ys: (Expr | Null)[] = [half, null]
+ys.push(both)
+print(ys)
+print(length(ys))
+var m: { String: Expr } = {}
+m["h"] = half
+m["b"] = both
+print(m["h"])
+print(sumN(m["h"]))
+print(sumN(m["zz"]))
+val a: AnyVal = half
+print(a)
+val back = Expr.fromJson(a)
+match back
+  is Error => print("error")
+  else => print(sumN(back))
+val parsed = Expr.fromJson({ "k": "add", "l": { "k": "num", "v": 7 }, "r": null })
+match parsed
+  is Error => print("error")
+  else =>
+    print(parsed)
+    print(sumN(parsed))
+val wrap = (e: Expr | Null): Expr => { "k": "add", "l": e, "r": { "k": "num", "v": 1 } }
+print(wrap(null))
+print(wrap(half))
+print(sumE(wrap(wrap(wrap(null)))))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"8"#,
+            r#"8"#,
+            r#"3"#,
+            r#"{"k": "add", "l": {"k": "num", "v": 5}, "r": null}"#,
+            r#"{"k": "add", "l": {"k": "num", "v": 5}, "r": null}"#,
+            r#"5"#,
+            r#"5"#,
+            r#"{"k": "num", "v": 5}"#,
+            r#"false"#,
+            r#"true"#,
+            r#"{"k": "add", "l": null, "r": null}"#,
+            r#"0"#,
+            r#"true"#,
+            r#"false"#,
+            r#"true"#,
+            r#"null"#,
+            r#"0"#,
+            r#"[{"k": "add", "l": {"k": "num", "v": 5}, "r": null}, {"k": "add", "l": null, "r": null}, {"k": "add", "l": {"k": "num", "v": 1}, "r": {"k": "num", "v": 1}}]"#,
+            r#"[{"k": "add", "l": {"k": "num", "v": 5}, "r": null}, null, {"k": "add", "l": null, "r": null}]"#,
+            r#"3"#,
+            r#"{"k": "add", "l": {"k": "num", "v": 5}, "r": null}"#,
+            r#"5"#,
+            r#"0"#,
+            r#"{"k": "add", "l": {"k": "num", "v": 5}, "r": null}"#,
+            r#"5"#,
+            r#"{"k": "add", "l": {"k": "num", "v": 7}, "r": null}"#,
+            r#"7"#,
+            r#"{"k": "add", "l": null, "r": {"k": "num", "v": 1}}"#,
+            r#"{"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 5}, "r": null}, "r": {"k": "num", "v": 1}}"#,
+            r#"3"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_nullable_children_record_cycle_and_nested_union_field() {
+    // Issue #87: a sum whose variant is itself a recursive record through ITS OWN alias (`B | Null`,
+    // a nullable record child, not a sum child), a record field typed `Ex | Null` built from a nested
+    // literal, and a 20000-deep tail-recursive walk over nullable sum children.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "c": B | Null, "n": Int32 }
+type E = A | B
+val count = (b: B | Null, acc: Int32): Int32 => match b
+  is B => count(b["c"], acc + b["n"])
+  else => acc
+val f = (e: E): Int32 => match e
+  is A => e["n"]
+  is B => count(e, 0)
+val b1: B = { "k": "b", "c": null, "n": 1 }
+val b2: B = { "k": "b", "c": b1, "n": 2 }
+val e1: E = { "k": "b", "c": b2, "n": 3 }
+val e2: E = { "k": "a", "n": 9 }
+print(e1)
+print(f(e1))
+print(f(e2))
+val es: E[] = [e1, e2]
+print(es)
+type Num = { "k": "num", "v": Int32 }
+type Pair = { "k": "pair", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Pair
+type Box = { "e": Ex | Null, "tag": Int32 }
+val total = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Pair => total(e["l"]) + total(e["r"])
+  else => 0
+val bx: Box = { "e": { "k": "pair", "l": { "k": "num", "v": 4 }, "r": null }, "tag": 1 }
+print(bx)
+print(total(bx["e"]))
+val chain = (n: Int32, acc: Ex): Ex => if n == 0 then acc else chain(n - 1, { "k": "pair", "l": acc, "r": null })
+val len = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Pair => len(e["l"], acc + 1)
+  else => acc
+print(len(chain(20000, { "k": "num", "v": 1 }), 0))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"k": "b", "c": {"k": "b", "c": {"k": "b", "c": null, "n": 1}, "n": 2}, "n": 3}"#,
+            r#"6"#,
+            r#"9"#,
+            r#"[{"k": "b", "c": {"k": "b", "c": {"k": "b", "c": null, "n": 1}, "n": 2}, "n": 3}, {"k": "a", "n": 9}]"#,
+            r#"{"e": {"k": "pair", "l": {"k": "num", "v": 4}, "r": null}, "tag": 1}"#,
+            r#"4"#,
+            r#"20000"#,
+        ]
+    );
+}
+
+#[test]
+fn test_tail_recursive_walk_of_borrowed_child_does_not_free_it() {
+    // Issue #87: a self tail call whose argument is a BORROWED child read (`e["x"]` off a SumNode,
+    // `t["c"]` off a nullable recursive record) stored it into the loop-owned param slot without a
+    // reference, so the next back-edge released the child while its parent still owned it
+    // (heap-use-after-free, segfault within a few thousand iterations). The memory cap also pins
+    // that the retain is balanced (no per-iteration leak).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+val depth = (e: Ex, acc: Int32): Int32 => match e
+  is Neg => depth(e["x"], acc + 1)
+  is Num => acc + e["v"]
+val mk = (n: Int32, acc: Ex): Ex => if n == 0 then acc else mk(n - 1, { "k": "neg", "x": acc })
+type T = { "v": Int32, "c": T | Null }
+val cnt = (t: T | Null, acc: Int32): Int32 => match t
+  is T => cnt(t["c"], acc + t["v"])
+  else => acc
+val mkT = (n: Int32, acc: T): T => if n == 0 then acc else mkT(n - 1, { "v": n, "c": acc })
+var total = 0
+range(0, 100000).for(i =>
+  total = total + depth(mk(5, { "k": "num", "v": 1 }), 0) + cnt(mkT(5, { "v": 0, "c": null }), 0)
+)
+print(total)
+print(depth(mk(3, { "k": "num", "v": 1 }), 0))
+print(cnt(mkT(3, { "v": 0, "c": null }), 0))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"2100000"#,
+            r#"4"#,
+            r#"6"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_nullable_children_loop_does_not_leak() {
+    // Issue #87: build, walk, compare and stringify nullable-child sum trees in a loop under a memory
+    // cap. The boxed-union `match` discriminator (`scrut["k"] == "num"`) leaked its fetched field box
+    // and its boxed literal on every arm test.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
+type Expr = Num | Add
+val build = (d: Int32): Expr =>
+  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": null }
+val sumN = (e: Expr | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => sumN(e["l"]) + sumN(e["r"])
+  else => 0
+val walk = (e: Expr | Null, acc: Int64): Int64 => match e
+  is Add => walk(e["l"], acc + 1)
+  is Num => acc + e["v"]
+  else => acc
+var total: Int64 = 0
+var same = 0
+range(0, 200000).for(i =>
+  val t = build(4)
+  val u: Expr = { "k": "add", "l": t, "r": { "k": "num", "v": 2 } }
+  total = total + sumN(u) + walk(u, 0)
+  if t == build(4) then same = same + 1
+  if toString(u) == "" then same = same - 1
+)
+print(total)
+print(same)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"1800000"#,
+            r#"200000"#,
+        ]
+    );
+}
+
+#[test]
 fn test_array_of_packed_records_in_union_slots_outlives_source() {
     // PR #70 review: the array must own its +1 on a packed record element after the source dies.
     let output = run_rc_strict(r#"import { print } from "std/io"

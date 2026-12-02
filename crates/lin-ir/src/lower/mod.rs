@@ -1415,6 +1415,42 @@ impl FuncBuilder {
     /// read-retains the single-pop logic also collapses to one). A tail-call arg temp is
     /// skipped even when it is also owned in scope (e.g. the `if cond then trip else lastFound`
     /// merge value threaded as the next `lastFound`): its +1 transfers into the param slot.
+    /// Give every BORROWED interior-pointer tail-call argument its own +1 (issue #87).
+    ///
+    /// A self tail call stores each arg into its param slot and marks the slot LOOP-OWNED: the next
+    /// back-edge releases the old slot value (codegen's `emit_tco_release_old`). An arg must
+    /// therefore carry a +1 the slot can own. A recursive-child read off a SumNode (`e["l"]`, a
+    /// `*SumNode` slot) or a nullable-record child read (`t["c"]`, a raw `*sealed` slot) is a
+    /// BORROWED pointer into its parent: nothing owns a reference for it, so the walk
+    /// `len(e["l"], acc + 1)` released the child on the next back-edge while the parent still
+    /// pointed at it (heap-use-after-free on the second iteration, then a double free).
+    /// Retaining such an arg here transfers a genuine +1 into the slot (`Retain` on a packed
+    /// pointer is the null-safe `lin_rc_retain`, ADR-083). Only packed-pointer `FieldGet` results
+    /// that are neither registered owned nor a param temp are affected — every other arg class
+    /// is already balanced by `release_owned_for_tail_call` / the caller-owned-shell retain.
+    pub(crate) fn retain_borrowed_tail_args(&mut self, args: &[Temp]) {
+        let param_temps: Vec<Temp> = self.params.iter().map(|(t, _)| *t).collect();
+        let mut done: Vec<Temp> = Vec::new();
+        for &a in args {
+            if done.contains(&a) || param_temps.contains(&a) || self.is_owned_in_scope(a) {
+                continue;
+            }
+            let def_ty = self.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
+                Instruction::FieldGet { dst, result_ty, .. } if *dst == a => Some(result_ty.clone()),
+                _ => None,
+            });
+            if let Some(ty) = def_ty {
+                let packed_child = crate::repr::sum_type_eligible(&ty)
+                    || is_nullable_sealed_record(&ty)
+                    || crate::repr::is_named_nullable_union(&ty);
+                if packed_child {
+                    self.emit(Instruction::Retain { val: a, ty });
+                    done.push(a);
+                }
+            }
+        }
+    }
+
     fn release_owned_for_tail_call(&mut self, args: &[Temp]) {
         // Tail-call arg temps fall into two ownership classes — distinguished by whether the arg
         // temp is one of THIS function's PARAMETER temps (a borrowed value the caller owns) or a

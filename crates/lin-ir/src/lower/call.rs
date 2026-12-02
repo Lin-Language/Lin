@@ -440,6 +440,7 @@ pub(crate) fn lower_call(
                 // single +1 (it moves into the param slot); a PASS-THROUGH param arg (threaded
                 // unchanged) is fully released — its value is the same borrowed pointer the caller
                 // owns and codegen's release-old skips it.
+                builder.retain_borrowed_tail_args(&lowered_args);
                 builder.release_owned_for_tail_call(&lowered_args);
                 builder.terminate(Terminator::TailCall { args: lowered_args.clone() });
                 // Dead block to keep IR valid.
@@ -535,6 +536,7 @@ pub(crate) fn lower_call(
         // (see release_owned_for_tail_call); their scope-exit releases would otherwise land in
         // the unreachable post block and leak each iteration. A transferring arg keeps its +1
         // (moves into the param slot); a pass-through param arg is fully released.
+        builder.retain_borrowed_tail_args(&lowered_args);
         builder.release_owned_for_tail_call(&lowered_args);
         builder.terminate(Terminator::TailCall { args: lowered_args.clone() });
         let post = builder.alloc_block("tco_post");

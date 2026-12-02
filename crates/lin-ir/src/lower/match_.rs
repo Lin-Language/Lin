@@ -584,9 +584,22 @@ pub(crate) fn emit_discriminator(
             nonneg: false,
                 proven_inbounds: false,
             });
+            // The fetched field is an OWNED +1 box when codegen's union/Json string-key Index
+            // normalises its result (`index_result_convention`); the boxed literal is a fresh
+            // shell over an immortal string. Neither was registered, so the scope pop below
+            // released nothing and every discriminator test leaked two 16-byte boxes (issue #87).
+            if matches!(
+                crate::ownership_verify::index_result_convention(scrut_ty, &Type::Str),
+                crate::ir::Convention::Own
+            ) {
+                builder.register_owned(got, Type::TypeVar(u32::MAX));
+            }
             // lit = box("value")
             let lit_raw = builder.const_temp(Const::Str(value.clone()));
             let lit = box_to_json(lit_raw, &Type::Str, builder);
+            if lit != lit_raw {
+                builder.register_box_shell(lit);
+            }
             let eq = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::Binary {
                 dst: eq,
