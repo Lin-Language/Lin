@@ -32,7 +32,12 @@ function findOnPath(name) {
   const exe = exeName(name);
   return (process.env.PATH || "").split(path.delimiter).some((d) => {
     if (!d) return false;
-    try { return fs.statSync(path.join(d, exe)).isFile(); } catch (_) { return false; }
+    try {
+      const p = path.join(d, exe);
+      if (!fs.statSync(p).isFile()) return false;
+      if (process.platform !== "win32") fs.accessSync(p, fs.constants.X_OK);
+      return true;
+    } catch (_) { return false; }
   });
 }
 
@@ -1401,9 +1406,16 @@ function rememberLinEditor(editor) {
   if (editor && editor.document && editor.document.languageId === "lin") lastLinUri = editor.document.uri;
 }
 
-// Drop the remembered Lin document once its workspace folder is gone.
-function forgetStaleLinEditor() {
-  if (lastLinUri && !workspace.getWorkspaceFolder(lastLinUri)) lastLinUri = undefined;
+// Drop the remembered Lin document when the workspace folder containing it was removed. Files that
+// never belonged to a folder (outside the workspace, untitled) are kept.
+function forgetStaleLinEditor(event) {
+  if (!lastLinUri || !event || !event.removed) return;
+  const p = lastLinUri.fsPath || "";
+  const inRemoved = event.removed.some((f) => {
+    const root = f.uri && f.uri.fsPath;
+    return root && (p === root || p.startsWith(root.endsWith("/") ? root : root + "/"));
+  });
+  if (inRemoved) lastLinUri = undefined;
 }
 
 // Configuration scope for reads/writes of a language/resource setting: the `lin` language plus the
@@ -1417,7 +1429,7 @@ function linConfigScope() {
   const folders = workspace.workspaceFolders;
   const uri =
     (ed && ed.document && ed.document.languageId === "lin" && ed.document.uri) ||
-    (lastLinUri && workspace.getWorkspaceFolder(lastLinUri) && lastLinUri) ||
+    lastLinUri ||
     (folders && folders.length === 1 ? folders[0].uri : undefined);
   return uri ? { uri, languageId: "lin" } : { languageId: "lin" };
 }
@@ -1542,13 +1554,17 @@ function activate(context) {
   const lspBin = resolveBin(context, "lin-lsp");
   const linBin = resolveBin(context, "lin");
 
-  // No bundled build for this platform/arch: the only option is a `lin-lsp` on PATH.
-  if (!getPlatformDir() && !findOnPath("lin-lsp")) {
+  // resolveBin falls back to the bare name when neither a bundled nor a workspace build exists;
+  // if it is also not on PATH there is no language server to start. Only the LanguageClient is
+  // skipped: commands and the task/debug providers still work with just `lin` on PATH.
+  const lspMissing = lspBin === "lin-lsp" && !findOnPath("lin-lsp");
+  if (lspMissing) {
     window.showErrorMessage(
-      `Lin: unsupported platform (${process.platform}-${process.arch}): no bundled compiler is ` +
-      "available and `lin-lsp` was not found on PATH. Install Lin from source and add it to PATH."
+      getPlatformDir()
+        ? "Lin: language server `lin-lsp` not found. Reinstall the extension or add it to PATH."
+        : `Lin: unsupported platform (${process.platform}-${process.arch}): no bundled compiler is ` +
+          "available and `lin-lsp` was not found on PATH. Install Lin from source and add it to PATH."
     );
-    return;
   }
 
   // Register the task provider so `lin build|run|test` appear in Run Task and
@@ -1600,7 +1616,7 @@ function activate(context) {
     },
   };
 
-  client = new LanguageClient("lin-lsp", "Lin Language Server", serverOptions, clientOptions);
+  if (!lspMissing) client = new LanguageClient("lin-lsp", "Lin Language Server", serverOptions, clientOptions);
 
   // The toggles reach the server two ways: `initializationOptions` at startup, and — on any later
   // change — the `workspace/didChangeConfiguration` notification the LanguageClient sends
@@ -1610,12 +1626,14 @@ function activate(context) {
   // LanguageClient advertises support for) and the visible hints redraw immediately.
   registerInlayHintCommands(context);
 
-  client.start().catch((err) => {
-    window.showErrorMessage(
-      `Lin LSP failed to start: ${err.message}. ` +
-      `Install the extension from the marketplace or run 'cargo build -p lin-lsp'.`
-    );
-  });
+  if (client) {
+    client.start().catch((err) => {
+      window.showErrorMessage(
+        `Lin LSP failed to start: ${err.message}. ` +
+        `Install the extension from the marketplace or run 'cargo build -p lin-lsp'.`
+      );
+    });
+  }
 
   // Register Lin compiler commands — run in a terminal so output is visible.
   const runLinCommand = (subcommand) => {

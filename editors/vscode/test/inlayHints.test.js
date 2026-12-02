@@ -11,6 +11,7 @@ const fs = require("fs");
 const path = require("path");
 
 const { _test } = require(path.join(__dirname, "..", "client.js"));
+const activate = require(path.join(__dirname, "..", "client.js")).activate;
 const {
   inlayHintTooltipMarkdown, pickSettingScope, nextInlayHintsEnabled, scopeField, decorateInlayHint,
   provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope, forgetStaleLinEditor, getPlatformDir,
@@ -284,25 +285,53 @@ test("editor setting is scoped to the most recent Lin document; lin.* is unscope
   vscode.window.activeTextEditor = undefined;
 });
 
-test("stale lastLinUri is ignored once its folder is gone, and cleared on folder removal", () => {
+test("lastLinUri is cleared only when its folder is removed", () => {
   resetConfig();
-  const a = { fsPath: "/a/x.lin" };
   const folderA = { uri: { fsPath: "/a" }, name: "a" };
   const folderB = { uri: { fsPath: "/b" }, name: "b" };
+  const inA = { fsPath: "/a/x.lin" };
   vscode.workspace.workspaceFolders = [folderA, folderB];
-  vscode.workspace.getWorkspaceFolder = (u) => (u === a ? folderA : undefined);
-  rememberLinEditor({ document: { languageId: "lin", uri: a } });
-  assert.deepStrictEqual(linConfigScope(), { uri: a, languageId: "lin" });
-  // Folder A removed: the URI no longer resolves, so multi-root falls back to no folder scope.
-  vscode.workspace.workspaceFolders = [folderB];
-  vscode.workspace.getWorkspaceFolder = () => undefined;
-  assert.deepStrictEqual(linConfigScope(), { uri: folderB.uri, languageId: "lin" });
+  rememberLinEditor({ document: { languageId: "lin", uri: inA } });
+  assert.deepStrictEqual(linConfigScope(), { uri: inA, languageId: "lin" });
+  // Removing an unrelated folder keeps it.
+  forgetStaleLinEditor({ removed: [folderB], added: [] });
+  assert.deepStrictEqual(linConfigScope(), { uri: inA, languageId: "lin" });
+  // A file outside any folder (untitled / outside workspace) is never forgotten by unrelated events.
+  const outside = { fsPath: "/elsewhere/y.lin" };
+  rememberLinEditor({ document: { languageId: "lin", uri: outside } });
+  forgetStaleLinEditor({ removed: [folderA], added: [] });
+  assert.deepStrictEqual(linConfigScope(), { uri: outside, languageId: "lin" });
+  // Removing the containing folder forgets it; multi-root then has no folder scope.
+  rememberLinEditor({ document: { languageId: "lin", uri: inA } });
   vscode.workspace.workspaceFolders = [folderB, { uri: { fsPath: "/c" }, name: "c" }];
+  forgetStaleLinEditor({ removed: [folderA], added: [] });
   assert.deepStrictEqual(linConfigScope(), { languageId: "lin" });
-  // Even if the folder reappears, the change handler cleared the memory.
-  forgetStaleLinEditor();
-  vscode.workspace.getWorkspaceFolder = () => folderA;
-  assert.deepStrictEqual(linConfigScope(), { languageId: "lin" });
+});
+
+test("activate: missing lin-lsp skips only the client; commands/providers still register", () => {
+  const registered = [];
+  let taskProvider = false;
+  vscode.tasks.registerTaskProvider = () => ((taskProvider = true), { dispose() {} });
+  vscode.commands.registerCommand = (id) => (registered.push(id), { dispose() {} });
+  const ctx = {
+    extensionPath: "/nonexistent-ext", subscriptions: [],
+    environmentVariableCollection: { prepend() {} },
+  };
+  const savedPath = process.env.PATH;
+  const errors = [];
+  const origErr = vscode.window.showErrorMessage;
+  vscode.window.showErrorMessage = (m) => errors.push(m);
+  process.env.PATH = "/nonexistent-dir";
+  try {
+    try { activate(ctx); } catch (_) { /* the stub lacks the Test Explorer API; everything asserted below runs before it */ }
+  } finally {
+    process.env.PATH = savedPath;
+    vscode.window.showErrorMessage = origErr;
+  }
+  assert.strictEqual(errors.length, 1);
+  assert.ok(/lin-lsp/.test(errors[0]));
+  assert.ok(registered.includes(INLAY_TOGGLE_CMDS.all), "commands must still register");
+  assert.ok(taskProvider, "task provider must still register");
 });
 
 test("getPlatformDir: known targets map; unknown archs/platforms are null", () => {
