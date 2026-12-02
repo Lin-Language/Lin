@@ -93,7 +93,11 @@ find_sysroot_file() {
 TARGET_ENV="$(printf '%s' "$TARGET" | tr '-' '_')"
 export "CC_${TARGET_ENV}=musl-gcc"
 say "building lin-runtime for $TARGET (release)"
-cargo build --release -p lin-runtime --target "$TARGET"
+# codegen-units=1 (env override, so normal dev/release builds are unaffected) lets LLVM dedupe and
+# inline across the whole crate: the archive shrinks ~20% with no behaviour change. Do NOT add
+# `lto` (fat LTO roughly doubles the archive) or `panic=abort` (the runtime unwinds faults to the
+# async boundary's catch_unwind).
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release -p lin-runtime --target "$TARGET"
 RUNTIME="$TARGET_DIR/$TARGET/release/liblin_runtime.a"
 [ -f "$RUNTIME" ] || die "cargo did not produce $RUNTIME"
 
@@ -106,8 +110,12 @@ for f in crt1.o crti.o crtn.o crtbegin.o crtend.o libc.a libunwind.a; do
   cp "$src" "$OUT/sysroot/$f"
 done
 cp "$RUNTIME" "$OUT/sysroot/liblin_runtime.a"
-# Trim size: drop the runtime archive's DWARF (best-effort).
-if command -v strip >/dev/null 2>&1; then
+# Trim size (best-effort). The prebuilt musl std/compiler_builtins members carry ~10 MB of embedded
+# LLVM bitcode (.llvmbc) that a non-LTO native link never reads; drop it, plus the DWARF.
+if command -v objcopy >/dev/null 2>&1; then
+  objcopy --remove-section=.llvmbc --strip-debug "$OUT/sysroot/liblin_runtime.a" \
+    || printf 'warning: could not shrink the runtime archive\n' >&2
+elif command -v strip >/dev/null 2>&1; then
   strip --strip-debug "$OUT/sysroot/liblin_runtime.a" || printf 'warning: could not strip the runtime archive\n' >&2
 fi
 
