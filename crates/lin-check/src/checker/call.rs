@@ -1140,6 +1140,9 @@ impl Checker {
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
                     }
+                    if param_ty.is_signed() && arg_ty.is_unsigned() {
+                        self.warn_unsigned_sub_widened(arg, param_ty);
+                    }
                     if !self.arg_compatible(&arg_ty, param_ty) {
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /

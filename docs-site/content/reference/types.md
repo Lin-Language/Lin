@@ -288,6 +288,10 @@ val sum: Int64 = a + b     // Int32 + UInt8 → Int64 (not Int32)
 
 `Int32 + UInt32` widens to `Int64` for the same reason, even though both operands are 32-bit. (Comparison, bitwise, and shift operators keep the operand width; only arithmetic folds the result width in.)
 
+### Unsigned subtraction warning
+
+Narrow arithmetic computes at its own width, so subtracting two unsigned values wraps on underflow (`1 - 5` over `UInt8` is `252`) before any widening. When a subtraction of two unsigned integers (not both literals) flows into a **signed** integer slot — an annotated `val`, a signed function/lambda return, or a signed parameter — the checker emits a warning (`lin check` still succeeds). This catches sort comparators like `([a, x], [b, y]) => y - x` over `UInt8` values, which otherwise sort silently wrong. Widen the operands first: `val dy: Int32 = y; val dx: Int32 = x; dy - dx`.
+
 ## Explicit numeric narrowing
 
 There is **no implicit narrowing** — a wider value never silently flows into a narrower type. To store a wide computed value into a narrow field, convert it explicitly with the `to*` conversion family from `std/number`. Each integer-narrowing cast is **overloaded** by argument type (ADR-073, folded into `to*` as overloads by ADR-075):

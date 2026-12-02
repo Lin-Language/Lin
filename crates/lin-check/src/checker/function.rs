@@ -690,6 +690,7 @@ impl Checker {
             }
         };
         let body_ty = typed_body.ty();
+        if let Some(d) = &declared_ret { self.warn_unsigned_sub_widened(&typed_body, d); }
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;
@@ -1061,6 +1062,7 @@ impl Checker {
             }
         };
         let body_ty = typed_body.ty();
+        if let Some(d) = &declared_ret { self.warn_unsigned_sub_widened(&typed_body, d); } else { self.warn_unsigned_sub_widened(&typed_body, expected_ret); }
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;

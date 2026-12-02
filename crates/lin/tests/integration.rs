@@ -5295,6 +5295,56 @@ fn test_intrinsic_rejected_in_user_code() {
     );
 }
 
+/// Issue #37: an unsigned subtraction (computed at its own width, wraps on underflow) that is
+/// widened into a signed slot warns; it never fails `lin check`.
+#[test]
+fn test_unsigned_subtraction_into_signed_warns() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let check = |name: &str, src: &str| -> (bool, String) {
+        let p = ws.join(format!("target/lin_test_usub_{}_{}.lin", id, name));
+        fs::write(&p, src).unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout),
+        )
+    };
+    let msg = "wraps on underflow";
+
+    // Comparator: lambda return expected signed.
+    let (ok, o) = check(
+        "cmp",
+        "val apply = (f: (UInt8, UInt8) => Int32): Int32 => f(1, 5)\nval r = apply((a, b) => b - a)\n",
+    );
+    assert!(ok, "warnings must not fail check: {o}");
+    assert!(o.contains(msg), "comparator should warn: {o}");
+
+    // Annotated signed val.
+    let (ok, o) = check("val", "val a: UInt8 = 1\nval b: UInt8 = 5\nval d: Int32 = a - b\n");
+    assert!(ok && o.contains(msg), "annotated val should warn: {o}");
+
+    // Argument to a signed param.
+    let (ok, o) = check(
+        "arg",
+        "val k = (n: Int32): Int32 => n\nval a: UInt8 = 1\nval b: UInt8 = 5\nval z = k(a - b)\n",
+    );
+    assert!(ok && o.contains(msg), "signed param arg should warn: {o}");
+
+    // No warning: unsigned into unsigned, signed operands, literal-only subtraction.
+    let (ok, o) = check("uu", "val a: UInt8 = 1\nval b: UInt8 = 5\nval d: UInt8 = a - b\n");
+    assert!(ok && !o.contains(msg), "UInt8 into UInt8 must not warn: {o}");
+    let (ok, o) = check("ss", "val a: Int32 = 1\nval b: Int32 = 5\nval d: Int32 = a - b\n");
+    assert!(ok && !o.contains(msg), "Int32 operands must not warn: {o}");
+    let (ok, o) = check("lit", "val d: Int32 = 200 - 5\n");
+    assert!(ok && !o.contains(msg), "literal subtraction must not warn: {o}");
+}
+
 #[test]
 fn test_default_args_trailing_comma_still_curries() {
     // A trailing comma requests partial application even when defaults exist,
