@@ -6,7 +6,7 @@ use super::*;
 
 pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut LowerCtx) {
     match stmt {
-        TypedStmt::Val { slot, value, ty, name, span } => {
+        TypedStmt::Val { slot, value, ty, name, span, .. } => {
             // A top-level function val was pre-assigned a FuncId in `global_fn_slots`
             // during the module pre-scan (so `CallTarget::Direct` references resolve).
             // Reuse that id when lowering the function body, otherwise a fresh id is
@@ -65,7 +65,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                 }
             }
         }
-        TypedStmt::Var { slot, value, ty, name, span } => {
+        TypedStmt::Var { slot, value, ty, name, span, .. } => {
             if ctx.slot_is_cell(*slot) {
                 // Mutably captured by a closure, or an owning-typed var reassigned inside a branch:
                 // store in a heap cell shared by reference.
