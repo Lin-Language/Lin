@@ -2414,11 +2414,18 @@ impl Checker {
                 if let Some(decl) = self.env.lookup_type(n) {
                     if decl.params.is_empty() {
                         let body = decl.body.clone();
-                        // Guard against a self-referential body. A named record type's stored body
-                        // can be the opaque self-reference `Named(n)` itself (the cycle sentinel a
-                        // recursive type resolves to, and — pre-existing — for some record shapes
-                        // whose declared body never got re-expanded). Unfolding that and retrying
-                        // would loop forever (stack overflow). Defer to ordinary inference instead.
+                        // A recursive alias' stored body is either the opaque `Named(n)` sentinel or
+                        // an UNSEALED record whose self-reference stays `Named`; the fully expanded
+                        // form (cycle-safe, nested self-references stay `Named` so the retry is
+                        // finite) is the SEALED named record the bind-first path builds. Direct a
+                        // nested literal against that so it has the same representation as its
+                        // sealed parent (issue #104: `[{..}]` in a recursive record's array field
+                        // was built unsealed and read back as null).
+                        if let Some(r @ (Type::Object { .. } | Type::Union(_))) = self.expand_alias_record(n) {
+                            return self.check_object_against(fields, &r, span);
+                        }
+                        // Guard against a self-referential body (the opaque `Named(n)` sentinel):
+                        // unfolding it and retrying would loop forever. Defer to inference.
                         if matches!(&body, Type::Named(b) if b == n) {
                             return Ok(None);
                         }

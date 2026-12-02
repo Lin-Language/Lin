@@ -29123,3 +29123,64 @@ print(sane({ "d": 1 }))
 "#);
     assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
+
+#[test]
+fn test_nested_literal_in_recursive_record_array_field() {
+    // Issue #104: a record literal nested in a recursive record's array field must be built like
+    // the bind-first path, not as `null`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type N = { "v": String, "kids": N[] }
+val t: N = { "v": "a", "kids": [{ "v": "b", "kids": [{ "v": "c", "kids": [] }] }] }
+print(t)
+val k = t["kids"][0]
+print(k["v"])
+print(k["kids"][0]["v"])
+val c: N = { "v": "c", "kids": [] }
+val b: N = { "v": "b", "kids": [c] }
+print(t == { "v": "a", "kids": [b] })
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": "a", "kids": [{"v": "b", "kids": [{"v": "c", "kids": []}]}]}"#,
+            "b",
+            "c",
+            "true",
+        ]
+    );
+}
+
+#[test]
+fn test_sum_and_recursive_record_values_in_map_literal() {
+    // Issue #105: sum-type values in a map literal printed garbage; a recursive record read back
+    // from a map lost its child (`"l": {}`) and compared unequal.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Shape = { "kind": "circle", "r": Float64 } | { "kind": "rect", "w": Float64 }
+val s: Shape = { "kind": "circle", "r": 1.5 }
+val m: { String: Shape } = { "a": s }
+print(m)
+val m1: { String: Shape } = {}
+m1["a"] = s
+print(m1 == m)
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null } } }
+val m2: { String: T } = { "a": t }
+print(m2["a"] == t)
+print(m2["a"])
+val m3: { String: T } = {}
+m3["a"] = t
+print(m3["a"] == t)
+print(m3["a"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"a": {"kind": "circle", "r": 1.5}}"#,
+            "true",
+            "true",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            "true",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+        ]
+    );
+}
