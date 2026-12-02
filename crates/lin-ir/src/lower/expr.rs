@@ -2133,7 +2133,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // materialization crash was fixed). Skip the transfer for this case too.
             let set_sealed_elem_into_tagged = is_sealed_scalar_repr(&val_ty)
                 && !is_sealed_scalar_array(&obj_ty);
-            if !is_sealed_scalar_array(&obj_ty) && !set_sealed_elem_into_tagged {
+            // A raw nullable sealed record (`Z | Null`) stored into a DYNAMIC slot (AnyVal[] / AnyVal
+            // container / tuple / open object) is boxed by codegen into a fresh TAG_RECORD box that
+            // carries the SLOT's own struct reference (and whether the slot keeps it — tagged move vs
+            // flat / sealed copy / out-of-range — is only known at runtime). So no container-insert
+            // reference is taken on the source struct: it stays owned by its temp (released at scope
+            // exit), and codegen's box fully accounts for the slot (#130).
+            let nr_into_dynamic_slot = is_nullable_sealed_record(&val_ty) && index_set_dynamic_container(&obj_ty);
+            if !is_sealed_scalar_array(&obj_ty) && !set_sealed_elem_into_tagged && !nr_into_dynamic_slot {
                 builder.transfer_into_container(val_temp, value, op_consumes_union);
             }
             let free_shell = op_consumes_union
@@ -2175,3 +2182,23 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
 }
 
 use crate::repr::index_receiver_is_map;
+
+/// True when an index-set destination container stores BOXED (`TaggedVal`) slots, so a raw nullable
+/// sealed record stored into it is boxed by codegen (mirrors `dyn_container` in codegen's
+/// `compile_ir_index_set`). A typed `(T | Null)[]` / `{ K: T | Null }` slot holds the raw pointer.
+pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
+    fn dyn_slot(t: &Type) -> bool {
+        matches!(t, Type::TypeVar(_))
+            || (matches!(t, Type::Union(_))
+                && !is_nullable_sealed_record(t)
+                && !crate::repr::is_named_nullable_union(t))
+    }
+    match t {
+        Type::Array(e) => dyn_slot(e),
+        Type::FixedArray(_) => true,
+        Type::Map { value: e, .. } => dyn_slot(e),
+        Type::Object { sealed: false, .. } | Type::TypeVar(_) => true,
+        Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(index_set_dynamic_container),
+        _ => false,
+    }
+}

@@ -1053,6 +1053,28 @@ pub unsafe extern "C-unwind" fn lin_array_get(arr: *const LinArray, idx: i64) ->
     (*arr).data.add(actual as usize)
 }
 
+/// Like `lin_array_set`, but CONSUMES the caller's owned box `tagged` (a fresh +1 `TaggedVal*`).
+/// Only a tagged (0xFF) in-range slot MOVES the box's 16 bytes (and so its inner reference) in; the
+/// source shell is then freed. Every other destination (flat scalar buffer, sealed 0xFE/0xFD array,
+/// out-of-range index, null array) copies/borrows or no-ops, so the box is FULLY released afterwards.
+/// The runtime decides, so the caller never has to guess from the static type whether the set moved.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
+    let moved = if arr.is_null() {
+        false
+    } else {
+        let len = (*arr).len as i64;
+        let actual = if idx < 0 { len + idx } else { idx };
+        (*arr).elem_tag == 0xFF && actual >= 0 && actual < len
+    };
+    lin_array_set(arr, idx, tagged as *const crate::tagged::TaggedVal);
+    if moved {
+        crate::tagged::lin_tagged_free_box(tagged);
+    } else {
+        crate::tagged::lin_tagged_release(tagged);
+    }
+}
+
 /// Set the element at index (in-place mutation). Supports negative indices.
 /// Handles both flat and tagged arrays. No-op if index is out of bounds.
 #[no_mangle]
@@ -1080,9 +1102,17 @@ pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *co
             TAG_ARRAY => lin_array_release(old.payload as *mut LinArray),
             TAG_MAP => crate::map::lin_map_release(old.payload as *mut crate::map::LinMap),
             TAG_FUNCTION => crate::memory::lin_closure_release(old.payload as *mut u8),
+            TAG_RECORD => crate::sealed::lin_sealed_release_self(old.payload as *mut u8),
+            TAG_SUMNODE => crate::sumnode::lin_sumnode_release_self(old.payload as *mut u8),
             _ => {}
         }
-        std::ptr::copy_nonoverlapping(tagged as *const u8, slot as *mut u8, std::mem::size_of::<TaggedVal>());
+        // A null `TaggedVal*` is the boxed `Null` (`lin_box_null`): store a TAG_NULL slot (all-zero
+        // 16 bytes), never copy from the null pointer.
+        if tagged.is_null() {
+            std::ptr::write_bytes(slot as *mut u8, 0, std::mem::size_of::<TaggedVal>());
+        } else {
+            std::ptr::copy_nonoverlapping(tagged as *const u8, slot as *mut u8, std::mem::size_of::<TaggedVal>());
+        }
     } else if elem_tag == SEALED_ARRAY_TAG {
         // SEALED (0xFE) destination: `arr[i] = record` through the tagged set path (the static
         // type lost the `sealed` bit — see `lin_array_push`). Previously fell into the flat

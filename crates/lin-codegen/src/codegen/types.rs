@@ -771,6 +771,10 @@ impl<'ctx> Codegen<'ctx> {
     /// cleanup (`sealed_materialize_to_object`): a fresh-owned inner needs a full `tagged_release`;
     /// a borrowed inner needs only the box shell freed. Getting this wrong UAF-s the sealed array
     /// (the RAPTOR `Trip { stopTimes: StopTime[] }` shape and the `unionproj3.lin` TCO crash).
+    ///
+    /// NOTE: a raw NullableRecord (`{…sealed…} | Null`) boxed via `box_value_repr(.., true)` is also
+    /// a fresh +1 (`box_nullable_record`); callers that box through that path must treat it as fresh
+    /// themselves (the type alone cannot say — an already-boxed value of the same type is borrowed).
     pub(crate) fn box_value_yields_fresh_owned(ty: &Type) -> bool {
         // Nested sealed record: materialized to a fresh boxed object. NOT sealed-record arrays:
         // Stage-2a changed box_value for those to lin_box_array (borrowed pointer, no fresh alloc).
