@@ -303,15 +303,7 @@ impl Checker {
                     // and bindings that merely look like type names keep binding.
                     let type_pat = match &field.pattern {
                         Pattern::TypeName(n, sp) => Some(Pattern::TypeName(n.clone(), *sp)),
-                        Pattern::Ident(n, sp)
-                            if n.chars().next().is_some_and(|c| c.is_uppercase())
-                                && self.env.lookup(n).is_none()
-                                && resolve_type(
-                                    &lin_parse::ast::TypeExpr::Named(n.clone(), *sp),
-                                    &self.env,
-                                )
-                                .is_ok() =>
-                        {
+                        Pattern::Ident(n, sp) if self.ident_names_concrete_type(n, *sp) => {
                             Some(Pattern::TypeName(n.clone(), *sp))
                         }
                         _ => None,
@@ -378,20 +370,26 @@ impl Checker {
                     // An uppercase identifier naming a type (and not a value in scope) is an
                     // `is T` element test, not a binding (same rule as object-field sub-patterns).
                     let elem_pat = match elem {
-                        Pattern::Ident(n, sp)
-                            if n.chars().next().is_some_and(|c| c.is_uppercase())
-                                && self.env.lookup(n).is_none()
-                                && resolve_type(
-                                    &lin_parse::ast::TypeExpr::Named(n.clone(), *sp),
-                                    &self.env,
-                                )
-                                .is_ok() =>
-                        {
+                        Pattern::Ident(n, sp) if self.ident_names_concrete_type(n, *sp) => {
                             Pattern::TypeName(n.clone(), *sp)
                         }
                         other => other.clone(),
                     };
-                    typed_elements.push(self.check_pattern(&elem_pat, &elem_ty)?);
+                    let typed_elem = self.check_pattern(&elem_pat, &elem_ty)?;
+                    if let TypedPattern::Literal(lit) = &typed_elem {
+                        if matches!(scrutinee_ty, Type::Array(_) | Type::FixedArray(_))
+                            && !array_elem_literal_can_match(lit, &elem_ty)
+                        {
+                            self.diagnostics.push(Diagnostic::warning(
+                                lit.span(),
+                                format!(
+                                    "this pattern can never match: element {} is `{}`, but the pattern requires `{}`",
+                                    i, elem_ty, lit.ty()
+                                ),
+                            ));
+                        }
+                    }
+                    typed_elements.push(typed_elem);
                 }
 
                 let mut rest_ty = Type::Array(Box::new(Type::Never));
@@ -417,6 +415,18 @@ impl Checker {
             }
             Pattern::Wildcard(span) => Ok(TypedPattern::Wildcard(*span)),
         }
+    }
+
+    /// Whether an uppercase identifier sub-pattern names a concrete type (so it is an `is T` test)
+    /// rather than a binding. A generic type parameter (`<K>`, defined as a `TypeVar`) is NOT a
+    /// type test: such a name keeps binding.
+    fn ident_names_concrete_type(&self, n: &str, sp: lin_common::Span) -> bool {
+        n.chars().next().is_some_and(|c| c.is_uppercase())
+            && self.env.lookup(n).is_none()
+            && matches!(
+                resolve_type(&lin_parse::ast::TypeExpr::Named(n.to_string(), sp), &self.env),
+                Ok(t) if !matches!(t, Type::TypeVar(_))
+            )
     }
 
     /// A literal (or `null`) element in an irrefutable destructuring array pattern is an error:
@@ -761,5 +771,26 @@ impl Checker {
             ));
         }
         Ok(())
+    }
+}
+
+/// Can a literal array-pattern element ever equal a value of type `elem`? Conservative: unknown
+/// or dynamic element types (AnyVal, type variables, named/opaque types) answer `true`.
+fn array_elem_literal_can_match(lit: &TypedExpr, elem: &Type) -> bool {
+    match elem {
+        Type::Union(ms) => return ms.iter().any(|m| array_elem_literal_can_match(lit, m)),
+        Type::TypeVar(_) | Type::Named(_) | Type::Opaque(_) | Type::Never => return true,
+        _ => {}
+    }
+    let is_num = elem.is_numeric();
+    match lit {
+        TypedExpr::BoolLit(..) => matches!(elem, Type::Bool),
+        TypedExpr::StringLit(s, ..) => match elem {
+            Type::Str => true,
+            Type::StrLit(v) => v == s,
+            _ => false,
+        },
+        TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) => is_num || matches!(elem, Type::IntLit(_)),
+        _ => true,
     }
 }

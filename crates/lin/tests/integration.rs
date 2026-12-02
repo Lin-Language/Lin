@@ -29487,7 +29487,9 @@ fn test_array_pattern_literal_in_destructure_is_error() {
 fn test_array_pattern_literal_arms_not_exhaustive() {
     let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[] | Null): String =>\n  match x\n    is [1, 2] => \"a\"\n    is Null => \"n\"\nprint(f([1, 2]))\n");
     assert!(err.contains("exhaustive"), "{err}");
+}
 
+#[test]
 fn test_nested_val_destructure_of_non_destructurable_is_compile_error() {
     // Review of #120: a nested sub-pattern over a scalar / missing field used to be accepted and
     // read the value with the wrong layout.
@@ -29525,4 +29527,41 @@ val g = (x: AnyVal): AnyVal =>
 print(g({ "a": 1, "b": 2, "c": 3 }))
 "#);
     assert_eq!(output, vec![r#"{"b": 2}"#, r#"{"b": 2, "c": 3}"#]);
+}
+
+#[test]
+fn test_array_pattern_expression_forms_and_generic_param() {
+    // PR #124 review: `x is [..]` / `x has [..]` expression forms test the array; an uppercase
+    // generic type parameter in an array pattern still binds; object-field sub-pattern too.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val p: AnyVal = [1, 2]
+print(p is [1, y])
+print(p is [2, y])
+print(p is [1, 2, 3])
+print(p has [1, ...r])
+print(p has [3, ...r])
+val g = <K>(x: AnyVal): AnyVal =>
+  match x
+    is [K, v] => K
+    else => null
+print(g([7, 8]))
+val g2 = <K>(x: AnyVal): AnyVal =>
+  match x
+    is { "a": K } => K
+    else => null
+print(g2({ "a": 5 }))
+"#);
+    assert_eq!(output, vec!["true", "false", "false", "true", "false", "7", "5"]);
+}
+
+#[test]
+fn test_array_pattern_dangling_minus_is_error() {
+    let err = run_expect_err("import { print } from \"std/io\"\nval n = 1\nval f = (x: AnyVal): String =>\n  match x\n    is [-n, y] => \"a\"\n    else => \"b\"\nprint(f([1, 2]))\n");
+    assert!(err.contains("must be followed by a number literal"), "{err}");
+}
+
+#[test]
+fn test_array_pattern_dead_literal_warns() {
+    let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[]): String =>\n  match x\n    is [\"a\", y] => \"a\"\n    else => \"b\"\nprint(f([1, 2]))\nval z: Int32 = \"force error\"\n");
+    assert!(err.contains("can never match"), "{err}");
 }

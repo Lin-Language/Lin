@@ -1002,7 +1002,7 @@ pub(crate) fn lower_match_pattern(
 /// sub-pattern (nested array/object, literal, type test) must match its element. Element
 /// sub-tests only run once the length check has passed (branch + Phi) so an out-of-range index is
 /// never evaluated.
-fn lower_array_pattern_test(
+pub(crate) fn lower_array_pattern_test(
     elements: &[TypedPattern],
     at_least: bool,
     scrut: Temp,
