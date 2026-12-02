@@ -20,7 +20,7 @@ function getPlatformDir() {
   const arch = process.arch;
   if (os === "win32") return "win32-x64";
   if (os === "darwin") return arch === "arm64" ? "darwin-arm64" : "darwin-x64";
-  return "linux-x64";
+  return arch === "arm64" ? "linux-arm64" : "linux-x64";
 }
 
 function exeName(name) {

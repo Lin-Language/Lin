@@ -37,14 +37,15 @@ case "$os" in
   Linux)
     case "$arch" in
       x86_64|amd64) artifact="lin-linux-x86_64" ;;
-      *) error "unsupported Linux architecture '$arch' (only x86_64 has a prebuilt binary — build from source instead)" ;;
+      aarch64|arm64) artifact="lin-linux-arm64" ;;
+      *) error "unsupported Linux architecture '$arch' (only x86_64 and arm64 have a prebuilt binary — build from source instead)" ;;
     esac ;;
   Darwin)
     case "$arch" in
       arm64|aarch64) artifact="lin-macos-arm64" ;;
       *) error "unsupported macOS architecture '$arch' (only Apple Silicon has a prebuilt binary — build from source instead)" ;;
     esac ;;
-  *) error "unsupported OS '$os' (supported: Linux x86_64, macOS arm64)" ;;
+  *) error "unsupported OS '$os' (supported: Linux x86_64/arm64, macOS arm64)" ;;
 esac
 
 # ---- prerequisites --------------------------------------------------------

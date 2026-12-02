@@ -25,7 +25,7 @@ on:
         required: false
         default: true
       linux_only:
-        description: "Build only the linux-x64 leg (cheap PR dry run)."
+        description: "Build only the Linux legs (x64 + arm64), dropping macOS (cheaper PR dry run)."
         type: boolean
         required: false
         default: false
@@ -45,11 +45,13 @@ jobs:
         run: |
           # lin_features: link LLD into lin for the bundled no-C-compiler toolchain (ADR-089).
           linux='{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","artifact":"lin-linux-x86_64","vsix_platform":"linux-x64","lin_features":"--features embedded-lld"}'
+          # Native arm64 runner (public repos); build-toolchain.sh picks the aarch64 musl target from `uname -m`.
+          linux_arm='{"os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","artifact":"lin-linux-arm64","vsix_platform":"linux-arm64","lin_features":"--features embedded-lld"}'
           macos='{"os":"macos-latest","target":"aarch64-apple-darwin","artifact":"lin-macos-arm64","vsix_platform":"darwin-arm64","lin_features":""}'
           if [ "$LINUX_ONLY" = "true" ]; then
-            echo "matrix={\"include\":[$linux]}" >> "$GITHUB_OUTPUT"
+            echo "matrix={\"include\":[$linux,$linux_arm]}" >> "$GITHUB_OUTPUT"
           else
-            echo "matrix={\"include\":[$linux,$macos]}" >> "$GITHUB_OUTPUT"
+            echo "matrix={\"include\":[$linux,$linux_arm,$macos]}" >> "$GITHUB_OUTPUT"
           fi
 
   build:
@@ -99,8 +101,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-release-
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-release-
 
       - name: Build release binaries
         run: |
