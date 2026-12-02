@@ -5718,6 +5718,71 @@ print(toString(xs.sort(([i1, f1], [i2, f2]) => if i1 == i2 then f1 - f2 else f2 
     );
 }
 
+/// Issue #83 (ADR-096): annotated `val`/`var` (and reassignment) of a concrete integer type inside a
+/// generic body widen after monomorphisation; unannotated bindings and cast arguments stay narrow.
+#[test]
+fn test_contextual_int_widening_generic_annotated_bindings() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toInt64 } from "std/number"
+
+val gen = (x: Number, y: Number) =>
+  val d: Int64 = x - y
+  d
+val genVar = (x: Number, y: Number) =>
+  var e: Int64 = x - y
+  e
+val genSet = (x: Number, y: Number) =>
+  var e: Int64 = 0
+  e = x - y
+  e
+val genPlain = (x: Number, y: Number) =>
+  val d = x - y
+  d
+val genCast = (x: Number, y: Number) =>
+  val d: Int64 = toInt64(x - y)
+  d
+val a: UInt8 = 1
+val b: UInt8 = 4
+print(toString(gen(a, b)))
+print(toString(genVar(a, b)))
+print(toString(genSet(a, b)))
+print(toString(genPlain(a, b)))
+print(toString(genCast(a, b)))
+"#);
+    assert_eq!(output, vec!["-3", "-3", "-3", "253", "253"]);
+}
+
+/// Issue #83 follow-up: record-literal fields, array elements and indexed stores checked against a
+/// concrete integer slot inside a generic body widen too; an unannotated record stays narrow.
+#[test]
+fn test_contextual_int_widening_generic_compound_targets() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val rec = (x: Number, y: Number) =>
+  val r: { "d": Int64 } = { "d": x - y }
+  r["d"]
+val arrSet = (x: Number, y: Number) =>
+  var a: Int64[] = [0, 0]
+  a[1] = x - y
+  a[1]
+val arrLit = (x: Number, y: Number) =>
+  val a: Int64[] = [x - y, 0]
+  a[0]
+val recPlain = (x: Number, y: Number) =>
+  val r = { "d": x - y }
+  r["d"]
+val a: UInt8 = 1
+val b: UInt8 = 4
+print(toString(rec(a, b)))
+print(toString(arrSet(a, b)))
+print(toString(arrLit(a, b)))
+print(toString(recPlain(a, b)))
+"#);
+    assert_eq!(output, vec!["-3", "-3", "-3", "253"]);
+}
+
 /// ADR-096 re-review: std/number casts keep their argument's own width (same-width casts included),
 /// user functions with a wider param DO widen, generic concrete-declared returns widen, and a
 /// generic `takes32((x - y) + z)` with a non-fitting operand compiles and keeps narrow semantics.
@@ -29124,77 +29189,150 @@ print(sane({ "d": 1 }))
     assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
 
+/// Issue #84: an object-pattern literal that can never equal the field's type warns (never errors).
 #[test]
-fn test_int_keyed_map_named_record_values() {
-    // Issue #102: reading a named sealed record out of an integer-keyed map must project the
-    // stored TaggedVal into the packed struct, exactly as the String-keyed path does.
+fn test_dead_literal_object_pattern_warns() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let check = |name: &str, ty: &str, lit: &str| -> (bool, String) {
+        let p = ws.join(format!("target/lin_test_deadlit_{}_{}.lin", id, name));
+        let src = format!(
+            "val f = (x: {{ \"c\": {ty} }}): Int32 =>\n  match x\n    has {{ \"c\": {lit} }} => 1\n    else => 0\n"
+        );
+        fs::write(&p, src).unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout),
+        )
+    };
+    let msg = "this pattern can never match";
+    let warns = [
+        ("null_int", "Int32", "null", "field `c` is `Int32`, but the pattern requires `null`"),
+        ("int_bool", "Boolean", "1", "field `c` is `Boolean`, but the pattern requires `"),
+        ("int_str", "String", "5", "field `c` is `String`, but the pattern requires `"),
+        ("str_int", "Int32", "\"a\"", "field `c` is `Int32`, but the pattern requires `\"a\"`"),
+        ("bool_str", "String", "true", "field `c` is `String`, but the pattern requires `true`"),
+    ];
+    for (n, ty, lit, expect) in warns {
+        let (ok, o) = check(n, ty, lit);
+        assert!(ok, "{n}: warnings must not fail check: {o}");
+        assert!(o.contains(msg) && o.contains(expect), "{n}: should warn with `{expect}`: {o}");
+    }
+    let quiet = [
+        ("any", "AnyVal", "null"),
+        ("union", "Int32 | String", "\"a\""),
+        ("nullable", "Int32 | Null", "null"),
+        ("i64", "Int64", "0"),
+        ("u8", "UInt8", "0"),
+        ("f64", "Float64", "0"),
+        ("str", "String", "\"a\""),
+        ("bool", "Boolean", "true"),
+        ("float_int", "Int32", "1.0"),
+    ];
+    for (n, ty, lit) in quiet {
+        let (ok, o) = check(n, ty, lit);
+        assert!(ok && !o.contains(msg), "{n}: `{lit}` on `{ty}` must not warn: {o}");
+    }
+    // Undeclared key: records allow extra fields (width subtyping), so the arm can match.
+    let p = ws.join(format!("target/lin_test_deadlit_{}_undeclared.lin", id));
+    fs::write(
+        &p,
+        "val f = (r: { \"type\": String }): Int32 =>\n  match r\n    has { \"value\": 1 } => 1\n    else => 0\n",
+    )
+    .unwrap();
+    let out = Command::new(lin_bin())
+        .args(["check", p.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&p);
+    let o = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && !o.contains(msg), "undeclared key must not warn: {o}");
+
+    // String-map scrutinee `{ String: Int32 }`: wrong-typed literal warns; fitting ones don't.
+    for (n, lit, warns) in [("map_str", "\"x\"", true), ("map_int", "1", false), ("map_null", "null", false)] {
+        let p = ws.join(format!("target/lin_test_deadlit_{}_{}.lin", id, n));
+        fs::write(
+            &p,
+            format!("val f = (m: {{ String: Int32 }}): Int32 =>\n  match m\n    has {{ \"a\": {lit} }} => 1\n    else => 0\n"),
+        )
+        .unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        let o = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{n}: {o}");
+        assert_eq!(o.contains(msg), warns, "{n}: {o}");
+    }
+}
+
+#[test]
+fn test_nested_literal_in_recursive_record_array_field() {
+    // Issue #104: a record literal nested in a recursive record's array field must be built like
+    // the bind-first path, not as `null`.
     let output = run_rc_strict(r#"import { print } from "std/io"
-import { values, entries } from "std/object"
-type P = { "x": Int32 }
-type S = { "kind": "a", "n": Int32 } | { "kind": "b", "s": String }
-val j: { Int32: P } = { 1: { "x": 5 }, 2: { "x": 7 } }
-print(j[1])
-print(j[1]["x"])
-print(j[3])
-print(values(j))
-print(entries(j))
-print(j[1] == { "x": 5 })
-val m = j[2]
-match m
-  is P => print("isP")
-  else => print("notP")
-val u: { UInt8: P } = {}
-u[3] = { "x": 9 }
-print(u[3]["x"])
-val k: { Int64: P } = {}
-k[3] = { "x": 9 }
-print(k[3])
-val q: { Int32: S } = { 1: { "kind": "b", "s": "hi" } }
-print(q[1])
-val s: { String: P } = { "a": { "x": 1 } }
-print(s["a"])
+type N = { "v": String, "kids": N[] }
+val t: N = { "v": "a", "kids": [{ "v": "b", "kids": [{ "v": "c", "kids": [] }] }] }
+print(t)
+val k = t["kids"][0]
+print(k["v"])
+print(k["kids"][0]["v"])
+val c: N = { "v": "c", "kids": [] }
+val b: N = { "v": "b", "kids": [c] }
+print(t == { "v": "a", "kids": [b] })
 "#);
     assert_eq!(
         output,
         vec![
-            r#"{"x": 5}"#,
-            "5",
-            "null",
-            r#"[{"x": 5}, {"x": 7}]"#,
-            r#"[[1, {"x": 5}], [2, {"x": 7}]]"#,
+            r#"{"v": "a", "kids": [{"v": "b", "kids": [{"v": "c", "kids": []}]}]}"#,
+            "b",
+            "c",
             "true",
-            "isP",
-            "9",
-            r#"{"x": 9}"#,
-            r#"{"kind": "b", "s": "hi"}"#,
-            r#"{"x": 1}"#,
         ]
     );
 }
 
 #[test]
-fn test_recursive_map_alias_index() {
-    // Issue #97: indexing a directly recursive map alias must not treat `Tree | Null` as a raw
-    // nullable sealed-record pointer.
+fn test_sum_and_recursive_record_values_in_map_literal() {
+    // Issue #105: sum-type values in a map literal printed garbage; a recursive record read back
+    // from a map lost its child (`"l": {}`) and compared unequal.
     let output = run_rc_strict(r#"import { print } from "std/io"
-type Tree = { String: Tree }
-val t: Tree = { "a": { "b": {} }, "c": {} }
-print(t["a"])
-print(t["a"]["b"])
-print(t["a"]["b"]["z"])
-print(t["zz"])
-type ITree = { Int32: ITree }
-val it: ITree = { 1: { 2: {} } }
-print(it[1])
-print(it[1][2])
-print(it[5])
-type Node = { "v": Int32, "kids": { Int32: Node } }
-val n: Node = { "v": 1, "kids": { 7: { "v": 2, "kids": {} } } }
-print(n["kids"][7]["v"])
+type Shape = { "kind": "circle", "r": Float64 } | { "kind": "rect", "w": Float64 }
+val s: Shape = { "kind": "circle", "r": 1.5 }
+val m: { String: Shape } = { "a": s }
+print(m)
+val m1: { String: Shape } = {}
+m1["a"] = s
+print(m1 == m)
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null } } }
+val m2: { String: T } = { "a": t }
+print(m2["a"] == t)
+print(m2["a"])
+val m3: { String: T } = {}
+m3["a"] = t
+print(m3["a"] == t)
+print(m3["a"])
 "#);
     assert_eq!(
         output,
-        vec![r#"{"b": {}}"#, "{}", "null", "null", r#"{"2": {}}"#, "{}", "null", "2"]
+        vec![
+            r#"{"a": {"kind": "circle", "r": 1.5}}"#,
+            "true",
+            "true",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            "true",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+        ]
     );
 }
 
@@ -29302,6 +29440,401 @@ print(st({ "k": { "name": "al", "n": 4 } }))
             r#"{"name": "bob", "n": 3}"#,
             r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
         ]
+    );
+}
+
+#[test]
+fn test_recursive_record_projection_outer_reference_and_union_alias() {
+    // PR #122 review: a `Named(n) | Null` field must be rebuilt with record `n`'s fields, not the
+    // fields of whatever record is being projected (outer reference), and a union-alias nullable
+    // field must keep working.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type T = { "v": Int32, "c": { "w": Int32, "up": T | Null } }
+val inner: T = { "v": 1, "c": { "w": 2, "up": null } }
+val t: T = { "v": 5, "c": { "w": 6, "up": inner } }
+val m: { String: T } = { "a": t }
+print(m["a"] == t)
+print(m["a"])
+type E = { "kind": "leaf", "n": Int32 } | { "kind": "node", "next": E | Null }
+type R = { "v": Int32, "e": E | Null }
+val leaf: E = { "kind": "leaf", "n": 4 }
+val nd: E = { "kind": "node", "next": leaf }
+val r: R = { "v": 1, "e": nd }
+val mr: { String: R } = { "k": r }
+print(mr["k"] == r)
+print(mr["k"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "true",
+            r#"{"v": 5, "c": {"w": 6, "up": {"v": 1, "c": {"w": 2, "up": null}}}}"#,
+            "true",
+            r#"{"v": 1, "e": {"kind": "node", "next": {"kind": "leaf", "n": 4}}}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_record_projection_with_debug_info() {
+    // PR #122 review: the generated projection helper must not inherit the caller's DILocation
+    // (the LLVM verifier rejects a `!dbg` pointing at another subprogram). Project a recursive
+    // record read from a map in two different functions under `--debug`.
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, r#"import { print } from "std/io"
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null } } }
+val m: { String: T } = { "a": t }
+val first = (k: String): Int32 =>
+  val x = m[k]
+  if x == null then 0 else x["v"]
+val second = (k: String): Int32 =>
+  val y = m[k]
+  print(y)
+  1
+print(first("a"))
+print(second("a"))
+"#).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", "--debug", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "debug build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "1",
+            r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
+            "1",
+        ]
+    );
+}
+
+#[test]
+fn test_mutually_recursive_records_all_operations() {
+    // Issue #125: a record field typed `B | Null` (B recursing back to A, or a non-recursive nullable
+    // record) was boxed verbatim as a raw struct pointer when a record was materialized into a map
+    // (`m[k] = a`). Covers a 2-cycle (A <-> B) and a 3-cycle (P -> Q -> R -> P): literal and
+    // bind-first construction, print, `==`, map / array store + read-back, AnyVal round-trip, depth 3+.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "x": Int32, "b": B | Null }
+type B = { "y": Int32, "a": A | Null }
+val a: A = { "x": 1, "b": { "y": 2, "a": null } }
+print(a)
+val b0: B = { "y": 4, "a": null }
+val a1: A = { "x": 3, "b": b0 }
+print(a1)
+val m: { String: A } = {}
+m["k"] = a
+print(m)
+print(m["k"])
+print(m["k"] == a)
+print(m["k"] == a1)
+val arr: A[] = [a, a1]
+print(arr)
+print(arr[1])
+print(arr[0] == a)
+val deep: A = { "x": 1, "b": { "y": 2, "a": { "x": 3, "b": { "y": 4, "a": null } } } }
+print(deep)
+val md: { String: A } = { "d": deep }
+print(md["d"])
+print(md["d"] == deep)
+val j: AnyVal = deep
+print(j)
+match j
+  is A =>
+    print(j == deep)
+    print(j)
+  else => print("no match A")
+type P = { "p": Int32, "q": Q | Null }
+type Q = { "q": Int32, "r": R | Null }
+type R = { "r": Int32, "p": P | Null }
+val p: P = { "p": 1, "q": { "q": 2, "r": { "r": 3, "p": { "p": 4, "q": null } } } }
+print(p)
+val mp: { String: P } = {}
+mp["k"] = p
+print(mp)
+print(mp["k"] == p)
+val ap: P[] = [p]
+print(ap)
+print(ap[0] == p)
+val jp: AnyVal = p
+print(jp)
+match jp
+  is P =>
+    print(jp == p)
+    print(jp)
+  else => print("no match P")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"x": 1, "b": {"y": 2, "a": null}}"#,
+            r#"{"x": 3, "b": {"y": 4, "a": null}}"#,
+            r#"{"k": {"x": 1, "b": {"y": 2, "a": null}}}"#,
+            r#"{"x": 1, "b": {"y": 2, "a": null}}"#,
+            r#"true"#,
+            r#"false"#,
+            r#"[{"x": 1, "b": {"y": 2, "a": null}}, {"x": 3, "b": {"y": 4, "a": null}}]"#,
+            r#"{"x": 3, "b": {"y": 4, "a": null}}"#,
+            r#"true"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"true"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"true"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}"#,
+            r#"{"k": {"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}}"#,
+            r#"true"#,
+            r#"[{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}]"#,
+            r#"true"#,
+            r#"{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}"#,
+            r#"true"#,
+            r#"{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}"#,
+        ]
+    );
+}
+
+#[test]
+fn nested_self_call_not_tail_interpolation() {
+    let out = run(r#"import { print } from "std/io"
+val g = (n: Int32): String => if n == 0 then "z" else "${g(n - 1)}${n}"
+print(g(2))
+val h = (n: Int32): String =>
+  match n
+    is 0 => "z"
+    else => "[${h(n - 1)}|${n}]"
+print(h(2))
+"#);
+    assert_eq!(out, vec!["z12", "[[z|1]|2]"]);
+}
+
+#[test]
+fn nested_self_call_not_tail_array_and_spread() {
+    let out = run(r#"import { print } from "std/io"
+val a = (n: Int32): Int32[] => if n == 0 then [9] else [a(n - 1)[0], n]
+print(a(2))
+val f = (n: Int32): Int32[] => if n == 0 then [9] else [...f(n - 1), n]
+print(f(2))
+val e = (n: Int32): Int32[] => if n == 0 then [] else [n, ...e(n - 1)]
+print(e(2))
+val m = (n: Int32): Int32[] => if n == 0 then [0] else [n, ...m(n - 1), n]
+print(m(2))
+val ma = (n: Int32): Int32[] =>
+  match n
+    is 0 => [9]
+    else => [...ma(n - 1), n]
+print(ma(2))
+"#);
+    assert_eq!(out, vec!["[9, 2]", "[9, 1, 2]", "[2, 1]", "[2, 1, 0, 1, 2]", "[9, 1, 2]"]);
+}
+
+#[test]
+fn nested_self_call_not_tail_objects_and_computed_keys() {
+    let out = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+type R = { "d": Int32, "n": Int32 }
+val o = (n: Int32): R => if n == 0 then { "d": 0, "n": 0 } else { "d": o(n - 1)["d"] + 1, "n": n + o(n - 1)["n"] }
+print(o(3))
+type W = { "in": Int32[], "k": Int32 }
+val w = (n: Int32): W => if n == 0 then { "in": [], "k": 0 } else { "in": [...w(n - 1)["in"], n], "k": n }
+print(w(3))
+val ml = (n: Int32): { String: Int32 } => if n == 0 then { ["a"]: 0 } else { ["${n}"]: length(ml(n - 1)) }
+print(ml(2))
+"#);
+    assert_eq!(out, vec![r#"{"d": 3, "n": 6}"#, r#"{"in": [1, 2, 3], "k": 3}"#, r#"{"2": 1}"#]);
+}
+
+#[test]
+fn nested_self_call_not_tail_index_args_and_operators() {
+    let out = run(r#"import { print } from "std/io"
+val k = (n: Int32): Int32 => if n == 0 then 0 else [k(n - 1)][0] + 1
+print(k(3))
+val ix = (n: Int32): Int32 => if n == 0 then 0 else [1, 2, 3, 4][ix(n - 1)]
+print(ix(3))
+val u = (n: Int32): Int32 => if n == 0 then 0 else -u(n - 1) - 1
+print(u(3))
+val id = (x: Int32): Int32 => x
+val a = (n: Int32): Int32 => if n == 0 then 0 else id(a(n - 1)) + 1
+print(a(3))
+val b = (n: Int32): Int32 => if n == 0 then 0 else id(b(n - 1))
+print(b(3))
+val c = (n: Int32): Int32 => if n == 0 then 7 else id(c(n - 1) + 1)
+print(c(3))
+val d = (n: Int32): Boolean => if n == 0 then true else (d(n - 1) is Boolean) && n > 0
+print(d(3))
+val nn = (n: Int32): Int32 | Null => if n == 0 then null else (nn(n - 1) ?? 10) + n
+print(nn(3))
+val d2 = (x: Int32): Int32 => x + 1
+val dc = (n: Int32): Int32 => if n == 0 then 0 else d2(dc(n - 1)).d2()
+print(dc(3))
+"#);
+    assert_eq!(out, vec!["3", "3", "-1", "3", "0", "10", "true", "16", "6"]);
+}
+
+/// Genuine tail recursion must STILL be a loop: 10M iterations at -O0 would overflow the stack
+/// if the TCO jump were lost.
+fn run_no_opt(source: &str) -> Vec<String> {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_tco_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_tco_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(run_out.status.success(), "runtime error (stack overflow?):\nstderr: {}", String::from_utf8_lossy(&run_out.stderr));
+    String::from_utf8_lossy(&run_out.stdout).lines().map(|l| l.to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+#[test]
+fn genuine_tail_recursion_still_loops_no_opt() {
+    let out = run_no_opt(r#"import { print } from "std/io"
+val viaIf = (n: Int32, acc: Int64): Int64 => if n == 0 then acc else viaIf(n - 1, acc + 1)
+print(viaIf(10000000, 0))
+val viaMatch = (n: Int32, acc: Int64): Int64 =>
+  match n
+    is 0 => acc
+    else => viaMatch(n - 1, acc + 2)
+print(viaMatch(10000000, 0))
+val viaBlock = (n: Int32, acc: Int64): Int64 =>
+  if n == 0 then acc
+  else
+    val m = n - 1
+    viaBlock(m, acc + 1)
+print(viaBlock(10000000, 0))
+val viaNested = (n: Int32, acc: Int64): Int64 =>
+  if n == 0 then acc
+  else
+    match n % 2
+      is 0 => viaNested(n - 1, acc + 1)
+      else => if n > 0 then viaNested(n - 1, acc + 1) else acc
+print(viaNested(10000000, 0))
+"#);
+    assert_eq!(out, vec!["10000000", "20000000", "10000000", "10000000"]);
+}
+
+#[test]
+fn nested_self_call_not_tail_match_scrutinee_guard_and_fromjson() {
+    let out = run(r#"import { print } from "std/io"
+val p = (n: Int32): Int32 => if n == 0 then 0 else match p(n - 1)
+  is 0 => 1
+  else => 2
+print(p(1))
+print(p(2))
+val gd = (n: Int32): Int32 => if n == 0 then 0 else match n
+  is Int32 when gd(n - 1) == 0 => 10
+  else => 20
+print(gd(1))
+print(gd(2))
+type T = { "a": Int32 }
+val fj = (n: Int32): AnyVal => if n == 0 then { "a": 7 } else fromJson(T, fj(n - 1))
+print(fj(2))
+val fj2 = (n: Int32): AnyVal => if n == 0 then { "a": 7 } else T.fromJson(fj2(n - 1))
+print(fj2(2))
+"#);
+    assert_eq!(out, vec!["1", "2", "10", "20", r#"{"a": 7}"#, r#"{"a": 7}"#]);
+}
+
+#[test]
+fn coalesce_right_operand_still_tail_calls_no_opt() {
+    let out = run_no_opt(r#"import { print } from "std/io"
+val lookup = (i: Int32): Int32 | Null => if i >= 10000000 then 42 else null
+val find = (i: Int32): Int32 | Null => lookup(i) ?? find(i + 1)
+print(find(0))
+"#);
+    assert_eq!(out, vec!["42"]);
+}
+
+#[test]
+fn test_int_keyed_map_named_record_values() {
+    // Issue #102: reading a named sealed record out of an integer-keyed map must project the
+    // stored TaggedVal into the packed struct, exactly as the String-keyed path does.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+type P = { "x": Int32 }
+type S = { "kind": "a", "n": Int32 } | { "kind": "b", "s": String }
+val j: { Int32: P } = { 1: { "x": 5 }, 2: { "x": 7 } }
+print(j[1])
+print(j[1]["x"])
+print(j[3])
+print(values(j))
+print(entries(j))
+print(j[1] == { "x": 5 })
+val m = j[2]
+match m
+  is P => print("isP")
+  else => print("notP")
+val u: { UInt8: P } = {}
+u[3] = { "x": 9 }
+print(u[3]["x"])
+val k: { Int64: P } = {}
+k[3] = { "x": 9 }
+print(k[3])
+val q: { Int32: S } = { 1: { "kind": "b", "s": "hi" } }
+print(q[1])
+val s: { String: P } = { "a": { "x": 1 } }
+print(s["a"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"x": 5}"#,
+            "5",
+            "null",
+            r#"[{"x": 5}, {"x": 7}]"#,
+            r#"[[1, {"x": 5}], [2, {"x": 7}]]"#,
+            "true",
+            "isP",
+            "9",
+            r#"{"x": 9}"#,
+            r#"{"kind": "b", "s": "hi"}"#,
+            r#"{"x": 1}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_map_alias_index() {
+    // Issue #97: indexing a directly recursive map alias must not treat `Tree | Null` as a raw
+    // nullable sealed-record pointer.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { String: Tree }
+val t: Tree = { "a": { "b": {} }, "c": {} }
+print(t["a"])
+print(t["a"]["b"])
+print(t["a"]["b"]["z"])
+print(t["zz"])
+type ITree = { Int32: ITree }
+val it: ITree = { 1: { 2: {} } }
+print(it[1])
+print(it[1][2])
+print(it[5])
+type Node = { "v": Int32, "kids": { Int32: Node } }
+val n: Node = { "v": 1, "kids": { 7: { "v": 2, "kids": {} } } }
+print(n["kids"][7]["v"])
+"#);
+    assert_eq!(
+        output,
+        vec![r#"{"b": {}}"#, "{}", "null", "null", r#"{"2": {}}"#, "{}", "null", "2"]
     );
 }
 
