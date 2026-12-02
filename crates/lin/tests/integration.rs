@@ -3165,6 +3165,361 @@ m.keys().for(key => print(key))
 }
 
 #[test]
+fn test_values_entries_return_native_key_and_value_types() {
+    // ADR-090: `values`/`entries` are generic over the map's key and value types. A `{ UInt8: Float64 }`
+    // map yields `Float64[]` and `[UInt8, Float64][]` — the annotations only type-check because the
+    // results really are those types, and the arithmetic reads them natively (flat Float64 values,
+    // integer keys that re-index the map). `fromEntries` round-trips the integer-keyed map.
+    let output = run(r#"import { print } from "std/io"
+import { values, entries, fromEntries } from "std/object"
+import { toString } from "std/string"
+
+var m: { UInt8: Float64 } = {}
+m[3] = 1.5
+m[10] = 2.25
+val v: Float64[] = m.values()
+val e: [UInt8, Float64][] = m.entries()
+print(toString(v[0] + v[1]))
+print(toString(e[1][0] + 1))
+print(toString(m[e[1][0]] ?? 0.0))
+m.entries(([k, x]) => print("${ toString(k * 2) }:${ toString(x * 2.0) }"))
+val back: { UInt8: Float64 } = m.entries().fromEntries()
+print(toString(back[10] ?? 0.0))
+
+var s: { String: Int32 } = {}
+s["a"] = 1
+s["b"] = 2
+val sv: Int32[] = s.values()
+val se: [String, Int32][] = s.entries()
+print(toString(sv[0] + sv[1] * 10))
+print("${ se[1][0] }=${ toString(se[1][1] + 40) }")
+
+var i: { Int32: String } = {}
+i[-5] = "neg"
+i[7] = "seven"
+i.entries(([k, w]) => print("${ toString(k - 1) } ${ w }"))
+"#);
+    assert_eq!(
+        output,
+        vec!["3.75", "11", "2.25", "6:3.0", "20:4.5", "2.25", "21", "b=42", "-6 neg", "6 seven"]
+    );
+}
+
+#[test]
+fn test_values_entries_sealed_record_values_and_nulls() {
+    // ADR-090: a sealed-record value type yields a PACKED `Point[]` (built by typed `push`, so the
+    // layout matches what the repr pass assumes), and a null-valued entry is kept, not dropped.
+    let output = run(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+type Point = { "x": Int32, "y": Int32 }
+var pm: { String: Point } = {}
+pm["a"] = { "x": 1, "y": 2 }
+pm["b"] = { "x": 3, "y": 4 }
+val ps: Point[] = pm.values()
+print(toString(ps[1]["x"] + ps[0]["y"]))
+print(toString(pm.entries()[0][1]["y"]))
+pm.entries(([k, p]) => print("${ k } ${ toString(p["x"] + p["y"]) }"))
+
+var nm: { String: Int32 | Null } = {}
+nm["a"] = 1
+nm["b"] = null
+print(toString(length(nm.values())))
+print(toString(nm.entries()))
+"#);
+    assert_eq!(output, vec!["5", "2", "a 3", "b 7", "2", "[[\"a\", 1], [\"b\", null]]"]);
+}
+
+#[test]
+fn test_values_entries_record_and_anyval_default_to_string_anyval() {
+    // ADR-090: a record / `AnyVal` object gives `K = String`, `V = AnyVal` (sound: its values reach
+    // the generic body boxed). Non-object arguments are still rejected.
+    let output = run(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+import { toString } from "std/string"
+
+val r = { "a": 1, "b": "x" }
+val rv: AnyVal[] = r.values()
+val re: [String, AnyVal][] = r.entries()
+print(toString(rv))
+print(re[1][0])
+r.entries(([k, v]) => print("${ k }=${ toString(v) }"))
+val j: AnyVal = { "q": [1, 2] }
+print(toString(j.entries()))
+val five: AnyVal = 5
+print(toString(five.values()))
+"#);
+    assert_eq!(output, vec!["[1, \"x\"]", "b", "a=1", "b=x", "[[\"q\", [1, 2]]]", "[]"]);
+
+    for bad in ["values(5)", "values([1, 2])", "entries(\"s\")", "entries(5, x => x)"] {
+        let err = run_expect_err(&format!(
+            "import {{ values, entries }} from \"std/object\"\nval x = {bad}\n"
+        ));
+        assert!(
+            err.contains("Argument 1 has type") || err.contains("no matching overload"),
+            "expected arg-type rejection for {bad}, got: {err}"
+        );
+    }
+    // A record must not leak a `?T` result type: the element type is AnyVal, so assigning to a
+    // concrete scalar array is an error naming `AnyVal[]`.
+    let err = run_expect_err(
+        "import { values } from \"std/object\"\nval r = { \"a\": 1 }\nval x: Boolean = r.values()\n",
+    );
+    assert!(err.contains("AnyVal[]"), "expected AnyVal[] result type, got: {err}");
+}
+
+#[test]
+fn test_generic_map_key_stays_invariant_outside_overload_selection() {
+    // ADR-090 review regression: a `{ K: V }` map param must NOT admit a map of a DIFFERENT key
+    // type anywhere except via instantiation. Both programs used to type-check and then crash
+    // (segfault / misaligned pointer) reading an int-keyed map as a String-keyed one.
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { for } from "std/iter"
+val takesStr = (m: { String: Int32 }): Null => keys(m).for(k => print("k=${ k }"))
+val gen = <K, V>(m: { K: V }): Null => takesStr(m)
+var u: { UInt8: Int32 } = {}
+u[3] = 1
+gen(u)
+"#);
+    assert!(err.contains("expected { String: Int32 }"), "expected key-type rejection, got: {err}");
+
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { for } from "std/iter"
+val both = <K, V>(a: { K: V }, b: { K: V }): Null => keys(b).for(k => print(k))
+var s: { String: Int32 } = {}
+s["a"] = 1
+var u: { UInt8: Int32 } = {}
+u[3] = 1
+both(s, u)
+"#);
+    assert!(err.contains("Argument") && err.contains("UInt8"), "expected key mismatch, got: {err}");
+
+    // A user generic over `{ K: V }` still works at a matching key type.
+    let out = run(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { for } from "std/iter"
+val both = <K, V>(a: { K: V }, b: { K: V }): Null => keys(b).for(k => print(k + 1))
+var u: { UInt8: Int32 } = {}
+u[3] = 1
+both(u, u)
+"#);
+    assert_eq!(out, vec!["4"]);
+}
+
+#[test]
+fn test_record_into_user_generic_map_param_is_rejected() {
+    // ADR-090 review regression: a record / AnyVal object flows into a generic `{ K: V }` param
+    // ONLY for std/object's read-only keys/values/entries. A user generic could bind `V` from
+    // another argument and read/write the record at the wrong type.
+    let err = run_expect_err(r#"import { print } from "std/io"
+type R = { "a": Int32, "s": String }
+val setIt = <K, V>(m: { K: V }, k: K, v: V): Null => m[k] = v
+val r: R = { "a": 1, "s": "x" }
+setIt(r, "a", 5)
+print(r)
+"#);
+    assert!(err.contains("expected a map"), "expected record-is-not-a-map rejection, got: {err}");
+}
+
+#[test]
+fn test_record_gate_resolves_the_import_binding_not_the_name() {
+    // ADR-090 review regression: the record admission is keyed on the callee's BINDING, not its
+    // name. A nested generic named `values` that shadows the std/object import must not admit a
+    // record (it would read the `String` field as the `Int32` `V` bound from `d`).
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { values } from "std/object"
+val f = (): Int32 =>
+  val values = <K, V>(m: { K: V }, d: V): V => d
+  val r = { "a": "str" }
+  val x: Int32 = values(r, 5)
+  x
+print(f())
+"#);
+    assert!(err.contains("expected a map (an index-signature map value)"), "expected record rejection, got: {err}");
+    assert!(!err.contains("?T"), "diagnostic must not leak raw TypeVar ids: {err}");
+
+    // Only a DIRECT call of the import admits a record; an alias does not (documented).
+    let err = run_expect_err(r#"import { keys } from "std/object"
+val ks = keys
+val x = ks({ "a": 1 })
+"#);
+    assert!(err.contains("expected a map"), "expected alias rejection, got: {err}");
+
+    // A bare `{}` literal into a user generic `{ K: V }` keeps compiling (an empty map).
+    let out = run(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { length } from "std/array"
+val size = <K, V>(m: { K: V }): Int32 => keys(m).length()
+print(size({}))
+"#);
+    assert_eq!(out, vec!["0"]);
+}
+
+#[test]
+fn test_empty_object_literal_does_not_seed_generic_map_key() {
+    // ADR-090 review regression: an empty `{}` into a user generic `{ K: V }` must not pin
+    // `K := String, V := AnyVal` ahead of the other arguments; it is typed AS the resolved map
+    // (so an `{ Int32: V }` instance gets a real Int-keyed map that it can write and re-read).
+    let out = run(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { length } from "std/array"
+import { for } from "std/iter"
+val f = <K, V>(m: { K: V }, k: K): Int32 => 0
+print(f({}, 3))
+val g = <K, V>(m: { K: V }, d: V): V => d
+print(g({}, 5) + 1)
+val put = <K, V>(m: { K: V }, k: K, v: V): Int32 =>
+  m[k] = v
+  keys(m).for(x => print(x + 1))
+  keys(m).length()
+print(put({}, 7, "seven"))
+val size = <K, V>(m: { K: V }): Int32 => keys(m).length()
+print(size({}))
+"#);
+    assert_eq!(out, vec!["0", "6", "8", "1", "0"]);
+}
+
+#[test]
+fn test_empty_object_literal_rejects_non_key_k_and_supports_partial_application() {
+    // ADR-090 review regression: with `{}` no longer pinning `K`, another argument must not bind
+    // it to a non-key type (these used to panic codegen or build silently).
+    for (call, key) in [
+        ("h({}, 1.5, 1)", "Float64"),
+        ("h({}, true, 1)", "Boolean"),
+        ("put({}, [1, 2], 2)", "Int32[]"),
+    ] {
+        let err = run_expect_err(&format!(
+            "val h = <K, V>(m: {{ K: V }}, k: K, d: V): V | Null => m[k]\nval put = <K, V>(m: {{ K: V }}, k: K, v: V): Null => m[k] = v\nval x = {call}\n"
+        ));
+        assert!(
+            err.contains("a map key must be String or an integer type") && err.contains(key),
+            "expected non-key rejection for {call}, got: {err}"
+        );
+    }
+    // Partial application over a `{}` falls back to `K = String, V = AnyVal`.
+    let out = run(r#"import { print } from "std/io"
+val put = <K, V>(m: { K: V }, k: K, v: V): Int32 =>
+  m[k] = v
+  0
+val p = put({},)
+print(p("x", 4))
+"#);
+    assert_eq!(out, vec!["0"]);
+}
+
+#[test]
+fn test_generic_map_key_never_binds_a_non_key_type() {
+    // ADR-090 review: the tagged-key runtime path faults on a non-key (Null/Bool/Float) key, which
+    // must be unreachable from well-typed code — a nullable key argument is rejected statically.
+    let err = run_expect_err(r#"val setIt = <K, V>(m: { K: V }, k: K, v: V): Null => m[k] = v
+var m: { Int32: Int32 } = {}
+val k: Int32 | Null = null
+setIt(m, k, 1)
+"#);
+    assert!(err.contains("Argument"), "expected nullable-key rejection, got: {err}");
+
+    // Two aliases of ONE generic, both specialized at the same type, stay correct.
+    let out = run(r#"import { print } from "std/io"
+import { values as a, values as b } from "std/object"
+var s: { String: Int32 } = {}
+s["x"] = 4
+print(a(s)[0] + b(s)[0])
+"#);
+    assert_eq!(out, vec!["8"]);
+}
+
+#[test]
+fn test_same_named_generics_across_modules_get_distinct_specializations() {
+    // ADR-090 review regression: an imported generic (`values as ov`) and a LOCAL generic of the
+    // same source name, specialized at the same type, must not mint the same symbol.
+    let out = run(r#"import { print } from "std/io"
+import { values as ov } from "std/object"
+import { toString } from "std/string"
+val values = <K, V>(m: { K: V }): Int32 => 42
+var s: { String: Int32 } = {}
+s["a"] = 7
+print(toString(ov(s)[0] + values(s)))
+"#);
+    assert_eq!(out, vec!["49"]);
+}
+
+#[test]
+fn test_entries_callback_non_inlinable_over_int_keyed_map() {
+    // ADR-090 review regression: a NON-inlinable callback (a closure returned by a call) sends
+    // `entries(m, f)` through the type-erased generic body, which must dispatch the map lookup on
+    // the runtime key tag (it used to read the UInt8 key box as a String and segfault).
+    let out = run(r#"import { print } from "std/io"
+import { entries } from "std/object"
+import { toString } from "std/string"
+
+var m: { UInt8: Float64 } = {}
+m[3] = 1.5
+m[10] = 2.25
+val mk = (n: Int32): ([UInt8, Float64]) => Null => (p: [UInt8, Float64]) => print("${ toString(p[0] + 1) } ${ toString(p[1] * 2.0) }")
+m.entries(mk(100))
+
+type Point = { "x": Int32, "y": Int32 }
+var pm: { String: Point } = {}
+pm["a"] = { "x": 1, "y": 2 }
+val mkP = (n: Int32): ([String, Point]) => Null => (p: [String, Point]) => print("${ p[0] } ${ toString(p[1]["x"] + p[1]["y"] + n) }")
+pm.entries(mkP(100))
+
+var im: { Int32: String } = {}
+im[-4] = "neg"
+val mkI = (n: Int32): ([Int32, String]) => Null => (p: [Int32, String]) => print("${ toString(p[0] * n) } ${ p[1] }")
+im.entries(mkI(2))
+"#);
+    assert_eq!(out, vec!["4 3.0", "11 4.5", "a 103", "-8 neg"]);
+}
+
+#[test]
+fn test_values_entries_never_take_boxed_fallback_under_spec_budget() {
+    // ADR-090 review regression: with the specialization budget exhausted, a generic falls back to
+    // its type-erased body, whose TAGGED `V[]` result a flat `Float64[]` / `Int32[]` reader would
+    // misread (it read 0). std/object's array-returning wrappers are exempt from the budget.
+    let (_stderr, out) = run_with_spec_budget(r#"import { print } from "std/io"
+import { keys, values, entries, fromEntries } from "std/object"
+import { toString } from "std/string"
+
+var m: { UInt8: Float64 } = {}
+m[3] = 1.5
+m[10] = 2.25
+val v = m.values()
+print(toString(v[0] + 1.0))
+val e = m.entries()
+print(toString(e[1][0] + 1))
+print(toString(m.keys()[0] + 1))
+var s: { String: Int32 } = {}
+s["a"] = 1
+s["b"] = 2
+print(toString(s.values()[1] + 40))
+val back: { UInt8: Float64 } = m.entries().fromEntries()
+print(toString(back[10] ?? 0.0))
+m.entries(([k, x]) => print(toString(k * 2)))
+"#, "0");
+    assert_eq!(out, vec!["2.5", "11", "4", "42", "2.25", "6", "20"]);
+}
+
+#[test]
+fn test_same_named_generic_overloads_get_distinct_specializations() {
+    // ADR-090 review regression: two same-module overloads of one generic, instantiated at the
+    // SAME type args, must mint distinct specialization symbols (they used to collide and codegen
+    // bound one overload's call to the other's body).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val pick = <T>(a: T[]): T => a[0]
+val pick = <T>(a: T[], i: Int32): T => a[i]
+val xs = [10, 20, 30]
+print(toString(pick(xs) + pick(xs, 2)))
+"#);
+    assert_eq!(out, vec!["40"]);
+}
+
+#[test]
 fn test_chained_nested_map_index_resolves_value_type_and_narrows() {
     // ADR-087: a chained index `idx[a][b]` over a nested map `{ String: { K: V } }` resolves to
     // `V | Null` — identical to binding the intermediate — rather than collapsing to a fresh
@@ -24641,6 +24996,60 @@ print("${m2["missing"] ?? -1}")
     assert_eq!(output, vec!["1", "2", "-1"]);
 }
 
+/// Build `source` under `LIN_VERIFY_RC=strict` (the static RC-balance verifier fails the build on
+/// any imbalance), run the binary, and return its stdout lines.
+fn run_rc_strict(source: &str) -> Vec<String> {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(
+        compile.status.success(),
+        "strict build failed:\nstderr: {}",
+        String::from_utf8_lossy(&compile.stderr),
+    );
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect()
+}
+
+#[test]
+fn test_map_spread_nullable_sealed_record() {
+    // Issue #31: spreading a `P | Null` (sealed named record) into a map must materialize the
+    // packed struct (not read it as a LinMap) and treat null as a no-op.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val pn: P | Null = p
+val nn: P | Null = null
+val k = "a"
+print({ ...pn, [k]: 9 })
+print({ ...nn, [k]: 9 })
+val viaIf: { String: Int32 } = { ...(if true then p else null), "b": 9 }
+print(viaIf)
+val viaIfNull: { String: Int32 } = { ...(if false then p else null), "b": 9 }
+print(viaIfNull)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"x": 1, "y": 2, "a": 9}"#,
+            r#"{"a": 9}"#,
+            r#"{"x": 1, "y": 2, "b": 9}"#,
+            r#"{"b": 9}"#,
+        ]
+    );
+}
+
 #[test]
 fn test_computed_key_reduce_string_frequency() {
     // `{ ...acc, [id]: … }` in a reduce callback with a `{ String: Int32 }` seed.
@@ -25240,15 +25649,15 @@ g(m)
 
 #[test]
 fn test_uint64_map_entries_and_keys_are_unsigned() {
-    // The untyped `entries`/`keys` bridges box an unsigned-keyed map's keys as UInt64 (was
-    // Int64), so std/object's key stringification yields the unsigned decimal (was "-1").
+    // An unsigned-keyed map's keys are UInt64, not Int64 (was "-1"). Since ADR-090 `entries`
+    // returns the NATIVE key type (`[UInt64, Int32][]`), so the key prints as an unsigned integer.
     let output = run(r#"import { print } from "std/io"
 import { entries } from "std/object"
 val w: UInt64 = 18446744073709551615
 val m = { [w]: 1 }
 print(m.entries())
 "#);
-    assert_eq!(output, vec![r#"[["18446744073709551615", 1]]"#]);
+    assert_eq!(output, vec![r#"[[18446744073709551615, 1]]"#]);
 }
 
 #[test]
@@ -27356,5 +27765,86 @@ fn test_int_keyed_map_object_pattern_rejected_in_params_and_match_and_aliases() 
         let (ok, msg) = check_source(src);
         assert!(!ok, "expected a type error for:\n{src}\ngot ok: {msg}");
         assert!(msg.contains("cannot destructure an integer-keyed map"), "src:\n{src}\ngot: {msg}");
+    }
+}
+
+#[test]
+fn test_anyval_map_not_assignable_to_concrete_map() {
+    // Issue #30 / ADR-093: `{ String: AnyVal } -> { String: Int64 }` does no value conversion,
+    // so it must be rejected (the string would be read back as an Int64).
+    let err = run_expect_err(r#"import { print } from "std/io"
+val m: { String: AnyVal } = { "q": "str" }
+val z: { String: Int64 } = m
+print(((z["q"] ?? 0) + 1))
+"#);
+    assert!(err.contains("fromJson"), "expected the fromJson hint, got: {err}");
+}
+
+#[test]
+fn test_anyval_array_not_assignable_to_concrete_array() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val a: AnyVal[] = ["s"]
+val z: Int64[] = a
+print(z[0] + 1)
+"#);
+    assert!(err.contains("fromJson"), "expected the fromJson hint, got: {err}");
+}
+
+#[test]
+fn test_concrete_map_and_array_still_widen_to_anyval_containers() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val m: { String: Int64 } = { "q": 1 }
+val w: { String: AnyVal } = m
+val a: Int64[] = [1, 2]
+val b: AnyVal[] = a
+print(toString(w))
+print(toString(b))
+"#);
+    assert_eq!(output, vec![r#"{"q": 1}"#, "[1, 2]"]);
+}
+
+#[test]
+fn test_anyval_map_decodes_via_fromjson() {
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { toString } from "std/string"
+type Counts = { String: Int64 }
+val m: AnyVal = { "q": 5 }
+val z = Counts.fromJson(m)
+print(toString(z))
+"#);
+    assert_eq!(output, vec![r#"{"q": 5}"#]);
+}
+
+#[test]
+fn test_anyval_container_target_containing_anyval_still_allowed() {
+    // ADR-093: a target that itself mentions AnyVal (union / alias) is not "concrete".
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Blob = AnyVal
+val a: AnyVal[] = ["s"]
+val u: (AnyVal | Null)[] = a
+val b: Blob[] = a
+val m: { String: AnyVal } = { "q": "s" }
+val e: { String: AnyVal | Error } = m
+print(toString(u))
+print(toString(b))
+print(toString(e))
+"#);
+    assert_eq!(output, vec![r#"["s"]"#, r#"["s"]"#, r#"{"q": "s"}"#]);
+}
+
+#[test]
+fn test_anyval_in_union_alias_fixed_and_record_not_assignable_to_concrete() {
+    for src in [
+        "val a: (AnyVal | Null)[] = [\"s\"]\nval z: (Int64 | Null)[] = a\n",
+        "val a: [AnyVal, AnyVal] = [\"s\", \"t\"]\nval z: Int64[] = a\n",
+        "val a: [AnyVal, AnyVal] = [\"s\", \"t\"]\nval z: [Int64, Int64] = a\n",
+        "type A = { \"q\": AnyVal }\ntype B = { \"q\": Int64 }\nval a: A = { \"q\": \"s\" }\nval z: B = a\n",
+        "type Dyn = AnyVal\nval a: Dyn[] = [\"s\"]\nval z: Int64[] = a\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{src}print(1)\n"));
+        assert!(err.contains("Expected type"), "expected rejection for:\n{src}\ngot: {err}");
     }
 }

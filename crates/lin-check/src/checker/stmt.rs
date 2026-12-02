@@ -397,9 +397,13 @@ impl Checker {
                             local_name.clone(),
                             (path.clone(), binding.name.clone()),
                         );
+                        let reads_object = is_object_map_reader(path, &binding.name);
                         for (ty, symbol) in members {
                             let (slot, _dup) =
                                 self.env.define_fn_overload(local_name.clone(), ty.clone(), None);
+                            if reads_object {
+                                self.object_map_reader_slots.insert(slot);
+                            }
                             import_slots.push(ImportSlot {
                                 name: binding.name.clone(),
                                 slot,
@@ -454,6 +458,9 @@ impl Checker {
                     } else {
                         self.env.define(local_name.clone(), ty.clone(), false)
                     };
+                    if is_object_map_reader(path, &binding.name) {
+                        self.object_map_reader_slots.insert(slot);
+                    }
                     // Record this binding's origin so a later `replace <local_name> = ...`
                     // (ADR-046) can resolve the imported export it targets.
                     self.import_origins.insert(
@@ -604,4 +611,10 @@ impl Checker {
             }
         }
     }
+}
+
+/// std/object's read-only introspection wrappers, which alone accept a record / `AnyVal` object
+/// into their generic `{ K: V }` param (ADR-090).
+fn is_object_map_reader(path: &str, export: &str) -> bool {
+    path == "std/object" && matches!(export, "keys" | "values" | "entries")
 }

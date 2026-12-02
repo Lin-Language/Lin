@@ -494,6 +494,13 @@ key type for the dynamic map form. `{ String: T }` reads "any number of string k
 to `T`". It is a distinct type from a fixed-field record `{ "f": T, … }`: a value is *either* a
 fixed record *or* an index-signature map, never both.
 
+There is **no implicit `AnyVal` → `{ String: T }` coercion**, neither for a whole `AnyVal` value nor
+for a map whose *values* are `AnyVal`: `{ String: AnyVal }` is **not** assignable to
+`{ String: Int64 }` (and likewise `AnyVal[]` is not assignable to `Int64[]`), because assignment
+does not convert the contents and they would be read back in the wrong representation (ADR-093).
+Decode with `fromJson` or narrow each value. The reverse direction (`{ String: T }` → `{ String: AnyVal }`)
+remains allowed.
+
 **Numeric (integer) keys — `{ Int: T }`.** The key type may instead be an **integer family** (`Int8`…
 `Int64`, `UInt8`…`UInt64`, or the `Int` alias), giving a hashmap keyed by an integer rather than a
 string:
@@ -562,7 +569,7 @@ key alias from one to the other changes the type. See ADR-055.
   inside an enclosing record (e.g. `{ "headers": { String: String }, … }`) widens the literal given
   in that field position, transitively through intermediate record fields. (A literal with a
   non-string-literal/dynamic key is not widened — it defers to ordinary inference.)
-- `keys(m) : String[]`, `values(m) : T[]`, `entries(m)` are available via `std/object`.
+- `keys(m) : String[]`, `values(m) : T[]`, `entries(m) : [String, T][]` are available via `std/object`. For a map of any key type `{ K: V }` they return `K[]`, `V[]` and `[K, V][]` in the native types (ADR-086, ADR-090).
 - There is no implicit `AnyVal → { String: T }` coercion — convert an `AnyVal` value through
   `fromJson`/narrowing exactly as for any other concrete type (§6.3, §19).
 - An index-signature type cannot be used as the pattern of an `is`/`has` type test in v1 (its

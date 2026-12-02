@@ -208,8 +208,8 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 
 | Function | Signature | Summary |
 | --- | --- | --- |
-| [`entries`](#entries) | `(AnyVal) -> [String, AnyVal][]` | Array of `[key, value]` pairs (tag-aware: object or typed map) |
-| [`fromEntries`](#fromEntries) | `([String, AnyVal][]) -> {}` | Build an object from key-value pairs |
+| [`entries`](#entries) | `<K, V>({ K: V }) -> [K, V][]` | Array of `[key, value]` pairs in their native types (tag-aware: object or typed map) |
+| [`fromEntries`](#fromEntries) | `<K, V>([K, V][]) -> { K: V }` | Build a typed map from key-value pairs |
 | [`get`](#get) | `<T, D>({ String: T }, String, D = null) -> T \| D` | Value at key, or the default (`null` if omitted) when absent — the keyed convenience for the built-in `m[k] ?? default` (`??`, SPECIFICATION.md §8.3) |
 | [`isEmpty`](#isEmpty) | `(AnyVal) -> Boolean` | True if object, array, or string is empty |
 | [`keys`](#keys) | `<K, V>({ K: V }) -> K[]` | Array of object keys in their native key type (tag-aware: object or typed map) |
@@ -217,7 +217,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`merge`](#merge) | `<T>({ String: T }, { String: T }) -> { String: T }` | Shallow-merge two typed maps (right wins on conflict) |
 | [`omit`](#omit) | `<T>({ String: T }, String[]) -> { String: T }` | Return typed map without specified keys |
 | [`pick`](#pick) | `<T>({ String: T }, String[]) -> { String: T }` | Return typed map with only specified keys |
-| [`values`](#values) | `(AnyVal) -> AnyVal[]` | Array of object values (tag-aware: object or typed map) |
+| [`values`](#values) | `<K, V>({ K: V }) -> V[]` | Array of object values in their native type (tag-aware: object or typed map) |
 
 **std/yaml**
 
@@ -2538,11 +2538,13 @@ import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, 
 > **Typed maps (`{ String: T }`).** Two groups of `std/object` ops relate to the typed
 > index-signature map (the dictionary type, backed by a hashed O(1) container):
 >
-> - **Tag-aware introspection** — `keys`, `values`, `entries`, `length`, and `isEmpty` keep an `AnyVal`
->   parameter and work on both a plain `AnyVal`/`{}` record and a typed map (the runtime dispatches on
->   the value's tag). This is deliberate: they are the way to introspect *any* object, and a genuine
->   `AnyVal` value must be able to flow in. Over a typed map their results are in **hash order**, not
->   insertion order; over a plain `{}` record they preserve insertion order.
+> - **Generic introspection** — `keys`, `values` and `entries` are generic over the map's key and
+>   value types (`<K, V>(obj: { K: V })`) and return them in their **native** types (`K[]`, `V[]`,
+>   `[K, V][]`), for a typed map of any key type. They also accept a plain `{}` record or an `AnyVal`
+>   object — the way to introspect *any* object — for which `K = String` and `V = AnyVal`
+>   (ADR-086, ADR-090). Only a *direct* call of these imports accepts a record (not an alias such
+>   as `val ks = keys`, nor a user generic over `{ K: V }`). `length` and `isEmpty` take `AnyVal`. Over a typed map results are in
+>   **hash order**, not insertion order; over a plain `{}` record they preserve insertion order.
 > - **Typed map producers** — `merge`, `pick`, `omit`, `mapValues` are generic over `{ String: T }`
 >   and *return* a typed map, so the element type flows through statically. They accept a typed map
 >   (not a plain `AnyVal` record — there is no implicit `AnyVal -> { String: T }` coercion; pass
@@ -2552,25 +2554,26 @@ import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, 
 > *defaulted* read, `m[k] ?? default` uses the built-in null-coalescing operator `??`
 > (SPECIFICATION.md §8.3); for a keyed default [`get`](#get) is the convenience, returning a bare `T`
 > (the present value or the default), so the result needs no `null` guard.
-> `fromEntries` keeps an `AnyVal` signature pending a compiler fix (a type parameter nested in a
-> `[String, T][]` argument is not yet inferable).
+> `fromEntries` is the inverse of `entries`: `m.entries().fromEntries()` rebuilds a map of the same
+> `{ K: V }` type, integer keys included.
 
 ---
 
 ### entries
 
 ```txt
-val entries: (obj: AnyVal) -> [String, AnyVal][]
-val entries: (obj: AnyVal, f: (AnyVal) -> AnyVal) -> Null
+val entries: <K, V>(obj: { K: V }) -> [K, V][]
+val entries: <K, V>(obj: { K: V }, f: ([K, V]) -> AnyVal) -> Null
 ```
 
-Returns an array of `[key, value]` pairs. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed `{ String: T }` map (hash order).
+Returns an array of `[key, value]` pairs, both halves in their **native** types: a `{ String: Int32 }` map gives `[String, Int32][]`, and an integer-keyed map gives integer keys — a `{ UInt8: Float64 }` map gives `[UInt8, Float64][]`, so `e[0][0] + 1` and `m[e[0][0]]` work directly. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of any key type (hash order). A plain record or an `AnyVal` object gives `[String, AnyVal][]` (a record's field types are heterogeneous in general). A null-valued entry is kept (`[k, null]`). A non-object argument is a compile error. See ADR-090.
 
-The callback-taking overload iterates the pairs in dot-application style (like `for`/`map`), calling `f` with each `[key, value]` pair — handy for side-effecting loops over a map.
+The callback-taking overload iterates the pairs in dot-application style (like `for`/`map`), calling `f` with each `[key, value]` pair — handy for side-effecting loops over a map. The pair is typed `[K, V]`, so destructured `k`/`v` carry the map's native types.
 
 ```txt
 entries({ "a": 1, "b": 2 })                          // [["a", 1], ["b", 2]]
-{ "a": 1, "b": 2 }.entries(pair => print(pair[0]))   // prints "a" then "b"
+{ 3: "x", 10: "y" }.entries()                        // [[3, "x"], [10, "y"]] : [UInt8, String][]
+{ "a": 1, "b": 2 }.entries(([k, v]) => print("${ k }=${ v + 1 }"))   // prints "a=2" then "b=3"
 ```
 
 ---
@@ -2578,10 +2581,10 @@ entries({ "a": 1, "b": 2 })                          // [["a", 1], ["b", 2]]
 ### fromEntries
 
 ```txt
-val fromEntries: (pairs: [String, AnyVal][]) -> {}
+val fromEntries: <K, V>(pairs: [K, V][]) -> { K: V }
 ```
 
-Builds an object from an array of `[key, value]` pairs. This is the inverse of `entries`. If the same key appears more than once, the last value wins.
+Builds a typed map from an array of `[key, value]` pairs. This is the inverse of `entries`: the key type is generic, so `m.entries().fromEntries()` round-trips an integer-keyed `{ UInt8: V }` map as well as a `{ String: V }` one. If the same key appears more than once, the last value wins. The value type can also be pinned by the expected result type (`val m: { String: UInt32 } = pairs.fromEntries()`, ADR-085).
 
 ```txt
 fromEntries([["a", 1], ["b", 2]])   // { "a": 1, "b": 2 }
@@ -2717,13 +2720,14 @@ m.pick(["a", "x"])   // { "a": 1 }
 ### values
 
 ```txt
-val values: (obj: AnyVal) -> AnyVal[]
+val values: <K, V>(obj: { K: V }) -> V[]
 ```
 
-Returns an array of the object's values. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed `{ String: T }` map (hash order; the values are the map's `T` elements).
+Returns an array of the object's values in their **native** type `V[]`: a `{ String: Float64 }` map gives a `Float64[]` (usable in arithmetic with no decode), a `{ String: Point }` map gives `Point[]`. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of any key type (hash order). A plain record or an `AnyVal` object gives `AnyVal[]`. A null-valued entry is kept. A non-object argument is a compile error. See ADR-090.
 
 ```txt
-values({ "a": 1, "b": 2 })   // [1, 2]
+values({ "a": 1, "b": 2 })        // [1, 2]
+{ 3: 1.5, 10: 2.25 }.values()     // [1.5, 2.25] : Float64[]
 ```
 
 ---
