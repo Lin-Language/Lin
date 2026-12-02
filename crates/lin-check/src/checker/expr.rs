@@ -913,7 +913,13 @@ impl Checker {
         // Flow-narrowing for an index place (`m[k]`) under an active `if m[k] != null` test: read
         // the tightened type instead of the default `T | Null`. Sound because the same stable
         // `obj`/`key` denote the same slot; the narrowing only drops `Null`.
-        if let Some(narrowed) = self.lookup_index_narrowing(object, key) {
+        // EXCEPTION (#141): a nullable RECORD field of a record parent (`rec["i"]` typed `Z | Null`).
+        // Its slot holds a raw nullable packed record, not a tagged box, so a tightened `Z` read
+        // of the place mis-reads it (null-deref at runtime). Skip the place narrowing there; narrow
+        // via a local instead (`val x = rec["i"]; if x != null then ...`).
+        let record_field_place = matches!(typed_obj.ty(), Type::Object { .. })
+            && matches!(&typed_key, TypedExpr::StringLit(..));
+        if let Some(narrowed) = self.lookup_index_narrowing(object, key).filter(|n| !(record_field_place && matches!(n, Type::Object { .. }))) {
             return Ok(TypedExpr::Index {
                 object: Box::new(typed_obj),
                 key: Box::new(typed_key),
@@ -3147,6 +3153,7 @@ impl Checker {
             self.clear_index_narrowings_for(root);
         }
         let obj_ty = typed_obj.ty();
+        let was_nullable = matches!(&obj_ty, Type::Union(vs) if vs.iter().any(|t| matches!(t, Type::Null)));
         // A nullable map/object slot reached via a (safe) nested index — e.g. `m[k]` typed
         // `Map | Null` from `outer[i]` — is still a writable map/object. Strip the `Null` so the
         // value is checked against the real slot value type (driving tuple/width coercion), rather
@@ -3162,6 +3169,17 @@ impl Checker {
             }
             _ => obj_ty,
         };
+        // A *record* has no vivification (spec §6.1: only absent map levels are created), so a
+        // write through a possibly-null record has nowhere to go. Reject it and ask for narrowing.
+        if was_nullable && matches!(obj_ty, Type::Object { .. }) {
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "cannot assign through a possibly-null value of type `{} | Null`; narrow it first by binding it to a local (e.g. `val x = <place>`, then `if x != null then x[..] = ..`)",
+                    obj_ty
+                ),
+            ));
+        }
         let typed_value = match &obj_ty {
             Type::Object { fields, .. } => {
                 if let TypedExpr::StringLit(ref key_str, _, _) = typed_key {

@@ -31765,3 +31765,67 @@ print(length(m["k"]))
 "#);
     assert_eq!(output, vec!["1", "1000000", "1"]);
 }
+
+#[test]
+fn test_write_through_nullable_record_field_is_compile_error() {
+    // #141: used to panic the repr Stage-2 oracle. A record has no vivification, so a write
+    // through a possibly-null record must be rejected with a request to narrow first.
+    let err = run_expect_err(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+type O = { "i": Z | Null }
+val a: O = { "i": { "z": 1 } }
+a["i"]["z"] = 99
+print(a["i"]["z"])
+"#);
+    assert!(
+        err.contains("cannot assign through a possibly-null value of type `{ \"z\": Int32 } | Null`; narrow it first"),
+        "expected narrow-first diagnostic, got: {}",
+        err
+    );
+    assert!(!err.contains("panicked"), "compiler must not panic: {}", err);
+}
+
+#[test]
+fn test_write_through_inline_nullable_record_field_is_compile_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+var a: { "i": { "z": Int32 } | Null } = { "i": null }
+a["i"]["z"] = 99
+print(a["i"])
+"#);
+    assert!(err.contains("narrow it first"), "got: {}", err);
+    assert!(!err.contains("panicked"), "compiler must not panic: {}", err);
+}
+
+#[test]
+fn test_place_narrowed_read_of_nullable_record_field() {
+    // #141: a read under `if rec["i"] != null` used to null-deref at runtime.
+    let output = run(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+type O = { "i": Z | Null }
+val a: O = { "i": { "z": 1 } }
+if a["i"] != null then
+  print(a["i"]["z"])
+"#);
+    assert_eq!(output, vec!["1"]);
+}
+
+#[test]
+fn test_narrowed_write_through_nullable_record_field_is_visible() {
+    // #141: after narrowing via a local, the write is accepted and visible through `a`;
+    // when the field is null the guarded write is skipped.
+    let output = run(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+type O = { "i": Z | Null }
+val a: O = { "i": { "z": 1 } }
+val q = a["i"]
+if q != null then
+  q["z"] = 99
+print(a["i"]["z"])
+var b: O = { "i": null }
+val p = b["i"]
+if p != null then
+  p["z"] = 7
+print(b["i"])
+"#);
+    assert_eq!(output, vec!["99", "null"]);
+}
