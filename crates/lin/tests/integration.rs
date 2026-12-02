@@ -29763,3 +29763,63 @@ print(find(0))
 "#);
     assert_eq!(out, vec!["42"]);
 }
+
+// Issue #78: a map literal whose expected type comes from the reduce callback's annotated
+// accumulator (or an explicit return annotation) checks its entry values against `V`, so `1`
+// becomes `UInt8` and the `UInt8` spread no longer clashes with an inferred `Int64`.
+#[test]
+fn test_computed_key_map_literal_uses_expected_value_type() {
+    let body = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val nums: Int32[] = [5, 3, 5, 7, 3, 5, 9, 7, 5]
+"#;
+    for lambda in [
+        "(acc: { Int32: UInt8 }, id) =>",
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>",
+    ] {
+        let src = format!(
+            "{body}val freqs = nums.reduce({{}}, {lambda} {{\n  ...acc,\n  [id]: if acc[id] != null then acc[id] + 1 else 1\n}})\nprint(freqs[5])\nprint(freqs[9])\n"
+        );
+        let output = run(&src);
+        assert_eq!(output, vec!["4", "1"], "for {lambda}");
+    }
+    // No annotation at all: a clear error asking for one, not a mention of an unwritten type.
+    let err = run_expect_err(&format!(
+        "{body}val freqs = nums.reduce({{}}, (acc, id) => {{\n  ...acc,\n  [id]: 1\n}})\n"
+    ));
+    assert!(err.contains("annotate it with a map type"), "got: {err}");
+}
+
+#[test]
+fn test_inferred_map_spread_error_says_where_value_type_came_from() {
+    let err = run_expect_err(
+        "val m: { String: UInt8 } = { \"a\": 1 }\nval i: Int64 = 5\nval s = { ...m, \"b\": i }\n",
+    );
+    assert!(err.contains("inferred from its entries"), "got: {err}");
+    assert!(err.contains("copied without conversion"), "got: {err}");
+}
+
+#[test]
+fn test_map_expected_type_reaches_if_block_and_pinned_init() {
+    let head = "import { print } from \"std/io\"\nimport { reduce } from \"std/iter\"\nval nums: Int32[] = [5, 3, 5]\n";
+    for lambda_and_body in [
+        // `if` body, with and without a return annotation
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        "(acc: { Int32: UInt8 }, id) =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        // multi-statement block body
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  val one: UInt8 = 1\n  { ...acc, [id]: one }",
+    ] {
+        let out = run(&format!("{head}val f = nums.reduce({{}}, {lambda_and_body})\nprint(f[5])\n"));
+        assert_eq!(out, vec!["1"], "for {lambda_and_body}");
+    }
+    // The init pins a concrete map type: the body is checked against it, not a param annotation.
+    let out = run(&format!(
+        "{head}val init: {{ Int32: UInt8 }} = {{}}\nval f = nums.reduce(init, (acc, id) => {{ ...acc, [id]: 1 }})\nprint(f[5])\n"
+    ));
+    assert_eq!(out, vec!["1"]);
+    // A user HOF over AnyVal: the AnyVal sentinel must not be mistaken for a free generic slot.
+    let out = run(
+        "import { print } from \"std/io\"\nval app = (x: AnyVal, f: (AnyVal) => AnyVal): AnyVal => f(x)\nprint(app({ \"a\": 1 }, (r: { String: AnyVal }) => r[\"a\"]))\n",
+    );
+    assert_eq!(out, vec!["1"]);
+}

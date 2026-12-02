@@ -3251,7 +3251,7 @@ impl Checker {
 /// old inference-then-unify path (pushing into them buys nothing and risks behaviour changes).
 pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
     match ty {
-        Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) => true,
+        Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) | Type::Map { .. } => true,
         _ => expected_pushes_scalar_width(ty) || type_mentions_strlit(ty),
     }
 }
@@ -3587,9 +3587,10 @@ impl Checker {
                 return Err(Diagnostic::error(
                     *s,
                     format!(
-                        "this spread's values have type `{t}`, but the map's value type is `{value_ty}` — \
-                         spread values are copied without conversion, so they must already be `{value_ty}` \
-                         (convert the other values, or the source, to one type)"
+                        "this spread's values have type `{t}`, but this literal's map value type is `{value_ty}` \
+                         (inferred from its entries) — spread values are copied without conversion, so they \
+                         must already be `{value_ty}`. Give the literal a map type so its entries are checked \
+                         against it, e.g. `val x: {{ {key_ty}: {t} }} = …`"
                     ),
                 ));
             }
