@@ -136,6 +136,9 @@ pub struct Checker {
     pub(crate) object_map_reader_slots: std::collections::HashSet<usize>,
     /// Collected `replace` overrides (ADR-046), threaded into `TypedModule::replacements`.
     replacements: Vec<crate::typed_ir::Replacement>,
+    /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
+    /// definite-Stream receiver; checked against `replacements` at module end (#89).
+    stream_only_calls: Vec<(String, Span)>,
     /// Definition-site (`name_span`, inferred `Type`) entry for EVERY function/lambda parameter
     /// with a name span — recorded when the param is typed in `infer_function`(`_with_hints`),
     /// whether or not the param is ever used. At the end of `check_module` each `Type` is zonked
@@ -236,6 +239,7 @@ impl Checker {
             import_origins: std::collections::HashMap::new(),
             object_map_reader_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
+            stream_only_calls: Vec::new(),
             param_def_span_types: Vec::new(),
             binding_def_span_types: Vec::new(),
             next_lambda_id: 1,
@@ -350,6 +354,24 @@ impl Checker {
             self.env.truncate_scopes(module_scope_depth);
             self.function_scope_depths.truncate(module_fsd);
             self.capture_stack.truncate(module_cap);
+        }
+
+        // #89: a `replace` of a stream-redirected combinator cannot reach a Stream-receiver call.
+        let mut seen_spans = std::collections::HashSet::new();
+        for (export, span) in std::mem::take(&mut self.stream_only_calls) {
+            let mocked = self
+                .replacements
+                .iter()
+                .any(|r| r.module_path == "std/iter" && r.export_name == export);
+            if mocked && seen_spans.insert((span.start, span.end)) {
+                self.diagnostics.push(Diagnostic::error(
+                    span,
+                    format!(
+                        "`{0}` is mocked in this test, but calls on a Stream use the built-in lazy version; the mock would be ignored (ADR-046).",
+                        export
+                    ),
+                ));
+            }
         }
 
         // Render the recorded expression types (LSP only) with the FINAL solved substitutions, so

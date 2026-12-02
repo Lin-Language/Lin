@@ -1572,6 +1572,16 @@ impl Checker {
         // iterable arg0 is a Stream. Skipped for partial application (no concrete arg0 yet).
         let result_type = if !partial {
             if let (Expr::Ident(callee, _), Some(arg0)) = (func, typed_args.first()) {
+                // #89: a stream-receiver call of a mockable-on-arrays combinator takes the lazy
+                // intrinsic and would silently ignore a `replace`; record it so the module-end
+                // check can reject the combination (the `replace` may follow the call in source).
+                if is_definitely_stream(&arg0.ty()) {
+                    if let Some((m, e)) = self.import_origins.get(callee.as_str()) {
+                        if m == "std/iter" && lin_common::inline_lowered::STD_ITER_STREAM_ONLY.contains(&e.as_str()) {
+                            self.stream_only_calls.push((e.clone(), span));
+                        }
+                    }
+                }
                 self.streamish_combinator_ret(callee, result_type, &arg0.ty())
             } else {
                 result_type

@@ -1,0 +1,62 @@
+import { expect, toBe, test, suite, run } from "std/test"
+import { toString } from "std/string"
+import { intersperse, dedup, zipWith, take, drop, takeWhile, dropWhile, sliding, pairwise, flatten } from "std/iter"
+
+// `replace` mocks for the std/iter combinators that are only redirected to a lazy intrinsic for a
+// Stream receiver (#89). On arrays they are ordinary symbols, so the mock applies. A Stream-receiver
+// call of a replaced one is a compile error (covered by an integration test). Kept in its own file
+// because `replace` is file-wide.
+replace intersperse = <T>(src: T[] | Iterator | Stream, sep: T): T[] => [sep]
+replace dedup = <T>(src: T[] | Iterator | Stream): T[] => []
+replace zipWith = <A, B, C>(a: A[] | Stream, b: B[], f: (A, B) => C): C[] => []
+replace take = <T>(arr: T[] | Iterator | Stream, n: Int32): T[] => []
+replace drop = <T>(arr: T[] | Iterator | Stream, n: Int32): T[] => []
+replace takeWhile = <T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolean): T[] => []
+replace dropWhile = <T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolean): T[] => []
+replace sliding = <T>(src: T[] | Iterator | Stream, size: Int32): T[][] => []
+replace pairwise = <T>(src: T[] | Iterator | Stream): [T, T][] => []
+replace flatten = <T>(arr: T[][]): T[] => []
+
+val s = suite("std/iter mocking of stream-redirected combinators", [
+  test("intersperse can be replaced for arrays", () => [
+    expect([1, 2, 3].intersperse(0).toString()).toBe("[0]")
+  ]),
+
+  test("dedup can be replaced for arrays", () => [
+    expect([1, 1, 2].dedup().toString()).toBe("[]")
+  ]),
+
+  test("zipWith can be replaced for arrays", () => [
+    expect([1, 2].zipWith([3, 4], (x, y) => x + y).toString()).toBe("[]")
+  ]),
+
+  test("take can be replaced for arrays", () => [
+    expect([1, 2, 3].take(2).toString()).toBe("[]")
+  ]),
+
+  test("drop can be replaced for arrays", () => [
+    expect([1, 2, 3].drop(1).toString()).toBe("[]")
+  ]),
+
+  test("takeWhile can be replaced for arrays", () => [
+    expect([1, 2, 3].takeWhile(x => x < 3).toString()).toBe("[]")
+  ]),
+
+  test("dropWhile can be replaced for arrays", () => [
+    expect([1, 2, 3].dropWhile(x => x < 3).toString()).toBe("[]")
+  ]),
+
+  test("sliding can be replaced for arrays", () => [
+    expect([1, 2, 3].sliding(2).toString()).toBe("[]")
+  ]),
+
+  test("pairwise can be replaced for arrays", () => [
+    expect([1, 2, 3].pairwise().toString()).toBe("[]")
+  ]),
+
+  test("flatten can be replaced for arrays", () => [
+    expect([[1], [2]].flatten().toString()).toBe("[]")
+  ])
+])
+
+run(s)

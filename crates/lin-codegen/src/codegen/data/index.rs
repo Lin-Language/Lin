@@ -1553,7 +1553,14 @@ impl<'ctx> Codegen<'ctx> {
         // A recursive field slot (`Named("T") | Null`) read at the UNROLLED type (`<T body> | Null`,
         // ADR-095) is the same raw nullable pointer: no conversion.
         let nr_like = |t: &Type| Self::nullable_sealed_record_type(t).is_some() || Self::is_named_nullable_union(t);
-        if &fld_ty == result_ty || (nr_like(&fld_ty) && nr_like(result_ty)) { loaded } else { self.compile_ir_coerce(loaded, &fld_ty, result_ty) }
+        // A nullable-record slot (`Z | Null`, raw packed pointer or null) read at its NARROWED inner
+        // record type `Z` (a place narrowed by `if rec["i"] != null`, #141): the raw pointer IS the
+        // non-null record — no projection (a union->record Coerce would read the raw struct's first
+        // byte as a TaggedVal tag and null-deref).
+        let narrowed_inner = Self::nullable_sealed_record_type(&fld_ty)
+            .zip(Self::sealed_scalar_fields(result_ty))
+            .is_some_and(|(a, b)| a == b);
+        if &fld_ty == result_ty || narrowed_inner || (nr_like(&fld_ty) && nr_like(result_ty)) { loaded } else { self.compile_ir_coerce(loaded, &fld_ty, result_ty) }
     }
 
     /// `rec["field"] = value` over a PACKED SEALED RECORD: a constant-offset packed-struct store, the

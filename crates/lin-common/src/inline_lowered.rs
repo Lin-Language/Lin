@@ -3,7 +3,8 @@
 //!
 //! ADR-046 `replace` works by swapping the canonical symbol's definition, so it cannot reach a call
 //! that lowering redirects: the mock would be silently ignored. `lin-check` rejects `replace` of
-//! these names; `lin-ir`'s `stream_combinator_intrinsic_name` is built directly from
+//! these names, EXCEPT `STD_ITER_STREAM_ONLY` (redirected for Stream receivers only; mockable on
+//! arrays, with a Stream-receiver call of a replaced one a compile error); `lin-ir`'s `stream_combinator_intrinsic_name` is built directly from
 //! `STD_ITER_STREAM_REDIRECTS`, and the other redirect functions are covered by the
 //! `redirects_are_listed` test in lin-ir, so the two cannot drift apart.
 
@@ -31,6 +32,25 @@ pub const STD_ITER_STREAM_REDIRECTS: &[(&str, &str)] = &[
     ("for", "lin_stream_for"),
 ];
 
+/// Exports in `STD_ITER_STREAM_REDIRECTS` that are redirected ONLY for a definite `Stream` receiver
+/// (no array/packed inline path, no combinator fusion); on an array / iterator they are ordinary
+/// compiled symbols, so `replace` can mock them (#89). A mock applies to non-stream calls; a
+/// Stream-receiver call takes the lazy intrinsic, so `lin-check` rejects a Stream-receiver call of a
+/// replaced export. NOT listed: `map`/`filter`/`reduce`/`for`/`while`/`find`/`some`/`every` (inlined
+/// or fused for arrays), `flatMap` (combinator fusion) and `concat` (array intrinsic).
+pub const STD_ITER_STREAM_ONLY: &[&str] = &[
+    "take",
+    "drop",
+    "takeWhile",
+    "dropWhile",
+    "flatten",
+    "sliding",
+    "pairwise",
+    "intersperse",
+    "dedup",
+    "zipWith",
+];
+
 /// Other `std/iter` exports lowered inline: `range` (fused into `for`), `length` (packed arrays).
 pub const STD_ITER_OTHER_INLINE: &[&str] = &["range", "length"];
 
@@ -46,7 +66,7 @@ pub fn std_iter_stream_intrinsic(export: &str) -> Option<&'static str> {
 /// True when lowering may redirect calls to `export` of `module` away from the compiled symbol.
 pub fn is_inline_lowered_export(module: &str, export: &str) -> bool {
     match module {
-        "std/iter" => std_iter_stream_intrinsic(export).is_some() || STD_ITER_OTHER_INLINE.contains(&export),
+        "std/iter" => (std_iter_stream_intrinsic(export).is_some() && !STD_ITER_STREAM_ONLY.contains(&export)) || STD_ITER_OTHER_INLINE.contains(&export),
         "std/array" => STD_ARRAY_INLINE.contains(&export),
         _ => false,
     }
