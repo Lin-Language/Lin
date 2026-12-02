@@ -235,8 +235,40 @@ re-widens to `V | Null`, which is a usability nit, never an unsound type.
 
 ## Map utilities
 
-`keys(m) : String[]`, `values(m) : V[]`, and `entries(m)` are available via
-`std/object`. A `{ K: V }` value is backed at runtime by a hashed container
+`std/object` introspects a `{ K: V }` map in its **native** key and value types:
+
+- `keys(m) : K[]`
+- `values(m) : V[]`
+- `entries(m) : [K, V][]`
+
+An integer-keyed map yields integer keys, so they work directly in arithmetic and
+to re-index the map. `fromEntries` is the inverse of `entries` and round-trips the
+map type, integer keys included. The callback form of `entries` destructures each
+pair with its native types:
+
+```lin
+import { print } from "std/io"
+import { keys, values, entries, fromEntries } from "std/object"
+
+var temps: { UInt8: Float64 } = {}
+temps[3] = 21.5
+temps[10] = 18.25
+
+val ks: UInt8[] = temps.keys()          // [3, 10]
+val vs: Float64[] = temps.values()      // [21.5, 18.25]
+val es: [UInt8, Float64][] = temps.entries()
+print(es[1][0] + 1)                     // 11
+print(temps[ks[0]] ?? 0.0)              // 21.5
+
+temps.entries(([day, t]) => print("day ${ day }: ${ t * 2.0 }"))
+
+val copy: { UInt8: Float64 } = temps.entries().fromEntries()
+```
+
+A plain record or an `AnyVal` object is accepted too: its keys are `String` and
+its values `AnyVal`.
+
+A `{ K: V }` value is backed at runtime by a hashed container
 giving **O(1) average** lookup and insert — reach for a map whenever you have a
 genuinely large or open-keyed dictionary, rather than a dynamic `AnyVal` object
 (whose association-list layout is O(n) per access).
@@ -244,6 +276,9 @@ genuinely large or open-keyed dictionary, rather than a dynamic `AnyVal` object
 There is no implicit `AnyVal → { K: V }` coercion: decode an `AnyVal` value
 through `fromJson` or narrow it, exactly as for any other concrete type (see
 [Error Handling](/reference/error-handling.html)).
+The same holds one level down: `{ K: AnyVal }` is not assignable to `{ K: V }` (nor
+`AnyVal[]` to `V[]`), since assignment does not convert the values. Going the
+other way, `{ K: V }` to `{ K: AnyVal }`, is allowed.
 
 ## Arrays
 

@@ -232,7 +232,23 @@ pub fn is_compatible_env(
         }
 
         // Array covariance
+        // Containers are NOT converted on assignment, so an `AnyVal` element read back through a
+        // concrete element type would be misread (boxed value as flat scalar). Reject
+        // `AnyVal[] -> T[]` (ADR-093); decode via `fromJson`/narrowing instead.
+        (Type::Array(a), Type::Array(b)) if anyval_into_concrete(a, b, env) => false,
         (Type::Array(a), Type::Array(b)) => is_compatible_env(a, b, env, lenient_json, depth),
+
+        // Fixed arrays hold their elements the same way: reject AnyVal element -> concrete (ADR-093).
+        (Type::FixedArray(elements), Type::Array(elem_ty))
+            if elements.iter().any(|e| anyval_into_concrete(e, elem_ty, env)) =>
+        {
+            false
+        }
+        (Type::FixedArray(a), Type::FixedArray(b))
+            if a.len() == b.len() && a.iter().zip(b.iter()).any(|(x, y)| anyval_into_concrete(x, y, env)) =>
+        {
+            false
+        }
 
         // Fixed array to unbounded array
         (Type::FixedArray(elements), Type::Array(elem_ty)) => {
@@ -254,6 +270,8 @@ pub fn is_compatible_env(
         (Type::Object { fields: value_fields, .. }, Type::Object { fields: target_fields, .. }) => {
             target_fields.iter().all(|(key, target_ty)| {
                 match value_fields.get(key) {
+                    // Record fields are not converted either (ADR-093).
+                    Some(vt) if anyval_into_concrete(vt, target_ty, env) => false,
                     Some(vt) => is_compatible_env(vt, target_ty, env, lenient_json, depth),
                     None => is_compatible_env(&Type::Null, target_ty, env, lenient_json, depth),
                 }
@@ -350,10 +368,38 @@ pub fn is_compatible_env(
         // either direction (a value is one or the other; ADR-055). A non-`Map` value can only
         // flow into a `Map` target via the TypeVar/Json arms above (and `Json -> Map` is gated as a
         // structured decode in user code).
+        // `{ K: AnyVal } -> { K: Concrete }` is rejected (ADR-093): no value conversion happens.
+        (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if anyval_into_concrete(v1, v2, env) => false,
         (Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. }) => k1 == k2 && is_compatible_env(v1, v2, env, lenient_json, depth),
 
         _ => false,
     }
+}
+
+/// True when `t` (unfolding non-generic `Named` aliases and union variants) is or contains the
+/// dynamic `AnyVal` wildcard (`TypeVar(MAX)`). With `any_typevar`, ANY `TypeVar` counts (used for
+/// the target side, where a generic/inference variable is as permissive as `AnyVal`).
+fn mentions_anyval(t: &Type, env: Option<&TypeEnv>, any_typevar: bool, depth: usize) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    match t {
+        Type::TypeVar(n) => any_typevar || *n == u32::MAX,
+        Type::Union(vs) => vs.iter().any(|v| mentions_anyval(v, env, any_typevar, depth + 1)),
+        Type::Named(n) => match env.and_then(|e| e.lookup_type(n)) {
+            Some(decl) if decl.params.is_empty() => mentions_anyval(&decl.body, env, any_typevar, depth + 1),
+            // Unknown / generic alias: be permissive (never reject on what we cannot see).
+            _ => any_typevar,
+        },
+        _ => false,
+    }
+}
+
+/// True when a container's element/value/field type is (or contains, via union/alias) the dynamic
+/// `AnyVal` and the target's contains none. Containers are not converted on assignment, so the
+/// contents would be read back in the wrong representation (ADR-093).
+fn anyval_into_concrete(from: &Type, to: &Type, env: Option<&TypeEnv>) -> bool {
+    mentions_anyval(from, env, false, 0) && !mentions_anyval(to, env, true, 0)
 }
 
 /// Apply the union compatibility rules (used by the `Stream`↔`Union` arms, which must defer to
@@ -555,6 +601,9 @@ fn explain_walk(
             if k1 != k2 {
                 out.push(format!("the key type `{k1}` doesn't match `{k2}`"));
             } else {
+                if anyval_into_concrete(v1, v2, env) {
+                    out.push(format!("a map of `AnyVal` values is not converted to `{v2}` values; decode it with `fromJson` or narrow each value (no implicit AnyVal -> concrete container coercion)"));
+                }
                 out.push("the map value type doesn't match:".to_string());
                 explain_walk(v1, v2, env, lenient_json, depth + 1, out);
             }
@@ -562,6 +611,9 @@ fn explain_walk(
 
         // Array / Array
         (Type::Array(a), Type::Array(b)) => {
+            if anyval_into_concrete(a, b, env) {
+                out.push(format!("an `AnyVal` array is not converted to `{b}` elements; decode it with `fromJson` or narrow each element (no implicit AnyVal -> concrete container coercion)"));
+            }
             out.push("the element type doesn't match:".to_string());
             explain_walk(a, b, env, lenient_json, depth + 1, out);
         }
