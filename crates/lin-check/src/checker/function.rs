@@ -750,10 +750,10 @@ impl Checker {
             // generic inference (ADR-085) — e.g. `(stops): M => stops.map(...).fromEntries()`, where
             // the expected `M = { String: UInt32 }` solves `fromEntries`'s `T` and flows back up the
             // chain. `check_expr` falls through to `infer_expr` + the SAME post-pass compatibility
-            // check for any other map-returning body, so non-call bodies are unaffected. (`Map` is
-            // not in `expected_pushes_into_branches`, so the first arm does not cover this.)
+            // check for any other map-returning body, so non-call bodies are unaffected. (`Map` is also
+            // in `expected_pushes_into_branches`, so the first arm usually fires first; this arm is the fallback.)
             Some(declared @ Type::Map { .. })
-                if matches!(Self::body_tail_expr(body), Some(Expr::Call { .. } | Expr::DotCall { .. })) =>
+                if matches!(Self::body_tail_expr(body), Some(Expr::Call { .. } | Expr::DotCall { .. } | Expr::Object(..) | Expr::If { .. } | Expr::Match { .. })) =>
             {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
@@ -1116,6 +1116,36 @@ impl Checker {
                 }
             }
         }
+                // Expected type for a body with NO written return annotation (issue #78):
+        //  * the call already pinned a concrete map return (typed init / outer annotation): use it;
+        //  * otherwise, if the return slot is still FREE (a real generic var — never the AnyVal
+        //    sentinel `TypeVar(u32::MAX)` — or the empty `{}` the reduce init solved it to) and
+        //    shares that slot with a parameter the user annotated with a map type (`reduce`'s
+        //    `(acc: U, x) => U`), the annotation fixes the slot: use the annotated map type.
+        let acc_ret_hint: Option<Type> = if return_type.is_none() {
+            if matches!(expected_ret, Type::Map { .. }) && !expected_ret.contains_type_var() {
+                Some(expected_ret.clone())
+            } else {
+                let free_slot = match expected_ret {
+                    Type::TypeVar(id) => *id != u32::MAX,
+                    Type::Object { fields, .. } => fields.is_empty(),
+                    _ => false,
+                };
+                if free_slot {
+                    params.iter().enumerate().find_map(|(i, p)| {
+                        let ty = &typed_params.get(i)?.ty;
+                        (p.type_ann.is_some()
+                            && matches!(ty, Type::Map { .. })
+                            && expected_params.get(i) == Some(expected_ret))
+                        .then(|| ty.clone())
+                    })
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let typed_body_raw = match &declared_ret {
             Some(declared) if super::expr::expected_pushes_into_branches(declared) => {
                 checked_against_declared = true;
@@ -1132,10 +1162,10 @@ impl Checker {
             // generic inference (ADR-085) — e.g. `(stops): M => stops.map(...).fromEntries()`, where
             // the expected `M = { String: UInt32 }` solves `fromEntries`'s `T` and flows back up the
             // chain. `check_expr` falls through to `infer_expr` + the SAME post-pass compatibility
-            // check for any other map-returning body, so non-call bodies are unaffected. (`Map` is
-            // not in `expected_pushes_into_branches`, so the first arm does not cover this.)
+            // check for any other map-returning body, so non-call bodies are unaffected. (`Map` is also
+            // in `expected_pushes_into_branches`, so the first arm usually fires first; this arm is the fallback.)
             Some(declared @ Type::Map { .. })
-                if matches!(Self::body_tail_expr(body), Some(Expr::Call { .. } | Expr::DotCall { .. })) =>
+                if matches!(Self::body_tail_expr(body), Some(Expr::Call { .. } | Expr::DotCall { .. } | Expr::Object(..) | Expr::If { .. } | Expr::Match { .. })) =>
             {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
@@ -1186,6 +1216,15 @@ impl Checker {
             // `ret_type` reconciliation below still records the body's resulting type.
             None if Self::expected_ret_drives_body(expected_ret) => {
                 self.check_expr(body, expected_ret)?
+            }
+            // No written return, but the callback's return type is the SAME generic slot as one of
+            // its parameters (`reduce`: `(acc: U, x) => U`) and the user ANNOTATED that parameter
+            // with a map type. The annotation fixes that slot, so the body's expected return is the
+            // annotated map type — it reaches the map literal's entries (`{ ...acc, [k]: 1 }` makes
+            // `1` a `UInt8`, issue #78) instead of the call's earlier guess (e.g. the `{}` init).
+            None if acc_ret_hint.is_some() => {
+                let hint = acc_ret_hint.as_ref().unwrap();
+                self.check_expr(body, hint)?
             }
             _ => self.infer_expr(body)?,
         };

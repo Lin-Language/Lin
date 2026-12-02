@@ -209,6 +209,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                     };
                     let dst = lower_expr(&idx, builder, ctx);
                     builder.slots.insert(*binding_slot, dst);
+                    publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
                     continue;
                 }
                 let _key_temp = builder.const_temp(Const::Str(field_name.clone()));
@@ -221,6 +222,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                     result_ty: field_ty.clone(),
                 });
                 builder.slots.insert(*binding_slot, dst);
+                publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
             }
             // `...rest` binds a new object with all fields except the destructured ones.
             if let Some(rest_slot) = rest {
@@ -234,6 +236,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                 });
                 builder.register_owned(dst, rest_ty);
                 builder.slots.insert(*rest_slot, dst);
+                publish_destructured_global(*rest_slot, dst, &Type::TypeVar(u32::MAX), builder, ctx);
             }
         }
         TypedStmt::ArrayDestructure {
@@ -261,6 +264,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                 proven_inbounds: false,
                 });
                 builder.slots.insert(*binding_slot, dst);
+                publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
             }
             if let Some((rest_slot, rest_ty)) = rest {
                 // rest = arr[elements.len() .. length(arr)] via lin_array_slice_tagged.
@@ -278,12 +282,24 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                 });
                 builder.register_owned(dst, rest_ty.clone());
                 builder.slots.insert(*rest_slot, dst);
+                publish_destructured_global(*rest_slot, dst, rest_ty, builder, ctx);
             }
             let _ = elem_ty;
         }
         TypedStmt::Expr(expr) => {
             lower_expr(expr, builder, ctx);
         }
+    }
+}
+
+/// A top-level destructured binding is an immutable module global (like a top-level `val`), so
+/// closures and functions can read it. No-op for local destructures (slot not in the global map).
+/// In an imported module the global is initialised lazily and the init function releases its
+/// scope temps, so the global must own its own +1 reference (as a top-level `var` does).
+fn publish_destructured_global(slot: usize, t: Temp, ty: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
+    if ctx.global_val_slots.contains_key(&slot) {
+        let gv = if ctx.lazy_global_init { own_for_store(t, ty, builder) } else { t };
+        builder.emit(Instruction::GlobalValSet { slot, value: gv, ty: ty.clone(), immutable: !ctx.lazy_global_init });
     }
 }
 

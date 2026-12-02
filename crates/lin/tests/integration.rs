@@ -29337,6 +29337,56 @@ print(m3["a"])
 }
 
 #[test]
+fn test_toplevel_destructure_visible_to_closures_and_functions() {
+    // Issue #94: top-level object/array destructuring bindings must be published as module
+    // globals so closures and top-level functions can read them.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val m = { "a": 5, "b": "hi", "c": 1 }
+val { "a": x, "b": y, ...rest } = m
+val arr = [1, 2, 3, 4]
+val [p, q, ...tail] = arr
+val f = () => x + p
+val g = (): Int32 => x + q
+val h = (): String => "${y}-${rest}"
+val t = () => tail
+print(f())
+print(g())
+print(h())
+print(t())
+"#);
+    assert_eq!(output, vec!["6", "7", r#"hi-{"c": 1}"#, "[3, 4]"]);
+}
+
+#[test]
+fn test_imported_module_toplevel_destructure_visible_to_exports() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let mod_name = format!("lin_test_dmod_{}", id);
+    let mod_path = ws.join(format!("target/{}.lin", mod_name));
+    fs::write(
+        &mod_path,
+        concat!(
+            "val m = { \"a\": 5, \"b\": 7, \"s\": \"a${1 + 1}\", \"n\": [1, 2] }\n",
+            "val { \"a\": ea, \"b\": eb, \"s\": es, ...orest } = m\n",
+            "val [e0, e1] = [10, 20]\n",
+            "val [xs, ys, ...tl] = [[1], [2], 3, 4]\n",
+            "export val h = () => ea + eb + e0 + e1\n",
+            "export val k = (): Int32 => ea + e1\n",
+            "export val str = () => \"${es} ${orest}\"\n",
+            "export val nest = () => \"${xs} ${ys}\"\n",
+            "export val tail = () => tl\n",
+        ),
+    )
+    .unwrap();
+    let output = run_rc_strict(&format!(
+        "import {{ print }} from \"std/io\"\nimport {{ h, k, str, nest, tail }} from \"./{}\"\nprint(h())\nprint(k())\nprint(str())\nprint(nest())\nprint(tail())\n",
+        mod_name
+    ));
+    let _ = fs::remove_file(&mod_path);
+    assert_eq!(output, vec!["42", "25", r#"a2 {"n": [1, 2]}"#, "[1] [2]", "[3, 4]"]);
+}
+
+#[test]
 fn test_string_map_object_pattern_int32() {
     // Issue #82: `val { "a": x } = m` over `{ String: Int32 }` binds `x: Int32 | Null`
     // (also for param destructuring); a match `is { "a": a }` arm binds `a: Int32` (key present).
@@ -29441,6 +29491,19 @@ print(st({ "k": { "name": "al", "n": 4 } }))
             r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
         ]
     );
+}
+
+#[test]
+fn test_toplevel_string_map_destructure_visible_to_closures() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 5, "b": 6 }
+val { "a": x, "b": y, "z": zz } = m
+val f = () => (x ?? 0) + (y ?? 0)
+val g = () => zz
+print(f())
+print(g())
+"#);
+    assert_eq!(output, vec!["11", "null"]);
 }
 
 #[test]
@@ -29762,6 +29825,163 @@ val find = (i: Int32): Int32 | Null => lookup(i) ?? find(i + 1)
 print(find(0))
 "#);
     assert_eq!(out, vec!["42"]);
+}
+
+// Issue #78: a map literal whose expected type comes from the reduce callback's annotated
+// accumulator (or an explicit return annotation) checks its entry values against `V`, so `1`
+// becomes `UInt8` and the `UInt8` spread no longer clashes with an inferred `Int64`.
+#[test]
+fn test_computed_key_map_literal_uses_expected_value_type() {
+    let body = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val nums: Int32[] = [5, 3, 5, 7, 3, 5, 9, 7, 5]
+"#;
+    for lambda in [
+        "(acc: { Int32: UInt8 }, id) =>",
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>",
+    ] {
+        let src = format!(
+            "{body}val freqs = nums.reduce({{}}, {lambda} {{\n  ...acc,\n  [id]: if acc[id] != null then acc[id] + 1 else 1\n}})\nprint(freqs[5])\nprint(freqs[9])\n"
+        );
+        let output = run(&src);
+        assert_eq!(output, vec!["4", "1"], "for {lambda}");
+    }
+    // No annotation at all: a clear error asking for one, not a mention of an unwritten type.
+    let err = run_expect_err(&format!(
+        "{body}val freqs = nums.reduce({{}}, (acc, id) => {{\n  ...acc,\n  [id]: 1\n}})\n"
+    ));
+    assert!(err.contains("annotate it with a map type"), "got: {err}");
+}
+
+#[test]
+fn test_inferred_map_spread_error_says_where_value_type_came_from() {
+    let err = run_expect_err(
+        "val m: { String: UInt8 } = { \"a\": 1 }\nval i: Int64 = 5\nval s = { ...m, \"b\": i }\n",
+    );
+    assert!(err.contains("inferred from its entries"), "got: {err}");
+    assert!(err.contains("copied without conversion"), "got: {err}");
+}
+
+#[test]
+fn test_map_expected_type_reaches_if_block_and_pinned_init() {
+    let head = "import { print } from \"std/io\"\nimport { reduce } from \"std/iter\"\nval nums: Int32[] = [5, 3, 5]\n";
+    for lambda_and_body in [
+        // `if` body, with and without a return annotation
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        "(acc: { Int32: UInt8 }, id) =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        // multi-statement block body
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  val one: UInt8 = 1\n  { ...acc, [id]: one }",
+    ] {
+        let out = run(&format!("{head}val f = nums.reduce({{}}, {lambda_and_body})\nprint(f[5])\n"));
+        assert_eq!(out, vec!["1"], "for {lambda_and_body}");
+    }
+    // The init pins a concrete map type: the body is checked against it, not a param annotation.
+    let out = run(&format!(
+        "{head}val init: {{ Int32: UInt8 }} = {{}}\nval f = nums.reduce(init, (acc, id) => {{ ...acc, [id]: 1 }})\nprint(f[5])\n"
+    ));
+    assert_eq!(out, vec!["1"]);
+    // A user HOF over AnyVal: the AnyVal sentinel must not be mistaken for a free generic slot.
+    let out = run(
+        "import { print } from \"std/io\"\nval app = (x: AnyVal, f: (AnyVal) => AnyVal): AnyVal => f(x)\nprint(app({ \"a\": 1 }, (r: { String: AnyVal }) => r[\"a\"]))\n",
+    );
+    assert_eq!(out, vec!["1"]);
+}
+
+// Issue #106: expected array/map types reach array and map literals through declared returns,
+// if/match/block tails, nested record fields and arrays of inline records.
+#[test]
+fn test_array_map_literals_take_expected_type() {
+    let out = run(r#"import { print } from "std/io"
+type P = { "a": Int8 }
+val c = true
+val f = (): Int8[] => [-1, -2]
+val g = (): { UInt8: Int8 } => { 200: -5 }
+val l = (): P[] => [{ "a": -1 }]
+val b: UInt8[] = if c then [1, 2] else [3]
+val o: { "xs": UInt8[] } = { "xs": [1, 2] }
+val k: { "k": Int8 }[] = [{ "k": -1 }]
+val m = (): Int8[] =>
+  match c
+    is true => [1]
+    else => [2]
+val bl = (): Int8[] =>
+  val z = 1
+  [-3, 4]
+val lam: () => Int8[] = () => [-7]
+val nested = (): Int8[][] => [[1, -2], [3]]
+print(f())
+print(g())
+print(l())
+print(b)
+print(o)
+print(k)
+print(m())
+print(bl())
+print(lam())
+print(nested())
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "[-1, -2]", "{\"200\": -5}", "[{\"a\": -1}]", "[1, 2]", "{\"xs\": [1, 2]}",
+            "[{\"k\": -1}]", "[1]", "[-3, 4]", "[-7]", "[[1, -2], [3]]",
+        ]
+    );
+}
+
+#[test]
+fn test_array_map_literals_expected_type_rejects_out_of_range() {
+    for (src, msg) in [
+        ("val f = (): Int8[] => [-1, 200]\n", "out of range for type Int8"),
+        ("val g = (): { UInt8: Int8 } => { 300: -5 }\n", "out of range"),
+        ("type P = { \"a\": Int8 }\nval l = (): P[] => [{ \"a\": 500 }]\n", "out of range for type Int8"),
+        ("val c = true\nval b: UInt8[] = if c then [1, 2] else [300]\n", "out of range for type UInt8"),
+        ("val o: { \"xs\": UInt8[] } = { \"xs\": [1, 256] }\n", "out of range for type UInt8"),
+        ("val k: { \"k\": Int8 }[] = [{ \"k\": 128 }]\n", "out of range for type Int8"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains(msg), "for {src}: got {err}");
+    }
+}
+
+// Issue #106 review: a spread into an expected-typed array literal must already have the
+// expected element type (it is copied without conversion).
+#[test]
+fn test_array_literal_expected_type_rejects_mismatched_spread() {
+    for src in [
+        "val strs = [\"a\"]\nval f = (): Int8[] => [...strs]\n",
+        "val i32s: Int32[] = [1, 300]\nval f = (): Int8[] => [...i32s]\n",
+        "val strs = [\"a\"]\nval o: { \"xs\": UInt8[] } = { \"xs\": [...strs] }\n",
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains("cannot be used in an array literal"), "for {src}: got {err}");
+    }
+    let out = run(
+        "import { print } from \"std/io\"\nval a: Int8[] = [1, -2]\nval f = (): Int8[] => [...a, 3]\nprint(f())\n",
+    );
+    assert_eq!(out, vec!["[1, -2, 3]"]);
+}
+
+// Issue #106 review: an if/match with an array-VALUE branch checked against a wider numeric
+// array keeps the infer-then-convert path (no union of array widths, no reinterpretation).
+#[test]
+fn test_array_branch_value_widens_to_expected_array() {
+    let out = run(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2, 3]
+val c = true
+val f = (): Int64[] => if c then xs else [3]
+val v: Int64[] = if c then xs else [3]
+val w: Int64[] = if c then [1, 2] else [3]
+val m = (): Int64[] =>
+  match c
+    is true => xs
+    else => [3]
+print(f()[2] * 4000000000)
+print(v[2] * 4000000000)
+print(w[1] * 4000000000)
+print(m()[2] * 4000000000)
+"#);
+    assert_eq!(out, vec!["12000000000", "12000000000", "8000000000", "12000000000"]);
 }
 
 #[test]
