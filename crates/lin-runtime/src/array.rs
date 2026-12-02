@@ -1797,6 +1797,15 @@ unsafe fn alloc_like(src: *const LinArray, extra: u64) -> *mut LinArray {
     use crate::tagged::*;
     let et = if src.is_null() { 0xFF } else { (*src).elem_tag };
     let cap = (if src.is_null() { 0 } else { (*src).len }) + extra;
+    // Sealed-record sources (0xFE inline / 0xFD pointer-backed) must yield a result of the SAME
+    // layout: `lin_push_dyn` packs into the destination by its `elem_tag`, and a tagged result
+    // would be read back with the sealed layout (#182).
+    if et == SEALED_ARRAY_TAG {
+        return lin_sealed_array_alloc(cap, (*src).elem_stride, (*src).elem_desc, (*src).elem_named_desc);
+    }
+    if et == SEALED_PTR_ARRAY_TAG {
+        return lin_sealed_ptr_array_alloc(cap, (*src).elem_named_desc);
+    }
     match et {
         TAG_INT32   => lin_flat_array_alloc_i32(cap.max(1)),
         TAG_INT64   => lin_flat_array_alloc_i64(cap.max(1)),
@@ -1830,6 +1839,16 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
         TAG_INT16   => lin_flat_array_concat_into_i16(out, src),
         TAG_UINT32  => lin_flat_array_concat_into_u32(out, src),
         TAG_UINT64  => lin_flat_array_concat_into_u64(out, src),
+        SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG => {
+            // Sealed-record source (#182): box each element as an owned TAG_RECORD and push it
+            // into the same-layout `out` (lin_push_dyn retains/packs; we release our box).
+            let len = (*src).len as usize;
+            for i in 0..len {
+                let boxed = lin_array_get_tagged(src, i as i64);
+                lin_push_dyn(out, boxed as *const TaggedVal);
+                lin_tagged_release(boxed as *mut u8);
+            }
+        }
         _ => {
             // Tagged source: push each element via lin_push_dyn (copies + retains payload).
             let len = (*src).len as usize;

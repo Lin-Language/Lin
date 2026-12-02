@@ -123,6 +123,46 @@ impl Checker {
         })
     }
 
+    /// Type of field `key` bound by an object pattern over a UNION of records. The variants that
+    /// can match are those that (a) are objects, (b) carry `key`, and (c) are compatible with every
+    /// literal-valued field in the pattern (`"k": "add"` rules out a variant whose `"k"` is the
+    /// singleton `"num"`). Returns the union of that field's type over the surviving variants, or
+    /// `None` when the scrutinee is not such a union (or nothing survives), so the caller falls
+    /// back to its generic handling.
+    fn union_object_field_ty(
+        scrutinee_ty: &Type,
+        key: &str,
+        pat_fields: &[lin_parse::ast::ObjectPatternField],
+    ) -> Option<Type> {
+        let Type::Union(variants) = scrutinee_ty else { return None };
+        let mut tys: Vec<Type> = Vec::new();
+        for v in variants {
+            let Type::Object { fields, .. } = v else { continue };
+            let compatible = pat_fields.iter().all(|pf| {
+                let (Some(k), Some(lin_parse::ast::Expr::StringLit(lit, _))) = (pf.key.as_ref(), pf.value_pattern.as_ref()) else {
+                    return true;
+                };
+                match fields.get(k) {
+                    Some(Type::StrLit(s)) => s == lit,
+                    _ => true,
+                }
+            });
+            if !compatible {
+                continue;
+            }
+            if let Some(t) = fields.get(key) {
+                if !tys.contains(t) {
+                    tys.push(t.clone());
+                }
+            }
+        }
+        match tys.len() {
+            0 => None,
+            1 => tys.pop(),
+            _ => Some(Type::Union(tys)),
+        }
+    }
+
     fn is_error_pattern(pat: &Pattern) -> bool {
         matches!(pat, Pattern::TypeName(name, _) if name == "Error")
     }
@@ -306,6 +346,12 @@ impl Checker {
 
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = scrutinee_ty {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
+                    } else if let Some(t) = Self::union_object_field_ty(scrutinee_ty, &key, fields) {
+                        // A union of records (e.g. a recursive sum `Num | Add`): type the binding
+                        // from the variants that can match this pattern, instead of an unresolved
+                        // inference variable (which left a recursive-child binding mis-represented
+                        // as a boxed value, #177).
+                        t
                     } else if let Some(v) = self.string_map_value_ty(scrutinee_ty) {
                         // Match arm over `{ String: V }`: the key is guaranteed present (#82).
                         v

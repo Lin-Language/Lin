@@ -278,6 +278,17 @@ impl<'ctx> Codegen<'ctx> {
         src_repr: &lin_ir::repr::Repr,
         llvm_fn: inkwell::values::FunctionValue<'ctx>,
     ) -> BasicValueEnum<'ctx> {
+        // A `Named("T") | Null` value the repr pass proves BOXED (a field read off a boxed record `T`
+        // that is not sealable, e.g. `next` of a recursive record with a sibling `String | Null`
+        // field, #181) already IS a `TaggedVal*`; treating it as the raw nullable sealed pointer
+        // (and re-wrapping it as TAG_RECORD) would box a box.
+        if Self::is_named_nullable_union(from_ty)
+            && matches!(src_repr, lin_ir::repr::Repr::Boxed(_))
+            && (matches!(to_ty, Type::TypeVar(_)) || Self::is_union_type(to_ty))
+            && val.is_pointer_value()
+        {
+            return val;
+        }
         // ADR-099 NullableSumNode SOURCE: a raw `*SumNode` or null.
         if let Some(sum_ty) = src_repr.nullable_sumnode_sum_ty() {
             let sum_ty = sum_ty.clone();
@@ -438,37 +449,15 @@ impl<'ctx> Codegen<'ctx> {
             }
             // A boxed/union source → project into the sealed inner type, null-guarded.
             // The source may carry TAG_NULL (null path); return null ptr in that case.
-            if let Type::Union(members) = to_ty {
-                let inner = members.iter().find(|m| !matches!(*m, Type::Null));
-                if let Some(inner_ty) = inner {
-                    if let Some(tf) = Self::sealed_fields(inner_ty) {
-                        let tf = tf.clone();
-                        // Emit: tag = get_tag(val); is_null = (tag == TAG_NULL); if is_null → null ptr else project.
-                        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
-                        let i8_ty = self.context.i8_type();
-                        let tag = self.builder.call(self.rt.get_tag, &[val.into()], "nr_proj_tag")
-                            .try_as_basic_value().unwrap_basic().into_int_value();
-                        let is_null = self.builder.int_compare(
-                            inkwell::IntPredicate::EQ, tag,
-                            i8_ty.const_int(TAG_NULL as u64, false),
-                            "nr_proj_isnull");
-                        let null_bb = self.context.append_basic_block(llvm_fn, "nr_proj_null");
-                        let nn_bb = self.context.append_basic_block(llvm_fn, "nr_proj_nn");
-                        let merge_bb = self.context.append_basic_block(llvm_fn, "nr_proj_merge");
-                        self.builder.conditional_branch(is_null, null_bb, nn_bb);
-                        self.builder.position_at_end(null_bb);
-                        let null_pred = self.builder.get_insert_block().unwrap();
-                        self.builder.unconditional_branch(merge_bb);
-                        self.builder.position_at_end(nn_bb);
-                        let proj = self.sealed_project_from_hint(val, from_ty, &tf, Some(&tf));
-                        let nn_pred = self.builder.get_insert_block().unwrap();
-                        self.builder.unconditional_branch(merge_bb);
-                        self.builder.position_at_end(merge_bb);
-                        let phi = self.builder.phi(ptr_ty, "nr_proj_phi");
-                        phi.add_incoming(&[(&ptr_ty.const_null(), null_pred), (&proj, nn_pred)]);
-                        return phi.as_basic_value();
-                    }
-                }
+            //
+            // The record's fields come from `named_nullable_record`, which resolves BOTH the inline
+            // `{...} | Null` form and the self-recursive `Named("T") | Null` alias (#181): without the
+            // Named case the coerce fell through to a plain boxing, so a nested object LITERAL stored
+            // into a recursive nullable-record slot (`next: Node | Null`) put a boxed `TaggedVal*` (or
+            // raw `LinMap*`) where the slot's raw sealed pointer belongs — every later read/print of the
+            // child was a crash.
+            if let Some(v) = self.project_into_nullable_record(val, from_ty, to_ty, llvm_fn) {
+                return v;
             }
         }
         if let Some(sum_ty) = src_repr.sumnode_sum_ty() {
@@ -526,8 +515,66 @@ impl<'ctx> Codegen<'ctx> {
         self.compile_ir_coerce(val, from_ty, to_ty)
     }
 
+    /// Project a non-sealed source (a raw unsealed `LinMap*`, or a boxed `TaggedVal*` Json/union
+    /// value) into a raw nullable sealed pointer for a NullableRecord destination (`{...} | Null` or
+    /// the self-recursive `Named("T") | Null` alias, #181): `Null` -> null pointer, otherwise a fresh
+    /// +1 sealed struct. `None` when `to_ty` is not such a destination.
+    pub(crate) fn project_into_nullable_record(
+        &mut self,
+        val: BasicValueEnum<'ctx>,
+        from_ty: &Type,
+        to_ty: &Type,
+        llvm_fn: inkwell::values::FunctionValue<'ctx>,
+    ) -> Option<BasicValueEnum<'ctx>> {
+    if let Some((_rec_name, tf)) = self.named_nullable_record(to_ty) {
+            let inline_form = Self::nullable_sealed_record_type(to_ty).is_some();
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            // A raw unsealed-object source (`LinMap*`, never null, not a `TaggedVal`): a direct
+            // by-name projection into a fresh sealed struct (no tag/null dispatch is meaningful).
+            if !Self::is_union_type(from_ty) && !matches!(from_ty, Type::TypeVar(_)) {
+                return Some(self.sealed_project_from_hint(val, from_ty, &tf, None));
+            }
+            let i8_ty = self.context.i8_type();
+            let tag = self.builder.call(self.rt.get_tag, &[val.into()], "nr_proj_tag")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            let is_null = self.builder.int_compare(
+                inkwell::IntPredicate::EQ, tag,
+                i8_ty.const_int(TAG_NULL as u64, false),
+                "nr_proj_isnull");
+            let null_bb = self.context.append_basic_block(llvm_fn, "nr_proj_null");
+            let nn_bb = self.context.append_basic_block(llvm_fn, "nr_proj_nn");
+            let merge_bb = self.context.append_basic_block(llvm_fn, "nr_proj_merge");
+            self.builder.conditional_branch(is_null, null_bb, nn_bb);
+            self.builder.position_at_end(null_bb);
+            let null_pred = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(merge_bb);
+            self.builder.position_at_end(nn_bb);
+            let hint = if inline_form { Some(&tf) } else { None };
+            let proj = self.sealed_project_from_hint(val, from_ty, &tf, hint);
+            let nn_pred = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(merge_bb);
+            self.builder.position_at_end(merge_bb);
+            let phi = self.builder.phi(ptr_ty, "nr_proj_phi");
+            phi.add_incoming(&[(&ptr_ty.const_null(), null_pred), (&proj, nn_pred)]);
+            return Some(phi.as_basic_value());
+        }
+        None
+    }
+
     pub(crate) fn compile_ir_coerce(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        // A raw unsealed object / Json value stored into a NullableRecord slot (a nested object literal
+        // in a recursive record field, #181) must be PROJECTED into the slot's sealed pointer form.
+        if val.is_pointer_value()
+            && matches!(from_ty, Type::Object { sealed: false, .. })
+            && Self::is_named_nullable_union(to_ty)
+            && self.named_nullable_record(to_ty).is_some()
+        {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            if let Some(v) = self.project_into_nullable_record(val, from_ty, to_ty, llvm_fn) {
+                return v;
+            }
+        }
         // NOTE (keep-packed-through-record-fields): a kept-packed `TAG_SUMNODE` value that escapes a
         // record field into the type-erased dynamic domain (toString/eq/json) is materialized in the
         // RUNTIME boundary walkers (`lin_tagged_to_string`/`push_json_value`/`lin_tagged_eq`, via the
