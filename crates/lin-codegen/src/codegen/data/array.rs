@@ -305,10 +305,9 @@ impl<'ctx> Codegen<'ctx> {
                 // cell must hold 8 defined bytes. Pointers are stored as the raw 8-byte pointer;
                 // every scalar (int/bool/float) is encoded into its 8-byte TaggedVal payload via
                 // tagged_payload_i64 — the SAME encoder box_value uses — and stored as an i64
-                // cell. This is critical for Float32: it is fpext'd to f64 and stored as f64 bits
-                // under TAG_FLOAT64, so the runtime (which reads a TAG_FLOAT64 payload as f64)
-                // round-trips it. (Storing a native 4-byte f32 cell under TAG_FLOAT64 would have
-                // the runtime read 8 bytes including 4 undefined bytes → garbage.)
+                // cell. This is critical for Float32: it is stored as its f32 bits zero-extended to 8 bytes
+                // under TAG_FLOAT32 (a native 4-byte f32 cell would leave 4 undefined bytes in the
+                // payload the runtime copies).
                 let cell = match val_ty {
                     Type::Str | Type::StrLit(_) | Type::Array(_) | Type::Object { .. } | Type::Iterator(_) | Type::Function { .. } => {
                         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());

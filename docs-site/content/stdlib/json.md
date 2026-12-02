@@ -45,7 +45,9 @@ val toJson = (value: AnyVal): String
 Recursively serialize ANY Lin value to a strict, valid JSON string.
 - **`value`** — the value to serialize; arrays and objects recurse arbitrarily deep.
 - **Returns** the JSON text. Strings (and object keys) are escaped+quoted; numbers/bools/null become
-  JSON literals (non-finite floats become `null`, matching JSON.stringify).
+  JSON literals. Floats use the same text as `toString` (whole floats keep `.0`, so `1.0` is
+  emitted as `1.0`; a `Float32` is its shortest f32 round-trip decimal); non-finite floats
+  become `null`, matching JSON.stringify.
 
 **Example:**
 
