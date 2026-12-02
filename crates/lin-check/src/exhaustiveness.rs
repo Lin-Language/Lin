@@ -195,10 +195,32 @@ fn check_union_exhaustiveness(
     // shared key (`union_discriminant_key`); otherwise we keep the conservative structural check.
     let discriminant_key = union_discriminant_key(variants);
 
+    // Literal / arity coverage collected across the arms (Boolean, tuples).
+    let covers_true = arms.iter().any(|a| is_bool_lit_arm(a, true));
+    let covers_false = arms.iter().any(|a| is_bool_lit_arm(a, false));
+
     // Find union members not covered by any arm.
     let missing: Vec<&Type> = variants.iter().filter(|v| {
         if covers_error && is_error_variant(v) {
             return false;
+        }
+        // `is true` + `is false` together cover the `Boolean` member.
+        if matches!(v, Type::Bool) && covers_true && covers_false {
+            return false;
+        }
+        // Fixed-arity arrays (tuples): an irrefutable array pattern of matching arity covers it.
+        if let Type::FixedArray(ts) = v {
+            if arms.iter().any(|a| tuple_arm_covers(&a.pattern, ts.len())) {
+                return false;
+            }
+        }
+        // Discriminant-literal object patterns (`is`/`has { "type": "a", .. }`) cover their variant.
+        if let Some(ref key) = discriminant_key {
+            if let Some(v_disc) = variant_discriminant(v, key) {
+                if arms.iter().any(|a| object_arm_covers(&a.pattern, key, &v_disc)) {
+                    return false;
+                }
+            }
         }
         if let Some(ref key) = discriminant_key {
             // Discriminant-keyed coverage: covered iff some `is V` arm's resolved type carries the
@@ -225,16 +247,61 @@ fn check_union_exhaustiveness(
         .collect::<Vec<_>>()
         .join(" | ");
 
-    vec![Diagnostic::error(
-        span,
-        format!(
-            "non-exhaustive match: the following types are not covered: {}. Add an `is {}` arm or an `else` arm.",
-            witness, missing[0]
-        ),
-    ).with_help(format!(
-        "Add `is {} => ...` or a catch-all `else => ...` arm.",
-        missing[0]
-    ))]
+    let msg = format!(
+        "non-exhaustive match: the following types are not covered: {}. Add an `is {}` arm or an `else` arm.",
+        witness, missing[0]
+    );
+    let help = format!("Add `is {} => ...` or a catch-all `else => ...` arm.", missing[0]);
+    // Spec §12.6: matches using `has` (structural) arms only warn; `is`-only matches are errors.
+    let has_arm = arms.iter().any(|a| matches!(a.pattern, TypedMatchPattern::Has(_)));
+    let d = if has_arm { Diagnostic::warning(span, msg) } else { Diagnostic::error(span, msg) };
+    vec![d.with_help(help)]
+}
+
+fn is_bool_lit_arm(a: &TypedMatchArm, want: bool) -> bool {
+    if let TypedMatchPattern::Is(TypedPattern::Literal(lit)) = &a.pattern {
+        matches!(lit.as_ref(), crate::typed_ir::TypedExpr::BoolLit(b, _) if *b == want)
+    } else {
+        false
+    }
+}
+
+/// An `is [a, b]` arm whose elements are all irrefutable covers every tuple of that arity
+/// (or of at least that arity when it has a `...rest`).
+fn tuple_arm_covers(p: &TypedMatchPattern, arity: usize) -> bool {
+    if let TypedMatchPattern::Is(TypedPattern::Array { elements, rest, .. }) = p {
+        let irrefutable = elements
+            .iter()
+            .all(|e| matches!(e, TypedPattern::Binding(..) | TypedPattern::Wildcard(_)));
+        irrefutable && if rest.is_some() { arity >= elements.len() } else { arity == elements.len() }
+    } else {
+        false
+    }
+}
+
+/// An object arm (`is`/`has`) pinning `key` to the string literal `disc`, with every other field
+/// pattern irrefutable (plain binding), covers the variant whose discriminant is `disc`.
+fn object_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str) -> bool {
+    let pat = match p {
+        TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) => p,
+        TypedMatchPattern::Else => return false,
+    };
+    if let TypedPattern::Object { fields, .. } = pat {
+        let mut pinned = false;
+        for f in fields {
+            if f.key == key {
+                match f.value_pattern.as_deref() {
+                    Some(crate::typed_ir::TypedExpr::StringLit(s, _, _)) if s == disc => pinned = true,
+                    _ => return false,
+                }
+            } else if f.value_pattern.is_some() || f.type_test.is_some() {
+                return false;
+            }
+        }
+        pinned
+    } else {
+        false
+    }
 }
 
 /// Check that both `true` and `false` are covered in a Boolean match.

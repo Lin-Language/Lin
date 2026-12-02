@@ -29230,3 +29230,102 @@ print(st({ "k": { "name": "al", "n": 4 } }))
         ]
     );
 }
+
+// ---------------------------------------------------------------------------
+// #109: exhaustiveness for discriminated unions (is/has), Boolean literals, tuple arities
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_spec_section19_has_arms_exhaustive_and_run() {
+    let out = run(r#"import { print } from "std/io"
+type Result<T, E> =
+  | { "type": "success", "value": T }
+  | { "type": "failure", "error": E }
+val divide = (a: Float64, b: Float64): Result<Float64, String> =>
+  if b == 0.0 then {
+    "type": "failure",
+    "error": "Cannot divide by zero"
+  }
+  else {
+    "type": "success",
+    "value": a / b
+  }
+val message = match divide(10.0, 2.0)
+  has { "type": "success", value } =>
+    "Result: ${value}"
+
+  has { "type": "failure", error } =>
+    "Error: ${error}"
+print(message)
+"#);
+    assert_eq!(out, vec!["Result: 5.0"]);
+}
+
+#[test]
+fn test_is_discriminant_literal_arms_exhaustive_run() {
+    let out = run(r#"import { print } from "std/io"
+type R = { "type": "a", "v": Int32 } | { "type": "b", "w": String }
+val f = (r: R): String =>
+  match r
+    is { "type": "a", v } => "a${v}"
+    is { "type": "b", w } => w
+val x: R = { "type": "a", "v": 1 }
+val y: R = { "type": "b", "w": "bee" }
+print(f(x))
+print(f(y))
+"#);
+    assert_eq!(out, vec!["a1", "bee"]);
+}
+
+#[test]
+fn test_bool_literal_arms_in_union_exhaustive_run() {
+    let out = run(r#"import { print } from "std/io"
+val f = (x: Boolean | Null): String =>
+  match x
+    is true => "t"
+    is false => "f"
+    is Null => "n"
+print(f(true))
+print(f(false))
+print(f(null))
+"#);
+    assert_eq!(out, vec!["t", "f", "n"]);
+}
+
+#[test]
+fn test_tuple_arity_arms_exhaustive_run() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (x: [Int32] | [Int32, Int32]): Int32 =>
+  match x
+    is [a] => a
+    is [a, b] => a + b
+val p: [Int32, Int32] = [1, 2]
+val q: [Int32] = [5]
+print(f(p).toString())
+print(f(q).toString())
+"#);
+    assert_eq!(out, vec!["3", "5"]);
+}
+
+#[test]
+fn test_exhaustiveness_genuine_gaps_still_error() {
+    for src in [
+        // missing discriminant variant (is arms)
+        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    is { \"type\": \"a\", v } => \"a\"\n",
+        // `is true` alone
+        "val f = (x: Boolean | Null): String =>\n  match x\n    is true => \"t\"\n    is Null => \"n\"\n",
+        // missing arity
+        "val f = (x: [Int32] | [Int32, Int32]): Int32 =>\n  match x\n    is [a] => a\n",
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains("non-exhaustive"), "expected error for:\n{src}\ngot: {output}");
+    }
+}
+
+#[test]
+fn test_has_arms_missing_variant_only_warns() {
+    // Spec §12.6: `has` matches are warning-only.
+    let (ok, output) = check_source("type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    has { \"type\": \"a\", v } => \"a\"\n");
+    assert!(ok, "has-only gap should warn, got: {output}");
+}
