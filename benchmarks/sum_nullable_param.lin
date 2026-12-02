@@ -1,0 +1,30 @@
+// Benchmark: sum_nullable_param — an unboxed recursive sum (`Expr`, non-nullable children) walked
+// through an `Expr | Null` PARAMETER (issue #87 stage 1, ADR-099). Builds a depth-20 binary tree
+// (1M leaves) and sums it five times. `Expr | Null` is a raw nullable `*SumNode`, so each recursive
+// call passes the child pointer as-is; before ADR-099 every call materialized the child's whole
+// subtree into a boxed map (O(n · depth) time and memory).
+import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+val build = (d: Int32): Expr =>
+  if d == 0 then
+    { "k": "num", "v": 1 }
+  else
+    {
+      "k": "add",
+      "l": build(d - 1),
+      "r": build(d - 1)
+    }
+val sumOpt = (e: Expr | Null): Int64 =>
+  match e
+    is Num => e["v"]
+    is Add => sumOpt(e["l"]) + sumOpt(e["r"])
+    else => 0
+val t = build(20)
+var total: Int64 = 0
+range(0, 5).for(i =>
+  total = total + sumOpt(t)
+)
+print(total)

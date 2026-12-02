@@ -1029,7 +1029,46 @@ impl FuncBuilder {
         false
     }
 
-    fn emit(&mut self, instr: Instruction) {
+    fn emit(&mut self, mut instr: Instruction) {
+        // ADR-099 boundary: an intrinsic / dynamic type test dispatches on its operands' boxed
+        // (`TaggedVal*`) form, but a `S | Null` operand is a raw nullable `*SumNode`. Box it (a fresh
+        // +1 materialized map, or the null box) for the duration of the scope.
+        let ns_operands: Vec<Temp> = match &instr {
+            Instruction::CallIntrinsic { args, .. } => args.clone(),
+            Instruction::IsType { val, .. }
+            | Instruction::HasPattern { val, .. }
+            | Instruction::MatchesSchema { val, .. } => vec![*val],
+            _ => Vec::new(),
+        }
+        .into_iter()
+        .filter(|t| self.temp_types.get(t).is_some_and(is_nullable_sum))
+        .collect();
+        if !ns_operands.is_empty() {
+            let json = Type::TypeVar(u32::MAX);
+            let mut boxed: Vec<(Temp, Temp)> = Vec::new();
+            for t in ns_operands {
+                if boxed.iter().any(|(s, _)| *s == t) {
+                    continue;
+                }
+                let ty = self.temp_types.get(&t).cloned().unwrap_or(Type::Null);
+                let b = self.alloc_temp(json.clone());
+                self.emit(Instruction::Coerce { dst: b, src: t, from_ty: ty, to_ty: json.clone() });
+                self.register_owned(b, json.clone());
+                boxed.push((t, b));
+            }
+            let swap = |t: &mut Temp| {
+                if let Some((_, b)) = boxed.iter().find(|(s, _)| s == t) {
+                    *t = *b;
+                }
+            };
+            match &mut instr {
+                Instruction::CallIntrinsic { args, .. } => args.iter_mut().for_each(swap),
+                Instruction::IsType { val, .. }
+                | Instruction::HasPattern { val, .. }
+                | Instruction::MatchesSchema { val, .. } => swap(val),
+                _ => {}
+            }
+        }
         self.note_borrowed(&instr);
         let span = self.current_span;
         let block = self.current_block_mut();
@@ -1477,7 +1516,10 @@ impl FuncBuilder {
     /// borrowed or a `null` constant. Called from `emit` for every instruction.
     fn note_borrowed(&mut self, instr: &Instruction) {
         match instr {
-            Instruction::FieldGet { dst, result_ty, .. } if is_packed_child_ty(result_ty) => {
+            // (An ADR-099 `S | Null` read off a boxed object is a fresh +1 projection, not borrowed.)
+            Instruction::FieldGet { dst, result_ty, .. }
+                if is_packed_child_ty(result_ty) && !is_nullable_sum(result_ty) =>
+            {
                 self.borrowed_packed.insert(*dst);
             }
             Instruction::Const { dst, val: Const::Null } => {
@@ -1606,6 +1648,7 @@ impl FuncBuilder {
             //    registration can be phantom — those are excluded: `Type::Array` is concrete-rc.)
             let per_registration = is_sealed_scalar_repr(&ty)
                 || is_nullable_sealed_record(&ty)
+                || is_nullable_sum(&ty)
                 || matches!(ty, Type::Str | Type::StrLit(_))
                 || matches!(ty, Type::Array(_) | Type::FixedArray(_));
             if !args.contains(&t) && !per_registration {

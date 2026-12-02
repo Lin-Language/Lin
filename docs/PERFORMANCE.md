@@ -1078,6 +1078,17 @@ Fresh gdb profile at 660 ms GROUP (post-§5.16): `getTrip` 36 % self, then ~21 %
 
 Stage 0 (ADR-098) fixed the RC bugs the representation change sits on (a TCO use-after-free on borrowed child args, a 32-byte leak per boxed discriminator test) and left the representation unchanged. The 0.4 GB drop is the discriminator leak (two 16-byte boxes per `is` arm test, ~8M tests); freeing them costs ~0.7 s on this run (load average ~5, so treat time as ±5%). See ADR-098 for why the value-level `NullableSumNode` layout has to land before the nullable child slot.
 
+### 5.19 `S | Null` as a raw nullable `*SumNode` (issue #87 stage 1, ADR-099) — 2026-12-02
+
+`benchmarks/sum_nullable_param.lin` walks an unboxed `Expr` tree (non-nullable children) through an `Expr | Null` PARAMETER. Before ADR-099 `Expr | Null` was a boxed union, so every `sumOpt(e["l"])` call materialized the child's whole subtree into a boxed map and the arms re-projected it: O(n · depth) time and allocation. Now the value is the child pointer itself (`Layout::NullableSumNode`), the `match` is a null check plus the inline tag compare, and the call passes the pointer unchanged. Debug `lin`, default O2, five sums of the tree:
+
+| Tree | Before | After | `Expr` param (reference) |
+|---|---|---|---|
+| depth 14 (16K leaves) | 2.28 s, 1.02 GB | 0.00 s, 6.8 MB | — |
+| depth 20 (1M leaves) | segfault at the 4 GB `ulimit -v` cap after 11.1 s | 0.29 s, 105 MB | 0.29 s, 105 MB |
+
+The nullable walk now costs the same as the non-nullable one. Map reads (`{ String: Expr }` → `Expr | Null`) and `Expr | Null` returns take the same path: a single projection (or a pointer pass) instead of a materialize per boundary. Unchanged: `(S | Null)[]` / `S[]` elements are still stored as materialized boxes and re-projected on every read, and `benchmarks/sum_nullable_child.lin` (nullable CHILDREN, ADR-095 rule 4) still runs on the boxed union until stage 2.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

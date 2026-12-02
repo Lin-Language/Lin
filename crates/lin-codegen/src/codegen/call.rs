@@ -124,8 +124,13 @@ impl<'ctx> Codegen<'ctx> {
             let unboxed = self.unbox_value(boxed_arg, &lin_ty);
             // A sum-typed arg is projected into a FRESH `*SumNode` the wrapper owns; the body only
             // borrows it, so the wrapper releases it after the call.
+            // (ADR-099: likewise a `S | Null` arg — a fresh +1 node or null; the release is null-safe.)
             if unboxed.is_pointer_value() && Self::is_sum_type(&lin_ty) {
                 projected_sum_args.push((unboxed, lin_ty.clone()));
+            } else if unboxed.is_pointer_value() {
+                if let Some(sum_ty) = Self::nullable_sum_type(&lin_ty) {
+                    projected_sum_args.push((unboxed, sum_ty));
+                }
             }
             fwd_args.push(unboxed.into());
         }
@@ -301,7 +306,24 @@ impl<'ctx> Codegen<'ctx> {
                 let unboxed = self.unbox_value(p, rp);
                 call_args.push(unboxed.into());
             }
+            // A sum / ADR-099 `S | Null` param is PROJECTED from its box into a fresh +1 node the
+            // body only borrows: release it after the call (null-safe).
+            let projected: Vec<(BasicValueEnum<'ctx>, Type)> = remaining_params
+                .iter()
+                .enumerate()
+                .filter_map(|(i, rp)| {
+                    let sum_ty = if Self::is_sum_type(rp) { Some(rp.clone()) } else { Self::nullable_sum_type(rp) }?;
+                    let v = call_args.get(env_field_types.len() + i)?;
+                    let bv: BasicValueEnum<'ctx> = (*v).try_into().ok()?;
+                    bv.is_pointer_value().then_some((bv, sum_ty))
+                })
+                .collect();
             let call = self.builder.call(llvm_fn, &call_args, "papp_call");
+            for (node, sum_ty) in projected {
+                let total = Self::sumnode_total_size(&sum_ty);
+                let size = self.context.i64_type().const_int(total, false);
+                self.builder.call(self.rt.sumnode_release, &[node.into(), size.into()], "");
+            }
             // Box the concrete result to a TaggedVal* (uniform closure return ABI).
             match call.try_as_basic_value().basic() {
                 Some(v) => {

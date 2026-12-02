@@ -56,6 +56,24 @@ fn definitely_is_tag(val: &Type, check_ty: &Type) -> bool {
     }
 }
 
+/// ADR-099: own a `S | Null` slot value read at a narrower / wider type (`d` is the `Coerce` of the
+/// slot temp). A real conversion (a variant record projection, a sub-union re-projection, a boxed
+/// value projected into `S | Null`) yields a FRESH +1: register it. A same-pointer re-typing (`S`,
+/// `S | Null` with the same tags) aliases the slot: retain it so the read owns its own reference.
+/// `Null` carries nothing.
+pub(crate) fn own_ns_narrowed(d: Temp, stored: &Type, want: &Type, builder: &mut FuncBuilder) -> Temp {
+    if matches!(want, Type::Null) {
+        return d;
+    }
+    if type_repr_differs(stored, want) {
+        builder.register_owned(d, want.clone());
+    } else {
+        builder.emit(Instruction::Retain { val: d, ty: want.clone() });
+        builder.register_owned(d, want.clone());
+    }
+    d
+}
+
 /// Returns true when `expr` is guaranteed to produce a RAW NullableRecord pointer (not a boxed
 /// TaggedVal). The repr analysis seeds `Packed(NullableRecord)` for exactly these cases; this
 /// predicate mirrors that logic at lowering time so the NullableRecord FieldGet path only fires
@@ -656,6 +674,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 let narrowed = is_union_ty(&gty) && !is_union_ty(ty);
                 // Stage 3: NullableRecord global `var x: T | Null` read at type `T` (post null-check).
                 let narrowed_from_nullable = is_nullable_sealed_record(&gty) && is_sealed_scalar_repr(ty);
+                // ADR-099: a `S | Null` global read at a narrower type (`S`, a variant, `Null`).
+                if is_nullable_sum(&gty) && &gty != ty {
+                    let d = builder.alloc_temp(ty.clone());
+                    builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: gty.clone(), to_ty: ty.clone() });
+                    return own_ns_narrowed(d, &gty, ty, builder);
+                }
                 if narrowed {
                     // Narrow the loaded box to the requested concrete type. Unboxing (Coerce)
                     // does not add a reference, so the narrowed concrete value aliases the
@@ -690,6 +714,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     let narrowed = is_union_ty(&cell_ty) && !is_union_ty(ty);
                     let narrowed_from_nullable =
                         is_nullable_sealed_record(&cell_ty) && is_sealed_scalar_repr(ty);
+                    // ADR-099: a `S | Null` cell read at a narrower type.
+                    if is_nullable_sum(&cell_ty) && &cell_ty != ty {
+                        let d = builder.alloc_temp(ty.clone());
+                        builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: cell_ty.clone(), to_ty: ty.clone() });
+                        return own_ns_narrowed(d, &cell_ty, ty, builder);
+                    }
                     if narrowed || narrowed_from_nullable {
                         let d = builder.alloc_temp(ty.clone());
                         builder.emit(Instruction::Coerce {
@@ -743,6 +773,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // the `match trip is Trip => trip["dep"]` arm-narrowing leak (ASan-confirmed, both
                 // recursive and non-recursive).
                 let narrowed_to_sealed = narrowed && is_sealed_scalar_repr(ty);
+                // ADR-099: a `S | Null` slot read at a narrower type (`S`, a variant record, `Null`),
+                // or a `*SumNode` slot read at `S | Null`.
+                if (is_nullable_sum(&stored_ty) || is_nullable_sum(ty)) && &stored_ty != ty {
+                    let d = builder.alloc_temp(ty.clone());
+                    builder.emit(Instruction::Coerce { dst: d, src: t, from_ty: stored_ty.clone(), to_ty: ty.clone() });
+                    return own_ns_narrowed(d, &stored_ty, ty, builder);
+                }
                 // A boxed union (`Ex | Error`, `Ex | Null`) read at a narrower SUM-eligible union (`Ex`,
                 // after `is Error`/`is Null` narrowing) is physically a boxed value but the use
                 // site's type says `*SumNode` — without a projection every consumer reads the
@@ -775,7 +812,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // struct so the owning read balances against the scope-exit release.
                     builder.emit(Instruction::Retain { val: t, ty: ty.clone() });
                     builder.register_owned(t, ty.clone());
-                } else if is_rc_type(ty) || is_nullable_sealed_record(ty) {
+                } else if is_rc_type(ty) || is_nullable_sealed_record(ty) || is_nullable_sum(ty) {
                     // Pessimistically retain heap values on every read — rc_elide removes redundant pairs.
                     // A `T | Null` sealed record is a raw nullable heap pointer: it needs the same owning
                     // read, else returning a param (`(r: P | Null): P | Null => r`) hands the caller an
@@ -1443,6 +1480,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // The read-back (`compile_ir_index`, sum result) projects each boxed element back into
                 // a fresh SumNode, keeping the repr consistent end-to-end.
                 Type::Array(inner) if crate::repr::sum_type_eligible(inner) => Type::TypeVar(u32::MAX),
+                // ADR-099: a `(S | Null)[]` is likewise a boxed array; each raw nullable `*SumNode`
+                // element is boxed (null box / materialized map) into the Json element slot.
+                Type::Array(inner) if is_nullable_sum(inner) => Type::TypeVar(u32::MAX),
                 Type::Array(inner) => *inner.clone(),
                 // KEEP: a fixed-length array (`[T1, T2, ...]`, §5.3) has heterogeneous positional types,
                 // so it is stored as a TAGGED (Json) array — each element boxes to TaggedVal* uniformly.
@@ -1522,7 +1562,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // heap element, incl. a String/Array boxed to a union TaggedVal that wraps the same
                     // pointer — the container-insert retain is still required, so this is gated tightly
                     // on the sealed→boxed materialize and everything else stays byte-identical.
-                    let materializes_fresh_box = is_sealed_scalar_repr(&ety) && !is_sealed_scalar_repr(&elem_ty);
+                    let materializes_fresh_box = (is_sealed_scalar_repr(&ety) && !is_sealed_scalar_repr(&elem_ty))
+                        || (is_nullable_sum(&ety) && !is_nullable_sum(&elem_ty));
                     // D3b-projected element is already fresh (RC=1) — skip the retain/transfer that
                     // `transfer_into_container` would emit; the MakeArray takes sole ownership as-is.
                     if !materializes_fresh_box && !d3b_projected {
@@ -1543,7 +1584,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // no new shell; a concrete NON-union element slot — flat/sealed array, String[],
                     // Int32[] — never routes through a TaggedVal box here. Both excluded, so those
                     // paths stay byte-identical.)
-                    if is_union_ty(&elem_ty) && !is_union_ty(&ety) && boxed != t {
+                    // A `*SumNode` element (a union TYPE, but not a box) is MATERIALIZED to a fresh box
+                    // here too, whose shell is likewise orphaned by the raw copy.
+                    if is_union_ty(&elem_ty)
+                        && (!is_union_ty(&ety) || crate::repr::sum_type_eligible(&ety))
+                        && boxed != t
+                    {
                         fresh_box_shells.push(boxed);
                     }
                     boxed
@@ -1646,7 +1692,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // Only when the scrutinee is actually a sum-type slot (not a sealed record that
                         // happens to contain a heap field).
                         matches!(obj_ty, Type::Object { .. })
-                            && lower_sum_scrutinee_raw(object, builder, ctx).is_some()
+                            && is_sum_scrutinee_slot(object, builder, ctx)
                     };
                 if recursive_child || scalar_nonrc || heap_field_in_sumnode {
                     if let Some((obj_temp, sum_ty)) = lower_sum_scrutinee_raw(object, builder, ctx) {
@@ -1922,7 +1968,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // leaks one node per evaluation. Register it owned directly, skipping the clone — exactly
             // like the `result_is_fresh_owned` array-box case below. (This is the same
             // fresh-owned-projection class as the sealed-struct arm further down.)
-            if crate::repr::sum_type_eligible(result_type) {
+            // ADR-099: an `S | Null` result is likewise a FRESH +1 node (or null) on every codegen
+            // path (`unbox_tagged_val_to_type` / `finish_owned_box_result` project it).
+            if crate::repr::sum_type_eligible(result_type) || is_nullable_sum(result_type) {
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }

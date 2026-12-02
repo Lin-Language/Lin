@@ -99,6 +99,13 @@ impl<'ctx> Codegen<'ctx> {
     /// A union result is that box as-is. A concrete result is unboxed, a heap payload is retained so
     /// it outlives the box, and the box is released — otherwise the box would leak every evaluation.
     fn finish_owned_box_result(&mut self, res: BasicValueEnum<'ctx>, result_ty: &Type) -> BasicValueEnum<'ctx> {
+        if let Some(sum_ty) = Self::nullable_sum_type(result_ty) {
+            // ADR-099: owned box -> raw `S | Null` (a fresh +1 node, or null); drop the box.
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let projected = self.project_nullable_sumnode(res, &Type::TypeVar(u32::MAX), &sum_ty, llvm_fn);
+            self.builder.call(self.rt.tagged_release, &[res.into()], "");
+            return projected;
+        }
         if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
             // Owned box -> raw `T | Null` (ADR-095): project (fresh +1 struct, or null), drop the box.
             let fields = fields.clone();
@@ -152,6 +159,38 @@ impl<'ctx> Codegen<'ctx> {
         // NOTE: currently INERT — no temp carries `Packed(SumNode)` yet (the repr seed is gated off
         // pending the call ABI; see `repr::type_seed`), so this branch is never taken on the present
         // corpus. It is the wired index/dispatch site the ABI follow-up activates.
+        if let Some(sum_ty) = obj_repr.nullable_sumnode_sum_ty() {
+            // ADR-099: `(S | Null)[k]` — a null receiver reads Null (safe access); a node is
+            // materialized like the SumNode arm below. The result is a +1 box (or null).
+            let sum_ty = sum_ty.clone();
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let boxed = self.box_nullable_sumnode(obj.into_pointer_value(), &sum_ty, llvm_fn);
+            let key_raw = if Self::is_union_type(key_ty) && key.is_pointer_value() {
+                self.builder.call(self.rt.unbox_ptr, &[key.into()], "ns_idx_kstr").try_as_basic_value().unwrap_basic()
+            } else {
+                key
+            };
+            let i64_ty = self.context.i64_type();
+            let pi = self.builder.ptr_to_int(boxed.into_pointer_value(), i64_ty, "ns_idx_p2i");
+            let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "ns_idx_isnull");
+            let nn_bb = self.context.append_basic_block(llvm_fn, "ns_idx_nn");
+            let merge_bb = self.context.append_basic_block(llvm_fn, "ns_idx_merge");
+            let null_pred = self.builder.get_insert_block().unwrap();
+            self.builder.conditional_branch(is_null, merge_bb, nn_bb);
+            self.builder.position_at_end(nn_bb);
+            let map = self.builder.call(self.rt.unbox_ptr, &[boxed.into()], "ns_idx_map").try_as_basic_value().unwrap_basic();
+            let got = self.builder.call(self.rt.map_get, &[map.into(), key_raw.into()], "ns_idx_get").try_as_basic_value().unwrap_basic();
+            let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+            let cloned = self.builder.call(clone_fn, &[got.into()], "ns_idx_clone").try_as_basic_value().unwrap_basic();
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            let nn_pred = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(merge_bb);
+            self.builder.position_at_end(merge_bb);
+            let phi = self.builder.phi(ptr_ty, "ns_idx_phi");
+            phi.add_incoming(&[(&ptr_ty.const_null(), null_pred), (&cloned, nn_pred)]);
+            // The owned box (or null) → the result representation.
+            return self.finish_owned_box_result(phi.as_basic_value(), result_ty);
+        }
         if let Some(sum_ty) = obj_repr.sumnode_sum_ty() {
             let sum_ty = sum_ty.clone();
             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -826,6 +865,15 @@ impl<'ctx> Codegen<'ctx> {
         // lowering/repr STEP-4 (suppress the project Coerce + teach the discriminator to materialize a
         // TAG_SUMNODE scrutinee), out of this change's scope.
         if value.is_pointer_value() {
+            if let Some(sum_ty) = val_repr.nullable_sumnode_sum_ty() {
+                // ADR-099: a nullable `*SumNode` stores as the null box or a materialized map.
+                let sum_ty = sum_ty.clone();
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let boxed = self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn);
+                self.builder.call(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), boxed.into()], "");
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                return;
+            }
             if let Some(sum_ty) = val_repr.sumnode_sum_ty() {
                 let sum_ty = sum_ty.clone();
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -1473,6 +1521,11 @@ impl<'ctx> Codegen<'ctx> {
     /// (retaining) `lin_map_set`.
     pub(crate) fn map_literal_value_tagged_repr(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type, elem_ty: &Type, val_repr: &lin_ir::repr::Repr, llvm_fn: inkwell::values::FunctionValue<'ctx>) -> (inkwell::values::PointerValue<'ctx>, bool) {
         if val.is_pointer_value() {
+            if let Some(sum_ty) = val_repr.nullable_sumnode_sum_ty() {
+                let sum_ty = sum_ty.clone();
+                let boxed = self.box_nullable_sumnode(val.into_pointer_value(), &sum_ty, llvm_fn);
+                return (boxed.into_pointer_value(), true);
+            }
             if let Some(sum_ty) = val_repr.sumnode_sum_ty() {
                 let sum_ty = sum_ty.clone();
                 let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
@@ -1948,7 +2001,10 @@ impl<'ctx> Codegen<'ctx> {
         // variants — correct when the same field name appears in multiple variants at different
         // offsets (e.g. after heap-field slots shift the position of a shared trailing scalar).
         // Guard on the repr so a mis-seeded boxed value never reads at a raw payload offset.
-        if let Some(sum_ty) = obj_repr.sumnode_sum_ty() {
+        // ADR-099: a `S | Null`-labelled temp read as `S` / a variant (a carry class joined with a
+        // nullable phi) is the same non-null `*SumNode` here.
+        let sum_ptr_ty = obj_repr.sumnode_sum_ty().or_else(|| obj_repr.nullable_sumnode_sum_ty()).cloned();
+        if let Some(sum_ty) = sum_ptr_ty.as_ref() {
             if obj.is_pointer_value() {
                 // Heap-field direct read (Stage 3): obj_ty is the NARROWED variant Object
                 // (sealed or not, passed by the lowerer to carry the correct variant payload
@@ -2074,52 +2130,6 @@ impl<'ctx> Codegen<'ctx> {
             // — a null payload tags as TAG_NULL → the project/unwrap both yield a null node.
             self.unbox_tagged_val_to_type(tagged, result_ty)
         } else { ptr_ty.const_null().into() }
-    }
-
-    /// Keep-packed read-back of a sum field into UNION/Json (type-erased) position: the result must
-    /// remain a BOXED `TaggedVal*` for the union ABI and be correct for every dynamic consumer
-    /// (toString/eq/json). If the slot holds a keep-packed `TAG_SUMNODE`, MATERIALIZE the still-packed
-    /// `*SumNode` to a real boxed `LinMap` (TAG_MAP) so the type-erased consumers see an object,
-    /// not a SumNode they cannot interpret. If it already holds a materialized box (or a null), pass it
-    /// through unchanged. Tag-dispatched (sound: zero static asymmetry). The boundary counterpart of
-    /// `sumnode_project_from_boxed`'s keep-packed fast path (which targets sum-CONSUMING position and
-    /// unwraps the node zero-copy); here the consumer is dynamic so the node is materialized. `sum_ty`
-    /// is the non-null sum member. Returns a borrowed-or-fresh `TaggedVal*` (the materialized box is a
-    /// fresh +1 the union owning model releases; the pass-through stays the borrowed interior box).
-    pub(crate) fn sumnode_box_readback_to_object_box(
-        &mut self,
-        tagged: BasicValueEnum<'ctx>,
-        sum_ty: &Type,
-    ) -> BasicValueEnum<'ctx> {
-        let ptr_ty = self.context.ptr_type(AddressSpace::default());
-        let i8_ty = self.context.i8_type();
-        if !tagged.is_pointer_value() {
-            return tagged;
-        }
-        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-        let tag = self.builder.call(self.rt.get_tag, &[tagged.into()], "fgb_sum_tag")
-            .try_as_basic_value().unwrap_basic().into_int_value();
-        let is_kp = self.builder.int_compare(
-            inkwell::IntPredicate::EQ, tag,
-            i8_ty.const_int(lin_common::tags::TAG_SUMNODE as u64, false), "fgb_is_kp");
-        let kp_bb = self.context.append_basic_block(llvm_fn, "fgb_sum_kp");
-        let pass_bb = self.context.append_basic_block(llvm_fn, "fgb_sum_pass");
-        let merge_bb = self.context.append_basic_block(llvm_fn, "fgb_sum_merge");
-        self.builder.conditional_branch(is_kp, kp_bb, pass_bb);
-        // KEEP-PACKED: unwrap the raw *SumNode (borrowed), materialize to a fresh LinMap*, box it.
-        self.builder.position_at_end(kp_bb);
-        let node = self.builder.call(self.rt.unbox_ptr, &[tagged.into()], "fgb_kp_node").try_as_basic_value().unwrap_basic();
-        let obj = self.sumnode_materialize_to_object(node, sum_ty, llvm_fn);
-        let kp_box = self.builder.call(self.rt.box_map, &[obj.into()], "fgb_kp_box").try_as_basic_value().unwrap_basic();
-        let kp_pred = self.builder.get_insert_block().unwrap();
-        self.builder.unconditional_branch(merge_bb);
-        // OTHER tag (materialized TAG_MAP box / null): pass through unchanged.
-        self.builder.position_at_end(pass_bb);
-        self.builder.unconditional_branch(merge_bb);
-        self.builder.position_at_end(merge_bb);
-        let phi = self.builder.phi(ptr_ty, "fgb_sum_phi");
-        phi.add_incoming(&[(&kp_box, kp_pred), (&tagged, pass_bb)]);
-        phi.as_basic_value()
     }
 
     /// Inline the FAST (hit) path of `lin_map_get` for string-keyed maps.
