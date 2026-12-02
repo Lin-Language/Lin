@@ -184,7 +184,26 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
             let dobj_ty = value.ty();
             let obj_temp = lower_expr(value, builder, ctx);
             builder.slots.insert(*obj_slot, obj_temp);
+            // #82: destructuring a string-keyed map `{ String: V }` reads each entry exactly like
+            // `m["k"]` (type `V | Null`), reusing the Index lowering so a sealed-record value is
+            // converted out of the TaggedVal map slot into its `Rec | Null` raw-pointer layout.
+            let is_map = matches!(&dobj_ty, Type::Map { key, .. } if !key.is_integer());
             for (field_name, binding_slot, field_ty) in fields {
+                if is_map {
+                    let idx = TypedExpr::Index {
+                        object: Box::new(TypedExpr::LocalGet {
+                            slot: *obj_slot,
+                            ty: dobj_ty.clone(),
+                            span: Span::dummy(),
+                        }),
+                        key: Box::new(TypedExpr::StringLit(field_name.clone(), Type::Str, Span::dummy())),
+                        result_type: field_ty.clone(),
+                        span: Span::dummy(),
+                    };
+                    let dst = lower_expr(&idx, builder, ctx);
+                    builder.slots.insert(*binding_slot, dst);
+                    continue;
+                }
                 let _key_temp = builder.const_temp(Const::Str(field_name.clone()));
                 let dst = builder.alloc_temp(field_ty.clone());
                 builder.emit(Instruction::FieldGet {

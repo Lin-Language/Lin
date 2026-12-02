@@ -290,6 +290,9 @@ impl Checker {
 
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = scrutinee_ty {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
+                    } else if let Some(v) = self.string_map_value_ty(scrutinee_ty) {
+                        // Match arm over `{ String: V }`: the key is guaranteed present (#82).
+                        v
                     } else {
                         self.env.fresh_type_var()
                     };
@@ -497,6 +500,8 @@ impl Checker {
 
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = ty {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
+                    } else if let Some(t) = self.string_map_field_ty(ty) {
+                        t
                     } else if ty.is_any_val() {
                         crate::resolve::any_val_type()
                     } else {
@@ -650,6 +655,20 @@ impl Checker {
     /// only when EVERY non-Null variant of the scrutinee type is an int-keyed map, so a union that also
     /// has a record/AnyVal variant (which the pattern may legitimately target) is left alone. A
     /// rest-only pattern (`{ ...r }`) names no keys and is not rejected here.
+    /// For a plain string-keyed map `{ String: V }` (possibly via a named alias) returns `V`.
+    /// Object patterns over such a scrutinee read entries by key (#82).
+    pub(crate) fn string_map_value_ty(&self, ty: &Type) -> Option<Type> {
+        match self.resolve_named_body(ty) {
+            Some(Type::Map { key, value, .. }) if !key.is_integer() => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Type of a destructured `{ "k": x }` field over a string map: `V | Null` (key may be absent).
+    pub(crate) fn string_map_field_ty(&self, ty: &Type) -> Option<Type> {
+        self.string_map_value_ty(ty).map(|v| Type::flatten_union(vec![v, Type::Null]))
+    }
+
     pub(crate) fn reject_object_pattern_on_int_map(&self, ty: &Type, names_fields: bool, span: lin_common::Span) -> Result<(), Diagnostic> {
         if !names_fields {
             return Ok(());
