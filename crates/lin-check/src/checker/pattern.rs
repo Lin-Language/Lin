@@ -331,6 +331,12 @@ impl Checker {
 
                     let type_test = match &type_pat {
                         Some(tp) => Some(Box::new(self.check_pattern(tp, &field_ty)?)),
+                        // A nested object/array sub-pattern (`{ "p": [a, b] }`, `{ "o": { "k": v } }`):
+                        // recorded in `type_test` too — it is tested against (and binds from) the
+                        // fetched field value, exactly like a type-name sub-pattern.
+                        None if matches!(&field.pattern, Pattern::Object(..) | Pattern::Array(..)) => {
+                            Some(Box::new(self.check_pattern(&field.pattern, &field_ty)?))
+                        }
                         None => None,
                     };
 

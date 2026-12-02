@@ -79,6 +79,22 @@ impl Checker {
         }
     }
 
+    /// `check_stmt`, appending the statement AND any trailing statements it queued (nested
+    /// destructuring sub-patterns) to `out`, in order.
+    pub(crate) fn check_stmt_into(&mut self, stmt: &Stmt, out: &mut Vec<TypedStmt>) -> Result<(), Diagnostic> {
+        match self.check_stmt(stmt) {
+            Ok(ts) => {
+                out.push(ts);
+                out.append(&mut self.trailing_stmts);
+                Ok(())
+            }
+            Err(d) => {
+                self.trailing_stmts.clear();
+                Err(d)
+            }
+        }
+    }
+
     pub(crate) fn check_stmt(&mut self, stmt: &Stmt) -> Result<TypedStmt, Diagnostic> {
         match stmt {
             Stmt::Val {
@@ -210,6 +226,7 @@ impl Checker {
                         // First store the whole object in a temp slot.
                         let obj_slot = self.env.define("__destr_obj".to_string(), ty.clone(), false);
                         let mut typed_fields = Vec::new();
+                        let mut nested: Vec<(usize, lin_parse::ast::Pattern, Type)> = Vec::new();
                         for f in fields.iter() {
                             let key = f.key.clone().or_else(|| match &f.pattern {
                                 lin_parse::ast::Pattern::Ident(n, _) => Some(n.clone()),
@@ -222,6 +239,11 @@ impl Checker {
                                 lin_parse::ast::Pattern::Ident(name, name_span) => {
                                     self.check_shadowing(name, *name_span);
                                     self.env.define_at(name.clone(), field_ty.clone(), false, Some(*name_span))
+                                }
+                                lin_parse::ast::Pattern::Object(..) | lin_parse::ast::Pattern::Array(..) => {
+                                    let s = self.env.define("__destr_field".to_string(), field_ty.clone(), false);
+                                    nested.push((s, f.pattern.clone(), field_ty.clone()));
+                                    s
                                 }
                                 _ => self.env.define("_".to_string(), field_ty.clone(), false),
                             };
@@ -243,6 +265,11 @@ impl Checker {
                             rest: rest_slot,
                             span: *span,
                         };
+                        let mut extra = Vec::new();
+                        for (s, pat, nty) in nested {
+                            self.bind_destructure_param(&pat, s, &nty, *span, &mut extra)?;
+                        }
+                        self.trailing_stmts = extra;
                         return Ok(result);
                     }
                     lin_parse::ast::Pattern::Array(elements, arr_rest, _) => {
@@ -262,6 +289,7 @@ impl Checker {
                             Type::TypeVar(u32::MAX)
                         };
                         let mut typed_elements = Vec::new();
+                        let mut nested: Vec<(usize, lin_parse::ast::Pattern, Type)> = Vec::new();
                         for (i, elem) in elements.iter().enumerate() {
                             // For a FixedArray (typed tuple), each position has its own type.
                             let pos_ty = if let Type::FixedArray(ref types) = resolved_ty {
@@ -273,6 +301,11 @@ impl Checker {
                                 lin_parse::ast::Pattern::Ident(name, name_span) => {
                                     self.check_shadowing(name, *name_span);
                                     self.env.define_at(name.clone(), pos_ty.clone(), false, Some(*name_span))
+                                }
+                                lin_parse::ast::Pattern::Object(..) | lin_parse::ast::Pattern::Array(..) => {
+                                    let s = self.env.define("__destr_elem".to_string(), pos_ty.clone(), false);
+                                    nested.push((s, elem.clone(), pos_ty.clone()));
+                                    s
                                 }
                                 _ => self.env.define("_".to_string(), pos_ty.clone(), false),
                             };
@@ -294,6 +327,11 @@ impl Checker {
                             rest: rest_info,
                             span: *span,
                         };
+                        let mut extra = Vec::new();
+                        for (s, pat, nty) in nested {
+                            self.bind_destructure_param(&pat, s, &nty, *span, &mut extra)?;
+                        }
+                        self.trailing_stmts = extra;
                         return Ok(result);
                     }
                     _ => {}

@@ -929,14 +929,7 @@ pub(crate) fn lower_match_pattern(
         // Array pattern (`is []`, `is [a, b]`, `is [x, ...rest]`): the value must be an
         // array of the right length (exact, or >= when a rest binding is present).
         TypedMatchPattern::Is(TypedPattern::Array { elements, rest, .. }) => {
-            let dst = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::ArrayLenCheck {
-                dst,
-                val: scrut,
-                n: elements.len() as u64,
-                at_least: rest.is_some(),
-            });
-            PatternTest::Cond(dst)
+            lower_array_pattern_test(elements, rest.is_some(), scrut, builder, ctx)
         }
         // Object pattern (`is { "type": "error", "message": _ }`): the value must be an
         // object that HAS the listed fields, with any value-constrained fields matching.
@@ -998,17 +991,80 @@ pub(crate) fn lower_match_pattern(
         // `has [a, ...rest]`: array shape check — value is an array with at least the
         // listed elements (rest ⇒ at-least, else exact).
         TypedMatchPattern::Has(TypedPattern::Array { elements, rest, .. }) => {
-            let dst = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::ArrayLenCheck {
-                dst,
-                val: scrut,
-                n: elements.len() as u64,
-                at_least: rest.is_some(),
-            });
-            PatternTest::Cond(dst)
+            lower_array_pattern_test(elements, rest.is_some(), scrut, builder, ctx)
         }
         TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, builder, ctx),
     }
+}
+
+/// Lower an array pattern test (`is`/`has [p0, p1, ...rest]`): the value must be an array of the
+/// right length (exact, or `>=` when a rest binding is present) AND every non-binding element
+/// sub-pattern (nested array/object, literal, type test) must match its element. Element
+/// sub-tests only run once the length check has passed (branch + Phi) so an out-of-range index is
+/// never evaluated.
+fn lower_array_pattern_test(
+    elements: &[TypedPattern],
+    at_least: bool,
+    scrut: Temp,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> PatternTest {
+    let len_ok = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::ArrayLenCheck {
+        dst: len_ok,
+        val: scrut,
+        n: elements.len() as u64,
+        at_least,
+    });
+    let subs: Vec<(usize, &TypedPattern)> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !matches!(p, TypedPattern::Binding(..) | TypedPattern::Wildcard(..)))
+        .collect();
+    if subs.is_empty() {
+        return PatternTest::Cond(len_ok);
+    }
+    let json_ty = Type::TypeVar(u32::MAX);
+    let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(json_ty.clone());
+    let fail_block = builder.alloc_block("arr_pat_fail");
+    let join_block = builder.alloc_block("arr_pat_join");
+    let mut cond = len_ok;
+    for (i, sub) in subs {
+        let next = builder.alloc_block("arr_pat_sub");
+        builder.terminate(Terminator::CondJump { cond, then_block: next, else_block: fail_block });
+        builder.switch_to(next);
+        builder.push_scope();
+        let idx = builder.const_temp(Const::Int(i as i64, Type::Int64));
+        let elem = builder.alloc_temp(json_ty.clone());
+        builder.emit(Instruction::Index {
+            dst: elem, object: scrut, key: idx,
+            obj_ty: scrut_ty.clone(), key_ty: Type::Int64, result_ty: json_ty.clone(),
+            nonneg: false,
+            proven_inbounds: false,
+        });
+        let test = match lower_match_pattern(
+            &TypedMatchPattern::Is(sub.clone()), elem, &json_ty, &TypedExpr::NullLit(lin_common::Span::dummy()), builder, ctx,
+        ) {
+            PatternTest::Cond(c) => c,
+            PatternTest::Always => builder.const_temp(Const::Bool(true)),
+        };
+        builder.pop_scope_releasing_keep(&[test]);
+        cond = test;
+    }
+    let done = builder.current_block;
+    builder.terminate(Terminator::Jump(join_block));
+    builder.switch_to(fail_block);
+    let f = builder.const_temp(Const::Bool(false));
+    let fail_from = builder.current_block;
+    builder.terminate(Terminator::Jump(join_block));
+    builder.switch_to(join_block);
+    let dst = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Phi {
+        dst,
+        ty: Type::Bool,
+        incomings: vec![(cond, done), (f, fail_from)],
+    });
+    PatternTest::Cond(dst)
 }
 
 /// Lower an object pattern test (`is`/`has { k: v, .. }`): the scrutinee must be an object
@@ -1073,6 +1129,13 @@ pub(crate) fn lower_object_pattern_test(
                         PatternTest::Cond(c) => c,
                         PatternTest::Always => builder.const_temp(Const::Bool(true)),
                     },
+                    // Nested array sub-pattern (`{ "p": [a, b] }`): shape + element sub-tests.
+                    TypedPattern::Array { elements, rest, .. } => {
+                        match lower_array_pattern_test(elements, rest.is_some(), got, builder, ctx) {
+                            PatternTest::Cond(c) => c,
+                            PatternTest::Always => builder.const_temp(Const::Bool(true)),
+                        }
+                    }
                     TypedPattern::TypeCheckDeep(target, named_defs, _) => {
                         let dst = builder.alloc_temp(Type::Bool);
                         builder.emit(Instruction::MatchesSchema {
@@ -1196,6 +1259,21 @@ pub(crate) fn lower_typed_pattern_bindings(
                     });
                     builder.slots.insert(slot, t);
                 }
+                // Nested object/array sub-pattern: bind its names from the fetched field value.
+                if let Some(sub) = &field.type_test {
+                    if matches!(&**sub, TypedPattern::Object { .. } | TypedPattern::Array { .. }) {
+                        let json_ty = Type::TypeVar(u32::MAX);
+                        let t = builder.alloc_temp(json_ty.clone());
+                        builder.emit(Instruction::FieldGet {
+                            dst: t,
+                            object: scrut,
+                            field: field.key.clone(),
+                            obj_ty: scrut_ty.clone(),
+                            result_ty: json_ty,
+                        });
+                        lower_typed_pattern_bindings(sub, t, builder);
+                    }
+                }
             }
         }
         TypedPattern::Array { elements, rest, rest_ty: pat_rest_ty, .. } => {
@@ -1206,7 +1284,12 @@ pub(crate) fn lower_typed_pattern_bindings(
             for (i, elem_pat) in elements.iter().enumerate() {
                 let idx_temp = builder.const_temp(Const::Int(i as i64, Type::Int64));
                 // We need the element type; infer from the pattern.
-                let elem_ty = pattern_elem_type(elem_pat);
+                let elem_ty = match elem_pat {
+                    // A nested object/array sub-pattern reads the element as a boxed value and
+                    // recurses; its own bindings do the typed unboxing.
+                    TypedPattern::Object { .. } | TypedPattern::Array { .. } => Type::TypeVar(u32::MAX),
+                    _ => pattern_elem_type(elem_pat),
+                };
                 let elem_t = builder.alloc_temp(elem_ty.clone());
                 builder.emit(Instruction::Index {
                     dst: elem_t,

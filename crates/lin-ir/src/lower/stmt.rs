@@ -222,6 +222,21 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
             let arr_obj_ty = value.ty();
             let arr_temp = lower_expr(value, builder, ctx);
             builder.slots.insert(*arr_slot, arr_temp);
+            // A boxed (AnyVal / union) source has no static array layout: dispatch on its runtime
+            // tag. A non-array is a clean runtime error, never a bad-layout read (#118).
+            let boxed_src = is_union_ty(&arr_obj_ty);
+            if boxed_src {
+                let is_arr = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::ArrayLenCheck { dst: is_arr, val: arr_temp, n: 0, at_least: true });
+                let ok_block = builder.alloc_block("destr_arr_ok");
+                let bad_block = builder.alloc_block("destr_arr_bad");
+                builder.terminate(Terminator::CondJump { cond: is_arr, then_block: ok_block, else_block: bad_block });
+                builder.switch_to(bad_block);
+                let msg = builder.const_temp(Const::Str("cannot destructure a non-array value as an array".to_string()));
+                builder.emit(Instruction::Panic { msg });
+                builder.terminate(Terminator::Unreachable);
+                builder.switch_to(ok_block);
+            }
             for (index, binding_slot, field_ty) in elements {
                 let idx_temp = builder.const_temp(Const::Int(*index as i64, Type::Int64));
                 let dst = builder.alloc_temp(field_ty.clone());
@@ -240,6 +255,17 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
             if let Some((rest_slot, rest_ty)) = rest {
                 // rest = arr[elements.len() .. length(arr)] via lin_array_slice_as (layout from rest_ty).
                 let start = builder.const_temp(Const::Int(elements.len() as i64, Type::Int64));
+                // Unbox a boxed source to a raw array for length + slicing.
+                let arr_temp = if boxed_src {
+                    let raw_ty = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
+                    let raw = builder.alloc_temp(raw_ty.clone());
+                    builder.emit(Instruction::Coerce {
+                        dst: raw, src: arr_temp, from_ty: arr_obj_ty.clone(), to_ty: raw_ty,
+                    });
+                    raw
+                } else {
+                    arr_temp
+                };
                 let len = builder.alloc_temp(Type::Int64);
                 builder.emit(Instruction::CallIntrinsic {
                     dst: len, intrinsic: Intrinsic::Length, args: vec![arr_temp], ret_ty: Type::Int64,

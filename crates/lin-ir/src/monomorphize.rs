@@ -1532,6 +1532,7 @@ fn pattern_slots(pat: &TypedPattern, f: &mut dyn FnMut(usize)) {
         TypedPattern::Object { fields, rest, .. } => {
             for fld in fields {
                 if let Some(s) = fld.binding_slot { f(s); }
+                if let Some(tt) = &fld.type_test { pattern_slots(tt, f); }
             }
             if let Some(s) = rest { f(*s); }
         }
@@ -1549,6 +1550,7 @@ fn pattern_slots_mut(pat: &mut TypedPattern, f: &mut dyn FnMut(&mut usize)) {
         TypedPattern::Object { fields, rest, .. } => {
             for fld in fields {
                 if let Some(s) = fld.binding_slot.as_mut() { f(s); }
+                if let Some(tt) = fld.type_test.as_mut() { pattern_slots_mut(tt, f); }
             }
             if let Some(s) = rest { f(s); }
         }

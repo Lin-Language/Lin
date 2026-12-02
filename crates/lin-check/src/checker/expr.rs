@@ -522,7 +522,7 @@ impl Checker {
             let block_tail = self.in_tail_position;
             self.in_tail_position = false;
             for stmt in stmts {
-                typed_stmts.push(self.check_stmt(stmt)?);
+                self.check_stmt_into(stmt, &mut typed_stmts)?;
             }
             self.in_tail_position = block_tail;
             let typed_final = self.check_expr(final_expr, expected)?;
@@ -2162,8 +2162,8 @@ impl Checker {
         let block_tail = self.in_tail_position;
         self.in_tail_position = false;
         for stmt in stmts {
-            match self.check_stmt(stmt) {
-                Ok(ts) => typed_stmts.push(ts),
+            match self.check_stmt_into(stmt, &mut typed_stmts) {
+                Ok(()) => {}
                 Err(diag) => { self.env.pop_scope(); self.index_narrowings.truncate(index_narrow_base); return Err(diag); }
             }
         }

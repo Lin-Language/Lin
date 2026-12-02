@@ -29175,3 +29175,98 @@ print(mj([1.5, 2.5, 3.5]))
 "#);
     assert_eq!(output, vec!["[8, 9]", "[2, 3]", "[3, 4]", "[2.5, 3.5]"]);
 }
+
+#[test]
+fn test_nested_array_patterns_match_and_destructure() {
+    // Issues #108/#118: nested array patterns recurse (shape + bindings) in `match` and `val`
+    // destructuring; length mismatches at any depth fall through to `else`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val fst = (x: Int32[][]): Int32 =>
+  match x
+    is [[a, b], [c]] => a + b + c
+    else => -1
+print(fst([[1, 2], [3]]))
+print(fst([[1, 2], [3, 4]]))
+print(fst([[1, 2]]))
+print(fst([[1], [3]]))
+print(fst([]))
+val [[u, v], w] = [[1, 2], 3]
+print("${u}${v}${w}")
+val [[e1, ...er], [e2]] = [[1, 2, 3], [4]]
+print("${e1} ${er} ${e2}")
+val n = (x: AnyVal): String =>
+  match x
+    is [{ "k": k }, [m1, m2]] => "O ${k} ${m1} ${m2}"
+    is { "xs": [h, t], "n": cnt } => "P ${h} ${t} ${cnt}"
+    is { "o": { "z": z } } => "Q ${z}"
+    else => "none"
+print(n([{ "k": "kk" }, [1, 2]]))
+print(n([{ "k": "kk" }, [1]]))
+print(n({ "xs": [7, 8], "n": 3 }))
+print(n({ "xs": [7], "n": 3 }))
+print(n({ "o": { "z": 4 } }))
+print(n(5))
+val [{ "a": aa }, [bb, cc]] = [{ "a": 1 }, [2, 3]]
+print("${aa}${bb}${cc}")
+val { "p": [p1, p2], "q": { "r": rr } } = { "p": [1, 2], "q": { "r": 3 } }
+print("${p1}${p2}${rr}")
+val hh = ([[x, y], z]: AnyVal) => "${x}${y}${z}"
+print(hh([[1, 2], 3]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "6", "-1", "-1", "-1", "-1", "123", "1 [2, 3] 4",
+            "O kk 1 2", "none", "P 7 8 3", "none", "Q 4", "none",
+            "123", "123", "123",
+        ]
+    );
+}
+
+#[test]
+fn test_array_destructure_anyval_runtime_tag() {
+    // Issue #118: destructuring an AnyVal array dispatches on the runtime tag (it segfaulted).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val j: AnyVal = [1, 2, 3]
+val [q, ...qr] = j
+print("${q} ${qr}")
+val [a, b] = j
+print("${a} ${b}")
+val aj: AnyVal = [[1, 2], [3]]
+val [[a1, a2], [a3]] = aj
+print("${a1}${a2}${a3}")
+val o: AnyVal = { "a": 1, "b": 2 }
+val { "a": oa, "b": ob } = o
+print("${oa} ${ob}")
+val f = ([x, ...r]: AnyVal) => "${x} ${r}"
+print(f([9, 8, 7]))
+"#);
+    assert_eq!(output, vec!["1 [2, 3]", "1 2", "123", "1 2", "9 [8, 7]"]);
+}
+
+#[test]
+fn test_array_destructure_non_array_anyval_is_clean_error() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(
+        &src_path,
+        "import { print } from \"std/io\"\nval n: AnyVal = 5\nprint(\"before\")\nval [z, ...zr] = n\nprint(\"after\")\n",
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "before");
+    assert_eq!(out.status.code(), Some(1), "expected a clean runtime error, not a signal");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot destructure a non-array value"), "stderr: {stderr}");
+}
