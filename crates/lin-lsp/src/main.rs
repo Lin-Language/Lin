@@ -402,6 +402,12 @@ impl LanguageServer for Backend {
             );
         // The receiver's callee name when it is itself a call (`expect(x)` -> `expect`,
         // `expect(x).toBe(1)` -> `toBe`) — used to keep std/test matchers off non-asserters.
+        let mut receiver_canonical: Option<String> = if in_dot_context {
+            dot_receiver_node(&analysis.module, &source, offset)
+                .and_then(|n| receiver_strict_name(&analysis, &n))
+        } else {
+            None
+        };
         let receiver_callee: Option<String> = if in_dot_context {
             dot_receiver_node(&analysis.module, &source, offset)
                 .as_ref()
@@ -421,9 +427,10 @@ impl LanguageServer for Backend {
         // source with the incomplete `.member` deleted, which restores a checkable statement.
         // Offsets before the dot are unchanged by the deletion, so the receiver lookup is unaffected.
         if in_dot_context && receiver_precise.is_none() {
-            if let Some(ty) = repaired_receiver_type(&source, offset, base_dir.as_deref()) {
+            if let Some((ty, canon)) = repaired_receiver(&source, offset, base_dir.as_deref()) {
                 receiver_category = Some(type_to_category(&ty).to_string());
                 receiver_precise = Some(clean_type_string(&ty));
+                receiver_canonical = canon;
             }
         }
 
@@ -670,10 +677,11 @@ impl LanguageServer for Backend {
         if in_dot_context {
             let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
             items.extend(filter_std_test_dot_items(
-                stdlib_dot_completion_items(
+                stdlib_dot_completion_items_with(
                     STDLIB_DOT_CANDIDATES.iter(),
                     receiver_category.as_deref().unwrap_or("any"),
                     receiver_precise.as_deref(),
+                    receiver_canonical.as_deref(),
                     receiver_elems.as_deref(),
                     prefix,
                     &already,
@@ -1384,6 +1392,10 @@ struct Analysis {
     /// Type of every expression that type-checked, keyed by the AST node's (`span()`,
     /// `full_span()`) pair (see `Checker::expr_types`). Used to type a dot receiver (`f(x).▮`).
     expr_types: Vec<(lin_common::Span, lin_common::Span, String)>,
+    /// The resolved `Type` behind each `expr_types` entry, and the checker's type env, for
+    /// structural (compat-based) receiver queries.
+    expr_types_raw: Vec<(lin_common::Span, lin_common::Span, Type)>,
+    type_env: lin_check::env::TypeEnv,
     /// Names this file imports (local name as it appears in scope), each with its module
     /// path and resolved type signature when known. Derived from the file's `import` statements
     /// + the resolved exports of those modules — never a hardcoded list, so it can't go stale.
@@ -1505,10 +1517,13 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
         })
         .collect();
 
+    let type_env = checker.type_env().clone();
     Analysis {
         diagnostics: diags,
         span_type_map: checker.span_type_map,
         expr_types: checker.expr_types,
+        expr_types_raw: checker.expr_types_raw,
+        type_env,
         imported_names,
         module,
         typed,
@@ -2131,6 +2146,15 @@ fn callee_name(e: &lin_parse::ast::Expr) -> Option<String> {
 ///
 /// Costs one extra analysis, and only on the path where the direct lookup already failed.
 fn repaired_receiver_type(source: &str, offset: usize, base_dir: Option<&Path>) -> Option<String> {
+    repaired_receiver(source, offset, base_dir).map(|(ty, _)| ty)
+}
+
+/// `repaired_receiver_type` plus the receiver's structural strict name (`structural_strict_name`).
+fn repaired_receiver(
+    source: &str,
+    offset: usize,
+    base_dir: Option<&Path>,
+) -> Option<(String, Option<String>)> {
     let prefix_len = word_before(source, offset).len();
     let dot_offset = offset.checked_sub(prefix_len + 1)?;
     let dot_byte = char_offset_to_byte(source, dot_offset);
@@ -2151,9 +2175,64 @@ fn repaired_receiver_type(source: &str, offset: usize, base_dir: Option<&Path>) 
 
     let analysis = analyse(&repaired, base_dir);
     match receiver {
-        Some(node) => recorded_expr_type(&analysis.expr_types, &node),
-        None => receiver_type_at(&repaired, dot_offset.checked_sub(1)?, &analysis.span_type_map),
+        Some(node) => {
+            let ty = recorded_expr_type(&analysis.expr_types, &node)?;
+            Some((ty, receiver_strict_name(&analysis, &node)))
+        }
+        None => receiver_type_at(&repaired, dot_offset.checked_sub(1)?, &analysis.span_type_map)
+            .map(|ty| (ty, None)),
     }
+}
+
+/// `structural_strict_name` of the type recorded for exactly this node (see `recorded_expr_type`).
+fn receiver_strict_name(analysis: &Analysis, node: &lin_parse::ast::Expr) -> Option<String> {
+    let (span, full) = (node.span(), node.full_span());
+    let ty = analysis.expr_types_raw.iter().rev().find(|(s, f, _)| {
+        s.start == span.start && s.end == span.end && f.start == full.start && f.end == full.end
+    })?;
+    structural_strict_name(&ty.2, &analysis.type_env)
+}
+
+/// The std/test `Suite` record type, resolved once through the real import path.
+fn std_test_suite_type() -> Option<&'static Type> {
+    static SUITE: std::sync::OnceLock<Option<Type>> = std::sync::OnceLock::new();
+    SUITE
+        .get_or_init(|| {
+            let a = analyse("import { Suite } from \"std/test\"\n", None);
+            a.type_env.lookup_type("Suite").map(|d| d.body.clone())
+        })
+        .as_ref()
+}
+
+/// `Some("Suite")` / `Some("Suite[]")` when `ty` (aliases/named types unfolded, array depth
+/// preserved) is a record the CHECKER accepts as a std/test `Suite` — `compat::is_compatible_env`,
+/// the same check used for call arguments. Dynamic types (`AnyVal`, inference vars) never qualify:
+/// only a concrete record can be structurally a `Suite`.
+fn structural_strict_name(ty: &Type, env: &lin_check::env::TypeEnv) -> Option<String> {
+    let suite = std_test_suite_type()?;
+    let mut depth = 0;
+    let mut t = ty.clone();
+    for _ in 0..16 {
+        match t {
+            Type::Array(inner) => {
+                depth += 1;
+                t = *inner;
+            }
+            Type::Named(ref n) => {
+                let decl = env.lookup_type(n)?;
+                if !decl.params.is_empty() {
+                    return None;
+                }
+                t = decl.body.clone();
+            }
+            _ => break,
+        }
+    }
+    if !matches!(t, Type::Object { .. }) {
+        return None;
+    }
+    lin_check::compat::is_compatible_env(&t, suite, Some(env), false, &mut 0)
+        .then(|| format!("Suite{}", "[]".repeat(depth)))
 }
 
 /// POSITIONAL fallback for the dot-completion receiver's type, used only when the parser did not
@@ -2689,6 +2768,7 @@ fn filter_std_test_dot_items(
 fn dot_strict_gate(
     receiver_cat: &str,
     receiver_precise: Option<&str>,
+    receiver_canonical: Option<&str>,
     receiver_elems: Option<&[String]>,
     sig: &str,
 ) -> bool {
@@ -2696,7 +2776,10 @@ fn dot_strict_gate(
         return false;
     }
     match (receiver_precise, first_param_type(sig)) {
-        (Some(recv), Some(param)) => strict_param_accepts(recv, &param),
+        (Some(recv), Some(param)) => {
+            strict_param_accepts(recv, &param)
+                || receiver_canonical.is_some_and(|c| strict_param_accepts(c, &param))
+        }
         (Some(_), None) => false,
         // Receiver type unknown: offered, like everything else on an unknown receiver. (A known
         // category without a precise type doesn't arise in `completion`; treat it as no fit.)
@@ -2709,12 +2792,10 @@ fn dot_strict_gate(
 /// user-named type (`Suite`), with equal array depth — primitive params (`String`, numbers, …) and
 /// function params never match, since nothing in a strict module is dot-applied to those.
 ///
-/// LIMITATION: the named-type match compares RENDERED type strings, not structural assignability
-/// (the LSP has only strings; the checker's `types_compatible` isn't exposed). So a structurally
-/// identical anonymous `{ "name": …, "tests": … }` or an intersection `Suite & {…}` gets no `run`,
-/// and an unrelated user type that happens to be named `Suite` would match. Acceptable here: the
-/// std/test receivers come from `suite(…)` (rendered `Suite`) and the candidates are confined to
-/// test contexts (`std_test_dot_allowed`).
+/// This is only the rendered-name fast path. Structurally equivalent receivers (an alias or an
+/// anonymous `{ "name": …, "tests": … }` record) are recognised separately, on the resolved `Type`
+/// via the checker's compat check (`structural_strict_name`), and fed in as the receiver's
+/// canonical name.
 fn strict_param_accepts(receiver_ty: &str, param_ty: &str) -> bool {
     let recv = receiver_ty.trim();
     let param = param_ty.trim();
@@ -3317,6 +3398,28 @@ fn stdlib_dot_completion_items<'a>(
     snippet_support: bool,
     next_char_is_paren: bool,
 ) -> Vec<CompletionItem> {
+    stdlib_dot_completion_items_with(
+        candidates, receiver_cat, receiver_precise, None, receiver_elems, prefix, already, uri,
+        snippet_support, next_char_is_paren,
+    )
+}
+
+/// `stdlib_dot_completion_items` plus `receiver_canonical`: the name the receiver structurally
+/// IS for the strict (std/test) gate (`structural_strict_name`), e.g. `Suite` for an alias or an
+/// anonymous `{ "name": …, "tests": … }` record.
+#[allow(clippy::too_many_arguments)]
+fn stdlib_dot_completion_items_with<'a>(
+    candidates: impl Iterator<Item = &'a StdlibCandidate>,
+    receiver_cat: &str,
+    receiver_precise: Option<&str>,
+    receiver_canonical: Option<&str>,
+    receiver_elems: Option<&[String]>,
+    prefix: &str,
+    already: &HashSet<String>,
+    uri: &Url,
+    snippet_support: bool,
+    next_char_is_paren: bool,
+) -> Vec<CompletionItem> {
     let mut out = Vec::new();
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for cand in candidates {
@@ -3332,7 +3435,7 @@ fn stdlib_dot_completion_items<'a>(
         // params, or falls back to the single first-param check for an ordinary receiver.
         let cleaned = clean_type_string(&cand.ty);
         let applies = if DOT_STRICT_MODULES.contains(&cand.module.as_str()) {
-            dot_strict_gate(receiver_cat, receiver_precise, receiver_elems, &cleaned)
+            dot_strict_gate(receiver_cat, receiver_precise, receiver_canonical, receiver_elems, &cleaned)
         } else {
             dot_candidate_gate(receiver_cat, receiver_precise, receiver_elems, &cleaned)
         };
@@ -11821,10 +11924,13 @@ export val thingCount = 7
             &analysis.expr_types,
         );
         assert!(in_dot, "expected a dot context after {:?}", cursor_after);
+        let mut canonical = dot_receiver_node(&analysis.module, src, offset)
+            .and_then(|n| receiver_strict_name(&analysis, &n));
         if precise.is_none() {
-            if let Some(ty) = repaired_receiver_type(src, offset, None) {
+            if let Some((ty, canon)) = repaired_receiver(src, offset, None) {
                 cat = Some(type_to_category(&ty).to_string());
                 precise = Some(clean_type_string(&ty));
+                canonical = canon;
             }
         }
         let already: HashSet<String> =
@@ -11833,10 +11939,11 @@ export val thingCount = 7
         let receiver_callee =
             dot_receiver_node(&analysis.module, src, offset).as_ref().and_then(callee_name);
         filter_std_test_dot_items(
-            stdlib_dot_completion_items(
+            stdlib_dot_completion_items_with(
                 STDLIB_DOT_CANDIDATES.iter(),
                 cat.as_deref().unwrap_or("any"),
                 precise.as_deref(),
+                canonical.as_deref(),
                 None,
                 word_before(src, offset),
                 &already,
@@ -11875,6 +11982,42 @@ export val thingCount = 7
                 .starts_with("import { test, suite, expect, toBe } from \"std/test\"\n"),
             "toBe must merge into the existing std/test import"
         );
+    }
+
+    /// `run`/`report` are gated on structural compatibility with `Suite` (the checker's compat
+    /// check on the resolved receiver type), not on the rendered name `Suite`.
+    #[test]
+    fn std_test_run_is_gated_structurally_on_suite() {
+        let has_run = |recv_decls: &str, recv_expr: &str| -> (bool, bool) {
+            let src = format!(
+                "import {{ suite }} from \"std/test\"\n{recv_decls}\n{recv_expr}.\n"
+            );
+            let items = stdlib_dot_items_at(&src, &format!("{recv_expr}."));
+            let l = labels(&items);
+            (l.contains(&"run"), l.contains(&"report"))
+        };
+        // A `Suite`-typed receiver.
+        assert_eq!(has_run("val s = suite(\"s\", [])", "s"), (true, true));
+        // Anonymous structural record.
+        assert_eq!(
+            has_run("val s = { \"name\": \"x\", \"tests\": [] }", "s"),
+            (true, true)
+        );
+        // User alias of the same shape.
+        assert_eq!(
+            has_run(
+                "type MySuite = { \"name\": String, \"tests\": AnyVal[] }\nval s: MySuite = { \"name\": \"x\", \"tests\": [] }",
+                "s"
+            ),
+            (true, true)
+        );
+        // Unrelated records must not get them.
+        assert_eq!(
+            has_run("val s = { \"name\": \"x\", \"age\": 3 }", "s"),
+            (false, false)
+        );
+        assert_eq!(has_run("val s = \"hello\"", "s"), (false, false));
+        assert_eq!(has_run("val s = [1, 2]", "s"), (false, false));
     }
 
     /// `suite(…).ru▮` offers the (overloaded) `run` from std/test — once.
