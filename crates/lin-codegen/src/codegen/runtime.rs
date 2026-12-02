@@ -148,7 +148,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub int_to_string: FunctionValue<'ctx>,
     pub uint_to_string: FunctionValue<'ctx>,
     pub float_to_string: FunctionValue<'ctx>,
-    pub f32_to_f64_shortest: FunctionValue<'ctx>,
+    pub float32_to_string: FunctionValue<'ctx>,
     pub bool_to_string: FunctionValue<'ctx>,
     pub null_to_string: FunctionValue<'ctx>,
     pub alloc: FunctionValue<'ctx>,
@@ -158,6 +158,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub box_int64: FunctionValue<'ctx>,
     pub box_uint64: FunctionValue<'ctx>,
     pub box_float64: FunctionValue<'ctx>,
+    pub box_float32: FunctionValue<'ctx>,
     pub box_str: FunctionValue<'ctx>,
     pub box_map: FunctionValue<'ctx>,
     pub box_array: FunctionValue<'ctx>,
@@ -362,9 +363,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             string_ptr_type.fn_type(&[i64_type.into()], false),
             None,
         ));
-        let f32_to_f64_shortest = decl("lin_f32_to_f64_shortest", MemClass::Pure, module.add_function(
-            "lin_f32_to_f64_shortest",
-            context.f64_type().fn_type(&[context.f32_type().into()], false),
+        let float32_to_string = decl("lin_float32_to_string", MemClass::AllocatorNoRead, module.add_function(
+            "lin_float32_to_string",
+            string_ptr_type.fn_type(&[context.f32_type().into()], false),
             None,
         ));
         let float_to_string = decl("lin_float_to_string", MemClass::AllocatorNoRead, module.add_function(
@@ -395,6 +396,8 @@ impl<'ctx> RuntimeFns<'ctx> {
         let box_uint64 = decl("lin_box_uint64", MemClass::AllocatorNoRead, module.add_function(
             "lin_box_uint64", ptr_type.fn_type(&[i64_type.into()], false), None));
         // lin_box_float64: always allocs, reads no arg memory → AllocatorNoRead
+        let box_float32 = decl("lin_box_float32", MemClass::AllocatorNoRead, module.add_function(
+            "lin_box_float32", ptr_type.fn_type(&[context.f32_type().into()], false), None));
         let box_float64 = decl("lin_box_float64", MemClass::AllocatorNoRead, module.add_function(
             "lin_box_float64", ptr_type.fn_type(&[context.f64_type().into()], false), None));
         // lin_box_str/map/array/sumnode: alloc_tagged reads no pointer args → AllocatorNoRead
@@ -529,7 +532,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             int_to_string,
             uint_to_string,
             float_to_string,
-            f32_to_f64_shortest,
+            float32_to_string,
             bool_to_string,
             null_to_string,
             alloc,
@@ -539,6 +542,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             box_int64,
             box_uint64,
             box_float64,
+            box_float32,
             box_str,
             box_map,
             box_array,

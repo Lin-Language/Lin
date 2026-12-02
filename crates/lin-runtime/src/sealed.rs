@@ -785,8 +785,8 @@ pub(crate) unsafe fn box_field_value(
             alloc_tagged(TAG_FLOAT64, v.to_bits())
         }
         NKIND_FLOAT32 => {
-            let v = crate::string::f32_display_f64(*(slot as *const f32));
-            alloc_tagged(TAG_FLOAT64, v.to_bits())
+            let v = *(slot as *const f32);
+            alloc_tagged(crate::tagged::TAG_FLOAT32, v.to_bits() as u64)
         }
         NKIND_BOOL => {
             let v = *(slot as *const u8);
@@ -888,7 +888,7 @@ pub unsafe extern "C" fn lin_record_read_i64(
             NKIND_INT16  => *(slot as *const i16) as i64,
             NKIND_INT8   => *(slot as *const i8) as i64,
             NKIND_FLOAT64 => (*(slot as *const f64)).to_bits() as i64,
-            NKIND_FLOAT32 => crate::string::f32_display_f64(*(slot as *const f32)).to_bits() as i64,
+            NKIND_FLOAT32 => ((*(slot as *const f32)) as f64).to_bits() as i64,
             NKIND_BOOL   => *(slot as *const u8) as i64,
             _ => 0,
         };
@@ -1198,17 +1198,17 @@ mod named_desc_tests {
             *(sptr.add(24) as *mut f32) = 1.5f32;
             *(sptr.add(28) as *mut f32) = 2.25f32;
 
-            // Verify Float32 fields are boxed as TAG_FLOAT64 via lin_record_get_field.
+            // Verify Float32 fields are boxed exactly as TAG_FLOAT32 via lin_record_get_field.
             let ka = crate::string::lin_string_from_bytes(b"a".as_ptr(), 1);
             let kb = crate::string::lin_string_from_bytes(b"b".as_ptr(), 1);
             let fa = lin_record_get_field(sptr as *const u8, ka) as *const crate::tagged::TaggedVal;
             let fb = lin_record_get_field(sptr as *const u8, kb) as *const crate::tagged::TaggedVal;
             assert!(!fa.is_null(), "field 'a' missing");
             assert!(!fb.is_null(), "field 'b' missing");
-            assert_eq!((*fa).tag, TAG_FLOAT64, "Float32 field must box as TAG_FLOAT64");
-            assert_eq!((*fb).tag, TAG_FLOAT64, "Float32 field must box as TAG_FLOAT64");
-            let va = f64::from_bits((*fa).payload);
-            let vb = f64::from_bits((*fb).payload);
+            assert_eq!((*fa).tag, crate::tagged::TAG_FLOAT32, "Float32 field must box as TAG_FLOAT32");
+            assert_eq!((*fb).tag, crate::tagged::TAG_FLOAT32, "Float32 field must box as TAG_FLOAT32");
+            let va = f32::from_bits((*fa).payload as u32) as f64;
+            let vb = f32::from_bits((*fb).payload as u32) as f64;
             assert!((va - 1.5f64).abs() < 1e-9, "a should be 1.5, got {va}");
             assert!((vb - 2.25f64).abs() < 1e-9, "b should be 2.25, got {vb}");
             crate::tagged::lin_tagged_release(fa as *mut u8);

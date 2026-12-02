@@ -732,10 +732,10 @@ impl std::fmt::Write for StackBuf {
     }
 }
 
-/// Float32 display rule: a Float32 shows as the shortest decimal that round-trips at f32
-/// precision (`0.1`, not the f64 widening `0.10000000149011612`). Boxed float scalars are always
-/// f64-tagged, so every Float32 -> f64 boxing/stringify site goes through this: the returned f64
-/// is the f32's shortest decimal re-parsed as f64 (it narrows back to the identical f32).
+/// Float32 DISPLAY rule: a Float32 shows as the shortest decimal that round-trips at f32
+/// precision (`0.1`, not the f64 widening `0.10000000149011612`). Used ONLY by display /
+/// serialisation (the returned f64 is the shortest decimal re-parsed, never a stored value):
+/// boxed Float32 scalars are exact (TAG_FLOAT32, f32 bits), so arithmetic/eq/cmp are unaffected.
 pub fn f32_display_f64(f: f32) -> f64 {
     if !f.is_finite() { return f as f64; }
     use std::fmt::Write as _;
@@ -744,8 +744,11 @@ pub fn f32_display_f64(f: f32) -> f64 {
     std::str::from_utf8(buf.as_bytes()).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(f as f64)
 }
 
+/// `toString` of a statically-typed Float32: shortest f32 round-trip decimal, `.0` kept.
 #[no_mangle]
-pub extern "C" fn lin_f32_to_f64_shortest(f: f32) -> f64 { f32_display_f64(f) }
+pub extern "C" fn lin_float32_to_string(f: f32) -> *mut LinString {
+    lin_float_to_string(f32_display_f64(f))
+}
 
 #[no_mangle]
 pub extern "C" fn lin_float_to_string(f: f64) -> *mut LinString {
@@ -1064,9 +1067,9 @@ pub unsafe fn tagged_to_json_string(tagged: *const TaggedVal) -> String {
     out
 }
 
-/// Display float formatting for a scalar (TAG_FLOAT32/64) box: plain `{}`, no `.1` handling.
-/// (Kept distinct from the flat-array float path, which DOES apply `.1` — preserving the
-/// pre-existing behavioural split between the two.)
+/// Display float formatting for a scalar (TAG_FLOAT32/64) box. Same rule as the flat-array
+/// path (`push_display_float_dot1`): whole floats keep `.0` everywhere (issue #111).
+/// A Float32 must be passed through `f32_display_f64` first so it shows at f32 precision.
 fn push_display_float_plain(out: &mut String, f: f64) {
     push_display_float_dot1(out, f);
 }

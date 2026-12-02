@@ -29286,3 +29286,68 @@ print(toJson(fa))
         ]
     );
 }
+
+#[test]
+fn test_float32_boxed_agrees_with_static() {
+    // Issue #111 rework: boxing a Float32 is EXACT (TAG_FLOAT32, f32 bits). Only display formats it
+    // at f32 precision, so every boxed (AnyVal / object / union) computation matches the static one.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val a: Float32 = 0.1
+val a2z: Float32 = 0.0
+val j: AnyVal = a
+val o: AnyVal = { "x": a }
+val n: Float32 | Null = a
+print(a * 3.0)
+print(j * 3.0)
+print(o["x"] * 3.0)
+print(a == 0.1)
+print(j == 0.1)
+print({ "x": a } == { "x": 0.1 })
+print(a > 0.1)
+print(j > 0.1)
+print(o["x"] > 0.1)
+print(j == a)
+print(a < 0.2)
+print(j < 0.2)
+val r1 = match n
+  is 0.1 => "lit"
+  is Float32 => "f32"
+  else => "null"
+print(r1)
+val r2 = match j
+  is Float32 => "isf32"
+  else => "no"
+print(r2)
+val un = (v: AnyVal): Float32 =>
+  match v
+    is Float32 => v
+    else => a2z
+val back = un(j)
+print(back == a)
+print(back)
+print(toString(n))
+print("${n}")
+val fa: Float32[] = [0.1, 0.2]
+val ja: AnyVal = fa
+print(ja[0] == a)
+print(ja[0] * 3.0)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            // arithmetic: static == boxed == object field (all exact f32 widened to f64)
+            "0.30000000447034836", "0.30000000447034836", "0.30000000447034836",
+            // equality: Float32 0.1 is not the Float64 literal 0.1, boxed or not
+            "false", "false", "false",
+            // ordering
+            "true", "true", "true", "true", "true", "true",
+            // match on Float32 | Null: literal arm does not match, `is Float32` does
+            "f32", "isf32",
+            // round trip through AnyVal is lossless and displays as f32
+            "true", "0.1", "0.1", "0.1",
+            // flat Float32[] element vs scalar Float32 agree
+            "true", "0.30000000447034836",
+        ]
+    );
+}
