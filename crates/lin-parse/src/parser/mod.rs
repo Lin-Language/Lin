@@ -45,7 +45,7 @@ pub struct Parser {
     produced_unparenthesized_logical: bool,
     /// Original source as chars (token spans are char offsets). Optional: only used to quote
     /// the exact source text of a token in diagnostic hints. Set via `with_source`.
-    source: Option<Vec<char>>,
+    source: Option<std::rc::Rc<Vec<char>>>,
 }
 
 impl Parser {
@@ -55,7 +55,7 @@ impl Parser {
 
     /// Attach the source text so diagnostics can quote tokens verbatim (e.g. `is 1.0 =>`).
     pub fn with_source(mut self, source: &str) -> Self {
-        self.source = Some(source.chars().collect());
+        self.source = Some(std::rc::Rc::new(source.chars().collect()));
         self
     }
 
@@ -836,6 +836,21 @@ mod bare_arm_hint_tests {
     #[test]
     fn capitalised_ident_hint() {
         assert!(hint("Int").contains("`is Int =>`"), "{}", hint("Int"));
+    }
+
+    #[test]
+    fn ctor_call_arm_gets_generic_hint() {
+        let h = hint("Ok(v)");
+        assert!(!h.contains("`is Ok =>`") && h.contains("write `is <pattern>"), "{h}");
+    }
+
+    #[test]
+    fn no_source_falls_back_to_value_formatting() {
+        let src = "val r = match x\n  0 => 1\n  else => 2\n";
+        let mut parser = Parser::new(Lexer::new(src, 0).tokenize());
+        let _ = parser.parse_module();
+        let h = format!("{:?}", parser.diagnostics[0].help);
+        assert!(h.contains("`is 0 =>`"), "{h}");
     }
 
     #[test]

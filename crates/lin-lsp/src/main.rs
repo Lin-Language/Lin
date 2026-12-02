@@ -888,7 +888,7 @@ impl LanguageServer for Backend {
         };
         let mut lexer = lin_lex::Lexer::new(&source, 0);
         let tokens = lexer.tokenize();
-        let mut parser = lin_parse::Parser::new(tokens);
+        let mut parser = lin_parse::Parser::new(tokens).with_source(&source);
         let module = parser.parse_module();
         let symbols = document_symbols(&source, &module);
         Ok(Some(DocumentSymbolResponse::Nested(symbols)))
@@ -1110,7 +1110,7 @@ impl LanguageServer for Backend {
         };
         let mut lexer = lin_lex::Lexer::new(&source, 0);
         let tokens = lexer.tokenize();
-        let mut parser = lin_parse::Parser::new(tokens);
+        let mut parser = lin_parse::Parser::new(tokens).with_source(&source);
         let module = parser.parse_module();
         Ok(Some(test_code_lenses(&source, uri, &module)))
     }
@@ -1126,7 +1126,7 @@ impl LanguageServer for Backend {
         };
         let mut lexer = lin_lex::Lexer::new(&source, 0);
         let tokens = lexer.tokenize();
-        let mut parser = lin_parse::Parser::new(tokens);
+        let mut parser = lin_parse::Parser::new(tokens).with_source(&source);
         let module = parser.parse_module();
         Ok(Some(folding_ranges(&source, &module)))
     }
@@ -1165,7 +1165,7 @@ impl LanguageServer for Backend {
         let base_dir = file_dir(uri);
         let mut lexer = lin_lex::Lexer::new(&source, 0);
         let tokens = lexer.tokenize();
-        let mut parser = lin_parse::Parser::new(tokens);
+        let mut parser = lin_parse::Parser::new(tokens).with_source(&source);
         let module = parser.parse_module();
         Ok(Some(import_document_links(&source, &module, base_dir.as_deref())))
     }
@@ -1426,7 +1426,7 @@ fn collect_import_names(module: &lin_parse::ast::Module) -> Vec<(String, String,
 fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     let mut lexer = lin_lex::Lexer::new(source, 0);
     let tokens = lexer.tokenize();
-    let mut parser = lin_parse::Parser::new(tokens);
+    let mut parser = lin_parse::Parser::new(tokens).with_source(source);
     let module = parser.parse_module();
 
     let mut diags: Vec<Diagnostic> = parser
@@ -1819,7 +1819,7 @@ fn pre_resolve_imports(
             let ast_mod = {
                 let mut lexer = lin_lex::Lexer::new(&src, 0);
                 let tokens = lexer.tokenize();
-                let mut parser = lin_parse::Parser::new(tokens);
+                let mut parser = lin_parse::Parser::new(tokens).with_source(&src);
                 parser.parse_module()
             };
 
@@ -2141,7 +2141,7 @@ fn repaired_receiver_type(source: &str, offset: usize, base_dir: Option<&Path>) 
     // Everything before the dot is unchanged by the repair, so the node keeps its spans there.
     let receiver = {
         let mut lexer = lin_lex::Lexer::new(source, 0);
-        let mut parser = lin_parse::Parser::new(lexer.tokenize());
+        let mut parser = lin_parse::Parser::new(lexer.tokenize()).with_source(source);
         dot_receiver_node(&parser.parse_module(), source, offset)
     };
     let cursor_byte = char_offset_to_byte(source, offset);
@@ -3637,7 +3637,7 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     };
     let mut lexer = lin_lex::Lexer::new(src, 0);
     let tokens = lexer.tokenize();
-    let mut parser = lin_parse::Parser::new(tokens);
+    let mut parser = lin_parse::Parser::new(tokens).with_source(src);
     let ast = parser.parse_module();
 
     // Resolve the module's own imports (e.g. std/iter -> intrinsics) so it type-checks. stdlib ids
@@ -4355,7 +4355,7 @@ fn undefined_name(message: &str) -> Option<String> {
 fn auto_import_edit(source: &str, name: &str, module: &str) -> Option<TextEdit> {
     let mut lexer = lin_lex::Lexer::new(source, 0);
     let tokens = lexer.tokenize();
-    let mut parser = lin_parse::Parser::new(tokens);
+    let mut parser = lin_parse::Parser::new(tokens).with_source(source);
     let parsed = parser.parse_module();
 
     let mut last_import_line: Option<u32> = None;
@@ -4414,7 +4414,7 @@ fn auto_import_edit(source: &str, name: &str, module: &str) -> Option<TextEdit> 
 fn organize_imports_action(source: &str, uri: &Url) -> Option<CodeAction> {
     let mut lexer = lin_lex::Lexer::new(source, 0);
     let tokens = lexer.tokenize();
-    let mut parser = lin_parse::Parser::new(tokens);
+    let mut parser = lin_parse::Parser::new(tokens).with_source(source);
     let parsed = parser.parse_module();
 
     // Collect all Import statements with their span-start line numbers.
@@ -6037,7 +6037,7 @@ fn unbound_stdlib_signatures(
 fn parse_source_module(source: &str) -> lin_parse::ast::Module {
     let mut lexer = lin_lex::Lexer::new(source, 0);
     let tokens = lexer.tokenize();
-    let mut parser = lin_parse::Parser::new(tokens);
+    let mut parser = lin_parse::Parser::new(tokens).with_source(source);
     parser.parse_module()
 }
 
@@ -7282,7 +7282,7 @@ struct ImportRef {
 fn file_symbols(source: &str, base_dir: &Path) -> FileSymbols {
     let mut lexer = lin_lex::Lexer::new(source, 0);
     let tokens = lexer.tokenize();
-    let mut parser = lin_parse::Parser::new(tokens);
+    let mut parser = lin_parse::Parser::new(tokens).with_source(source);
     let module = parser.parse_module();
 
     let mut exports = Vec::new();
@@ -7836,7 +7836,7 @@ fn collect_ident_spans_in_tokens(tokens: &[lin_lex::Token], name: &str, out: &mu
 fn file_rebinds_name(source: &str, name: &str) -> bool {
     let mut lexer = lin_lex::Lexer::new(source, 0);
     let tokens = lexer.tokenize();
-    let mut parser = lin_parse::Parser::new(tokens);
+    let mut parser = lin_parse::Parser::new(tokens).with_source(source);
     let module = parser.parse_module();
     module.statements.iter().any(|s| stmt_binds_name(s, name, true))
 }
@@ -7849,7 +7849,7 @@ fn file_rebinds_name(source: &str, name: &str) -> bool {
 fn file_rebinds_name_excluding_decl(source: &str, name: &str) -> bool {
     let mut lexer = lin_lex::Lexer::new(source, 0);
     let tokens = lexer.tokenize();
-    let mut parser = lin_parse::Parser::new(tokens);
+    let mut parser = lin_parse::Parser::new(tokens).with_source(source);
     let module = parser.parse_module();
     module.statements.iter().any(|s| match s {
         // The export's own top-level binding is the declaration, not a shadow — but a nested
@@ -8060,7 +8060,7 @@ mod tests {
     fn parse(src: &str) -> lin_parse::ast::Module {
         let mut lexer = lin_lex::Lexer::new(src, 0);
         let tokens = lexer.tokenize();
-        let mut parser = lin_parse::Parser::new(tokens);
+        let mut parser = lin_parse::Parser::new(tokens).with_source(src);
         parser.parse_module()
     }
 

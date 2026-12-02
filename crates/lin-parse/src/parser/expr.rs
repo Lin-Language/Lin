@@ -636,6 +636,7 @@ impl Parser {
                 }
                 lin_lex::InterpPart::Expr(tokens) => {
                     let mut sub_parser = Parser::new(tokens);
+                    sub_parser.source = self.source.clone();
                     let expr = sub_parser.parse_expr();
                     string_parts.push(StringPart::Expr(expr));
                 }

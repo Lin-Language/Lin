@@ -36,15 +36,23 @@ impl Parser {
                     TokenKind::False => "did you mean `is false =>`?".to_string(),
                     TokenKind::Null => "did you mean `is null =>`?".to_string(),
                     TokenKind::IntLit(..) | TokenKind::FloatLit(..) | TokenKind::StringLit(_) => {
-                        match self.source_text(span) {
-                            Some(t) => format!("did you mean `is {} =>`?", t),
-                            None => "write `is <literal> =>`".to_string(),
-                        }
+                        let text = self.source_text(span).unwrap_or_else(|| match self.peek_kind() {
+                            TokenKind::IntLit(v, _) => v.to_string(),
+                            TokenKind::FloatLit(v, _) => v.to_string(),
+                            TokenKind::StringLit(s) => format!("{:?}", s),
+                            _ => unreachable!(),
+                        });
+                        format!("did you mean `is {} =>`?", text)
                     }
-                    TokenKind::Ident(n) if n.chars().next().map_or(false, |c| c.is_uppercase()) => {
+                    TokenKind::Ident(n)
+                        if n.chars().next().map_or(false, |c| c.is_uppercase())
+                            && matches!(self.peek_next_kind(), TokenKind::Arrow) =>
+                    {
                         format!("did you mean `is {} =>`?", n)
                     }
-                    TokenKind::When => "a guard-only arm needs a head: write `else when <cond> =>`".to_string(),
+                    TokenKind::When => {
+                        "a guard-only arm needs a head: use `else when <cond> =>` followed by a final `else =>`".to_string()
+                    }
                     _ => "write `is <pattern> =>`, `has <pattern> =>` or `else =>`".to_string(),
                 };
                 self.diagnostics.push(
