@@ -1361,6 +1361,23 @@ impl<'ctx> Codegen<'ctx> {
     ///   to `V` first (ADR-055 follow-up) — no heap box, no RC;
     /// - a union/Json value: already a `TaggedVal*`, passed through;
     /// - a heap value (String/Array/Object/Map): a stack TaggedVal around the pointer.
+    /// Repr-aware twin of `map_literal_value_tagged`: a value that is physically a `*SumNode`
+    /// (repr `Packed(SumNode)`) is not a `TaggedVal*`/boxable scalar — materialize it to a boxed
+    /// `LinMap` exactly as `emit_map_set` does for `m[k] = v` (issue #105). Returns the tagged
+    /// pointer and whether it is a transient +1 box the caller must `tagged_release` after the
+    /// (retaining) `lin_map_set`.
+    pub(crate) fn map_literal_value_tagged_repr(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type, elem_ty: &Type, val_repr: &lin_ir::repr::Repr, llvm_fn: inkwell::values::FunctionValue<'ctx>) -> (inkwell::values::PointerValue<'ctx>, bool) {
+        if val.is_pointer_value() {
+            if let Some(sum_ty) = val_repr.sumnode_sum_ty() {
+                let sum_ty = sum_ty.clone();
+                let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
+                let boxed = self.box_map_of(obj);
+                return (boxed.into_pointer_value(), true);
+            }
+        }
+        (self.map_literal_value_tagged(val, val_ty, elem_ty), false)
+    }
+
     pub(crate) fn map_literal_value_tagged(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type, elem_ty: &Type) -> inkwell::values::PointerValue<'ctx> {
         if Self::is_flat_scalar(elem_ty) {
             let coerced = if val_ty == elem_ty { val } else { self.compile_ir_coerce(val, val_ty, elem_ty) };
