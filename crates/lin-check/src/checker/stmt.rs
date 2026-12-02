@@ -277,6 +277,7 @@ impl Checker {
                         return Ok(result);
                     }
                     lin_parse::ast::Pattern::Array(elements, arr_rest, _) => {
+                        self.reject_refutable_elements(elements);
                         // Resolve a Named alias one level so `type Connection = [Trip, Int32, Int32]`
                         // exposes the FixedArray structure for per-position element typing.
                         let resolved_ty = match &ty {

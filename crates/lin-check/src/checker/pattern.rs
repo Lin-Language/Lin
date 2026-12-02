@@ -375,7 +375,23 @@ impl Checker {
                     } else {
                         self.env.fresh_type_var()
                     };
-                    typed_elements.push(self.check_pattern(elem, &elem_ty)?);
+                    // An uppercase identifier naming a type (and not a value in scope) is an
+                    // `is T` element test, not a binding (same rule as object-field sub-patterns).
+                    let elem_pat = match elem {
+                        Pattern::Ident(n, sp)
+                            if n.chars().next().is_some_and(|c| c.is_uppercase())
+                                && self.env.lookup(n).is_none()
+                                && resolve_type(
+                                    &lin_parse::ast::TypeExpr::Named(n.clone(), *sp),
+                                    &self.env,
+                                )
+                                .is_ok() =>
+                        {
+                            Pattern::TypeName(n.clone(), *sp)
+                        }
+                        other => other.clone(),
+                    };
+                    typed_elements.push(self.check_pattern(&elem_pat, &elem_ty)?);
                 }
 
                 let mut rest_ty = Type::Array(Box::new(Type::Never));
@@ -400,6 +416,24 @@ impl Checker {
                 })
             }
             Pattern::Wildcard(span) => Ok(TypedPattern::Wildcard(*span)),
+        }
+    }
+
+    /// A literal (or `null`) element in an irrefutable destructuring array pattern is an error:
+    /// a destructuring binding must always match (mirrors the object-pattern rule).
+    pub(crate) fn reject_refutable_elements(&mut self, elements: &[Pattern]) {
+        for e in elements {
+            let span = match e {
+                Pattern::Literal(x) => Some(x.span()),
+                Pattern::TypeName(_, sp) => Some(*sp),
+                _ => None,
+            };
+            if let Some(span) = span {
+                self.diagnostics.push(Diagnostic::error(
+                    span,
+                    "literal value patterns are only allowed in `match`/`is` patterns; a destructuring binding must always match".to_string(),
+                ));
+            }
         }
     }
 
@@ -530,6 +564,7 @@ impl Checker {
                 Ok(self.env.next_slot() - 1)
             }
             Pattern::Array(elements, rest, span) => {
+                self.reject_refutable_elements(elements);
                 for (i, elem) in elements.iter().enumerate() {
                     let elem_ty = if let Type::Array(ref inner) = ty {
                         *inner.clone()

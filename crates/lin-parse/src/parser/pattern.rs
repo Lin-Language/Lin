@@ -309,7 +309,7 @@ impl Parser {
                 self.advance();
                 rest = Some(self.expect_ident());
             } else {
-                elements.push(self.parse_binding_pattern());
+                elements.push(self.parse_array_element_pattern());
             }
             if self.check(TokenKind::Comma) {
                 self.advance();
@@ -321,6 +321,37 @@ impl Parser {
         }
         self.expect(TokenKind::RBracket);
         Pattern::Array(elements, rest, span)
+    }
+
+    /// One element of an array pattern: a scalar literal (`1`, `-2.5`, `"s"`, `true`) is a value
+    /// constraint, `null` a `Null` type test; anything else is a binding / nested pattern. The
+    /// checker rejects literals in irrefutable destructuring (`val`/params).
+    fn parse_array_element_pattern(&mut self) -> Pattern {
+        let span = self.current_span();
+        match self.peek_kind() {
+            TokenKind::StringLit(_) | TokenKind::IntLit(..) | TokenKind::FloatLit(..)
+            | TokenKind::True | TokenKind::False => self.parse_pattern(),
+            TokenKind::Null => self.parse_pattern(),
+            TokenKind::Minus => {
+                self.advance();
+                match self.peek_kind() {
+                    TokenKind::IntLit(..) => {
+                        if let TokenKind::IntLit(v, suffix) = self.advance_kind() {
+                            return Pattern::Literal(Box::new(Expr::IntLit(v.wrapping_neg(), suffix, span)));
+                        }
+                        unreachable!()
+                    }
+                    TokenKind::FloatLit(..) => {
+                        if let TokenKind::FloatLit(v, suffix) = self.advance_kind() {
+                            return Pattern::Literal(Box::new(Expr::FloatLit(-v, suffix, span)));
+                        }
+                        unreachable!()
+                    }
+                    _ => Pattern::Wildcard(span),
+                }
+            }
+            _ => self.parse_binding_pattern(),
+        }
     }
 
     pub(crate) fn parse_binding_pattern(&mut self) -> Pattern {
