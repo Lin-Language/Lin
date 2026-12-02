@@ -30656,3 +30656,41 @@ print(toString(go(0, 20000000, 0)))
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["10000001"]);
 }
+
+// Issue #113: an empty `[]` argument must not pin a type variable that a sibling binds.
+#[test]
+fn test_generic_inference_empty_array_defers_to_sibling() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+type Opt<T> = { "v": T } | Null
+val get = <T>(o: Opt<T>, d: T): T => if o == null then d else o["v"]
+val c: Opt<Int8[]> = null
+val r = get(c, [])
+print(toString(length(r)))
+val cn: Int8[] | Null = null
+val pick = <T>(a: T, b: T): T => a
+val r2 = pick(cn, [])
+print(toString(r2 == null))
+// callback annotation still wins over the deferred literal
+val h = <T>(init: T | Null, f: (T) => T): T => f(init ?? f(init))
+val hr: Int32[] = h([], (x: Int32[]) => x)
+print("ok")
+"#);
+    assert_eq!(output, vec!["0", "true", "ok"]);
+}
+
+// Issue #113 review: `{}` still binds like before, and `Either`-shaped unions are not mis-unified.
+#[test]
+fn test_generic_inference_empty_object_and_union_regressions() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(a: T, b: T): Int32 => 1
+print(toString(f({}, { "x": 1 })))
+type Either<L, R> = { "left": L } | { "right": R }
+val fromLeft = <L, R>(e: Either<L, R>, d: L): L => if e["left"] != null then e["left"] else d
+val e: Either<Int32, String> = { "left": 3 }
+print(toString(fromLeft(e, 0)))
+"#);
+    assert_eq!(output, vec!["1", "3"]);
+}
