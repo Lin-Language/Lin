@@ -27258,3 +27258,94 @@ fn missing_c_compiler_gives_actionable_error() {
     assert!(msg.contains("no C compiler was found"), "got:\n{msg}");
     assert!(!msg.contains("os error"), "got:\n{msg}");
 }
+
+// ---------------------------------------------------------------------------
+// ADR-094: a `val` function literal is checked AGAINST its function-type annotation (issue #38)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_val_fn_annotation_unannotated_params_take_annotation_types() {
+    let out = run(r#"import { print } from "std/io"
+val inc: (Int32) => Int32 = (x) => x + 1
+type H = (Int32, Int32) => Int32
+val add: H = (x, y) => x + y
+val first: H = (x) => x
+val h: (Int32, Int32) => Null = (x) => print(x)
+print(inc(3))
+print(add(1, 2))
+print(first(7, 9))
+h(5, 6)
+"#);
+    assert_eq!(out, vec!["4", "3", "7", "5"]);
+}
+
+#[test]
+fn test_val_fn_annotation_numeric_widening_at_boundary() {
+    let out = run(r#"import { print } from "std/io"
+val w: (Int8) => Int32 = (x: Int32): Int32 => x + 1
+val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x
+val f: (Int32) => Float64 = (x) => x
+val u: (Int32) => Int32 | String = (x) => x
+val g: (Int32, Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y
+print(w(3))
+print(k(200))
+print(f(2))
+print(u(3))
+print(g(3, 4))
+"#);
+    assert_eq!(out, vec!["4", "200", "2.0", "3", "7"]);
+}
+
+#[test]
+fn test_val_fn_annotation_function_alias_and_anyval_thunks() {
+    let out = run(r#"import { print } from "std/io"
+val f: Function = (a: Int32): Int32 => a + 1
+val a: () => AnyVal = () => 5
+val b: () => AnyVal = () => "s"
+val ts: (() => AnyVal)[] = [a, b]
+print(f(1))
+print(ts[0]())
+print(ts[1]())
+"#);
+    assert_eq!(out, vec!["2", "5", "s"]);
+}
+
+#[test]
+fn test_val_fn_annotation_self_and_mutual_recursion_keep_tco() {
+    let out = run(r#"import { print } from "std/io"
+val loop: (Int32, Int32) => Int64 = (n, acc) => if n == 0 then acc else loop(n - 1, acc + 1)
+val wl: (Int8, Int32) => Int64 = (n: Int32, acc: Int32): Int64 => if n == 0 then acc else wl(0, acc + 1)
+val isEven: (Int32) => Boolean = (n) => if n == 0 then true else isOdd(n - 1)
+val isOdd: (Int32) => Boolean = (n: Int32): Boolean => if n == 0 then false else isEven(n - 1)
+print(loop(10000000, 0))
+print(wl(5, 0))
+print(isEven(10))
+"#);
+    assert_eq!(out, vec!["10000000", "1", "true"]);
+}
+
+#[test]
+fn test_val_fn_annotation_incompatible_literals_are_clean_errors() {
+    for src in [
+        // return String vs Int32 (inferred and declared)
+        "val f: (Int32) => Int32 = (x) => \"s\"\n",
+        "val s: (Int32) => Int32 = (x: Int32): String => \"a\"\n",
+        // narrower annotated return than the literal's
+        "val n: (Int8) => Int8 = (x: Int32): Int32 => x\n",
+        // literal parameter narrower than / unrelated to the annotated one
+        "val e: (Int32) => Boolean = (n: UInt8) => true\n",
+        "val e: (Int32) => Int32 = (x: String): Int32 => 1\n",
+        // more parameters than the annotation (callers could never supply them)
+        "val g: (Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y\n",
+        "val g: (Int32) => Int32 = (x: Int32, y: Int32): Int32 => x + y\n",
+        // default value under a different annotated parameter type
+        "val g: (Int32) => Int32 = (x: Int64 = 1) => 0\n",
+        // generic literal under a concrete annotation
+        "val f: (Int32) => Int32 = <T>(a: T): String => \"s\"\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{}print(1)\n", src));
+        assert!(!err.contains("panicked"), "crash instead of a clean error for:\n{}\n{}", src, err);
+        assert!(!err.contains("codegen error"), "codegen error instead of a type error for:\n{}\n{}", src, err);
+        assert!(!err.is_empty(), "expected a type error for:\n{}", src);
+    }
+}
