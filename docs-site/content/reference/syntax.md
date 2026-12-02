@@ -195,6 +195,8 @@ val person = { "name": "Bob", "age": 42 }
 
 (Destructuring patterns allow a bare-name shorthand for keys; object *literals* always require quoted keys. See [Bindings & Scope](bindings.html).)
 
+An object literal may also contain a shorthand field `{ name }`, a spread `...expr`, an integer-literal key (`{ 1: "one" }`, which builds an integer-keyed map) and a computed key `[expr]: value`, which builds a map (see [Maps & Collections](maps.html)). Entries apply left to right: when a key appears more than once, by an explicit field or a spread, the later value wins.
+
 ## Statement vs expression orientation
 
 Lin is **expression-based**. Nearly every construct produces a value:

@@ -196,6 +196,26 @@ pub struct LinMap {
     pub cap_order: u32,  // +32  allocated capacity of `order` array
     pub value_kind: u32, // +36  VKIND_UNINIT / VKIND_MIXED / a real value tag  ← codegen-visible
     pub ctrl: *mut u8,   // +40  `cap` control bytes (SwissTable); null before first insert
+    /// +48  1 when the map's static key type is UNSIGNED (`UInt*`): integer keys are then
+    /// formatted as `u64` (display / JSON / key strings / merges into a String map), so a
+    /// `UInt64` key ≥ 2^63 is not shown negative. Set from `KEY_FLAG_UNSIGNED` in `lin_map_alloc`.
+    /// Runtime-only (codegen never reads it; it only reads `value_kind` at +36).
+    pub key_unsigned: u32,
+}
+
+/// OR-ed into `lin_map_alloc`'s `key_kind` argument by codegen for an unsigned-keyed map
+/// (`{ UInt64: V }` etc.); stripped into `LinMap::key_unsigned`.
+pub const KEY_FLAG_UNSIGNED: u32 = 0x100;
+
+/// True for an integer-keyed map (SwissTable `KEY_KIND_INT` or flat `KEY_KIND_DENSE`).
+#[inline]
+pub(crate) unsafe fn map_is_int_keyed(map: *const LinMap) -> bool {
+    !map.is_null() && ((*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE)
+}
+
+/// Format an integer map key's raw 64 bits per the map's key signedness.
+pub(crate) unsafe fn fmt_int_map_key(map: *const LinMap, raw: u64) -> String {
+    if !map.is_null() && (*map).key_unsigned != 0 { format!("{}", raw) } else { format!("{}", raw as i64) }
 }
 
 const INITIAL_CAP: u32 = 8; // must be power of two; bumped from 4 for SwissTable probe efficiency
@@ -981,7 +1001,8 @@ pub unsafe extern "C" fn lin_map_alloc(hint: u32, key_kind: u32) -> *mut LinMap 
     (*ptr).refcount = 1;
     (*ptr).len = 0;
     (*ptr).cap = cap;
-    (*ptr).key_kind = key_kind;
+    (*ptr).key_kind = key_kind & !KEY_FLAG_UNSIGNED;
+    (*ptr).key_unsigned = ((key_kind & KEY_FLAG_UNSIGNED) != 0) as u32;
     (*ptr).slots = std::ptr::null_mut();
     (*ptr).ctrl = std::ptr::null_mut();
     (*ptr).order = alloc_order(cap);
@@ -1398,7 +1419,8 @@ pub unsafe extern "C" fn lin_map_keys(map: *const LinMap) -> *mut crate::array::
             let key = *(*map).order.add(i);
             let dst = (*arr).data.add(i);
             if is_int {
-                (*dst).tag = crate::tagged::TAG_INT64;
+                // An unsigned-keyed map's keys are read back unsigned (`UInt64` ≥ 2^63).
+                (*dst).tag = if (*map).key_unsigned != 0 { crate::tagged::TAG_UINT64 } else { crate::tagged::TAG_INT64 };
                 (*dst).payload = key;
             } else {
                 let key_ptr = key as *mut LinString;
@@ -1449,7 +1471,7 @@ pub unsafe extern "C" fn lin_map_entries(map: *const LinMap) -> *mut crate::arra
             let key = *(*map).order.add(i);
             let pair = crate::array::lin_array_alloc(2);
             if is_int {
-                (*(*pair).data.add(0)).tag = crate::tagged::TAG_INT64;
+                (*(*pair).data.add(0)).tag = if (*map).key_unsigned != 0 { crate::tagged::TAG_UINT64 } else { crate::tagged::TAG_INT64 };
                 (*(*pair).data.add(0)).payload = key;
             } else {
                 let key_ptr = key as *mut LinString;
@@ -1539,9 +1561,13 @@ use crate::tagged::{TAG_MAP, TAG_RECORD};
 
 unsafe fn stringify_int_key_slot(dst: *mut crate::array::LinArrayElem) {
     let dst = dst as *mut TaggedVal;
-    if (*dst).tag == crate::tagged::TAG_INT64 {
-        let n = (*dst).payload as i64;
-        let s = n.to_string();
+    // An unsigned-keyed map's keys arrive as TAG_UINT64 (see `lin_map_keys`): format unsigned.
+    if (*dst).tag == crate::tagged::TAG_INT64 || (*dst).tag == crate::tagged::TAG_UINT64 {
+        let s = if (*dst).tag == crate::tagged::TAG_UINT64 {
+            (*dst).payload.to_string()
+        } else {
+            ((*dst).payload as i64).to_string()
+        };
         let ls = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
         (*dst).tag = crate::tagged::TAG_STR;
         (*dst).payload = ls as u64;
@@ -1613,7 +1639,10 @@ pub unsafe extern "C" fn lin_map_raw_key_at(map: *const LinMap, i: i64) -> *mut 
     }
     let key = *(*map).order.add(i as usize);
     if (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE {
-        crate::tagged::alloc_tagged(crate::tagged::TAG_INT64, key)
+        // An unsigned-keyed map's keys are read back unsigned (`UInt64` ≥ 2^63), as in
+        // `lin_map_keys` / `lin_map_entries`.
+        let tag = if (*map).key_unsigned != 0 { crate::tagged::TAG_UINT64 } else { crate::tagged::TAG_INT64 };
+        crate::tagged::alloc_tagged(tag, key)
     } else {
         lin_string_inc_ref(key as *mut LinString);
         crate::tagged::alloc_tagged(crate::tagged::TAG_STR, key)
@@ -1719,25 +1748,66 @@ pub unsafe extern "C" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -> u8 {
 pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinMap) {
     if src.is_null() || dst.is_null() { return; }
     let len = (*src).len as usize;
-    let is_int = (*src).key_kind == KEY_KIND_INT || (*src).key_kind == KEY_KIND_DENSE;
     if (*src).order.is_null() || len == 0 { return; }
+    check_merge_key_kinds(dst, src);
     for i in 0..len {
-        let key = *(*src).order.add(i);
-        if is_int {
-            let p = lin_map_get_int(src, key as i64);
-            let v = if p.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p };
-            lin_map_set_int(dst, key as i64, &v);
-        } else {
-            let p = lin_map_get(src, key as *const LinString);
-            let v = if p.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p };
-            lin_map_set(dst, key as *mut LinString, &v);
-        }
+        copy_map_entry(dst, src, *(*src).order.add(i));
     }
 }
 
-/// Copy every entry of `src` into `dst` except those whose key is in `excluded`.
+/// Fault (before any entry is copied, so `dst` is never left partially filled) when a
+/// String-keyed `src` would be merged into an int-keyed `dst` — see `copy_map_entry`.
+unsafe fn check_merge_key_kinds(dst: *const LinMap, src: *const LinMap) {
+    if !map_is_int_keyed(src) && map_is_int_keyed(dst) && (*src).len > 0 {
+        let first = *(*src).order;
+        let key_ptr = first as *const LinString;
+        let ks = if key_ptr.is_null() { "" } else { (*key_ptr).as_str() };
+        crate::fault::runtime_fault(&format!(
+            "Runtime error: cannot spread a String-keyed object (key {:?}) into an integer-keyed map",
+            ks
+        ));
+    }
+}
+
+/// Copy one entry (identified by its raw order-array key bits) from `src` into `dst`,
+/// reconciling the two maps' KEY KINDS (ADR-092). The checker types every merge, but a source
+/// that is statically a generic `T` / `AnyVal` can be a map of the other key kind at runtime:
+/// - same kind: copied verbatim;
+/// - int-keyed `src` → String-keyed `dst`: the integer key becomes its decimal string (signed or
+///   unsigned per `src.key_unsigned`) — lossless, and exactly how display / JSON show it;
+/// - String-keyed `src` → int-keyed `dst`: a RUNTIME FAULT (an `Error` at an `async` boundary).
+///   No string→int conversion is attempted: it would need the destination's key width and
+///   signedness to range-check, and no well-typed program reaches it (a String-keyed spread
+///   source is a type error beside integer keys).
+unsafe fn copy_map_entry(dst: *mut LinMap, src: *const LinMap, key: u64) {
+    let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+    if map_is_int_keyed(src) {
+        let p = lin_map_get_int(src, key as i64);
+        let v = if p.is_null() { null_tv } else { *p };
+        if map_is_int_keyed(dst) {
+            lin_map_set_int(dst, key as i64, &v);
+        } else {
+            let s = fmt_int_map_key(src, key);
+            let ks = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+            lin_map_set(dst, ks, &v);
+            crate::string::lin_string_release(ks);
+        }
+    } else if map_is_int_keyed(dst) {
+        // Callers run `check_merge_key_kinds` first; this is a defensive backstop.
+        check_merge_key_kinds(dst, src);
+    } else {
+        let p = lin_map_get(src, key as *const LinString);
+        let v = if p.is_null() { null_tv } else { *p };
+        lin_map_set(dst, key as *mut LinString, &v);
+    }
+}
+
+/// Copy every entry of `src` into `dst` except those whose key is in `excluded` (rest
+/// destructuring `{ "a": x, ...rest }`). An int-keyed `src` is compared and copied by the
+/// decimal string of each key (see `copy_map_entry`) — never by reinterpreting key bits as a
+/// `LinString*`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_copy_except(
+pub unsafe extern "C-unwind" fn lin_map_copy_except(
     dst: *mut LinMap,
     src: *const LinMap,
     excluded: *const *const LinString,
@@ -1746,16 +1816,23 @@ pub unsafe extern "C" fn lin_map_copy_except(
     if src.is_null() || dst.is_null() { return; }
     let len = (*src).len as usize;
     if (*src).order.is_null() || len == 0 { return; }
+    let src_int = map_is_int_keyed(src);
+    check_merge_key_kinds(dst, src);
     'outer: for i in 0..len {
-        let key = *(*src).order.add(i) as *const LinString;
+        let raw = *(*src).order.add(i);
+        // An int key is compared by its decimal string — formatted once per entry.
+        let int_key_str = if src_int { Some(fmt_int_map_key(src, raw)) } else { None };
         for j in 0..n_excluded {
-            if string_key_eq(key, *excluded.add(j as usize)) {
+            let ex = *excluded.add(j as usize);
+            let is_excluded = match &int_key_str {
+                Some(ks) => !ex.is_null() && (*ex).as_str() == ks.as_str(),
+                None => string_key_eq(raw as *const LinString, ex),
+            };
+            if is_excluded {
                 continue 'outer;
             }
         }
-        let p = lin_map_get(src, key);
-        let v = if p.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p };
-        lin_map_set(dst, key as *mut LinString, &v);
+        copy_map_entry(dst, src, raw);
     }
 }
 
@@ -1863,6 +1940,64 @@ mod tests {
         let ptr = str_key(s);
         let tv = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: ptr as u64 };
         (ptr, tv)
+    }
+
+    /// ADR-092: a String-keyed source merged into an int-keyed map is a RUNTIME FAULT (an Error
+    /// at an async boundary — never `process::exit` there, never a silent key conversion that
+    /// could wrap `"18446744073709551615"` to -1 or drop a key out of the destination's range).
+    #[test]
+    fn merge_string_keys_into_int_map_faults_catchably() {
+        crate::fault::install_quiet_fault_hook();
+        unsafe {
+            let src = lin_map_alloc(4, KEY_KIND_STRING);
+            let k = str_key("18446744073709551615");
+            lin_map_set(src, k, &int_val(7));
+            let dst = lin_map_alloc(4, KEY_KIND_INT);
+            lin_map_set_int(dst, -1, &int_val(1));
+            let r = crate::fault::with_async_boundary(|| lin_map_merge(dst, src));
+            let msg = r.expect_err("merge must fault");
+            assert!(msg.contains("String-keyed") && msg.contains("integer-keyed"), "{msg}");
+            // The destination is untouched: no wrapped -1 overwrite.
+            assert_eq!((*dst).len, 1);
+            let p = lin_map_get_int(dst, -1);
+            assert_eq!((*p).payload as u32 as i32, 1);
+        }
+    }
+
+    /// ADR-092: an int-keyed source merged into a String-keyed map converts each key to its
+    /// decimal string — unsigned when the source map is unsigned-keyed.
+    #[test]
+    fn merge_int_keys_into_string_map_stringifies() {
+        unsafe {
+            let src = lin_map_alloc(4, KEY_KIND_INT | KEY_FLAG_UNSIGNED);
+            lin_map_set_int(src, -1, &int_val(5)); // bits of u64::MAX
+            lin_map_set_int(src, 3, &int_val(6));
+            let dst = lin_map_alloc(4, KEY_KIND_STRING);
+            lin_map_merge(dst, src);
+            assert_eq!((*dst).len, 2);
+            let p = lin_map_get(dst, str_key("18446744073709551615"));
+            assert!(!p.is_null());
+            assert_eq!((*p).payload as u32 as i32, 5);
+            assert!(!lin_map_get(dst, str_key("3")).is_null());
+        }
+    }
+
+    /// Rest destructuring over an int-keyed source compares/copies keys by their decimal string
+    /// instead of reinterpreting key bits as a `LinString*`.
+    #[test]
+    fn copy_except_over_int_keyed_source() {
+        unsafe {
+            let src = lin_map_alloc(4, KEY_KIND_INT);
+            lin_map_set_int(src, 1, &int_val(10));
+            lin_map_set_int(src, 2, &int_val(20));
+            let dst = lin_map_alloc(4, KEY_KIND_STRING);
+            let ex = [str_key("1") as *const LinString];
+            lin_map_copy_except(dst, src, ex.as_ptr(), 1);
+            assert_eq!((*dst).len, 1);
+            let p = lin_map_get(dst, str_key("2"));
+            assert!(!p.is_null());
+            assert_eq!((*p).payload as u32 as i32, 20);
+        }
     }
 
     #[test]

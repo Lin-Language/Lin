@@ -60,6 +60,21 @@ counts["pear"] = 7
 
 Maps are backed by a hashed container, so reads and writes are O(1) on average. Keys may also be an integer type — `{ Int32: V }` — which stores the key inline and is even cheaper.
 
+## Building a map with computed keys: `{ [k]: v }`
+
+A key in square brackets is computed at runtime, and the literal builds a map whose key type follows the key: a `String` key gives `{ String: V }`, an integer key gives an integer-keyed map. Together with a spread, it is a handy accumulator step for `reduce`, for example to count how often each value appears:
+
+```lin
+import { print } from "std/io"
+import { reduce } from "std/iter"
+
+val rolls: Int32[] = [3, 6, 3, 1, 6, 6]
+val counts = rolls.reduce({}, (acc: { Int32: Int32 }, r) => { ...acc, [r]: (acc[r] ?? 0) + 1 })
+print(counts[6] ?? 0)   // 3
+```
+
+Annotating `acc` gives the `{}` seed its map type. Each step builds a new map, which suits short folds. When you are filling a large map, `m[k] = v` on a `var` is still the cheap, in-place option. See [Maps & Collections](/reference/maps.html) for the full rules.
+
 ## Nested writes auto-vivify
 
 A nested assignment creates any absent intermediate map level automatically — you do not have to seed it with `?? {}` first:

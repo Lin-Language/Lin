@@ -2,29 +2,13 @@
 
 // Standalone unit test for the pure discovery/unescape helpers in client.js.
 // Runs under plain Node (`node test/discovery.test.js`) with no VS Code host —
-// we stub the `vscode` module in the require cache before loading client.js so
-// its top-level `require("vscode")` resolves. This is our best validation of the
+// `./stubVscode` stubs the `vscode` module before loading client.js so its
+// top-level `require("vscode")` resolves. This is our best validation of the
 // hardened test-discovery regex + unescapeLinString without a live editor.
 
-const Module = require("module");
+require("./stubVscode");
 const assert = require("assert");
 const path = require("path");
-
-// --- Stub host-provided modules so requiring client.js doesn't throw ----------
-// client.js requires `vscode` (injected by the host at runtime) and
-// `vscode-languageclient/node` (a bundled dependency). Neither is needed to
-// exercise the pure helpers, and node_modules may be absent, so we return a Proxy
-// that satisfies any destructure/`new`/property access at load time.
-const STUBBED = new Set(["vscode", "vscode-languageclient/node"]);
-function makeStub() {
-  const Cls = class {};
-  return new Proxy(Cls, { get: () => Cls });
-}
-const origLoad = Module._load;
-Module._load = function (request, ...rest) {
-  if (STUBBED.has(request)) return makeStub();
-  return origLoad.call(this, request, ...rest);
-};
 
 const { _test } = require(path.join(__dirname, "..", "client.js"));
 const { discoverLine, unescapeLinString, stripLineComment, firstStringArg, discoverFileStructure } = _test;

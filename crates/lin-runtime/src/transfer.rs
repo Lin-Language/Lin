@@ -80,13 +80,16 @@ unsafe fn clone_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
     if (*src).refcount >= IMMORTAL_RC {
         return src as *mut crate::map::LinMap;
     }
-    let dst = crate::map::lin_map_alloc((*src).len, (*src).key_kind);
+    let dst = crate::map::lin_map_alloc(
+        (*src).len,
+        (*src).key_kind | if (*src).key_unsigned != 0 { crate::map::KEY_FLAG_UNSIGNED } else { 0 },
+    );
     let len = (*src).len as usize;
     // Iterate the source's INSERTION-ORDER key list (not raw hash slots) so the clone preserves
     // declaration order (option A: insertion order everywhere). Inserting in this sequence rebuilds
     // the destination's own order array identically.
     if len > 0 && !(*src).order.is_null() {
-        let is_int = (*src).key_kind == crate::map::KEY_KIND_INT;
+        let is_int = (*src).key_kind == crate::map::KEY_KIND_INT || (*src).key_kind == crate::map::KEY_KIND_DENSE;
         for i in 0..len {
             let key_bits = *(*src).order.add(i);
             // Fetch the value slot for this ordered key.
