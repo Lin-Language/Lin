@@ -1913,6 +1913,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let dst = builder.alloc_temp(result_type.clone());
             let obj_ty_is_sealed = is_sealed_scalar_repr(&obj_ty);
             let recv_is_map = index_receiver_is_map(&obj_ty);
+            let obj_ty_for_nr = obj_ty.clone();
             // Whether codegen's array path (`lin_array_get_tagged`) produces a FRESH +1 box for
             // this index — if so, the union relocation below must NOT clone it again (that leaks
             // the original box, once per evaluation). Read the ownership fact from the ownership
@@ -2016,7 +2017,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // record (`T | Null`): codegen projects the borrowed slot into a FRESH +1 sealed struct
             // (null for a miss / stored null), so `dst` is already owned and container-independent.
             // Register it so the scope-exit release balances (otherwise one struct leaks per read).
-            if is_nullable_sealed_record(result_type) && recv_is_map {
+            // A `(T | Null)[]` read is the same: codegen's array arm reads the owned element box and
+            // PROJECTS it to the raw nullable struct (`finish_owned_box_result`), a fresh +1 (#187).
+            let recv_is_array = matches!(&obj_ty_for_nr, Type::Array(_) | Type::FixedArray(_));
+            if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array))
+                || (recv_is_array && crate::repr::is_named_nullable_union(result_type))
+            {
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }
@@ -2447,7 +2453,6 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
     fn dyn_slot(t: &Type) -> bool {
         matches!(t, Type::TypeVar(_))
             || (matches!(t, Type::Union(_))
-                && !is_nullable_sealed_record(t)
                 && !crate::repr::is_named_nullable_union(t))
     }
     match t {

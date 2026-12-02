@@ -779,6 +779,45 @@ fn ns_arm_is_raw(pattern: &TypedMatchPattern, scrut_ty: &Type) -> bool {
     }
 }
 
+/// True when `scrut_ty` is a nullable sealed record (`R | Null`, resolved or the self-recursive
+/// `Named | Null` form) and `target` is exactly its inner record `R`: since a non-null value of the
+/// scrutinee is statically an `R`, `is R` is just a non-null test (and `is Null` a null test), with
+/// no schema walk (#187: the deep `MatchesSchema` of a recursive list was O(n) per step).
+fn nr_target_is_inner(scrut_ty: &Type, target: &Type, named_defs: &[(String, Type)]) -> bool {
+    if let Some(inner) = crate::repr::nullable_sealed_record(scrut_ty) {
+        return match target {
+            Type::Object { fields, .. } => fields == inner,
+            Type::Named(_) => resolve_object_fields(target, named_defs).is_some_and(|f| f == inner),
+            _ => false,
+        };
+    }
+    if crate::repr::is_named_nullable_union(scrut_ty) {
+        let Type::Union(ms) = scrut_ty else { return false };
+        let Some(Type::Named(n)) = ms.iter().find(|m| matches!(m, Type::Named(_))) else { return false };
+        return match target {
+            Type::Named(m) => m == n,
+            Type::Object { fields, .. } => resolve_object_fields(&Type::Named(n.clone()), named_defs)
+                .is_some_and(|f| f == fields),
+            _ => false,
+        };
+    }
+    false
+}
+
+/// Whether a match arm over a raw nullable sealed record scrutinee is served without boxing it.
+fn nr_arm_is_raw(pattern: &TypedMatchPattern, scrut_ty: &Type) -> bool {
+    match pattern {
+        TypedMatchPattern::Else => true,
+        TypedMatchPattern::Is(TypedPattern::Wildcard(_)) => true,
+        TypedMatchPattern::Is(TypedPattern::Binding(_, ty, _)) => ty == scrut_ty,
+        TypedMatchPattern::Is(TypedPattern::TypeCheck(Type::Null, _) | TypedPattern::TypeCheckDeep(Type::Null, _, _)) => true,
+        TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
+            nr_target_is_inner(scrut_ty, target, named_defs)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn lower_match(
     scrutinee: &TypedExpr,
     arms: &[TypedMatchArm],
@@ -797,7 +836,12 @@ pub(crate) fn lower_match(
     // boxed TaggedVal*. Box a concrete scrutinee so type checks see a real tag — unless every
     // arm is a scalar literal / catch-all over a scalar scrutinee, in which case dispatch is a
     // native integer compare and the box is pure overhead (see `scrutinee_needs_boxing`).
-    let scrut_temp = if ns_raw {
+    // A raw nullable sealed record (`R | Null`) scrutinee whose every arm is a null test, an `is R`
+    // (non-null) test or a catch-all stays unboxed: the arms are pointer tests (`IsType` on the
+    // NullableRecord repr), so no per-match box and no schema walk (#187).
+    let nr_raw = (is_nullable_sealed_record(&scrut_ty) || crate::repr::is_named_nullable_union(&scrut_ty))
+        && arms.iter().all(|arm| nr_arm_is_raw(&arm.pattern, &scrut_ty));
+    let scrut_temp = if ns_raw || nr_raw {
         raw_scrut
     } else if is_nullable_sum(&scrut_ty) {
         let json_ty = Type::TypeVar(u32::MAX);
@@ -1101,6 +1145,23 @@ pub(crate) fn lower_match_pattern(
             builder.emit(Instruction::Binary {
                 dst, op: BinOp::Eq, lhs: scrut, rhs: null_t, operand_ty: scrut_ty.clone(), ty: Type::Bool,
             });
+            PatternTest::Cond(dst)
+        }
+        // Raw nullable sealed record scrutinee (see `nr_raw` in `lower_match`): `is Null` / `is R`
+        // are pointer-null tests, decided by `IsType` on the NullableRecord repr.
+        TypedMatchPattern::Is(TypedPattern::TypeCheck(Type::Null, _) | TypedPattern::TypeCheckDeep(Type::Null, _, _))
+            if builder.temp_types.get(&scrut).is_some_and(|t| t == scrut_ty && (is_nullable_sealed_record(t) || crate::repr::is_named_nullable_union(t))) =>
+        {
+            let dst = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::IsType { dst, val: scrut, ty: Type::Null });
+            PatternTest::Cond(dst)
+        }
+        TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _))
+            if builder.temp_types.get(&scrut).is_some_and(|t| t == scrut_ty && (is_nullable_sealed_record(t) || crate::repr::is_named_nullable_union(t)))
+                && nr_target_is_inner(scrut_ty, target, named_defs) =>
+        {
+            let dst = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::IsType { dst, val: scrut, ty: target.clone() });
             PatternTest::Cond(dst)
         }
         // `is <Named>` where the name resolves to a non-empty object shape (a user object-type
