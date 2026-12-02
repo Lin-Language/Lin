@@ -31735,13 +31735,11 @@ fn test_nullable_record_set_into_flat_and_sealed_and_oob_no_leak() {
 import { for, range } from "std/iter"
 type Z = { "z": Int32, "s": String }
 val mk = (b: Boolean): Z | Null => if b then { "z": 5, "s": "a fairly long payload string for the record" } else null
-var flat: AnyVal = [1, 2]
 val zs: Z[] = [{ "z": 1, "s": "a" }, { "z": 2, "s": "b" }]
 var sealed: AnyVal = zs
 val ha: AnyVal[] = [1, "x"]
 var n = 0
 range(0, 1000000).for(i =>
-  flat[0] = mk(true)
   sealed[0] = mk(true)
   sealed[1] = mk(false)
   ha[5] = mk(true)
@@ -31910,4 +31908,233 @@ arr[0]["z"] = 3
 print(arr[0]["z"])
 "#);
     assert_eq!(output, vec!["1", "3"]);
+}
+
+// ── #149: nested index writes through a map read write through to the stored container ──
+
+#[test]
+fn test_nested_array_write_through_map_read_exact() {
+    // `m[k][i] = v` over `{ K: T[] }` wrote into the boxed clone the map read produced, so the stored
+    // array never changed (and a flat `Int32[]` crashed). It must update the stored array; an absent
+    // key stays a silent no-op (arrays are not vivified, spec §7.1).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type R = { "a": Int32, "s": String }
+val m: { String: Int32[] } = { "k": [1, 2] }
+m["k"][0] = 9
+m["missing"][0] = 5
+print(m)
+val ms: { String: String[] } = { "k": ["a", "b"] }
+ms["k"][1] = "z"
+ms["nope"][1] = "z"
+print(ms)
+val mi: { Int32: String[] } = { 1: ["x", "y"] }
+mi[1][1] = "q"
+mi[2][0] = "q"
+print(mi)
+val mn: { String: Int32[][] } = { "k": [[1, 2], [3]] }
+mn["k"][0][1] = 8
+print(mn)
+val mr: { String: R[] } = { "k": [{ "a": 1, "s": "x" }, { "a": 2, "s": "y" }] }
+mr["k"][1] = { "a": 7, "s": "zz" }
+mr["k"][0] = { "a": 5, "s": "q" }
+print(mr)
+"#);
+    assert_eq!(output, vec![
+        r#"{"k": [9, 2]}"#,
+        r#"{"k": ["a", "z"]}"#,
+        r#"{"1": ["x", "q"]}"#,
+        r#"{"k": [[1, 8], [3]]}"#,
+        r#"{"k": [{"a": 5, "s": "q"}, {"a": 7, "s": "zz"}]}"#,
+    ]);
+}
+
+#[test]
+fn test_nested_write_maps_arrays_of_maps_exact() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+val nn: { String: { String: Int32 } } = { "k": { "a": 1 } }
+nn["k"]["a"] = 5
+nn["k"]["b"] = 6
+print(nn)
+val am: { String: Int32 }[] = [{ "a": 1 }]
+am[0]["a"] = 8
+am[0]["c"] = 3
+print(am)
+val mm: { String: { String: Int32 }[] } = { "k": [{ "a": 1 }] }
+mm["k"][0]["a"] = 4
+mm["k"][0]["b"] = 5
+print(mm)
+val ma: { String: Int32[] }[] = [{ "k": [1, 2] }]
+ma[0]["k"][1] = 6
+print(ma)
+val deep: { String: { String: String[] } } = { "o": { "i": ["p"] } }
+deep["o"]["i"][0] = "w"
+print(deep)
+val mp: { String: Int32[] } = { "k": [1] }
+mp["k"] = mp["k"] ?? []
+mp["k"].push(5)
+print(mp)
+"#);
+    assert_eq!(output, vec![
+        r#"{"k": {"a": 5, "b": 6}}"#,
+        r#"[{"a": 8, "c": 3}]"#,
+        r#"{"k": [{"a": 4, "b": 5}]}"#,
+        r#"[{"k": [1, 6]}]"#,
+        r#"{"o": {"i": ["w"]}}"#,
+        r#"{"k": [1, 5]}"#,
+    ]);
+}
+
+#[test]
+fn test_nested_array_write_through_map_read_no_leak() {
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+var n = 0
+val big: { String: String[] } = { "k": ["a", "b"] }
+range(0, 1000000).for(i =>
+  big["k"][0] = "a fairly long payload string for the record"
+  big["nope"][0] = "x"
+  n = n + 1
+)
+print(n)
+print(big)
+"#);
+    assert_eq!(output, vec![
+        "1000000".to_string(),
+        r#"{"k": ["a fairly long payload string for the record", "b"]}"#.to_string(),
+    ]);
+}
+
+// ── #146: AnyVal containers ──
+
+#[test]
+fn test_anyval_flat_array_nonmatching_set_faults_clearly() {
+    // `var j: AnyVal = [1, 2]` builds a flat Int32 array. Storing a non-number (or a float) used to
+    // silently store 0 / truncate; the representation of a possibly-shared array cannot change, so it
+    // is now a clear runtime fault. Numeric stores and TAGGED (mixed) arrays still work.
+    for (stmt, what) in [
+        (r#"j[0] = "s""#, "a String into a flat Int32 array"),
+        (r#"j[1] = { "a": 1 }"#, "a Object into a flat Int32 array"),
+        ("j[0] = null", "a Null into a flat Int32 array"),
+        ("j[0] = 2.5", "a Float64 into a flat Int32 array"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nvar j: AnyVal = [1, 2]\n{}\nprint(j)\n", stmt));
+        assert!(err.contains(what), "stmt {}: got {}", stmt, err);
+    }
+    let output = run_rc_strict(r#"import { print } from "std/io"
+var t: AnyVal = [1, "x"]
+t[0] = "s"
+t[1] = { "a": 1 }
+print(t)
+var j: AnyVal = [1, 2]
+j[0] = 7
+j[5] = "oob"
+print(j)
+"#);
+    assert_eq!(output, vec![r#"["s", {"a": 1}]"#, "[7, 2]"]);
+}
+
+#[test]
+fn test_anyval_int_key_union_value_set_balanced_no_leak() {
+    // A concrete or runtime-typed int key with a UNION value on an AnyVal container: the runtime
+    // decides move vs copy+release (`lin_array_set_owned`), so the IR's retain stays balanced for
+    // tagged, flat, and out-of-range destinations.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+val un: Int32 | String = "u"
+var j5: AnyVal = [1, "x"]
+j5[0] = un
+j5[1] = un
+print(j5)
+val k: AnyVal = 1
+var j6: AnyVal = ["a", "b"]
+j6[k] = un
+print(j6)
+val mk = (b: Boolean): String | Int32 => if b then "a fairly long payload string for the record" else 5
+var n = 0
+var j7: AnyVal = [1, "x"]
+var j8: AnyVal = ["x", "y"]
+range(0, 1000000).for(i =>
+  j7[0] = mk(true)
+  j7[1] = mk(false)
+  j8[0] = mk(true)
+  j8[2] = mk(true)
+  j8[k] = mk(true)
+  n = n + 1
+)
+print(n)
+print(j7)
+print(j8)
+"#);
+    assert_eq!(output, vec![
+        r#"["u", "u"]"#.to_string(),
+        r#"["a", "u"]"#.to_string(),
+        "1000000".to_string(),
+        r#"["a fairly long payload string for the record", 5]"#.to_string(),
+        r#"["a fairly long payload string for the record", "a fairly long payload string for the record"]"#.to_string(),
+    ]);
+}
+
+#[test]
+fn test_anyval_alias_of_typed_flat_array_stays_intact() {
+    // #146 review: a flat `Int32[]` aliased through an `AnyVal` must never change representation.
+    // Numeric stores go through the shared buffer; the typed alias keeps reading it inline.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2, 3]
+val j: AnyVal = xs
+j[0] = 9
+xs[2] = 7
+print(xs)
+print(j)
+"#);
+    assert_eq!(output, vec!["[9, 2, 7]", "[9, 2, 7]"]);
+}
+
+#[test]
+fn test_anyval_alias_of_typed_flat_array_nonmatching_store_faults() {
+    // Storing a String through the alias would need a representation change of a SHARED array: it is
+    // a clear runtime fault instead of corrupting `xs`.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2, 3]
+val j: AnyVal = xs
+j[1] = "s"
+print(xs)
+"#);
+    assert!(err.contains("cannot store a String into a flat Int32 array"), "got: {}", err);
+}
+
+#[test]
+fn test_nested_write_through_map_filled_from_json_no_leak() {
+    // #149 review: `{ String: R[] }` produced by `fromJson` (stored layout may differ from a literal's)
+    // must still be written through, and the retain taken for the write must be balanced.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { for, range } from "std/iter"
+type R = { "a": Int32, "s": String }
+type M = { String: R[] }
+type N = { String: Int32[] }
+val j: AnyVal = { "k": [{ "a": 1, "s": "x" }, { "a": 2, "s": "y" }] }
+val m = fromJson(M, j)
+val r: R = { "a": 9, "s": "a fairly long payload string for the record" }
+m["k"][0] = r
+print(m)
+val jn: AnyVal = { "k": [1, 2, 3] }
+val n = fromJson(N, jn)
+n["k"][1] = 7
+print(n)
+var c = 0
+range(0, 1000000).for(i =>
+  m["k"][0] = r
+  n["k"][2] = i
+  c = c + 1
+)
+print(c)
+print(n)
+"#);
+    assert_eq!(output, vec![
+        r#"{"k": [{"a": 9, "s": "a fairly long payload string for the record"}, {"a": 2, "s": "y"}]}"#.to_string(),
+        r#"{"k": [1, 7, 3]}"#.to_string(),
+        "1000000".to_string(),
+        r#"{"k": [1, 7, 999999]}"#.to_string(),
+    ]);
 }

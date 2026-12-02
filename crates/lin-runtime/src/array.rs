@@ -1053,6 +1053,59 @@ pub unsafe extern "C-unwind" fn lin_array_get(arr: *const LinArray, idx: i64) ->
     (*arr).data.add(actual as usize)
 }
 
+fn flat_set_value_name(tag: u8) -> &'static str {
+    use crate::tagged::*;
+    match tag {
+        TAG_NULL => "Null",
+        TAG_BOOL => "Boolean",
+        TAG_INT32 => "Int32",
+        TAG_INT64 => "Int64",
+        TAG_FLOAT32 => "Float32",
+        TAG_FLOAT64 => "Float64",
+        TAG_STR => "String",
+        TAG_ARRAY => "Array",
+        TAG_MAP | TAG_RECORD => "Object",
+        _ => "value",
+    }
+}
+
+/// (#146) A value that cannot live in a FLAT scalar buffer (a String / record / array / map / bool /
+/// null, or a float into an integer buffer) `set` into a flat array through a DYNAMIC container
+/// (`var j: AnyVal = [1, 2]; j[0] = "s"`). Only `lin_array_set_owned` (the dynamic-container entry
+/// point) calls this.
+///
+/// Arrays are shared by pointer and a statically typed `Int32[]` alias reads/writes the buffer inline
+/// as raw scalars, so an array's representation must never change under a possible alias (widening in
+/// place corrupted the alias, even when the array looked unshared). The store is therefore a clear
+/// runtime fault instead of a silent truncation to 0. Numeric values keep the existing narrowing
+/// store, and a Bool into a flat Bool array is a matching store.
+unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
+    use crate::tagged::*;
+    if arr.is_null() { return; }
+    let len = (*arr).len as i64;
+    let actual = if idx < 0 { len + idx } else { idx };
+    if actual < 0 || actual >= len { return; }
+    let et = (*arr).elem_tag;
+    if !matches!(et, TAG_INT32 | TAG_INT64 | TAG_UINT32 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64
+        | TAG_UINT8 | TAG_INT8 | TAG_UINT16 | TAG_INT16 | TAG_BOOL) {
+        return;
+    }
+    let vtag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
+    if et == TAG_BOOL && vtag == TAG_BOOL {
+        return;
+    }
+    let float_into_int = matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64)
+        && !matches!(et, TAG_FLOAT32 | TAG_FLOAT64);
+    if !float_into_int && matches!(vtag, TAG_INT32 | TAG_INT64 | TAG_FLOAT32 | TAG_FLOAT64 | TAG_UINT8 | TAG_INT8
+        | TAG_UINT16 | TAG_INT16 | TAG_UINT32 | TAG_UINT64) {
+        return;
+    }
+    crate::fault::runtime_fault(&format!(
+        "Runtime error: cannot store a {} into a flat {} array",
+        flat_set_value_name(vtag), flat_set_value_name(et)
+    ));
+}
+
 /// Like `lin_array_set`, but CONSUMES the caller's owned box `tagged` (a fresh +1 `TaggedVal*`).
 /// Only a tagged (0xFF) in-range slot MOVES the box's 16 bytes (and so its inner reference) in; the
 /// source shell is then freed. Every other destination (flat scalar buffer, sealed 0xFE/0xFD array,
@@ -1060,6 +1113,7 @@ pub unsafe extern "C-unwind" fn lin_array_get(arr: *const LinArray, idx: i64) ->
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
+    check_flat_set_compatible(arr, idx, tagged as *const crate::tagged::TaggedVal);
     let moved = if arr.is_null() {
         false
     } else {
