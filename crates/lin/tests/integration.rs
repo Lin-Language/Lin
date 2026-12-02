@@ -23707,6 +23707,38 @@ print(toString(f(true)))
 }
 
 #[test]
+fn test_overload_arg_undefined_var_reports_arg_error_stdlib() {
+    // #85: an argument's own error must not be masked by "no matching overload".
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toInt32 } from "std/number"
+print(toInt32(nope))
+"#);
+    assert!(err.contains("nope"), "got: {err}");
+    assert!(!err.contains("no matching overload"), "got: {err}");
+}
+
+#[test]
+fn test_overload_arg_undefined_var_reports_arg_error_collect() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { collect } from "std/stream"
+print(collect(missingStream))
+"#);
+    assert!(err.contains("missingStream"), "got: {err}");
+    assert!(!err.contains("no matching overload"), "got: {err}");
+}
+
+#[test]
+fn test_overload_arg_undefined_var_reports_arg_error_user_overload() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = (a: Int32): Int32 => a
+val f = (a: String): Int32 => 0
+print(f(1 + undefinedThing))
+"#);
+    assert!(err.contains("undefinedThing"), "got: {err}");
+    assert!(!err.contains("no matching overload"), "got: {err}");
+}
+
+#[test]
 fn test_overload_union_argument_is_error() {
     // A union argument matches no single overload — static-only resolution (§14.6).
     let err = run_expect_err(r#"import { print } from "std/io"
