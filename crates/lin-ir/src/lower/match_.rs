@@ -742,7 +742,26 @@ pub(crate) fn lower_match(
     // arm is a scalar literal / catch-all over a scalar scrutinee, in which case dispatch is a
     // native integer compare and the box is pure overhead (see `scrutinee_needs_boxing`).
     let scrut_temp = if scrutinee_needs_boxing(&scrut_ty, arms) {
-        box_to_json(raw_scrut, &scrut_ty, builder)
+        let boxed = box_to_json(raw_scrut, &scrut_ty, builder);
+        // `box_to_json` allocates a FRESH transient 16-byte box unless `is_union_ty` holds for the
+        // scrutinee (then it forwards the existing box). A resolved `T | Null` sealed record is NOT
+        // `is_union_ty` (raw nullable pointer), so it is boxed here via `lin_box_record`, which
+        // RETAINS the struct. Nothing else owns that box, so without
+        // this it leaked once per match evaluation (#126; a sealed record leaked the same way).
+        if boxed != raw_scrut {
+            if is_sealed_scalar_repr(&scrut_ty)
+                || is_nullable_sealed_record(&scrut_ty)
+            {
+                // The sealed->Json box owns its own +1 of the struct (`lin_box_record` retains,
+                // or a fresh materialised map): release shell AND inner at scope exit.
+                builder.register_owned(boxed, Type::TypeVar(u32::MAX));
+            } else {
+                // Every other box borrows the payload (the raw value keeps its own +1), so only
+                // the shell is reclaimed.
+                builder.register_box_shell(boxed);
+            }
+        }
+        boxed
     } else {
         raw_scrut
     };
@@ -929,14 +948,7 @@ pub(crate) fn lower_match_pattern(
         // Array pattern (`is []`, `is [a, b]`, `is [x, ...rest]`): the value must be an
         // array of the right length (exact, or >= when a rest binding is present).
         TypedMatchPattern::Is(TypedPattern::Array { elements, rest, .. }) => {
-            let dst = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::ArrayLenCheck {
-                dst,
-                val: scrut,
-                n: elements.len() as u64,
-                at_least: rest.is_some(),
-            });
-            PatternTest::Cond(dst)
+            lower_array_pattern_test(elements, rest.is_some(), scrut, builder, ctx)
         }
         // Object pattern (`is { "type": "error", "message": _ }`): the value must be an
         // object that HAS the listed fields, with any value-constrained fields matching.
@@ -998,17 +1010,82 @@ pub(crate) fn lower_match_pattern(
         // `has [a, ...rest]`: array shape check — value is an array with at least the
         // listed elements (rest ⇒ at-least, else exact).
         TypedMatchPattern::Has(TypedPattern::Array { elements, rest, .. }) => {
-            let dst = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::ArrayLenCheck {
-                dst,
-                val: scrut,
-                n: elements.len() as u64,
-                at_least: rest.is_some(),
-            });
-            PatternTest::Cond(dst)
+            lower_array_pattern_test(elements, rest.is_some(), scrut, builder, ctx)
         }
         TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, builder, ctx),
     }
+}
+
+/// Lower an array pattern test (`is`/`has [p0, p1, ...rest]`): the value must be an array of the
+/// right length (exact, or `>=` when a rest binding is present) AND every non-binding element
+/// sub-pattern (nested array/object, literal, type test) must match its element. Element
+/// sub-tests only run once the length check has passed (branch + Phi) so an out-of-range index is
+/// never evaluated.
+pub(crate) fn lower_array_pattern_test(
+    elements: &[TypedPattern],
+    at_least: bool,
+    scrut: Temp,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> PatternTest {
+    let len_ok = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::ArrayLenCheck {
+        dst: len_ok,
+        val: scrut,
+        n: elements.len() as u64,
+        at_least,
+    });
+    let subs: Vec<(usize, &TypedPattern)> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !matches!(p, TypedPattern::Binding(..) | TypedPattern::Wildcard(..)))
+        .collect();
+    if subs.is_empty() {
+        return PatternTest::Cond(len_ok);
+    }
+    let json_ty = Type::TypeVar(u32::MAX);
+    let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(json_ty.clone());
+    let fail_block = builder.alloc_block("arr_pat_fail");
+    let join_block = builder.alloc_block("arr_pat_join");
+    let mut cond = len_ok;
+    for (i, sub) in subs {
+        let next = builder.alloc_block("arr_pat_sub");
+        builder.terminate(Terminator::CondJump { cond, then_block: next, else_block: fail_block });
+        builder.switch_to(next);
+        builder.push_scope();
+        let idx = builder.const_temp(Const::Int(i as i64, Type::Int64));
+        let elem = builder.alloc_temp(json_ty.clone());
+        builder.emit(Instruction::Index {
+            dst: elem, object: scrut, key: idx,
+            obj_ty: scrut_ty.clone(), key_ty: Type::Int64, result_ty: json_ty.clone(),
+            nonneg: false,
+            proven_inbounds: false,
+        });
+        // The boxed element fetch is a fresh +1; release it with this sub-test's scope.
+        builder.register_owned(elem, json_ty.clone());
+        let test = match lower_match_pattern(
+            &TypedMatchPattern::Is(sub.clone()), elem, &json_ty, &TypedExpr::NullLit(lin_common::Span::dummy()), builder, ctx,
+        ) {
+            PatternTest::Cond(c) => c,
+            PatternTest::Always => builder.const_temp(Const::Bool(true)),
+        };
+        builder.pop_scope_releasing_keep(&[test]);
+        cond = test;
+    }
+    let done = builder.current_block;
+    builder.terminate(Terminator::Jump(join_block));
+    builder.switch_to(fail_block);
+    let f = builder.const_temp(Const::Bool(false));
+    let fail_from = builder.current_block;
+    builder.terminate(Terminator::Jump(join_block));
+    builder.switch_to(join_block);
+    let dst = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Phi {
+        dst,
+        ty: Type::Bool,
+        incomings: vec![(cond, done), (f, fail_from)],
+    });
+    PatternTest::Cond(dst)
 }
 
 /// Lower an object pattern test (`is`/`has { k: v, .. }`): the scrutinee must be an object
@@ -1066,6 +1143,8 @@ pub(crate) fn lower_object_pattern_test(
                     nonneg: false,
                     proven_inbounds: false,
                 });
+                // Fresh +1 boxed fetch: released with this test's scope.
+                builder.register_owned(got, json_ty.clone());
                 let test = match &**tt {
                     // `is Error` desugars to an object discriminant pattern: test the fetched
                     // field with the full object-pattern lowering.
@@ -1073,6 +1152,13 @@ pub(crate) fn lower_object_pattern_test(
                         PatternTest::Cond(c) => c,
                         PatternTest::Always => builder.const_temp(Const::Bool(true)),
                     },
+                    // Nested array sub-pattern (`{ "p": [a, b] }`): shape + element sub-tests.
+                    TypedPattern::Array { elements, rest, .. } => {
+                        match lower_array_pattern_test(elements, rest.is_some(), got, builder, ctx) {
+                            PatternTest::Cond(c) => c,
+                            PatternTest::Always => builder.const_temp(Const::Bool(true)),
+                        }
+                    }
                     TypedPattern::TypeCheckDeep(target, named_defs, _) => {
                         let dst = builder.alloc_temp(Type::Bool);
                         builder.emit(Instruction::MatchesSchema {
@@ -1180,7 +1266,7 @@ pub(crate) fn lower_typed_pattern_bindings(
             }
             builder.slots.insert(*slot, t);
         }
-        TypedPattern::Object { fields, .. } => {
+        TypedPattern::Object { fields, rest, .. } => {
             // KEEP: same defensive fallback — the scrutinee type drives FieldGet dispatch; AnyVal
             // causes a tagged lin_map_get path which is safe even if slower.
             let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
@@ -1205,17 +1291,59 @@ pub(crate) fn lower_typed_pattern_bindings(
                     let t = if is_map_scrut && !is_union_ty(&field.ty) { own_for_read(t, &field.ty, builder) } else { t };
                     builder.slots.insert(slot, t);
                 }
+                // Nested object/array sub-pattern: bind its names from the fetched field value.
+                if let Some(sub) = &field.type_test {
+                    if matches!(&**sub, TypedPattern::Object { .. } | TypedPattern::Array { .. }) {
+                        let json_ty = Type::TypeVar(u32::MAX);
+                        let t = builder.alloc_temp(json_ty.clone());
+                        builder.emit(Instruction::FieldGet {
+                            dst: t,
+                            object: scrut,
+                            field: field.key.clone(),
+                            obj_ty: scrut_ty.clone(),
+                            result_ty: json_ty.clone(),
+                        });
+                        // Fresh +1 boxed fetch: released at the arm's scope exit.
+                        builder.register_owned(t, json_ty);
+                        lower_typed_pattern_bindings(sub, t, builder);
+                    }
+                }
+            }
+            // `...rest` binds a new object with all fields except the matched ones.
+            if let Some(rest_slot) = rest {
+                let rest_ty = Type::TypeVar(u32::MAX);
+                let dst = builder.alloc_temp(rest_ty.clone());
+                builder.emit(Instruction::ObjectRest {
+                    dst,
+                    src: scrut,
+                    src_ty: scrut_ty.clone(),
+                    exclude: fields.iter().map(|f| f.key.clone()).collect(),
+                });
+                builder.register_owned(dst, rest_ty);
+                builder.slots.insert(*rest_slot, dst);
             }
         }
-        TypedPattern::Array { elements, rest, .. } => {
+        TypedPattern::Array { elements, rest, rest_ty: pat_rest_ty, .. } => {
             // The scrutinee's static type (often Json/union for match arms) drives whether
             // codegen must unbox it before indexing.
             // KEEP: same defensive fallback — AnyVal causes tagged Index path which is safe.
             let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
             for (i, elem_pat) in elements.iter().enumerate() {
+                // Literal / type-test / wildcard elements bind nothing: nothing to fetch.
+                if matches!(
+                    elem_pat,
+                    TypedPattern::Literal(_) | TypedPattern::TypeCheck(..) | TypedPattern::TypeCheckDeep(..) | TypedPattern::Wildcard(_)
+                ) {
+                    continue;
+                }
                 let idx_temp = builder.const_temp(Const::Int(i as i64, Type::Int64));
                 // We need the element type; infer from the pattern.
-                let elem_ty = pattern_elem_type(elem_pat);
+                let elem_ty = match elem_pat {
+                    // A nested object/array sub-pattern reads the element as a boxed value and
+                    // recurses; its own bindings do the typed unboxing.
+                    TypedPattern::Object { .. } | TypedPattern::Array { .. } => Type::TypeVar(u32::MAX),
+                    _ => pattern_elem_type(elem_pat),
+                };
                 let elem_t = builder.alloc_temp(elem_ty.clone());
                 builder.emit(Instruction::Index {
                     dst: elem_t,
@@ -1227,12 +1355,16 @@ pub(crate) fn lower_typed_pattern_bindings(
                 nonneg: false,
                 proven_inbounds: false,
                 });
+                if matches!(elem_pat, TypedPattern::Object { .. } | TypedPattern::Array { .. }) {
+                    // Fresh +1 boxed fetch: released at the arm's scope exit.
+                    builder.register_owned(elem_t, Type::TypeVar(u32::MAX));
+                }
                 lower_typed_pattern_bindings(elem_pat, elem_t, builder);
             }
             // `...rest` binds the remaining elements as a new array (slice from N onward).
             if let Some(rest_slot) = rest {
-                // KEEP: the rest slice type is AnyVal[] because the match scrutinee is a boxed Json
-                // array; the individual element types are determined by the pattern, not the slice.
+                // `arr_raw` is the scrutinee viewed as a raw AnyVal[] (for length + slicing only);
+                // the result's type is the pattern's `rest_ty` (below).
                 let rest_ty = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
                 let start = builder.const_temp(Const::Int(elements.len() as i64, Type::Int64));
                 // scrut is a boxed Json array; unbox to a raw array for length + slicing.
@@ -1244,11 +1376,15 @@ pub(crate) fn lower_typed_pattern_bindings(
                 builder.emit(Instruction::CallIntrinsic {
                     dst: len, intrinsic: Intrinsic::Length, args: vec![arr_raw], ret_ty: Type::Int64,
                 });
+                // The binding's static type (`pat_rest_ty`, e.g. Int32[]) decides the physical
+                // layout; `lin_array_slice_as` checks the source's real layout and converts.
+                let rest_ty = pat_rest_ty.clone();
+                let tag = builder.const_temp(Const::Int(super::stmt::rest_elem_tag(&rest_ty) as i64, Type::UInt8));
                 let dst = builder.alloc_temp(rest_ty.clone());
                 builder.emit(Instruction::Call {
                     dst,
-                    callee: CallTarget::Named("lin_array_slice_tagged".to_string()),
-                    args: vec![arr_raw, start, len],
+                    callee: CallTarget::Named("lin_array_slice_as".to_string()),
+                    args: vec![arr_raw, start, len, tag],
                     ret_ty: rest_ty.clone(),
                 });
                 builder.register_owned(dst, rest_ty.clone());

@@ -886,7 +886,15 @@ impl Checker {
                         let defer_empty_object_map_sub =
                             matches!(empty_literal_kind(arg), Some(super::helpers::EmptyLiteralKind::Object))
                                 && super::helpers::is_generic_keyed_map(param_ty);
-                        if !defer_literal_sub && !defer_empty_array_sub && !defer_empty_object_map_sub {
+                        // An empty `[]` / `{}` into any OTHER generic-mentioning param (a bare `d: T`,
+                        // or `Opt<T>`): the same hazard — it would pin `T = Never[]` ahead of a
+                        // sibling that determines `T` (issue #113). Deferred; falls back to its
+                        // bottom-up type below only if no sibling binds the variable.
+                        let defer_empty_generic_sub = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
+                            && !defer_empty_array_sub
+                            && !defer_empty_object_map_sub
+                            && super::expr::type_mentions_generic_tv(param_ty);
+                        if !defer_literal_sub && !defer_empty_array_sub && !defer_empty_object_map_sub && !defer_empty_generic_sub {
                             // First arg establishes the canonical TypeVar binding; later args must not
                             // clobber it with an assignable (narrower) candidate (`push(out, item)`
                             // where `item` widens into `out`'s element type — see no_clobber doc).
@@ -922,7 +930,14 @@ impl Checker {
                 for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     let is_empty_array = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty());
                     if is_empty_array {
-                        let resolved = apply_type_subs(param_ty, &subs);
+                        let mut resolved = apply_type_subs(param_ty, &subs);
+                        // `T = Int8[] | Null`: the unique array arm is the literal's target.
+                        if let Type::Union(arms) = &resolved {
+                            let mut m = arms.iter().filter(|t| matches!(t, Type::Array(_)));
+                            if let (Some(t), None) = (m.next(), m.next()) {
+                                resolved = t.clone();
+                            }
+                        }
                         if let Type::Array(_) = &resolved {
                             if !resolved.contains_type_var() {
                                 if let Ok(rechecked) = self.check_expr(arg, &resolved) {
@@ -1138,6 +1153,20 @@ impl Checker {
                                 self.restore_checker_state(snap);
                                 return Err(e);
                             }
+                        }
+                    }
+                }
+
+                // Deferred empty `[]` into a generic param (#113): only now, after siblings AND
+                // callbacks had their say, fall back to the literal's bottom-up type for any
+                // type variable still unbound.
+                for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+                    if matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
+                        && !matches!(param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX))
+                        && super::expr::type_mentions_generic_tv(&apply_type_subs(param_ty, &subs))
+                    {
+                        if let Some(t) = typed_args.get(i) {
+                            self.collect_and_save_subs_no_clobber(param_ty, &t.ty(), &mut subs);
                         }
                     }
                 }

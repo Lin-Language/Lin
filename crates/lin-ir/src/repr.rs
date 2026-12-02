@@ -630,7 +630,7 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // Stage 3 NullableRecord: a `{String: T}` typed-map index returning `T | Null`
                 // yields a nullable sealed pointer. Gated on obj_ty being Type::Map so a union-
                 // object index (NestedPerson|Error → Addr|Null) keeps Boxed(Opaque) repr.
-                if matches!(obj_ty, Type::Map { .. }) {
+                if index_receiver_is_map(obj_ty) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
             } else if let Some(f) = sealed_fields(result_ty) {
@@ -2093,5 +2093,20 @@ mod tests {
         f.repr = vec![Repr::boxed_opaque(); 2];
         f.repr[0] = Repr::FlatNullable { scalar: Type::Int32 };
         assert_eq!(verify_flat_nullable(&f).len(), 1);
+    }
+}
+
+/// True when an `Index` receiver of this static type is a typed `{ K: V }` map, or a union made only
+/// of maps / arrays / `Null` that contains one (e.g. `{ K: V } | Null` after safe-access). Codegen reads
+/// a `T | Null` result out of such a receiver as a fresh +1 raw sealed pointer (ADR-095). A union that
+/// also has an object/record member keeps the boxed representation.
+pub fn index_receiver_is_map(ty: &Type) -> bool {
+    match ty {
+        Type::Map { .. } => true,
+        Type::Union(vs) => {
+            vs.iter().any(|v| matches!(v, Type::Map { .. }))
+                && vs.iter().all(|v| matches!(v, Type::Map { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Null))
+        }
+        _ => false,
     }
 }

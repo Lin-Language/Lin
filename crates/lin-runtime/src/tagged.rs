@@ -25,8 +25,10 @@ use std::alloc::{Layout, alloc};
 //     *flat array elem_tag* it likewise marks unsigned-64-bit storage.)
 //   TAG_UINT32 — only ever a flat-array elem_tag (raw u32 elements, read unsigned for
 //     display/JSON). Boxed UInt32 *scalars* still use TAG_INT64-positive.
-//   TAG_FLOAT32 — only ever a flat-array elem_tag (dense f32 storage). Boxed float
-//     *scalars* are ALWAYS TAG_FLOAT64 with an f64-bits payload.
+//   TAG_FLOAT32 — a Float32: the flat-array elem_tag (dense f32 storage) AND the tag of a boxed
+//     Float32 scalar (payload = the f32 bits in the low 32 bits, exact — no rounding). Boxed
+//     Float64 scalars are TAG_FLOAT64 with an f64-bits payload. Display formats a TAG_FLOAT32 at
+//     f32 precision (`0.1`); every numeric consumer widens it exactly via `tagged_as_f64`.
 //   TAG_PROMISE / TAG_HANDLE — opaque, non-refcounted runtime handles; RC is a no-op.
 //   TAG_SHARED — `*const SharedBox`, ATOMIC refcount via lin_shared_retain/release.
 //   TAG_STREAM — `*const StreamBox`, refcount inside the box; final drop runs auto-close.
@@ -195,6 +197,12 @@ pub unsafe extern "C" fn lin_box_float64(v: f64) -> *mut u8 {
     alloc_tagged(TAG_FLOAT64, v.to_bits())
 }
 
+/// Box a Float32 exactly: TAG_FLOAT32, payload = the f32 bits (low 32 bits).
+#[no_mangle]
+pub unsafe extern "C" fn lin_box_float32(v: f32) -> *mut u8 {
+    alloc_tagged(TAG_FLOAT32, v.to_bits() as u64)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_box_str(p: *mut u8) -> *mut u8 {
     alloc_tagged(TAG_STR, p as u64)
@@ -320,10 +328,17 @@ pub unsafe extern "C" fn lin_unbox_uint64(p: *const u8) -> u64 {
     (*(p as *const TaggedVal)).payload
 }
 
-/// Unbox a Float64 value (assumes tag is TAG_FLOAT64).
+/// Unbox a float value as f64. Tag-aware: a TAG_FLOAT32 box (exact f32 bits) is widened
+/// exactly; anything else is read as f64 bits (TAG_FLOAT64). A Float32 consumer then fptruncs,
+/// which is exact for a TAG_FLOAT32 box.
 #[no_mangle]
 pub unsafe extern "C" fn lin_unbox_float64(p: *const u8) -> f64 {
-    f64::from_bits((*(p as *const TaggedVal)).payload)
+    let tv = p as *const TaggedVal;
+    if (*tv).tag == TAG_FLOAT32 {
+        f32::from_bits((*tv).payload as u32) as f64
+    } else {
+        f64::from_bits((*tv).payload)
+    }
 }
 
 /// Unbox a Bool value (assumes tag is TAG_BOOL). Returns i8 (0=false, 1=true).

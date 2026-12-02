@@ -6,10 +6,10 @@
 //!
 //! Layout of a boxed TaggedVal: heap-allocated `{ u8 tag, [7]u8 pad, u64 payload }`.
 //!
-//! Note on float boxing: ALL boxed float scalars are stored as `TAG_FLOAT64` with an
-//! f64-bits payload (codegen fpext's a Float32 to f64 before boxing). `TAG_FLOAT32`
-//! therefore only ever appears as a *flat-array elem_tag* (dense f32 storage), never on
-//! a boxed scalar. Likewise UInt8/16/32 boxed scalars use `TAG_INT64` (zero-extended,
+//! Note on float boxing: a boxed Float64 scalar is `TAG_FLOAT64` with an f64-bits payload; a
+//! boxed Float32 scalar is `TAG_FLOAT32` with the exact f32 bits in the low 32 bits (also the
+//! flat-array elem_tag for dense f32 storage). Keeping Float32 distinct lets display format it
+//! at f32 precision (`0.1`) while every numeric consumer widens it exactly. Likewise UInt8/16/32 boxed scalars use `TAG_INT64` (zero-extended,
 //! always-positive); `TAG_UINT32` is only a flat-array elem_tag, and `TAG_UINT64` is the
 //! one unsigned tag that appears on boxed scalars.
 
@@ -84,7 +84,7 @@ pub const NKIND_STRING: u32 = 6; // *LinString heap field → 8-byte pointer
 pub const NKIND_ARRAY: u32 = 7; // *LinArray heap field → 8-byte pointer
 pub const NKIND_SEALED: u32 = 8; // *sealed-struct heap field → 8-byte pointer
 pub const NKIND_MAP: u32 = 9; // *LinMap heap field → 8-byte pointer
-/// Float32 field stored as 4 bytes in-struct (physical f32), boxed as TAG_FLOAT64 via fpext.
+/// Float32 field stored as 4 bytes in-struct (physical f32), boxed as TAG_FLOAT32 (exact f32 bits).
 /// Distinct from NKIND_FLOAT64 so `nkind_size_align` returns (4,4) and `struct_size_from_named_desc`
 /// reconstructs the correct 4-byte slot size instead of over-sizing to 8 bytes.
 pub const NKIND_FLOAT32: u32 = 10; // Float32 → 4 bytes (fpext to f64 on dynamic read)
