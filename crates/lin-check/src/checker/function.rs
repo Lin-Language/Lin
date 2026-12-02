@@ -270,6 +270,30 @@ impl Checker {
         span: Span,
         out: &mut Vec<TypedStmt>,
     ) -> Result<(), Diagnostic> {
+        // A destructuring pattern needs a destructurable value: reject statically-known
+        // mismatches (a scalar, `Null` from a missing field, an object for an array pattern, …)
+        // instead of reading the value with the wrong layout. AnyVal/unions/generics are checked
+        // at runtime.
+        if matches!(pattern, Pattern::Object(..) | Pattern::Array(..)) {
+            let is_array_pat = matches!(pattern, Pattern::Array(..));
+            let resolved = self.resolve_named_body(value_ty).unwrap_or_else(|| value_ty.clone());
+            let bad = match &resolved {
+                Type::Array(_) | Type::FixedArray(_) => !is_array_pat,
+                Type::Object { .. } | Type::Map { .. } => is_array_pat,
+                Type::Union(_) | Type::TypeVar(_) | Type::Named(_) | Type::Shared(_) => false,
+                _ => true,
+            };
+            if bad {
+                return Err(Diagnostic::error(
+                    span,
+                    format!(
+                        "Cannot destructure non-{} type {}",
+                        if is_array_pat { "array" } else { "object" },
+                        value_ty
+                    ),
+                ));
+            }
+        }
         match pattern {
             Pattern::Object(fields, obj_rest, _) => {
                 self.reject_object_pattern_on_int_map(value_ty, !fields.is_empty(), span)?;
