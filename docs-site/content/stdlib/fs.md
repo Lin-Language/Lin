@@ -465,7 +465,8 @@ val openRead = (path: String)
 Open a file as a lazy byte stream for incremental reading. The low-level pull surface that
 std/stream builds its lazy adapters on; use readChunk and closeStream to drive it.
 - **`path`** — the file to open.
-- **Returns** a `Stream<UInt8[]>`, or an Error if the file cannot be opened.
+- **Returns** a `Stream<UInt8[]>`. An open failure is deferred: `readChunk` (and any terminal op)
+  then yields the Error.
 
 #### `readChunk`
 

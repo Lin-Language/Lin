@@ -344,7 +344,8 @@ export val realpath = (path: String): String | Error =>
 // Open a file as a lazy byte stream for incremental reading. The low-level pull surface that
 // std/stream builds its lazy adapters on; use readChunk and closeStream to drive it.
 // @param path  the file to open.
-// @returns a `Stream<UInt8[]>`, or an Error if the file cannot be opened.
+// @returns a `Stream<UInt8[]>`. An open failure is deferred: `readChunk` (and any terminal op)
+//   then yields the Error.
 export val openRead = (path: String) =>
   // The opaque `Stream` annotation (= `Stream<AnyVal>`) on the pull params below is the
   // erased view; the concrete element type is inferred from the `lin_fs_open` intrinsic.

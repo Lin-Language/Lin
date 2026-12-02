@@ -331,6 +331,30 @@ impl Checker {
             "map" | "filter" | "take" | "drop" | "flatMap" | "takeWhile" | "dropWhile"
             | "flatten" | "concat" | "sliding" | "pairwise" | "intersperse" | "dedup"
             | "zipWith" => {
+                // Element-preserving adapters (`filter`/`take`/`drop`/`takeWhile`/`dropWhile`/
+                // `dedup`; NOT `intersperse`, whose separator may have a different type) keep the receiver's element type exactly. Read it off the
+                // receiver rather than the wrapper's inferred return, which can be an unresolved
+                // type variable that would make a downstream overload (e.g. `collect`) ambiguous.
+                let preserved = match export_name.as_str() {
+                    "filter" | "take" | "drop" | "takeWhile" | "dropWhile" | "dedup" => {
+                        stream_elem_of(arg0_ty)
+                    }
+                    _ => None,
+                };
+                if let Some(elem) = preserved {
+                    return Type::Stream(Box::new(elem));
+                }
+                // Adapters whose wrapper-inferred element type is not a sound reflection of the
+                // items (`pairwise` yields an unresolved tuple var; `intersperse` takes its element
+                // from the separator): the element is dynamic.
+                if export_name == "sliding" {
+                    if let Some(elem) = stream_elem_of(arg0_ty) {
+                        return Type::Stream(Box::new(Type::Array(Box::new(elem))));
+                    }
+                }
+                if matches!(export_name.as_str(), "pairwise" | "intersperse") {
+                    return Type::Stream(Box::new(Type::TypeVar(u32::MAX)));
+                }
                 let elem = match &array_ret {
                     Type::Array(inner) => (**inner).clone(),
                     Type::Stream(inner) => (**inner).clone(),
@@ -1575,19 +1599,37 @@ impl Checker {
         // exactly as `consumed_streams` is handled.
         let index_narrow_snap = self.index_narrowings.clone();
         let snap = self.checker_state_snapshot();
+        let mut arg_inference_failed = false; // only a stream-consumption error counts
         let arg_tys: Vec<Option<Type>> = args
             .iter()
             .map(|a| {
                 if matches!(a, Expr::Function { .. }) {
                     None
                 } else {
-                    self.infer_expr(a).ok().map(|t| t.ty())
+                    match self.infer_expr(a) {
+                        Ok(t) => Some(t.ty()),
+                        Err(d) => {
+                            if d.message.contains("used after it was consumed") {
+                                arg_inference_failed = true;
+                            }
+                            None
+                        }
+                    }
                 }
             })
             .collect();
         self.restore_checker_state(snap);
         self.consumed_streams = stream_snap;
         self.index_narrowings = index_narrow_snap;
+        // A non-lambda argument whose inference failed because a stream was used after it was
+        // consumed has a genuine error of its own. Selecting on a missing type would mask that error with a
+        // misleading "no matching overload"/"ambiguous" diagnostic, so fall back to the primary
+        // overload and let the real argument check report the underlying problem.
+        if arg_inference_failed {
+            if let Some(first) = candidates.first() {
+                return Ok(first.clone());
+            }
+        }
         self.select_overload(&candidates, &arg_tys, partial, name, span)
     }
 
@@ -1680,6 +1722,26 @@ impl Checker {
             }
         }
 
+        // A `Stream` argument whose element type is a wildcard/`AnyVal` (an opaque `(s: Stream)`,
+        // or an adapter like `pairwise`/`sliding`/`flatMap` typed `Stream<Json>`) is compatible
+        // with a concrete-element `Stream<UInt8[]>` parameter only because the wildcard is
+        // permissive. It must not select that concrete overload when a generic-element
+        // `Stream<T>` candidate also applies: take the generic one.
+        for (i, arg) in arg_tys.iter().enumerate() {
+            let Some(Type::Stream(elem)) = arg else { continue };
+            if !(elem.is_any_val() || elem.contains_type_var()) {
+                continue;
+            }
+            let generic_at = |t: &Type| matches!(t, Type::Function { params, .. }
+                if matches!(params.get(i), Some(Type::Stream(e)) if matches!(**e, Type::TypeVar(_))));
+            if applicable.iter().any(|(_, t)| generic_at(t)) {
+                applicable.retain(|(_, t)| {
+                    !matches!(t, Type::Function { params, .. }
+                        if matches!(params.get(i), Some(Type::Stream(e)) if !e.contains_type_var()))
+                });
+            }
+        }
+
         if applicable.is_empty() {
             return Err(self.no_matching_overload_diag(candidates, arg_tys, name, span));
         }
@@ -1694,6 +1756,14 @@ impl Checker {
             if matches!(y, Type::TypeVar(_)) {
                 true
             } else if matches!(x, Type::TypeVar(_)) {
+                false
+            } else if x.contains_type_var()
+                && !y.contains_type_var()
+                && self.types_compatible(y, x)
+            {
+                // A parameter that still mentions a type variable (`Stream<?T>`) is less specific
+                // than a fully concrete one (`Stream<UInt8[]>`), even though `types_compatible` is
+                // permissive both ways between them.
                 false
             } else {
                 self.types_compatible(x, y)
@@ -2024,6 +2094,23 @@ fn param_accepts_stream(param_ty: &Type) -> bool {
         Type::TypeVar(_) => true,
         Type::Union(variants) => variants.iter().any(param_accepts_stream),
         _ => false,
+    }
+}
+
+/// The element type of a definitely-stream receiver (`Stream<T>` or `Stream<T> | Error`), else None.
+fn stream_elem_of(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Stream(t) => Some((**t).clone()),
+        Type::Union(variants) => {
+            // `Stream<A> | Stream<B>`: only a single agreed element type is preserved.
+            let mut elems = variants.iter().filter_map(|v| match v {
+                Type::Stream(t) => Some((**t).clone()),
+                _ => None,
+            });
+            let first = elems.next()?;
+            elems.all(|e| e == first).then_some(first)
+        }
+        _ => None,
     }
 }
 
