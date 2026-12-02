@@ -1319,16 +1319,13 @@ impl<'ctx> Codegen<'ctx> {
                     let mrg = self.context.append_basic_block(llvm_fn, "iset_kmrg");
                     self.builder.conditional_branch(is_int, int_b, str_b);
                     self.builder.position_at_end(int_b);
-                    // Array (consume) branch: for a union value, retain the inner first so the
-                    // slot owns its own reference — matching object-set's retain semantics, so
-                    // the IR's uniform `op_consumes_union = false` is correct for either branch.
-                    if Self::is_union_type(val_ty) && value.is_pointer_value() {
-                        let retain_fn = self.get_or_declare_fn("lin_tagged_retain",
-                            self.context.void_type().fn_type(&[self.context.ptr_type(AddressSpace::default()).into()], false));
-                        self.builder.call(retain_fn, &[value.into()], "");
-                    }
+                    // Array branch: hand the runtime a FRESH owned box (`lin_array_set_owned`) so it
+                    // decides move (tagged slot) vs copy+release (flat / sealed / out of range) — the
+                    // static type cannot say which (#146/#149). The box carries its own reference
+                    // (clone of a union value, or the +1 the IR took for a concrete heap value), so
+                    // the IR's uniform `op_consumes_union = false` holds on both branches.
                     let idx = self.array_index_to_i64(key, key_ty);
-                    self.emit_array_set(container, idx, value, val_ty);
+                    self.emit_array_set_owned_box(container, idx, value, val_ty);
                     self.builder.unconditional_branch(mrg);
                     self.builder.position_at_end(str_b);
                     let key_str = self.builder.call(self.rt.unbox_ptr, &[key.into()], "iset_key_unbox").try_as_basic_value().unwrap_basic();
@@ -1362,13 +1359,42 @@ impl<'ctx> Codegen<'ctx> {
                         };
                         self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
                     } else {
+                        // Concrete int key on a dynamic (AnyVal / union) container: the destination may
+                        // be tagged, flat, sealed or out of range, so let the runtime decide ownership.
                         let idx = self.array_index_to_i64(key, key_ty);
-                        self.emit_array_set(container, idx, value, val_ty);
+                        self.emit_array_set_owned_box(container, idx, value, val_ty);
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    /// Store `value` into the raw `LinArray*` `arr` through `lin_array_set_owned`, which CONSUMES a
+    /// fresh +1 box. The box is built so the reference it carries is the one the slot would own:
+    /// - union value: `lin_tagged_clone` (a new shell, retaining the inner) — the source box stays
+    ///   with its owner, so the IR takes no container-insert reference for it;
+    /// - sealed-record value: materialised to a fresh map (the source struct stays owned);
+    /// - other concrete value: boxed, MOVING the +1 the IR took (`transfer_into_container`).
+    pub(crate) fn emit_array_set_owned_box(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type) {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let boxed: BasicValueEnum<'ctx> = if Self::is_union_type(val_ty) {
+            let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+            if value.is_pointer_value() {
+                self.builder.call(clone_fn, &[value.into()], "iset_owned_clone").try_as_basic_value().unwrap_basic()
+            } else {
+                value
+            }
+        } else if let Some(fields) = Self::sealed_fields(val_ty).cloned() {
+            let obj = self.sealed_materialize_to_map(value, &fields);
+            self.box_map_of(obj)
+        } else {
+            self.box_value(value, val_ty)
+        };
+        let owned_set = self.get_or_declare_fn("lin_array_set_owned",
+            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+        self.builder.call(owned_set, &[arr.into(), idx.into(), boxed.into()], "");
     }
 
     /// String-keyed store into a union/`T|Null` container that may hold a Json object/map (TAG_MAP)

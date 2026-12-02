@@ -1053,6 +1053,64 @@ pub unsafe extern "C-unwind" fn lin_array_get(arr: *const LinArray, idx: i64) ->
     (*arr).data.add(actual as usize)
 }
 
+/// (#146) Widen a FLAT scalar array to a TAGGED (0xFF) array IN PLACE (same `LinArray*`), when a
+/// value that cannot live in a scalar buffer (a string / record / array / map / bool / null — i.e.
+/// anything not numeric) is `set` into an in-range slot. Reachable only through a dynamic container
+/// (`var j: AnyVal = [1, 2]; j[0] = "s"`): a statically typed `Int32[]` only ever receives numbers.
+/// Each scalar becomes a boxed-in-slot `TaggedVal` with the SAME tag a read produces
+/// (`lin_array_get_tagged`), so existing elements read back unchanged. No-op for tagged, sealed and
+/// columnar arrays, an out-of-range index, or a numeric value (which keeps the existing narrowing
+/// store).
+unsafe fn widen_flat_for_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
+    use crate::tagged::*;
+    if arr.is_null() { return; }
+    let len = (*arr).len as i64;
+    let actual = if idx < 0 { len + idx } else { idx };
+    if actual < 0 || actual >= len { return; }
+    let et = (*arr).elem_tag;
+    if !matches!(et, TAG_INT32 | TAG_INT64 | TAG_UINT32 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64
+        | TAG_UINT8 | TAG_INT8 | TAG_UINT16 | TAG_INT16 | TAG_BOOL) {
+        return;
+    }
+    let vtag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
+    // A fractional value into an INTEGER buffer would be truncated: widen too (a typed integer array
+    // never receives a float, so only a dynamic container reaches this).
+    let float_into_int = matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64)
+        && !matches!(et, TAG_FLOAT32 | TAG_FLOAT64);
+    if !float_into_int && matches!(vtag, TAG_INT32 | TAG_INT64 | TAG_FLOAT32 | TAG_FLOAT64 | TAG_UINT8 | TAG_INT8
+        | TAG_UINT16 | TAG_INT16 | TAG_UINT32 | TAG_UINT64) {
+        return;
+    }
+    let cap = (*arr).cap.max(4);
+    let n = (*arr).len as usize;
+    let new_data = alloc(array_elem_layout(cap)) as *mut LinArrayElem;
+    let old = (*arr).data as *const u8;
+    for i in 0..n {
+        let (tag, payload): (u8, u64) = match et {
+            TAG_INT32 => (TAG_INT32, *(old as *const i32).add(i) as i64 as u64),
+            TAG_INT64 => (TAG_INT64, *(old as *const i64).add(i) as u64),
+            TAG_UINT64 => (TAG_UINT64, *(old as *const u64).add(i)),
+            TAG_UINT32 => (TAG_INT64, *(old as *const u32).add(i) as u64),
+            TAG_FLOAT32 => (TAG_FLOAT32, (*(old as *const f32).add(i)).to_bits() as u64),
+            TAG_FLOAT64 => (TAG_FLOAT64, (*(old as *const f64).add(i)).to_bits()),
+            TAG_UINT8 => (TAG_INT32, *old.add(i) as u64),
+            TAG_INT8 => (TAG_INT32, *(old as *const i8).add(i) as i64 as u64),
+            TAG_UINT16 => (TAG_INT32, *(old as *const u16).add(i) as u64),
+            TAG_INT16 => (TAG_INT32, *(old as *const i16).add(i) as i64 as u64),
+            _ => (TAG_BOOL, *old.add(i) as u64),
+        };
+        let slot = new_data.add(i);
+        std::ptr::write_bytes(slot as *mut u8, 0, std::mem::size_of::<LinArrayElem>());
+        (*slot).tag = tag;
+        (*slot).payload = payload;
+    }
+    let (esize, ealign) = flat_elem_size_align(et);
+    dealloc((*arr).data as *mut u8, Layout::from_size_align_unchecked(esize * (*arr).cap as usize, ealign));
+    (*arr).data = new_data;
+    (*arr).cap = cap;
+    (*arr).elem_tag = 0xFF;
+}
+
 /// Like `lin_array_set`, but CONSUMES the caller's owned box `tagged` (a fresh +1 `TaggedVal*`).
 /// Only a tagged (0xFF) in-range slot MOVES the box's 16 bytes (and so its inner reference) in; the
 /// source shell is then freed. Every other destination (flat scalar buffer, sealed 0xFE/0xFD array,
@@ -1060,6 +1118,7 @@ pub unsafe extern "C-unwind" fn lin_array_get(arr: *const LinArray, idx: i64) ->
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
+    widen_flat_for_set(arr, idx, tagged as *const crate::tagged::TaggedVal);
     let moved = if arr.is_null() {
         false
     } else {
@@ -1084,6 +1143,7 @@ pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *co
     let len = (*arr).len as i64;
     let actual = if idx < 0 { len + idx } else { idx };
     if actual < 0 || actual >= len { return; }
+    widen_flat_for_set(arr, idx, tagged);
     let elem_tag = (*arr).elem_tag;
     if elem_tag == 0xFF {
         let slot = (*arr).data.add(actual as usize);

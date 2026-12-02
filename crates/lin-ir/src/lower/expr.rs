@@ -146,6 +146,82 @@ fn vivifiable_level_map_ty(parent_ty: &Type) -> Option<Type> {
     }
 }
 
+/// `m[k][i] = v` where `m[k]` is a nullable READ of a stored array or map (`{ String: T[] }` map read, or
+/// any `T[] | Null` value) and the checker typed the write target as the non-null `T[]` (#149).
+/// The object temp is a boxed `T[] | Null`; the write must go into the STORED array, not a copy, and
+/// an absent key must be a no-op (an out-of-range set on an empty array is one). So: take an
+/// independent +1 on the stored array (CloneBox, unbox the clone, free its shell — the unboxed
+/// pointer is the SAME array the container holds) when present, or a fresh empty array when null,
+/// and phi the two owned arrays. Returns `None` when the object is not a nullable box of a plain array.
+fn lower_nullable_array_container(
+    object: &TypedExpr,
+    obj_ty: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    if !matches!(obj_ty, Type::Array(_) | Type::Map { .. }) {
+        return None;
+    }
+    let oty = object.ty();
+    let Type::Union(vs) = &oty else { return None };
+    if !vs.iter().any(|v| matches!(v, Type::Null)) {
+        return None;
+    }
+    let cur = lower_expr(object, builder, ctx);
+    let null_c = builder.const_temp(Const::Null);
+    let is_null = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary {
+        dst: is_null,
+        op: BinOp::Eq,
+        lhs: cur,
+        rhs: null_c,
+        operand_ty: oty.clone(),
+        ty: Type::Bool,
+    });
+    let create_block = builder.alloc_block("nset_create");
+    let have_block = builder.alloc_block("nset_have");
+    let merge_block = builder.alloc_block("nset_merge");
+    builder.terminate(Terminator::CondJump { cond: is_null, then_block: create_block, else_block: have_block });
+    let result_dst = builder.alloc_temp(obj_ty.clone());
+    let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
+
+    builder.switch_to(create_block);
+    builder.push_scope();
+    let empty_expr = if matches!(obj_ty, Type::Array(_)) {
+        TypedExpr::MakeArray { elements: Vec::new(), spreads: Vec::new(), ty: obj_ty.clone(), span: object.span() }
+    } else {
+        TypedExpr::MakeObject {
+            fields: Vec::new(),
+            spreads: Vec::new(),
+            computed_fields: Vec::new(),
+            order: Vec::new(),
+            ty: obj_ty.clone(),
+            span: object.span(),
+        }
+    };
+    let empty = lower_expr(&empty_expr, builder, ctx);
+    builder.pop_scope_releasing_keep(&[empty]);
+    incomings.push((empty, builder.current_block));
+    builder.terminate(Terminator::Jump(merge_block));
+
+    builder.switch_to(have_block);
+    builder.push_scope();
+    let cloned = builder.alloc_temp(oty.clone());
+    builder.emit(Instruction::CloneBox { dst: cloned, src: cur, ty: oty.clone() });
+    let arr = builder.alloc_temp(obj_ty.clone());
+    builder.emit(Instruction::Coerce { dst: arr, src: cloned, from_ty: oty.clone(), to_ty: obj_ty.clone() });
+    builder.emit(Instruction::FreeBoxShell { val: cloned });
+    builder.register_owned(arr, obj_ty.clone());
+    builder.pop_scope_releasing_keep(&[arr]);
+    incomings.push((arr, builder.current_block));
+    builder.terminate(Terminator::Jump(merge_block));
+
+    builder.switch_to(merge_block);
+    builder.emit(Instruction::Phi { dst: result_dst, ty: obj_ty.clone(), incomings });
+    builder.register_owned(result_dst, obj_ty.clone());
+    Some(result_dst)
+}
+
 /// Lower an intermediate index-assignment level as GET-OR-CREATE so a nested write
 /// `m[k1][k2]…[kn] = v` succeeds even when intermediate map levels are absent (auto-vivification).
 ///
@@ -2075,7 +2151,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             obj_ty = real_ty;
                             t
                         }
-                        None => lower_expr(object, builder, ctx),
+                        None => match lower_nullable_array_container(object, &obj_ty, builder, ctx) {
+                            Some(t) => t,
+                            None => lower_expr(object, builder, ctx),
+                        },
                     };
                     let key_temp = lower_expr(key, builder, ctx);
                     let val_temp = lower_expr(value, builder, ctx);

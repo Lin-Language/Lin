@@ -31765,3 +31765,177 @@ print(length(m["k"]))
 "#);
     assert_eq!(output, vec!["1", "1000000", "1"]);
 }
+
+// ── #149: nested index writes through a map read write through to the stored container ──
+
+#[test]
+fn test_nested_array_write_through_map_read_exact() {
+    // `m[k][i] = v` over `{ K: T[] }` wrote into the boxed clone the map read produced, so the stored
+    // array never changed (and a flat `Int32[]` crashed). It must update the stored array; an absent
+    // key stays a silent no-op (arrays are not vivified, spec §7.1).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type R = { "a": Int32, "s": String }
+val m: { String: Int32[] } = { "k": [1, 2] }
+m["k"][0] = 9
+m["missing"][0] = 5
+print(m)
+val ms: { String: String[] } = { "k": ["a", "b"] }
+ms["k"][1] = "z"
+ms["nope"][1] = "z"
+print(ms)
+val mi: { Int32: String[] } = { 1: ["x", "y"] }
+mi[1][1] = "q"
+mi[2][0] = "q"
+print(mi)
+val mn: { String: Int32[][] } = { "k": [[1, 2], [3]] }
+mn["k"][0][1] = 8
+print(mn)
+val mr: { String: R[] } = { "k": [{ "a": 1, "s": "x" }, { "a": 2, "s": "y" }] }
+mr["k"][1] = { "a": 7, "s": "zz" }
+mr["k"][0] = { "a": 5, "s": "q" }
+print(mr)
+"#);
+    assert_eq!(output, vec![
+        r#"{"k": [9, 2]}"#,
+        r#"{"k": ["a", "z"]}"#,
+        r#"{"1": ["x", "q"]}"#,
+        r#"{"k": [[1, 8], [3]]}"#,
+        r#"{"k": [{"a": 5, "s": "q"}, {"a": 7, "s": "zz"}]}"#,
+    ]);
+}
+
+#[test]
+fn test_nested_write_maps_arrays_of_maps_exact() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+val nn: { String: { String: Int32 } } = { "k": { "a": 1 } }
+nn["k"]["a"] = 5
+nn["k"]["b"] = 6
+print(nn)
+val am: { String: Int32 }[] = [{ "a": 1 }]
+am[0]["a"] = 8
+am[0]["c"] = 3
+print(am)
+val mm: { String: { String: Int32 }[] } = { "k": [{ "a": 1 }] }
+mm["k"][0]["a"] = 4
+mm["k"][0]["b"] = 5
+print(mm)
+val ma: { String: Int32[] }[] = [{ "k": [1, 2] }]
+ma[0]["k"][1] = 6
+print(ma)
+val deep: { String: { String: String[] } } = { "o": { "i": ["p"] } }
+deep["o"]["i"][0] = "w"
+print(deep)
+val mp: { String: Int32[] } = { "k": [1] }
+mp["k"] = mp["k"] ?? []
+mp["k"].push(5)
+print(mp)
+"#);
+    assert_eq!(output, vec![
+        r#"{"k": {"a": 5, "b": 6}}"#,
+        r#"[{"a": 8, "c": 3}]"#,
+        r#"{"k": [{"a": 4, "b": 5}]}"#,
+        r#"[{"k": [1, 6]}]"#,
+        r#"{"o": {"i": ["w"]}}"#,
+        r#"{"k": [1, 5]}"#,
+    ]);
+}
+
+#[test]
+fn test_nested_array_write_through_map_read_no_leak() {
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+var n = 0
+val big: { String: String[] } = { "k": ["a", "b"] }
+range(0, 1000000).for(i =>
+  big["k"][0] = "a fairly long payload string for the record"
+  big["nope"][0] = "x"
+  n = n + 1
+)
+print(n)
+print(big)
+"#);
+    assert_eq!(output, vec![
+        "1000000".to_string(),
+        r#"{"k": ["a fairly long payload string for the record", "b"]}"#.to_string(),
+    ]);
+}
+
+// ── #146: AnyVal containers ──
+
+#[test]
+fn test_anyval_flat_array_widens_on_nonmatching_set_exact() {
+    // `var j: AnyVal = [1, 2]` builds a flat Int32 array; setting a non-number (or a float) must widen
+    // it to a tagged array instead of silently storing 0 / truncating.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type R = { "a": Int32, "s": String }
+var j: AnyVal = [1, 2]
+j[0] = "s"
+print(j)
+var j2: AnyVal = [1, 2]
+j2[1] = { "a": 1 }
+print(j2)
+val r: R = { "a": 3, "s": "rr" }
+var j3: AnyVal = [1.5, 2.5]
+j3[0] = r
+j3[1] = null
+print(j3)
+var j4: AnyVal = [1, 2]
+j4[5] = "oob"
+j4[0] = 7
+j4[1] = 2.5
+print(j4)
+"#);
+    assert_eq!(output, vec![
+        r#"["s", 2]"#,
+        r#"[1, {"a": 1}]"#,
+        r#"[{"a": 3, "s": "rr"}, null]"#,
+        r#"[7, 2.5]"#,
+    ]);
+}
+
+#[test]
+fn test_anyval_int_key_union_value_set_balanced_no_leak() {
+    // A concrete or runtime-typed int key with a UNION value on an AnyVal container: the runtime
+    // decides move vs copy+release (`lin_array_set_owned`), so the IR's retain stays balanced for
+    // tagged, flat, and out-of-range destinations.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type R = { "a": Int32, "s": String }
+val un: Int32 | String = "u"
+var j5: AnyVal = [1, 2]
+j5[0] = un
+j5[1] = un
+print(j5)
+val k: AnyVal = 1
+var j6: AnyVal = ["a", "b"]
+j6[k] = un
+print(j6)
+val mk = (b: Boolean): String | Int32 => if b then "a fairly long payload string for the record" else 5
+val r: R = { "a": 3, "s": "rr" }
+var n = 0
+var j7: AnyVal = [1, 2]
+var j8: AnyVal = ["x", "y"]
+val flat: AnyVal = [1, 2]
+range(0, 1000000).for(i =>
+  j7[0] = mk(true)
+  j7[1] = mk(false)
+  j8[0] = mk(true)
+  j8[2] = mk(true)
+  j8[k] = mk(true)
+  flat[0] = r
+  flat[0] = 5
+  n = n + 1
+)
+print(n)
+print(j7)
+print(j8)
+"#);
+    assert_eq!(output, vec![
+        r#"["u", "u"]"#.to_string(),
+        r#"["a", "u"]"#.to_string(),
+        "1000000".to_string(),
+        r#"["a fairly long payload string for the record", 5]"#.to_string(),
+        r#"["a fairly long payload string for the record", "a fairly long payload string for the record"]"#.to_string(),
+    ]);
+}
