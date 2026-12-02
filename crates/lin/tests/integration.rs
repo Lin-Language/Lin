@@ -26158,7 +26158,7 @@ print(n)
 val u: { String: Float64 } | Null = if c then { "a": -3 } else null
 print(u)
 "#);
-    assert_eq!(output, vec!["-0.75", r#"{"b": -2.5}"#, r#"{"a": -3}"#]);
+    assert_eq!(output, vec!["-0.75", r#"{"b": -2.5}"#, r#"{"a": -3.0}"#]);
 }
 
 #[test]
@@ -29227,6 +29227,62 @@ print(st({ "k": { "name": "al", "n": 4 } }))
         vec![
             r#"{"name": "bob", "n": 3}"#,
             r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
+        ]
+    );
+}
+
+#[test]
+fn test_float_display_consistent() {
+    // Issue #111: Float32 shows its shortest f32 round-trip decimal; whole floats keep `.0`
+    // everywhere (scalar, interpolation, objects, maps, arrays, JSON).
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+type P = { "x": Float32, "y": Float64 }
+val a: Float32 = 0.1
+val b: Float64 = 1.0
+val c: Float32 = 2.0
+val big: Float32 = 16777216.0
+print(a)
+print(toString(a))
+print("i ${a} ${b} ${c}")
+print(c)
+print(big)
+print(0.1)
+print({ "a": 1.0, "b": a, "c": 0.1 })
+print(toString({ "a": 1.0 }))
+print({ "o": { "a": 1.0 } })
+print([1.0, 2.5])
+val fa: Float32[] = [0.1, 2.0]
+print(fa)
+val m: { String: Float64 } = { "k": 3.0 }
+print(m)
+val mf: { String: Float32 } = { "k": 0.1 }
+print(mf)
+val p: P = { "x": 0.1, "y": 2.0 }
+print(p)
+print(toJson({ "a": 1.0, "b": a }))
+print(toJson(fa))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "0.1",
+            "0.1",
+            "i 0.1 1.0 2.0",
+            "2.0",
+            "16777216.0",
+            "0.1",
+            r#"{"a": 1.0, "b": 0.1, "c": 0.1}"#,
+            r#"{"a": 1.0}"#,
+            r#"{"o": {"a": 1.0}}"#,
+            "[1.0, 2.5]",
+            "[0.1, 2.0]",
+            r#"{"k": 3.0}"#,
+            r#"{"k": 0.1}"#,
+            r#"{"x": 0.1, "y": 2.0}"#,
+            r#"{"a":1.0,"b":0.1}"#,
+            "[0.1,2.0]",
         ]
     );
 }

@@ -148,6 +148,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub int_to_string: FunctionValue<'ctx>,
     pub uint_to_string: FunctionValue<'ctx>,
     pub float_to_string: FunctionValue<'ctx>,
+    pub f32_to_f64_shortest: FunctionValue<'ctx>,
     pub bool_to_string: FunctionValue<'ctx>,
     pub null_to_string: FunctionValue<'ctx>,
     pub alloc: FunctionValue<'ctx>,
@@ -361,6 +362,11 @@ impl<'ctx> RuntimeFns<'ctx> {
             string_ptr_type.fn_type(&[i64_type.into()], false),
             None,
         ));
+        let f32_to_f64_shortest = decl("lin_f32_to_f64_shortest", MemClass::Pure, module.add_function(
+            "lin_f32_to_f64_shortest",
+            context.f64_type().fn_type(&[context.f32_type().into()], false),
+            None,
+        ));
         let float_to_string = decl("lin_float_to_string", MemClass::AllocatorNoRead, module.add_function(
             "lin_float_to_string",
             string_ptr_type.fn_type(&[context.f64_type().into()], false),
@@ -523,6 +529,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             int_to_string,
             uint_to_string,
             float_to_string,
+            f32_to_f64_shortest,
             bool_to_string,
             null_to_string,
             alloc,

@@ -3296,7 +3296,7 @@ Heap values (strings, arrays, objects, closures) use deterministic reference cou
 Every primitive supports `toString`:
 
 - Integers: decimal, no leading zeros, with `-` for negatives.
-- Floats: shortest round-trip decimal representation; integer-valued floats render with a trailing `.0` (e.g. `42.0`).
+- Floats: shortest round-trip decimal representation *at the value's own precision*; integer-valued floats (magnitude < 1e15) render with a trailing `.0` (e.g. `42.0`). A `Float32` displays its shortest `Float32` round-trip decimal (`0.1` prints as `0.1`, never the `Float64` widening `0.10000000149011612`). These rules are identical for `print`, `toString`, interpolation, and floats nested inside objects, maps, arrays and sealed records; strict JSON output (`toJson`) uses the same float text (`1.0` stays `1.0`; non-finite floats become `null`).
 - `Boolean`: `"true"` / `"false"`.
 - `Null`: `"null"`.
 - `String`: returns itself.

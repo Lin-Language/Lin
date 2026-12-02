@@ -785,7 +785,7 @@ pub(crate) unsafe fn box_field_value(
             alloc_tagged(TAG_FLOAT64, v.to_bits())
         }
         NKIND_FLOAT32 => {
-            let v = *(slot as *const f32) as f64;
+            let v = crate::string::f32_display_f64(*(slot as *const f32));
             alloc_tagged(TAG_FLOAT64, v.to_bits())
         }
         NKIND_BOOL => {
@@ -888,7 +888,7 @@ pub unsafe extern "C" fn lin_record_read_i64(
             NKIND_INT16  => *(slot as *const i16) as i64,
             NKIND_INT8   => *(slot as *const i8) as i64,
             NKIND_FLOAT64 => (*(slot as *const f64)).to_bits() as i64,
-            NKIND_FLOAT32 => ((*(slot as *const f32)) as f64).to_bits() as i64,
+            NKIND_FLOAT32 => crate::string::f32_display_f64(*(slot as *const f32)).to_bits() as i64,
             NKIND_BOOL   => *(slot as *const u8) as i64,
             _ => 0,
         };

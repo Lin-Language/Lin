@@ -40,6 +40,14 @@ impl<'ctx> Codegen<'ctx> {
         self.box_value(basic, arg_ty)
     }
 
+    /// Widen a Float32 to the f64 used for boxed/stringified float payloads. Uses the f32's
+    /// shortest round-trip decimal (so `0.1f32` displays as `0.1`, not `0.10000000149011612`);
+    /// narrowing the result back to f32 yields the identical value.
+    pub(crate) fn f32_to_boxed_f64(&mut self, fv: inkwell::values::FloatValue<'ctx>) -> inkwell::values::FloatValue<'ctx> {
+        self.builder.call(self.rt.f32_to_f64_shortest, &[fv.into()], "f32shortest")
+            .try_as_basic_value().unwrap_basic().into_float_value()
+    }
+
     /// Box a value into a tagged union pointer (TaggedVal*).
     /// For concrete types, allocates and fills a TaggedVal with the appropriate tag.
     /// For TypeVar, dispatches on the actual LLVM type (int/float/pointer) to pick the right box call.
@@ -82,7 +90,7 @@ impl<'ctx> Codegen<'ctx> {
                     .try_as_basic_value().unwrap_basic()
             }
             Type::Float32 => {
-                let f64v = self.builder.float_ext(val.into_float_value(), self.context.f64_type(), "f32tof64");
+                let f64v = self.f32_to_boxed_f64(val.into_float_value());
                 self.builder.call(self.rt.box_float64, &[f64v.into()], "boxf64")
                     .try_as_basic_value().unwrap_basic()
             }
@@ -248,8 +256,7 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 } else if val.is_float_value() {
                     let fv = val.into_float_value();
-                    let f64_ty = self.context.f64_type();
-                    let f64v = self.builder.float_ext(fv, f64_ty, "tvf64");
+                    let f64v = if fv.get_type() == self.context.f32_type() { self.f32_to_boxed_f64(fv) } else { fv };
                     self.builder.call(self.rt.box_float64, &[f64v.into()], "tvboxf64")
                         .try_as_basic_value().unwrap_basic()
                 } else {
@@ -395,7 +402,7 @@ impl<'ctx> Codegen<'ctx> {
                 let fv = if val.is_float_value() { val.into_float_value() }
                     else { self.context.f32_type().const_float(0.0) };
                 // Extend to f64 then bitcast bits to i64
-                let fv64 = self.builder.float_ext(fv, self.context.f64_type(), "f32ext");
+                let fv64 = self.f32_to_boxed_f64(fv);
                 self.builder.bit_cast(fv64, i64_ty, "fbits").into_int_value()
             }
             Type::Float64 => {

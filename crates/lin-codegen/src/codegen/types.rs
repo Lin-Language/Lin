@@ -205,7 +205,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             Type::Float32 => {
                 let f32v = scalar.into_float_value();
-                let f64v = self.builder.float_ext(f32v, self.context.f64_type(), "fu_f32ext");
+                let f64v = self.f32_to_boxed_f64(f32v);
                 self.builder.bit_cast(f64v, i64_ty, "fu_f64bits").into_int_value()
             }
             Type::Float64 => {

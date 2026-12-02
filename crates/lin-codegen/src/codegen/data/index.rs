@@ -1064,7 +1064,7 @@ impl<'ctx> Codegen<'ctx> {
                 // Floats are stored as f64 bit-cast to u64 in the slot payload.
                 let fv = if val.is_float_value() { val.into_float_value() } else { return val; };
                 let f64v = if ty == &lin_check::types::Type::Float32 {
-                    self.builder.float_ext(fv, self.context.f64_type(), "gs_pay_f64")
+                    self.f32_to_boxed_f64(fv)
                 } else { fv };
                 self.builder.bit_cast(f64v, i64_ty, "gs_pay_f64bits").into()
             }

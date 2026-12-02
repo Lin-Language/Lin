@@ -865,11 +865,15 @@ val toString: (value: AnyVal) -> String
 
 Converts any value to its string representation. Strings are returned as-is. Numbers, booleans, `null`, arrays, and objects are formatted as JSON.
 
+Floats use the shortest decimal that round-trips at their own precision, and whole-valued floats keep a trailing `.0` — everywhere (`print`, `toString`, interpolation, and nested in objects, maps and arrays). A `Float32` shows `0.1` (not the `Float64` widening `0.10000000149011612`).
+
 ```txt
 toString(42)           // "42"
 toString(true)         // "true"
 toString([1, 2])       // "[1, 2]"
 toString("hello")      // "hello"
+toString(1.0)          // "1.0"
+toString({ "a": 1.0 }) // "{\"a\": 1.0}"
 ```
 
 ---
@@ -2838,7 +2842,7 @@ Recursively serializes any Lin value to a strict, valid JSON string:
 
 - strings are escaped and quoted (same escaping as `toJsonString`);
 - object **keys** are escaped and quoted too;
-- ints/floats become numeric literals; non-finite floats (`NaN`, `±Infinity`) become `null`,
+- ints/floats become numeric literals; floats use the same text as `toString` (whole floats keep their `.0`, so `1.0` is emitted as `1.0`, which is a valid JSON number; a `Float32` is its shortest f32 round-trip decimal); non-finite floats (`NaN`, `±Infinity`) become `null`,
   matching JavaScript's `JSON.stringify`;
 - `true`/`false`/`null` become their JSON literals;
 - arrays and objects recurse arbitrarily deep.

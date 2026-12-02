@@ -742,7 +742,18 @@ pub(crate) fn lower_match(
     // arm is a scalar literal / catch-all over a scalar scrutinee, in which case dispatch is a
     // native integer compare and the box is pure overhead (see `scrutinee_needs_boxing`).
     let scrut_temp = if scrutinee_needs_boxing(&scrut_ty, arms) {
-        box_to_json(raw_scrut, &scrut_ty, builder)
+        // A Float32 scrutinee is widened EXACTLY (fpext) before boxing, so literal arms compare
+        // against its true value (Float32 0.1 != Float64 0.1). Plain `box_value` of a Float32
+        // uses the shortest-decimal widening, which is display-oriented (issue #111).
+        if matches!(scrut_ty, Type::Float32) {
+            let wide = builder.alloc_temp(Type::Float64);
+            builder.emit(Instruction::Coerce {
+                dst: wide, src: raw_scrut, from_ty: Type::Float32, to_ty: Type::Float64,
+            });
+            box_to_json(wide, &Type::Float64, builder)
+        } else {
+            box_to_json(raw_scrut, &scrut_ty, builder)
+        }
     } else {
         raw_scrut
     };
