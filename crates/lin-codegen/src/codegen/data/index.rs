@@ -1080,6 +1080,30 @@ impl<'ctx> Codegen<'ctx> {
     /// `lin_map_set`/`lin_array_set` intrinsics; the matching IR-level ownership transfer
     /// is emitted in `IndexSet` lowering (`lin-ir`).
     pub(crate) fn compile_ir_index_set(&mut self, obj: BasicValueEnum<'ctx>, key: BasicValueEnum<'ctx>, value: BasicValueEnum<'ctx>, obj_ty: &Type, key_ty: &Type, val_ty: &Type, val_repr: &lin_ir::repr::Repr, nonneg: bool, proven_inbounds: bool) {
+        // (#130) A RAW nullable sealed record (`{…} | Null`, repr Packed(NullableRecord)) stored into a
+        // boxed container slot (`AnyVal[]`, `{ K: AnyVal }`, open object). The set paths below treat a
+        // union-typed value as an already-boxed `TaggedVal*`, so the bare struct pointer would be
+        // stored with its refcount word as the tag. Box it first (null -> TAG_NULL, else TAG_RECORD
+        // retaining the struct) and re-dispatch as a boxed value. Ownership: the IR's container-insert
+        // `Retain`/`Transfer` for this (concrete-rc) type put an extra +1 on the struct; consume it with
+        // a release (the box now carries the slot's struct reference). A static array MOVES the box into
+        // its slot (`lin_array_set` raw copy); map/object sets retain it, so release our box after.
+        if val_repr.nullable_record_fields().is_some()
+            && value.is_pointer_value()
+            && Self::nullable_sealed_record_type(val_ty).is_some()
+            && matches!(obj_ty, Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::Object { sealed: false, .. } | Type::Union(_) | Type::TypeVar(_))
+        {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let boxed = self.box_nullable_record(value.into_pointer_value(), llvm_fn);
+            let moved = matches!(obj_ty, Type::Array(_) | Type::FixedArray(_));
+            // Keep the original (IR-retained) struct pointer alive until after the set.
+            self.compile_ir_index_set(obj, key, boxed, obj_ty, key_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque(), nonneg, proven_inbounds);
+            if !moved {
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            }
+            self.emit_release_repr(value, val_ty, val_repr);
+            return;
+        }
         // Resolve an object key to a raw `LinString*`. A string key that is a callback param
         // arrives boxed (a `TaggedVal*`); unbox it, or `lin_map_set` reads the box as a
         // LinString and corrupts the key.

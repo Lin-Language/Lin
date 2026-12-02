@@ -2473,6 +2473,20 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                         continue;
                                     }
+                                    // (#130) A RAW nullable sealed record (`{…} | Null`, repr
+                                    // Packed(NullableRecord)) is a bare struct pointer, NOT a TaggedVal*
+                                    // — the union-typed pass-through below would store the struct's
+                                    // refcount word as a tag. Box it (fresh +1; map_set retains, so
+                                    // release ours).
+                                    if func.repr_of(*val_temp).nullable_record_fields().is_some()
+                                        && val.is_pointer_value()
+                                        && Self::nullable_sealed_record_type(&val_ty).is_some()
+                                    {
+                                        let boxed = self.box_value_repr(val, &val_ty, true);
+                                        self.builder.call(self.rt.map_set, &[obj_ptr.into(), key_str.into(), boxed.into()], "");
+                                        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                                        continue;
+                                    }
                                     // All other fields: build a stack TaggedVal and call lin_map_set.
                                     // A union/Json-typed value is already a boxed TaggedVal* — pass
                                     // it directly. A concrete value is wrapped in a stack TaggedVal.

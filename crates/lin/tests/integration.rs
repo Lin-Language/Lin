@@ -29454,3 +29454,236 @@ match jp
         ]
     );
 }
+
+// ── #130: inline nullable sealed record `{ … } | Null` boxed at every dynamic boundary ──
+
+#[test]
+fn test_box_inline_nullable_record_through_dynamic_callers() {
+    // #130: an inline `{ "z": Int32 } | Null` (null and non-null) through array elements, AnyVal bindings, toString/print/==, closures.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val mk = (b: Boolean): { "z": Int32 } | Null => if b then { "z": 5 } else null
+val f = (x: AnyVal): String => toString(x)
+val n = (x: { "z": Int32 } | Null): Int32 =>
+  val a: AnyVal = x
+  print(a)
+  1
+val r1 = mk(true)
+val r0 = mk(false)
+print([r1, "s"])
+print([r0, "s"])
+val a1: AnyVal = r1
+val a0: AnyVal = r0
+print(a1)
+print(a0)
+print(f(r1))
+print(f(r0))
+print(toString(r1))
+print(toString(r0))
+print(r1 == a1)
+print(r0 == a0)
+print(r1 == a0)
+n(r1)
+n(r0)
+val o: AnyVal = { "k": r1, "j": r0 }
+print(o)
+val cl = (q: { "z": Int32 } | Null) => (() => toString(q))
+print(cl(r1)())
+print(cl(r0)())
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[{"z": 5}, "s"]"#,
+            r#"[null, "s"]"#,
+            r#"{"z": 5}"#,
+            r#"null"#,
+            r#"{"z": 5}"#,
+            r#"null"#,
+            r#"{"z": 5}"#,
+            r#"null"#,
+            r#"true"#,
+            r#"true"#,
+            r#"false"#,
+            r#"{"z": 5}"#,
+            r#"null"#,
+            r#"{"k": {"z": 5}, "j": null}"#,
+            r#"{"z": 5}"#,
+            r#"null"#,
+        ]
+    );
+}
+
+#[test]
+fn test_box_inline_nullable_record_object_field_and_container_set() {
+    // #130: raw nullable-record fields stored into an AnyVal object literal, `AnyVal[]` / AnyVal-object index-set, generics, spreads.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { map, for } from "std/iter"
+import { keys } from "std/object"
+type O = { "i": { "z": Int32 } | Null }
+val mkO = (b: Boolean): O => if b then { "i": { "z": 7 } } else { "i": null }
+val o1 = mkO(true)
+val o0 = mkO(false)
+val apply = (f: (AnyVal) => String, x: AnyVal): String => f(x)
+print(apply((x) => toString(x), o1["i"]))
+print(apply((x) => toString(x), o0["i"]))
+val ha: AnyVal[] = [1, 2]
+ha[0] = o1["i"]
+ha[1] = o0["i"]
+print(ha)
+var jo: AnyVal = { "a": 1 }
+jo["k"] = o1["i"]
+jo["n"] = o0["i"]
+print(jo)
+val id = <T>(x: T): T => x
+print(toString(id(o1["i"])))
+print(toString(id(o0["i"])))
+val ar = [o1["i"], o0["i"]]
+print(toString(ar))
+val sp: AnyVal = { ...{ "a": o1["i"] }, "b": o0["i"] }
+print(sp)
+val tup = [o1["i"], 1]
+print(tup)
+val ff = (a: { "z": Int32 } | Null, b: AnyVal) => toString(b)
+val part = (y: AnyVal) => ff(o1["i"], y)
+print(part(o1["i"]))
+print(o1["i"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"z": 7}"#,
+            r#"null"#,
+            r#"[{"z": 7}, null]"#,
+            r#"{"a": 1, "k": {"z": 7}, "n": null}"#,
+            r#"{"z": 7}"#,
+            r#"null"#,
+            r#"[{"z": 7}, null]"#,
+            r#"{"a": {"z": 7}, "b": null}"#,
+            r#"[{"z": 7}, 1]"#,
+            r#"{"z": 7}"#,
+            r#"{"z": 7}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_box_inline_nullable_record_field_of_record_into_anyval() {
+    // #130: a nullable-record field read from a sealed record, boxed into an AnyVal object / map / closure.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { map, for, reduce } from "std/iter"
+type O = { "i": { "z": Int32 } | Null }
+val mkO = (b: Boolean): O => if b then { "i": { "z": 7 } } else { "i": null }
+val o1 = mkO(true)
+val o0 = mkO(false)
+print(o1)
+print(o0)
+val f = (x: AnyVal): String => toString(x)
+print(f(o1["i"]))
+print(f(o0["i"]))
+print(toString(o1["i"]))
+print(toString(o0["i"]))
+val jo: AnyVal = { "q": o1["i"], "r": o0["i"] }
+print(jo)
+val arr: O[] = [o1, o0]
+print(arr.map((e) => toString(e["i"])))
+val hs = [o1["i"], "s", o0["i"]]
+print(hs)
+val m: { String: O } = {}
+m["k"] = o1
+m["n"] = o0
+print(m)
+print(m["k"])
+print(m["n"]["i"])
+val cap = o1["i"]
+val clo = () => toString(cap)
+print(clo())
+print(o1["i"] == jo["q"])
+print(o0["i"] == jo["r"])
+print(o1["i"] == o0["i"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"i": {"z": 7}}"#,
+            r#"{"i": null}"#,
+            r#"{"z": 7}"#,
+            r#"null"#,
+            r#"{"z": 7}"#,
+            r#"null"#,
+            r#"{"q": {"z": 7}, "r": null}"#,
+            r#"["{"z": 7}", "null"]"#,
+            r#"[{"z": 7}, "s", null]"#,
+            r#"{"k": {"i": {"z": 7}}, "n": {"i": null}}"#,
+            r#"{"i": {"z": 7}}"#,
+            r#"null"#,
+            r#"{"z": 7}"#,
+            r#"true"#,
+            r#"true"#,
+            r#"false"#,
+        ]
+    );
+}
+
+#[test]
+fn test_materialize_nullable_nested_record_copy_semantics() {
+    // #130: storing a record into `{ String: O }` copies the nested `T | Null` record (as it does a non-null nested one): mutating the source afterwards must not change the stored value.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+type O = { "i": Z | Null }
+type P = { "i": Z }
+val inner: Z = { "z": 1 }
+val a: O = { "i": inner }
+val n: O = { "i": null }
+val p: P = { "i": inner }
+val m: { String: O } = {}
+m["a"] = a
+m["n"] = n
+val mp: { String: P } = {}
+mp["p"] = p
+inner["z"] = 99
+print(m["a"])
+print(m["n"])
+print(a)
+print(mp["p"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"i": {"z": 1}}"#,
+            r#"{"i": null}"#,
+            r#"{"i": {"z": 99}}"#,
+            r#"{"i": {"z": 1}}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_non_recursive_nullable_field_record_in_string_map() {
+    // #130: a non-recursive `{ "i": { "z": Int32 } | Null }` stored into `{ String: O }` and read back.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type O = { "i": { "z": Int32 } | Null }
+val a: O = { "i": { "z": 3 } }
+val n: O = { "i": null }
+val m: { String: O } = {}
+m["a"] = a
+m["n"] = n
+print(m["a"])
+print(m["n"])
+print(m["a"]["i"])
+print(m["n"]["i"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"i": {"z": 3}}"#,
+            r#"{"i": null}"#,
+            r#"{"z": 3}"#,
+            "null",
+        ]
+    );
+}

@@ -1076,7 +1076,13 @@ pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *co
             TAG_FUNCTION => crate::memory::lin_closure_release(old.payload as *mut u8),
             _ => {}
         }
-        std::ptr::copy_nonoverlapping(tagged as *const u8, slot as *mut u8, std::mem::size_of::<TaggedVal>());
+        // A null `TaggedVal*` is the boxed `Null` (`lin_box_null`): store a TAG_NULL slot (all-zero
+        // 16 bytes), never copy from the null pointer.
+        if tagged.is_null() {
+            std::ptr::write_bytes(slot as *mut u8, 0, std::mem::size_of::<TaggedVal>());
+        } else {
+            std::ptr::copy_nonoverlapping(tagged as *const u8, slot as *mut u8, std::mem::size_of::<TaggedVal>());
+        }
     } else if elem_tag == SEALED_ARRAY_TAG {
         // SEALED (0xFE) destination: `arr[i] = record` through the tagged set path (the static
         // type lost the `sealed` bit — see `lin_array_push`). Previously fell into the flat

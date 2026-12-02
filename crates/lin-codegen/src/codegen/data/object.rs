@@ -693,14 +693,37 @@ impl<'ctx> Codegen<'ctx> {
             // box_value(heap) wraps the BORROWED pointer (no retain); box_value(scalar) wraps the
             // scalar (cached/heap box). For a nested sealed field, box_value materializes it to its
             // own boxed LinMap (a fresh +1), which map_set then retains — handled below.
-            // A `T | Null` field (T a sealed record, e.g. the `B | Null` of a mutually recursive
-            // pair, #125) read out of the struct is a raw nullable struct pointer: box it as
-            // TAG_RECORD / TAG_NULL (a fresh +1). The generic `box_value` Union arm would return the
-            // raw pointer verbatim.
+            // (#125/#130) The field read out of the struct is a RAW nullable struct pointer: box it
+            // as TAG_RECORD / TAG_NULL (a fresh +1) via the repr-aware path.
+            // COPY semantics (consistent with a non-null nested record, which `box_value`
+            // materializes to a fresh map): a non-null nested record is materialized to its own
+            // `LinMap` rather than shared by reference, so mutating the source afterwards cannot
+            // change the materialized value. Null -> TAG_NULL.
             let raw_nullable = Self::nullable_sealed_record_type(&fld_ty).is_some() && v.is_pointer_value();
             let boxed = if raw_nullable {
+                let nested = Self::nullable_sealed_record_type(&fld_ty).unwrap().clone();
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                self.box_nullable_record(v.into_pointer_value(), llvm_fn)
+                let p = v.into_pointer_value();
+                let i64_ty = self.context.i64_type();
+                let pi = self.builder.ptr_to_int(p, i64_ty, "mat_nr_p2i");
+                let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "mat_nr_isnull");
+                let null_bb = self.context.append_basic_block(llvm_fn, "mat_nr_null");
+                let nn_bb = self.context.append_basic_block(llvm_fn, "mat_nr_nn");
+                let merge_bb = self.context.append_basic_block(llvm_fn, "mat_nr_merge");
+                self.builder.conditional_branch(is_null, null_bb, nn_bb);
+                self.builder.position_at_end(null_bb);
+                let null_box = self.builder.call(self.rt.box_null, &[], "mat_nr_boxnull").try_as_basic_value().unwrap_basic();
+                let null_pred = self.builder.get_insert_block().unwrap();
+                self.builder.unconditional_branch(merge_bb);
+                self.builder.position_at_end(nn_bb);
+                let nested_map = self.sealed_materialize_to_map(p.into(), &nested);
+                let copy = self.builder.call(self.rt.box_map, &[nested_map.into()], "mat_nr_mapbox").try_as_basic_value().unwrap_basic();
+                let nn_pred = self.builder.get_insert_block().unwrap();
+                self.builder.unconditional_branch(merge_bb);
+                self.builder.position_at_end(merge_bb);
+                let phi = self.builder.phi(ptr_ty, "mat_nr_phi");
+                phi.add_incoming(&[(&null_box, null_pred), (&copy, nn_pred)]);
+                phi.as_basic_value()
             } else {
                 self.box_value(v, &fld_ty)
             };

@@ -40,6 +40,21 @@ impl<'ctx> Codegen<'ctx> {
         self.box_value(basic, arg_ty)
     }
 
+    /// Repr-aware `box_value`. A `{ …sealed… } | Null` value has TWO physical forms that share one
+    /// static type: a RAW nullable sealed-struct pointer (repr `Packed(NullableRecord)`: a sealed
+    /// field read, a record literal, a param) or an already-boxed `TaggedVal*` (e.g. a union-index
+    /// result, `Boxed`). The type alone cannot tell them apart, so the caller states the repr: when
+    /// `raw_nullable_record` is true and `val` is a pointer it is boxed (null -> TAG_NULL, else a
+    /// fresh TAG_RECORD +1 over a retained struct, see `box_value_yields_fresh_owned`); otherwise
+    /// this is exactly `box_value` (an already-boxed value passes through unchanged).
+    pub(crate) fn box_value_repr(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type, raw_nullable_record: bool) -> BasicValueEnum<'ctx> {
+        if raw_nullable_record && val.is_pointer_value() && Self::nullable_sealed_record_type(val_ty).is_some() {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            return self.box_nullable_record(val.into_pointer_value(), llvm_fn);
+        }
+        self.box_value(val, val_ty)
+    }
+
     /// Box a value into a tagged union pointer (TaggedVal*).
     /// For concrete types, allocates and fills a TaggedVal with the appropriate tag.
     /// For TypeVar, dispatches on the actual LLVM type (int/float/pointer) to pick the right box call.
