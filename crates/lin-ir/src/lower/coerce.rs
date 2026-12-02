@@ -1438,3 +1438,39 @@ pub(crate) fn retag_fresh_literal_for_anyval(expr: &TypedExpr) -> Option<TypedEx
         _ => None,
     }
 }
+
+/// #154: an object literal coerced to a record type whose field is `AnyVal` (or `AnyVal[]`): retag
+/// each such field's fresh scalar array literal so it is built tagged. Returns `None` when nothing
+/// changes.
+pub(crate) fn retag_object_literal_fields(expr: &TypedExpr, to: &Type) -> Option<TypedExpr> {
+    let (TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span }, Type::Object { fields: tf, .. }) = (expr, to) else {
+        return None;
+    };
+    let mut changed = false;
+    let mut new_ty = ty.clone();
+    let mut new_fields = Vec::with_capacity(fields.len());
+    for (k, v) in fields {
+        let slot_any = tf.get(k).is_some_and(|t| t.is_any_val() || matches!(t, Type::Array(i) if i.is_any_val()));
+        match slot_any.then(|| retag_fresh_literal_for_anyval(v)).flatten() {
+            Some(re) => {
+                changed = true;
+                if let Type::Object { fields: nf, .. } = &mut new_ty {
+                    nf.insert(k.clone(), re.ty());
+                }
+                new_fields.push((k.clone(), re));
+            }
+            None => new_fields.push((k.clone(), v.clone())),
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(TypedExpr::MakeObject {
+        fields: new_fields,
+        spreads: spreads.clone(),
+        computed_fields: computed_fields.clone(),
+        order: order.clone(),
+        ty: new_ty,
+        span: *span,
+    })
+}

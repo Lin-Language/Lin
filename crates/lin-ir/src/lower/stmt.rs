@@ -7,9 +7,30 @@ use super::*;
 pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut LowerCtx) {
     // #154: a fresh scalar array literal bound to an `AnyVal` var/val is built tagged (no typed
     // alias can exist), so dynamic non-number stores work.
+    // CL.4: a local `AnyVal`-returning function literal has its returned literal retagged BEFORE it
+    // is recorded in `local_fn_exprs`, so the inlined copy builds the same tagged array.
+    if let TypedStmt::Val { value: TypedExpr::Function { body, ret_type, .. }, .. } = stmt {
+        if ret_type.is_any_val() || matches!(ret_type, Type::Array(i) if i.is_any_val()) {
+            if let Some(nb) = super::coerce::retag_fresh_literal_for_anyval(body) {
+                let mut s2 = stmt.clone();
+                if let TypedStmt::Val { value: TypedExpr::Function { body: b2, .. }, .. } = &mut s2 {
+                    **b2 = nb;
+                }
+                return lower_stmt_inner(&s2, builder, ctx);
+            }
+        }
+    }
     if let TypedStmt::Val { ty, value, .. } | TypedStmt::Var { ty, value, .. } = stmt {
-        if ty.is_any_val() || matches!(ty, Type::Array(i) if i.is_any_val()) {
-            if let Some(re) = super::coerce::retag_fresh_literal_for_anyval(value) {
+        let any_ty = ty.is_any_val() || matches!(ty, Type::Array(i) if i.is_any_val());
+        let retagged = if any_ty {
+            super::coerce::retag_fresh_literal_for_anyval(value)
+        } else if matches!(ty, Type::Object { .. }) {
+            super::coerce::retag_object_literal_fields(value, ty)
+        } else {
+            None
+        };
+        {
+            if let Some(re) = retagged {
                 let mut s2 = stmt.clone();
                 if let TypedStmt::Val { value: v, .. } | TypedStmt::Var { value: v, .. } = &mut s2 {
                     *v = re;

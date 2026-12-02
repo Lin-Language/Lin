@@ -32254,6 +32254,92 @@ print(mx)
 }
 
 #[test]
+fn test_anyval_array_read_back_as_typed_flat_array() {
+    // #154 review: an AnyVal holding a TAGGED array (a literal bound to AnyVal, or parsed JSON) read
+    // back as `Int32[]` / `Float64[]` must convert to a flat array, not read 16-byte tagged slots at
+    // the flat stride. Covers val bindings, args, returns, var assignment, a same-kind alias (shared
+    // buffer), and parsed JSON.
+    let json_path = workspace_root().join("target/anyval_readback.json");
+    let src = r#"import { print } from "std/io"
+import { writeFile, readJson } from "std/fs"
+val k: AnyVal = [1, 2, 3]
+val xs: Int32[] = k
+print(xs[1] + 1)
+val g = (): AnyVal => [1, 2]
+val ys: Int32[] = g()
+print(ys[0] + ys[1])
+val f = (a: Int32[]): Int32 => a[0]
+print(f(k))
+val back = (v: AnyVal): Int32[] => v
+print(back(k)[2])
+var vv: Int32[] = [9]
+vv = k
+print(vv[0])
+val jf: AnyVal = [1.5, 2.5]
+val fs: Float64[] = jf
+print(fs[1])
+val e: AnyVal = [1, 2]
+val ew: Int64[] = e
+print(ew[0] + 10000000000)
+val flat: Int32[] = [5, 6]
+val fa: AnyVal = flat
+val fb: Int32[] = fa
+fb[0] = 50
+print(flat)
+writeFile("JSONPATH", "[10, 20, 30]")
+val parsed: AnyVal = readJson("JSONPATH")
+val pj: Int32[] = parsed
+print(pj[1] + pj[2])
+"#.replace("JSONPATH", &json_path.display().to_string());
+    let output = run_rc_strict(&src);
+    assert_eq!(output, vec!["3", "3", "1", "3", "1", "2.5", "10000000001", "[50, 6]", "50"]);
+}
+
+#[test]
+fn test_anyval_array_read_back_non_number_element_faults() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val mixed: AnyVal = [1, "a"]
+val bad: Int32[] = mixed
+print(bad)
+"#);
+    assert!(err.contains("cannot convert a String element to a flat Int32 array"), "got: {}", err);
+}
+
+#[test]
+fn test_anyval_literal_retag_reassign_field_index_and_local_fn() {
+    // #154 nits: reassignment, record field typed AnyVal, index store into `AnyVal[]` /
+    // `{ String: AnyVal }`, and a local AnyVal-returning function.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+var j: AnyVal = [1, 2]
+j = [3, 4]
+j[0] = "re"
+print(j)
+val r: { "a": AnyVal } = { "a": [1, 2] }
+r["a"][0] = "fld"
+print(r)
+var arr: AnyVal[] = ["x"]
+arr[0] = [1, 2]
+arr[0][1] = "ix"
+print(arr)
+val m: { String: AnyVal } = { "k": "v" }
+m["k"] = [5, 6]
+m["k"][0] = "mp"
+print(m)
+val loc = (): AnyVal => [9, 10]
+val ru = loc()
+ru[0] = "loc"
+print(ru)
+"#);
+    assert_eq!(output, vec![
+        r#"["re", 4]"#,
+        r#"{"a": ["fld", 2]}"#,
+        r#"[[1, "ix"]]"#,
+        r#"{"k": ["mp", 6]}"#,
+        r#"["loc", 10]"#,
+    ]);
+}
+
+#[test]
 fn test_typed_array_stays_flat_and_alias_store_still_faults() {
     // #154: typed `Int32[]` stays flat; viewing it through AnyVal and storing a non-number faults.
     let err = run_expect_err(r#"import { print } from "std/io"

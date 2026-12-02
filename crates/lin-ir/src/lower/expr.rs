@@ -846,6 +846,20 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::LocalSet { slot, value, ty, .. } => {
+            // #154: re-assigning a fresh scalar array literal to an `AnyVal` var builds it tagged.
+            let retagged_value = if ty.is_any_val() || matches!(ty, Type::Array(i) if i.is_any_val()) {
+                super::coerce::retag_fresh_literal_for_anyval(value)
+            } else {
+                None
+            };
+            let retagged_box;
+            let value: &Box<TypedExpr> = match retagged_value {
+                Some(re) => {
+                    retagged_box = Box::new(re);
+                    &retagged_box
+                }
+                None => value,
+            };
             let val_temp = lower_expr(value, builder, ctx);
             // Heap-cell slot: write through the cell so captured closures see the update.
             if let Some(cell_ty) = builder.cell_slots.get(slot).cloned() {
@@ -1128,7 +1142,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             }
             // #154: a fresh scalar array literal coerced to `AnyVal` is built tagged (no typed alias
             // can exist), so dynamic non-number stores work.
-            let retagged = if to.is_any_val() { super::coerce::retag_fresh_literal_for_anyval(expr) } else { None };
+            let retagged = if to.is_any_val() {
+                super::coerce::retag_fresh_literal_for_anyval(expr)
+            } else if matches!(to, Type::Object { .. }) {
+                super::coerce::retag_object_literal_fields(expr, to)
+            } else {
+                None
+            };
             let (src, from_ty) = match &retagged {
                 Some(re) => (lower_expr(re, builder, ctx), re.ty()),
                 None => (lower_expr(expr, builder, ctx), from.clone()),
@@ -1274,7 +1294,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let (k, v) = &fields[fi];
                         // #154: a fresh scalar array literal stored into a `{ String: AnyVal }` value
                         // slot is built tagged.
-                        let retagged_v = if matches!(ty, Type::Map { value, .. } if value.is_any_val()) {
+                        let retagged_v = if matches!(ty, Type::Map { value, .. } if value.is_any_val())
+                            || matches!(ty, Type::Object { fields: tf, .. } if tf.get(k).is_some_and(|t| t.is_any_val()))
+                        {
                             super::coerce::retag_fresh_literal_for_anyval(v)
                         } else {
                             None
@@ -2108,6 +2130,22 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::IndexSet { object, key, value, obj_ty, .. } => {
+            // #154: storing a fresh scalar array literal into an `AnyVal[]` / `{ String: AnyVal }`
+            // slot builds it tagged.
+            let slot_is_anyval = match obj_ty {
+                Type::Array(i) => i.is_any_val(),
+                Type::Map { value: v, .. } => v.is_any_val(),
+                _ => false,
+            };
+            let retagged_value = if slot_is_anyval { super::coerce::retag_fresh_literal_for_anyval(value) } else { None };
+            let retagged_box;
+            let value: &Box<TypedExpr> = match retagged_value {
+                Some(re) => {
+                    retagged_box = Box::new(re);
+                    &retagged_box
+                }
+                None => value,
+            };
             let key_ty = key.ty();
             let val_ty = value.ty();
             // SEALED-RECORD FIELD WRITE (the write counterpart of the FieldGet fast path above):
