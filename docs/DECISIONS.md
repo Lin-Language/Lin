@@ -1045,6 +1045,17 @@ common cases, and DI/combinators cover the rest:
   would require deferring test bodies (store thunks, run setup/body/teardown in `run`) — deferred as
   a later option if the combinator proves insufficient.
 
+**Amendment (#34): generics.** A replaced generic export is never specialised from the original
+body. The specialiser keeps the binding registered but marks it force-boxed (in the main module and in
+every lowered import, including siblings that call it), so EVERY call goes through the type-erased
+boxed fallback: arguments are boxed, the call targets the canonical symbol (the mock), and the result
+is unboxed by a `Coerce`. This matters because the mock is lowered with the generic (boxed) ABI;
+leaving the call concrete would pass/return scalars in the wrong representation. Previously the
+specialised copy was cloned from the original body and silently bypassed the mock (e.g. `replace keys`
+ignored for a typed-map argument). A mock for a generic export should be written generically (or match
+the export's declared signature); it is not specialised. Non-test builds have no `replace`, the
+force-boxed set is empty, and output is unchanged.
+
 **Consequences.** Mocking is a compile-time, abs-path-keyed, type-checked symbol override scoped to a
 single test program — no runtime cost, no cross-test leakage, works for user modules and stdlib
 wrappers alike. Lifecycle leans on Lin's functional/DI grain rather than new syntax. Implementation
@@ -1955,7 +1966,10 @@ left as is and the usual diagnostics apply. Consequences: a genuinely incompatib
 record, or an `AnyVal`, flowing into a param the callback made a map) is now reported as the
 sibling's mismatch rather than as "add a type annotation" at the `{}`; and a suffixless integer
 literal's `Int32` default still binds `T` before the callback is checked (`f([], 5, (x: Int64) =>
-…)` remains an error — annotate the literal, e.g. `5i64`). Side effect: an `[]` seed whose
+…)` still type-checks: `T` is bound only by the literal's `Int32` default, so the annotated callback
+rebinds `T` to `Int64` and the literal (and an `[]` seed) follow it. The iterator-callback "index
+parameter must be Int32" check is skipped for such a slot — issue #36. A `T` pinned by a non-literal
+argument, e.g. `xs: Int32[]`, is NOT rebound and is still rejected). Side effect: an `[]` seed whose
 accumulator is a flat scalar array (`reduce([], (acc: Int64[], x) => …)`, `map([], (x: Int64) =>
 …)`) previously type-checked with an `Array(Never)` seed whose representation disagreed with the
 flat `Int64[]` the callee uses (wrong element reads / codegen panics); it is now typed `Int64[]`.
@@ -3214,6 +3228,26 @@ The representation problem is the same as ADR-086's, but wider. A statically `V[
 **Consequences**: `{ UInt8: Float64 }.values() : Float64[]`, `.entries() : [UInt8, Float64][]` with native integer keys (re-index and arithmetic work), `{ String: Point }.values() : Point[]` (packed), and `entries().fromEntries()` round-trips. Records/`AnyVal` give `AnyVal[]` / `[String, AnyVal][]` as before (but only through the std/object wrappers — a user generic `{ K: V }` param now rejects a record). The runtime `lin_values_any` / `lin_entries_any` bridges were removed (no remaining callers); `merge`/`pick`/`omit`/`mapValues` are unchanged (still `lin_keys_any` over `{ String: T }`).
 
 **Related**: ADR-086 (`keys`), ADR-085 (expected-result seeding), ADR-074 (overloads), ADR-055 (typed maps), ADR-088 (records are not maps).
+
+## ADR-091: Implicit numeric widening is materialised at every value position; same-width arithmetic keeps its width
+
+**Status**: Accepted.
+
+**Context**: Spec §21 (and summary rule 26) says numeric widening "is applied everywhere (operators, calls, returns, assignments)". The checker accepted those widenings, but several positions never emitted the physical conversion (zext/sext/fpext), producing invalid LLVM or wrong values:
+
+1. **Lambda returns.** `pairs.sort(([a, x], [b, y]) => y - x)` with `x, y: UInt8`: the comparator's declared return is `Int32`, the body is `UInt8`. The checker recorded the lambda's return as the body type (`UInt8`), and the closure-return coercion in `lower_function_expr_with_id` checked int↔float and float-width changes but not **int-width** changes, so codegen boxed an `i8` via `lin_box_int32(i32)` ("Call parameter type does not match function signature").
+2. **Signed narrow ints in tagged payloads.** `tagged_payload_i64` (record fields and other inline `TaggedVal` stores) ZERO-extended `Int8`/`Int16`, while the tag is `TAG_INT32` and the runtime stores that payload sign-extended (`lin_box_int32`). So `{ "b": s }` with `s: Int8 = -100` printed `156`.
+3. **Unsigned array indexes.** Every array get/set path sign-extended the index, so `arr[b]` with `b: UInt8 = 200` indexed `-56` (out of bounds). A boxed index went through `lin_unbox_int32`, which truncated a `UInt32` index of 2^31 or more.
+
+**Decision**:
+
+- `infer_function_with_hints`: when the expected return is a concrete numeric type and the body is a *different* numeric type compatible with it, record the **expected** type as the lambda's return. `lower_function_expr_with_id` adds `int_width_repr_differs` to its return-coercion predicate, so the return emits a `Coerce` (zext for an unsigned source, sext for a signed one, as `compile_ir_coerce` already does).
+- `tagged_payload_i64` sign-extends signed ints and zero-extends unsigned ones, matching `box_value` and `flat_union_scalar_value`.
+- New `Codegen::array_index_to_i64(key, key_ty)` is the array twin of the integer-map `int_map_key_to_i64` (ADR-092): it zero-extends unsigned indexes, sign-extends signed ones, and unboxes a boxed index as `Int64`. It is used by the array get path, the `Array`/`FixedArray`/union `IndexSet` paths and `ArraySetDyn`. The fused `SealedArrayFieldGet`/`BoxedArrayFieldGet` dispatch pre-widens an unsigned index the same way.
+
+**Same-width arithmetic is unchanged (deliberate).** Two operands of the *same* type compute at that type (§21 "Caution"), so `y - x` on `UInt8` with `x = 5, y = 1` is `252`, even when the result then widens into an `Int32` slot. The spec already documents that narrow arithmetic does not auto-widen from its context, so retyping `UInt - UInt` to a signed type is a language change, not a bug fix, and is out of scope here. The recommended idiom is to widen the operands first (`val dy: Int32 = y`). A future lint could flag unsigned subtraction whose result flows into a signed slot.
+
+**Consequences**: a lambda's recorded return type can now be wider than its body type. This only happens when the expected return is a concrete numeric type, never a generic `U` (the generic-return arm still records the body type, so call sites can bind `U`). Function-typed `val`/`var` **annotations are out of scope** here: a literal whose own signature differs from its binding's annotation keeps master's behaviour (several such shapes crash codegen on master and are tracked separately). Regression tests: `test_lambda_return_widens_unsigned_to_expected_int32`, `test_numeric_widening_at_every_value_position`, `test_signed_narrow_int_record_field_keeps_sign`, `test_unsigned_array_index_zero_extends`, `test_map_index_is_nullable_for_every_key_type`.
 
 ## ADR-092: Computed object keys `{ [expr]: v }` take their key type from the key expression; object-literal entries apply in source order
 

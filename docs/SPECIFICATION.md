@@ -549,7 +549,13 @@ key alias from one to the other changes the type. See ADR-055.
 
 - `m[k]` requires `k` to match the map's **key type** (`String` for a `{ String: T }` map, the
   integer family for a `{ Int: T }` map) and yields `T | Null` (a missing key is `Null`, consistent
-  with the §6.1 safe-bracket rule). A key of the wrong kind — a numeric key into a `{ String: T }`
+  with the §6.1 safe-bracket rule). This holds for **every** key type: `String` and all eight
+  integer families, including the compact unsigned-key maps (`{ UInt8: T }` and so on). A missing
+  key reads back as `Null`, never as `0` or a stale value, even when `T` is itself a narrow scalar.
+  The one refinement is flow narrowing. Inside `if m[k] != null then …`, or after a write
+  `m[k] = v` where `m` and `k` are plain identifiers or string literals, a re-read of the *same*
+  `m[k]` is narrowed to `T` until `m` or `k` is reassigned or a call intervenes. A different key
+  expression is not narrowed. A key of the wrong kind — a numeric key into a `{ String: T }`
   map, or a string key into a `{ Int: T }` map — is a compile-time error; the read and write key
   rules are symmetric. For the *defaulted* read, `m[k] ?? default` uses the built-in null-coalescing operator
   `??` (§8.3); for a keyed default the dot-applicable `object.get(m, k, default)` (`std/object`)
@@ -970,7 +976,7 @@ Dot syntax is not used for JSON field access.
 | Array, index OOB or < 0   | `arr[i]`                                | runtime error                   |
 | `Null`                    | `null[i]`                               | `Null`                          |
 
-**`[]` array indexing is positive-only.** A negative index `arr[-1]` is a runtime out-of-bounds error, not a wrap-around. Use `std/array`'s `at(arr, -1)` for safe negative/wraparound access (e.g. `arr.at(-1)` returns the last element, `arr.at(-5, default)` returns the default when out of range).
+**`[]` array indexing is positive-only.** An index may be any integer type, and it is read by its numeric value: an unsigned index is never reinterpreted as negative, so `arr[b]` with `b: UInt8 = 200` reads element 200. A negative index `arr[-1]` is a runtime out-of-bounds error, not a wrap-around. Use `std/array`'s `at(arr, -1)` for safe negative/wraparound access (e.g. `arr.at(-1)` returns the last element, `arr.at(-5, default)` returns the default when out of range).
 
 Because `Null` propagates, you may chain accesses through unknown structures without intermediate checks:
 
@@ -2120,6 +2126,20 @@ Each integer-narrowing name is an **overload pair** distinguished by the argumen
 Both overloads produce identical low bits with the same two's-complement (`as`-cast) truncation; the argument type only records whether the source was unsigned or signed. Truncation never fails — an out-of-range value silently keeps its low bits. `toInt32` follows the same shape with a `Float64` overload in place of the unsigned one: `(Float64) => Int32` truncates a float toward zero, `(Int64) => Int32` truncates a wide signed integer to its low 32 bits. These casts are the byte-extraction primitives used by `std/bytes` (§27.3) and are generally useful wherever explicit width control is needed.
 
 > **Caution.** Reading a narrow integer field *back* into wide arithmetic does **not** auto-widen the expression: a suffixless literal next to a narrow operand adopts that operand's width (per the literal-inference rule below), so `153 * month` with `month: UInt8` computes at `UInt8` width and silently overflows. Either widen the field read first (`val m: Int64 = d["month"]`) or keep hot-path numeric fields at `Int64` and narrow only at the storage boundary.
+
+**Where widening applies.** A narrower numeric value widens implicitly wherever it flows into a slot declared wider: a `val`/`var` annotation, a call argument, an annotated function's return, a lambda's return when the expected function type declares a wider return (e.g. a `sort` comparator's `Int32`), array/tuple/record/map literal elements, and `if`/`match` arms. An unsigned value zero-extends and a signed value sign-extends. The widening applies to the *result* of an expression, not its operands (see the caution above). So same-width unsigned arithmetic **wraps** before it widens:
+
+```lin
+import { sort } from "std/array"
+val pairs: [Int32, UInt8][] = [[1, 5], [2, 9], [3, 1]]
+val wrong = pairs.sort(([a, x], [b, y]) => y - x)   // UInt8 1 - 5 = 252: wrong order
+val right = pairs.sort(([a, x], [b, y]) =>
+  val dy: Int32 = y
+  val dx: Int32 = x
+  dy - dx)
+```
+
+Widen the operands first, as in `right`, whenever the arithmetic can go negative or overflow at the narrow width (ADR-091).
 
 Literal inference: a numeric literal with an explicit type suffix (e.g. `5i64`, `3.14f32`, §2.6) is fixed at that type, overriding context — assigning it where an incompatible type is expected is a type error. A suffixless literal takes the type required by its surrounding context if one exists; otherwise integer literals default to `Int32` and floating-point literals default to `Float64`. An integer literal whose value exceeds `Int32`'s range but has no wider context does **not** truncate: its default widens to the smallest type that preserves the value (`Int64`, or `UInt64` for a decimal above `Int64`'s max). A literal that does not fit its required (context or suffix) type is a compile-time error, never a silent truncation.
 

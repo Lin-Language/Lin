@@ -1,0 +1,38 @@
+import { expect, toBe, test, suite, run } from "std/test"
+import { keys } from "std/object"
+import { length, sum, countInRange, lowerBound } from "std/array"
+
+// ADR-046 + monomorphisation: `replace` of a GENERIC stdlib function must be honoured even when
+// the call is typed (it would otherwise be specialised from the original body). Regression for #34.
+// Scalar element types exercise the boxed-ABI boundary between the call site and the mock.
+replace keys = <K, V>(obj: { K: V }): K[] => []
+
+replace sum = <T>(arr: T[]): T => arr[0]
+
+// `countInRange` is a sibling in the same module that calls the replaced `lowerBound`.
+replace lowerBound = <T>(arr: T[], target: T, compare: (T, T) => Int32): Int32 => 5
+
+val counts: { String: Int32 } = { "a": 1, "b": 2 }
+val ints: Int32[] = [3, 1, 2]
+
+val s = suite("replace generic", [
+  test("replaced keys is used for a typed-map call", () =>
+    [
+      expect(counts.keys().length()).toBe(0)
+    ]
+  ),
+
+  test("replaced scalar generic returns the mock's value", () =>
+    [
+      expect(ints.sum() + 10).toBe(13)
+    ]
+  ),
+
+  test("sibling stdlib function sees the replaced generic", () =>
+    [
+      expect(ints.countInRange(1, 3, (a, b) => a - b)).toBe(0)
+    ]
+  )
+])
+
+run(s)

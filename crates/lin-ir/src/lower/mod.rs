@@ -39,7 +39,7 @@ pub(crate) use func::*;
 /// ordinary modules and for well-formed generic programs.
 pub fn lower_module(module: &TypedModule) -> (LinModule, Vec<lin_common::Diagnostic>) {
     let no_imports: HashMap<String, TypedModule> = HashMap::new();
-    lower_module_with_imports(module, &no_imports)
+    lower_module_with_imports(module, &no_imports, &HashMap::new())
 }
 
 /// Like `lower_module`, but with access to the importing program's already-typed imported modules.
@@ -51,6 +51,7 @@ pub fn lower_module(module: &TypedModule) -> (LinModule, Vec<lin_common::Diagnos
 pub fn lower_module_with_imports(
     module: &TypedModule,
     imports: &HashMap<String, TypedModule>,
+    replaced: &crate::monomorphize::ReplacedExports,
 ) -> (LinModule, Vec<lin_common::Diagnostic>) {
     // Monomorphization: materialize concrete copies of generic functions (single-module
     // `identity$Int32` AND cross-module `std_array_map$…`) and route calls to them BEFORE lowering,
@@ -62,7 +63,7 @@ pub fn lower_module_with_imports(
     // or a fresh clone (for the sinking pass below). We always need a mutable copy.
     let mut owned: TypedModule = if crate::monomorphize::module_uses_generic(module, imports) {
         let mut m = module.clone();
-        diagnostics = crate::monomorphize::monomorphize_with_imports(&mut m, imports);
+        diagnostics = crate::monomorphize::monomorphize_with_imports(&mut m, imports, replaced);
         m
     } else {
         module.clone()
@@ -284,7 +285,7 @@ fn set_coverage_origins(
 pub fn lower_import_module(module: &TypedModule, module_key: &str) -> LinModule {
     let no_imports: HashMap<String, TypedModule> = HashMap::new();
     let no_replaced: std::collections::HashSet<String> = std::collections::HashSet::new();
-    lower_import_module_with_imports(module, module_key, &no_imports, &no_replaced)
+    lower_import_module_with_imports(module, module_key, &no_imports, &no_replaced, &HashMap::new())
 }
 
 /// Like `lower_import_module`, but with the program's already-typed imported modules so an import
@@ -298,6 +299,7 @@ pub fn lower_import_module_with_imports(
     module_key: &str,
     imports: &HashMap<String, TypedModule>,
     replaced_exports: &std::collections::HashSet<String>,
+    all_replaced: &crate::monomorphize::ReplacedExports,
 ) -> LinModule {
     // Monomorphize this import's generic calls: its OWN single-module sibling calls (e.g. stdlib
     // `sum`/`min` calling the now-generic `reduce`) AND any CROSS-MODULE generic call it makes into
@@ -307,7 +309,7 @@ pub fn lower_import_module_with_imports(
     // call to them). No-op for a module that neither defines nor uses a generic (byte-identical).
     let mut owned: TypedModule = if crate::monomorphize::module_uses_generic(module, imports) {
         let mut m = module.clone();
-        let _ = crate::monomorphize::monomorphize_import_with_imports(&mut m, imports);
+        let _ = crate::monomorphize::monomorphize_import_with_imports(&mut m, imports, all_replaced, replaced_exports);
         m
     } else {
         module.clone()
