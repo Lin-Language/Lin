@@ -434,6 +434,12 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     // DWARF (--debug): finalise all debug metadata before any IR/object emission. No-op otherwise.
     cg.finalize_debug_info();
 
+    // LIN_SANITIZE=address: instrument the generated code for AddressSanitizer (see `link`).
+    let sanitize_address = sanitize_address_enabled();
+    if sanitize_address {
+        cg.mark_sanitize_address();
+    }
+
     // Debug builds are O0: the LLVM optimisation pipeline would mangle/coalesce instructions and
     // break the line-table mapping. `opts.optimize` is already false in `--debug` (set by the CLI),
     // but guard here too so debug info is never run through the optimiser.
@@ -465,6 +471,10 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             }
         }
         cg.run_optimization_passes(&opts.pgo).map_err(CompileError::Codegen)?;
+    }
+
+    if sanitize_address {
+        cg.run_asan_pass().map_err(CompileError::Codegen)?;
     }
 
     // 5. Emit LLVM IR if requested. Emitted AFTER the optimisation pipeline so it reflects the IR
@@ -1743,6 +1753,14 @@ fn select_link_detail_lines(detail: &str) -> Vec<&str> {
     lines().take(MAX_LINES).collect()
 }
 
+/// `LIN_SANITIZE=address` builds the program with AddressSanitizer instrumenting the GENERATED code
+/// (every defined function gets `sanitize_address`, the `asan` pass runs, and the link uses clang
+/// with `-fsanitize=address`). Pair with an ASan-instrumented, mimalloc-free runtime archive
+/// (`scripts/build-asan-runtime.sh`) so heap use-after-frees are visible to ASan's allocator.
+fn sanitize_address_enabled() -> bool {
+    matches!(std::env::var("LIN_SANITIZE").as_deref(), Ok("address"))
+}
+
 fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: bool, pgo: &PgoMode, debug: bool) -> Result<(), CompileError> {
     let pgo_gen = matches!(pgo, PgoMode::Generate);
 
@@ -1751,7 +1769,10 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     // toolchain: coverage/PGO instrumentation (clang's profile runtime), user `import foreign`
     // libraries (a fully static musl binary can't link glibc shared libraries / host archives),
     // and an explicit `LIN_RUNTIME_LIB` (it names a host runtime archive for the `cc` path).
-    let system_reason: Option<&str> = if coverage || pgo_gen {
+    let sanitize = sanitize_address_enabled();
+    let system_reason: Option<&str> = if sanitize {
+        Some("LIN_SANITIZE=address needs clang's ASan runtime")
+    } else if coverage || pgo_gen {
         Some("coverage/profiling instrumentation needs clang")
     } else if !foreign_libs.is_empty() {
         Some("it links `import foreign` libraries")
@@ -1783,7 +1804,7 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     // instead drive the link through clang, because the LLVM profile runtime
     // (`libclang_rt.profile`) and the `-fprofile-instr-generate` flag that pulls it in are
     // clang's — gcc doesn't understand them. clang locates the correct host-arch runtime itself.
-    let driver = if coverage || pgo_gen { coverage_link_driver() } else { "cc".to_string() };
+    let driver = if coverage || pgo_gen || sanitize { coverage_link_driver() } else { "cc".to_string() };
 
     let mut cmd = Command::new(&driver);
     cmd.arg(obj_path)
@@ -1873,6 +1894,10 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     // portable across LLVM minor versions, architectures, and distros.
     if coverage || pgo_gen {
         cmd.arg("-fprofile-instr-generate");
+    }
+
+    if sanitize {
+        cmd.arg("-fsanitize=address");
     }
 
     // Link system libraries needed by lin-runtime (libc via cc, libm for math).
@@ -2175,6 +2200,25 @@ fn find_runtime_lib() -> Option<PathBuf> {
         let path = PathBuf::from(p);
         if path.exists() {
             return Some(path);
+        }
+    }
+
+    // 0b. LIN_SANITIZE=address: the ASan-instrumented, mimalloc-free runtime built by
+    //     `scripts/build-asan-runtime.sh` (never fall back to the uninstrumented archive silently).
+    if sanitize_address_enabled() {
+        let rel = "target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a";
+        let mut bases = vec![PathBuf::from(".")];
+        if let Ok(m) = std::env::var("CARGO_MANIFEST_DIR") {
+            let m = PathBuf::from(m);
+            bases.push(m.clone());
+            if let Some(p) = m.parent() { bases.push(p.to_path_buf()); }
+            if let Some(p) = m.parent().and_then(|p| p.parent()) { bases.push(p.to_path_buf()); }
+        }
+        for b in bases {
+            let p = b.join(rel);
+            if p.exists() {
+                return Some(p);
+            }
         }
     }
 
