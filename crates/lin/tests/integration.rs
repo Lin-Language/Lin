@@ -29709,6 +29709,168 @@ print(second("a"))
 }
 
 #[test]
+fn test_map_nullable_record_value_null_and_missing() {
+    // Issue #103: reading a stored `null` (literal or assigned) or a missing key from a
+    // `{ K: T | Null }` map must yield a null pointer, not dereference the stored TAG_NULL.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type T = { "v": Int32, "w": Int32 }
+val m: { String: T | Null } = { "a": { "v": 1, "w": 2 }, "b": null }
+print(m["a"])
+print(m["b"])
+print(m["zz"])
+print(m["b"] == null)
+var m2: { String: T | Null } = { "a": { "v": 1, "w": 2 } }
+m2["a"] = null
+print(m2["a"])
+m2["c"] = { "v": 3, "w": 4 }
+print(m2["c"])
+val im: { Int32: T | Null } = { 1: null, 2: { "v": 7, "w": 8 } }
+print(im[1])
+print(im[2])
+print(im[5])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "w": 2}"#,
+            "null",
+            "null",
+            "true",
+            "null",
+            r#"{"v": 3, "w": 4}"#,
+            "null",
+            r#"{"v": 7, "w": 8}"#,
+            "null",
+        ]
+    );
+}
+
+#[test]
+fn test_nullable_record_array_field_and_iteration() {
+    // Issue #103: `T | Null` read out of arrays, record fields, `values()` and `entries()`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+import { for } from "std/iter"
+type T = { "v": Int32, "w": Int32 }
+type H = { "x": T | Null }
+val m: { String: T | Null } = { "a": { "v": 1, "w": 2 }, "b": null }
+val arr: (T | Null)[] = [{ "v": 1, "w": 2 }, null]
+print(arr[0])
+print(arr[1])
+val h: H = { "x": null }
+print(h["x"])
+val h2: H = { "x": { "v": 5, "w": 6 } }
+print(h2["x"])
+m.values().for(v => print(v))
+m.entries().for(e => print(e))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": 1, "w": 2}"#,
+            "null",
+            "null",
+            r#"{"v": 5, "w": 6}"#,
+            r#"{"v": 1, "w": 2}"#,
+            "null",
+            r#"["a", {"v": 1, "w": 2}]"#,
+            r#"["b", null]"#,
+        ]
+    );
+}
+
+/// Like `run_rc_strict`, but runs the binary under a 70 MB virtual-memory cap so a per-iteration
+/// reference leak (which the STATIC strict verifier cannot see) aborts the run instead of passing.
+fn run_rc_strict_mem_capped(source: &str) -> Vec<String> {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "strict build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -v 70000; exec {}", bin_path.to_str().unwrap()))
+        .output()
+        .expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed (leak under memory cap?): {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect()
+}
+
+#[test]
+fn test_nullable_record_push_does_not_leak() {
+    // Issue #103 review: pushing a `T | Null` record must be a consuming insert (no surplus ref).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+type T = { "v": Int32, "w": Int32, "s": String }
+var n = 0
+range(0, 3000000).for(i =>
+  var out: (T | Null)[] = []
+  val r: T | Null = { "v": i, "w": 2, "s": "hello world this is a long string payload" }
+  out.push(r)
+  out.push(null)
+  n = n + 1
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["3000000"]);
+}
+
+#[test]
+fn test_nullable_record_map_read_does_not_leak() {
+    // Issue #103 review: `m[k]` reads of `T | Null` (string key, int key, nested/union receiver)
+    // yield a fresh +1 struct that must be registered owned.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { values } from "std/object"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+type T = { "v": Int32, "w": Int32, "s": String }
+val m: { String: T | Null } = { "a": { "v": 1, "w": 2, "s": "hello world this is a long string payload" } }
+val im: { Int32: T | Null } = { 1: { "v": 1, "w": 2, "s": "hello world this is a long string payload" } }
+val o: { String: { Int32: T | Null } } = { "m": { 2: { "v": 7, "w": 8, "s": "hello world this is a long string payload" } } }
+var n = 0
+range(0, 2000000).for(i =>
+  val a = m["a"]
+  val b = im[1]
+  val c = o["m"][2]
+  if a != null then n = n + 1
+  if b != null then n = n + 1
+  if c != null then n = n + 1
+  n = n + im.values().length()
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["8000000"]);
+}
+
+#[test]
+fn test_nullable_record_nested_and_generic_key_reads() {
+    // Issue #103 review: union receiver (`outer["m"][1]`) and generic-key (`values()`) reads.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { values, entries } from "std/object"
+import { push } from "std/array"
+type T = { "v": Int32, "w": Int32 }
+val o: { String: { Int32: T | Null } } = { "m": { 1: null, 2: { "v": 7, "w": 8 } } }
+print(o["m"][1])
+print(o["m"][2])
+print(o["m"][3])
+print(o["q"][1])
+val im: { Int32: T | Null } = { 1: null, 2: { "v": 7, "w": 8 } }
+print(im.values())
+print(im.entries())
+var arr: (T | Null)[] = []
+arr.push(if true then { "v": 1, "w": 2 } else null)
+arr.push(if false then { "v": 1, "w": 2 } else null)
+print(arr)
 fn test_mutually_recursive_records_all_operations() {
     // Issue #125: a record field typed `B | Null` (B recursing back to A, or a non-recursive nullable
     // record) was boxed verbatim as a raw struct pointer when a record was materialized into a map
@@ -29767,6 +29929,13 @@ match jp
     assert_eq!(
         output,
         vec![
+            "null",
+            r#"{"v": 7, "w": 8}"#,
+            "null",
+            "null",
+            r#"[null, {"v": 7, "w": 8}]"#,
+            r#"[[1, null], [2, {"v": 7, "w": 8}]]"#,
+            r#"[{"v": 1, "w": 2}, null]"#,
             r#"{"x": 1, "b": {"y": 2, "a": null}}"#,
             r#"{"x": 3, "b": {"y": 4, "a": null}}"#,
             r#"{"k": {"x": 1, "b": {"y": 2, "a": null}}}"#,

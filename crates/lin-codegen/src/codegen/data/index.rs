@@ -42,6 +42,31 @@ fn sealed_seq_int_key_layout(fields: &indexmap::IndexMap<String, Type>) -> Optio
 }
 
 impl<'ctx> Codegen<'ctx> {
+
+    /// Convert a BORROWED `TaggedVal*` read out of a map slot into the raw `T | Null` representation
+    /// (ADR-095): a null pointer (missing key) OR a stored `TAG_NULL` becomes a null raw pointer
+    /// without being dereferenced; any other value is projected into a fresh +1 sealed struct.
+    pub(crate) fn nullable_record_from_borrowed_tagged(
+        &mut self,
+        tagged: BasicValueEnum<'ctx>,
+        fields: &indexmap::IndexMap<String, Type>,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty_local = self.context.ptr_type(AddressSpace::default());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let is_null = self.emit_tagged_is_null(tagged.into_pointer_value());
+        let hit_bb = self.context.append_basic_block(llvm_fn, "nr_mget_hit");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "nr_mget_merge");
+        self.builder.conditional_branch(is_null, merge_bb, hit_bb);
+        let miss_pred = self.builder.get_insert_block().unwrap();
+        self.builder.position_at_end(hit_bb);
+        let projected = self.sealed_project_from_hint(tagged, &Type::TypeVar(u32::MAX), fields, Some(fields));
+        let hit_pred = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty_local, "nr_mget_phi");
+        phi.add_incoming(&[(&ptr_ty_local.const_null(), miss_pred), (&projected, hit_pred)]);
+        phi.as_basic_value()
+    }
     /// Coerce an IR value to a raw heap pointer (LinObject*/LinArray*/LinString*): if the
     /// static type is a union (boxed TaggedVal*) OR the value isn't already a pointer, unbox
     /// it; otherwise pass through. Used by the dynamic object/array helper intrinsics.
@@ -74,6 +99,13 @@ impl<'ctx> Codegen<'ctx> {
     /// A union result is that box as-is. A concrete result is unboxed, a heap payload is retained so
     /// it outlives the box, and the box is released — otherwise the box would leak every evaluation.
     fn finish_owned_box_result(&mut self, res: BasicValueEnum<'ctx>, result_ty: &Type) -> BasicValueEnum<'ctx> {
+        if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
+            // Owned box -> raw `T | Null` (ADR-095): project (fresh +1 struct, or null), drop the box.
+            let fields = fields.clone();
+            let projected = self.nullable_record_from_borrowed_tagged(res, &fields);
+            self.builder.call(self.rt.tagged_release, &[res.into()], "");
+            return projected;
+        }
         if Self::is_union_type(result_ty) {
             return res;
         }
@@ -98,24 +130,9 @@ impl<'ctx> Codegen<'ctx> {
             return self.sealed_project_from(tagged, &Type::TypeVar(u32::MAX), &fields);
         }
         if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
+            // A stored TAG_NULL (not only a missing key) must become a null raw pointer (#119).
             let fields = fields.clone();
-            let ptr_ty_local = self.context.ptr_type(AddressSpace::default());
-            let i64_ty = self.context.i64_type();
-            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-            let pi = self.builder.ptr_to_int(tagged.into_pointer_value(), i64_ty, "nr_mgeti_p2i");
-            let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nr_mgeti_isnull");
-            let hit_bb = self.context.append_basic_block(llvm_fn, "nr_mgeti_hit");
-            let merge_bb = self.context.append_basic_block(llvm_fn, "nr_mgeti_merge");
-            self.builder.conditional_branch(is_null, merge_bb, hit_bb);
-            let miss_pred = self.builder.get_insert_block().unwrap();
-            self.builder.position_at_end(hit_bb);
-            let projected = self.sealed_project_from_hint(tagged, &Type::TypeVar(u32::MAX), &fields, Some(&fields));
-            let hit_pred = self.builder.get_insert_block().unwrap();
-            self.builder.unconditional_branch(merge_bb);
-            self.builder.position_at_end(merge_bb);
-            let phi = self.builder.phi(ptr_ty_local, "nr_mgeti_phi");
-            phi.add_incoming(&[(&ptr_ty_local.const_null(), miss_pred), (&projected, hit_pred)]);
-            return phi.as_basic_value();
+            return self.nullable_record_from_borrowed_tagged(tagged, &fields);
         }
         if Self::is_union_type(result_ty) {
             tagged
@@ -318,6 +335,10 @@ impl<'ctx> Codegen<'ctx> {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
                 // lin_map_get_int returns a BORROWED interior `*const TaggedVal`.
                 let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_nmget_int").try_as_basic_value().unwrap_basic();
+                if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
+                    let fields = fields.clone();
+                    return self.nullable_record_from_borrowed_tagged(tagged, &fields);
+                }
                 return if Self::is_union_type(result_ty) {
                     // The IR lowering selected `Convention::Own` for this index (because
                     // `key_ty.is_numeric()` fires before the map check in `index_result_convention`,
@@ -408,27 +429,8 @@ impl<'ctx> Codegen<'ctx> {
             // NullableRecord repr = raw `*T` (non-null) or null — no TaggedVal wrapper.
             if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
                 let fields = fields.clone();
-                let ptr_ty_local = self.context.ptr_type(AddressSpace::default());
-                let i64_ty = self.context.i64_type();
                 let tagged = self.builder.call(self.rt.map_get, &[container.into(), key_str.into()], "ir_mget_nr").try_as_basic_value().unwrap_basic();
-                // Null-guard: miss → return null ptr (no projection on null).
-                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                let pi = self.builder.ptr_to_int(tagged.into_pointer_value(), i64_ty, "nr_mget_p2i");
-                let is_null = self.builder.int_compare(
-                    inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nr_mget_isnull");
-                let hit_bb = self.context.append_basic_block(llvm_fn, "nr_mget_hit");
-                let merge_bb = self.context.append_basic_block(llvm_fn, "nr_mget_merge");
-                self.builder.conditional_branch(is_null, merge_bb, hit_bb);
-                let miss_pred = self.builder.get_insert_block().unwrap();
-                self.builder.position_at_end(hit_bb);
-                // If source hits the TAG_RECORD arm, type safety guarantees same layout as fields.
-                let projected = self.sealed_project_from_hint(tagged, &Type::TypeVar(u32::MAX), &fields, Some(&fields));
-                let hit_pred = self.builder.get_insert_block().unwrap();
-                self.builder.unconditional_branch(merge_bb);
-                self.builder.position_at_end(merge_bb);
-                let phi = self.builder.phi(ptr_ty_local, "nr_mget_phi");
-                phi.add_incoming(&[(&ptr_ty_local.const_null(), miss_pred), (&projected, hit_pred)]);
-                return phi.as_basic_value();
+                return self.nullable_record_from_borrowed_tagged(tagged, &fields);
             }
             // GENERAL read. `container` is a RAW pointer (the `{ String: T }` ABI passes the unboxed
             // container, not a boxed TaggedVal), so its tag is NOT readable here — we rely on the
