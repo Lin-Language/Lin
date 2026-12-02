@@ -103,8 +103,12 @@ fn lin_cmd() -> Command {
     cmd.env("LIN_ALLOW_INTRINSICS", "1");
     // Link against the debug-stripped runtime copy (see `stripped_runtime_lib`) to cut per-test
     // link time. Best-effort: absent → `lin build` falls back to the canonical archive.
-    if let Some(rt) = stripped_runtime_lib() {
-        cmd.env("LIN_RUNTIME_LIB", rt);
+    // Under `LIN_SANITIZE=address` the ASan runtime (found by `lin build`, or via an explicit
+    // `LIN_RUNTIME_LIB` in the environment) must be linked: never override it with the stripped copy.
+    if std::env::var_os("LIN_SANITIZE").is_none() {
+        if let Some(rt) = stripped_runtime_lib() {
+            cmd.env("LIN_RUNTIME_LIB", rt);
+        }
     }
     cmd
 }
@@ -19315,6 +19319,8 @@ fn build_ir(source: &str) -> String {
         .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
         .env("LIN_EMIT_IR", "1")
         .env("LIN_NO_OPT", "1")
+        // IR-shape assertions are about the un-instrumented IR (ASan adds allocas/calls).
+        .env_remove("LIN_SANITIZE")
         .current_dir(&ws)
         .output()
         .expect("failed to invoke lin binary");
@@ -28782,7 +28788,7 @@ fn run_with_vmem_cap_kb(source: &str, cap_kb: u64) -> Vec<String> {
     );
     let run_out = Command::new("sh")
         .arg("-c")
-        .arg(format!("ulimit -v {cap_kb}; exec \"$0\""))
+        .arg(format!("ulimit -v {}; exec \"$0\"", vmem_cap_arg(cap_kb)))
         .arg(&bin_path)
         .output()
         .expect("failed to run compiled binary");
@@ -29510,7 +29516,8 @@ fn bundled_lin_cmd(toolchain: &Path, path: &std::ffi::OsStr, force: bool) -> Com
     let mut cmd = Command::new(lin_bin());
     cmd.env("PATH", path)
         .env("LIN_TOOLCHAIN_DIR", toolchain)
-        .env_remove("LIN_RUNTIME_LIB");
+        .env_remove("LIN_RUNTIME_LIB")
+        .env_remove("LIN_SANITIZE");
     if force {
         cmd.env("LIN_LINKER", "bundled");
     } else {
@@ -30973,6 +30980,13 @@ m.entries().for(e => print(e))
     );
 }
 
+/// The `ulimit -v` argument for memory-capped runs. ASan reserves terabytes of virtual address space
+/// for its shadow, so under `LIN_SANITIZE=address` the cap is lifted (ASan then guards UAFs; the
+/// leak half of these tests is covered by the normal, un-sanitized run).
+fn vmem_cap_arg(cap_kb: u64) -> String {
+    if std::env::var_os("LIN_SANITIZE").is_some() { "unlimited".to_string() } else { cap_kb.to_string() }
+}
+
 /// Like `run_rc_strict`, but runs the binary under a 70 MB virtual-memory cap so a per-iteration
 /// reference leak (which the STATIC strict verifier cannot see) aborts the run instead of passing.
 fn run_rc_strict_mem_capped(source: &str) -> Vec<String> {
@@ -30991,7 +31005,7 @@ fn run_rc_strict_mem_capped(source: &str) -> Vec<String> {
     assert!(compile.status.success(), "strict build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
     let out = std::process::Command::new("sh")
         .arg("-c")
-        .arg(format!("ulimit -v 70000; exec {}", bin_path.to_str().unwrap()))
+        .arg(format!("ulimit -v {}; exec {}", vmem_cap_arg(70000), bin_path.to_str().unwrap()))
         .output()
         .expect("failed to run binary");
     let _ = fs::remove_file(&bin_path);
@@ -31163,6 +31177,67 @@ match jp
             r#"true"#,
             r#"{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}"#,
         ]
+    );
+}
+
+#[test]
+fn test_nested_literal_in_recursive_record_array_field_depth3_no_double_free() {
+    // #165: an array literal of `N` records (N recursive through `kids: N[]`) keeps a `Named`
+    // element slot, so the container-insert rule must still give the array its own reference to each
+    // pushed record. Skipping it let the scope-exit release free the element while the array still
+    // held it, so dropping the array released it a second time (ASan: heap-use-after-free).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type N = { "v": String, "kids": N[] }
+val t: N = { "v": "a", "kids": [{ "v": "b", "kids": [{ "v": "c", "kids": [] }] }] }
+print(t)
+val u: N = { "v": "x", "kids": [{ "v": "y", "kids": [] }, { "v": "z", "kids": [] }] }
+print(u)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": "a", "kids": [{"v": "b", "kids": [{"v": "c", "kids": []}]}]}"#,
+            r#"{"v": "x", "kids": [{"v": "y", "kids": []}, {"v": "z", "kids": []}]}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_repeated_nullable_record_map_read_not_cse_aliased() {
+    // #166: the redundant-read pass replaced a repeated `m["k"]` (a `{String: A}` read yielding the
+    // nullable record `A | Null`, a FRESH +1 projection with no follow-up retain) with a bare `Copy`
+    // of the first read, so each scope-exit release hit the same projected struct (double free).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "x": Int32, "b": B | Null }
+type B = { "y": Int32, "a": A | Null }
+val a: A = { "x": 1, "b": { "y": 2, "a": null } }
+val m: { String: A } = {}
+m["k"] = a
+print(m["k"] == a)
+print(m["k"] == a)
+print(m["k"] != null)
+print(m["k"] != null)
+print(m["k"] == a)
+print(m["k"] == a)
+"#);
+    assert_eq!(output, vec!["true", "true", "true", "true", "true", "true"]);
+}
+
+#[test]
+fn test_sumnode_null_suite_passes() {
+    // #167: this suite once returned a bare assertion from `test(...)` bodies instead of an
+    // `Assertion[]`, so `std/test` indexed a record as if it were an array (heap-buffer-overflow
+    // under ASan in `lin_array_get_tagged`). It must pass, and stay ASan-clean.
+    let out = lin_cmd()
+        .args(["test", workspace_root().join("crates/lin/tests/sumnode_null").to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    assert!(
+        out.status.success(),
+        "sumnode_null suite failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 

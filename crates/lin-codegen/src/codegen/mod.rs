@@ -515,6 +515,45 @@ impl<'ctx> Codegen<'ctx> {
     }
 
 
+    /// `LIN_SANITIZE=address`: mark every function DEFINED in the module `sanitize_address` so the
+    /// generated code is instrumented (the attribute is what the ASan pass keys on; clang would not
+    /// add it to a pre-existing `.ll`). Call before the optimisation pipeline so inlining preserves it.
+    pub fn mark_sanitize_address(&self) {
+        let ctx = self.module.get_context();
+        let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("sanitize_address");
+        let attr = ctx.create_enum_attribute(kind, 0);
+        for f in self.module.get_functions() {
+            if f.count_basic_blocks() > 0 {
+                f.add_attribute(AttributeLoc::Function, attr);
+            }
+        }
+    }
+
+    /// Run LLVM's AddressSanitizer instrumentation pass over the (already optimised) module. Only
+    /// functions carrying `sanitize_address` (see `mark_sanitize_address`) are instrumented.
+    pub fn run_asan_pass(&self) -> Result<(), String> {
+        Target::initialize_all(&InitializationConfig::default());
+        let triple = TargetMachine::get_default_triple();
+        let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
+        let machine = target
+            .create_target_machine(
+                &triple,
+                TargetMachine::get_host_cpu_name().to_str().unwrap_or("generic"),
+                TargetMachine::get_host_cpu_features().to_str().unwrap_or(""),
+                OptimizationLevel::Aggressive,
+                RelocMode::PIC,
+                CodeModel::Default,
+            )
+            .ok_or("Failed to create target machine")?;
+        // The ASan pass picks its shadow mapping from the module's target triple; without it the
+        // generic (non-Linux) mapping is used and the instrumented code faults at startup.
+        self.module.set_triple(&triple);
+        self.module.set_data_layout(&machine.get_target_data().get_data_layout());
+        self.module
+            .run_passes("asan", &machine, PassBuilderOptions::create())
+            .map_err(|e| e.to_string())
+    }
+
     pub fn run_optimization_passes(&self, pgo: &crate::PgoMode) -> Result<(), String> {
         Target::initialize_all(&InitializationConfig::default());
         let triple = TargetMachine::get_default_triple();

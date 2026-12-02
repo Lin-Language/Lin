@@ -1562,14 +1562,22 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // heap element, incl. a String/Array boxed to a union TaggedVal that wraps the same
                     // pointer — the container-insert retain is still required, so this is gated tightly
                     // on the sealed→boxed materialize and everything else stays byte-identical.
+                    // A `Named` element slot (a recursive record `N[]` whose element type stays an
+                    // unresolved reference) performs NO materialization: the sealed pointer itself is
+                    // pushed raw (TAG_RECORD) and the array must own a +1 of it, so the container-insert
+                    // rule must still fire (#165: skipping it left the array holding a pointer the
+                    // scope-exit release then freed → double free on array drop).
                     // A plain `*SumNode` element boxed into a union / AnyVal element slot is
                     // likewise MATERIALIZED (a fresh `TAG_MAP` copy): the node keeps its own
                     // registration (a fresh call result leaked one tree per literal before).
-                    let materializes_fresh_box = (is_sealed_scalar_repr(&ety) && !is_sealed_scalar_repr(&elem_ty))
+                    let materializes_fresh_box = (is_sealed_scalar_repr(&ety)
+                        && !is_sealed_scalar_repr(&elem_ty)
+                        && !matches!(elem_ty, Type::Named(_)))
                         || (is_nullable_sum(&ety) && !is_nullable_sum(&elem_ty))
                         || (crate::repr::sum_type_eligible(&ety)
                             && !crate::repr::sum_type_eligible(&elem_ty)
-                            && !is_nullable_sum(&elem_ty));
+                            && !is_nullable_sum(&elem_ty)
+                            && !matches!(elem_ty, Type::Named(_)));
                     // D3b-projected element is already fresh (RC=1) — skip the retain/transfer that
                     // `transfer_into_container` would emit; the MakeArray takes sole ownership as-is.
                     if !materializes_fresh_box && !d3b_projected {

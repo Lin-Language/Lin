@@ -142,7 +142,7 @@ fn run_fn(func: &mut LinFunction) {
                 Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, .. } => {
                     let obj_root = alias_root(*object, &alias_map);
                     let read_key = classify_key(*key, key_ty, &func.temp_types, &str_consts);
-                    if let Some(read_key) = read_key {
+                    if let Some(read_key) = read_key.filter(|_| read_owns_via_retain(&block.instructions, ii, *dst, result_ty)) {
                         let repr = result_repr(result_ty);
                         let map_key = (obj_root, read_key.clone(), repr);
                         if let Some(avail_read) = avail.get(&map_key) {
@@ -206,6 +206,11 @@ fn run_fn(func: &mut LinFunction) {
                     let read_key = ReadKey::Field(field.clone());
                     let repr = result_repr(result_ty);
                     let map_key = (obj_root, read_key.clone(), repr);
+                    if !read_owns_via_retain(&block.instructions, ii, *dst, result_ty) {
+                        // Fresh-owned projection (see `read_owns_via_retain`): never share.
+                        alias_map.insert(*dst, *dst);
+                        continue;
+                    }
                     if let Some(avail_read) = avail.get(&map_key) {
                         replacements.push((bi, ii, *dst, avail_read.dst));
                         alias_map.insert(*dst, alias_root(avail_read.dst, &alias_map));
@@ -409,6 +414,32 @@ fn classify_key(key: Temp, key_ty: &lin_check::types::Type, temp_types: &HashMap
 /// Classify the result type of an Index/FieldGet into a coarse representation.
 /// Two reads are only CSE candidates when their reprs match, because different reprs
 /// imply different codegen paths (e.g. lin_unbox_ptr vs. lin_tagged_clone).
+/// A redundant read is replaced by a bare `Copy` of the first result, relying on the lowerer's
+/// follow-up `CloneBox` / `Retain` of the second read's `dst` to take the second owning reference.
+/// That only holds when such an instruction actually follows the read. A read whose result is a
+/// FRESH +1 projection (a `{String: T}` map read yielding a nullable sealed record `T | Null`, a
+/// sum-type node, a sealed struct projected out of a boxed container) is registered owned by the
+/// lowerer with NO follow-up retain: aliasing it would make the second scope-exit release a
+/// double free (#166). Scalars carry no RC, so they are always shareable.
+fn read_owns_via_retain(
+    instrs: &[Instruction],
+    ii: usize,
+    dst: Temp,
+    result_ty: &lin_check::types::Type,
+) -> bool {
+    use lin_check::types::Type;
+    if !matches!(result_ty, Type::Union(_) | Type::TypeVar(_)) && !crate::ir::is_concrete_rc_ty(result_ty) {
+        return true; // scalar: no RC
+    }
+    matches!(
+        instrs.get(ii + 1),
+        Some(Instruction::CloneBox { src, .. }) if *src == dst
+    ) || matches!(
+        instrs.get(ii + 1),
+        Some(Instruction::Retain { val, .. }) if *val == dst
+    )
+}
+
 fn result_repr(ty: &lin_check::types::Type) -> ResultRepr {
     use lin_check::types::Type;
     match ty {
