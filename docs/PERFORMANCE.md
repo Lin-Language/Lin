@@ -1089,6 +1089,91 @@ Stage 0 (ADR-098) fixed the RC bugs the representation change sits on (a TCO use
 
 The nullable walk now costs the same as the non-nullable one. Map reads (`{ String: Expr }` → `Expr | Null`) and `Expr | Null` returns take the same path: a single projection (or a pointer pass) instead of a materialize per boundary. Unchanged: `(S | Null)[]` / `S[]` elements are still stored as materialized boxes and re-projected on every read, and `benchmarks/sum_nullable_child.lin` (nullable CHILDREN, ADR-095 rule 4) still runs on the boxed union until stage 2.
 
+### 5.20 Perf regression + opportunity audit of the 2026-12-02 correctness merges
+
+About 40 correctness PRs merged on 2026-12-02 (`git log --first-parent f15d2198..origin/master`,
+41 merges), many adding retains/releases/conversions/runtime checks. This audit compares master at
+`cd9182bd` against `f15d2198` (master that morning). Method: both compilers are release builds
+(`cargo build --release -p lin-runtime -p lin`, fresh runtime archive per tree), every program built
+first and timed afterwards by `benchmarks/ab.sh` (min wall ms of 5 runs, max RSS from `/usr/bin/time`,
+`ulimit -v 8000000`); anything that moved more than ~5% was re-run interleaved at 15 runs and
+bisected over the merge list. The machine was shared with other builds, so differences under ~15 ms on
+sub-100 ms programs are noise. New micro-benchmarks `benchmarks/micro_*.lin` target today's changes.
+
+| Benchmark | base ms | cur ms | base RSS KB | cur RSS KB | Note |
+|---|---:|---:|---:|---:|---|
+| array_pipeline | 4 | 6 | 29492 | 29484 | noise (3 vs 3 on re-run) |
+| async_await | 349 | 403 | 10076 | 10128 | noise (272 vs 261 on re-run) |
+| closures | 4 | 3 | 29508 | 29348 | |
+| cse_field_reads | 29-39 | 58-67 | 9188 | 9020 | **regression, fixed here** (see below) |
+| map_flat_scalar | 255 | 272 | 43776 | 8992 | RSS -79% |
+| map_index_signature | 29 | 41 | 28448 | 28456 | noise (33 vs 34 on re-run) |
+| object_access | 90 | 90 | 284976 | 284936 | |
+| object_equality | 148 | 147 | 6492 | 6360 | |
+| parallel_speedup | 27 | 34 | 6780 | 6816 | noise (28 vs 26) |
+| record_array_scan | 48 | 41 | 63748 | 63736 | |
+| recursion | 112 | 69 | 6428 | 6328 | -38% |
+| shared_lock | 35 | 48 | 23276 | 23028 | noise (34 vs 36) |
+| string_build | 43 | 44 | 36172 | 36232 | |
+| sum_nullable_child | 3170 | 2578 | 3358164 | 2963904 | -19% time, -12% RSS |
+| sum_nullable_param | 4082 | 121 | 7992992 | 104560 | -97% / -99% (#156/#162; base hit the 8 GB ulimit) |
+| thread_pool | 27 | 38 | 14800 | 14744 | noise (26 vs 26) |
+| worker_roundtrip | 186 | 180 | 9408 | 9360 | |
+| micro_array_push_index | 224 | 232 | 69524 | 69444 | |
+| micro_closure_loop | 103 | 100 | 145340 | 145304 | leak, see #185 |
+| micro_float32_anyval | 746 | 792 | 17108 | 17200 | |
+| micro_fromjson_map | 172-174 | 232-250 | 36180 | 36696 | **+35-44%**, #153 (intentional), see #188 |
+| micro_map_rmw | 363 | 371 | 11120 | 11204 | |
+| micro_match_nullable | 1152 | 1064 | 840912 | 6896 | RSS -99% (leak fixed), time flat; see #186 |
+| micro_string_interp | 309 | 302 | 8452 | 9072 | |
+| micro_tailrec_walk | 1855 | 1803 | 1507784 | 6964 | RSS -100% (leak fixed), time flat; see #186 |
+
+Cross-language `benchmarks/compare/*` Lin programs (min of 5): async_io 207/207, binarytrees 222/223,
+dijkstra 251/234, interp 113/105, knucleotide 134/138, nbody 275/268, parallel 251/240, pipeline 23/23,
+records 201/209, recursion 556/476, revcomp 182/190 ms (base/cur); RSS identical to within 1% in every
+case. Binary size grew 0.25% (about 23 KB on 9.0 MB; the runtime dominates). **No broad regression**: the
+net effect of the day is neutral-to-positive on time and strongly positive on memory (three leak fixes
+visible above).
+
+#### Regressions found
+
+1. **`cse_field_reads` +70-100%** (22 vs 6 `lin_map_get` calls in the hot loop). Bisected to PR #171
+   (`8a0f36e0`, "fix #166"): `redundant_read::read_owns_via_retain` only allows CSE when the instruction
+   *immediately after* the read is a `CloneBox`/`Retain`. For a `{String: Int32}` read the result type is
+   `Int32 | Null`; the lowerer does emit a `CloneBox`, but RC elision (which runs before
+   `redundant_read::run`) removes it for scalar-only unions, so the probe fails and every repeated read
+   is kept. **Fixed in this PR**: a union made only of scalars and `Null` carries no heap payload and is
+   always shareable (the `Own`-convention gate in `run_fn` still applies; the #166 nullable-record case
+   is unaffected). The benchmark is back to base (33 vs 40 ms, 6 `lin_map_get` calls).
+2. **`fromJson` into `{ String: T }` +25-45%** (`micro_fromjson_map`). PR #153 (`47554193`, #148) added
+   per-value validation of map targets (`KIND_MAP` / `validate_map_values`). That is a correctness fix and
+   intended; the per-entry cost (a hash lookup via `lin_map_get` plus path-string building that is only
+   needed on error) can be cut: #188.
+
+#### Opportunities (not fixed here)
+
+- **#186 `match p is P` on `P | Null` boxes and deep-validates.** The inlined IR does
+  `lin_box_record` (heap TaggedVal) + `lin_matches_schema` (recursive descriptor walk) +
+  `lin_tagged_release` per match, where a null test is equivalent for a closed concrete `T | Null`.
+  `micro_match_nullable` is 53 ns per iteration, `micro_tailrec_walk` 60 ns. Expected several-x on any
+  nullable-record-heavy loop.
+- **#187 recursive `Node | Null` matches are O(n^2) and overflow the stack** (same lowering; n=2000/4000/8000
+  take 0.15/0.60/2.4 s, n=100000 segfaults in `decode::validate`), and indexing a `(P | Null)[]` element
+  into a `P | Null` parameter segfaults. Both pre-existing.
+- **#185 boxed Int64 args/results are never freed at indirect closure calls** (about 32-48 bytes leaked per
+  call for values outside the small-int cache; `micro_closure_loop` 145 MB RSS, a closure-creation-free repro 98 MB for
+  3M calls). Also a performance opportunity: monomorphic closures with scalar signatures need not box at all.
+- The `AnyVal[]` Float32 path (`micro_float32_anyval`, 100M reads in 0.79 s) and the string interpolation
+  path (`micro_string_interp`, 2M interpolations in 0.30 s, 150 ns each, all through `lin_string_build_n`)
+  showed no regression or obvious redundant work in their IR.
+
+#### Reading the numbers
+
+Reproduce with `benchmarks/ab.sh <lin-binary> <out.tsv> [name-filter]` (set `SRCS="..."` to point it at
+other sources, e.g. `benchmarks/compare/*/*.lin`). Build the runtime archive in the same tree
+(`cargo build --release -p lin-runtime -p lin`) or `lin build` links nothing. Timing programs that
+other agents may be building next to is noisy at the 10-30 ms scale; always repeat and take the min.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

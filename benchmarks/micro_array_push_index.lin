@@ -1,0 +1,19 @@
+// Micro: array push and index loops over flat Int64 and record arrays.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+type P = { "a": Int64, "b": Int64 }
+var total: Int64 = 0
+range(0, 20).for(r =>
+  val xs: Int64[] = []
+  val ps: P[] = []
+  range(0, 500000).for(i =>
+    push(xs, i)
+    push(ps, { "a": i, "b": 1 })
+  )
+  range(0, length(xs)).for(j =>
+    total = total + xs[j] + ps[j]["a"] + ps[j]["b"]
+  )
+)
+print(toString(total))

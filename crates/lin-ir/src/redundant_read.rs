@@ -420,6 +420,16 @@ fn read_owns_via_retain(
     if !matches!(result_ty, Type::Union(_) | Type::TypeVar(_)) && !crate::ir::is_concrete_rc_ty(result_ty) {
         return true; // scalar: no RC
     }
+    // A union of only scalars + Null (e.g. the `Int32 | Null` a `{String: Int32}` read yields) holds
+    // no heap payload: its box is a borrowed interior slot and RC elision removes the follow-up
+    // `CloneBox`, so the `ii + 1` probe below would wrongly refuse to share the read. Sharing is safe
+    // (this is the pre-#166 behaviour for these types; the `Own`-convention gate in `run_fn` still
+    // applies). Perf: restores `cse_field_reads` (22 -> 6 `lin_map_get` calls).
+    if let Type::Union(members) = result_ty {
+        if members.iter().all(|m| m.is_numeric() || matches!(m, Type::Bool | Type::Null)) {
+            return true;
+        }
+    }
     matches!(
         instrs.get(ii + 1),
         Some(Instruction::CloneBox { src, .. }) if *src == dst
