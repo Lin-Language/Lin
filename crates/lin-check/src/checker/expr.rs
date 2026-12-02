@@ -1197,7 +1197,7 @@ impl Checker {
         ty
     }
 
-    fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
+    pub(crate) fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
         let mut current = ty.clone();
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {

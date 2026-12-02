@@ -976,6 +976,10 @@ Dot syntax is not used for JSON field access.
 | Array, index OOB or < 0   | `arr[i]`                                | runtime error                   |
 | `Null`                    | `null[i]`                               | `Null`                          |
 
+**An integer index on an `AnyVal` dispatches on the value's runtime tag.** `j[1]` where `j : AnyVal` yields the element for an array (with the usual out-of-bounds error), the entry for an integer-keyed map, and — JS-like — the entry under the decimal string key `"1"` for a string-keyed map or object (`Null` if absent). A negative index on an array is out of bounds (positive-only, as below). `Null`, scalars, strings, and Float or Bool keys yield `Null`. It never reinterprets a non-array as an array.
+
+Destructuring an integer-keyed map `{ Int: V }` with an object pattern (`val { "k": v, ...rest } = m`) (naming at least one field) is a compile-time error — in `val`, function parameters and `match` arms alike: its keys are not strings. Rest-only `{ ...r }` is allowed. Read entries with `m[k]`.
+
 **`[]` array indexing is positive-only.** An index may be any integer type, and it is read by its numeric value: an unsigned index is never reinterpreted as negative, so `arr[b]` with `b: UInt8 = 200` reads element 200. A negative index `arr[-1]` is a runtime out-of-bounds error, not a wrap-around. Use `std/array`'s `at(arr, -1)` for safe negative/wraparound access (e.g. `arr.at(-1)` returns the last element, `arr.at(-5, default)` returns the default when out of range).
 
 Because `Null` propagates, you may chain accesses through unknown structures without intermediate checks:

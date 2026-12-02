@@ -198,6 +198,7 @@ impl Checker {
                 // by emitting a Destructure statement that codegen handles properly.
                 match pattern {
                     lin_parse::ast::Pattern::Object(fields, obj_rest, _) => {
+                        self.reject_object_pattern_on_int_map(&ty, !fields.is_empty(), *span)?;
                 for f in fields.iter() {
                     if let Some(vp) = &f.value_pattern {
                         self.diagnostics.push(Diagnostic::error(

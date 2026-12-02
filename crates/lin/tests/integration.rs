@@ -28321,6 +28321,106 @@ fn missing_c_compiler_gives_actionable_error() {
     assert!(!msg.contains("os error"), "got:\n{msg}");
 }
 
+// -----------------------------------------------------------------------------
+// Issue #32: an integer index on an `AnyVal` dispatches on the RUNTIME tag (spec §7.1), instead of
+// assuming an array; and an object pattern on an integer-keyed map is a type error.
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_anyval_int_index_dispatches_on_runtime_tag() {
+    let source = "\
+import { print } from \"std/io\"
+val at1 = (j: AnyVal): AnyVal => j[1]
+val m: { Int32: String } = { 1: \"one\" }
+val sm: { String: String } = { \"1\": \"smap\" }
+print(\"${ at1({ \"1\": \"x\" }) }\")
+print(\"${ at1({ \"a\": \"x\" }) }\")
+print(\"${ at1([5, 6]) }\")
+print(\"${ at1(m) }\")
+print(\"${ at1(sm) }\")
+print(\"${ at1(null) }\")
+print(\"${ at1(\"abc\") }\")
+print(\"${ at1(7) }\")
+";
+    assert_eq!(run(source), vec!["x", "null", "6", "one", "smap", "null", "null", "null"]);
+}
+
+#[test]
+fn test_anyval_int_index_out_of_bounds_array_errors() {
+    let source = "\
+import { print } from \"std/io\"
+val at1 = (j: AnyVal): AnyVal => j[1]
+print(\"${ at1([5]) }\")
+";
+    let err = run_expect_err(source);
+    assert!(err.contains("out of bounds"), "got: {err}");
+}
+
+#[test]
+fn test_destructure_int_keyed_map_with_string_pattern_is_error() {
+    let (ok, msg) = check_source("\
+import { print } from \"std/io\"
+val m: { Int32: String } = { 1: \"one\" }
+val { \"zzz\": z, ...rest } = m
+print(z)
+");
+    assert!(!ok);
+    assert!(msg.contains("cannot destructure an integer-keyed map"), "got: {msg}");
+}
+
+#[test]
+fn test_anyval_float_and_bool_index_is_null() {
+    let source = "\
+import { print } from \"std/io\"
+val byFloat = (j: AnyVal): AnyVal => j[1.5]
+val byBool = (j: AnyVal): AnyVal => j[true]
+print(\"${ byFloat([1, 2]) }\")
+print(\"${ byBool([1, 2]) }\")
+";
+    assert_eq!(run(source), vec!["null", "null"]);
+}
+
+#[test]
+fn test_anyval_negative_int_index_on_array_errors() {
+    let source = "\
+import { print } from \"std/io\"
+val f = (j: AnyVal): AnyVal => j[-1]
+print(\"${ f([1, 2]) }\")
+";
+    let err = run_expect_err(source);
+    assert!(err.contains("out of bounds"), "got: {err}");
+}
+
+#[test]
+fn test_rest_only_destructure_of_int_keyed_map_is_allowed() {
+    let source = "\
+import { print } from \"std/io\"
+val m: { Int32: String } = { 1: \"one\" }
+val { ...copy } = m
+print(\"${ copy[1] }\")
+";
+    assert_eq!(run(source), vec!["one"]);
+}
+
+#[test]
+fn test_int_keyed_map_object_pattern_rejected_in_params_and_match_and_aliases() {
+    let cases = [
+        // function parameter
+        "type M = { Int32: String }\nval f = ({ \"a\": a }: M) => a\n",
+        // alias chain
+        "type A = { Int32: String }\ntype B = A\nval m: B = { 1: \"one\" }\nval { \"a\": a } = m\n",
+        // `| Null` union through an alias
+        "type A = { Int32: String }\nval m: A | Null = { 1: \"one\" }\nval { \"a\": a } = m\n",
+        // match arm
+        "val m: { Int32: String } = { 1: \"one\" }\nval r = match m\n  is { \"a\": a } => a\n  else => \"none\"\n",
+    ];
+    for src in cases {
+        let (ok, msg) = check_source(src);
+        assert!(!ok, "expected a type error for:\n{src}\ngot ok: {msg}");
+        assert!(msg.contains("cannot destructure an integer-keyed map"), "src:\n{src}\ngot: {msg}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ADR-094: a `val` function literal is checked AGAINST its function-type annotation (issue #38)
 // ---------------------------------------------------------------------------
@@ -28601,6 +28701,97 @@ print(h(200))
 fn test_example_annotated_fn_vals() {
     let out = run(&fs::read_to_string(workspace_root().join("examples/annotated-fn-vals/main.lin")).unwrap());
     assert_eq!(out, vec!["4", "4", "200", "7", "1000000", "1", "a"]);
+}
+
+// -----------------------------------------------------------------------------
+// Issue #53: union/AnyVal-key indexing (owned/borrowed mismatch leak, union with an array arm),
+// and concrete-key index dispatch.
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_anyval_key_index_both_arms_owned_in_loop() {
+    // `j[k]` with `j`, `k` both `AnyVal`: the int arm returns an owned box, the string arm used to
+    // return a borrowed slot (and the convention said Borrow), leaking the int arm's box per call.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+val get = (j: AnyVal, k: AnyVal): AnyVal => j[k]
+val arr: AnyVal = ["abcdefgh", "ijklmnop"]
+val obj: AnyVal = { "a": "xyz" }
+var n = 0
+range(0, 200000).for(i =>
+  val v = get(arr, 1)
+  val w = get(obj, "a")
+  n = n + 1
+)
+print("${n}")
+print("${ get(arr, 1) } ${ get(obj, "a") } ${ get(obj, "zz") } ${ get(null, "a") }")
+"#);
+    assert_eq!(output, vec!["200000", "ijklmnop xyz null null"]);
+}
+
+#[test]
+fn test_union_with_array_arm_int_key_on_map_value() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (o: Int32[] | { Int32: Int32 }, k: AnyVal): AnyVal => o[k]
+val m: { Int32: Int32 } = { 1: 5 }
+val a: Int32[] = [7, 8]
+print("${ f(a, 1) }")
+print("${ f(m, 1) }")
+print("${ f(m, 2) }")
+"#);
+    assert_eq!(output, vec!["8", "5", "null"]);
+}
+
+#[test]
+fn test_anyval_key_non_int_non_string_key_is_null() {
+    // Float / Bool / Null keys match nothing: `Null`, never a `LinString*` read of their bits.
+    // Unsigned int keys still index arrays.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val get = (j: AnyVal, k: AnyVal): AnyVal => j[k]
+print("${ get({ "a": 1 }, 1.5) }")
+print("${ get({ "a": 1 }, true) }")
+print("${ get({ "a": 1 }, null) }")
+print("${ get([5, 6], 1.5) }")
+val u: UInt8 = 1
+print("${ get([5, 6], u) }")
+"#);
+    assert_eq!(output, vec!["null", "null", "null", "null", "6"]);
+}
+
+#[test]
+fn test_union_array_or_int_map_with_concrete_key() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (o: Int32[] | { Int32: Int32 }, k: Int32): AnyVal => o[k]
+val m: { Int32: Int32 } = { 1: 5 }
+val a: Int32[] = [7, 8]
+print("${ f(m, 1) }")
+print("${ f(a, 1) }")
+print("${ f(m, 9) }")
+"#);
+    assert_eq!(output, vec!["5", "8", "null"]);
+}
+
+#[test]
+fn test_anyval_key_string_index_concrete_result_and_record_no_leak() {
+    // Concrete (non-union) results from the owned-box dispatch must release the box; a sealed record
+    // boxed in an AnyVal is readable by string key.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+val gs = (j: AnyVal, k: AnyVal): String | Null => j[k]
+val obj: AnyVal = { "a": "xyz" }
+var n = 0
+range(0, 200000).for(i =>
+  val w = gs(obj, "a")
+  n = n + 1
+)
+print("${n}")
+type R = { "a": String, "b": Int32 }
+val r: R = { "a": "q", "b": 2 }
+val ra: AnyVal = r
+val get = (j: AnyVal, k: AnyVal): AnyVal => j[k]
+print("${ get(ra, "b") } ${ get(ra, "zz") }")
+"#);
+    assert_eq!(output, vec!["200000", "2 null"]);
 }
 
 // Regression (#71): scalar literal sub-patterns in object patterns (`null`, ints, floats,

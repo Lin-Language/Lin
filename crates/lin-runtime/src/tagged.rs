@@ -1032,3 +1032,55 @@ mod cache_tests {
         }
     }
 }
+
+/// Integer index `v[i]` on a dynamically-typed (`AnyVal`/union) boxed value `tv`, dispatching on the
+/// RUNTIME tag (spec §7.1). Returns an OWNED +1 `TaggedVal*` (null = `Null`); `tv` is borrowed.
+///   - TAG_ARRAY  → the element (negative / out-of-range index is a runtime error, as for typed arrays).
+///   - TAG_MAP    → integer-keyed map: lookup by `i`; string-keyed map: lookup of the decimal string
+///                  key (`j[1]` reads key `"1"`); a missing key is `Null`.
+///   - TAG_RECORD → field named by the decimal string of `i`, or `Null`.
+///   - anything else (null, scalars, strings, …) → `Null`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_union_get_int(tv: *const u8, idx: i64) -> *mut u8 {
+    if tv.is_null() {
+        return std::ptr::null_mut();
+    }
+    let tag = (*(tv as *const TaggedVal)).tag;
+    let payload = (*(tv as *const TaggedVal)).payload;
+    match tag {
+        TAG_ARRAY => {
+            // Array indexing is positive-only (spec §7.1): a negative index is out of bounds, not a
+            // wrap-around (`lin_array_get_tagged` itself wraps negatives for `at`-style callers).
+            if idx < 0 {
+                let len = (*(payload as *const crate::array::LinArray)).len;
+                crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
+            }
+            crate::array::lin_array_get_tagged(payload as *const crate::array::LinArray, idx) as *mut u8
+        }
+        TAG_MAP => {
+            let map = payload as *const crate::map::LinMap;
+            if map.is_null() {
+                return std::ptr::null_mut();
+            }
+            let borrowed = if (*map).key_kind == crate::map::KEY_KIND_STRING {
+                let s = idx.to_string();
+                crate::map::lin_map_get_bytes(map, s.as_ptr(), s.len() as u32)
+            } else {
+                crate::map::lin_map_get_int(map, idx)
+            };
+            lin_tagged_clone(borrowed as *const u8)
+        }
+        TAG_RECORD => {
+            let sealed = payload as *const u8;
+            if sealed.is_null() {
+                return std::ptr::null_mut();
+            }
+            let s = idx.to_string();
+            let key = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+            let r = crate::sealed::lin_record_get_field(sealed, key);
+            crate::string::lin_string_release(key);
+            r
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
