@@ -253,6 +253,22 @@ test("undo is refused once the value at that scope has changed since", async () 
   assert.deepStrictEqual(at("lin", "inlayHints.variableTypes"), { globalValue: true });
 });
 
+test("no Lin document: single folder is used, multi-root uses no folder scope", async () => {
+  resetConfig();
+  const f = (n) => ({ uri: { fsPath: "/" + n }, name: n });
+  vscode.workspace.workspaceFolders = [f("a")];
+  readSetting(INLAY_SETTINGS.all);
+  assert.deepStrictEqual(configCalls[0].scope, { uri: { fsPath: "/a" }, languageId: "lin" });
+  vscode.workspace.workspaceFolders = [f("a"), f("b")];
+  const rec = await writeSetting(INLAY_SETTINGS.all, "off");
+  assert.deepStrictEqual(configCalls[1].scope, { languageId: "lin" });
+  assert.deepStrictEqual(rec.scope, { languageId: "lin" });
+  assert.notStrictEqual(rec.target, "WorkspaceFolder");
+  assert.strictEqual(await undoSetting(rec), true);
+  assert.deepStrictEqual(configCalls[configCalls.length - 1].scope, { languageId: "lin" });
+  vscode.workspace.workspaceFolders = undefined;
+});
+
 test("editor setting is scoped to the most recent Lin document; lin.* is unscoped", async () => {
   resetConfig();
   const linUri = { fsPath: "/w/a.lin" };
