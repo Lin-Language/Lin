@@ -3354,7 +3354,7 @@ patterns that bind a recursive child still see the un-unrolled `Named | Null` ty
 `is { "c": null }` matches a record whose `c` is non-null (separate pattern-semantics question).
 
 
-## ADR-096: Stream sources defer open errors; `collect` is overloaded on the element type
+## ADR-097: Stream sources defer open errors; `collect` is overloaded on the element type
 
 **Status**: Accepted. Refines ADR-047/ADR-051/ADR-074. (GitHub issue #76.)
 
