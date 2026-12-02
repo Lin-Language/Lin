@@ -30363,6 +30363,67 @@ match jp
 }
 
 #[test]
+fn test_nested_literal_in_recursive_record_array_field_depth3_no_double_free() {
+    // #165: an array literal of `N` records (N recursive through `kids: N[]`) keeps a `Named`
+    // element slot, so the container-insert rule must still give the array its own reference to each
+    // pushed record. Skipping it let the scope-exit release free the element while the array still
+    // held it, so dropping the array released it a second time (ASan: heap-use-after-free).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type N = { "v": String, "kids": N[] }
+val t: N = { "v": "a", "kids": [{ "v": "b", "kids": [{ "v": "c", "kids": [] }] }] }
+print(t)
+val u: N = { "v": "x", "kids": [{ "v": "y", "kids": [] }, { "v": "z", "kids": [] }] }
+print(u)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"v": "a", "kids": [{"v": "b", "kids": [{"v": "c", "kids": []}]}]}"#,
+            r#"{"v": "x", "kids": [{"v": "y", "kids": []}, {"v": "z", "kids": []}]}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_repeated_nullable_record_map_read_not_cse_aliased() {
+    // #166: the redundant-read pass replaced a repeated `m["k"]` (a `{String: A}` read yielding the
+    // nullable record `A | Null`, a FRESH +1 projection with no follow-up retain) with a bare `Copy`
+    // of the first read, so each scope-exit release hit the same projected struct (double free).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "x": Int32, "b": B | Null }
+type B = { "y": Int32, "a": A | Null }
+val a: A = { "x": 1, "b": { "y": 2, "a": null } }
+val m: { String: A } = {}
+m["k"] = a
+print(m["k"] == a)
+print(m["k"] == a)
+print(m["k"] != null)
+print(m["k"] != null)
+print(m["k"] == a)
+print(m["k"] == a)
+"#);
+    assert_eq!(output, vec!["true", "true", "true", "true", "true", "true"]);
+}
+
+#[test]
+fn test_sumnode_null_suite_passes() {
+    // #167: this suite once returned a bare assertion from `test(...)` bodies instead of an
+    // `Assertion[]`, so `std/test` indexed a record as if it were an array (heap-buffer-overflow
+    // under ASan in `lin_array_get_tagged`). It must pass, and stay ASan-clean.
+    let out = lin_cmd()
+        .args(["test", workspace_root().join("crates/lin/tests/sumnode_null").to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    assert!(
+        out.status.success(),
+        "sumnode_null suite failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn nested_self_call_not_tail_interpolation() {
     let out = run(r#"import { print } from "std/io"
 val g = (n: Int32): String => if n == 0 then "z" else "${g(n - 1)}${n}"

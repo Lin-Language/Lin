@@ -56,9 +56,9 @@ val evalOrNeg = (e: Expr | Null): Int32 =>
     else => eval(e)
 
 val s = suite("sum type with null", [
-  test("null test", () => expect(maybeShape(0) == null).toBe(true)),
+  test("null test", () => [expect(maybeShape(0) == null).toBe(true)]),
 
-  test("non-null", () => expect(maybeShape(1) != null).toBe(true)),
+  test("non-null", () => [expect(maybeShape(1) != null).toBe(true)]),
 
   test("describe each branch", () => [
     expect(describe(maybeShape(0))).toBe("none"),
