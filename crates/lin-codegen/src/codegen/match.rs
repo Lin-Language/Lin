@@ -5,7 +5,7 @@ use inkwell::{AddressSpace, IntPredicate};
 use lin_check::types::Type;
 use lin_ir::ir as lir;
 use super::Codegen;
-use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP};
+use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP, TAG_FLOAT32, TAG_FLOAT64};
 
 impl<'ctx> Codegen<'ctx> {
     pub(crate) fn compile_ir_is_type(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
@@ -66,6 +66,14 @@ impl<'ctx> Codegen<'ctx> {
             let eq_map = self.builder.int_compare(
                 IntPredicate::EQ, tag, i8_ty.const_int(TAG_MAP as u64, false), "ir_is_map");
             return self.builder.or(eq_rec, eq_map, "ir_is_seal");
+        }
+        if matches!(ty, Type::Float32 | Type::Float64) {
+            // A boxed float is TAG_FLOAT32 or TAG_FLOAT64; `is Float32`/`is Float64` accept both.
+            let e32 = self.builder.int_compare(
+                IntPredicate::EQ, tag, i8_ty.const_int(TAG_FLOAT32 as u64, false), "ir_is_f32");
+            let e64 = self.builder.int_compare(
+                IntPredicate::EQ, tag, i8_ty.const_int(TAG_FLOAT64 as u64, false), "ir_is_f64");
+            return self.builder.or(e32, e64, "ir_is_float");
         }
         let expected = i8_ty.const_int(Self::type_tag(ty) as u64, false);
         self.builder.int_compare(IntPredicate::EQ, tag, expected, "ir_is")

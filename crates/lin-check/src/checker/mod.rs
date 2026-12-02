@@ -25,6 +25,9 @@ pub struct Checker {
     intrinsic_slots: std::collections::HashMap<usize, String>,
     /// Set of slots that were forward-declared and should reuse their slot on binding.
     forward_declared: std::collections::HashSet<usize>,
+    /// Statements a `check_stmt` call wants emitted AFTER the statement it returns (the nested
+    /// sub-destructures of `val [[a, b], c] = …`). Drained by `check_stmt_into`.
+    pub(crate) trailing_stmts: Vec<TypedStmt>,
     /// Stack of capture sets — one entry per nested function being compiled.
     /// The inner-most function accumulates captures here.
     capture_stack: Vec<std::collections::HashMap<usize, Capture>>,
@@ -204,6 +207,7 @@ impl Checker {
             in_tail_position: false,
             intrinsic_slots: std::collections::HashMap::new(),
             forward_declared: std::collections::HashSet::new(),
+            trailing_stmts: Vec::new(),
             capture_stack: Vec::new(),
             function_scope_depths: Vec::new(),
             span_type_map: Vec::new(),
@@ -340,9 +344,8 @@ impl Checker {
         let module_fsd = self.function_scope_depths.len();
         let module_cap = self.capture_stack.len();
         for stmt in type_decls.into_iter().chain(other_stmts) {
-            match self.check_stmt(stmt) {
-                Ok(typed_stmt) => stmts.push(typed_stmt),
-                Err(diag) => self.diagnostics.push(diag),
+            if let Err(diag) = self.check_stmt_into(stmt, &mut stmts) {
+                self.diagnostics.push(diag);
             }
             self.env.truncate_scopes(module_scope_depth);
             self.function_scope_depths.truncate(module_fsd);

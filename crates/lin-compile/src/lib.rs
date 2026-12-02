@@ -535,11 +535,15 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // (per-field `is T` test in object patterns); bincode is not self-describing, so bump.
 // v9 (feat/contextual-int-widening, ADR-096): integer arithmetic checked against a wider/signed
 // expected type is now computed in that type; cached typed modules carry the old semantics.
+// v10 (fix/contextual-widening-annotated): cached typed modules carry the old widening semantics.
+// v11 (fix/nested-array-destructure): object/array patterns nest (`TypedPatternField.type_test`
+// may hold an Array/Object sub-pattern; nested `val` destructures emit trailing statements), so
+// cached typed modules carry the old pattern semantics.
 //
 // NOTE: `COMPILER_FINGERPRINT` (a build.rs hash of the lex/parse/check/ir/stdlib sources, issue
 // #138; covers lin-common/lex/parse/check/ir/compile + stdlib `*.lin`) is folded into both the stamp and the key salt, so ordinary compiler changes invalidate
 // the cache automatically. `CACHE_FORMAT_VERSION` is now only a belt-and-braces layout marker.
-const CACHE_FORMAT_VERSION: u32 = 10;
+const CACHE_FORMAT_VERSION: u32 = 11;
 
 /// Hash of the compiler sources that affect typed output, computed by `build.rs`.
 const COMPILER_FINGERPRINT: &str = env!("LIN_COMPILER_FINGERPRINT");
