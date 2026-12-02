@@ -292,6 +292,8 @@ impl Checker {
                     }).unwrap_or_default();
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = value_ty {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
+                    } else if let Some(t) = self.string_map_field_ty(value_ty) {
+                        t
                     } else {
                         // KEEP: param type is AnyVal/union/generic — field type is dynamically unknowable;
                         // AnyVal is the correct static type for a field destructured from a dynamic record.
@@ -320,7 +322,7 @@ impl Checker {
                 out.push(TypedStmt::Destructure {
                     obj_slot: value_slot,
                     value: TypedExpr::LocalGet { slot: value_slot, ty: value_ty.clone(), span },
-                    obj_ty: value_ty.clone(),
+                    obj_ty: self.string_map_peeled(value_ty).map(|(p, _)| p).unwrap_or_else(|| value_ty.clone()),
                     fields: typed_fields,
                     rest: rest_slot,
                     span,

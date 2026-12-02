@@ -85,6 +85,25 @@ The key passed to `m[k]` must match the map's **key kind**: a numeric key into a
 `{ String: V }` map, or a string key into a `{ Int: V }` map, is a compile-time
 error. The read and write key rules are symmetric.
 
+## Destructuring a map
+
+An object pattern over a `{ String: V }` map reads each named key like `m["k"]`.
+In `val` and parameter destructuring the binding is `V | Null`, because the key
+may be absent; in a `match` `is { "a": a }` arm the key is known to be present,
+so `a` is plain `V`:
+
+```lin
+val m: { String: Int32 } = { "a": 5 }
+val { "a": x } = m                 // x: Int32 | Null
+val n = x ?? 0                     // Int32
+
+val f = (s: { String: Int32 }) => match s
+  is { "a": a } => a + 1           // a: Int32
+  else => 0
+```
+
+Integer-keyed maps cannot be destructured with an object pattern; use `m[k]`.
+
 ## Writing a map: `m[k] = v`
 
 A write requires the value to have the map's value type and the key to match the

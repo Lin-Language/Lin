@@ -114,6 +114,7 @@ cp "$RUNTIME" "$OUT/sysroot/liblin_runtime.a"
 # LLVM bitcode (.llvmbc) that a non-LTO native link never reads; drop it, plus the DWARF.
 if command -v objcopy >/dev/null 2>&1; then
   objcopy --remove-section=.llvmbc --strip-debug "$OUT/sysroot/liblin_runtime.a" \
+    || { command -v strip >/dev/null 2>&1 && strip --strip-debug "$OUT/sysroot/liblin_runtime.a"; } \
     || printf 'warning: could not shrink the runtime archive\n' >&2
 elif command -v strip >/dev/null 2>&1; then
   strip --strip-debug "$OUT/sysroot/liblin_runtime.a" || printf 'warning: could not strip the runtime archive\n' >&2
