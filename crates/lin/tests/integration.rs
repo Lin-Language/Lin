@@ -25978,6 +25978,92 @@ print(same)
 }
 
 #[test]
+fn test_tail_call_aliased_and_merged_borrowed_child_args() {
+    // Issue #87 / PR #156 review: a borrowed packed child must get one reference PER tail-call slot
+    // it fills, however it reaches the call. `w(c, c, n + 1)` (one value, two slots), a `val c = t["c"]`
+    // copy, `if left then e["l"] else e["r"]` (a merge of two borrowed SumNode children),
+    // `if … then null else t["c"]`, and a nested sealed-record child `o["i"]` each used to leave a
+    // slot without its own +1 (use-after-free, then double free). Memory-capped, so a surplus retain
+    // would show up as a leak.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type T = { "v": Int32, "c": T | Null }
+val w = (a: T | Null, b: T | Null, n: Int32): Int32 => match a
+  is T =>
+    val c = a["c"]
+    w(c, c, n + 1)
+  else => n
+val w2 = (a: T | Null, b: T | Null, n: Int32): Int32 => match a
+  is T => w2(a["c"], a["c"], n + 1)
+  else => n
+val cnt = (t: T | Null, acc: Int32): Int32 => match t
+  is T =>
+    val c = t["c"]
+    cnt(c, acc + t["v"])
+  else => acc
+val cnt2 = (t: T | Null, acc: Int32): Int32 => match t
+  is T => cnt2(if acc > 100 then null else t["c"], acc + t["v"])
+  else => acc
+val mkT = (n: Int32, acc: T): T => if n == 0 then acc else mkT(n - 1, { "v": n, "c": acc })
+type Num = { "k": "num", "v": Int32 }
+type Two = { "k": "two", "l": Ex, "r": Ex }
+type Ex = Num | Two
+val walk = (e: Ex, left: Boolean, acc: Int32): Int32 => match e
+  is Two => walk(if left then e["l"] else e["r"], !left, acc + 1)
+  is Num => acc + e["v"]
+val mk = (n: Int32, acc: Ex): Ex => if n == 0 then acc else mk(n - 1, { "k": "two", "l": acc, "r": { "k": "num", "v": n } })
+type I = { "x": Int32, "s": String }
+type O = { "i": I, "n": Int32 }
+val f = (i: I, o: O, n: Int32): Int32 => if n == 0 then i["x"] else f(o["i"], o, n - 1)
+val mkO = (k: Int32): O => { "i": { "x": k, "s": "hello world string" }, "n": k }
+var total = 0
+range(0, 50000).for(i =>
+  val t = mkT(5, { "v": 0, "c": null })
+  total = total + w(t, null, 0) + w2(t, null, 0) + cnt(t, 0) + cnt2(t, 0)
+  total = total + walk(mk(6, { "k": "num", "v": 1 }), true, 0) + f({ "x": 0, "s": "a" }, mkO(7), 5)
+)
+print(total)
+print(w(mkT(5, { "v": 0, "c": null }), null, 0))
+print(cnt2(mkT(5, { "v": 0, "c": null }), 0))
+print(walk(mk(6, { "k": "num", "v": 1 }), true, 0))
+print(f({ "x": 0, "s": "a" }, mkO(7), 5))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"2650000"#,
+            r#"6"#,
+            r#"15"#,
+            r#"4"#,
+            r#"7"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_projector_reads_packed_child_of_boxed_literal() {
+    // A sum literal built boxed (`{ "k": "two", "l": acc, "r": { … } }` as a tail-call arg) and then
+    // projected to a SumNode: its `l` slot holds a still-packed node (TAG_SUMNODE), which the projector
+    // unboxed and read as a map (heap-buffer-overflow). It now tag-dispatches.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Two = { "k": "two", "l": Ex, "r": Ex }
+type Ex = Num | Two
+val walk = (e: Ex, left: Boolean, acc: Int32): Int32 => match e
+  is Two => 0 + walk(if left then e["l"] else e["r"], !left, acc + 1)
+  is Num => acc + e["v"]
+val mk = (n: Int32, acc: Ex): Ex => if n == 0 then acc else mk(n - 1, { "k": "two", "l": acc, "r": { "k": "num", "v": n } })
+print(walk(mk(6, { "k": "num", "v": 1 }), true, 0))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"4"#,
+        ]
+    );
+}
+
+#[test]
 fn test_array_of_packed_records_in_union_slots_outlives_source() {
     // PR #70 review: the array must own its +1 on a packed record element after the source dies.
     let output = run_rc_strict(r#"import { print } from "std/io"

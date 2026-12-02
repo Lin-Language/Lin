@@ -358,6 +358,8 @@ pub(crate) fn lower_function_expr_with_id(
         scope_owned: Vec::new(),
         scope_box_shells: Vec::new(),
         diverged_blocks: std::collections::HashSet::new(),
+        borrowed_packed: std::collections::HashSet::new(),
+        null_consts: std::collections::HashSet::new(),
         cell_slots: HashMap::new(),
         created_cells: Vec::new(),
         escaping_cells: std::collections::HashSet::new(),

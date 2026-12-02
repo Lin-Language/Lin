@@ -244,6 +244,16 @@ pub(crate) fn is_sealed_field_ty(ty: &Type) -> bool {
 /// payload's refcount and are null/scalar/cached-box safe). Store, read, release-old and
 /// teardown must ALL use this predicate together — an asymmetry causes a double-free
 /// (release without matching retain) or a leak (retain without matching release).
+/// A raw packed-pointer value type that a field read hands out BORROWED from its parent: a SumNode
+/// (`*SumNode` recursive child), a nullable sealed record (`T | Null` / `Named | Null`), or a sealed
+/// record (a nested packed struct). See `FuncBuilder::retain_borrowed_tail_args`.
+pub(crate) fn is_packed_child_ty(ty: &Type) -> bool {
+    crate::repr::sum_type_eligible(ty)
+        || is_nullable_sealed_record(ty)
+        || crate::repr::is_named_nullable_union(ty)
+        || is_sealed_scalar_repr(ty)
+}
+
 pub(crate) fn needs_owning(ty: &Type) -> bool {
     is_rc_type(ty) || is_union_ty(ty) || is_nullable_sealed_record(ty)
 }

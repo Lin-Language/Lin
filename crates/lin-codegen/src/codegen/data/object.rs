@@ -1804,9 +1804,14 @@ impl<'ctx> Codegen<'ctx> {
                         .as_deref()
                         .is_some_and(|n| Self::is_sum_recursive_child(fty, n));
                     let val = if is_recursive {
-                        // The child slot in the boxed object is a nested boxed LinMap (TAG_MAP).
-                        let child_obj = self.builder.call(self.rt.unbox_ptr, &[tagged.into()], "sumnode_pfb_child_unbox").try_as_basic_value().unwrap_basic();
-                        self.builder.call(func, &[child_obj.into()], "sumnode_pfb_child").try_as_basic_value().unwrap_basic()
+                        // The child slot holds EITHER a nested materialized map (TAG_MAP) or a
+                        // still-packed node (TAG_SUMNODE — a SumNode value stored into a boxed
+                        // literal, e.g. `{ "k": "two", "l": acc, "r": {..} }` built boxed and then
+                        // projected). Unboxing a TAG_SUMNODE payload and projecting it as a map read
+                        // the node as a `LinMap` (heap-buffer-overflow). Tag-dispatch: both arms
+                        // yield a +1 node, exactly like the former self-call.
+                        let llvm_fn = func;
+                        self.sumnode_project_from_boxed(tagged, &Type::TypeVar(u32::MAX), sum_ty, llvm_fn)
                     } else {
                         self.unbox_tagged_val_to_type(tagged, fty)
                     };

@@ -880,6 +880,10 @@ pub(crate) struct FuncBuilder {
     /// temp so `lower_expr` can return one, but control never reaches them; they must not
     /// become phi predecessors of an enclosing if/match merge.
     diverged_blocks: std::collections::HashSet<BlockId>,
+    /// Borrowed packed-pointer temps (`note_borrowed`), for the tail-call retain.
+    borrowed_packed: std::collections::HashSet<Temp>,
+    /// Temps holding a `null` constant (a neutral `Phi` incoming for `borrowed_packed`).
+    null_consts: std::collections::HashSet<Temp>,
     /// Slots stored as heap cells (mutably-captured `var`s): slot → stored value type.
     /// `slots[slot]` holds the cell-pointer temp; LocalGet/LocalSet go through the cell.
     cell_slots: HashMap<usize, Type>,
@@ -962,6 +966,8 @@ impl FuncBuilder {
             scope_owned: Vec::new(),
             scope_box_shells: Vec::new(),
             diverged_blocks: std::collections::HashSet::new(),
+            borrowed_packed: std::collections::HashSet::new(),
+            null_consts: std::collections::HashSet::new(),
             cell_slots: HashMap::new(),
             created_cells: Vec::new(),
             escaping_cells: std::collections::HashSet::new(),
@@ -1024,6 +1030,7 @@ impl FuncBuilder {
     }
 
     fn emit(&mut self, instr: Instruction) {
+        self.note_borrowed(&instr);
         let span = self.current_span;
         let block = self.current_block_mut();
         block.instructions.push(instr);
@@ -1430,24 +1437,59 @@ impl FuncBuilder {
     /// is already balanced by `release_owned_for_tail_call` / the caller-owned-shell retain.
     pub(crate) fn retain_borrowed_tail_args(&mut self, args: &[Temp]) {
         let param_temps: Vec<Temp> = self.params.iter().map(|(t, _)| *t).collect();
-        let mut done: Vec<Temp> = Vec::new();
-        for &a in args {
-            if done.contains(&a) || param_temps.contains(&a) || self.is_owned_in_scope(a) {
+        for (i, &a) in args.iter().enumerate() {
+            // A pass-through param transfers nothing (codegen's release-old skips old == new).
+            if param_temps.contains(&a) {
                 continue;
             }
-            let def_ty = self.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
-                Instruction::FieldGet { dst, result_ty, .. } if *dst == a => Some(result_ty.clone()),
-                _ => None,
-            });
-            if let Some(ty) = def_ty {
-                let packed_child = crate::repr::sum_type_eligible(&ty)
-                    || is_nullable_sealed_record(&ty)
-                    || crate::repr::is_named_nullable_union(&ty);
-                if packed_child {
-                    self.emit(Instruction::Retain { val: a, ty });
-                    done.push(a);
+            let ty = self.temp_types.get(&a).cloned().unwrap_or(Type::Null);
+            if !is_packed_child_ty(&ty) {
+                continue;
+            }
+            // Every slot the value lands in is released once by a later back-edge, so each
+            // OCCURRENCE needs its own +1 (`w(c, c, n + 1)` fills two slots). An owned arg's
+            // first occurrence is covered by its registration (`release_owned_for_tail_call`
+            // keeps it); a borrowed arg's is not.
+            let first = !args[..i].contains(&a);
+            let owned = self.is_owned_in_scope(a);
+            let borrowed = self.borrowed_packed.contains(&a);
+            let needs = if first { borrowed && !owned } else { borrowed || owned };
+            if !needs {
+                continue;
+            }
+            self.emit(Instruction::Retain { val: a, ty });
+        }
+    }
+
+    /// Track BORROWED packed-pointer values (see `retain_borrowed_tail_args`): a packed child
+    /// `FieldGet` result, and any `Copy`/`Coerce` of one, and a `Phi` whose every incoming is
+    /// borrowed or a `null` constant. Called from `emit` for every instruction.
+    fn note_borrowed(&mut self, instr: &Instruction) {
+        match instr {
+            Instruction::FieldGet { dst, result_ty, .. } if is_packed_child_ty(result_ty) => {
+                self.borrowed_packed.insert(*dst);
+            }
+            Instruction::Const { dst, val: Const::Null } => {
+                self.null_consts.insert(*dst);
+            }
+            Instruction::Copy { dst, src } if self.borrowed_packed.contains(src) => {
+                self.borrowed_packed.insert(*dst);
+            }
+            Instruction::Coerce { dst, src, to_ty, .. }
+                if self.borrowed_packed.contains(src) && is_packed_child_ty(to_ty) =>
+            {
+                self.borrowed_packed.insert(*dst);
+            }
+            Instruction::Phi { dst, ty, incomings } if is_packed_child_ty(ty) => {
+                let any_borrowed = incomings.iter().any(|(t, _)| self.borrowed_packed.contains(t));
+                let all_ok = incomings
+                    .iter()
+                    .all(|(t, _)| self.borrowed_packed.contains(t) || self.null_consts.contains(t));
+                if any_borrowed && all_ok {
+                    self.borrowed_packed.insert(*dst);
                 }
             }
+            _ => {}
         }
     }
 
