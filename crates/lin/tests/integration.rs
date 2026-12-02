@@ -103,8 +103,12 @@ fn lin_cmd() -> Command {
     cmd.env("LIN_ALLOW_INTRINSICS", "1");
     // Link against the debug-stripped runtime copy (see `stripped_runtime_lib`) to cut per-test
     // link time. Best-effort: absent → `lin build` falls back to the canonical archive.
-    if let Some(rt) = stripped_runtime_lib() {
-        cmd.env("LIN_RUNTIME_LIB", rt);
+    // Under `LIN_SANITIZE=address` the ASan runtime (found by `lin build`, or via an explicit
+    // `LIN_RUNTIME_LIB` in the environment) must be linked: never override it with the stripped copy.
+    if std::env::var_os("LIN_SANITIZE").is_none() {
+        if let Some(rt) = stripped_runtime_lib() {
+            cmd.env("LIN_RUNTIME_LIB", rt);
+        }
     }
     cmd
 }
@@ -19315,6 +19319,8 @@ fn build_ir(source: &str) -> String {
         .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
         .env("LIN_EMIT_IR", "1")
         .env("LIN_NO_OPT", "1")
+        // IR-shape assertions are about the un-instrumented IR (ASan adds allocas/calls).
+        .env_remove("LIN_SANITIZE")
         .current_dir(&ws)
         .output()
         .expect("failed to invoke lin binary");
@@ -27964,7 +27970,7 @@ fn run_with_vmem_cap_kb(source: &str, cap_kb: u64) -> Vec<String> {
     );
     let run_out = Command::new("sh")
         .arg("-c")
-        .arg(format!("ulimit -v {cap_kb}; exec \"$0\""))
+        .arg(format!("ulimit -v {}; exec \"$0\"", vmem_cap_arg(cap_kb)))
         .arg(&bin_path)
         .output()
         .expect("failed to run compiled binary");
@@ -28692,7 +28698,8 @@ fn bundled_lin_cmd(toolchain: &Path, path: &std::ffi::OsStr, force: bool) -> Com
     let mut cmd = Command::new(lin_bin());
     cmd.env("PATH", path)
         .env("LIN_TOOLCHAIN_DIR", toolchain)
-        .env_remove("LIN_RUNTIME_LIB");
+        .env_remove("LIN_RUNTIME_LIB")
+        .env_remove("LIN_SANITIZE");
     if force {
         cmd.env("LIN_LINKER", "bundled");
     } else {
@@ -30155,6 +30162,13 @@ m.entries().for(e => print(e))
     );
 }
 
+/// The `ulimit -v` argument for memory-capped runs. ASan reserves terabytes of virtual address space
+/// for its shadow, so under `LIN_SANITIZE=address` the cap is lifted (ASan then guards UAFs; the
+/// leak half of these tests is covered by the normal, un-sanitized run).
+fn vmem_cap_arg(cap_kb: u64) -> String {
+    if std::env::var_os("LIN_SANITIZE").is_some() { "unlimited".to_string() } else { cap_kb.to_string() }
+}
+
 /// Like `run_rc_strict`, but runs the binary under a 70 MB virtual-memory cap so a per-iteration
 /// reference leak (which the STATIC strict verifier cannot see) aborts the run instead of passing.
 fn run_rc_strict_mem_capped(source: &str) -> Vec<String> {
@@ -30173,7 +30187,7 @@ fn run_rc_strict_mem_capped(source: &str) -> Vec<String> {
     assert!(compile.status.success(), "strict build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
     let out = std::process::Command::new("sh")
         .arg("-c")
-        .arg(format!("ulimit -v 70000; exec {}", bin_path.to_str().unwrap()))
+        .arg(format!("ulimit -v {}; exec {}", vmem_cap_arg(70000), bin_path.to_str().unwrap()))
         .output()
         .expect("failed to run binary");
     let _ = fs::remove_file(&bin_path);

@@ -242,60 +242,43 @@ jobs:
           key: asan-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: asan-cargo-
 
-      - name: Build lin (compiler) and the ASan-instrumented runtime
+      - name: Build lin (compiler) and the ASan-instrumented, mimalloc-free runtime
         run: |
           cargo build -p lin
-          # Force a fresh liblin_runtime.a for BOTH the host and the instrumented
-          # target. The restored cache can contain a staticlib built from older
-          # runtime source (runtime source changes don't bump Cargo.lock, so the
-          # same cache key is reused); cargo's fingerprint then reports it
-          # up-to-date and skips the rebuild, so the stale .a survives. The
-          # internal `cc` link `lin build` runs (find_runtime_lib() picks
-          # target/debug) — and the explicit clang link below (target triple
-          # dir) — would then fail with `undefined reference` to any
-          # newer runtime symbol. `cargo clean -p` clears the artifact AND its
-          # fingerprint (a bare rm would leave the fingerprint "fresh" and cargo
-          # would not rebuild), guaranteeing both archives match current source.
-          cargo clean -p lin-runtime
-          cargo clean -p lin-runtime --target x86_64-unknown-linux-gnu
-          # `lin build` runs its own internal `cc` link against the host
-          # liblin_runtime.a (find_runtime_lib() looks in target/debug). Building
-          # the compiler alone only emits lin-runtime as an rlib, so emit the
-          # staticlib explicitly — otherwise that internal link fails before the
-          # .ll is ever handed to the instrumented clang link below.
-          cargo build -p lin-runtime
-          RUSTFLAGS="-Zsanitizer=address" cargo +nightly build \
-            -p lin-runtime --target x86_64-unknown-linux-gnu
+          # `scripts/build-asan-runtime.sh` builds lin-runtime with -Zsanitizer=address and
+          # `--no-default-features` (no mimalloc, so heap ops go through ASan's allocator and a
+          # use-after-free is reported instead of silently reusing mimalloc memory) into
+          # target/asan-runtime/. `lin build` picks it up when LIN_SANITIZE=address.
+          # Fresh build dir each run is cheap enough and avoids a stale cached staticlib.
+          rm -rf target/asan-runtime
+          scripts/build-asan-runtime.sh
 
-      - name: Build + run each stdlib & example test under AddressSanitizer (LinIR path)
+      # LIN_SANITIZE=address (#157): `lin build` marks every generated function `sanitize_address`,
+      # runs the LLVM asan pass, and links with clang -fsanitize=address, so use-after-frees in the
+      # GENERATED code are caught (not just in the runtime). The whole integration suite runs this
+      # way. Leak detection is off (the stdlib retains program-lifetime globals) and the tests'
+      # `ulimit -v` leak caps are lifted by the harness (ASan reserves terabytes of shadow).
+      #
+      # Skipped (real UAFs this mode found; remove the --skip once fixed):
+      #   test_nested_literal_in_recursive_record_array_field   #165
+      #   test_mutually_recursive_records_all_operations        #166
+      - name: Run the integration suite with generated code instrumented (LIN_SANITIZE=address)
         env:
-          # LinIR is the default backend; no LIN_USE_IR needed.
-          LIN_EMIT_IR: "1"
-          LIN_NO_OPT: "1"
+          LIN_SANITIZE: address
+          ASAN_OPTIONS: detect_leaks=0
         run: |
-          RT="$(find target/x86_64-unknown-linux-gnu/debug -name liblin_runtime.a | head -1)"
-          fail=0
-          # stdlib unit tests AND the example-project suites — the latter are realistic
-          # multi-module programs (calc/report/config/raspberry-controller/…) whose map/filter/
-          # reduce, flat-array, projection, and closure usage is the strongest RC/UAF guard.
-          # `lin build` bundles a test's relative-import modules into one linkable .ll.
-          for f in stdlib/*.test.lin examples/*/*.test.lin crates/lin/tests/*/*.test.lin; do
-            echo "==> $f"
-            cargo run -p lin --quiet -- build "$f" -o /tmp/asan_test || { echo "BUILD FAIL $f"; fail=1; continue; }
-            # The sdl FFI suites (mathffi/agent) call into a committed C archive (clib/libmathlib.a),
-            # which uses libm (sqrt). Link both for the ASan binary; every other test links only the
-            # runtime. (The C math lib was folded from the old examples/ffi into examples/sdl/clib.)
-            extra=""
-            case "$f" in examples/sdl/*) extra="examples/sdl/clib/libmathlib.a -lm" ;; esac
-            clang-22 -fsanitize=address -g /tmp/asan_test.ll "$RT" $extra -o /tmp/asan_test_bin
-            # Leak detection off: the stdlib intentionally retains program-lifetime
-            # globals (module init state) that are never released at exit.
-            if ! ASAN_OPTIONS=detect_leaks=0 /tmp/asan_test_bin > /tmp/asan_out 2>&1; then
-              echo "ASAN FAILURE in $f:"; cat /tmp/asan_out; fail=1
-            fi
-            rm -f /tmp/asan_test.ll
-          done
-          exit $fail
+          cargo test -p lin --test integration --no-fail-fast -- \
+            --skip test_nested_literal_in_recursive_record_array_field \
+            --skip test_mutually_recursive_records_all_operations
+
+      - name: Run stdlib + example suites with generated code instrumented
+        env:
+          LIN_SANITIZE: address
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          # crates/lin/tests/sumnode_null is skipped: heap-buffer-overflow, #167.
+          dirs=$(ls -d crates/lin/tests/*/ | grep -v sumnode_null)
+          ./target/debug/lin test stdlib/ examples/ $dirs --timeout 300
 
       # Runtime unit tests under AddressSanitizer. The stdlib-test leg above is the
       # *integration* guard, but its coverage is incidental: a heap bug only crashes

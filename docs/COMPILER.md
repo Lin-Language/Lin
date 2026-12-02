@@ -490,6 +490,18 @@ After codegen emits a `.o` object file, `lin-compile` links it with the runtime 
 
 `LIN_LINKER=bundled|system|auto` (default `auto`) overrides the choice.
 
+### `LIN_SANITIZE=address` (AddressSanitizer for generated code)
+
+Setting `LIN_SANITIZE=address` makes `lin build` instrument the **generated** code: every defined LLVM function gets the `sanitize_address` attribute, LLVM's `asan` pass runs over the module (after the optimisation pipeline), and the link goes through `clang` with `-fsanitize=address` (system-linker path). Combine it with an ASan-instrumented runtime built **without mimalloc**, so heap operations go through ASan's allocator and a use-after-free in a compiled Lin program is reported as an ASan error rather than silently reusing mimalloc memory:
+
+```bash
+scripts/build-asan-runtime.sh          # nightly; -> target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a
+cargo build -p lin
+LIN_SANITIZE=address ASAN_OPTIONS=detect_leaks=0 cargo test -p lin --test integration --no-fail-fast
+```
+
+`find_runtime_lib` picks that archive automatically in this mode (an explicit `LIN_RUNTIME_LIB` still wins). The integration harness skips its stripped-runtime override and lifts the `ulimit -v` caps (ASan reserves terabytes of shadow address space) when `LIN_SANITIZE` is set. Needs `clang-22` and `libclang-rt-22-dev`. CI's "ASan" job runs the integration suite this way.
+
 The `.o` file is deleted after a successful link. `LIN_EMIT_IR=1` writes the `.ll` LLVM IR file alongside the binary before linking.
 
 ---
