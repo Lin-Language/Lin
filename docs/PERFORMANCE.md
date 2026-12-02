@@ -203,6 +203,8 @@ preserve.
   no per-call heap.
 - **Unboxed recursive sum types** (ADR / sumtype build): tagged sum nodes are
   unboxed with a tag-switch and child drop-walk — the lever for interpreter ASTs.
+  Not yet when a variant child is nullable (`Expr | Null`): that sum is boxed,
+  ~10x slower and ~8x the memory (§5.18, ADR-098).
 - **`{String:T}` index-signature maps → real hashed `LinMap`** (ADR-055):
   open-addressing FNV-1a, **O(1) average** lookup, not the O(n) association-list
   `LinObject`. Choosing `{String:T}` over an open object for dictionary data is a
@@ -1063,6 +1065,18 @@ Fresh gdb profile at 660 ms GROUP (post-§5.16): `getTrip` 36 % self, then ~21 %
 **Correctness fallout (fixed on master):** baselining `lin test` with the *release* lin masked a latent bug — SumDescs carried the sealed-namespace `KIND_SUMNODE_FIELD` (5) for sum-typed variant fields, and the sumnode materializer double-released map-set heap fields. Debug builds assert (`sumnode.rs:144`); release builds walked wrong descriptors silently. Both fixed in `fix(codegen)` with fail-before/pass-after regression tests; `stdlib/ examples/` is 74/74 under the **debug** lin (always baseline with debug — `debug_assert`s don't exist in release).
 
 ---
+
+### 5.18 Nullable sum-type children (`Expr | Null`, issue #87) — baseline (2026-12-02)
+
+`benchmarks/sum_nullable_child.lin` builds a depth-22 binary tree (4.2M leaves) and sums it through an `Expr | Null` param. When the variant children are `Expr | Null`, ADR-095 rule 4 keeps the whole sum on the boxed-union representation; with `Expr` children it is an unboxed `SumNode`. Debug `lin`, default O2:
+
+| Children | Time | Max RSS |
+|---|---|---|
+| `Expr \| Null` (boxed union), before stage 0 | 9.5 s | 3.36 GB |
+| `Expr \| Null` (boxed union), after stage 0 | 10.2 s | 2.96 GB |
+| `Expr` (unboxed SumNode) | 1.0 s | 0.40 GB |
+
+Stage 0 (ADR-098) fixed the RC bugs the representation change sits on (a TCO use-after-free on borrowed child args, a 32-byte leak per boxed discriminator test) and left the representation unchanged. The 0.4 GB drop is the discriminator leak (two 16-byte boxes per `is` arm test, ~8M tests); freeing them costs ~0.7 s on this run (load average ~5, so treat time as ±5%). See ADR-098 for why the value-level `NullableSumNode` layout has to land before the nullable child slot.
 
 ## 6. Guidance for writing fast Lin
 

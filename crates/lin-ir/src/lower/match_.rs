@@ -573,20 +573,39 @@ pub(crate) fn emit_discriminator(
             builder.push_scope();
             // got = scrut[key]
             let key_temp = builder.const_temp(Const::Str(key.clone()));
-            let got = builder.alloc_temp(Type::TypeVar(u32::MAX));
+            // One set of operand types for the emitted Index AND its ownership decision, so the
+            // release registered below can never drift from what codegen produces.
+            let got_obj_ty = scrut_ty.clone();
+            let got_key_ty = Type::Str;
+            let got_ty = Type::TypeVar(u32::MAX);
+            let got = builder.alloc_temp(got_ty.clone());
+            let got_owned = matches!(
+                crate::ownership_verify::index_result_convention(&got_obj_ty, &got_key_ty),
+                crate::ir::Convention::Own
+            );
             builder.emit(Instruction::Index {
                 dst: got,
                 object: scrut,
                 key: key_temp,
-                obj_ty: scrut_ty.clone(),
-                key_ty: Type::Str,
-                result_ty: Type::TypeVar(u32::MAX),
-            nonneg: false,
+                obj_ty: got_obj_ty,
+                key_ty: got_key_ty,
+                result_ty: got_ty.clone(),
+                nonneg: false,
                 proven_inbounds: false,
             });
+            // The fetched field is an OWNED +1 box when codegen's union/Json string-key Index
+            // normalises its result (`index_result_convention`); the boxed literal is a fresh
+            // shell over an immortal string. Neither was registered, so the scope pop below
+            // released nothing and every discriminator test leaked two 16-byte boxes (issue #87).
+            if got_owned {
+                builder.register_owned(got, got_ty);
+            }
             // lit = box("value")
             let lit_raw = builder.const_temp(Const::Str(value.clone()));
             let lit = box_to_json(lit_raw, &Type::Str, builder);
+            if lit != lit_raw {
+                builder.register_box_shell(lit);
+            }
             let eq = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::Binary {
                 dst: eq,

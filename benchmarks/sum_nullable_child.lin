@@ -1,0 +1,23 @@
+// Benchmark: sum_nullable_child — a recursive sum type whose variant children are nullable
+// (`Expr | Null`, issue #87). Builds a depth-22 binary tree (4.2M leaves) and sums it through an
+// `Expr | Null` parameter. Today such a sum is represented as a boxed union (string-keyed maps),
+// ~10x slower and ~8x the memory of the same tree with non-nullable children (unboxed SumNode).
+import { print } from "std/io"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
+type Expr = Num | Add
+val build = (d: Int32): Expr =>
+  if d == 0 then
+    { "k": "num", "v": 1 }
+  else
+    {
+      "k": "add",
+      "l": build(d - 1),
+      "r": build(d - 1)
+    }
+val sumN = (e: Expr | Null): Int64 =>
+  match e
+    is Num => e["v"]
+    is Add => sumN(e["l"]) + sumN(e["r"])
+    else => 0
+print(sumN(build(22)))

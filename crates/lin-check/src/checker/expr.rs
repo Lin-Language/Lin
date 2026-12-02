@@ -2745,10 +2745,20 @@ impl Checker {
                             Type::Named(n) => self.expand_alias_record(n),
                             other => Some(other.clone()),
                         };
-                        if let Some(r @ Type::Object { sealed: true, .. }) = resolved {
-                            if Type::sealed_fields(&r).is_some() {
-                                return self.check_object_against(fields, &r, span);
+                        if let Some(r @ Type::Object { sealed: true, .. }) = &resolved {
+                            if Type::sealed_fields(r).is_some() {
+                                return self.check_object_against(fields, r, span);
                             }
+                        }
+                        // `E | Null` where `E` is a UNION (a recursive alias `Named(E)`, e.g. a sum
+                        // type's nullable self-reference, or an un-flattened nested union): spell
+                        // it out flat so the literal is directed against the matching variant by
+                        // its discriminant below (issue #87). The flattened union has no nested
+                        // union or top-level `Named` member, so this cannot recurse.
+                        if let Some(Type::Union(vs)) = &resolved {
+                            let mut all = vs.clone();
+                            all.push(Type::Null);
+                            return self.check_object_against(fields, &Type::flatten_union(all), span);
                         }
                     }
                 }
