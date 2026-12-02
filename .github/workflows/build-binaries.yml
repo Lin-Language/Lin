@@ -165,6 +165,13 @@ jobs:
             --target ${{ matrix.vsix_platform }} \
             -o ../../lin-lang-${{ matrix.vsix_platform }}.vsix
 
+      - name: Record VSIX hash
+        # The exact bytes the verify step inspects; re-checked immediately before publishing so the
+        # Marketplace gets precisely the verified VSIX (portable: shasum exists on Linux + macOS).
+        run: |
+          shasum -a 256 lin-lang-${{ matrix.vsix_platform }}.vsix | awk '{print $1}' > "$RUNNER_TEMP/vsix.sha256"
+          echo "Verified VSIX sha256: $(cat "$RUNNER_TEMP/vsix.sha256")"
+
       - name: Verify packages (Linux)
         # Unpack the tarball + VSIX as a user would and build/test/run programs with them in an
         # environment with no C compiler or linker at all — BEFORE anything is published.
@@ -181,6 +188,13 @@ jobs:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         working-directory: editors/vscode
         run: |
+          expected="$(cat "$RUNNER_TEMP/vsix.sha256")"
+          actual="$(shasum -a 256 ../../lin-lang-${{ matrix.vsix_platform }}.vsix | awk '{print $1}')"
+          if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+            echo "::error::VSIX changed since verification (expected sha256 '$expected', got '$actual'); refusing to publish"
+            exit 1
+          fi
+          echo "VSIX sha256 matches the verified package: $actual"
           npx @vscode/vsce publish \
             --no-dependencies \
             --skip-duplicate \
