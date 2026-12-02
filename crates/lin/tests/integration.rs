@@ -29763,3 +29763,71 @@ print(find(0))
 "#);
     assert_eq!(out, vec!["42"]);
 }
+
+// #143: a `{ String: T }` map decoded via `fromJson`/`readJson` must narrow (`is M`), must
+// assign into a `var` from a match arm, and must reject wrongly-typed values.
+#[test]
+fn decoded_map_narrows_and_assigns_issue_143() {
+    let out = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type M = { String: Int64 }
+type F = { String: Float64 }
+val raw: AnyVal = { "a": 1, "b": 2 }
+val r = M.fromJson(raw)
+print(r is Error)
+print(r is M)
+var counts: M = {}
+match r
+  is Error => print("err")
+  else => counts = r
+print(counts)
+print(counts["b"])
+val rf = F.fromJson(raw)
+print(rf is Error)
+print(rf is F)
+var cf: F = {}
+match rf
+  is Error => print("err")
+  else => cf = rf
+print(cf)
+val bad: AnyVal = { "a": "x" }
+val rb = M.fromJson(bad)
+print(rb is Error)
+print(rb is M)
+print(bad is M)
+print(raw is M)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "false", "true", r#"{"a": 1, "b": 2}"#, "2",
+            "false", "true", r#"{"a": 1, "b": 2}"#,
+            "true", "false", "false", "true",
+        ]
+    );
+}
+
+#[test]
+fn read_json_decoded_map_narrows_and_assigns_issue_143() {
+    let path = std::env::temp_dir().join(format!("lin_issue143_{}.json", std::process::id()));
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readJson, writeFile }} from "std/fs"
+import {{ fromJson }} from "std/json"
+type M = {{ String: Int64 }}
+writeFile("{p}", "{{\"a\": 1, \"b\": 2}}")
+val r = M.fromJson(readJson("{p}"))
+print(r is Error)
+print(r is M)
+var counts: M = {{}}
+match r
+  is Error => print("err")
+  else => counts = r
+print(counts)
+"#,
+        p = path.display()
+    );
+    let out = run(&src);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(out, vec!["false", "true", r#"{"a": 1, "b": 2}"#]);
+}

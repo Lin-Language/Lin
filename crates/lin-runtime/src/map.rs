@@ -1668,20 +1668,7 @@ pub unsafe extern "C" fn lin_map_raw_value_at(map: *const LinMap, i: i64) -> *mu
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_to_map(p: *const u8) -> *mut LinMap {
-    if p.is_null() {
-        return lin_map_alloc(0, KEY_KIND_STRING);
-    }
-    let tv = &*(p as *const TaggedVal);
-    match tv.tag {
-        crate::tagged::TAG_MAP => {
-            let m = tv.payload as *mut LinMap;
-            if !m.is_null() && (*m).refcount < IMMORTAL_RC {
-                (*m).refcount += 1;
-            }
-            m
-        }
-        _ => lin_map_alloc(0, KEY_KIND_STRING),
-    }
+    dynamic_to_map(p as *const TaggedVal)
 }
 
 // ── object.rs-parity ops ─────────────────────────────────────────────────────────────────────

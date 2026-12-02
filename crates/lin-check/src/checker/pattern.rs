@@ -244,6 +244,10 @@ impl Checker {
                 // empty object type `{}` keeps the cheap bare tag check (nothing to validate).
                 let needs_deep = match &ty {
                     Type::Object { ref fields, .. } => !fields.is_empty(),
+                    // `is <MapAlias>` (`{ String: T }`): a bare tag check would accept a map
+                    // whose VALUES are the wrong type (or an Error object), so deep-validate
+                    // every value against `T` (string-keyed maps only; int-keyed stay tag-only).
+                    Type::Map { ref key, .. } => !key.is_integer(),
                     // `is <UnionAlias>` where the alias resolves to a union whose members include
                     // at least one non-empty record: a bare tag check matches ANY record for ANY
                     // record member, so `square is (Circle | Int32)` returns true. Route through

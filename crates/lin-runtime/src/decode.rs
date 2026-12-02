@@ -34,6 +34,7 @@ const KIND_FIXED: u8 = 7;
 const KIND_OBJECT: u8 = 8;
 const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
+const KIND_MAP: u8 = 11;
 
 /// Read-only cursor over the descriptor blob. The blob is a static const global (never freed).
 struct Desc {
@@ -291,6 +292,49 @@ unsafe fn validate(
                 })();
             }
             return Err(format!("expected an object at {}", path))
+        }
+        KIND_MAP => {
+            // `{ String: T }`: a JSON object (TAG_MAP, or a sealed TAG_RECORD materialised to a
+            // map) whose every value must match the value schema at `node + 1`.
+            if tag != TAG_MAP && tag != TAG_RECORD {
+                return Err(format!("expected an object at {}", path));
+            }
+            let val_off = desc.u32_at(node + 1) as usize;
+            let map = if tag == TAG_MAP {
+                payload as *mut crate::map::LinMap
+            } else {
+                crate::map::dynamic_to_map(value as *const TaggedVal)
+            };
+            let n = crate::map::lin_map_raw_len(map);
+            let mut result = Ok(());
+            for i in 0..n {
+                let k = crate::map::lin_map_raw_key_at(map, i);
+                let key = {
+                    let ktv = &*(k as *const TaggedVal);
+                    if ktv.tag == TAG_STR {
+                        (*(ktv.payload as *const crate::string::LinString)).as_str().to_string()
+                    } else {
+                        String::new()
+                    }
+                };
+                crate::tagged::lin_tagged_release(k);
+                let v = crate::map::lin_map_raw_value_at(map, i);
+                let base_len = path.len();
+                path.push('.');
+                path.push_str(&key);
+                let r = validate(v as *const u8, desc, val_off, path);
+                crate::tagged::lin_tagged_release(v);
+                if r.is_ok() {
+                    path.truncate(base_len);
+                } else {
+                    result = r;
+                    break;
+                }
+            }
+            if tag != TAG_MAP {
+                crate::map::lin_map_release(map);
+            }
+            result
         }
         KIND_UNION => {
             let nvariants = desc.u32_at(node + 1) as usize;
