@@ -31797,35 +31797,85 @@ print(a["i"])
 }
 
 #[test]
-fn test_place_narrowed_read_of_nullable_record_field() {
-    // #141: a read under `if rec["i"] != null` used to null-deref at runtime.
+fn test_place_narrowed_nullable_record_field_reads() {
+    // #141: reads under `if rec["i"] != null` null-dereffed at runtime. Cover `+ 1`, a typed
+    // `val`, a call into a function taking the non-null record, and the narrowed write.
     let output = run(r#"import { print } from "std/io"
 type Z = { "z": Int32 }
 type O = { "i": Z | Null }
+val f = (z: Z): Int32 => z["z"] * 10
 val a: O = { "i": { "z": 1 } }
 if a["i"] != null then
-  print(a["i"]["z"])
+  val s = a["i"]["z"] + 1
+  val n: Int32 = a["i"]["z"]
+  print(s)
+  print(n)
+if a["i"] != null then
+  val r = f(a["i"])
+  print(r)
+if a["i"] != null then
+  a["i"]["z"] = 99
+print(a["i"]["z"])
+val b: O = { "i": null }
+if b["i"] != null then
+  b["i"]["z"] = 7
+print(b["i"])
 "#);
-    assert_eq!(output, vec!["1"]);
+    assert_eq!(output, vec!["2", "1", "10", "99", "null"]);
 }
 
 #[test]
-fn test_narrowed_write_through_nullable_record_field_is_visible() {
-    // #141: after narrowing via a local, the write is accepted and visible through `a`;
-    // when the field is null the guarded write is skipped.
+fn test_place_narrowed_nullable_union_and_array_fields() {
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+type Z1 = { "k": "a", "z": Int32 }
+type Z2 = { "k": "b", "w": Int32 }
+type U = { "i": Z1 | Z2 | Null }
+val u: U = { "i": { "k": "a", "z": 1 } }
+if u["i"] != null then
+  match u["i"]
+    is Z1 => print(u["i"]["z"])
+    else => print("other")
+type Z = { "z": Int32 }
+type A = { "i": Z[] | Null }
+val a: A = { "i": [{ "z": 5 }, { "z": 6 }] }
+if a["i"] != null then
+  print(length(a["i"]))
+  print(a["i"][1]["z"])
+"#);
+    assert_eq!(output, vec!["1", "2", "6"]);
+}
+
+#[test]
+fn test_place_narrowed_nullable_parent_field() {
     let output = run(r#"import { print } from "std/io"
 type Z = { "z": Int32 }
 type O = { "i": Z | Null }
-val a: O = { "i": { "z": 1 } }
-val q = a["i"]
-if q != null then
-  q["z"] = 99
-print(a["i"]["z"])
-var b: O = { "i": null }
-val p = b["i"]
-if p != null then
-  p["z"] = 7
-print(b["i"])
+type P = { "o": O | Null }
+val b: P = { "o": { "i": { "z": 1 } } }
+if b["o"] != null then
+  print(b["o"]["i"]["z"] ?? 0)
+  val q = b["o"]["i"]
+  if q != null then
+    q["z"] = 5
+print(b["o"]["i"]["z"] ?? 0)
 "#);
-    assert_eq!(output, vec!["99", "null"]);
+    assert_eq!(output, vec!["1", "5"]);
+}
+
+#[test]
+fn test_map_and_array_record_element_writes_still_compile() {
+    // #141 regression guard: the un-narrowed-write error is only for a nullable record FIELD of a
+    // record; map-value and array-element record writes still compile and run without panicking
+    // (the nested write is a pre-existing value-copy no-op, so the read-back is unchanged).
+    let output = run(r#"import { print } from "std/io"
+type Z = { "z": Int32 }
+val m: { String: Z } = { "a": { "z": 1 } }
+m["a"]["z"] = 5
+print(m["a"]["z"] ?? 0)
+val arr: Z[] = [{ "z": 1 }]
+arr[0]["z"] = 3
+print(arr[0]["z"])
+"#);
+    assert_eq!(output, vec!["1", "3"]);
 }

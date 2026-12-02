@@ -913,13 +913,7 @@ impl Checker {
         // Flow-narrowing for an index place (`m[k]`) under an active `if m[k] != null` test: read
         // the tightened type instead of the default `T | Null`. Sound because the same stable
         // `obj`/`key` denote the same slot; the narrowing only drops `Null`.
-        // EXCEPTION (#141): a nullable RECORD field of a record parent (`rec["i"]` typed `Z | Null`).
-        // Its slot holds a raw nullable packed record, not a tagged box, so a tightened `Z` read
-        // of the place mis-reads it (null-deref at runtime). Skip the place narrowing there; narrow
-        // via a local instead (`val x = rec["i"]; if x != null then ...`).
-        let record_field_place = matches!(typed_obj.ty(), Type::Object { .. })
-            && matches!(&typed_key, TypedExpr::StringLit(..));
-        if let Some(narrowed) = self.lookup_index_narrowing(object, key).filter(|n| !(record_field_place && matches!(n, Type::Object { .. }))) {
+        if let Some(narrowed) = self.lookup_index_narrowing(object, key) {
             return Ok(TypedExpr::Index {
                 object: Box::new(typed_obj),
                 key: Box::new(typed_key),
@@ -3153,7 +3147,16 @@ impl Checker {
             self.clear_index_narrowings_for(root);
         }
         let obj_ty = typed_obj.ty();
-        let was_nullable = matches!(&obj_ty, Type::Union(vs) if vs.iter().any(|t| matches!(t, Type::Null)));
+        // Only a nullable field of a RECORD parent (declared string-literal key) is rejected; map
+        // and array element places keep their existing (vivifying / lenient) behaviour.
+        let was_nullable = matches!(&obj_ty, Type::Union(vs) if vs.iter().any(|t| matches!(t, Type::Null)))
+            && match &typed_obj {
+                TypedExpr::Index { object: parent, key: pk, .. } => match (parent.ty(), pk.as_ref()) {
+                    (Type::Object { fields, .. }, TypedExpr::StringLit(name, _, _)) => !fields.is_empty() && fields.contains_key(name),
+                    _ => false,
+                },
+                _ => false,
+            };
         // A nullable map/object slot reached via a (safe) nested index — e.g. `m[k]` typed
         // `Map | Null` from `outer[i]` — is still a writable map/object. Strip the `Null` so the
         // value is checked against the real slot value type (driving tuple/width coercion), rather
