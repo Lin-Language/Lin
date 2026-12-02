@@ -143,6 +143,9 @@ impl Checker {
                     _ => None,
                 };
 
+                // ADR-096: only a TypeVar-free WRITTEN annotation lets the monomorphizer re-widen the
+                // value (decided here, once, so a re-substituted body can't re-trigger it).
+                let annotated_concrete = expected.as_ref().map_or(false, |t| !t.contains_type_var());
                 let mut typed_value = match (value, binding_name) {
                     (Expr::Function { type_params, params, return_type, body, span, .. }, Some(name)) => {
                         // ADR-094: a function literal bound to a function-TYPE annotation is
@@ -371,6 +374,7 @@ impl Checker {
                     name: stmt_name,
                     value: typed_value,
                     ty,
+                    annotated: annotated_concrete,
                     span: *span,
                 })
             }
@@ -391,6 +395,9 @@ impl Checker {
                         if let Some(h) = help { d.with_help(h) } else { d }
                     })?;
 
+                // ADR-096: only a TypeVar-free WRITTEN annotation lets the monomorphizer re-widen the
+                // value (decided here, once, so a re-substituted body can't re-trigger it).
+                let annotated_concrete = expected.as_ref().map_or(false, |t| !t.contains_type_var());
                 let typed_value = if let Some(ref expected_ty) = expected {
                     self.check_expr(value, expected_ty)?
                 } else {
@@ -428,6 +435,7 @@ impl Checker {
                     name: Some(name.clone()),
                     value: typed_value,
                     ty,
+                    annotated: annotated_concrete,
                     span: *span,
                 })
             }

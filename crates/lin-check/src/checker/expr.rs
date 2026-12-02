@@ -1949,6 +1949,7 @@ impl Checker {
                 name: None,
                 value: typed_left,
                 ty: left_ty,
+                annotated: false,
                 span,
             }],
             expr: Box::new(if_expr),

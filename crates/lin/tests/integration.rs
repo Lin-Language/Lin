@@ -5718,6 +5718,71 @@ print(toString(xs.sort(([i1, f1], [i2, f2]) => if i1 == i2 then f1 - f2 else f2 
     );
 }
 
+/// Issue #83 (ADR-096): annotated `val`/`var` (and reassignment) of a concrete integer type inside a
+/// generic body widen after monomorphisation; unannotated bindings and cast arguments stay narrow.
+#[test]
+fn test_contextual_int_widening_generic_annotated_bindings() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toInt64 } from "std/number"
+
+val gen = (x: Number, y: Number) =>
+  val d: Int64 = x - y
+  d
+val genVar = (x: Number, y: Number) =>
+  var e: Int64 = x - y
+  e
+val genSet = (x: Number, y: Number) =>
+  var e: Int64 = 0
+  e = x - y
+  e
+val genPlain = (x: Number, y: Number) =>
+  val d = x - y
+  d
+val genCast = (x: Number, y: Number) =>
+  val d: Int64 = toInt64(x - y)
+  d
+val a: UInt8 = 1
+val b: UInt8 = 4
+print(toString(gen(a, b)))
+print(toString(genVar(a, b)))
+print(toString(genSet(a, b)))
+print(toString(genPlain(a, b)))
+print(toString(genCast(a, b)))
+"#);
+    assert_eq!(output, vec!["-3", "-3", "-3", "253", "253"]);
+}
+
+/// Issue #83 follow-up: record-literal fields, array elements and indexed stores checked against a
+/// concrete integer slot inside a generic body widen too; an unannotated record stays narrow.
+#[test]
+fn test_contextual_int_widening_generic_compound_targets() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val rec = (x: Number, y: Number) =>
+  val r: { "d": Int64 } = { "d": x - y }
+  r["d"]
+val arrSet = (x: Number, y: Number) =>
+  var a: Int64[] = [0, 0]
+  a[1] = x - y
+  a[1]
+val arrLit = (x: Number, y: Number) =>
+  val a: Int64[] = [x - y, 0]
+  a[0]
+val recPlain = (x: Number, y: Number) =>
+  val r = { "d": x - y }
+  r["d"]
+val a: UInt8 = 1
+val b: UInt8 = 4
+print(toString(rec(a, b)))
+print(toString(arrSet(a, b)))
+print(toString(arrLit(a, b)))
+print(toString(recPlain(a, b)))
+"#);
+    assert_eq!(output, vec!["-3", "-3", "-3", "253"]);
+}
+
 /// ADR-096 re-review: std/number casts keep their argument's own width (same-width casts included),
 /// user functions with a wider param DO widen, generic concrete-declared returns widen, and a
 /// generic `takes32((x - y) + z)` with a non-fitting operand compiles and keeps narrow semantics.
@@ -29124,6 +29189,92 @@ print(sane({ "d": 1 }))
     assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
 
+/// Issue #84: an object-pattern literal that can never equal the field's type warns (never errors).
+#[test]
+fn test_dead_literal_object_pattern_warns() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let check = |name: &str, ty: &str, lit: &str| -> (bool, String) {
+        let p = ws.join(format!("target/lin_test_deadlit_{}_{}.lin", id, name));
+        let src = format!(
+            "val f = (x: {{ \"c\": {ty} }}): Int32 =>\n  match x\n    has {{ \"c\": {lit} }} => 1\n    else => 0\n"
+        );
+        fs::write(&p, src).unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout),
+        )
+    };
+    let msg = "this pattern can never match";
+    let warns = [
+        ("null_int", "Int32", "null", "field `c` is `Int32`, but the pattern requires `null`"),
+        ("int_bool", "Boolean", "1", "field `c` is `Boolean`, but the pattern requires `"),
+        ("int_str", "String", "5", "field `c` is `String`, but the pattern requires `"),
+        ("str_int", "Int32", "\"a\"", "field `c` is `Int32`, but the pattern requires `\"a\"`"),
+        ("bool_str", "String", "true", "field `c` is `String`, but the pattern requires `true`"),
+    ];
+    for (n, ty, lit, expect) in warns {
+        let (ok, o) = check(n, ty, lit);
+        assert!(ok, "{n}: warnings must not fail check: {o}");
+        assert!(o.contains(msg) && o.contains(expect), "{n}: should warn with `{expect}`: {o}");
+    }
+    let quiet = [
+        ("any", "AnyVal", "null"),
+        ("union", "Int32 | String", "\"a\""),
+        ("nullable", "Int32 | Null", "null"),
+        ("i64", "Int64", "0"),
+        ("u8", "UInt8", "0"),
+        ("f64", "Float64", "0"),
+        ("str", "String", "\"a\""),
+        ("bool", "Boolean", "true"),
+        ("float_int", "Int32", "1.0"),
+    ];
+    for (n, ty, lit) in quiet {
+        let (ok, o) = check(n, ty, lit);
+        assert!(ok && !o.contains(msg), "{n}: `{lit}` on `{ty}` must not warn: {o}");
+    }
+    // Undeclared key: records allow extra fields (width subtyping), so the arm can match.
+    let p = ws.join(format!("target/lin_test_deadlit_{}_undeclared.lin", id));
+    fs::write(
+        &p,
+        "val f = (r: { \"type\": String }): Int32 =>\n  match r\n    has { \"value\": 1 } => 1\n    else => 0\n",
+    )
+    .unwrap();
+    let out = Command::new(lin_bin())
+        .args(["check", p.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&p);
+    let o = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && !o.contains(msg), "undeclared key must not warn: {o}");
+
+    // String-map scrutinee `{ String: Int32 }`: wrong-typed literal warns; fitting ones don't.
+    for (n, lit, warns) in [("map_str", "\"x\"", true), ("map_int", "1", false), ("map_null", "null", false)] {
+        let p = ws.join(format!("target/lin_test_deadlit_{}_{}.lin", id, n));
+        fs::write(
+            &p,
+            format!("val f = (m: {{ String: Int32 }}): Int32 =>\n  match m\n    has {{ \"a\": {lit} }} => 1\n    else => 0\n"),
+        )
+        .unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        let o = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{n}: {o}");
+        assert_eq!(o.contains(msg), warns, "{n}: {o}");
+    }
+}
+
 #[test]
 fn test_nested_literal_in_recursive_record_array_field() {
     // Issue #104: a record literal nested in a recursive record's array field must be built like
@@ -29369,6 +29520,91 @@ print(second("a"))
     );
 }
 
+#[test]
+fn test_mutually_recursive_records_all_operations() {
+    // Issue #125: a record field typed `B | Null` (B recursing back to A, or a non-recursive nullable
+    // record) was boxed verbatim as a raw struct pointer when a record was materialized into a map
+    // (`m[k] = a`). Covers a 2-cycle (A <-> B) and a 3-cycle (P -> Q -> R -> P): literal and
+    // bind-first construction, print, `==`, map / array store + read-back, AnyVal round-trip, depth 3+.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "x": Int32, "b": B | Null }
+type B = { "y": Int32, "a": A | Null }
+val a: A = { "x": 1, "b": { "y": 2, "a": null } }
+print(a)
+val b0: B = { "y": 4, "a": null }
+val a1: A = { "x": 3, "b": b0 }
+print(a1)
+val m: { String: A } = {}
+m["k"] = a
+print(m)
+print(m["k"])
+print(m["k"] == a)
+print(m["k"] == a1)
+val arr: A[] = [a, a1]
+print(arr)
+print(arr[1])
+print(arr[0] == a)
+val deep: A = { "x": 1, "b": { "y": 2, "a": { "x": 3, "b": { "y": 4, "a": null } } } }
+print(deep)
+val md: { String: A } = { "d": deep }
+print(md["d"])
+print(md["d"] == deep)
+val j: AnyVal = deep
+print(j)
+match j
+  is A =>
+    print(j == deep)
+    print(j)
+  else => print("no match A")
+type P = { "p": Int32, "q": Q | Null }
+type Q = { "q": Int32, "r": R | Null }
+type R = { "r": Int32, "p": P | Null }
+val p: P = { "p": 1, "q": { "q": 2, "r": { "r": 3, "p": { "p": 4, "q": null } } } }
+print(p)
+val mp: { String: P } = {}
+mp["k"] = p
+print(mp)
+print(mp["k"] == p)
+val ap: P[] = [p]
+print(ap)
+print(ap[0] == p)
+val jp: AnyVal = p
+print(jp)
+match jp
+  is P =>
+    print(jp == p)
+    print(jp)
+  else => print("no match P")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"x": 1, "b": {"y": 2, "a": null}}"#,
+            r#"{"x": 3, "b": {"y": 4, "a": null}}"#,
+            r#"{"k": {"x": 1, "b": {"y": 2, "a": null}}}"#,
+            r#"{"x": 1, "b": {"y": 2, "a": null}}"#,
+            r#"true"#,
+            r#"false"#,
+            r#"[{"x": 1, "b": {"y": 2, "a": null}}, {"x": 3, "b": {"y": 4, "a": null}}]"#,
+            r#"{"x": 3, "b": {"y": 4, "a": null}}"#,
+            r#"true"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"true"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"true"#,
+            r#"{"x": 1, "b": {"y": 2, "a": {"x": 3, "b": {"y": 4, "a": null}}}}"#,
+            r#"{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}"#,
+            r#"{"k": {"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}}"#,
+            r#"true"#,
+            r#"[{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}]"#,
+            r#"true"#,
+            r#"{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}"#,
+            r#"true"#,
+            r#"{"p": 1, "q": {"q": 2, "r": {"r": 3, "p": {"p": 4, "q": null}}}}"#,
+        ]
+    );
+}
 
 #[test]
 fn test_array_rest_binding_interpolation_flat_scalars() {
