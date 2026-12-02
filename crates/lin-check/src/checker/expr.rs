@@ -556,6 +556,17 @@ impl Checker {
         } else {
             self.infer_expr(expr)?
         };
+        // Contextual integer widening (ADR-096): compute integer arithmetic in the wider expected
+        // type rather than at the operands' width and widening only the result. Must run BEFORE the
+        // compatibility check (a mixed-signedness root like `Int32 + UInt8` infers `Int64`).
+        let inferred = if expected.is_integer()
+            && (inferred.ty().is_integer()
+                || matches!(inferred, TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. }))
+        {
+            Self::widen_arith_to(inferred, expected)
+        } else {
+            inferred
+        };
         let actual_ty = inferred.ty();
 
         // Refine a fresh `arrayAllocate(n)` against an `Array(_)` expectation (Phase 4.5). The
@@ -614,15 +625,6 @@ impl Checker {
             }
             return Err(diag);
         }
-
-        // Contextual integer widening (ADR-096): compute integer arithmetic in the wider expected
-        // type rather than at the operands' width and widening only the result.
-        let inferred = if &actual_ty != expected && actual_ty.is_integer() && expected.is_integer() {
-            Self::widen_arith_to(inferred, expected)
-        } else {
-            inferred
-        };
-        let actual_ty = inferred.ty();
 
         if &actual_ty != expected && actual_ty.is_numeric() && expected.is_numeric() {
             Ok(TypedExpr::Coerce {

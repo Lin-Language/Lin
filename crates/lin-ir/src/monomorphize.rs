@@ -3339,6 +3339,25 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
+    // ADR-096 (contextual integer widening) for GENERIC bodies: at check time an argument like
+    // `x - y` with `x, y: T` had a `TypeVar` type, so it could not be widened to an integer param
+    // (`takesInt64(x - y)`). Now that the operand types are concrete, apply the same rewrite, with
+    // the same guard as the checker: not for a call whose integer result is narrower than the
+    // param (an explicit narrowing cast).
+    if let TypedExpr::Call { func, args, result_type, .. } = expr {
+        if let Type::Function { params, .. } = func.ty() {
+            let ret_bits = if result_type.is_integer() { result_type.bit_width() } else { None };
+            for (a, p) in args.iter_mut().zip(params.iter()) {
+                let narrowing = matches!((ret_bits, p.bit_width()), (Some(rb), Some(pb)) if rb < pb);
+                if p.is_integer() && !narrowing && a.ty().is_integer() {
+                    let span = a.span();
+                    let taken = std::mem::replace(a, TypedExpr::NullLit(span));
+                    *a = lin_check::Checker::widen_arith_to(taken, p);
+                }
+            }
+        }
+    }
+
     // Same mixed-family fix, one level up: a function whose declared return is a `Number` var
     // (e.g. `(a:Number,b:Number)=>a+b`, `ret_type = TypeVar(9001)`) had `ret_type` frozen to the
     // first family by `subst_type`. After the body is substituted (and its tail arithmetic

@@ -533,7 +533,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // (source-order object-literal entries, ADR-092); bincode is not self-describing, so bump.
 // v8 (fix/object-pattern-type-subpatterns): `TypedPatternField` gained `type_test`
 // (per-field `is T` test in object patterns); bincode is not self-describing, so bump.
-const CACHE_FORMAT_VERSION: u32 = 8;
+// v9 (feat/contextual-int-widening, ADR-096): integer arithmetic checked against a wider/signed
+// expected type is now computed in that type; cached typed modules carry the old semantics.
+const CACHE_FORMAT_VERSION: u32 = 9;
 
 /// Magic prefix written at the head of every `.typed`/`.sig` cache file. Combined with the
 /// compiler version and `CACHE_FORMAT_VERSION`, this is the on-disk compatibility stamp checked
