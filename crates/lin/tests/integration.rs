@@ -5677,6 +5677,47 @@ print(toString(s))
     assert_eq!(output, vec!["-3", "-6", "-1", "-3", "-3", "[[3, 9], [4, 5], [1, 4], [2, 1]]"]);
 }
 
+/// ADR-096 follow-ups: wide roots over narrow subtrees, `if`/`match` arms, `%`, generic bodies
+/// after monomorphisation, and explicit narrowing casts (which must keep truncating semantics).
+#[test]
+fn test_contextual_int_widening_roots_branches_generics_casts() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+import { toUInt8 } from "std/number"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val month: UInt8 = 12
+val day: Int64 = 1
+val t: Int64 = 153 * month + day
+print(toString(t))
+val x32: Int32 = 10
+val d1: Int32 = x32 + (a - b)
+print(toString(d1))
+val c = true
+val d2: Int32 = if c then a - b else 0
+print(toString(d2))
+val k: Int32 = 1
+val d3: Int32 = match k
+  is 1 => a - b
+  else => 0
+print(toString(d3))
+val d4: Int32 = (a - b) % 7
+print(toString(d4))
+val takes64 = (n: Int64): Int64 => n
+val g = (x: Number, y: Number) => takes64(x - y)
+print(toString(g(a, b)))
+print(toString(toUInt8((a - b) / 2)))
+val xs: [Int32, UInt8][] = [[1, 4], [2, 1], [3, 9], [4, 5]]
+print(toString(xs.sort(([i1, f1], [i2, f2]) => if i1 == i2 then f1 - f2 else f2 - f1)))
+"#);
+    assert_eq!(
+        output,
+        vec!["1837", "7", "-3", "-3", "-3", "-3", "126", "[[3, 9], [4, 5], [1, 4], [2, 1]]"]
+    );
+}
+
 /// ADR-096: a narrow expected type, or no expected type, keeps wraparound semantics.
 #[test]
 fn test_contextual_int_widening_narrow_context_still_wraps() {

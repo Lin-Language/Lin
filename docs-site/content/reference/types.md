@@ -290,7 +290,7 @@ val sum: Int64 = a + b     // Int32 + UInt8 → Int64 (not Int32)
 
 A narrower value also widens wherever it flows into a wider declared slot: a binding annotation, a call argument, a function's declared return, a lambda's return when the expected function type is wider (such as a `sort` comparator's `Int32`), literal elements, and `if`/`match` arms. Unsigned values zero-extend and signed values sign-extend.
 
-**Contextual integer widening.** With no type context, two operands of the *same* type compute at that type, so unsigned subtraction wraps (`val x = a - b` over `UInt8` is `252` for `1 - 5`). But when integer arithmetic (`+ - * /`, unary `-`) is checked against an expected integer type that is wider than the operands, or signed while the operands are unsigned, the operands are widened to the expected type *first* and the arithmetic is computed there, recursively through sub-expressions:
+**Contextual integer widening.** With no type context, two operands of the *same* type compute at that type, so unsigned subtraction wraps (`val x = a - b` over `UInt8` is `252` for `1 - 5`). But when integer arithmetic (`+ - * / %`, unary `-`) is checked against an expected integer type that is wider than the operands, or signed while the operands are unsigned, the operands are widened to the expected type *first* and the arithmetic is computed there, recursively through sub-expressions:
 
 ```lin
 val x: UInt8 = 5
@@ -301,7 +301,7 @@ val w: UInt8 = y - x          // 252: narrow context keeps wraparound
 val u = y - x                 // 252: no context, unchanged
 ```
 
-The expected type comes from an annotation, a function's declared return, a lambda's expected return (so a `sort` comparator `([a, x], [b, y]) => y - x` over `UInt8` values returning `Int32` sorts correctly), or a call argument's parameter type. Byte maths and checksums whose context is the narrow type still wrap.
+This reaches through `if`/`match` arms and blocks and into narrow sub-expressions of a wider root (`153 * month + day` in an `Int64` slot), and applies inside instantiated generic functions. Arguments to explicit narrowing casts such as `toUInt8` are never widened, so they keep truncating. The expected type comes from an annotation, a function's declared return, a lambda's expected return (so a `sort` comparator `([a, x], [b, y]) => y - x` over `UInt8` values returning `Int32` sorts correctly), or a call argument's parameter type. Byte maths and checksums whose context is the narrow type still wrap.
 
 Only arithmetic nodes are recomputed in the wider type. A call, field read, shift or bitwise operand is widened as a value. Widen explicitly (`val dy: Int32 = y`) when the context is not enough.
 

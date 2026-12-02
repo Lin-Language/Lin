@@ -1220,6 +1220,22 @@ impl Checker {
                 // already fit (so a `{}` record accumulator keeps its existing typing).
                 self.retype_degenerate_empty_literal_args(args, params, &concrete_params, &subs, &mut typed_args);
 
+                // Contextual integer widening (ADR-096): an arithmetic argument bound for a wider /
+                // signed integer param computes in the param's type, not at the operands' width.
+                // EXCEPT when the call's result is an integer NARROWER than the param: that is an
+                // explicit narrowing cast (`toUInt8(x)` takes a 64-bit param), which asks for the
+                // narrow, truncating semantics of its argument.
+                let ret_bits = {
+                    let r = apply_type_subs(ret, &subs);
+                    if r.is_integer() { r.bit_width() } else { None }
+                };
+                for (i, param_ty) in concrete_params.iter().enumerate() {
+                    let is_narrowing_call = matches!((ret_bits, param_ty.bit_width()), (Some(rb), Some(pb)) if rb < pb);
+                    if param_ty.is_integer() && !is_narrowing_call && i < typed_args.len() && typed_args[i].ty().is_integer() {
+                        let a = std::mem::replace(&mut typed_args[i], TypedExpr::NullLit(args[i].span()));
+                        typed_args[i] = Self::widen_arith_to(a, param_ty);
+                    }
+                }
                 // Check argument compatibility against concrete params.
                 //
                 // ONE carve-out: a STREAMISH ARGUMENT flowing into a STREAM-ACCEPTING param. A
@@ -1239,14 +1255,6 @@ impl Checker {
                 // `concat`'s SECOND stream arg. A non-stream argument is NOT streamish, so it is still
                 // checked exactly as before; and a stream flowing into a genuinely non-stream-accepting
                 // param is still rejected.
-                // Contextual integer widening (ADR-096): an arithmetic argument bound for a wider /
-                // signed integer param computes in the param's type, not at the operands' width.
-                for (i, param_ty) in concrete_params.iter().enumerate() {
-                    if param_ty.is_integer() && i < typed_args.len() && typed_args[i].ty().is_integer() && typed_args[i].ty() != *param_ty {
-                        let a = std::mem::replace(&mut typed_args[i], TypedExpr::NullLit(args[i].span()));
-                        typed_args[i] = Self::widen_arith_to(a, param_ty);
-                    }
-                }
                 for (i, (arg, param_ty)) in
                     typed_args.iter().zip(concrete_params.iter()).enumerate()
                 {
