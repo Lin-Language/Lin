@@ -29368,6 +29368,31 @@ val f = (n: Int32): Int32 =>
 print(toString(f(20000000)))
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["20000000"]);
+#[test]
+fn test_named_narrowed_rebind_to_nullable_no_double_release() {
+    // `is m` over a `Node | Null` narrows `m` to `Named("Node")`; rebinding it to a
+    // `Node | Null` slot forwards the raw pointer (no projection), so it must not be registered
+    // for release again while the parent still owns the node.
+    let out = run(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+type Node = { "v": Int32, "next": Node | Null }
+
+val f = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i =>
+    val p: Node | Null = { "v": i, "next": { "v": i + 1, "next": null } }
+    val k = match p
+      is m =>
+        val c: Node | Null = m
+        if c == null then 0 else 1
+      else => 0
+    s = s + k + (if p == null then 0 else 1))
+  s
+print(toString(f(50000)))
+"##);
+    assert_eq!(out, vec!["100000"]);
 }
 
 #[cfg(target_os = "linux")]
@@ -29377,6 +29402,10 @@ fn test_nullable_record_call_arg_no_leak() {
     // that the call's arg scope must release.
     let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
 import { range, for } from "std/iter"
+fn test_nullable_record_var_reassign_tail_recursive_no_leak() {
+    // Reassigning a `var r: P | Null` from a record-or-null before a self tail call: the
+    // projected struct must be released on every tail-call back-edge.
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
 import { toString } from "std/string"
 
 type P = { "x": Int32, "y": Int32 }
@@ -29390,4 +29419,12 @@ val f = (n: Int32): Int32 =>
 print(toString(f(20000000)))
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["10000000"]);
+val go = (i: Int32, n: Int32, acc: Int32): Int32 =>
+  var r: P | Null = null
+  r = if i % 2 == 0 then { "x": i, "y": i } else null
+  val a = acc + (if r == null then 0 else 1)
+  if i >= n then a else go(i + 1, n, a)
+print(toString(go(0, 20000000, 0)))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["10000001"]);
 }
