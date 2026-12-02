@@ -28437,3 +28437,72 @@ print(bind({ "c": "s" }))
         ]
     );
 }
+
+// Literal value sub-patterns bind nothing (no shadowing of an enclosing `n`/`ok`) and accept
+// negative numeric literals.
+#[test]
+fn test_object_pattern_literal_no_binding_and_negative() {
+    let out = run(r#"import { print } from "std/io"
+type S = { "n": Int32, "f": Float64 }
+val ok = 1
+val f = (n: Int32, s: S): String =>
+  match s
+    is { "n": -1, "f": -2.5 } => "neg"
+    is { "n": 0 } => "zero"
+    else => "other"
+print(f(5, { "n": -1, "f": -2.5 }))
+print(f(5, { "n": 0, "f": 1.0 }))
+print(f(5, { "n": 3, "f": 1.0 }))
+val g = (x: AnyVal): String =>
+  match x
+    is { "ok": true } => "yes"
+    else => "no"
+print(g({ "ok": true }))
+print(g({ "ok": false }))
+"#);
+    assert_eq!(out, vec!["neg", "zero", "other", "yes", "no"]);
+}
+
+#[test]
+fn test_object_pattern_literal_rejected_in_destructuring() {
+    let err = run_expect_err(r#"val obj = { "n": 0 }
+val { "n": 0 } = obj
+"#);
+    assert!(err.contains("only allowed in `match`"), "{err}");
+}
+
+// #74 review follow-ups: uppercase binders keep binding outside type contexts; `Error` and
+// other types work as field type tests; non-object scrutinees fail the test safely.
+#[test]
+fn test_object_pattern_type_subpatterns_edge_cases() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for } from "std/iter"
+
+val { "Count": Count } = { "Count": 3 }
+print(toString(Count))
+val addP = ({ "V": V }: { "V": Int32 }): Int32 => V + 1
+print(toString(addP({ "V": 4 })))
+[{ "K": 7 }].for(({ "K": K }: { "K": Int32 }) => print(toString(K)))
+val m = (x: { "v": Int32 }): String =>
+  match x
+    is { "v": V } => "got ${ toString(V) }"
+val err = (x: AnyVal): String =>
+  match x
+    is { "r": Error } => "err"
+    is { "r": String } => "str"
+    else => "other"
+val sane = (x: AnyVal): String =>
+  match x
+    is { "c": Int32 } => "int"
+    else => "other"
+print(m({ "v": 9 }))
+print(err({ "r": { "type": "error", "message": "m" } }))
+print(err({ "r": { "name": "n" } }))
+print(err({ "r": "s" }))
+print(sane([1, 2]))
+print(sane(5))
+print(sane({ "d": 1 }))
+"#);
+    assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
+}

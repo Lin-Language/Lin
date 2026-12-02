@@ -2836,6 +2836,17 @@ mod tests {
         Formatter::new().format_module(&module)
     }
 
+    #[test]
+    fn object_pattern_type_name_subpattern_round_trips() {
+        // Keys equal to the sub-pattern text must not collapse to the shorthand when that would
+        // change meaning; the output must be a fixed point.
+        let src = "val f = (r: AnyVal) =>\n  match r\n    is { \"c\": Int32, \"Key\": Key, \"S\": String } => 1\n    else => 2\n";
+        let once = format(src);
+        assert!(once.contains("\"c\": Int32"), "{once}");
+        assert!(once.contains("\"S\": String"), "{once}");
+        assert_eq!(format(&once), once);
+    }
+
     /// True if `src` parses with no diagnostics.
     fn parses_clean(src: &str) -> bool {
         let tokens = Lexer::new(src, 0).tokenize();

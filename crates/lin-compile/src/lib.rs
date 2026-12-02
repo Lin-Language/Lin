@@ -531,7 +531,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // payload of what was `TarEntry` changes from unit → string. Stale v5 caches must be rejected.
 // v7 (feat/computed-key-int-maps): `TypedExpr::MakeObject` gained `order: Vec<ObjEntry>`
 // (source-order object-literal entries, ADR-092); bincode is not self-describing, so bump.
-const CACHE_FORMAT_VERSION: u32 = 7;
+// v8 (fix/object-pattern-type-subpatterns): `TypedPatternField` gained `type_test`
+// (per-field `is T` test in object patterns); bincode is not self-describing, so bump.
+const CACHE_FORMAT_VERSION: u32 = 8;
 
 /// Magic prefix written at the head of every `.typed`/`.sig` cache file. Combined with the
 /// compiler version and `CACHE_FORMAT_VERSION`, this is the on-disk compatibility stamp checked

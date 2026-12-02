@@ -1067,6 +1067,12 @@ pub(crate) fn lower_object_pattern_test(
                     proven_inbounds: false,
                 });
                 let test = match &**tt {
+                    // `is Error` desugars to an object discriminant pattern: test the fetched
+                    // field with the full object-pattern lowering.
+                    TypedPattern::Object { .. } => match lower_object_pattern_test(tt, got, builder, ctx) {
+                        PatternTest::Cond(c) => c,
+                        PatternTest::Always => builder.const_temp(Const::Bool(true)),
+                    },
                     TypedPattern::TypeCheckDeep(target, named_defs, _) => {
                         let dst = builder.alloc_temp(Type::Bool);
                         builder.emit(Instruction::MatchesSchema {
