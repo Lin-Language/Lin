@@ -245,9 +245,29 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
                     dst: len, intrinsic: Intrinsic::Length, args: vec![arr_temp], ret_ty: Type::Int64,
                 });
                 let dst = builder.alloc_temp(rest_ty.clone());
+                // The rest array's static type decides its physical layout: a flat-scalar element
+                // type (Int32[], Float64[], ...) MUST be a flat array (consumers such as string
+                // interpolation read it by static type), so slice with the matching flat variant.
+                // `lin_array_slice_tagged` always yields a tagged (16-byte-slot) array.
+                let slice_fn = match rest_ty {
+                    Type::Array(e) => match &**e {
+                        Type::Int8 => "lin_flat_array_slice_i8",
+                        Type::UInt8 => "lin_flat_array_slice_u8",
+                        Type::Int16 => "lin_flat_array_slice_i16",
+                        Type::UInt16 => "lin_flat_array_slice_u16",
+                        Type::Int32 => "lin_flat_array_slice_i32",
+                        Type::UInt32 => "lin_flat_array_slice_u32",
+                        Type::Int64 => "lin_flat_array_slice_i64",
+                        Type::UInt64 => "lin_flat_array_slice_u64",
+                        Type::Float32 => "lin_flat_array_slice_f32",
+                        Type::Float64 => "lin_flat_array_slice_f64",
+                        _ => "lin_array_slice_tagged",
+                    },
+                    _ => "lin_array_slice_tagged",
+                };
                 builder.emit(Instruction::Call {
                     dst,
-                    callee: CallTarget::Named("lin_array_slice_tagged".to_string()),
+                    callee: CallTarget::Named(slice_fn.to_string()),
                     args: vec![arr_temp, start, len],
                     ret_ty: rest_ty.clone(),
                 });

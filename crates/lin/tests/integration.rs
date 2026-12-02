@@ -28991,3 +28991,56 @@ print(sane({ "d": 1 }))
 "#);
     assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
+
+#[test]
+fn test_array_rest_binding_interpolation_flat_scalars() {
+    // Issue #98: an array-destructure `...rest` of a flat-scalar array must itself be a flat
+    // array (it was built tagged while typed Int32[]), else string interpolation read it with
+    // the wrong element stride and printed garbage.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val [h, ...tail] = [1, 2, 3, 4]
+print(tail)
+print("${tail}")
+print(toString(tail))
+print("x${toString(tail)}y")
+val [hf, ...tf] = [1.5, 2.5, 3.5]
+print("${tf}")
+val f = (): Null =>
+  val [a, ...b] = [1, 2, 3, 4]
+  print("${b}")
+  print(toString(b))
+f()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[2, 3, 4]", "[2, 3, 4]", "[2, 3, 4]", "x[2, 3, 4]y",
+            "[2.5, 3.5]", "[2, 3, 4]", "[2, 3, 4]",
+        ]
+    );
+}
+
+#[test]
+fn test_rest_binding_interpolation_non_scalar() {
+    // Issue #98 companion: string/record array rest and object rest through interpolation,
+    // toString and print.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val [h3, ...t3] = ["a", "b", "c"]
+print("${t3}")
+print(toString(t3))
+val [h4, ...t4] = [{"k": 1}, {"k": 2}, {"k": 3}]
+print("${t4}")
+val { "a": x, ...rest } = { "a": 1, "b": 2, "c": "z" }
+print("${rest}")
+print(toString(rest))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"["b", "c"]"#, r#"["b", "c"]"#, r#"[{"k": 2}, {"k": 3}]"#,
+            r#"{"b": 2, "c": "z"}"#, r#"{"b": 2, "c": "z"}"#,
+        ]
+    );
+}
