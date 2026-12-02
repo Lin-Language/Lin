@@ -109,6 +109,26 @@ substring("hello", 2)       // "llo"   (omitted end defaults to length)
 substring("hello", 0, -1)   // "hell"  (strip last char)
 ```
 
+#### `substringBytes`
+
+```lin
+val substringBytes = (s: String, start: Int32, end: Int32): String
+```
+
+Substring by UTF-8 BYTE offsets: the byte-view companion to `byteAt` and `lengthBytes`. Offsets
+must fall on codepoint boundaries (they do when taken from a `byteAt` scan of ASCII delimiters).
+Negative offsets count from the byte end; out-of-range offsets clamp.
+- **`s`** — the source string.
+- **`start`** — the start byte offset (inclusive).
+- **`end`** — the end byte offset (exclusive).
+- **Returns** the bytes of `s` in `[start, end)` as a string.
+
+**Example:**
+
+```lin
+substringBytes("café!", 0, 5)   // "café"  (é is two bytes)
+```
+
 #### `indexOf`
 
 ```lin
@@ -311,10 +331,11 @@ repeat("-", 5)   // "-----"
 val at = (s: String, index: Int32): String
 ```
 
-Get the character at `index`. A negative `index` counts back from the end.
+Get the character at codepoint `index`. A negative `index` counts back from the end
+(codepoint-wise, consistent with `charCode`/`codePointAt`).
 - **`s`** — the source string.
-- **`index`** — the character index; negative counts from the end.
-- **Returns** the single-character string at the (resolved) index.
+- **`index`** — the codepoint index; negative counts from the end.
+- **Returns** the single-character string at the (resolved) index, or "" if out of range.
 
 **Example:**
 
@@ -326,6 +347,12 @@ at("hello", 0)    // "h"
 
 ```lin
 at("hello", -1)   // "o"
+```
+
+**Example:**
+
+```lin
+at("café", -1)    // "é"   (last codepoint, not last byte)
 ```
 
 #### `charCode`

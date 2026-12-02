@@ -425,7 +425,9 @@ weekday({ "year": 1970, "month": 1, "day": 1 })  // 4 (Thu)
 val dayOfYear = (d: Date): Int64
 ```
 
-The day of the year, 1-366 (Jan 1 = 1).
+The day of the year, 1-366 (Jan 1 = 1). Table lookup rather than two epoch-day conversions:
+the days before the month are a constant per month, plus one for Mar-Dec of a leap year.
+`month` is assumed in range 1-12 (the `Date` contract).
 
 ### Calendar arithmetic (never fails; clamps monthend)
 

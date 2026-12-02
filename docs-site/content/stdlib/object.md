@@ -7,8 +7,7 @@ import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, 
 ```
 
 `keys`/`values`/`entries` are tag-aware — they work on both a plain `{}`/`AnyVal` record and a typed
-index-signature map `{ K: V }` of any key type, returning keys/values in their native types.
-`merge`/`pick`/`omit`/`mapValues` are generic over
+index-signature map `{ String: T }`. `merge`/`pick`/`omit`/`mapValues` are generic over
 `{ String: T }` and return a typed map; pass them a value annotated `{ String: T }` (there is no
 implicit `AnyVal -> { String: T }` coercion). Over a typed map, key order is hash order, not insertion
 order. `get` is the idiomatic defaulted read (`m[k] ?? default`) — a bare `m[k]` already yields
@@ -29,7 +28,7 @@ val keys = <K, V>(obj: { K: V }): K[]
 
 `keys`/`values`/`entries` are tag-aware at runtime, so one function serves both a record
 (`{}`/`{ String: T }`, insertion order) and an index-signature map (hash order). `keys` is generic
-over the key type `K`: its param `{ K: V }` accepts a record literal, a typed map of ANY key
+over the key type `K`: its param `{ K: V } | {}` accepts a record literal, a typed map of ANY key
 type (`{ String: T }`, `{ UInt8: T }`, `{ DateNumber: T }`, …), or a `AnyVal` value — while
 REJECTING a non-object argument (`keys(1)`, `keys("s")`, `keys([…])` are compile errors).
 
@@ -57,19 +56,12 @@ keys({ "a": 1, "b": 2 })   // ["a", "b"]
 #### `values`
 
 ```lin
-val values = <K, V>(obj: { K: V }): V[]
+val values = (obj: { String: AnyVal } | {  }): AnyVal[]
 ```
-
-`values`/`entries` are generic over the map's key and value types, like `keys` (ADR-090): a
-`{ K: V }` map yields `V[]` / `[K, V][]` with both halves in their NATIVE types — a
-`{ UInt8: Float64 }` map gives `Float64[]` and `[UInt8, Float64][]`, so the results can be used in
-arithmetic and to re-index the map with no decode step. A null-valued entry is kept. A plain
-record or an `AnyVal` object gives `String` keys and `AnyVal` values (a record's field types are
-heterogeneous in general).
 
 Return the values of an object or map.
 - **`obj`** — a record, an index-signature map, or a `AnyVal` object.
-- **Returns** a `V[]` of the values in their native type, in key order (`AnyVal[]` for a record / `AnyVal`).
+- **Returns** a `AnyVal[]` of the values, in key order.
 
 **Example:**
 
@@ -77,22 +69,15 @@ Return the values of an object or map.
 values({ "a": 1, "b": 2 })   // [1, 2]
 ```
 
-**Example:**
-
-```lin
-{ 3: 1.5, 10: 2.25 }.values()   // [1.5, 2.25] : Float64[]
-```
-
 #### `entries`
 
 ```lin
-val entries = <K, V>(obj: { K: V }): [K, V][]
+val entries = (obj: { String: AnyVal } | {  }): AnyVal[]
 ```
 
 Return the key/value pairs of an object or map.
 - **`obj`** — a record, an index-signature map, or a `AnyVal` object.
-- **Returns** a `[K, V][]` of `[key, value]` pairs in their native types, in key order
-  (`[String, AnyVal][]` for a record / `AnyVal`).
+- **Returns** a `AnyVal[]` of `[key, value]` pairs, in key order.
 
 **Example:**
 
@@ -100,42 +85,34 @@ Return the key/value pairs of an object or map.
 entries({ "a": 1, "b": 2 })   // [["a", 1], ["b", 2]]
 ```
 
-**Example:**
-
-```lin
-{ 3: "x", 10: "y" }.entries()   // [[3, "x"], [10, "y"]] : [UInt8, String][]
-```
-
 #### `entries`
 
 ```lin
-val entries = <K, V>(obj: { K: V }, f: ([K, V]) => AnyVal): Null
+val entries = (obj: { String: AnyVal } | {  }, f: (AnyVal) => AnyVal): Null
 ```
 
 Iterate the key/value pairs of an object or map, calling `f` with each `[key, value]` pair.
 The callback-taking companion to the array-returning `entries` above — lets you write
-`obj.entries(([k, v]) => ...)` in dot-application style (like `for`/`map`). The pair is typed
-`[K, V]`, so the destructured `k`/`v` carry the map's native key and value types.
+`obj.entries(([k, v]) => ...)` in dot-application style (like `for`/`map`).
 - **`obj`** — a record, an index-signature map, or an `AnyVal` object.
-- **`f`** — callback receiving each `[key, value]` pair; its result is discarded.
+- **`f`** — callback receiving each `[key, value]` pair.
 
 **Example:**
 
 ```lin
-{ "a": 1, "b": 2 }.entries(([k, v]) => print("${ k }=${ v + 1 }"))
+{ "a": 1, "b": 2 }.entries(([k, v]) => print("${ k }=${ v }"))
 ```
 
 #### `fromEntries`
 
 ```lin
-val fromEntries = <K, V>(pairs: [K, V][]): { K: V }
+val fromEntries = <T>(pairs: [String, T][]): { String: T }
 ```
 
 Build an object from a list of `[key, value]` pairs (the inverse of `entries`). Later pairs with
-the same key overwrite earlier ones. Generic over the key type, so an integer-keyed map
-round-trips: `m.entries().fromEntries()` rebuilds a `{ UInt8: V }` from a `{ UInt8: V }`.
-- **`pairs`** — an array of `[K, V]` pairs.
-- **Returns** a `{ K: V }` map from each key to its value.
+the same key overwrite earlier ones.
+- **`pairs`** — an array of `[String, T]` pairs.
+- **Returns** a `{ String: T }` map from each key to its value.
 
 **Example:**
 
@@ -146,7 +123,7 @@ fromEntries([["a", 1], ["b", 2]])   // { "a": 1, "b": 2 }
 **Example:**
 
 ```lin
-entries(m).map(([k, v]) => [k, v * 2]).fromEntries()   // double every value
+entries(obj).map(([k, v]) => [k, v * 2]).fromEntries()   // double every value
 ```
 
 #### `merge`

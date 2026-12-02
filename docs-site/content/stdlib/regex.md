@@ -15,13 +15,6 @@ Null, a Boolean, or an array, and never an Error.
 
 ## Reference
 
-#### `Regex`
-
-```lin
-type Regex = AnyVal
-```
-
-
 #### `Match`
 
 ```lin
