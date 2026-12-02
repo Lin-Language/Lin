@@ -750,8 +750,8 @@ impl Checker {
             // generic inference (ADR-085) — e.g. `(stops): M => stops.map(...).fromEntries()`, where
             // the expected `M = { String: UInt32 }` solves `fromEntries`'s `T` and flows back up the
             // chain. `check_expr` falls through to `infer_expr` + the SAME post-pass compatibility
-            // check for any other map-returning body, so non-call bodies are unaffected. (`Map` is
-            // not in `expected_pushes_into_branches`, so the first arm does not cover this.)
+            // check for any other map-returning body, so non-call bodies are unaffected. (`Map` is also
+            // in `expected_pushes_into_branches`, so the first arm usually fires first; this arm is the fallback.)
             Some(declared @ Type::Map { .. })
                 if matches!(Self::body_tail_expr(body), Some(Expr::Call { .. } | Expr::DotCall { .. } | Expr::Object(..) | Expr::If { .. } | Expr::Match { .. })) =>
             {
@@ -1162,8 +1162,8 @@ impl Checker {
             // generic inference (ADR-085) — e.g. `(stops): M => stops.map(...).fromEntries()`, where
             // the expected `M = { String: UInt32 }` solves `fromEntries`'s `T` and flows back up the
             // chain. `check_expr` falls through to `infer_expr` + the SAME post-pass compatibility
-            // check for any other map-returning body, so non-call bodies are unaffected. (`Map` is
-            // not in `expected_pushes_into_branches`, so the first arm does not cover this.)
+            // check for any other map-returning body, so non-call bodies are unaffected. (`Map` is also
+            // in `expected_pushes_into_branches`, so the first arm usually fires first; this arm is the fallback.)
             Some(declared @ Type::Map { .. })
                 if matches!(Self::body_tail_expr(body), Some(Expr::Call { .. } | Expr::DotCall { .. } | Expr::Object(..) | Expr::If { .. } | Expr::Match { .. })) =>
             {
