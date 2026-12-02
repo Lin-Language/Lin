@@ -2262,7 +2262,12 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
             let arg0_is_stream = args.first().map(|a| matches!(a.ty(), Type::Stream(_))).unwrap_or(false)
                 && callee_generic_slot
                     .and_then(|gs| state.generics.get(&gs))
-                    .is_some_and(|g| g.origin.as_deref() == Some("std/iter"));
+                    .is_some_and(|g| {
+                        // The SAME predicate as the IR redirect (`stream_combinator_intrinsic_name`,
+                        // built from `STD_ITER_STREAM_REDIRECTS`): a std/iter export with a lazy backend.
+                        g.origin.as_deref() == Some("std/iter")
+                            && lin_common::inline_lowered::std_iter_stream_intrinsic(&g.name).is_some()
+                    });
             let generic_slot = if arg0_is_stream { None } else { callee_generic_slot };
             if let Some(gslot) = generic_slot {
                 let g = &state.generics[&gslot];

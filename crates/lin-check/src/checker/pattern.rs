@@ -129,6 +129,9 @@ impl Checker {
         let err = crate::resolve::error_type();
         match scrutinee_ty {
             Type::Union(members) if members.contains(&err) => Some(err),
+            // A stream source defers its open failure, so a bare `Stream<..>` value can still be
+            // an Error object at runtime (ADR-097): `is Error` narrows it to the Error shape.
+            Type::Stream(_) => Some(err),
             _ => None,
         }
     }

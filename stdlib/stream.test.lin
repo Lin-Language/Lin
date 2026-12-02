@@ -5,7 +5,7 @@ import { length } from "std/array"
 import { split, join } from "std/string"
 // Generic combinators now come from std/iter and dispatch to the lazy stream backend on a stream
 // receiver (std/iter unification, Stage 3/4). `map as amap` is the array map used inside quoteFields.
-import { map as amap, map, filter, take, drop, reduce, for, find, some, every, flatMap, takeWhile, dropWhile, concat } from "std/iter"
+import { pairwise, sliding, intersperse, map as amap, map, filter, take, drop, reduce, for, find, some, every, flatMap, takeWhile, dropWhile, concat } from "std/iter"
 
 // Each test writes its own fixture file (a unique path) then reads it back through a stream.
 // Streams are affine (single-use), so a fresh stream is opened per test.
@@ -33,6 +33,16 @@ val isErr = (r: AnyVal): Boolean =>
     is Error => true
     else => false
 val unwrapInts = (r: AnyVal): Int32[] =>
+  match r
+    is Error => []
+    else => r
+// `is Error` on a source stream is a runtime tag test that narrows the binding to the Error shape.
+val openMessage = (s: Stream<UInt8[]>): String =>
+  match s
+    is Error => s["message"]
+    else => "stream"
+val opaqueCollect = (s: Stream) => s.collect()
+val unwrapAnyArr = (r: AnyVal): AnyVal[] =>
   match r
     is Error => []
     else => r
@@ -302,6 +312,37 @@ val s = suite("std/stream", [
     val bytes = readStream(fixture).chunks(2).collect()
     [
       expect(length(bytes)).toBe(3)
+    ]
+  ),
+
+  test("is Error on a stream whose open failed narrows to the Error", () =>
+    writeFile(fixture, "ok")
+    [
+      expect(length(openMessage(readStream("/tmp/lin_stream_test_does_not_exist.txt"))) > 5).toBe(true),
+      expect(openMessage(readStream(fixture))).toBe("stream")
+    ]
+  ),
+
+  test("collect gathers items for adapters whose element is not UInt8[]", () =>
+    writeFile(fixture, "a\nb\nc")
+    val pairs = unwrapAnyArr(readStream(fixture)
+      .lines()
+      .pairwise()
+      .collect())
+    val wins = unwrapAnyArr(readStream(fixture)
+      .lines()
+      .sliding(2)
+      .collect())
+    val sep = unwrapAnyArr(readStream(fixture)
+      .lines()
+      .intersperse("-")
+      .collect())
+    val opaque = unwrapAnyArr(opaqueCollect(readStream(fixture).lines()))
+    [
+      expect(length(pairs)).toBe(2),
+      expect(length(wins)).toBe(2),
+      expect(length(sep)).toBe(5),
+      expect(length(opaque)).toBe(3)
     ]
   ),
 

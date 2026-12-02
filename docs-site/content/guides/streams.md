@@ -69,7 +69,7 @@ returns an `Error` from the terminal rather than trapping.
 | `for(f)` | `Null \| Error` | Run a side effect per item |
 | `find(f)` / `some(f)` / `every(f)` | `… \| Error` | Short-circuiting queries |
 | `readText()` | `String \| Error` | Drain all bytes into one string |
-| `collect()` | `UInt8[] \| Error` | Drain all bytes into one buffer |
+| `collect()` | `UInt8[] \| Error` for a byte stream (one concatenated buffer); `T[] \| Error` for any other `Stream<T>` | Drain the stream |
 | `drain()` | `Null \| Error` | Force a sink to completion (see below) |
 
 ```lin
