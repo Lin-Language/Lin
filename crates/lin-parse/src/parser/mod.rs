@@ -43,11 +43,32 @@ pub struct Parser {
     /// operand to enforce the JS-style "no unparenthesised mix of `??` with `&&`/`||`" rule
     /// (ADR-065). It is a transient signal, snapshotted and reset by `parse_coalesce_expr`.
     produced_unparenthesized_logical: bool,
+    /// Original source as chars (token spans are char offsets). Optional: only used to quote
+    /// the exact source text of a token in diagnostic hints. Set via `with_source`.
+    source: Option<Vec<char>>,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0, diagnostics: Vec::new(), error_count_at_stmt_start: 0, suppress_is_has: false, match_arm_floor: None, in_return_type: false, produced_unparenthesized_logical: false }
+        Self { tokens, pos: 0, diagnostics: Vec::new(), error_count_at_stmt_start: 0, suppress_is_has: false, match_arm_floor: None, in_return_type: false, produced_unparenthesized_logical: false, source: None }
+    }
+
+    /// Attach the source text so diagnostics can quote tokens verbatim (e.g. `is 1.0 =>`).
+    pub fn with_source(mut self, source: &str) -> Self {
+        self.source = Some(source.chars().collect());
+        self
+    }
+
+    /// Exact source text covered by `span`, when the source was attached.
+    pub(crate) fn source_text(&self, span: Span) -> Option<String> {
+        let src = self.source.as_ref()?;
+        let (a, b) = (span.start as usize, span.end as usize);
+        if a < b && b <= src.len() { Some(src[a..b].iter().collect()) } else { None }
+    }
+
+    /// Kind of the token after the current one.
+    pub(crate) fn peek_next_kind(&self) -> TokenKind {
+        self.tokens.get(self.pos + 1).map(|t| t.kind.clone()).unwrap_or(TokenKind::Eof)
     }
 
     pub fn parse_module(&mut self) -> Module {
@@ -773,5 +794,64 @@ mod bare_key_record_hint_tests {
             diags.is_empty(),
             "a valid quoted-key record type must produce no diagnostics; got: {diags:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod bare_arm_hint_tests {
+    use super::*;
+    use lin_lex::Lexer;
+
+    /// Help text of the first diagnostic for `source` (parsed with source attached).
+    fn first_help(source: &str) -> String {
+        let tokens = Lexer::new(source, 0).tokenize();
+        let mut parser = Parser::new(tokens).with_source(source);
+        let _ = parser.parse_module();
+        let d = parser.diagnostics.first().expect("expected a diagnostic");
+        assert!(d.message.contains("must start with"), "unexpected message: {}", d.message);
+        format!("{:?}", d.help)
+    }
+
+    fn hint(lit: &str) -> String {
+        first_help(&format!("val r = match x\n  {lit} => 1\n  else => 2\n"))
+    }
+
+    #[test]
+    fn float_hint_keeps_decimal() {
+        assert!(hint("1.0").contains("`is 1.0 =>`"), "{}", hint("1.0"));
+    }
+
+    #[test]
+    fn suffixed_and_hex_hint_use_source_spelling() {
+        assert!(hint("0u8").contains("`is 0u8 =>`"), "{}", hint("0u8"));
+        assert!(hint("0xFF").contains("`is 0xFF =>`"), "{}", hint("0xFF"));
+    }
+
+    #[test]
+    fn string_hint_is_verbatim() {
+        let h = hint("\"a$b\"");
+        assert!(h.contains("`is \\\"a$b\\\" =>`"), "{h}");
+    }
+
+    #[test]
+    fn capitalised_ident_hint() {
+        assert!(hint("Int").contains("`is Int =>`"), "{}", hint("Int"));
+    }
+
+    #[test]
+    fn guard_only_arm_hint() {
+        let h = first_help("val r = match x\n  when x > 1 => 1\n  else => 2\n");
+        assert!(h.contains("else when"), "{h}");
+    }
+
+    #[test]
+    fn inline_match_bare_arm_reports_arm_error_not_rparen() {
+        let src = "val r = (match x\n  is 1 => 10\n  2 => 20\n  else => 0)\n";
+        let tokens = Lexer::new(src, 0).tokenize();
+        let mut parser = Parser::new(tokens).with_source(src);
+        let _ = parser.parse_module();
+        let msgs: Vec<_> = parser.diagnostics.iter().map(|d| d.message.clone()).collect();
+        assert!(msgs.iter().any(|m| m.contains("must start with")), "{msgs:?}");
+        assert!(!msgs.iter().any(|m| m.contains("RParen")), "{msgs:?}");
     }
 }

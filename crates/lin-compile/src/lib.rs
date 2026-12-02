@@ -679,7 +679,7 @@ fn tag_diagnostics(diags: Vec<lin_common::Diagnostic>, file: Option<&str>) -> Ve
 /// Returns Err with parse diagnostics if any parse errors occurred.
 fn parse_source(source: &str) -> Result<Module, Vec<lin_common::Diagnostic>> {
     let tokens = Lexer::new(source, 0).tokenize();
-    let mut parser = Parser::new(tokens);
+    let mut parser = Parser::new(tokens).with_source(source);
     let module = parser.parse_module();
     if !parser.diagnostics.is_empty() {
         return Err(parser.diagnostics);

@@ -35,9 +35,16 @@ impl Parser {
                     TokenKind::True => "did you mean `is true =>`?".to_string(),
                     TokenKind::False => "did you mean `is false =>`?".to_string(),
                     TokenKind::Null => "did you mean `is null =>`?".to_string(),
-                    TokenKind::IntLit(v, _) => format!("did you mean `is {} =>`?", v),
-                    TokenKind::StringLit(s) => format!("did you mean `is {:?} =>`?", s),
-                    TokenKind::FloatLit(v, _) => format!("did you mean `is {} =>`?", v),
+                    TokenKind::IntLit(..) | TokenKind::FloatLit(..) | TokenKind::StringLit(_) => {
+                        match self.source_text(span) {
+                            Some(t) => format!("did you mean `is {} =>`?", t),
+                            None => "write `is <literal> =>`".to_string(),
+                        }
+                    }
+                    TokenKind::Ident(n) if n.chars().next().map_or(false, |c| c.is_uppercase()) => {
+                        format!("did you mean `is {} =>`?", n)
+                    }
+                    TokenKind::When => "a guard-only arm needs a head: write `else when <cond> =>`".to_string(),
                     _ => "write `is <pattern> =>`, `has <pattern> =>` or `else =>`".to_string(),
                 };
                 self.diagnostics.push(
@@ -282,7 +289,7 @@ mod bare_match_arm_tests {
 
     fn diags(source: &str) -> Vec<Diagnostic> {
         let tokens = Lexer::new(source, 0).tokenize();
-        let mut parser = Parser::new(tokens);
+        let mut parser = Parser::new(tokens).with_source(source);
         let _ = parser.parse_module();
         parser.diagnostics
     }
