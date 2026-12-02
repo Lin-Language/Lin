@@ -45,15 +45,18 @@ fn compiler_fingerprint() {
     let mut files = Vec::new();
     for krate in ["lin-common", "lin-lex", "lin-parse", "lin-check", "lin-ir", "lin-compile"] {
         let root = crates.join(krate);
-        println!("cargo:rerun-if-changed={}", root.join("src").display());
-        collect_files(&root.join("src"), &mut files);
+        collect_filtered(&root.join("src"), "rs", &mut files);
+        files.push(root.join("Cargo.toml"));
     }
-    let stdlib = workspace.join("stdlib");
-    println!("cargo:rerun-if-changed={}", stdlib.display());
-    collect_files(&stdlib, &mut files);
-    let lock = workspace.join("Cargo.lock");
-    println!("cargo:rerun-if-changed={}", lock.display());
-    files.push(lock);
+    // Stdlib sources (the `include_str!` targets). Only `*.lin`, never dot-dirs: `lin test
+    // stdlib/` writes `stdlib/.lin-cache/`, which must not perturb the fingerprint.
+    collect_filtered(&workspace.join("stdlib"), "lin", &mut files);
+    files.push(workspace.join("Cargo.toml"));
+    files.push(workspace.join("Cargo.lock"));
+    files.retain(|f| f.exists());
+    for f in &files {
+        println!("cargo:rerun-if-changed={}", f.display());
+    }
     files.sort();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for f in &files {
@@ -68,6 +71,23 @@ fn compiler_fingerprint() {
         }
     }
     println!("cargo:rustc-env=LIN_COMPILER_FINGERPRINT={:016x}", h);
+}
+
+/// Collect files with extension `ext` under `dir`, skipping dot-directories and dot-files
+/// (editor swap files, `.lin-cache`).
+fn collect_filtered(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            collect_filtered(&p, ext, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {
+            out.push(p);
+        }
+    }
 }
 
 fn runtime_stamp() {

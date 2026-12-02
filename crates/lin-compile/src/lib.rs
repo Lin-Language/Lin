@@ -537,7 +537,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // expected type is now computed in that type; cached typed modules carry the old semantics.
 //
 // NOTE: `COMPILER_FINGERPRINT` (a build.rs hash of the lex/parse/check/ir/stdlib sources, issue
-// #138) is folded into both the stamp and the key salt, so ordinary compiler changes invalidate
+// #138; covers lin-common/lex/parse/check/ir/compile + stdlib `*.lin`) is folded into both the stamp and the key salt, so ordinary compiler changes invalidate
 // the cache automatically. `CACHE_FORMAT_VERSION` is now only a belt-and-braces layout marker.
 const CACHE_FORMAT_VERSION: u32 = 10;
 
@@ -2279,7 +2279,9 @@ fn find_runtime_bc() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod link_error_tests {
+mod cache_tests {
+    use super::*;
+
     #[test]
     fn cache_entry_from_different_compiler_fingerprint_is_ignored() {
         let payload = b"payload";
@@ -2289,6 +2291,10 @@ mod link_error_tests {
         foreign.extend_from_slice(payload);
         assert!(verify_stamp(&foreign).is_none(), "foreign-fingerprint cache must be a miss");
     }
+}
+
+#[cfg(test)]
+mod link_error_tests {
 
     use super::*;
 
