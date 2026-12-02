@@ -1,7 +1,7 @@
 name: Package dry run
 
 # Runs the real release packaging (build-binaries.yml) on pull requests WITHOUT publishing:
-# linux-x64 only (cost), no Marketplace publish, no release upload. build-binaries.yml's
+# Linux only, x64 + arm64 (cost), no Marketplace publish, no release upload. build-binaries.yml's
 # "Verify packages" step unpacks the tarball + VSIX and builds/tests/runs programs with them in an
 # environment with no C compiler, so packaging changes are exercised before they reach master
 # (where every push publishes the VSIX). The macOS leg is skipped here to save runner time; it
