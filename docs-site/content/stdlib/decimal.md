@@ -17,13 +17,6 @@ A Decimal cannot be transferred across workers, since the handle is a pointer.
 
 ## Reference
 
-#### `Decimal`
-
-```lin
-type Decimal = AnyVal
-```
-
-
 #### `RoundingMode`
 
 ```lin

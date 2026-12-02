@@ -1804,7 +1804,7 @@ unsafe fn check_merge_key_kinds(dst: *const LinMap, src: *const LinMap) {
 }
 
 /// Copy one entry (identified by its raw order-array key bits) from `src` into `dst`,
-/// reconciling the two maps' KEY KINDS (ADR-089). The checker types every merge, but a source
+/// reconciling the two maps' KEY KINDS (ADR-092). The checker types every merge, but a source
 /// that is statically a generic `T` / `AnyVal` can be a map of the other key kind at runtime:
 /// - same kind: copied verbatim;
 /// - int-keyed `src` → String-keyed `dst`: the integer key becomes its decimal string (signed or
@@ -1976,7 +1976,7 @@ mod tests {
         (ptr, tv)
     }
 
-    /// ADR-089: a String-keyed source merged into an int-keyed map is a RUNTIME FAULT (an Error
+    /// ADR-092: a String-keyed source merged into an int-keyed map is a RUNTIME FAULT (an Error
     /// at an async boundary — never `process::exit` there, never a silent key conversion that
     /// could wrap `"18446744073709551615"` to -1 or drop a key out of the destination's range).
     #[test]
@@ -1998,7 +1998,7 @@ mod tests {
         }
     }
 
-    /// ADR-089: an int-keyed source merged into a String-keyed map converts each key to its
+    /// ADR-092: an int-keyed source merged into a String-keyed map converts each key to its
     /// decimal string — unsigned when the source map is unsigned-keyed.
     #[test]
     fn merge_int_keys_into_string_map_stringifies() {

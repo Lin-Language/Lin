@@ -19,23 +19,46 @@ on:
         type: string
         required: false
         default: "latest"
+      publish:
+        description: "Publish the VSIX to the VS Code Marketplace (when VSCE_PAT is available). false = packaging dry run."
+        type: boolean
+        required: false
+        default: true
+      linux_only:
+        description: "Build only the linux-x64 leg (cheap PR dry run)."
+        type: boolean
+        required: false
+        default: false
 
 jobs:
+  # The build matrix, as JSON, so `linux_only` can drop the macOS leg. (A matrix `exclude:` cannot
+  # remove `include:`-only entries, hence a computed matrix.)
+  matrix:
+    name: Select platforms
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          LINUX_ONLY: ${{ inputs.linux_only }}
+        run: |
+          # lin_features: link LLD into lin for the bundled no-C-compiler toolchain (ADR-089).
+          linux='{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","artifact":"lin-linux-x86_64","vsix_platform":"linux-x64","lin_features":"--features embedded-lld"}'
+          macos='{"os":"macos-latest","target":"aarch64-apple-darwin","artifact":"lin-macos-arm64","vsix_platform":"darwin-arm64","lin_features":""}'
+          if [ "$LINUX_ONLY" = "true" ]; then
+            echo "matrix={\"include\":[$linux]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix={\"include\":[$linux,$macos]}" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.artifact }})
+    needs: matrix
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            artifact: lin-linux-x86_64
-            vsix_platform: linux-x64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: lin-macos-arm64
-            vsix_platform: darwin-arm64
+      matrix: ${{ fromJSON(needs.matrix.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v4
@@ -50,8 +73,10 @@ jobs:
           echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-22 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-22.list
           sudo apt-get update
+          # liblld-22-dev (lld static libs, linked into lin) and musl-tools (musl-gcc, builds the
+          # runtime's C deps for musl) are for the bundled link toolchain (ADR-089).
           sudo apt-get install -y --no-install-recommends \
-            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev
+            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev liblld-22-dev musl-tools
           echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
 
       - name: Install LLVM 22 (macOS)
@@ -79,9 +104,19 @@ jobs:
 
       - name: Build release binaries
         run: |
-          cargo build --release -p lin --target ${{ matrix.target }}
+          cargo build --release -p lin --target ${{ matrix.target }} ${{ matrix.lin_features }}
           cargo build --release -p lin-lsp --target ${{ matrix.target }}
           cargo build --release -p lin-runtime --target ${{ matrix.target }}
+
+      - name: Assemble bundled link toolchain (Linux)
+        # Static musl sysroot + musl liblin_runtime.a (the linker itself is embedded in lin), so
+        # `lin build` works with no C compiler installed (ADR-089). The script adds the musl Rust
+        # target, builds the musl runtime, stamps it for this lin, and smoke-tests a build with an
+        # empty PATH using the release `lin`.
+        if: runner.os == 'Linux'
+        run: |
+          LIN_BIN=target/${{ matrix.target }}/release/lin scripts/build-toolchain.sh target/lin-toolchain
+          du -sh target/lin-toolchain
 
       - name: Strip binaries
         run: |
@@ -94,7 +129,13 @@ jobs:
           cp target/${{ matrix.target }}/release/lin dist/lin
           cp target/${{ matrix.target }}/release/lin-lsp dist/lin-lsp
           cp target/${{ matrix.target }}/release/liblin_runtime.a dist/liblin_runtime.a
-          cd dist && tar -czf ../${{ matrix.artifact }}.tar.gz lin lin-lsp liblin_runtime.a
+          files="lin lin-lsp liblin_runtime.a"
+          if [ -d target/lin-toolchain ]; then
+            cp -R target/lin-toolchain dist/toolchain
+            files="$files toolchain"
+          fi
+          cd dist && tar -czf ../${{ matrix.artifact }}.tar.gz $files
+          ls -l ../${{ matrix.artifact }}.tar.gz
 
       - name: Package platform-specific VSIX
         env:
@@ -104,6 +145,10 @@ jobs:
           cp target/${{ matrix.target }}/release/lin              editors/vscode/bin/${{ matrix.vsix_platform }}/lin
           cp target/${{ matrix.target }}/release/lin-lsp          editors/vscode/bin/${{ matrix.vsix_platform }}/lin-lsp
           cp target/${{ matrix.target }}/release/liblin_runtime.a editors/vscode/bin/${{ matrix.vsix_platform }}/liblin_runtime.a
+          if [ -d target/lin-toolchain ]; then
+            rm -rf editors/vscode/bin/${{ matrix.vsix_platform }}/toolchain
+            cp -R target/lin-toolchain editors/vscode/bin/${{ matrix.vsix_platform }}/toolchain
+          fi
           cp logo.png editors/vscode/icon.png
           cd editors/vscode
           npm install
@@ -118,8 +163,18 @@ jobs:
             --target ${{ matrix.vsix_platform }} \
             -o ../../lin-lang-${{ matrix.vsix_platform }}.vsix
 
+      - name: Verify packages (Linux)
+        # Unpack the tarball + VSIX as a user would and build/test/run programs with them in an
+        # environment with no C compiler or linker at all — BEFORE anything is published.
+        if: runner.os == 'Linux'
+        run: |
+          scripts/verify-package.sh \
+            ${{ matrix.artifact }}.tar.gz \
+            lin-lang-${{ matrix.vsix_platform }}.vsix \
+            ${{ matrix.vsix_platform }}
+
       - name: Publish to VS Code Marketplace
-        if: env.VSCE_PAT != ''
+        if: inputs.publish && env.VSCE_PAT != ''
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         working-directory: editors/vscode

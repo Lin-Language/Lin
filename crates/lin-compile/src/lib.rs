@@ -16,6 +16,9 @@ use lin_parse::ast::{Module, Stmt};
 use lin_parse::Parser;
 use lin_ir::{lower_module_with_imports, rc_elide};
 
+mod toolchain;
+pub use toolchain::{run_embedded_lld, LLD_SUBCOMMAND, RUNTIME_STAMP, STAMP_SUBCOMMAND};
+
 #[derive(Debug)]
 pub struct CompileOptions {
     pub source_path: PathBuf,
@@ -527,7 +530,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // (newtype variant). The bincode discriminant shifts for every variant after `Promise`, and the
 // payload of what was `TarEntry` changes from unit → string. Stale v5 caches must be rejected.
 // v7 (feat/computed-key-int-maps): `TypedExpr::MakeObject` gained `order: Vec<ObjEntry>`
-// (source-order object-literal entries, ADR-089); bincode is not self-describing, so bump.
+// (source-order object-literal entries, ADR-092); bincode is not self-describing, so bump.
 const CACHE_FORMAT_VERSION: u32 = 7;
 
 /// Magic prefix written at the head of every `.typed`/`.sig` cache file. Combined with the
@@ -1562,10 +1565,21 @@ fn classify_link_failure(raw: &str) -> String {
     // means a component the compiler should have provided is missing — a compiler/stdlib bug, not
     // a user mistake. With the checker's "module has no export" error (Fix 1) this is now
     // unreachable from a user import typo, but keep the safety net.
-    if raw.contains("undefined reference to") {
+    // GNU ld spells it "undefined reference to `sym'"; lld (the bundled toolchain, ADR-089)
+    // spells it "error: undefined symbol: sym" (or "undefined hidden/protected symbol: sym" for a
+    // symbol with non-default visibility).
+    let undefined_marker = [
+        "undefined reference to",
+        "undefined symbol: ",
+        "undefined hidden symbol: ",
+        "undefined protected symbol: ",
+    ]
+    .into_iter()
+    .find(|m| raw.contains(m));
+    if let Some(marker) = undefined_marker {
         // Pull the first referenced symbol for bug-reportability, if we can.
         let symbol = raw
-            .split("undefined reference to")
+            .split(marker)
             .nth(1)
             .and_then(|rest| {
                 let rest = rest.trim_start();
@@ -1707,6 +1721,38 @@ fn select_link_detail_lines(detail: &str) -> Vec<&str> {
 }
 
 fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: bool, pgo: &PgoMode, debug: bool) -> Result<(), CompileError> {
+    let pgo_gen = matches!(pgo, PgoMode::Generate);
+
+    // Pick the link path (ADR-089): the embedded lld + bundled static-musl sysroot when installed
+    // next to `lin` (Linux only), otherwise the system `cc`. Some builds always need the system
+    // toolchain: coverage/PGO instrumentation (clang's profile runtime), user `import foreign`
+    // libraries (a fully static musl binary can't link glibc shared libraries / host archives),
+    // and an explicit `LIN_RUNTIME_LIB` (it names a host runtime archive for the `cc` path).
+    let system_reason: Option<&str> = if coverage || pgo_gen {
+        Some("coverage/profiling instrumentation needs clang")
+    } else if !foreign_libs.is_empty() {
+        Some("it links `import foreign` libraries")
+    } else if std::env::var_os("LIN_RUNTIME_LIB").map_or(false, |v| !v.is_empty()) {
+        Some("LIN_RUNTIME_LIB selects a runtime archive for the system linker")
+    } else {
+        None
+    };
+    let pref = toolchain::linker_pref_from_env().map_err(CompileError::Link)?;
+    let status = if pref == toolchain::LinkerPref::System {
+        toolchain::ToolchainStatus::NotInstalled
+    } else {
+        toolchain::find_bundled_toolchain()
+    };
+    let choice = toolchain::choose_linker(pref, cfg!(target_os = "linux"), system_reason, status)
+        .map_err(CompileError::Link)?;
+    let bundled_problem = match choice {
+        toolchain::LinkerChoice::Bundled(tc) => return link_bundled(&tc, obj_path, output_path),
+        toolchain::LinkerChoice::System { bundled_problem } => bundled_problem,
+    };
+    if let Some(problem) = &bundled_problem {
+        eprintln!("warning: {}; linking with the system C compiler instead", problem);
+    }
+
     // Find the lin-runtime static library.
     let runtime_lib = find_runtime_lib();
 
@@ -1714,7 +1760,6 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     // instead drive the link through clang, because the LLVM profile runtime
     // (`libclang_rt.profile`) and the `-fprofile-instr-generate` flag that pulls it in are
     // clang's — gcc doesn't understand them. clang locates the correct host-arch runtime itself.
-    let pgo_gen = matches!(pgo, PgoMode::Generate);
     let driver = if coverage || pgo_gen { coverage_link_driver() } else { "cc".to_string() };
 
     let mut cmd = Command::new(&driver);
@@ -1854,18 +1899,25 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     // user-facing message by `classify_link_failure` (no `ld`/`collect2`/`linker` wording leaks to
     // the user). A successful link normally writes nothing, so capturing doesn't change observable
     // behaviour on success.
+    log_link_command(&cmd);
     let output = cmd.output().map_err(|e| {
-        CompileError::Link(format!(
-            "could not build your program: the build toolchain could not be run ({})",
-            e
-        ))
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CompileError::Link(toolchain::missing_system_toolchain_message(
+                &driver,
+                system_reason,
+                bundled_problem.as_deref(),
+            ))
+        } else {
+            CompileError::Link(format!(
+                "could not build your program: the build toolchain could not be run ({})",
+                e
+            ))
+        }
     })?;
 
+    log_link_output(&output);
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let combined = format!("{}\n{}", stderr, stdout);
-        return Err(CompileError::Link(classify_link_failure(&combined)));
+        return Err(CompileError::Link(classify_link_failure(&link_failure_text(&output))));
     }
 
     // macOS-only, best-effort: rewrite the executable's load commands for each vendored dylib to
@@ -1874,6 +1926,81 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     macos_fixup_dylib_rpaths(output_path, foreign_libs);
 
     Ok(())
+}
+
+/// Link through the bundled lld + static-musl toolchain (ADR-089). Produces a fully static
+/// executable; needs no system C compiler. The runtime archive is the toolchain's own musl build
+/// (`<toolchain>/sysroot/liblin_runtime.a`) — `LIN_RUNTIME_LIB` / `find_runtime_lib()` locate the
+/// HOST (glibc) runtime for the system-`cc` path and are deliberately not consulted here.
+fn link_bundled(tc: &toolchain::BundledToolchain, obj_path: &Path, output_path: &Path) -> Result<(), CompileError> {
+    let mut cmd = tc.link_command(obj_path, output_path);
+    log_link_command(&cmd);
+    let output = cmd.output().map_err(|e| {
+        CompileError::Link(format!(
+            "could not build your program: Lin's built-in linker ({}) could not be run ({}). \
+Reinstall Lin, or set LIN_LINKER=system to use an installed gcc/clang instead",
+            tc.lin_exe.display(),
+            e
+        ))
+    })?;
+    log_link_output(&output);
+    if !output.status.success() {
+        return Err(CompileError::Link(classify_link_failure(&link_failure_text(&output))));
+    }
+    Ok(())
+}
+
+/// `LIN_LINK_VERBOSE=1`: print the exact link command (and, via `log_link_output`, the linker's
+/// raw status/stdout/stderr) to stderr. The user-facing failure message is deliberately
+/// jargon-free (`classify_link_failure`), so this is the escape hatch for diagnosing link problems.
+fn link_verbose() -> bool {
+    std::env::var_os("LIN_LINK_VERBOSE").map_or(false, |v| !v.is_empty() && v != "0")
+}
+
+fn log_link_command(cmd: &Command) {
+    if !link_verbose() {
+        return;
+    }
+    let envs: Vec<String> = cmd
+        .get_envs()
+        .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default()))
+        .collect();
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    eprintln!(
+        "[lin link] {}{} {}",
+        if envs.is_empty() { String::new() } else { format!("{} ", envs.join(" ")) },
+        cmd.get_program().to_string_lossy(),
+        args.join(" ")
+    );
+}
+
+fn log_link_output(output: &std::process::Output) {
+    if !link_verbose() {
+        return;
+    }
+    eprintln!("[lin link] status: {}", output.status);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.trim().is_empty() {
+        eprintln!("[lin link] stdout:\n{}", stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        eprintln!("[lin link] stderr:\n{}", stderr.trim_end());
+    }
+}
+
+/// The text `classify_link_failure` sees: the linker's stderr + stdout, or — when it printed
+/// nothing (e.g. it was killed by a signal) — its exit status, so the `(details: …)` line is never
+/// empty.
+fn link_failure_text(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let combined = format!("{}\n{}", stderr, stdout);
+    if combined.trim().is_empty() {
+        format!("linker exited without output ({})", output.status)
+    } else {
+        combined
+    }
 }
 
 /// macOS post-link fixup (best-effort, no-op on every other OS).
@@ -2203,6 +2330,21 @@ ld: warning: b";
         let msg = classify_link_failure(raw);
         // With nothing better, warnings are still surfaced rather than empty details.
         assert!(msg.contains("ld: warning: a"), "expected warning fallback: {msg}");
+    }
+
+    #[test]
+    fn lld_undefined_symbol_is_classified_as_internal() {
+        // The bundled toolchain's lld wording (ADR-089).
+        let raw = "\
+ld.lld: error: undefined symbol: lin_process_spawn
+>>> referenced by main.o:(main)";
+        let msg = classify_link_failure(raw);
+        assert!(msg.contains("an internal component was missing"), "{msg}");
+        assert!(msg.contains("`lin_process_spawn`"), "{msg}");
+
+        let raw = "ld.lld: error: undefined hidden symbol: lin_string_concat\n>>> referenced by x.o";
+        let msg = classify_link_failure(raw);
+        assert!(msg.contains("`lin_string_concat`"), "{msg}");
     }
 
     #[test]

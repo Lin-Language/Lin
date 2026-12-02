@@ -28,6 +28,22 @@ enum Commands {
 }
 
 fn main() {
+    // Hidden internal entry points (ADR-089), handled before clap so their arguments (raw ld.lld
+    // flags) are passed through untouched: the embedded linker, and the runtime stamp that
+    // scripts/build-toolchain.sh records in the bundled toolchain.
+    let first = std::env::args_os().nth(1);
+    match first.as_ref().and_then(|a| a.to_str()) {
+        Some(lin_compile::LLD_SUBCOMMAND) => {
+            let args: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
+            std::process::exit(lin_compile::run_embedded_lld(&args))
+        }
+        Some(lin_compile::STAMP_SUBCOMMAND) => {
+            println!("{}", lin_compile::RUNTIME_STAMP);
+            return;
+        }
+        _ => {}
+    }
+
     let cli = Cli::parse();
     match cli.command {
         Commands::Build(args) => cmd::build::run(&args),

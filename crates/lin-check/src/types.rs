@@ -363,7 +363,7 @@ impl Type {
 
     /// True when an integer MAP KEY type is unsigned — an unsigned integer, or a union whose
     /// members all are (mirrors `is_int_map_key`). The runtime then formats the map's keys as
-    /// `u64` (`KEY_FLAG_UNSIGNED`, ADR-089).
+    /// `u64` (`KEY_FLAG_UNSIGNED`, ADR-092).
     pub fn is_unsigned_map_key(&self) -> bool {
         match self {
             t if t.is_unsigned() => true,

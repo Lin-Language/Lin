@@ -1154,7 +1154,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // record is a packed struct, NOT a LinMap; storing it raw under TAG_RECORD makes the
             // object's serialize/release walk it as map entries → heap corruption. MATERIALIZE
             // each sealed field value to a boxed LinMap (sealed→Json Coerce) first.
-            // Entries are LOWERED (evaluated) in source order (ADR-089); an empty `order` (a
+            // Entries are LOWERED (evaluated) in source order (ADR-092); an empty `order` (a
             // synthesized literal) uses the legacy spreads → fields → computed order.
             let entry_order = if order.is_empty() {
                 lin_check::typed_ir::default_obj_entry_order(fields.len(), spreads.len(), computed_fields.len())

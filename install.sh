@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/Lin-Language/Lin/master/install.sh | sh
 #
 # Environment overrides:
-#   LIN_LIB_DIR   where the three co-located files go   (default: /usr/local/lib/lin)
+#   LIN_LIB_DIR   where the co-located files go         (default: /usr/local/lib/lin)
 #   LIN_BIN_DIR   where the `lin` symlink is placed      (default: /usr/local/bin)
 #   LIN_VERSION   release tag to install                 (default: newest stable release)
 #                 e.g. "1.2.0" or "v1.2.0" both resolve to tag v1.2.0.
@@ -51,15 +51,6 @@ esac
 command -v curl >/dev/null 2>&1 || error "curl is required but not found on your \$PATH"
 command -v tar  >/dev/null 2>&1 || error "tar is required but not found on your \$PATH"
 
-# `lin build` shells out to a C linker. Warn (don't fail) if none is present.
-if ! command -v cc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
-  if [ "$os" = "Darwin" ]; then
-    warn "no C linker found. Install Xcode Command Line Tools: xcode-select --install"
-  else
-    warn "no C linker found. Install one, e.g.: sudo apt-get install clang   (or gcc)"
-  fi
-fi
-
 # ---- privilege escalation -------------------------------------------------
 # Use sudo only for paths we cannot already write to.
 SUDO=""
@@ -86,7 +77,12 @@ fi
 # rolling `latest` bleeding-edge prerelease is intentionally NOT installed).
 # An explicit version resolves to the tag v<X.Y.Z>, accepting both "1.2.0" and
 # "v1.2.0".
-if [ -z "${LIN_VERSION:-}" ] || [ "$VERSION" = "latest" ]; then
+if [ -n "${LIN_DOWNLOAD_URL:-}" ]; then
+  # Undocumented testing hook (CI's package verification installs a freshly built tarball via a
+  # file:// URL).
+  release_label="$LIN_DOWNLOAD_URL"
+  url="$LIN_DOWNLOAD_URL"
+elif [ -z "${LIN_VERSION:-}" ] || [ "$VERSION" = "latest" ]; then
   release_label="newest stable release"
   url="https://github.com/${REPO}/releases/latest/download/${artifact}.tar.gz"
 else
@@ -114,6 +110,23 @@ info "installing to $LIB_DIR"
 $SUDO mkdir -p "$LIB_DIR"
 $SUDO cp "$tmp/lin" "$tmp/lin-lsp" "$tmp/liblin_runtime.a" "$LIB_DIR/"
 $SUDO chmod +x "$LIB_DIR/lin" "$LIB_DIR/lin-lsp"
+# Linux releases bundle a self-contained link toolchain (lld + static musl, ADR-089) so programs
+# can be built without a system C compiler. Replace any previous copy wholesale.
+$SUDO rm -rf "$LIB_DIR/toolchain"
+if [ -d "$tmp/toolchain" ]; then
+  $SUDO cp -R "$tmp/toolchain" "$LIB_DIR/toolchain"
+fi
+
+# `lin build` links with the bundled toolchain when present (Linux), else shells out to the
+# system C compiler. Warn (don't fail) if neither is available.
+if [ ! -f "$LIB_DIR/toolchain/STAMP" ] \
+   && ! command -v cc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
+  if [ "$os" = "Darwin" ]; then
+    warn "no C linker found. Install Xcode Command Line Tools: xcode-select --install"
+  else
+    warn "no C linker found. Install one, e.g.: sudo apt-get install clang   (or gcc)"
+  fi
+fi
 
 info "linking $BIN_DIR/lin"
 $SUDO mkdir -p "$BIN_DIR"

@@ -22,7 +22,7 @@ combinators (sortBy/minBy/maxBy/groupBy/countBy, in std/array) take no index.
 
 ```lin
 import { map, filter, reduce, take, drop } from "std/iter"
-import { range, rangeStep, iter, iterOf } from "std/iter"
+import { range, iter, iterOf } from "std/iter"
 ```
 
 Array-shaped operations (push, slice, sort, sum, …) live in std/array; stream sources and sinks
@@ -70,10 +70,26 @@ effects / short-circuiting; the per-item value is not collected.
 [1, 2, -3, 4].while(x => x >= 0)   // visits 1, 2, stops at -3
 ```
 
+#### `while`
+
+```lin
+val while = (f: () => Boolean): Null
+```
+
+Condition-only `while` loop: call `f` repeatedly until it returns `false` (ADR-081).
+- **`f`** — a zero-argument closure `() => Boolean`; the loop continues while it returns `true`.
+- **Returns** `null`.
+
+**Example:**
+
+```lin
+while(() => i = i + 1; i < 5)   // imperative loop; loops until i reaches 5
+```
+
 #### `range`
 
 ```lin
-val range = (start: Int32, end: Int32)
+val range = (start: Int64, end: Int64)
 ```
 
 Build the ascending integer sequence `[start, start+1, …, end-1]` (half-open; empty if `start >= end`).
@@ -93,34 +109,37 @@ range(0, 5).for(i => print(i))    // 0 1 2 3 4
 range(1, 6).map(i => i * i)        // [1, 4, 9, 16, 25]
 ```
 
-#### `rangeStep`
+#### `range`
 
 ```lin
-val rangeStep = (start: Int32, end: Int32, step: Int32): AnyVal
+val range = (start: Int64, end: Int64, step: Int64): Int32[]
 ```
 
-Build an integer sequence from `start` toward `end` (exclusive) advancing by `step`.
+Build an integer sequence from `start` toward `end` (exclusive) advancing by `step` (3-arg
+overload of `range`). Resolved by arity: the 2-arg form above takes the fast `lin_range` path,
+this 3-arg form handles an explicit (possibly negative) step. Materialises an eager `Int32[]`
+(ranges are always finite), so element type is `Int32` just like the 2-arg form.
 - **`start`** — the first value (inclusive).
 - **`end`** — the bound (exclusive).
 - **`step`** — the increment; positive counts up, negative counts down, `0` yields an empty sequence.
-- **Returns** an iterator over the stepped range.
+- **Returns** an `Int32[]` of the stepped range.
 
 **Example:**
 
 ```lin
-rangeStep(0, 10, 2).for(i => print(i))   // 0, 2, 4, 6, 8
+range(0, 10, 2).for(i => print(i))   // 0, 2, 4, 6, 8
 ```
 
 **Example:**
 
 ```lin
-rangeStep(5, 0, -1).map(i => i)           // [5, 4, 3, 2, 1]
+range(5, 0, -1).map(i => i)           // [5, 4, 3, 2, 1]
 ```
 
 #### `iterOf`
 
 ```lin
-val iterOf = (arr: AnyVal)
+val iterOf = <T>(arr: T[])
 ```
 
 Build an opaque Iterator that yields the elements of `arr` in order.
@@ -136,7 +155,7 @@ val it = iterOf([10, 20, 30]); it.for(x => print(x))   // prints 10, 20, 30
 #### `iter`
 
 ```lin
-val iter = (init: AnyVal, hasNext: AnyVal, next: AnyVal, value: AnyVal)
+val iter = <S, T>(init: () => S, hasNext: (S) => Boolean, next: (S) => S, value: (S) => T)
 ```
 
 Build a custom Iterator from explicit state-machine closures.
@@ -155,7 +174,7 @@ iter(() => 0, s => s < 3, s => s + 1, s => s)   // yields 0, 1, 2
 #### `concat`
 
 ```lin
-val concat = (a: AnyVal, b: AnyVal): AnyVal
+val concat = <A, B>(a: A[] | Iterator | Stream, b: B[] | Iterator | Stream): AnyVal
 ```
 
 Concatenate two iterables into one. Two flat arrays of the same type (e.g. `UInt8[]` ++ `UInt8[]`)
@@ -302,6 +321,32 @@ Test whether `f` returns `true` for every item, short-circuiting on the first fa
 
 ```lin
 [1, 2, 3].every(x => x > 1)   // false
+```
+
+#### `findMap`
+
+```lin
+val findMap = <T, U>(arr: T[] | Iterator | Stream, f: (T, Int32) => U | Null): U | Null
+```
+
+Map each item and return the first non-null result, short-circuiting the scan (the fused
+`find` + `map`). `f` returns `null` to mean "no match, keep scanning" — Lin has no boolean
+literal type, so `Null` is the "keep going" sentinel (mirroring `find`'s own `T | Null`
+convention) rather than `false`.
+- **`arr`** — an Array, Iterator, or Stream of `T`.
+- **`f`** — `(item, index?) => U | Null`; `null` continues the scan, anything else stops it.
+- **Returns** the first non-null mapped result, or `null` if none match (typed `U | Null`).
+
+**Example:**
+
+```lin
+[1, 3, 5, 6].findMap(x => if x % 2 == 0 then x * 10 else null)   // 60
+```
+
+**Example:**
+
+```lin
+[1, 3, 5].findMap(x => if x % 2 == 0 then x * 10 else null)     // null
 ```
 
 #### `flatMap`
