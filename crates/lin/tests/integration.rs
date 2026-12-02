@@ -29607,6 +29607,164 @@ match jp
 }
 
 #[test]
+fn nested_self_call_not_tail_interpolation() {
+    let out = run(r#"import { print } from "std/io"
+val g = (n: Int32): String => if n == 0 then "z" else "${g(n - 1)}${n}"
+print(g(2))
+val h = (n: Int32): String =>
+  match n
+    is 0 => "z"
+    else => "[${h(n - 1)}|${n}]"
+print(h(2))
+"#);
+    assert_eq!(out, vec!["z12", "[[z|1]|2]"]);
+}
+
+#[test]
+fn nested_self_call_not_tail_array_and_spread() {
+    let out = run(r#"import { print } from "std/io"
+val a = (n: Int32): Int32[] => if n == 0 then [9] else [a(n - 1)[0], n]
+print(a(2))
+val f = (n: Int32): Int32[] => if n == 0 then [9] else [...f(n - 1), n]
+print(f(2))
+val e = (n: Int32): Int32[] => if n == 0 then [] else [n, ...e(n - 1)]
+print(e(2))
+val m = (n: Int32): Int32[] => if n == 0 then [0] else [n, ...m(n - 1), n]
+print(m(2))
+val ma = (n: Int32): Int32[] =>
+  match n
+    is 0 => [9]
+    else => [...ma(n - 1), n]
+print(ma(2))
+"#);
+    assert_eq!(out, vec!["[9, 2]", "[9, 1, 2]", "[2, 1]", "[2, 1, 0, 1, 2]", "[9, 1, 2]"]);
+}
+
+#[test]
+fn nested_self_call_not_tail_objects_and_computed_keys() {
+    let out = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+type R = { "d": Int32, "n": Int32 }
+val o = (n: Int32): R => if n == 0 then { "d": 0, "n": 0 } else { "d": o(n - 1)["d"] + 1, "n": n + o(n - 1)["n"] }
+print(o(3))
+type W = { "in": Int32[], "k": Int32 }
+val w = (n: Int32): W => if n == 0 then { "in": [], "k": 0 } else { "in": [...w(n - 1)["in"], n], "k": n }
+print(w(3))
+val ml = (n: Int32): { String: Int32 } => if n == 0 then { ["a"]: 0 } else { ["${n}"]: length(ml(n - 1)) }
+print(ml(2))
+"#);
+    assert_eq!(out, vec![r#"{"d": 3, "n": 6}"#, r#"{"in": [1, 2, 3], "k": 3}"#, r#"{"2": 1}"#]);
+}
+
+#[test]
+fn nested_self_call_not_tail_index_args_and_operators() {
+    let out = run(r#"import { print } from "std/io"
+val k = (n: Int32): Int32 => if n == 0 then 0 else [k(n - 1)][0] + 1
+print(k(3))
+val ix = (n: Int32): Int32 => if n == 0 then 0 else [1, 2, 3, 4][ix(n - 1)]
+print(ix(3))
+val u = (n: Int32): Int32 => if n == 0 then 0 else -u(n - 1) - 1
+print(u(3))
+val id = (x: Int32): Int32 => x
+val a = (n: Int32): Int32 => if n == 0 then 0 else id(a(n - 1)) + 1
+print(a(3))
+val b = (n: Int32): Int32 => if n == 0 then 0 else id(b(n - 1))
+print(b(3))
+val c = (n: Int32): Int32 => if n == 0 then 7 else id(c(n - 1) + 1)
+print(c(3))
+val d = (n: Int32): Boolean => if n == 0 then true else (d(n - 1) is Boolean) && n > 0
+print(d(3))
+val nn = (n: Int32): Int32 | Null => if n == 0 then null else (nn(n - 1) ?? 10) + n
+print(nn(3))
+val d2 = (x: Int32): Int32 => x + 1
+val dc = (n: Int32): Int32 => if n == 0 then 0 else d2(dc(n - 1)).d2()
+print(dc(3))
+"#);
+    assert_eq!(out, vec!["3", "3", "-1", "3", "0", "10", "true", "16", "6"]);
+}
+
+/// Genuine tail recursion must STILL be a loop: 10M iterations at -O0 would overflow the stack
+/// if the TCO jump were lost.
+fn run_no_opt(source: &str) -> Vec<String> {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_tco_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_tco_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(run_out.status.success(), "runtime error (stack overflow?):\nstderr: {}", String::from_utf8_lossy(&run_out.stderr));
+    String::from_utf8_lossy(&run_out.stdout).lines().map(|l| l.to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+#[test]
+fn genuine_tail_recursion_still_loops_no_opt() {
+    let out = run_no_opt(r#"import { print } from "std/io"
+val viaIf = (n: Int32, acc: Int64): Int64 => if n == 0 then acc else viaIf(n - 1, acc + 1)
+print(viaIf(10000000, 0))
+val viaMatch = (n: Int32, acc: Int64): Int64 =>
+  match n
+    is 0 => acc
+    else => viaMatch(n - 1, acc + 2)
+print(viaMatch(10000000, 0))
+val viaBlock = (n: Int32, acc: Int64): Int64 =>
+  if n == 0 then acc
+  else
+    val m = n - 1
+    viaBlock(m, acc + 1)
+print(viaBlock(10000000, 0))
+val viaNested = (n: Int32, acc: Int64): Int64 =>
+  if n == 0 then acc
+  else
+    match n % 2
+      is 0 => viaNested(n - 1, acc + 1)
+      else => if n > 0 then viaNested(n - 1, acc + 1) else acc
+print(viaNested(10000000, 0))
+"#);
+    assert_eq!(out, vec!["10000000", "20000000", "10000000", "10000000"]);
+}
+
+#[test]
+fn nested_self_call_not_tail_match_scrutinee_guard_and_fromjson() {
+    let out = run(r#"import { print } from "std/io"
+val p = (n: Int32): Int32 => if n == 0 then 0 else match p(n - 1)
+  is 0 => 1
+  else => 2
+print(p(1))
+print(p(2))
+val gd = (n: Int32): Int32 => if n == 0 then 0 else match n
+  is Int32 when gd(n - 1) == 0 => 10
+  else => 20
+print(gd(1))
+print(gd(2))
+type T = { "a": Int32 }
+val fj = (n: Int32): AnyVal => if n == 0 then { "a": 7 } else fromJson(T, fj(n - 1))
+print(fj(2))
+val fj2 = (n: Int32): AnyVal => if n == 0 then { "a": 7 } else T.fromJson(fj2(n - 1))
+print(fj2(2))
+"#);
+    assert_eq!(out, vec!["1", "2", "10", "20", r#"{"a": 7}"#, r#"{"a": 7}"#]);
+}
+
+#[test]
+fn coalesce_right_operand_still_tail_calls_no_opt() {
+    let out = run_no_opt(r#"import { print } from "std/io"
+val lookup = (i: Int32): Int32 | Null => if i >= 10000000 then 42 else null
+val find = (i: Int32): Int32 | Null => lookup(i) ?? find(i + 1)
+print(find(0))
+"#);
+    assert_eq!(out, vec!["42"]);
+}
+
+#[test]
 fn test_array_rest_binding_interpolation_flat_scalars() {
     // Issue #98: an array-destructure `...rest` of a flat-scalar array must itself be a flat
     // array (it was built tagged while typed Int32[]), else string interpolation read it with
