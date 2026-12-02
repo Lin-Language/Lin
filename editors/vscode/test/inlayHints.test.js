@@ -13,7 +13,7 @@ const path = require("path");
 const { _test } = require(path.join(__dirname, "..", "client.js"));
 const {
   inlayHintTooltipMarkdown, pickSettingScope, nextInlayHintsEnabled, scopeField, decorateInlayHint,
-  provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor,
+  provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope, getPlatformDir,
   INLAY_SETTINGS, INLAY_HIDE_CMDS, INLAY_TOGGLE_CMDS, INLAY_TOOLTIP_TRUSTED_COMMANDS,
 } = _test;
 
@@ -29,6 +29,8 @@ const GET_ORDER = [
 let stores; // section -> key -> { <inspect field>: value }
 let configCalls; // [{ section, scope }]
 function resetConfig(initial = {}) {
+  vscode.workspace.workspaceFolders = undefined;
+  vscode.workspace.getWorkspaceFolder = () => undefined;
   stores = { lin: {}, editor: {}, ...JSON.parse(JSON.stringify(initial)) };
   configCalls = [];
   vscode.workspace.getConfiguration = (section, scope) => {
@@ -272,6 +274,7 @@ test("no Lin document: single folder is used, multi-root uses no folder scope", 
 test("editor setting is scoped to the most recent Lin document; lin.* is unscoped", async () => {
   resetConfig();
   const linUri = { fsPath: "/w/a.lin" };
+  vscode.workspace.getWorkspaceFolder = () => ({ uri: { fsPath: "/w" }, name: "w" });
   rememberLinEditor({ document: { languageId: "lin", uri: linUri } });
   vscode.window.activeTextEditor = { document: { languageId: "markdown", uri: { fsPath: "/w/README.md" } } };
   readSetting(INLAY_SETTINGS.all);
@@ -279,6 +282,17 @@ test("editor setting is scoped to the most recent Lin document; lin.* is unscope
   assert.deepStrictEqual(configCalls[0], { section: "editor", scope: { uri: linUri, languageId: "lin" } });
   assert.deepStrictEqual(configCalls[1], { section: "lin", scope: undefined });
   vscode.window.activeTextEditor = undefined;
+});
+
+test("getPlatformDir: known targets map; unknown archs/platforms are null", () => {
+  assert.strictEqual(getPlatformDir("linux", "x64"), "linux-x64");
+  assert.strictEqual(getPlatformDir("linux", "arm64"), "linux-arm64");
+  assert.strictEqual(getPlatformDir("darwin", "arm64"), "darwin-arm64");
+  assert.strictEqual(getPlatformDir("darwin", "x64"), "darwin-x64");
+  assert.strictEqual(getPlatformDir("win32", "x64"), "win32-x64");
+  assert.strictEqual(getPlatformDir("linux", "arm"), null);
+  assert.strictEqual(getPlatformDir("linux", "riscv64"), null);
+  assert.strictEqual(getPlatformDir("freebsd", "x64"), null);
 });
 
 test("nextInlayHintsEnabled round-trips each mode", () => {

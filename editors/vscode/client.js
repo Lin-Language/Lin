@@ -15,12 +15,25 @@ const { LanguageClient, TransportKind } = require("vscode-languageclient/node");
 
 let client;
 
-function getPlatformDir() {
-  const os = process.platform;
-  const arch = process.arch;
-  if (os === "win32") return "win32-x64";
-  if (os === "darwin") return arch === "arm64" ? "darwin-arm64" : "darwin-x64";
-  return arch === "arm64" ? "linux-arm64" : "linux-x64";
+// Directory name under bin/ for the bundled binaries, or null when this platform/arch has no
+// bundled build (e.g. 32-bit ARM Linux) — callers then fall back to PATH discovery.
+function getPlatformDir(platform = process.platform, arch = process.arch) {
+  if (platform === "win32") return "win32-x64";
+  if (platform === "darwin") return arch === "arm64" ? "darwin-arm64" : "darwin-x64";
+  if (platform === "linux") {
+    if (arch === "arm64") return "linux-arm64";
+    if (arch === "x64") return "linux-x64";
+  }
+  return null;
+}
+
+// True when `name` resolves to an existing file in one of the PATH directories.
+function findOnPath(name) {
+  const exe = exeName(name);
+  return (process.env.PATH || "").split(path.delimiter).some((d) => {
+    if (!d) return false;
+    try { return fs.statSync(path.join(d, exe)).isFile(); } catch (_) { return false; }
+  });
 }
 
 function exeName(name) {
@@ -45,7 +58,9 @@ function shellQuote(arg) {
 // executable, so this directory is what we expose on PATH. Returns null when
 // running from a workspace build (no bundled bin/).
 function bundledBinDir(context) {
-  const dir = path.join(context.extensionPath, "bin", getPlatformDir());
+  const platformDir = getPlatformDir();
+  if (!platformDir) return null;
+  const dir = path.join(context.extensionPath, "bin", platformDir);
   return fs.existsSync(path.join(dir, exeName("lin"))) ? dir : null;
 }
 
@@ -53,8 +68,11 @@ function resolveBin(context, name) {
   const exe = exeName(name);
 
   // 1. Bundled binary (production VSIX install)
-  const bundled = path.join(context.extensionPath, "bin", getPlatformDir(), exe);
-  if (fs.existsSync(bundled)) return bundled;
+  const platformDir = getPlatformDir();
+  if (platformDir) {
+    const bundled = path.join(context.extensionPath, "bin", platformDir, exe);
+    if (fs.existsSync(bundled)) return bundled;
+  }
 
   // 2. Workspace build (contributor workflow)
   const wsFolders = workspace.workspaceFolders;
@@ -1383,6 +1401,7 @@ function rememberLinEditor(editor) {
   if (editor && editor.document && editor.document.languageId === "lin") lastLinUri = editor.document.uri;
 }
 
+
 // Configuration scope for reads/writes of a language/resource setting: the `lin` language plus the
 // active (else most recent) Lin document's URI, else the workspace folder when there is exactly
 // one. With several folders and no Lin document ever seen there is no right folder to pick, so we
@@ -1517,6 +1536,15 @@ function registerInlayHintCommands(context) {
 function activate(context) {
   const lspBin = resolveBin(context, "lin-lsp");
   const linBin = resolveBin(context, "lin");
+
+  // No bundled build for this platform/arch: the only option is a `lin-lsp` on PATH.
+  if (!getPlatformDir() && !findOnPath("lin-lsp")) {
+    window.showErrorMessage(
+      `Lin: unsupported platform (${process.platform}-${process.arch}): no bundled compiler is ` +
+      "available and `lin-lsp` was not found on PATH. Install Lin from source and add it to PATH."
+    );
+    return;
+  }
 
   // Register the task provider so `lin build|run|test` appear in Run Task and
   // can be authored in tasks.json with the `lin` problem matcher.
@@ -1750,7 +1778,7 @@ module.exports = {
   // These are pure (no VS Code API) and safe to call directly.
   _test: {
     inlayHintTooltipMarkdown, pickSettingScope, nextInlayHintsEnabled, scopeField, decorateInlayHint,
-    provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope,
+    provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope, getPlatformDir, findOnPath,
     INLAY_SETTINGS, INLAY_HIDE_CMDS, INLAY_TOGGLE_CMDS, INLAY_TOOLTIP_TRUSTED_COMMANDS,
     discoverLine, unescapeLinString, stripLineComment, isInsideString, firstStringArg, discoverFileStructure, findDescendantById, fileRecordNeedsReporting, findTestFiles },
 };
