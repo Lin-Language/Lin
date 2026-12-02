@@ -27312,3 +27312,84 @@ fn missing_c_compiler_gives_actionable_error() {
     assert!(msg.contains("no C compiler was found"), "got:\n{msg}");
     assert!(!msg.contains("os error"), "got:\n{msg}");
 }
+
+#[test]
+fn test_anyval_map_not_assignable_to_concrete_map() {
+    // Issue #30 / ADR-093: `{ String: AnyVal } -> { String: Int64 }` does no value conversion,
+    // so it must be rejected (the string would be read back as an Int64).
+    let err = run_expect_err(r#"import { print } from "std/io"
+val m: { String: AnyVal } = { "q": "str" }
+val z: { String: Int64 } = m
+print(((z["q"] ?? 0) + 1))
+"#);
+    assert!(err.contains("fromJson"), "expected the fromJson hint, got: {err}");
+}
+
+#[test]
+fn test_anyval_array_not_assignable_to_concrete_array() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val a: AnyVal[] = ["s"]
+val z: Int64[] = a
+print(z[0] + 1)
+"#);
+    assert!(err.contains("fromJson"), "expected the fromJson hint, got: {err}");
+}
+
+#[test]
+fn test_concrete_map_and_array_still_widen_to_anyval_containers() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val m: { String: Int64 } = { "q": 1 }
+val w: { String: AnyVal } = m
+val a: Int64[] = [1, 2]
+val b: AnyVal[] = a
+print(toString(w))
+print(toString(b))
+"#);
+    assert_eq!(output, vec![r#"{"q": 1}"#, "[1, 2]"]);
+}
+
+#[test]
+fn test_anyval_map_decodes_via_fromjson() {
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { toString } from "std/string"
+type Counts = { String: Int64 }
+val m: AnyVal = { "q": 5 }
+val z = Counts.fromJson(m)
+print(toString(z))
+"#);
+    assert_eq!(output, vec![r#"{"q": 5}"#]);
+}
+
+#[test]
+fn test_anyval_container_target_containing_anyval_still_allowed() {
+    // ADR-093: a target that itself mentions AnyVal (union / alias) is not "concrete".
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Blob = AnyVal
+val a: AnyVal[] = ["s"]
+val u: (AnyVal | Null)[] = a
+val b: Blob[] = a
+val m: { String: AnyVal } = { "q": "s" }
+val e: { String: AnyVal | Error } = m
+print(toString(u))
+print(toString(b))
+print(toString(e))
+"#);
+    assert_eq!(output, vec![r#"["s"]"#, r#"["s"]"#, r#"{"q": "s"}"#]);
+}
+
+#[test]
+fn test_anyval_in_union_alias_fixed_and_record_not_assignable_to_concrete() {
+    for src in [
+        "val a: (AnyVal | Null)[] = [\"s\"]\nval z: (Int64 | Null)[] = a\n",
+        "val a: [AnyVal, AnyVal] = [\"s\", \"t\"]\nval z: Int64[] = a\n",
+        "val a: [AnyVal, AnyVal] = [\"s\", \"t\"]\nval z: [Int64, Int64] = a\n",
+        "type A = { \"q\": AnyVal }\ntype B = { \"q\": Int64 }\nval a: A = { \"q\": \"s\" }\nval z: B = a\n",
+        "type Dyn = AnyVal\nval a: Dyn[] = [\"s\"]\nval z: Int64[] = a\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{src}print(1)\n"));
+        assert!(err.contains("Expected type"), "expected rejection for:\n{src}\ngot: {err}");
+    }
+}
