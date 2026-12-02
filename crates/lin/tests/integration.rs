@@ -27669,6 +27669,46 @@ fn missing_c_compiler_gives_actionable_error() {
 }
 
 #[test]
+fn test_int_literal_with_annotated_callback_is_not_an_index_param_error() {
+    // Issue #36: `T` bound to Int32 by the literal `5` must not make an `Int64`-annotated callback
+    // parameter look like a (wrongly annotated) iterator index. It type-checks, builds and runs.
+    let out = run(r#"import { print } from "std/io"
+val f = <T>(arr: T[], item: T, g: (T) => Boolean) => g(item)
+print(f([], 5, (x: Int64) => x > 1))
+print(f([], 0, (x: Int64) => x > 1))
+"#);
+    assert_eq!(out, vec!["true", "false"]);
+
+    // A T pinned by a NON-literal argument is not rebound by the annotation: still rejected.
+    let err_pinned = run_expect_err(r#"import { print } from "std/io"
+val f = <T>(arr: T[], g: (T) => Boolean) => g(arr[0])
+val xs: Int32[] = [1, 2]
+print(f(xs, (x: Int64) => x > 1))
+"#);
+    assert!(!err_pinned.is_empty(), "expected a rejection");
+
+    // A genuine wrong index annotation still gets the dedicated message.
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { map } from "std/iter"
+print(map([1, 2, 3], (x, i: String) => x))
+"#);
+    assert!(
+        err.contains("index parameter of an iterator callback must be Int32"),
+        "got: {}",
+        err
+    );
+    let err2 = run_expect_err(r#"
+val apply = (f: (Int32, Int32) => Int32) => f(1, 2)
+val r = apply((x, i: String) => x)
+"#);
+    assert!(
+        err2.contains("index parameter of an iterator callback must be Int32"),
+        "got: {}",
+        err2
+    );
+}
+
+#[test]
 fn test_anyval_map_not_assignable_to_concrete_map() {
     // Issue #30 / ADR-093: `{ String: AnyVal } -> { String: Int64 }` does no value conversion,
     // so it must be rejected (the string would be read back as an Int64).
