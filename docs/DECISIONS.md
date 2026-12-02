@@ -1952,7 +1952,8 @@ left as is and the usual diagnostics apply. Consequences: a genuinely incompatib
 record, or an `AnyVal`, flowing into a param the callback made a map) is now reported as the
 sibling's mismatch rather than as "add a type annotation" at the `{}`; and a suffixless integer
 literal's `Int32` default still binds `T` before the callback is checked (`f([], 5, (x: Int64) =>
-…)` remains an error — annotate the literal, e.g. `5i64`). Side effect: an `[]` seed whose
+…)` still type-checks: the callback's declared parameter is the type variable `T`, so the
+iterator-callback "index parameter must be Int32" check is skipped for it — issue #36). Side effect: an `[]` seed whose
 accumulator is a flat scalar array (`reduce([], (acc: Int64[], x) => …)`, `map([], (x: Int64) =>
 …)`) previously type-checked with an `Array(Never)` seed whose representation disagreed with the
 flat `Int64[]` the callee uses (wrong element reads / codegen panics); it is now typed `Int64[]`.

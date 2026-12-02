@@ -27260,21 +27260,26 @@ fn missing_c_compiler_gives_actionable_error() {
 }
 
 #[test]
-fn test_int_literal_vs_annotated_callback_names_the_conflict() {
-    // Issue #36: the literal `5` defaults `T` to Int32 while the callback annotates Int64. The
-    // diagnostic must name that conflict, not the (inapplicable) "index parameter" message.
-    let err = run_expect_err(r#"import { print } from "std/io"
+fn test_int_literal_with_annotated_callback_is_not_an_index_param_error() {
+    // Issue #36: `T` bound to Int32 by the literal `5` must not make an `Int64`-annotated callback
+    // parameter look like a (wrongly annotated) iterator index. It type-checks, builds and runs.
+    let out = run(r#"import { print } from "std/io"
 val f = <T>(arr: T[], item: T, g: (T) => Boolean) => g(item)
 print(f([], 5, (x: Int64) => x > 1))
+print(f([], 0, (x: Int64) => x > 1))
+"#);
+    assert_eq!(out, vec!["true", "false"]);
+
+    // A genuine wrong index annotation still gets the dedicated message.
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { map } from "std/iter"
+print(map([1, 2, 3], (x, i: String) => x))
 "#);
     assert!(
-        err.contains("Int32 from the integer literal `5`") && err.contains("callback parameter annotated here"),
+        err.contains("index parameter of an iterator callback must be Int32"),
         "got: {}",
         err
     );
-    assert!(!err.contains("index parameter"), "got: {}", err);
-
-    // A genuine wrong index annotation still gets the dedicated message.
     let err2 = run_expect_err(r#"
 val apply = (f: (Int32, Int32) => Int32) => f(1, 2)
 val r = apply((x, i: String) => x)

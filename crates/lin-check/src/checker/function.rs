@@ -779,6 +779,7 @@ impl Checker {
         expected_params: &[Type],
         expected_ret: &Type,
     ) -> Result<TypedExpr, Diagnostic> {
+        let declared_concrete = self.callback_declared_concrete.take();
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
         self.capture_stack.push(std::collections::HashMap::new());
@@ -918,6 +919,7 @@ impl Checker {
             if !expected_params.is_empty()
                 && i == expected_params.len() - 1
                 && matches!(expected_params[i], Type::Int32)
+                && declared_concrete.as_ref().map_or(true, |d| d.get(i).copied().unwrap_or(true))
                 && param.type_ann.is_some()
                 && !matches!(typed_params[i].ty, Type::Int32)
             {
