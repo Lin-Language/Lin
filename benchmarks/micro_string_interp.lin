@@ -1,0 +1,11 @@
+// Micro: string interpolation with mixed operand kinds.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+var total = 0
+range(0, 2000000).for(i =>
+  val s = "id=${i} name=user${i % 97} ok=${i % 2 == 0} f=${i * 0.5}"
+  total = total + length(s)
+)
+print(toString(total))

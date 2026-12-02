@@ -1,0 +1,21 @@
+// Micro: Float32 values boxed through AnyVal (stored in an AnyVal[] and read back via `is Float32`).
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { toFloat32, toFloat64 } from "std/number"
+import { for, range } from "std/iter"
+val xs: AnyVal[] = []
+range(0, 100000).for(i =>
+  push(xs, toFloat32(0.25 * i))
+)
+val k: Float32 = toFloat32(1.5)
+var total: Float64 = 0.0
+range(0, 1000).for(r =>
+  range(0, 100000).for(j =>
+    val v = xs[j]
+    match v
+      is Float32 => total = total + 0.5 * (v * k)
+      else => total = total
+  )
+)
+print(toString(total))

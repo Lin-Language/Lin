@@ -1,0 +1,27 @@
+// Micro: fromJson of a large `{ String: Int64 }` map and a record array, repeated.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { fromJson } from "std/json"
+import { for, range } from "std/iter"
+type Rec = { "id": Int64, "name": String }
+type Counts = { String: Int64 }
+type Recs = Rec[]
+var raw: { String: AnyVal } = {}
+val recs: AnyVal[] = []
+range(0, 50000).for(i =>
+  raw["k${toString(i)}"] = i
+  push(recs, { "id": i, "name": "n${toString(i)}" })
+)
+var total = 0
+range(0, 60).for(r =>
+  val m = Counts.fromJson(raw)
+  val rs = Recs.fromJson(recs)
+  match m
+    is Error => total = total - 1
+    else => total = total + 1
+  match rs
+    is Error => total = total - 1
+    else => total = total + 1
+)
+print(toString(total))
