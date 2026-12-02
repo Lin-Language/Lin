@@ -156,6 +156,9 @@ genuinely large or open-keyed dictionary, rather than a dynamic `AnyVal` object
 There is no implicit `AnyVal → { K: V }` coercion: decode an `AnyVal` value
 through `fromJson` or narrow it, exactly as for any other concrete type (see
 [Error Handling](/reference/error-handling.html)).
+The same holds one level down: `{ K: AnyVal }` is not assignable to `{ K: V }` (nor
+`AnyVal[]` to `V[]`), since assignment does not convert the values. Going the
+other way, `{ K: V }` to `{ K: AnyVal }`, is allowed.
 
 ## Arrays
 

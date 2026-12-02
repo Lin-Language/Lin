@@ -3190,3 +3190,15 @@ The representation-reset campaign (Stages 1–6) dissolved this fusion. Records 
 - linux-arm64 is not built in CI; the script supports `aarch64` hosts, so adding that matrix entry is a packaging change only.
 
 **Related**: ADR-017 (runtime as a static archive), ADR-021 (`import foreign`).
+
+## ADR-090: No implicit `AnyVal` -> concrete coercion inside maps and arrays
+
+**Status**: Accepted.
+
+**Context**: Issue #30. `{ String: AnyVal }` was assignable to `{ String: Int64 }` (and `AnyVal[]` to `Int64[]`) because the `Map`/`Array` covariance arms recursed into the lenient top-level `AnyVal -> concrete` rule. Assignment does not convert a container's contents, so the values were read back in the wrong representation (a string pointer as an `Int64`, a boxed value as a flat scalar). ADR-055 already rejects `AnyVal -> { String: T }`; this closes the same hole one level down.
+
+**Decision**: `is_compatible_env` rejects a `Map` value type or `Array` element type of exactly `AnyVal` flowing into a concrete (non-TypeVar) target value/element type. This applies to the trusted stdlib too, since the mismatch is a memory/representation hazard. The diagnostic points to `fromJson` or per-value narrowing. Generic targets (`<T>(m: { String: T })`) and the sink direction `{ K: Concrete } -> { K: AnyVal }` / `T[] -> AnyVal[]` are unchanged. The scalar top-level `AnyVal -> Int64` rule is unchanged (a single value is converted at the boundary; a container's contents are not).
+
+**Consequences**: No stdlib, example or test code relied on the old behaviour. Maps and arrays are mutable reference values, so the permitted covariant direction (`{ K: Int64 } -> { K: AnyVal }`) can in principle observe a write of a non-`Int64` through the `AnyVal` alias; that is a separate, pre-existing issue and is not addressed here.
+
+**Related**: ADR-032, ADR-055, ADR-058.

@@ -441,6 +441,13 @@ key type for the dynamic map form. `{ String: T }` reads "any number of string k
 to `T`". It is a distinct type from a fixed-field record `{ "f": T, … }`: a value is *either* a
 fixed record *or* an index-signature map, never both.
 
+There is **no implicit `AnyVal` → `{ String: T }` coercion**, neither for a whole `AnyVal` value nor
+for a map whose *values* are `AnyVal`: `{ String: AnyVal }` is **not** assignable to
+`{ String: Int64 }` (and likewise `AnyVal[]` is not assignable to `Int64[]`), because assignment
+does not convert the contents and they would be read back in the wrong representation (ADR-090).
+Decode with `fromJson` or narrow each value. The reverse direction (`{ String: T }` → `{ String: AnyVal }`)
+remains allowed.
+
 **Numeric (integer) keys — `{ Int: T }`.** The key type may instead be an **integer family** (`Int8`…
 `Int64`, `UInt8`…`UInt64`, or the `Int` alias), giving a hashmap keyed by an integer rather than a
 string:

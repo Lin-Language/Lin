@@ -26587,3 +26587,52 @@ fn missing_c_compiler_gives_actionable_error() {
     assert!(msg.contains("no C compiler was found"), "got:\n{msg}");
     assert!(!msg.contains("os error"), "got:\n{msg}");
 }
+
+#[test]
+fn test_anyval_map_not_assignable_to_concrete_map() {
+    // Issue #30 / ADR-090: `{ String: AnyVal } -> { String: Int64 }` does no value conversion,
+    // so it must be rejected (the string would be read back as an Int64).
+    let err = run_expect_err(r#"import { print } from "std/io"
+val m: { String: AnyVal } = { "q": "str" }
+val z: { String: Int64 } = m
+print(((z["q"] ?? 0) + 1))
+"#);
+    assert!(err.contains("fromJson"), "expected the fromJson hint, got: {err}");
+}
+
+#[test]
+fn test_anyval_array_not_assignable_to_concrete_array() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val a: AnyVal[] = ["s"]
+val z: Int64[] = a
+print(z[0] + 1)
+"#);
+    assert!(err.contains("fromJson"), "expected the fromJson hint, got: {err}");
+}
+
+#[test]
+fn test_concrete_map_and_array_still_widen_to_anyval_containers() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val m: { String: Int64 } = { "q": 1 }
+val w: { String: AnyVal } = m
+val a: Int64[] = [1, 2]
+val b: AnyVal[] = a
+print(toString(w))
+print(toString(b))
+"#);
+    assert_eq!(output, vec![r#"{"q": 1}"#, "[1, 2]"]);
+}
+
+#[test]
+fn test_anyval_map_decodes_via_fromjson() {
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { toString } from "std/string"
+type Counts = { String: Int64 }
+val m: AnyVal = { "q": 5 }
+val z = Counts.fromJson(m)
+print(toString(z))
+"#);
+    assert_eq!(output, vec![r#"{"q": 5}"#]);
+}
