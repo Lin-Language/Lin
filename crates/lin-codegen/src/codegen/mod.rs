@@ -1455,8 +1455,16 @@ impl<'ctx> Codegen<'ctx> {
                                 // `frozen()` scan-corruption bug (the scan never boards a frozen trip).
                                 // The presence test is a pure pointer-null check (matching the `IsType`
                                 // NullableRecord arm), independent of the record's refcount.
-                                let l_nr = lrepr.nullable_record_fields().is_some() && lv.is_pointer_value();
-                                let r_nr = rrepr.nullable_record_fields().is_some() && rv.is_pointer_value();
+                                // A PackedStruct operand whose STATIC type is a nullable-record union
+                                // (`val tn: T | Null = t` reuses the struct temp) is the same raw sealed
+                                // pointer as a NullableRecord (ADR-095). Its counterpart (a bare
+                                // PackedStruct / NullableRecord) is boxed the same way below.
+                                let nr_ty = |t: &Type| Self::nullable_sealed_record_type(t).is_some() || Self::is_named_nullable_union(t);
+                                let raw_sealed = |r: &lin_ir::repr::Repr| r.nullable_record_fields().is_some() || r.packed_struct_fields().is_some();
+                                let l_is_nr = lrepr.nullable_record_fields().is_some() || (lrepr.packed_struct_fields().is_some() && nr_ty(operand_ty));
+                                let r_is_nr = rrepr.nullable_record_fields().is_some() || (rrepr.packed_struct_fields().is_some() && nr_ty(&func.temp_types.get(rhs).cloned().unwrap_or(Type::Null)));
+                                let l_nr = raw_sealed(&lrepr) && lv.is_pointer_value() && (l_is_nr || r_is_nr);
+                                let r_nr = raw_sealed(&rrepr) && rv.is_pointer_value() && (l_is_nr || r_is_nr);
                                 // Detect the `null` literal operand by its static type being `Null`.
                                 let lhs_null_ty = matches!(func.temp_types.get(lhs), Some(Type::Null));
                                 let rhs_null_ty = matches!(&rty, Type::Null);
@@ -2600,7 +2608,16 @@ impl<'ctx> Codegen<'ctx> {
                                         spread_idx += 1;
                                     }
                                     if let Some(&ev) = temp_map.get(e_temp) {
-                                        self.tagged_array_push_value(arr_v, ev, elem_ty);
+                                        let er = func.repr_of(*e_temp);
+                                        if ev.is_pointer_value()
+                                            && Self::is_union_type(elem_ty)
+                                            && (er.nullable_record_fields().is_some() || er.packed_struct_fields().is_some())
+                                        {
+                                            // Raw sealed pointer (or null) into a union-typed slot (ADR-095).
+                                            self.push_raw_nullable_record(arr_v, ev.into_pointer_value());
+                                        } else {
+                                            self.tagged_array_push_value(arr_v, ev, elem_ty);
+                                        }
                                     }
                                 }
                                 while spread_idx < spreads.len() {

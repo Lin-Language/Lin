@@ -3279,3 +3279,41 @@ The representation problem is the same as ADR-086's, but wider. A statically `V[
 **Consequences**: No stdlib, example or test code relied on the old behaviour. Maps and arrays are mutable reference values, so the permitted covariant direction (`{ K: Int64 } -> { K: AnyVal }`) can in principle observe a write of a non-`Int64` through the `AnyVal` alias; that is a separate, pre-existing issue and is not addressed here.
 
 **Related**: ADR-032, ADR-055, ADR-058.
+
+## ADR-095: Recursive nullable records (`Tree | Null`) have ONE runtime representation: a raw sealed pointer or null
+
+**Status**: Accepted (issue #64). Extends ADR-067 (NullableRecord) and ADR-064 (SumNode).
+
+**Context.** A self-recursive record `type Tree = { "v": Int32, "l": Tree | Null }` stores its child in a
+field typed `Union([Named("Tree"), Null])` (the `Named` is the cycle-breaking opaque reference). Because
+the `Named` hides the record's fields, the recursive form was seeded `Packed(NullableRecord { fields: {} })`
+by the repr pass while every other gate (`nullable_sealed_record`, the field-read fast path, literal
+construction against a `T | Null` target, boxing, `==`, array stores) only recognised the resolved form
+`Union([Object{sealed}, Null])`. The two forms are physically the SAME value (a raw `*sealed T` or null),
+but code paths disagreed on what that value was: a literal into `Tree | Null` was built unsealed with an
+empty child (`"l": {}`), a struct temp whose static type was widened to `Tree | Null` was read as a boxed
+`TaggedVal*` by `print` / `==` / array stores (garbage, crash at exit), typed-map `==` compared pointers,
+and a SUM type with an `E | Null` child (or any `P | Null` field) put a `*SumNode`/boxed value in a slot
+the SumNode descriptor treated as a nullable sealed record (segfault).
+
+**Decision (the rule).**
+1. A value of type `R | Null` (R a sealed record, either resolved or via a self-recursive `Named`) is
+   physically a RAW nullable pointer to R's sealed struct (null = `Null`), never a `TaggedVal*`. A struct
+   temp whose repr is `PackedStruct` but whose static type was widened to `R | Null` is the same value.
+   It is boxed (`TAG_RECORD` / `TAG_NULL`, via `box_nullable_record`) at every dynamic boundary: Coerce to
+   Json/union, tagged `==`, and stores into a union-typed array slot (`push_raw_nullable_record`).
+2. A recursive child READ is unrolled one level in the checker (`unroll_named_nullable_record`): reading
+   `t["l"]` yields `Union([<Tree body>, Null])` (the body's own `l` stays `Named`), so reads of the
+   recursive form take exactly the same gates as a non-recursive `Trip | Null`. The raw-pointer chain
+   `t["l"]["l"]["v"]` takes the null-guarded offset path (`is_raw_nullable_ptr_expr`).
+3. An object literal checked against `R | Null` is directed against `R` itself and built sealed
+   (`R` is resolved through the cycle-safe `expand_alias_record`, since a recursive alias' stored body is
+   the `Named` sentinel).
+4. A SumNode (ADR-064) variant may NOT carry a nullable-record field, nor a nullable self-reference
+   (`E | Null`, `E` the sum itself): `sum_type_discriminant` rejects it and the sum uses the boxed union
+   representation (correct, slower). Supporting a nullable `*SumNode` child slot is future work.
+5. Typed-map `==` goes through `lin_map_eq` (it used to fall into the raw pointer-compare arm).
+
+**Not done / follow-ups.** Nullable `*SumNode` children (`E | Null` staying unboxed); destructuring
+patterns that bind a recursive child still see the un-unrolled `Named | Null` type; an object pattern
+`is { "c": null }` matches a record whose `c` is non-null (separate pattern-semantics question).

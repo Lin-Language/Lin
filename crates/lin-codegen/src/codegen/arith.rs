@@ -135,8 +135,8 @@ impl<'ctx> Codegen<'ctx> {
                 .try_as_basic_value()
                 .unwrap_basic()
                 .into_int_value()
-        } else if matches!(ty, Type::Object { .. }) {
-            // Structural object equality via runtime (order-independent). Phase 2: open objects
+        } else if matches!(ty, Type::Object { .. } | Type::Map { .. }) {
+            // Structural object/map equality via runtime (order-independent). Phase 2: open objects
             // are LinMap* (TAG_MAP) so use lin_map_eq.
             let eq_i8 = self.builder
                 .call(self.rt.map_eq, &[lv.into(), rv.into()], "meq")

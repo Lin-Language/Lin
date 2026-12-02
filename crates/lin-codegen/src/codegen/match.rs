@@ -189,7 +189,19 @@ impl<'ctx> Codegen<'ctx> {
         //   NullableRecord → Null: forward null ptr.
         //   NullableRecord → Json / AnyVal / union: box sealed ptr as TAG_RECORD if non-null,
         //     box null as TAG_NULL otherwise.
-        if src_repr.nullable_record_fields().is_some() {
+        // A PackedStruct-repr source whose STATIC type is a nullable-record union (`val tn: T | Null = t`
+        // reuses the struct temp with the widened type) is physically the same raw sealed pointer,
+        // so it takes the same arm (ADR-095).
+        let nr_like_src = src_repr.nullable_record_fields().is_some()
+            || (src_repr.packed_struct_fields().is_some()
+                && (Self::nullable_sealed_record_type(from_ty).is_some()
+                    || Self::is_named_nullable_union(from_ty)));
+        if nr_like_src {
+            // to_ty = another NullableRecord form (`Named("T")|Null` -> `T|Null`, the unrolled
+            // recursive field read): the same raw nullable pointer carries over unchanged.
+            if Self::nullable_sealed_record_type(to_ty).is_some() || Self::is_named_nullable_union(to_ty) {
+                return val;
+            }
             // to_ty = sealed T → identity (non-null guaranteed by the match branch)
             if Self::sealed_fields(to_ty).is_some() {
                 return val; // same raw pointer, just re-typed

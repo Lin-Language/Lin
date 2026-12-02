@@ -703,6 +703,15 @@ impl Type {
                     if let Type::Named(n) = fty {
                         names.insert(n.clone());
                     }
+                    // A nullable self-reference (`E | Null`) also names the recursive alias; it
+                    // is then REJECTED by `sum_type_discriminant` (ADR-095).
+                    if let Type::Union(ms) = fty {
+                        if ms.len() == 2 && ms.iter().any(|m| matches!(m, Type::Null)) {
+                            if let Some(Type::Named(n)) = ms.iter().find(|m| matches!(m, Type::Named(_))) {
+                                names.insert(n.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -755,7 +764,16 @@ impl Type {
                     let is_recursive_child = self_name
                         .as_deref()
                         .is_some_and(|n| matches!(fty, Type::Named(name) if name == n));
-                    if !fty.is_sealed_field() && !is_recursive_child {
+                    // A nullable self-reference (`E | Null`, `E` = this sum) is NOT a sealed record
+                    // field even though `is_sealed_heap_field` accepts any `Named | Null`: the child
+                    // is itself a SUM, so a raw nullable sealed-record slot would be misread (ADR-095).
+                    // The same holds for ANY nullable-record field (`P | Null`): the SumNode
+                    // descriptor/construct/materialize paths only know `*SumNode` children and
+                    // non-null heap fields, so a nullable-record slot inside a SumNode variant
+                    // built garbage / crashed. Such a sum falls back to the boxed union.
+                    let is_nullable_self = self_name.as_deref().is_some_and(|n| Type::is_nullable_named(fty, n))
+                        || Type::nullable_sealed_record(fty).is_some();
+                    if is_nullable_self || (!fty.is_sealed_field() && !is_recursive_child) {
                         return None;
                     }
                 }
@@ -763,6 +781,14 @@ impl Type {
             return Some(key.clone());
         }
         None
+    }
+
+    /// True when `ty` is exactly `Named(name) | Null` (either member order).
+    pub fn is_nullable_named(ty: &Type, name: &str) -> bool {
+        let Type::Union(ms) = ty else { return false };
+        ms.len() == 2
+            && ms.iter().any(|m| matches!(m, Type::Null))
+            && ms.iter().any(|m| matches!(m, Type::Named(n) if n == name))
     }
 
     /// True when `ty` is a Stage-1-eligible unboxed sum type.
