@@ -31407,8 +31407,138 @@ print(raw is M)
         out,
         vec![
             "false", "true", r#"{"a": 1, "b": 2}"#, "2",
-            "false", "true", r#"{"a": 1, "b": 2}"#,
+            "false", "true", r#"{"a": 1.0, "b": 2.0}"#,
             "false", "true",
+        ]
+    );
+}
+
+// #148: `fromJson` / `is` on `{ String: T }` validate every value and convert numerics.
+#[test]
+fn from_json_string_map_validates_and_converts_issue_148() {
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type F = { String: Float64 }
+type I = { String: Int64 }
+type S = { String: String }
+type U = { String: Int64 } | Int32
+type N = { String: { String: Float64 } }
+type Rec = { "a": Int32, "b": Int32 }
+val raw: AnyVal = { "a": 1, "b": 2 }
+val r = F.fromJson(raw)
+match r
+  is Error => print("err")
+  else => print((r["a"] ?? 0.0) + 0.5)
+print(r)
+val fl: AnyVal = { "a": 2.0, "b": 3.5 }
+print(I.fromJson(fl) is Error)
+val fl2: AnyVal = { "a": 2.0 }
+val r3 = I.fromJson(fl2)
+match r3
+  is Error => print("err")
+  else => print((r3["a"] ?? 0) + 1)
+val rec: Rec = { "a": 1, "b": 2 }
+val recAny: AnyVal = rec
+val r4 = F.fromJson(recAny)
+match r4
+  is Error => print("err")
+  else => print((r4["b"] ?? 0.0) + 0.25)
+val im: { Int32: Int32 } = { 1: 2 }
+val imAny: AnyVal = im
+print(imAny is S)
+print(F.fromJson(imAny) is Error)
+val e: AnyVal = { "type": "error", "message": "x" }
+print(e is S)
+print(S.fromJson(e) is Error)
+val strs: AnyVal = { "a": "x" }
+print(strs is S)
+print(strs is F)
+print(F.fromJson(strs) is Error)
+print(raw is U)
+print(strs is U)
+print(5 is U)
+val nested: AnyVal = { "o": { "p": 1 } }
+val rn = N.fromJson(nested)
+match rn
+  is Error => print("err")
+  else => print(((rn["o"] ?? {})["p"] ?? 0.0) + 0.5)
+val bad: AnyVal = { "o": { "p": "x" } }
+print(N.fromJson(bad) is Error)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "1.5", r#"{"a": 1.0, "b": 2.0}"#,
+            "true", "3", "2.25",
+            "false", "true",
+            "false", "true",
+            "true", "false", "true",
+            "true", "false", "true",
+            "1.5", "true",
+        ]
+    );
+}
+
+// #148 review follow-ups: union/nested conversion, strict `is`, int range, Error-shaped data.
+#[test]
+fn from_json_string_map_review_cases_issue_148() {
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type F = { String: Float64 }
+type FN = { String: Float64 | Null }
+type FS = { String: Float64 | String }
+type SN = { String: String | Null }
+type S = { String: String }
+type R = { "m": { String: Float64 } }
+type A = { String: Float64 }[]
+type I32 = Int32
+type I8 = Int8
+type W = { "inner": S }
+type N2 = { String: S }
+val raw: AnyVal = { "a": 1, "b": 2 }
+val r1 = FN.fromJson(raw)
+match r1
+  is Error => print("err")
+  else => print((r1["a"] ?? 0.0) + 0.5)
+val r2 = FS.fromJson(raw)
+match r2
+  is Error => print("err")
+  else => print(r2["b"] ?? 0.0)
+print(raw is F)
+val rr: AnyVal = { "m": { "a": 1 } }
+val r3 = R.fromJson(rr)
+match r3
+  is Error => print("err")
+  else => print((r3["m"]["a"] ?? 0.0) + 0.5)
+val ra: AnyVal = [{ "a": 1 }]
+val r4 = A.fromJson(ra)
+match r4
+  is Error => print("err")
+  else => print((r4[0]["a"] ?? 0.0) + 0.5)
+val u: UInt32 = 4000000000
+val ua: AnyVal = u
+print(I32.fromJson(ua) is Error)
+val u8: UInt8 = 200
+val u8a: AnyVal = u8
+print(I8.fromJson(u8a) is Error)
+val e: AnyVal = { "type": "error", "message": "x" }
+val w: AnyVal = { "inner": e }
+print(W.fromJson(w) is Error)
+val n2: AnyVal = { "k": e }
+print(N2.fromJson(n2) is Error)
+print(e is S)
+val sn: AnyVal = { "a": "x", "b": null }
+print(SN.fromJson(sn) is Error)
+val m: F = { "a": 1.5 }
+print(m is F)
+val ff: AnyVal = { "a": 1.5 }
+print(ff is F)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "1.5", "2.0", "false", "1.5", "1.5", "true", "true", "false", "false", "false",
+            "false", "true", "true",
         ]
     );
 }

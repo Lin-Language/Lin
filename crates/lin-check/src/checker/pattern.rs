@@ -244,6 +244,12 @@ impl Checker {
                 // empty object type `{}` keeps the cheap bare tag check (nothing to validate).
                 let needs_deep = match &ty {
                     Type::Object { ref fields, .. } => !fields.is_empty(),
+                    // `is <MapAlias>` over `{ String: T }` (#148): validate every value against
+                    // `T` like `is <Record>` validates its fields. A Json/AnyVal value type has
+                    // nothing to check, so it keeps the cheap structural test (O(1)).
+                    Type::Map { ref key, ref value, .. } => {
+                        !key.is_integer() && !matches!(**value, Type::TypeVar(_))
+                    }
                     // `is <UnionAlias>` where the alias resolves to a union whose members include
                     // at least one non-empty record: a bare tag check matches ANY record for ANY
                     // record member, so `square is (Circle | Int32)` returns true. Route through
@@ -252,6 +258,8 @@ impl Checker {
                     // runtime validator, so the existing path handles scalar members too.
                     Type::Union(ref members) => members.iter().any(|m| {
                         matches!(m, Type::Object { fields, .. } if !fields.is_empty())
+                            || matches!(m, Type::Map { key, value, .. }
+                                if !key.is_integer() && !matches!(**value, Type::TypeVar(_)))
                     }),
                     _ => false,
                 };

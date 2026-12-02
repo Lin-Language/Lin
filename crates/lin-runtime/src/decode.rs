@@ -20,7 +20,9 @@ use crate::tagged::{
     TAG_NULL, TAG_BOOL, TAG_INT8, TAG_INT16, TAG_INT32, TAG_INT64,
     TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64, TAG_FLOAT32, TAG_FLOAT64,
     TAG_STR, TAG_ARRAY, TAG_RECORD, TAG_MAP,
+    alloc_tagged, string_map_shape,
 };
+use crate::map::{LinMap, KEY_KIND_STRING};
 
 // Descriptor opcodes — keep in sync with DescEncoder in lin-codegen.
 const KIND_JSON: u8 = 0;
@@ -34,6 +36,17 @@ const KIND_FIXED: u8 = 7;
 const KIND_OBJECT: u8 = 8;
 const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
+const KIND_MAP: u8 = 11;
+const KIND_CONV: u8 = 12;
+
+/// Validation context. `is_mode`: the `is <T>` test (no conversion follows, and the decode `Error`
+/// object is not a string map). `in_map`: under a string-keyed map's values, where numeric
+/// representations matter.
+#[derive(Clone, Copy)]
+struct Cx {
+    is_mode: bool,
+    in_map: bool,
+}
 
 /// Read-only cursor over the descriptor blob. The blob is a static const global (never freed).
 struct Desc {
@@ -102,6 +115,7 @@ unsafe fn validate(
     desc: &Desc,
     node: usize,
     path: &mut String,
+    cx: Cx,
 ) -> Result<(), String> {
     let kind = desc.u8_at(node);
     let (tag, payload) = tag_payload(value);
@@ -149,7 +163,11 @@ unsafe fn validate(
             if !is_numeric_tag(tag) {
                 return Err(format!("expected an integer at {}", path));
             }
-            // A float-tagged number must be integral to satisfy an integer target.
+            // A float-tagged number must be integral to satisfy an integer target. Under a map in
+            // `is` mode nothing converts, so a float-tagged value cannot be read as an integer.
+            if cx.is_mode && cx.in_map && (tag == TAG_FLOAT32 || tag == TAG_FLOAT64) {
+                return Err(format!("expected an integer at {}", path));
+            }
             let as_int: i128 = match tag {
                 TAG_FLOAT32 | TAG_FLOAT64 => {
                     let f = tagged_as_f64(tag, payload);
@@ -158,8 +176,7 @@ unsafe fn validate(
                     }
                     f as i128
                 }
-                TAG_UINT64 => payload as u128 as i128,
-                _ => tagged_as_f64(tag, payload) as i128,
+                _ => num_as_i128(tag, payload),
             };
             let (lo, hi) = int_range(width, signed);
             if as_int < lo || as_int > hi {
@@ -169,7 +186,12 @@ unsafe fn validate(
             }
         }
         KIND_FLOAT => {
-            // Any number satisfies a float target.
+            // Any number satisfies a float target; in `is` mode under a map the exact float
+            // width is required (an integer's bits are not a float's).
+            if cx.is_mode && cx.in_map {
+                let exact = if desc.u8_at(node + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 };
+                return if tag == exact { Ok(()) } else { Err(format!("expected a float at {}", path)) };
+            }
             if is_numeric_tag(tag) {
                 Ok(())
             } else {
@@ -189,7 +211,7 @@ unsafe fn validate(
                 // Append the index directly into `path` (no throwaway String — this is the hot
                 // success path); the formatted location is only ever read on error.
                 let _ = write!(path, "[{}]", i);
-                let r = validate(elem as *const u8, desc, elem_off, path);
+                let r = validate(elem as *const u8, desc, elem_off, path, cx);
                 // lin_array_get_tagged allocates a fresh box we own; free it.
                 crate::tagged::lin_tagged_release(elem as *mut u8);
                 // On error, leave `path` at the failure site for the reported location.
@@ -213,7 +235,7 @@ unsafe fn validate(
                 let elem = crate::array::lin_array_get_tagged(arr, i as i64);
                 let base_len = path.len();
                 let _ = write!(path, "[{}]", i);
-                let r = validate(elem as *const u8, desc, off, path);
+                let r = validate(elem as *const u8, desc, off, path, cx);
                 crate::tagged::lin_tagged_release(elem as *mut u8);
                 r?;
                 path.truncate(base_len);
@@ -247,7 +269,7 @@ unsafe fn validate(
                         let base_len = path.len();
                         path.push('.');
                         path.push_str(key);
-                        let r = validate(field as *const u8, desc, val_off, path);
+                        let r = validate(field as *const u8, desc, val_off, path, cx);
                         if r.is_ok() { path.truncate(base_len); }
                         r?;
                     }
@@ -282,7 +304,7 @@ unsafe fn validate(
                         let base_len = path.len();
                         path.push('.');
                         path.push_str(key);
-                        let r = validate(field_box as *const u8, desc, val_off, path);
+                        let r = validate(field_box as *const u8, desc, val_off, path, cx);
                         crate::tagged::lin_tagged_release(field_box);
                         if r.is_ok() { path.truncate(base_len); }
                         r?;
@@ -291,6 +313,32 @@ unsafe fn validate(
                 })();
             }
             return Err(format!("expected an object at {}", path))
+        }
+        KIND_CONV => validate(value, desc, desc.u32_at(node + 1) as usize, path, cx),
+        KIND_MAP => {
+            // `{ String: T }` (#148): object-shaped with string keys; in `is` mode also NOT the
+            // decode `Error` object (the discriminant `is Error` uses — a legitimate JSON object of
+            // that shape must still decode via `fromJson`). Then every value must conform.
+            if !string_map_shape(value, cx.is_mode) {
+                return Err(format!("expected a string-keyed object at {}", path));
+            }
+            let val_off = desc.u32_at(node + 1) as usize;
+            // `Json`/`AnyVal` values: nothing to check per entry (keeps `is M` O(1)).
+            if desc.u8_at(val_off) == KIND_JSON {
+                return Ok(());
+            }
+            let vcx = Cx { in_map: true, ..cx };
+            match tag {
+                TAG_MAP => validate_map_values(payload as *const LinMap, desc, val_off, path, vcx),
+                TAG_RECORD => validate_record_as_map(payload as *const u8, desc, val_off, path, vcx),
+                _ => {
+                    // Sum node: materialise (rare).
+                    let m = crate::map::dynamic_to_map(value as *const TaggedVal);
+                    let r = validate_map_values(m as *const LinMap, desc, val_off, path, vcx);
+                    crate::map::lin_map_release(m);
+                    r
+                }
+            }
         }
         KIND_UNION => {
             let nvariants = desc.u32_at(node + 1) as usize;
@@ -301,7 +349,7 @@ unsafe fn validate(
             let base_len = path.len();
             for i in 0..nvariants {
                 let off = desc.u32_at(node + 5 + i * 4) as usize;
-                if validate(value, desc, off, path).is_ok() {
+                if validate(value, desc, off, path, cx).is_ok() {
                     path.truncate(base_len);
                     return Ok(());
                 }
@@ -313,15 +361,422 @@ unsafe fn validate(
     }
 }
 
+
+/// Validate every value of a string-keyed `map` against the value node. Borrows keys and values
+/// straight out of the map (no per-entry allocation); each value is copied by value (16 bytes,
+/// no retain) because `lin_map_get`'s result may point into a small thread-local ring that a
+/// nested lookup would overwrite.
+unsafe fn validate_map_values(
+    map: *const LinMap,
+    desc: &Desc,
+    val_off: usize,
+    path: &mut String,
+    cx: Cx,
+) -> Result<(), String> {
+    if map.is_null() {
+        return Ok(());
+    }
+    let len = (*map).len as usize;
+    for i in 0..len {
+        let key = *(*map).order.add(i) as *const crate::string::LinString;
+        let p = crate::map::lin_map_get(map, key);
+        if p.is_null() {
+            continue;
+        }
+        let v: TaggedVal = *p;
+        let base_len = path.len();
+        path.push('.');
+        path.push_str((*key).as_str());
+        validate(&v as *const TaggedVal as *const u8, desc, val_off, path, cx)?;
+        path.truncate(base_len);
+    }
+    Ok(())
+}
+
+/// Validate the fields of a sealed record (TAG_RECORD) as the values of a string map, walking
+/// the record's fields directly (no LinMap materialisation).
+unsafe fn validate_record_as_map(
+    sealed: *const u8,
+    desc: &Desc,
+    val_off: usize,
+    path: &mut String,
+    cx: Cx,
+) -> Result<(), String> {
+    if sealed.is_null() {
+        return Ok(());
+    }
+    let named_desc = *((sealed.add(16)) as *const *const u8);
+    if named_desc.is_null() {
+        return Ok(());
+    }
+    let mut result: Result<(), String> = Ok(());
+    crate::sealed::record_walk_fields(named_desc, |name_bytes, offset, nkind, nested| {
+        if result.is_err() {
+            return;
+        }
+        let boxed = crate::sealed::box_field_value(sealed as *mut u8, offset, nkind, nested);
+        let base_len = path.len();
+        path.push('.');
+        path.push_str(std::str::from_utf8_unchecked(name_bytes));
+        let r = validate(boxed as *const u8, desc, val_off, path, cx);
+        if !boxed.is_null() {
+            crate::tagged::lin_tagged_release(boxed);
+        }
+        if r.is_ok() {
+            path.truncate(base_len);
+        }
+        result = r;
+    });
+    result
+}
+
+/// Numeric value of any numeric tag as `f64`.
+unsafe fn num_as_f64(tag: u8, payload: u64) -> f64 {
+    match tag {
+        TAG_INT8 => payload as i8 as f64,
+        TAG_INT16 => payload as i16 as f64,
+        TAG_UINT8 => payload as u8 as f64,
+        TAG_UINT16 => payload as u16 as f64,
+        TAG_UINT32 => payload as u32 as f64,
+        _ => tagged_as_f64(tag, payload),
+    }
+}
+
+/// Integer value of any numeric tag, sign-extending the narrow signed tags and zero-extending
+/// the unsigned ones. A float-tagged value truncates (callers check integrality first).
+unsafe fn num_as_i128(tag: u8, payload: u64) -> i128 {
+    match tag {
+        TAG_FLOAT32 | TAG_FLOAT64 => tagged_as_f64(tag, payload) as i128,
+        TAG_UINT64 => payload as u128 as i128,
+        TAG_INT8 => (payload as i8) as i128,
+        TAG_INT16 => (payload as i16) as i128,
+        TAG_INT32 => (payload as i32) as i128,
+        TAG_INT64 => (payload as i64) as i128,
+        TAG_UINT8 => (payload as u8) as i128,
+        TAG_UINT16 => (payload as u16) as i128,
+        TAG_UINT32 => (payload as u32) as i128,
+        _ => 0,
+    }
+}
+
+/// Follow a `KIND_CONV` wrapper to the node it wraps.
+#[inline]
+unsafe fn unwrap_node(desc: &Desc, node: usize) -> usize {
+    if desc.u8_at(node) == KIND_CONV { desc.u32_at(node + 1) as usize } else { node }
+}
+
+/// Convert a validated numeric leaf inside a map to the target representation. `None` when the
+/// value already carries a compatible representation: a float of the exact width for a float
+/// target, any integer tag for an integer target (integer payloads are sign/zero-extended to 64
+/// bits, so a wider read is exact). A float tag in an integer target is converted.
+unsafe fn convert_scalar(value: *const u8, desc: &Desc, n: usize) -> Option<*mut u8> {
+    let (tag, payload) = tag_payload(value);
+    match desc.u8_at(n) {
+        KIND_FLOAT => {
+            if desc.u8_at(n + 1) == 4 {
+                if tag == TAG_FLOAT32 { return None; }
+                Some(alloc_tagged(TAG_FLOAT32, (num_as_f64(tag, payload) as f32).to_bits() as u64))
+            } else {
+                if tag == TAG_FLOAT64 { return None; }
+                Some(alloc_tagged(TAG_FLOAT64, num_as_f64(tag, payload).to_bits()))
+            }
+        }
+        KIND_INT => {
+            if tag != TAG_FLOAT32 && tag != TAG_FLOAT64 { return None; }
+            let width = desc.u8_at(n + 1);
+            let signed = desc.u8_at(n + 2) != 0;
+            let target = match (width, signed) {
+                (1, true) => TAG_INT8, (2, true) => TAG_INT16, (4, true) => TAG_INT32, (_, true) => TAG_INT64,
+                (1, false) => TAG_UINT8, (2, false) => TAG_UINT16, (4, false) => TAG_UINT32, (_, false) => TAG_UINT64,
+            };
+            let n128 = num_as_i128(tag, payload);
+            let pl = if signed { (n128 as i64) as u64 } else { n128 as u64 };
+            Some(alloc_tagged(target, pl))
+        }
+        _ => None,
+    }
+}
+
+/// Fused validate + convert (fromJson). `Ok(None)`: the value is valid as-is (the caller keeps
+/// the original). `Ok(Some(box))`: valid, and `box` (owned) is its converted replacement. Only
+/// subtrees under a string-keyed map (or wrapped in `KIND_CONV` because they contain one) are
+/// walked here; everything else is plain `validate`, so records/arrays without maps keep the
+/// zero-copy path.
+unsafe fn decode(
+    value: *const u8,
+    desc: &Desc,
+    node: usize,
+    path: &mut String,
+    in_map: bool,
+) -> Result<Option<*mut u8>, String> {
+    let wrapped = desc.u8_at(node) == KIND_CONV;
+    let n = unwrap_node(desc, node);
+    let cx = Cx { is_mode: false, in_map };
+    if !wrapped && !in_map {
+        validate(value, desc, n, path, cx)?;
+        return Ok(None);
+    }
+    match desc.u8_at(n) {
+        KIND_FLOAT | KIND_INT => {
+            validate(value, desc, n, path, cx)?;
+            Ok(convert_scalar(value, desc, n))
+        }
+        KIND_MAP => decode_map(value, desc, n, path),
+        KIND_ARRAY | KIND_FIXED => decode_array(value, desc, n, path, in_map),
+        KIND_OBJECT => decode_object(value, desc, n, path, in_map),
+        KIND_UNION => {
+            // First structurally-matching variant wins; its decode result is the result.
+            let nvariants = desc.u32_at(n + 1) as usize;
+            let base_len = path.len();
+            for i in 0..nvariants {
+                let off = desc.u32_at(n + 5 + i * 4) as usize;
+                match decode(value, desc, off, path, in_map) {
+                    Ok(r) => {
+                        path.truncate(base_len);
+                        return Ok(r);
+                    }
+                    Err(_) => path.truncate(base_len),
+                }
+            }
+            Err(format!("value at {} matched none of the expected variants", path))
+        }
+        _ => {
+            validate(value, desc, n, path, cx)?;
+            Ok(None)
+        }
+    }
+}
+
+unsafe fn decode_map(
+    value: *const u8,
+    desc: &Desc,
+    n: usize,
+    path: &mut String,
+) -> Result<Option<*mut u8>, String> {
+    let (tag, payload) = tag_payload(value);
+    if !string_map_shape(value, false) {
+        return Err(format!("expected a string-keyed object at {}", path));
+    }
+    let val_off = desc.u32_at(n + 1) as usize;
+    let needs = desc.u8_at(n + 5) != 0;
+    let vcx = Cx { is_mode: false, in_map: true };
+    let (src, owned) = if tag == TAG_MAP {
+        (payload as *const LinMap, false)
+    } else {
+        // TAG_RECORD / sum node: materialise ONCE; it is both walked here and, if nothing else
+        // changes, handed back as the result.
+        (crate::map::dynamic_to_map(value as *const TaggedVal) as *const LinMap, true)
+    };
+    if src.is_null() {
+        return Ok(None);
+    }
+    if !needs {
+        let r = validate_map_values(src, desc, val_off, path, vcx);
+        return finish_map(src, owned, std::ptr::null_mut(), r);
+    }
+    let len = (*src).len as usize;
+    let mut out: *mut LinMap = std::ptr::null_mut();
+    for i in 0..len {
+        let key = *(*src).order.add(i) as *mut crate::string::LinString;
+        let p = crate::map::lin_map_get(src, key);
+        if p.is_null() {
+            continue;
+        }
+        let v: TaggedVal = *p;
+        let base_len = path.len();
+        path.push('.');
+        path.push_str((*key).as_str());
+        match decode(&v as *const TaggedVal as *const u8, desc, val_off, path, true) {
+            Err(e) => return finish_map(src, owned, out, Err(e)),
+            Ok(None) => {
+                path.truncate(base_len);
+                if !out.is_null() {
+                    crate::map::lin_map_set(out, key, &v);
+                }
+            }
+            Ok(Some(b)) => {
+                path.truncate(base_len);
+                if out.is_null() {
+                    out = crate::map::lin_map_alloc(len as u32, KEY_KIND_STRING);
+                    for j in 0..i {
+                        let kj = *(*src).order.add(j) as *mut crate::string::LinString;
+                        let pj = crate::map::lin_map_get(src, kj);
+                        if !pj.is_null() {
+                            let vj: TaggedVal = *pj;
+                            crate::map::lin_map_set(out, kj, &vj);
+                        }
+                    }
+                }
+                crate::map::lin_map_set(out, key, b as *const TaggedVal);
+                crate::tagged::lin_tagged_release(b);
+            }
+        }
+    }
+    finish_map(src, owned, out, Ok(()))
+}
+
+/// Settle a map decode: release/transfer the materialised source and the partial output.
+unsafe fn finish_map(
+    src: *const LinMap,
+    owned: bool,
+    out: *mut LinMap,
+    r: Result<(), String>,
+) -> Result<Option<*mut u8>, String> {
+    if let Err(e) = r {
+        if !out.is_null() { crate::map::lin_map_release(out); }
+        if owned { crate::map::lin_map_release(src as *mut LinMap); }
+        return Err(e);
+    }
+    if !out.is_null() {
+        if owned { crate::map::lin_map_release(src as *mut LinMap); }
+        return Ok(Some(alloc_tagged(TAG_MAP, out as u64)));
+    }
+    if owned {
+        // Nothing converted: the materialised map IS the result (a record must never leak out
+        // typed as a map).
+        return Ok(Some(alloc_tagged(TAG_MAP, src as u64)));
+    }
+    Ok(None)
+}
+
+unsafe fn decode_array(
+    value: *const u8,
+    desc: &Desc,
+    n: usize,
+    path: &mut String,
+    in_map: bool,
+) -> Result<Option<*mut u8>, String> {
+    let (tag, _) = tag_payload(value);
+    let fixed = desc.u8_at(n) == KIND_FIXED;
+    if tag != TAG_ARRAY {
+        return Err(if fixed {
+            format!("expected a fixed-length array at {}", path)
+        } else {
+            format!("expected an array at {}", path)
+        });
+    }
+    let arr = lin_unbox_ptr(value) as *const LinArray;
+    let len = if arr.is_null() { 0 } else { lin_array_length(arr) };
+    if fixed {
+        let count = desc.u32_at(n + 1) as i64;
+        if len != count {
+            return Err(format!("expected an array of length {} at {}, got length {}", count, path, len));
+        }
+    }
+    let mut out: *mut LinArray = std::ptr::null_mut();
+    for i in 0..len {
+        let off = if fixed {
+            desc.u32_at(n + 5 + (i as usize) * 4) as usize
+        } else {
+            desc.u32_at(n + 1) as usize
+        };
+        let elem = crate::array::lin_array_get_tagged(arr, i);
+        let base_len = path.len();
+        let _ = write!(path, "[{}]", i);
+        let r = decode(elem as *const u8, desc, off, path, in_map);
+        match r {
+            Err(e) => {
+                crate::tagged::lin_tagged_release(elem as *mut u8);
+                if !out.is_null() { crate::array::lin_array_release(out); }
+                return Err(e);
+            }
+            Ok(None) => {
+                path.truncate(base_len);
+                if !out.is_null() {
+                    crate::array::lin_push_dyn(out, elem);
+                }
+            }
+            Ok(Some(b)) => {
+                path.truncate(base_len);
+                if out.is_null() {
+                    out = crate::array::lin_array_alloc(len as u64);
+                    for j in 0..i {
+                        let ej = crate::array::lin_array_get_tagged(arr, j);
+                        crate::array::lin_push_dyn(out, ej);
+                        crate::tagged::lin_tagged_release(ej as *mut u8);
+                    }
+                }
+                crate::array::lin_push_dyn(out, b as *const TaggedVal);
+                crate::tagged::lin_tagged_release(b);
+            }
+        }
+        crate::tagged::lin_tagged_release(elem as *mut u8);
+    }
+    if out.is_null() { Ok(None) } else { Ok(Some(alloc_tagged(TAG_ARRAY, out as u64))) }
+}
+
+unsafe fn decode_object(
+    value: *const u8,
+    desc: &Desc,
+    n: usize,
+    path: &mut String,
+    in_map: bool,
+) -> Result<Option<*mut u8>, String> {
+    let (tag, payload) = tag_payload(value);
+    let cx = Cx { is_mode: false, in_map };
+    if tag != TAG_MAP {
+        // A sealed record carries its own statically-correct field representations.
+        validate(value, desc, n, path, cx)?;
+        return Ok(None);
+    }
+    let map = payload as *const LinMap;
+    let nfields = desc.u32_at(n + 1) as usize;
+    let mut cur = n + 5;
+    let mut changes: Vec<(&str, *mut u8)> = Vec::new();
+    let mut err: Option<String> = None;
+    for _ in 0..nfields {
+        let klen = desc.u16_at(cur) as usize;
+        let key = desc.str_at(cur + 2, klen);
+        let nullable = desc.u8_at(cur + 2 + klen) != 0;
+        let val_off = desc.u32_at(cur + 2 + klen + 1) as usize;
+        cur += 2 + klen + 1 + 4;
+        let field = if map.is_null() {
+            std::ptr::null()
+        } else {
+            crate::map::lin_map_get_bytes(map, key.as_ptr(), key.len() as u32)
+        };
+        if field.is_null() || (*field).tag == TAG_NULL {
+            if nullable { continue; }
+            err = Some(format!("missing required field \"{}\" at {}", key, path));
+            break;
+        }
+        let fv: TaggedVal = *field;
+        let base_len = path.len();
+        path.push('.');
+        path.push_str(key);
+        match decode(&fv as *const TaggedVal as *const u8, desc, val_off, path, in_map) {
+            Err(e) => { err = Some(e); break; }
+            Ok(None) => path.truncate(base_len),
+            Ok(Some(b)) => { path.truncate(base_len); changes.push((key, b)); }
+        }
+    }
+    if let Some(e) = err {
+        for (_, b) in changes { crate::tagged::lin_tagged_release(b); }
+        return Err(e);
+    }
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    let out = crate::map::lin_map_alloc(if map.is_null() { 0 } else { (*map).len }, KEY_KIND_STRING);
+    crate::map::lin_map_merge(out, map);
+    for (k, b) in changes {
+        crate::map::lin_map_set_bytes(out, k.as_ptr(), k.len() as u32, b as *const TaggedVal);
+        crate::tagged::lin_tagged_release(b);
+    }
+    Ok(Some(alloc_tagged(TAG_MAP, out as u64)))
+}
+
 /// Decode/validate `value` (a Json `TaggedVal*`) against the schema `desc`. Returns an owned
-/// clone of `value` on success, or a fresh `Error` object on the first mismatch (ADR-031). The
-/// input is borrowed (never consumed).
+/// clone of `value` on success (or, for a string-keyed map target, a freshly built map carrying
+/// the target's value representation), or a fresh `Error` object on the first mismatch
+/// (ADR-031). The input is borrowed (never consumed).
 #[no_mangle]
 pub unsafe extern "C" fn lin_from_json(value: *const u8, desc: *const u8) -> *mut u8 {
     let d = Desc { base: desc };
     let mut path = String::from("$");
-    match validate(value, &d, 0, &mut path) {
-        Ok(()) => lin_tagged_clone(value),
+    match decode(value, &d, 0, &mut path, false) {
+        Ok(None) => lin_tagged_clone(value),
+        Ok(Some(b)) => b,
         Err(msg) => make_decode_error(&msg, &path),
     }
 }
@@ -330,10 +785,13 @@ pub unsafe extern "C" fn lin_from_json(value: *const u8, desc: *const u8) -> *mu
 /// `fromJson` decoder uses (`validate`) against the schema descriptor `desc` and returns
 /// `1` when `value` fully conforms to the target type (recursively, with fromJson's number
 /// policy), `0` otherwise. The input is borrowed (never cloned/consumed); the descriptor is a
-/// static const global. The mismatch error string is discarded (cold path).
+/// static const global. The mismatch error string is discarded (cold path). In `is` mode a
+/// string-map target excludes the decode `Error` shape and requires the exact float
+/// representation for numeric map values (nothing converts, so the narrowed binding must
+/// already carry the target representation).
 #[no_mangle]
 pub unsafe extern "C" fn lin_matches_schema(value: *const u8, desc: *const u8) -> u8 {
     let d = Desc { base: desc };
     let mut p = String::new();
-    validate(value, &d, 0, &mut p).is_ok() as u8
+    validate(value, &d, 0, &mut p, Cx { is_mode: true, in_map: false }).is_ok() as u8
 }

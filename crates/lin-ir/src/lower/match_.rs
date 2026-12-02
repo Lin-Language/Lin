@@ -993,6 +993,10 @@ pub(crate) fn lower_match_pattern(
             // cheap discriminator (StrLit field value / field presence) suffices to
             // SELECT V — the recursive `MatchesSchema` re-validation is redundant.
             // Falls back to `MatchesSchema` whenever the fast path isn't proven sound.
+            if matches!(target, Type::Map { .. }) && is_definitely_subtype(scrut_ty, target) {
+                // CK.2 for a map target: the static type already is that map type.
+                return PatternTest::Always;
+            }
             if let Some(disc) = union_discriminator(scrut_ty, target, named_defs) {
                 let cond = emit_discriminator(&disc, scrut, scrut_ty, builder);
                 return PatternTest::Cond(cond);

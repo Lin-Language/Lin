@@ -1106,43 +1106,56 @@ pub unsafe extern "C-unwind" fn lin_union_get_int(tv: *const u8, idx: i64) -> *m
 /// discriminant `is Error` uses). Values are NOT validated against `T`. Borrows `tagged`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_is_string_map(tagged: *const u8) -> u8 {
+    string_map_shape(tagged, true) as u8
+}
+
+/// Shape test shared by `lin_is_string_map` and the `fromJson` map validator: object-shaped with
+/// string keys. `exclude_error` additionally rejects the decode `Error` object; `fromJson` passes
+/// `false` so a legitimate JSON object of that shape still decodes.
+pub(crate) unsafe fn string_map_shape(tagged: *const u8, exclude_error: bool) -> bool {
     if tagged.is_null() {
-        return 0;
+        return false;
     }
     let tv = tagged as *const TaggedVal;
     match (*tv).tag {
         TAG_MAP => {
             let map = (*tv).payload as *const crate::map::LinMap;
             if map.is_null() {
-                return 1;
+                return true;
             }
             if (*map).len != 0 && (*map).key_kind != crate::map::KEY_KIND_STRING {
-                return 0;
+                return false;
+            }
+            if !exclude_error {
+                return true;
             }
             let t = crate::map::lin_map_get_bytes(map, b"type".as_ptr(), 4);
             if t.is_null() || (*t).tag != TAG_STR {
-                return 1;
+                return true;
             }
             let s = &*((*t).payload as *const crate::string::LinString);
             let m = crate::map::lin_map_get_bytes(map, b"message".as_ptr(), 7);
-            (!(s.as_str() == "error" && !m.is_null())) as u8
+            !(s.as_str() == "error" && !m.is_null())
         }
         TAG_RECORD => {
+            if !exclude_error {
+                return true;
+            }
             let sealed = (*tv).payload as *const u8;
             if sealed.is_null() {
-                return 1;
+                return true;
             }
             let kt = crate::string::lin_string_literal(b"type".as_ptr(), 4);
             let t = crate::sealed::lin_record_get_field(sealed, kt);
             if t.is_null() {
-                return 1;
+                return true;
             }
             let ttv = &*(t as *const TaggedVal);
             let is_err_type = ttv.tag == TAG_STR
                 && (*(ttv.payload as *const crate::string::LinString)).as_str() == "error";
             lin_tagged_release(t);
             if !is_err_type {
-                return 1;
+                return true;
             }
             let km = crate::string::lin_string_literal(b"message".as_ptr(), 7);
             let m = crate::sealed::lin_record_get_field(sealed, km);
@@ -1150,9 +1163,9 @@ pub unsafe extern "C" fn lin_is_string_map(tagged: *const u8) -> u8 {
             if has_msg {
                 lin_tagged_release(m);
             }
-            (!has_msg) as u8
+            !has_msg
         }
-        TAG_SUMNODE => 1,
-        _ => 0,
+        TAG_SUMNODE => true,
+        _ => false,
     }
 }
