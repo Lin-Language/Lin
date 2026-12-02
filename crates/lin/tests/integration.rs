@@ -26636,3 +26636,35 @@ print(toString(z))
 "#);
     assert_eq!(output, vec![r#"{"q": 5}"#]);
 }
+
+#[test]
+fn test_anyval_container_target_containing_anyval_still_allowed() {
+    // ADR-093: a target that itself mentions AnyVal (union / alias) is not "concrete".
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Blob = AnyVal
+val a: AnyVal[] = ["s"]
+val u: (AnyVal | Null)[] = a
+val b: Blob[] = a
+val m: { String: AnyVal } = { "q": "s" }
+val e: { String: AnyVal | Error } = m
+print(toString(u))
+print(toString(b))
+print(toString(e))
+"#);
+    assert_eq!(output, vec![r#"["s"]"#, r#"["s"]"#, r#"{"q": "s"}"#]);
+}
+
+#[test]
+fn test_anyval_in_union_alias_fixed_and_record_not_assignable_to_concrete() {
+    for src in [
+        "val a: (AnyVal | Null)[] = [\"s\"]\nval z: (Int64 | Null)[] = a\n",
+        "val a: [AnyVal, AnyVal] = [\"s\", \"t\"]\nval z: Int64[] = a\n",
+        "val a: [AnyVal, AnyVal] = [\"s\", \"t\"]\nval z: [Int64, Int64] = a\n",
+        "type A = { \"q\": AnyVal }\ntype B = { \"q\": Int64 }\nval a: A = { \"q\": \"s\" }\nval z: B = a\n",
+        "type Dyn = AnyVal\nval a: Dyn[] = [\"s\"]\nval z: Int64[] = a\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{src}print(1)\n"));
+        assert!(err.contains("Expected type"), "expected rejection for:\n{src}\ngot: {err}");
+    }
+}
