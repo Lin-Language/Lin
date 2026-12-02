@@ -476,51 +476,83 @@ impl Checker {
         seeded_ids
     }
 
-    /// Callback-annotation hints for empty-literal arguments (ADR-058 amendment). Harvest type-
-    /// parameter bindings from the EXPLICIT parameter annotations of lambda arguments in the same
-    /// call: for an argument `(acc: { String: Int32 }, id) => …` flowing into a param typed
-    /// `(U, T, Int32) => U`, the annotation pins `U = { String: Int32 }`. The result is a SEPARATE
-    /// substitution map, consulted only to give an otherwise evidence-free empty `{}` / `[]`
-    /// sibling argument (e.g. `reduce`'s seed) a contextual type — it never enters the call's main
-    /// `subs`, so no call that type-checks without it changes behaviour.
+    /// See the call site in `infer_call` ("Last-resort typing for an EMPTY …"). The target is the
+    /// resolved param itself when it has the literal's shape (`{ K: V }` map for `{}`, array for
+    /// `[]`), or the single such arm of a union — the declared union's arms and, for a type
+    /// parameter that resolved to a union (`U = { String: Int32 } | Null`), the resolved union's
+    /// arms. When several arms match, the unique one whose DECLARED form mentions a type parameter
+    /// wins (`a: T[] | String[]` targets the `T[]` arm). No unique fully-determined target → the
+    /// literal is left as is.
     ///
-    /// Conservative: only fully-determined bindings are kept (no free generic var, no `Never`),
-    /// sentinel / numeric-bounded slots are skipped, an annotation that fails to resolve (e.g. a
-    /// generic lambda's own type parameter) is ignored, and the first annotation to bind a slot
-    /// wins.
-    fn lambda_annotation_hint_subs(
-        &self,
+    /// Re-checked: a `[]` whose element type differs from the target's (its degenerate
+    /// `Array(Never)`, or a width an earlier pass gave it before a callback rebound the type
+    /// parameter); a `{}` only when its empty-record typing does not fit the param.
+    fn retype_degenerate_empty_literal_args(
+        &mut self,
         args: &[Expr],
         params: &[Type],
-    ) -> std::collections::HashMap<u32, Type> {
-        let mut hints = std::collections::HashMap::new();
-        for (arg, param_ty) in args.iter().zip(params.iter()) {
-            let Expr::Function { params: lam_params, type_params, .. } = arg else { continue };
-            if !type_params.is_empty() {
+        concrete_params: &[Type],
+        subs: &std::collections::HashMap<u32, Type>,
+        typed_args: &mut [TypedExpr],
+    ) {
+        use super::helpers::EmptyLiteralKind;
+        for i in 0..typed_args.len().min(args.len()).min(params.len()) {
+            let Some(kind) = empty_literal_kind(&args[i]) else { continue };
+            let declared = &params[i];
+            let concrete = &concrete_params[i];
+            if !super::expr::type_mentions_generic_tv(declared)
+                || super::expr::type_mentions_generic_tv(concrete)
+            {
                 continue;
             }
-            let Type::Function { params: fn_params, .. } = param_ty else { continue };
-            for (lam_param, fn_param) in lam_params.iter().zip(fn_params.iter()) {
-                let Some(ann) = &lam_param.type_ann else { continue };
-                if Self::is_bare_number(ann) {
-                    continue;
-                }
-                let Ok(ann_ty) = crate::resolve::resolve_type(ann, &self.env) else { continue };
-                let ann_ty = self.expand_named_aliases(&ann_ty);
-                let mut found = std::collections::HashMap::new();
-                super::helpers::collect_type_subs(fn_param, &ann_ty, &mut found);
-                for (id, ty) in found {
-                    if id == u32::MAX || self.numeric_tvs.contains(&id) {
-                        continue;
+            let shape_ok = |t: &Type| match kind {
+                EmptyLiteralKind::Array => matches!(t, Type::Array(_)),
+                EmptyLiteralKind::Object => matches!(t, Type::Map { .. }),
+            };
+            let declared_arms: Vec<&Type> = match declared {
+                Type::Union(arms) => arms.iter().collect(),
+                t => vec![t],
+            };
+            let mut candidates: Vec<(bool, Type)> = Vec::new();
+            for arm in declared_arms {
+                let generic = super::expr::type_mentions_generic_tv(arm);
+                match self.expand_named_aliases(&apply_type_subs(arm, subs)) {
+                    Type::Union(resolved_arms) => {
+                        candidates.extend(resolved_arms.into_iter().map(|t| (generic, t)))
                     }
-                    if ty.contains_type_var() || type_contains_never(&ty) {
-                        continue;
-                    }
-                    hints.entry(id).or_insert(ty);
+                    t => candidates.push((generic, t)),
                 }
             }
+            candidates.retain(|(_, t)| shape_ok(t) && !super::expr::type_mentions_generic_tv(t));
+            let target = match candidates.as_slice() {
+                [(_, t)] => Some(t.clone()),
+                many => {
+                    let generic: Vec<&Type> =
+                        many.iter().filter(|(g, _)| *g).map(|(_, t)| t).collect();
+                    match generic.as_slice() {
+                        [t] => Some((*t).clone()),
+                        _ => None,
+                    }
+                }
+            };
+            let Some(target) = target else { continue };
+            let arg_ty = typed_args[i].ty();
+            let needs_retype = match kind {
+                EmptyLiteralKind::Array => arg_ty != target,
+                EmptyLiteralKind::Object => {
+                    matches!(&arg_ty, Type::Object { fields, .. } if fields.is_empty())
+                        && !self.arg_compatible(&arg_ty, concrete)
+                }
+            };
+            if !needs_retype {
+                continue;
+            }
+            let snap = self.checker_state_snapshot();
+            match self.check_expr(&args[i], &target) {
+                Ok(t) => typed_args[i] = t,
+                Err(_) => self.restore_checker_state(snap),
+            }
         }
-        hints
     }
 
     pub(crate) fn infer_call(
@@ -624,13 +656,6 @@ impl Checker {
                 // still refine/override entries — when nothing seeds, behaviour is unchanged.
                 self.seed_subs_from_expected_result(expected_result.as_ref(), ret, &mut subs);
                 let mut partially_typed: Vec<Option<TypedExpr>> = vec![None; args.len()];
-                // Callback-annotation hints (ADR-058 amendment): only computed when some argument is
-                // an empty `{}` / `[]` literal that could use them.
-                let lambda_hints = if args.iter().any(|a| empty_literal_kind(a).is_some()) {
-                    self.lambda_annotation_hint_subs(args, params)
-                } else {
-                    std::collections::HashMap::new()
-                };
                 for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if !matches!(arg, Expr::Function { .. }) {
                         // An array-literal argument must adopt the parameter's element
@@ -711,6 +736,38 @@ impl Checker {
                         let call_arg_against_determined_param =
                             matches!(arg, Expr::Call { .. } | Expr::DotCall { .. })
                                 && !super::expr::type_mentions_generic_tv(&substituted_param);
+                        // Tuple counterpart: a non-empty ARRAY LITERAL into a param already
+                        // determined to a tuple shape — `push(acc, ["x", 5])` with `acc: [String,
+                        // Int64][]` (param `T = [String, Int64]`), an array-of-tuples param
+                        // (`b: T[]`), or the single tuple-shaped arm of a union (`b: T[] |
+                        // Iterator`). Bottom-up the literal infers the unioned `(String | Int32)[]`
+                        // and clobbers `T`. LAST RESORT: the bottom-up typing is kept whenever it
+                        // already fits the param (so `[1, 2]` into `[Int32, Int32] | Int32[]` stays
+                        // an `Int32[]`); only when it fits no arm is the literal checked against the
+                        // tuple shape (which also re-types its literals at the tuple's widths).
+                        let is_tuple_shaped = |t: &Type| match t {
+                            Type::FixedArray(_) => true,
+                            Type::Array(inner) => matches!(**inner, Type::FixedArray(_)),
+                            _ => false,
+                        };
+                        let tuple_lit_target: Option<Type> =
+                            if matches!(arg, Expr::Array(elems, _, _) if !elems.is_empty())
+                                && !super::expr::type_mentions_generic_tv(&substituted_param)
+                            {
+                                match &substituted_param {
+                                    t if is_tuple_shaped(t) => Some(t.clone()),
+                                    Type::Union(arms) => {
+                                        let mut m = arms.iter().filter(|t| is_tuple_shaped(t));
+                                        match (m.next(), m.next()) {
+                                            (Some(t), None) => Some(t.clone()),
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
                         let object_lit_against_determined_union_or_record =
                             matches!(arg, Expr::Object(..))
                                 && matches!(&substituted_param, Type::Union(_) | Type::Object { .. } | Type::Named(_) | Type::Map { .. })
@@ -727,42 +784,31 @@ impl Checker {
                             matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                                 && matches!(&substituted_param, Type::Array(_))
                                 && !super::expr::type_mentions_generic_tv(&substituted_param);
-                        // An EMPTY `{}` / `[]` literal whose param is still an unresolved generic
-                        // (e.g. `reduce`'s `init: U`) but which an explicitly-annotated lambda
-                        // argument in the same call pins (`(acc: { String: Int32 }, x) => …` binds
-                        // `U`): direct the literal against the annotation-derived type. Shape-gated
-                        // (`{}` only into a `{ K: V }` map, `[]` only into an array) and only when
-                        // the hint fully determines the param, so it fires solely where the literal
-                        // would otherwise be an evidence-free ADR-058 error.
-                        let empty_lit_hinted: Option<Type> = match empty_literal_kind(arg) {
-                            Some(_) if !lambda_hints.is_empty()
-                                && super::expr::type_mentions_generic_tv(&substituted_param) =>
-                            {
-                                let hinted = apply_type_subs(&substituted_param, &lambda_hints);
-                                let shape_ok = match arg {
-                                    Expr::Object(..) => matches!(hinted, Type::Map { .. }),
-                                    Expr::Array(..) => matches!(hinted, Type::Array(_)),
-                                    _ => false,
-                                };
-                                (shape_ok && !super::expr::type_mentions_generic_tv(&hinted))
-                                    .then_some(hinted)
-                            }
-                            _ => None,
-                        };
-                        let typed = if let Some(hinted) = &empty_lit_hinted {
-                            let snap = self.checker_state_snapshot();
-                            match self.check_expr(arg, hinted) {
-                                Ok(t) => t,
-                                Err(_) => {
-                                    self.restore_checker_state(snap);
-                                    self.infer_expr(arg)?
-                                }
-                            }
-                        } else if array_lit_against_concrete_array
+                        let typed = if array_lit_against_concrete_array
                             || object_lit_against_concrete_record
                             || array_lit_against_tuple_array
                         {
                             self.check_expr(arg, param_ty)?
+                        } else if let Some(target) = &tuple_lit_target {
+                            let snap = self.checker_state_snapshot();
+                            // Speculative: a bottom-up failure (e.g. an unannotated lambda element
+                            // `["click", (e) => e + 1]`) falls through to the tuple-directed check.
+                            let inferred = self.infer_expr(arg).ok();
+                            if let Some(inferred) = inferred
+                                .filter(|t| self.arg_compatible(&t.ty(), &substituted_param))
+                            {
+                                inferred
+                            } else {
+                                self.restore_checker_state(snap);
+                                let snap = self.checker_state_snapshot();
+                                match self.check_expr(arg, target) {
+                                    Ok(t) => t,
+                                    Err(_) => {
+                                        self.restore_checker_state(snap);
+                                        self.infer_expr(arg)?
+                                    }
+                                }
+                            }
                         } else if call_arg_against_determined_param
                             || object_lit_against_determined_union_or_record
                             || empty_array_lit_against_determined_array
@@ -1130,6 +1176,18 @@ impl Checker {
                         }
                     }
                 }
+
+                // Last-resort typing for an EMPTY `{}` / `[]` argument of a GENERIC param (ADR-058
+                // amendment). After ALL other inference — siblings, int-literal defaults, the
+                // expected-result seed, and every callback (whose annotations bind the shared type
+                // parameter, e.g. `reduce({}, (acc: { String: Int32 }, x) => …)` binds `U`) — a
+                // literal still carrying its degenerate bottom-up type (`Array(Never)` / an empty
+                // record) is re-checked against the param's now-resolved type. It never retargets
+                // or overrides a binding: it only adopts the type the call already settled on.
+                // `[]` is always re-checked (an `Array(Never)` seed against a concrete `Int64[]`
+                // splits the representation); `{}` only when its empty-record typing does not
+                // already fit (so a `{}` record accumulator keeps its existing typing).
+                self.retype_degenerate_empty_literal_args(args, params, &concrete_params, &subs, &mut typed_args);
 
                 // Check argument compatibility against concrete params.
                 //

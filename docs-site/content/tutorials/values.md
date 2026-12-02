@@ -40,6 +40,18 @@ An empty literal has no contents to infer from, so it needs an annotation:
 val xs: Int32[] = []
 ```
 
+When an empty literal is passed straight into a generic call, an annotated callback parameter in the same call is enough — here `acc: String[]` types the `[]` seed:
+
+```lin
+import { reduce } from "std/iter"
+import { push } from "std/array"
+
+val shouted = ["a", "b"].reduce([], (acc: String[], x) =>
+  acc.push("${x}!")
+  acc
+)
+```
+
 See [Types](/tutorials/types.html) for the full set of type forms.
 
 ## Numeric literals
@@ -90,7 +102,7 @@ val i = toInt32(f)   // 9 (truncates toward zero)
 ## Summary
 
 - `val` for immutable bindings, `var` for mutable ones.
-- Type annotations are optional but encouraged; an empty `[]`/`{}` needs one.
+- Type annotations are optional but encouraged; an empty `[]`/`{}` needs one (on the binding, or — for a seed like `xs.reduce({}, (acc: { String: Int32 }, x) => …)` — on the callback parameter it flows into).
 - Integer literals default to `Int32`, floats to `Float64`; a suffix (`42i8`, `3.14f32`) pins the type.
 - Numbers widen automatically in arithmetic; narrowing is always an explicit call.
 - For the type system — arrays, unions, intersections, records, `AnyVal` — see [Types](/tutorials/types.html).
