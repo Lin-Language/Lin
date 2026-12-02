@@ -685,6 +685,7 @@ impl<'ctx> Codegen<'ctx> {
             "sealed_mat")
             .try_as_basic_value().unwrap_basic().into_pointer_value();
         let keys: Vec<String> = fields.keys().cloned().collect();
+        let cur_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let free_box_shell = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
         for k in &keys {
             let fld_ty = fields.get(k).cloned().unwrap_or(Type::Null);
@@ -693,6 +694,17 @@ impl<'ctx> Codegen<'ctx> {
             // box_value(heap) wraps the BORROWED pointer (no retain); box_value(scalar) wraps the
             // scalar (cached/heap box). For a nested sealed field, box_value materializes it to its
             // own boxed LinMap (a fresh +1), which map_set then retains — handled below.
+            // A self-recursive NAMED nullable field (`l: Tree | Null`) is a raw nullable packed-struct
+            // pointer whose fields are not resolvable here: box it as TAG_RECORD (null -> TAG_NULL;
+            // the runtime reads the layout from the struct's header descriptor). The box is a fresh
+            // +1 over a RETAINED struct, so `map_set`'s retain is balanced by a full tagged_release.
+            if Self::is_named_nullable_union(&fld_ty) && v.is_pointer_value() {
+                let boxed = self.box_nullable_record(v.into_pointer_value(), cur_fn);
+                let key_str = self.compile_string_lit(k).into_pointer_value();
+                self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                continue;
+            }
             let boxed = self.box_value(v, &fld_ty);
             let key_str = self.compile_string_lit(k).into_pointer_value();
             self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
