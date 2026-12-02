@@ -29158,3 +29158,110 @@ print(sane({ "d": 1 }))
 "#);
     assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
+
+#[test]
+fn test_string_map_object_pattern_int32() {
+    // Issue #82: `val { "a": x } = m` over `{ String: Int32 }` binds `x: Int32 | Null`
+    // (also for param destructuring); a match `is { "a": a }` arm binds `a: Int32` (key present).
+    let out = run_rc_strict(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 5 }
+val { "a": x, "b": y } = m
+print(x)
+print(y)
+print((x ?? 0) + 1)
+val f = ({ "a": v }: { String: Int32 }) => (v ?? 7) * 2
+print(f(m))
+print(f({ "z": 1 }))
+val k = (s: { String: Int32 }) => match s
+  is { "a": a, "b": b } => a + b + 1
+  else => -1
+print(k({ "a": 1, "b": 2 }))
+print(k({ "a": 1 }))
+"#);
+    assert_eq!(out, vec!["5", "null", "6", "10", "14", "4", "-1"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_sealed_record() {
+    // Issue #82: `{ String: Rec }` with a sealed record value converts the TaggedVal map slot
+    // into the `Rec | Null` raw-pointer layout, both for destructuring and match arms.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Rec = { "name": String, "n": Int32 }
+val rm: { String: Rec } = { "k": { "name": "bob", "n": 3 } }
+val { "k": p, "q": q } = rm
+print(p)
+print(q)
+val n = match p
+  is Rec => p["n"] + 1
+  else => 0
+print(n)
+val h = ({ "k": w }: { String: Rec }) => match w
+  is Rec => w["name"]
+  else => "none"
+print(h(rm))
+print(h({ "x": { "name": "z", "n": 1 } }))
+val g = (s: { String: Rec }) => match s
+  is { "k": a } => a["n"] + 10
+  else => 0
+print(g(rm))
+"#);
+    assert_eq!(out, vec![r#"{"name": "bob", "n": 3}"#, "null", "4", "bob", "none", "13"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_value_constraint_does_not_bind() {
+    // Issue #82 / #73: a value-constrained field `{ "a": 5 }` is a test, not a binding, so it must
+    // not shadow an outer `a`.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+val a = 100
+val sh: { String: Int32 } = { "a": 5 }
+val vv = match sh
+  is { "a": 5 } => a + 1
+  else => -1
+print(vv)
+"#);
+    assert_eq!(out, vec!["101"]);
+}
+
+#[test]
+fn test_string_map_object_pattern_alias_and_nullable() {
+    // PR #93 review: a recursive alias scrutinee and a `{ String: V } | Null` scrutinee/param are
+    // typed `V | Null` by the checker AND lowered through the map read (not a record FieldGet).
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { String: Tree | Int32 }
+val t: Tree = { "a": 5 }
+val { "a": x } = t
+print(x)
+val nm: { String: Int32 } | Null = { "a": 4 }
+val { "a": q } = nm
+print(q)
+val fn = ({ "a": v }: { String: Int32 } | Null) => v ?? -1
+print(fn(nm))
+print(fn(null))
+"#);
+    assert_eq!(out, vec!["5", "4", "4", "-1"]);
+}
+
+#[test]
+fn test_string_map_match_arm_sealed_record_owned() {
+    // PR #93 review: a match-arm binding over `{ String: Rec }` owns its reference, so returning it
+    // or storing it in an array outlives the (temporary) scrutinee. Exercised under strict RC.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Rec = { "name": String, "n": Int32 }
+val ret = (s: { String: Rec }): Rec | Null => match s
+  is { "k": a } => a
+  else => null
+val st = (s: { String: Rec }): Rec[] => match s
+  is { "k": a } => [a, a]
+  else => []
+print(ret({ "k": { "name": "bob", "n": 3 } }))
+print(st({ "k": { "name": "al", "n": 4 } }))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            r#"{"name": "bob", "n": 3}"#,
+            r#"[{"name": "al", "n": 4}, {"name": "al", "n": 4}]"#
+        ]
+    );
+}
