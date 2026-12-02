@@ -123,6 +123,11 @@ pub struct Checker {
     /// `as` aliases). `(module_path, export_name)`. Used by `replace <name> = ...` (ADR-046) to
     /// resolve which imported export a mock targets, so lowering can override its canonical symbol.
     import_origins: std::collections::HashMap<String, (String, String)>,
+    /// Env slots of the import bindings of std/object's read-only `keys`/`values`/`entries`
+    /// (every overload member). Only a call whose callee resolves to one of THESE slots may pass a
+    /// record / `AnyVal` object into a generic `{ K: V }` param (ADR-090) — a shadowing local of
+    /// the same name has a different slot.
+    pub(crate) object_map_reader_slots: std::collections::HashSet<usize>,
     /// Collected `replace` overrides (ADR-046), threaded into `TypedModule::replacements`.
     replacements: Vec<crate::typed_ir::Replacement>,
     /// Definition-site (`name_span`, inferred `Type`) entry for EVERY function/lambda parameter
@@ -221,6 +226,7 @@ impl Checker {
             numeric_tvs: std::collections::HashSet::new(),
             array_alloc_elem_hint: None,
             import_origins: std::collections::HashMap::new(),
+            object_map_reader_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
             param_def_span_types: Vec::new(),
             binding_def_span_types: Vec::new(),
