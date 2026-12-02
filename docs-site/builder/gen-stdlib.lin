@@ -4,7 +4,7 @@
 // block at the top of a module (before the first `import`/`export`) becomes the page intro; each
 // exported `val`/`type` and its preceding `//` doc lines becomes a reference entry. Section banner
 // comments (`// ── Title ──`) become `##` subsection headers. Run from the repo root before main.lin.
-import { print } from "std/io"
+import { print, exit } from "std/io"
 import { readFile, writeFile, ls, mkdir, rm, exists } from "std/fs"
 import { split, startsWith, endsWith, trim, trimStart, substring, contains, indexOf, replaceAll, join } from "std/string"
 import { push, length } from "std/array"
@@ -248,6 +248,14 @@ val entriesJson = ls(stdlibDir, {})
 val entries = if entriesJson is Error then [] else entriesJson
 val modules = entries.filter(f => endsWith(f, ".lin") && !contains(f, ".test."))
 
+// Set on any read/write failure so the run exits non-zero (the CI staleness gate relies on it).
+var failed = false
+
+// Without a module listing the orphan sweep below would delete every page, so stop here.
+if entriesJson is Error then
+  print("  ERROR listing ${stdlibDir}")
+  exit(1)
+
 print("Generating stdlib docs from comments: ${length(modules)} modules...")
 mkdir(outDir, { "parents": true })
 
@@ -256,12 +264,14 @@ modules.for(fname =>
   val srcJson = readFile("${stdlibDir}/${fname}")
   if srcJson is Error then
     print("  ERROR reading ${fname}")
+    failed = true
   else
     val md = genModule(modName, srcJson)
     val outPath = "${outDir}/${modName}.md"
     val w = writeFile(outPath, md)
     if w is Error then
       print("  ERROR writing ${outPath}")
+      failed = true
     else
       print("  ${outPath}")
 )
@@ -278,4 +288,8 @@ pages.for(page =>
       print("  removed orphan ${outDir}/${page}")
 )
 
-print("Done.")
+if failed then
+  print("Failed: one or more stdlib pages could not be read or written.")
+  exit(1)
+else
+  print("Done.")

@@ -190,7 +190,7 @@ matchPath("/users/42", "/users/:id")   // { "id": "42" }
 #### `serve`
 
 ```lin
-val serve = (handler: AnyVal, port: Int32): Null
+val serve = (handler: (HttpRequest) => HttpResponse, port: Int32): Null
 ```
 
 Start a blocking HTTP server on `port`, dispatching each request to `handler`.
