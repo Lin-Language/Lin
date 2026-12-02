@@ -790,19 +790,16 @@ impl<'ctx> Codegen<'ctx> {
             //     the box — the caller now owns the +1.  (No retain needed either.)
             //
             // (B) result_ty is a concrete type (Int32, Str, Object, …): unbox the box payload
-            //     to extract the raw value, retain if it's a heap pointer (so the retain
-            //     outlives the box-release below), then release the box shell.
-            //     lin_rc_retain / lin_tagged_release on null are both no-ops.
+            //     to extract the raw value, then release the owned box shell. The result is a
+            //     BORROWED-equivalent value (the record still owns the field): the box's retain on
+            //     the inner heap payload is dropped by the release, exactly matching the TAG_MAP
+            //     arm's borrowed interior. The IR lowering treats a concrete heap `Index` result as
+            //     borrowed (it emits its own `Retain` + registers the owning reference), so handing
+            //     back an additional +1 here leaked the whole field (e.g. a recursive record's
+            //     `kids` array, and with it the entire tree) once per read (#173).
+            //     lin_tagged_release on null is a no-op.
             let rec_unboxed = self.unbox_tagged_val_to_type(rec_box, result_ty);
             if !Self::is_union_type(result_ty) {
-                // (B) Retain if this is a heap-pointer result type.
-                if Self::result_is_heap_pointer(result_ty) {
-                    if rec_unboxed.is_pointer_value() {
-                        self.emit_rc_retain_inline(rec_unboxed.into_pointer_value());
-                    }
-                }
-                // Release the owned box (after the retain, the inner's RC is +2 if non-null; release
-                // drops one via the box's release action → final +1 owned by the caller).
                 self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
             }
             // (A) Union result: rec_box IS rec_unboxed; owned +1 handed to caller as-is.

@@ -4453,7 +4453,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // Release the OLD accumulator raw ptr only when the body returned a NEW one. For an
             // identity reducer (body returns acc unchanged) this is a no-op. For a non-identity
             // reducer, this frees the old accumulator via the correct type-dispatched release fn.
-            builder.emit(Instruction::ReleaseRawIfDistinct { val: acc, other: acc_next, ty: acc_ty.clone() });
+            builder.emit(Instruction::Release { val: acc, ty: acc_ty.clone() });
             let one = builder.const_temp(Const::Int(1, Type::Int64));
             builder.emit(Instruction::Binary {
                 dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64,
@@ -4465,6 +4465,10 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             builder.patch_phi_incoming_value(header, acc, acc, acc_next, back_block);
 
             builder.switch_to(exit);
+            // The phi's single +1 (init, then each owned body result) becomes the result's owning
+            // reference: register it so the enclosing scope releases it (otherwise the final
+            // accumulator leaks once per reduce call).
+            builder.register_owned(acc, acc_ty.clone());
             return acc;
         }
     }
@@ -4662,8 +4666,25 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     } else {
         let out = builder.alloc_temp(result_type.clone());
         builder.emit(Instruction::Coerce {
-            dst: out, src: acc, from_ty: json, to_ty: result_type.clone(),
+            dst: out, src: acc, from_ty: json.clone(), to_ty: result_type.clone(),
         });
+        // The phi owns the final accumulator BOX. Unboxing a heap result (array / string / map /
+        // object) yields a BORROWED interior pointer, so without this the box's reference is never
+        // released and the whole accumulator leaks once per reduce call. Take an independent owning
+        // reference for the result (retain), register it with the enclosing scope, and drop the
+        // box. A sealed-record result is PROJECTED into a fresh +1 struct by the coerce, so it is
+        // already owned (register only).
+        // Likewise a flat-scalar array result: the AnyVal -> `T[]` coerce (`lin_array_as_flat`) hands
+        // back a +1-owned array (a retained alias or a converted copy).
+        let flat_scalar_array = matches!(result_type, Type::Array(e) if is_inline_scalar(e));
+        if is_sealed_scalar_repr(result_type) || flat_scalar_array {
+            builder.register_owned(out, result_type.clone());
+            builder.emit(Instruction::Release { val: acc, ty: json });
+        } else if is_rc_type(result_type) && !is_sealed_scalar_array(result_type) {
+            builder.emit(Instruction::Retain { val: out, ty: result_type.clone() });
+            builder.register_owned(out, result_type.clone());
+            builder.emit(Instruction::Release { val: acc, ty: json });
+        }
         out
     }
 }

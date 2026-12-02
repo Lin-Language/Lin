@@ -33590,3 +33590,102 @@ match r3
 "#);
     assert_eq!(output, vec!["hello world string", "0", "1"]);
 }
+
+#[test]
+fn test_reduce_heap_seed_does_not_leak() {
+    // Issue #189: `reduce` with a heap seed (`{}` / `[]` / record) leaked the whole accumulator on
+    // every call. Mutating-and-returning-acc, spread-rebuild and array/record accumulators all run
+    // under the 70 MB cap; results must stay correct and owned.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+import { keys } from "std/object"
+import { length, push } from "std/array"
+
+val emptyI = (): Int32[] => []
+val freq = (nums: Int32[]) =>
+  nums.reduce({}, (acc: { Int32: UInt8 }, id) => { ...acc, [id]: if acc[id] != null then acc[id] + 1 else 1 })
+
+var sink = 0
+range(0, 400000).for(i =>
+  val m = [1, 2, 3].reduce({}, (acc: { String: Int32 }, k) =>
+    acc["k${k}"] = k
+    acc
+  )
+  sink = sink + keys(m).length()
+  val f = freq([1, 2, 2, 3, 3, 3])
+  sink = sink + keys(f).length()
+  val arr = [1, 2, 3].reduce(emptyI(), (acc: Int32[], k) =>
+    acc.push(k)
+    acc
+  )
+  sink = sink + arr.length()
+  val r = [1, 2, 3].reduce({ "x": 0, "s": "" }, (acc, k) => { "x": acc["x"] + k, "s": "${acc["s"]}${k}" })
+  sink = sink + r["x"] + r["s"].length()
+)
+print(sink)
+val f = freq([5, 5, 7, 5])
+print(f)
+print([1, 2, 3].reduce({}, (acc: { String: Int32 }, k) =>
+  acc["k${k}"] = k * 2
+  acc
+))
+"#);
+    assert_eq!(output, vec!["7200000", "{\"5\": 3, \"7\": 1}", "{\"k1\": 2, \"k2\": 4, \"k3\": 6}"]);
+}
+
+#[test]
+fn test_recursive_record_array_field_index_does_not_leak() {
+    // Issue #173: indexing an array field of a recursive record (`t["kids"][0]["v"]`, `val ks = ...`,
+    // and a recursive tree walk over `t["kids"]`) leaked the whole tree on each use.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, map, reduce } from "std/iter"
+import { length } from "std/array"
+
+type Tree = { "v": Int32, "kids": Tree[] }
+
+val mkTree = (d: Int32): Tree =>
+  if d == 0 then { "v": 1, "kids": [] } else { "v": d, "kids": [mkTree(d - 1), mkTree(d - 1)] }
+
+val two = (t: Tree): Int32 => t["kids"][0]["v"]
+val total = (t: Tree): Int32 =>
+  t["v"] + t["kids"].map(k => total(k)).reduce(0, (a, b) => a + b)
+val walk = (t: Tree): Int32 =>
+  var n = 1
+  t["kids"].for(k => n = n + walk(k))
+  n
+
+var s = 0
+range(0, 60000).for(i =>
+  val t = mkTree(4)
+  s = s + t["kids"][0]["v"]
+  s = s + two(t)
+  val ks = t["kids"]
+  s = s + ks[1]["kids"][0]["v"]
+  s = s + total(t) + walk(t)
+  val k0 = t["kids"][0]
+  s = s + k0["v"] + k0["kids"].length()
+)
+print(s)
+"#);
+    assert_eq!(output, vec!["5160000"]);
+}
+
+#[test]
+fn test_local_closure_capturing_loop_var_does_not_leak() {
+    // Issue #179: a local closure capturing a loop variable leaked a 16-byte boxed return / arg
+    // shell per call (once the value exceeded the small-int box cache).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toInt32 } from "std/number"
+
+var big = 0
+range(0, 7000000).for(i =>
+  val f = (x: Int32) => x + i
+  big = big + f(1) % 7
+  val d = (x: Float64) => x * 2.5 + i
+  big = big + d(1.5).toInt32() % 7
+)
+print(big)
+"#);
+    assert_eq!(output.len(), 1);
+}
