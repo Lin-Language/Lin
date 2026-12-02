@@ -5650,10 +5650,126 @@ fn test_intrinsic_rejected_in_user_code() {
     );
 }
 
-/// Issue #37: an unsigned subtraction (computed at its own width, wraps on underflow) that is
-/// widened into a signed slot warns; it never fails `lin check`.
+/// Issue #77 (ADR-096): integer arithmetic checked against a wider / signed integer type widens its
+/// operands first, so `UInt8 - UInt8` into an `Int32` slot is a signed difference, not a wrap.
 #[test]
-fn test_unsigned_subtraction_into_signed_warns() {
+fn test_contextual_int_widening() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val d: Int32 = a - b
+print(toString(d))
+val e: Int32 = (a - b) * 2
+print(toString(e))
+val neg: Int32 = -a
+print(toString(neg))
+val k = (m: Int32): Int32 => m
+print(toString(k(a - b)))
+val f = (p: UInt8, q: UInt8): Int32 => p - q
+print(toString(f(a, b)))
+val xs: [Int32, UInt8][] = [[1, 4], [2, 1], [3, 9], [4, 5]]
+val s = xs.sort(([i1, f1], [i2, f2]) => f2 - f1)
+print(toString(s))
+"#);
+    assert_eq!(output, vec!["-3", "-6", "-1", "-3", "-3", "[[3, 9], [4, 5], [1, 4], [2, 1]]"]);
+}
+
+/// ADR-096 follow-ups: wide roots over narrow subtrees, `if`/`match` arms, `%`, generic bodies
+/// after monomorphisation, and explicit narrowing casts (which must keep truncating semantics).
+#[test]
+fn test_contextual_int_widening_roots_branches_generics_casts() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+import { toUInt8 } from "std/number"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val month: UInt8 = 12
+val day: Int64 = 1
+val t: Int64 = 153 * month + day
+print(toString(t))
+val x32: Int32 = 10
+val d1: Int32 = x32 + (a - b)
+print(toString(d1))
+val c = true
+val d2: Int32 = if c then a - b else 0
+print(toString(d2))
+val k: Int32 = 1
+val d3: Int32 = match k
+  is 1 => a - b
+  else => 0
+print(toString(d3))
+val d4: Int32 = (a - b) % 7
+print(toString(d4))
+val takes64 = (n: Int64): Int64 => n
+val g = (x: Number, y: Number) => takes64(x - y)
+print(toString(g(a, b)))
+print(toString(toUInt8((a - b) / 2)))
+val xs: [Int32, UInt8][] = [[1, 4], [2, 1], [3, 9], [4, 5]]
+print(toString(xs.sort(([i1, f1], [i2, f2]) => if i1 == i2 then f1 - f2 else f2 - f1)))
+"#);
+    assert_eq!(
+        output,
+        vec!["1837", "7", "-3", "-3", "-3", "-3", "126", "[[3, 9], [4, 5], [1, 4], [2, 1]]"]
+    );
+}
+
+/// ADR-096 re-review: std/number casts keep their argument's own width (same-width casts included),
+/// user functions with a wider param DO widen, generic concrete-declared returns widen, and a
+/// generic `takes32((x - y) + z)` with a non-fitting operand compiles and keeps narrow semantics.
+#[test]
+fn test_contextual_int_widening_casts_user_fns_generics() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toUInt64, toInt64, toFloat64, toInt32 } from "std/number"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+print(toString(toUInt64(a - b)))
+print(toString(toInt64(a - b)))
+print(toString(toFloat64(a - b)))
+val w = (d: Int64): Int32 => 7
+val w2 = (d: Int64): Int32 => toInt32(d)
+print(toString(w2(a - b)))
+val g = (x: Number, y: Number): Int64 => x - y
+print(toString(g(a, b)))
+val takes32 = (n: Int32): Int32 => n
+val h = (x: Number, y: Number, z: Number) => takes32((x - y) + z)
+val z: UInt32 = 10
+print(toString(h(a, b, z)))
+val gc = (x: Number, y: Number) => toFloat64(x - y)
+print(toString(gc(a, b)))
+"#);
+    assert_eq!(
+        output,
+        vec!["253", "253", "253.0", "-3", "-3", "263", "253.0"]
+    );
+}
+
+/// ADR-096: a narrow expected type, or no expected type, keeps wraparound semantics.
+#[test]
+fn test_contextual_int_widening_narrow_context_still_wraps() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val c: UInt8 = a - b
+print(toString(c))
+val x = a - b
+print(toString(x))
+"#);
+    assert_eq!(output, vec!["253", "253"]);
+}
+
+/// Issue #37 / #77: the unsigned-subtraction warning no longer fires where contextual widening
+/// applies (the wrap cannot happen), including the sort-comparator case.
+#[test]
+fn test_unsigned_subtraction_into_signed_no_warning() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
     let check = |name: &str, src: &str| -> (bool, String) {
@@ -5671,33 +5787,18 @@ fn test_unsigned_subtraction_into_signed_warns() {
         )
     };
     let msg = "wraps on underflow";
-
-    // Comparator: lambda return expected signed.
     let (ok, o) = check(
         "cmp",
         "val apply = (f: (UInt8, UInt8) => Int32): Int32 => f(1, 5)\nval r = apply((a, b) => b - a)\n",
     );
-    assert!(ok, "warnings must not fail check: {o}");
-    assert!(o.contains(msg), "comparator should warn: {o}");
-
-    // Annotated signed val.
+    assert!(ok && !o.contains(msg), "comparator must not warn: {o}");
     let (ok, o) = check("val", "val a: UInt8 = 1\nval b: UInt8 = 5\nval d: Int32 = a - b\n");
-    assert!(ok && o.contains(msg), "annotated val should warn: {o}");
-
-    // Argument to a signed param.
+    assert!(ok && !o.contains(msg), "annotated val must not warn: {o}");
     let (ok, o) = check(
         "arg",
         "val k = (n: Int32): Int32 => n\nval a: UInt8 = 1\nval b: UInt8 = 5\nval z = k(a - b)\n",
     );
-    assert!(ok && o.contains(msg), "signed param arg should warn: {o}");
-
-    // No warning: unsigned into unsigned, signed operands, literal-only subtraction.
-    let (ok, o) = check("uu", "val a: UInt8 = 1\nval b: UInt8 = 5\nval d: UInt8 = a - b\n");
-    assert!(ok && !o.contains(msg), "UInt8 into UInt8 must not warn: {o}");
-    let (ok, o) = check("ss", "val a: Int32 = 1\nval b: Int32 = 5\nval d: Int32 = a - b\n");
-    assert!(ok && !o.contains(msg), "Int32 operands must not warn: {o}");
-    let (ok, o) = check("lit", "val d: Int32 = 200 - 5\n");
-    assert!(ok && !o.contains(msg), "literal subtraction must not warn: {o}");
+    assert!(ok && !o.contains(msg), "signed param arg must not warn: {o}");
 }
 
 #[test]
@@ -27886,9 +27987,8 @@ fn test_file_that_never_calls_run_fails() {
 fn test_lambda_return_widens_unsigned_to_expected_int32() {
     // A sort comparator whose body is `UInt8` arithmetic flows into the callback's declared
     // `Int32` return. The lambda return used to skip the int-width coercion, so codegen boxed an
-    // `i8` as `lin_box_int32(i8)` (invalid LLVM). NOTE `y - x` on `UInt8` still WRAPS (spec §21:
-    // same-width arithmetic computes at that width), so the order of the first sort is wrong by
-    // design; widening each operand first gives the intended descending order.
+    // `i8` as `lin_box_int32(i8)` (invalid LLVM). Since ADR-096 `y - x` is computed in `Int32`
+    // (contextual widening), so both sorts give the intended descending order.
     let output = run(r#"import { print } from "std/io"
 import { sort } from "std/array"
 val toWide = (v: UInt8): Int32 => v
@@ -27896,7 +27996,7 @@ val pairs: [Int32, UInt8][] = [[1, 5], [2, 9], [3, 1]]
 print(pairs.sort(([a, x], [b, y]) => y - x))
 print(pairs.sort(([a, x], [b, y]) => toWide(y) - toWide(x)))
 "#);
-    assert_eq!(output, vec!["[[3, 1], [2, 9], [1, 5]]", "[[2, 9], [1, 5], [3, 1]]"]);
+    assert_eq!(output, vec!["[[2, 9], [1, 5], [3, 1]]", "[[2, 9], [1, 5], [3, 1]]"]);
 }
 
 #[test]

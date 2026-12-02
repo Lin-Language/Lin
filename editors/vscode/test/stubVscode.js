@@ -49,8 +49,13 @@ const vscode = {
     activeTextEditor: undefined,
     onDidChangeActiveTextEditor: () => ({ dispose() {} }),
   },
+  commands: { registerCommand: () => ({ dispose() {} }), executeCommand: async () => {} },
+  tasks: { registerTaskProvider: () => ({ dispose() {} }) },
+  debug: { registerDebugConfigurationProvider: () => ({ dispose() {} }) },
   workspace: {
     workspaceFolders: undefined,
+    createFileSystemWatcher: () => ({ dispose() {} }),
+    onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
     getConfiguration: defaultConfiguration,
   },
 };
