@@ -302,6 +302,22 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_release(val, ty);
     }
 
+    /// Null-guarded release of a RAW `T | Null` sealed-record pointer (ADR-095).
+    pub(crate) fn emit_raw_nullable_record_release(&mut self, ptr: PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let i64_ty = self.context.i64_type();
+        let pi = self.builder.ptr_to_int(ptr, i64_ty, "nr_rel_p2i");
+        let is_null = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nr_rel_isnull");
+        let rel_bb = self.context.append_basic_block(llvm_fn, "nr_rel");
+        let cont_bb = self.context.append_basic_block(llvm_fn, "nr_relcont");
+        self.builder.conditional_branch(is_null, cont_bb, rel_bb);
+        self.builder.position_at_end(rel_bb);
+        self.emit_sealed_release(ptr.into(), fields);
+        self.builder.unconditional_branch(cont_bb);
+        self.builder.position_at_end(cont_bb);
+    }
+
     /// Emit a type-dispatched release call for a heap-allocated value.
     /// No-op for scalars (non-pointer LLVM values) and null pointers.
     pub(crate) fn emit_release(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) {
@@ -332,18 +348,7 @@ impl<'ctx> Codegen<'ctx> {
             // Gate BEFORE the generic Union arm.
             Type::Union(_) if Self::nullable_sealed_record_type(ty).is_some() => {
                 let fields = Self::nullable_sealed_record_type(ty).unwrap().clone();
-                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                let i64_ty = self.context.i64_type();
-                let pi = self.builder.ptr_to_int(ptr, i64_ty, "nr_rel_p2i");
-                let is_null = self.builder.int_compare(
-                    inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nr_rel_isnull");
-                let rel_bb = self.context.append_basic_block(llvm_fn, "nr_rel");
-                let cont_bb = self.context.append_basic_block(llvm_fn, "nr_relcont");
-                self.builder.conditional_branch(is_null, cont_bb, rel_bb);
-                self.builder.position_at_end(rel_bb);
-                self.emit_sealed_release(val, &fields);
-                self.builder.unconditional_branch(cont_bb);
-                self.builder.position_at_end(cont_bb);
+                self.emit_raw_nullable_record_release(ptr, &fields);
             }
             Type::TypeVar(_) | Type::Union(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
             // Stream<T> is a boxed TaggedVal*(TAG_STREAM); its release dispatches the tag-aware

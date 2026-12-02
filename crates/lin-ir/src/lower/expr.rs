@@ -1719,6 +1719,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             };
             let dst = builder.alloc_temp(result_type.clone());
             let obj_ty_is_sealed = is_sealed_scalar_repr(&obj_ty);
+            let recv_is_map = index_receiver_is_map(&obj_ty);
             // Whether codegen's array path (`lin_array_get_tagged`) produces a FRESH +1 box for
             // this index — if so, the union relocation below must NOT clone it again (that leaks
             // the original box, once per evaluation). Read the ownership fact from the ownership
@@ -1813,6 +1814,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // skipping the spurious retain. (Gated on `result_is_fresh_owned` so a sealed value read
             // through a borrowed path — were one to reach here — still takes the retain.)
             if result_is_fresh_owned && is_sealed_scalar_repr(result_type) {
+                builder.register_owned(dst, result_type.clone());
+                return dst;
+            }
+            // `m[k]` over a typed Map (or a `Map | Null` union) whose value type is a nullable sealed
+            // record (`T | Null`): codegen projects the borrowed slot into a FRESH +1 sealed struct
+            // (null for a miss / stored null), so `dst` is already owned and container-independent.
+            // Register it so the scope-exit release balances (otherwise one struct leaks per read).
+            if is_nullable_sealed_record(result_type) && recv_is_map {
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }
@@ -2141,3 +2150,5 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
     }
 }
+
+use crate::repr::index_receiver_is_map;

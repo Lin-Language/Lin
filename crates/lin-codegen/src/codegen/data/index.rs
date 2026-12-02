@@ -99,6 +99,13 @@ impl<'ctx> Codegen<'ctx> {
     /// A union result is that box as-is. A concrete result is unboxed, a heap payload is retained so
     /// it outlives the box, and the box is released — otherwise the box would leak every evaluation.
     fn finish_owned_box_result(&mut self, res: BasicValueEnum<'ctx>, result_ty: &Type) -> BasicValueEnum<'ctx> {
+        if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
+            // Owned box -> raw `T | Null` (ADR-095): project (fresh +1 struct, or null), drop the box.
+            let fields = fields.clone();
+            let projected = self.nullable_record_from_borrowed_tagged(res, &fields);
+            self.builder.call(self.rt.tagged_release, &[res.into()], "");
+            return projected;
+        }
         if Self::is_union_type(result_ty) {
             return res;
         }
@@ -304,6 +311,10 @@ impl<'ctx> Codegen<'ctx> {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
                 // lin_map_get_int returns a BORROWED interior `*const TaggedVal`.
                 let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_nmget_int").try_as_basic_value().unwrap_basic();
+                if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
+                    let fields = fields.clone();
+                    return self.nullable_record_from_borrowed_tagged(tagged, &fields);
+                }
                 return if Self::is_union_type(result_ty) {
                     // The IR lowering selected `Convention::Own` for this index (because
                     // `key_ty.is_numeric()` fires before the map check in `index_result_convention`,
@@ -339,6 +350,10 @@ impl<'ctx> Codegen<'ctx> {
                 let f = self.get_or_declare_fn("lin_map_get_tagged_key",
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let tagged = self.builder.call(f, &[container.into(), key.into()], "ir_mget_gk").try_as_basic_value().unwrap_basic();
+                if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
+                    let fields = fields.clone();
+                    return self.nullable_record_from_borrowed_tagged(tagged, &fields);
+                }
                 return if Self::is_union_type(result_ty) {
                     tagged
                 } else {
@@ -448,6 +463,10 @@ impl<'ctx> Codegen<'ctx> {
             if let Some(_elem) = int_map_elem {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
                 let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_umget_int").try_as_basic_value().unwrap_basic();
+                if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
+                    let fields = fields.clone();
+                    return self.nullable_record_from_borrowed_tagged(tagged, &fields);
+                }
                 return if Self::is_union_type(result_ty) {
                     tagged
                 } else {
