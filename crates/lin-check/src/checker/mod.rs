@@ -202,6 +202,24 @@ impl Default for Checker {
 }
 
 impl Checker {
+    /// Check an array-literal argument against an `AnyVal` parameter so it is built tagged (#154).
+    /// A literal holding values `AnyVal` cannot accept (e.g. function thunks passed to `parallel`)
+    /// falls back to plain bottom-up inference, exactly as before.
+    pub(crate) fn check_anyval_literal_or_infer(
+        &mut self,
+        arg: &Expr,
+        param_ty: &Type,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let snap = self.checker_state_snapshot();
+        match self.check_expr(arg, param_ty) {
+            Ok(t) => Ok(t),
+            Err(_) => {
+                self.restore_checker_state(snap);
+                self.infer_expr(arg)
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             env: TypeEnv::new(),

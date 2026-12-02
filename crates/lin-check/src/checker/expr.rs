@@ -284,6 +284,14 @@ impl Checker {
             }
         }
 
+        // Array literal against an expected `AnyVal` (#154): no typed alias of the fresh buffer can
+        // exist, so build it as a TAGGED `AnyVal[]` (not a flat scalar array). A later dynamic
+        // non-number store (`j[0] = "s"`) then works instead of faulting. Nested literals recurse
+        // through the `Array(AnyVal)` rule below, which checks each element against `AnyVal`.
+        if let (Expr::Array(..), true) = (expr, expected.is_any_val()) {
+            return self.check_expr(expr, &Type::Array(Box::new(expected.clone())));
+        }
+
         // Array literals: push the expected element type into each element so suffixless
         // integer literals adopt the correct width (and so the produced MakeArray carries the
         // expected element representation, matching the slot type at codegen). Mirrors the
@@ -3558,6 +3566,17 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
 
 /// True when `ty` mentions a GENERIC (quantified, non-Json-wildcard) `TypeVar`. The `Json` wildcard
 /// `TypeVar(u32::MAX)` is excluded — it is a concrete dynamic type, not an unresolved type parameter.
+/// True when `ty` is `AnyVal` or an array/map/fixed array whose element is (recursively) such.
+/// A literal checked against these is built tagged (#154).
+pub(crate) fn is_anyval_container(ty: &Type) -> bool {
+    match ty {
+        Type::TypeVar(id) => *id == u32::MAX,
+        Type::Array(inner) => is_anyval_container(inner),
+        Type::Map { value, .. } => is_anyval_container(value),
+        _ => false,
+    }
+}
+
 pub(crate) fn type_mentions_generic_tv(ty: &Type) -> bool {
     match ty {
         Type::TypeVar(id) => *id != u32::MAX,

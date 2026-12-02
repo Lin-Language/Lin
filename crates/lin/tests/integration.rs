@@ -32139,16 +32139,16 @@ print(big)
 
 #[test]
 fn test_anyval_flat_array_nonmatching_set_faults_clearly() {
-    // `var j: AnyVal = [1, 2]` builds a flat Int32 array. Storing a non-number (or a float) used to
-    // silently store 0 / truncate; the representation of a possibly-shared array cannot change, so it
-    // is now a clear runtime fault. Numeric stores and TAGGED (mixed) arrays still work.
+    // A typed `Int32[]` viewed through `AnyVal` is a flat Int32 array. Storing a non-number (or a
+    // float) used to silently store 0 / truncate; the representation of a possibly-shared array
+    // cannot change, so it is a clear runtime fault. (A bare literal bound to AnyVal is tagged: #154.)
     for (stmt, what) in [
         (r#"j[0] = "s""#, "a String into a flat Int32 array"),
         (r#"j[1] = { "a": 1 }"#, "a Object into a flat Int32 array"),
         ("j[0] = null", "a Null into a flat Int32 array"),
         ("j[0] = 2.5", "a Float64 into a flat Int32 array"),
     ] {
-        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nvar j: AnyVal = [1, 2]\n{}\nprint(j)\n", stmt));
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nval xs: Int32[] = [1, 2]\nvar j: AnyVal = xs\n{}\nprint(j)\n", stmt));
         assert!(err.contains(what), "stmt {}: got {}", stmt, err);
     }
     let output = run_rc_strict(r#"import { print } from "std/io"
@@ -32162,6 +32162,63 @@ j[5] = "oob"
 print(j)
 "#);
     assert_eq!(output, vec![r#"["s", {"a": 1}]"#, "[7, 2]"]);
+}
+
+#[test]
+fn test_anyval_literal_is_tagged_dynamic_store_works() {
+    // #154: an array literal whose expected type is AnyVal (or a container of AnyVal) has no typed
+    // alias, so it is built tagged and a non-number store just works at every such site.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (x: AnyVal): AnyVal =>
+  x[0] = "q"
+  x
+val g = (): AnyVal => [1, 2]
+val h = (): AnyVal[] => [[1, 2], [3]]
+var j: AnyVal = [1, 2]
+j[0] = "s"
+print(j)
+val k: AnyVal = [1, 2]
+k[1] = "t"
+print(k)
+print(f([5, 6]))
+val r = g()
+r[1] = "z"
+print(r)
+val e: AnyVal[] = [[1, 2], [3]]
+e[0][0] = "n"
+print(e)
+val m: { String: AnyVal } = { "a": [1, 2] }
+m["a"][1] = "w"
+print(m)
+val n: AnyVal = [[1, 2], [3]]
+n[1][0] = "d"
+print(n)
+val hh = h()
+hh[1][0] = "r"
+print(hh)
+"#);
+    assert_eq!(output, vec![
+        r#"["s", 2]"#,
+        r#"[1, "t"]"#,
+        r#"["q", 6]"#,
+        r#"[1, "z"]"#,
+        r#"[["n", 2], [3]]"#,
+        r#"{"a": [1, "w"]}"#,
+        r#"[[1, 2], ["d"]]"#,
+        r#"[[1, 2], ["r"]]"#,
+    ]);
+}
+
+#[test]
+fn test_typed_array_stays_flat_and_alias_store_still_faults() {
+    // #154: typed `Int32[]` stays flat; viewing it through AnyVal and storing a non-number faults.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2]
+val v: AnyVal = xs
+v[0] = "bad"
+print(xs)
+"#);
+    assert!(err.contains("cannot store a String into a flat Int32 array"), "got: {}", err);
 }
 
 #[test]
