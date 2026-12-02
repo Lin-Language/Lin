@@ -383,7 +383,7 @@ Stream-specific sources, adapters, sinks, and terminals. The unified combinators
 | [`linesMax`](#linesMax) | `(Stream<UInt8[]>, Int32) -> Stream<String>` | Like `lines` with an explicit per-line byte cap |
 | [`chunks`](#chunks) | `(Stream<UInt8[]>, Int32) -> Stream<UInt8[]>` | Re-chunk a byte stream to fixed-size windows |
 | [`readText`](#readText) | `(Stream<UInt8[]>) -> String \| Error` | Drain a byte stream to one String |
-| [`collect`](#collect) | `(Stream<UInt8[]>) -> UInt8[] \| Error` | Drain a byte stream to one byte buffer |
+| [`collect`](#collect) | `(Stream<UInt8[]>) -> UInt8[] \| Error`; `<T>(Stream<T>) -> T[] \| Error` | Drain a byte stream to one byte buffer, or any other stream to an array of its items |
 | [`writeStream`](#writeStream) | `<T>(Stream<T>, String) -> Stream<T>` | Build a raw sink: write each item's bytes verbatim, no separator |
 | [`writeLines`](#writeLines) | `<T>(Stream<T>, String) -> Stream<T>` | Build a line-oriented sink: write each item followed by a newline |
 | [`drain`](#drain) | `<T>(Stream<T>) -> Null \| Error` | Run a pipeline on the calling thread |
@@ -4092,7 +4092,7 @@ Stream<T>   // opaque; covariant in T; not JSON, not subscriptable
 val readStream: (path: String) -> Stream<UInt8[]>
 ```
 
-Opens the file at `path` as a lazy byte stream. No bytes are read until a terminal operation drives the stream. A failure to open, or a read failure during traversal, surfaces in-band as an `Error` at the terminal op.
+Opens the file at `path` as a lazy byte stream. No bytes are read until a terminal operation drives the stream. `readStream` always returns a `Stream<UInt8[]>`: a failure to open the file is **deferred** and, like a read failure during traversal, surfaces in-band as an `Error` from the terminal op (`collect`/`reduce`/`for`/`drain`/`readText`), passing through any adapters in between.
 
 ```txt
 val text = readStream("notes.txt").readText()
@@ -4162,10 +4162,23 @@ Terminal. Drives a byte stream to completion and returns its full contents as on
 ### collect
 
 ```txt
-val collect: (Stream<UInt8[]>) -> UInt8[] | Error
+val collect: (Stream<UInt8[]>) -> UInt8[] | Error      // byte overload
+val collect: <T>(Stream<T>) -> T[] | Error             // general overload
 ```
 
-Terminal. Drives a byte stream to completion and returns its full contents as one `UInt8[]` buffer, or an `Error` if a read fails. Synchronous (calling thread).
+Terminal. Drives a stream to completion on the calling thread. `collect` is **overloaded on the receiver's element type** (the overload is chosen statically, ADR-074):
+
+- **`Stream<UInt8[]>`** (a byte stream: `readStream`, `chunks`, `gzip`, `tcpStream`, ...) concatenates every chunk into one `UInt8[]` buffer.
+- **any other `Stream<T>`** (`lines`, `map`, `filter`, ...) gathers the items, in order, into a `T[]`.
+
+Either form returns an `Error` instead if a read/transform faults, including a file that could not be opened, since `readStream` defers its open failure to the terminal op.
+
+```txt
+val maybeNums = readStream("input.txt").lines().map(parseInt32).collect()
+match maybeNums
+  is Error => print("Could not read input.txt")
+  else     => print(maybeNums)   // (Int32 | Error)[] - one entry per line
+```
 
 ---
 

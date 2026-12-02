@@ -28,6 +28,14 @@ val unwrapBool = (r: AnyVal): Boolean =>
   match r
     is Error => false
     else => r
+val isErr = (r: AnyVal): Boolean =>
+  match r
+    is Error => true
+    else => false
+val unwrapInts = (r: AnyVal): Int32[] =>
+  match r
+    is Error => []
+    else => r
 val unwrapStr = (r: AnyVal): String =>
   match r
     is Error => "err"
@@ -53,9 +61,11 @@ val s = suite("std/stream", [
   test("lines splits a multi-line file into String lines", () =>
     writeFile(fixture, "one\ntwo\nthree")
     val out = readStream(fixture).lines().collect()
-    // collect concatenates the line strings (no separators); 3 lines = 11 chars.
+    // collect on a non-byte stream gathers the items: 3 lines = 3 elements.
     [
-      expect(length(out)).toBe(11)
+      expect(length(out)).toBe(3),
+      expect(out[0]).toBe("one"),
+      expect(out[2]).toBe("three")
     ]
   ),
 
@@ -65,7 +75,7 @@ val s = suite("std/stream", [
       .lines()
       .take(2)
       .collect()
-    // first two lines "a","b" concatenated = "ab" = 2 bytes
+    // first two lines "a","b" = 2 elements
     [
       expect(length(out)).toBe(2)
     ]
@@ -84,7 +94,7 @@ val s = suite("std/stream", [
     writeFile(fixture, "one\ntwo\nthree")
     val out = readStream(fixture).linesMax(1024).collect()
     [
-      expect(length(out)).toBe(11)
+      expect(length(out)).toBe(3)
     ]
   ),
 
@@ -94,7 +104,7 @@ val s = suite("std/stream", [
       .lines()
       .filter(notEmpty)
       .collect()
-    // non-empty lines x,y,z concatenated = "xyz" = 3 bytes
+    // non-empty lines x,y,z = 3 elements
     [
       expect(length(out)).toBe(3)
     ]
@@ -171,7 +181,7 @@ val s = suite("std/stream", [
       .lines()
       .drop(2)
       .collect()
-    // lines c,d,e concatenated = "cde" = 3 bytes
+    // lines c,d,e = 3 elements
     [
       expect(length(out)).toBe(3)
     ]
@@ -251,6 +261,47 @@ val s = suite("std/stream", [
       .reduce(0, (a, l) => a + 1)
     [
       expect(unwrapInt(n)).toBe(6)
+    ]
+  ),
+
+  test("a missing file surfaces an Error at the terminal op, not from readStream", () =>
+    val missing = "/tmp/lin_stream_test_does_not_exist.txt"
+    // readStream itself returns a Stream<UInt8[]>, so adapters chain without a match.
+    val viaCollect = readStream(missing)
+      .lines()
+      .map(l => length(l))
+      .collect()
+    val viaBytes = readStream(missing).collect()
+    val viaText = readStream(missing).readText()
+    val viaReduce = readStream(missing).lines().reduce(0, (a, l) => a + 1)
+    val viaDrain = readStream(missing).lines().drain()
+    [
+      expect(isErr(viaCollect)).toBe(true),
+      expect(isErr(viaBytes)).toBe(true),
+      expect(isErr(viaText)).toBe(true),
+      expect(isErr(viaReduce)).toBe(true),
+      expect(isErr(viaDrain)).toBe(true)
+    ]
+  ),
+
+  test("typed collect gathers a Stream<T> into a T[]", () =>
+    writeFile(fixture, "4\n5\n6")
+    val nums = unwrapInts(readStream(fixture)
+      .lines()
+      .map(l => length(l) + 10)
+      .collect())
+    [
+      expect(length(nums)).toBe(3),
+      expect(nums[0]).toBe(11),
+      expect(nums[2]).toBe(11)
+    ]
+  ),
+
+  test("byte collect still concatenates a Stream<UInt8[]> into one UInt8[]", () =>
+    writeFile(fixture, "abc")
+    val bytes = readStream(fixture).chunks(2).collect()
+    [
+      expect(length(bytes)).toBe(3)
     ]
   ),
 

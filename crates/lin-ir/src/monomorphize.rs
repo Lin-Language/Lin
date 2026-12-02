@@ -2255,7 +2255,14 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
             // the call as a plain Named import call so the IR lowerer (`lower_call`) redirects it to
             // the lazy `lin_stream_*` backend (mirrors the inline-bail above). Skipping the generic
             // path keeps the original import-binding `func` slot intact for that redirect.
-            let arg0_is_stream = args.first().map(|a| matches!(a.ty(), Type::Stream(_))).unwrap_or(false);
+            // Only the `std/iter` combinators redirect to a lazy backend; any OTHER generic
+            // (a user `<T>(s: Stream<T>) => …`, or a stdlib generic such as `std/stream.collect`)
+            // must still be specialised normally — skipping it left the call pointing at the
+            // never-emitted generic original, which silently evaluated to `null`.
+            let arg0_is_stream = args.first().map(|a| matches!(a.ty(), Type::Stream(_))).unwrap_or(false)
+                && callee_generic_slot
+                    .and_then(|gs| state.generics.get(&gs))
+                    .is_some_and(|g| g.origin.as_deref() == Some("std/iter"));
             let generic_slot = if arg0_is_stream { None } else { callee_generic_slot };
             if let Some(gslot) = generic_slot {
                 let g = &state.generics[&gslot];
