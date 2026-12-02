@@ -32853,3 +32853,76 @@ print(kind)
 "#);
     assert_eq!(output, vec!["2", "2"]);
 }
+
+#[test]
+fn test_sum_into_nullable_sum_mixed_phi_and_val() {
+    // #161 review item 1: a 3-variant sum built from an `if` over different variant records, then
+    // passed to an `Ex | Null` param and bound to an `Ex | Null` val. No double release / misread.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Mul = { "k": "mul", "l": Ex, "r": Ex }
+type Ex = Num | Add | Mul
+val ev = (e: Ex | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => ev(e["l"]) + ev(e["r"])
+  is Mul => ev(e["l"]) * ev(e["r"])
+  else => 100
+val one: Ex = { "k": "num", "v": 2 }
+val mk = (b: Boolean, c: Boolean): Int64 =>
+  val n: Num = { "k": "num", "v": 3 }
+  val a: Add = { "k": "add", "l": one, "r": one }
+  val m: Mul = { "k": "mul", "l": one, "r": one }
+  val x: Ex = if b then (if c then n else a) else m
+  val o: Ex | Null = x
+  ev(x) + ev(o)
+var t: Int64 = 0
+range(0, 2000).for(i =>
+  t = t + mk(i % 2 == 0, i % 3 == 0)
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["15332"]);
+}
+
+#[test]
+fn test_sum_map_read_and_nullable_sum_push_and_global_read() {
+    // #161 review items 2-4: a `{ String: Ex }` map read narrowed past Null, `push` of an `Ex` into
+    // `(Ex | Null)[]` then read back, and a top-level `var Ex | Null` read inside a closure.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { push } from "std/array"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Add
+val ev = (e: Ex): Int64 => match e
+  is Num => e["v"]
+  is Add => ev(e["l"]) + ev(e["r"])
+val m: { String: Ex } = { "k": { "k": "add", "l": { "k": "num", "v": 1 }, "r": { "k": "num", "v": 2 } } }
+var opt: Ex | Null = { "k": "add", "l": { "k": "num", "v": 1 }, "r": { "k": "num", "v": 2 } }
+val get = (): Int64 => match opt
+  is Null => 0
+  else => ev(opt)
+val run = (i: Int32): Int64 =>
+  val e = m["k"]
+  val r = match e
+    is Null => 0
+    else => ev(e)
+  var xs: (Ex | Null)[] = []
+  val z: Ex = { "k": "num", "v": 5 }
+  xs.push(z)
+  xs.push(null)
+  val back = xs[0]
+  val q = match back
+    is Num => back["v"]
+    else => 0
+  r + q + get()
+var t: Int64 = 0
+range(0, 20000).for(i =>
+  t = t + run(i)
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["220000"]);
+}
