@@ -531,6 +531,23 @@ impl<'ctx> Codegen<'ctx> {
         // each element (sext/zext/sitofp/fpext via the numeric arm above). Same precedent as the
         // mixed-numeric array literal `[0, 3.14]` coercion (lower's `scalar_numeric_repr_differs`),
         // extended to whole arrays. Handle BEFORE the sealed-array / generic arms.
+        // AnyVal/Json -> flat scalar array (`val xs: Int32[] = anyVal`, #154): the box may hold a
+        // TAGGED (0xFF) array (e.g. a literal bound to AnyVal, or parsed JSON `[1, 2]`) or a flat
+        // array of another kind. `lin_array_as_flat` returns a +1-owned flat array of the target
+        // kind (same buffer retained when the kind already matches, else a converted copy).
+        if let Type::Array(to_e) = to_ty {
+            if from_ty.is_any_val() && Self::is_flat_scalar(to_e) && val.is_pointer_value() {
+                let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                let raw = self.builder.call(self.rt.unbox_ptr, &[val.into()], "asflat_unbox")
+                    .try_as_basic_value().unwrap_basic();
+                let f = self.get_or_declare_fn(
+                    "lin_array_as_flat",
+                    ptr_ty.fn_type(&[ptr_ty.into(), self.context.i8_type().into()], false));
+                let tag = self.context.i8_type().const_int(self.flat_elem_tag(to_e) as u64, false);
+                return self.builder.call(f, &[raw.into(), tag.into()], "asflat")
+                    .try_as_basic_value().unwrap_basic();
+            }
+        }
         if let (Type::Array(from_e), Type::Array(to_e)) = (from_ty, to_ty) {
             if Self::is_flat_scalar(from_e)
                 && Self::is_flat_scalar(to_e)

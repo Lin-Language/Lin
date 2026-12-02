@@ -3011,3 +3011,76 @@ mod slice_as_tests {
         }
     }
 }
+
+/// (#154) View an array reached through `AnyVal`/`Json` as a FLAT scalar array of element kind
+/// `elem_tag` (the target `Int32[]`/`Float64[]`/`UInt8[]`/... of a `val xs: Int32[] = anyVal`
+/// coercion). Always returns a +1-owned array:
+/// - same flat kind: the SAME buffer, retained (an alias, exactly as a typed view always was);
+/// - a TAGGED (0xFF) or different-kind flat array: a FRESH flat array of `elem_tag`, each element
+///   converted with the numeric widening rules. An element that is not a number (or a float going
+///   into an integer buffer) is a clear runtime fault. The source is untouched.
+/// A flat reader would otherwise interpret the 16-byte tagged slots at the flat stride (garbage).
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: u8) -> *mut LinArray {
+    use crate::tagged::*;
+    if arr.is_null() {
+        return arr;
+    }
+    if (*arr).elem_tag == elem_tag || matches!((*arr).elem_tag, 0xFE | 0xFD | 0xFC) {
+        if (*arr).refcount < crate::string::IMMORTAL_RC {
+            (*arr).refcount += 1;
+        }
+        return arr;
+    }
+    let len = (*arr).len;
+    let (esize, ealign) = flat_elem_size_align(elem_tag);
+    let cap = len.max(4);
+    let out = alloc(array_layout()) as *mut LinArray;
+    (*out).refcount = 1;
+    (*out).elem_tag = elem_tag;
+    (*out)._pad3 = [0; 3];
+    (*out).len = 0;
+    (*out).cap = cap;
+    (*out).data = alloc(Layout::from_size_align_unchecked(esize * cap as usize, ealign)) as *mut LinArrayElem;
+    let is_float_target = matches!(elem_tag, TAG_FLOAT32 | TAG_FLOAT64);
+    for i in 0..len as i64 {
+        let b = lin_array_get_tagged(arr, i);
+        let (vtag, payload) = if b.is_null() { (TAG_NULL, 0u64) } else { ((*b).tag, (*b).payload) };
+        let (iv, fv, is_f): (i128, f64, bool) = match vtag {
+            TAG_INT32 => ((payload as i32) as i128, 0.0, false),
+            TAG_INT64 => ((payload as i64) as i128, 0.0, false),
+            TAG_UINT64 => (payload as i128, 0.0, false),
+            TAG_FLOAT32 => (0, f32::from_bits(payload as u32) as f64, true),
+            TAG_FLOAT64 => (0, f64::from_bits(payload), true),
+            _ => (0, 0.0, false),
+        };
+        let is_num = matches!(vtag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64);
+        if !b.is_null() {
+            lin_tagged_release(b as *mut u8);
+        }
+        if !is_num || (is_f && !is_float_target) {
+            lin_array_free(out);
+            crate::fault::runtime_fault(&format!(
+                "Runtime error: cannot convert a {} element to a flat {} array",
+                flat_set_value_name(vtag), flat_set_value_name(elem_tag)
+            ));
+        }
+        let d = (*out).data as *mut u8;
+        let o = i as usize;
+        match elem_tag {
+            TAG_INT32 => *(d as *mut i32).add(o) = iv as i32,
+            TAG_UINT32 => *(d as *mut u32).add(o) = iv as u32,
+            TAG_INT64 => *(d as *mut i64).add(o) = iv as i64,
+            TAG_UINT64 => *(d as *mut u64).add(o) = iv as u64,
+            TAG_INT8 => *(d as *mut i8).add(o) = iv as i8,
+            TAG_UINT8 => *d.add(o) = iv as u8,
+            TAG_INT16 => *(d as *mut i16).add(o) = iv as i16,
+            TAG_UINT16 => *(d as *mut u16).add(o) = iv as u16,
+            TAG_FLOAT32 => *(d as *mut f32).add(o) = if is_f { fv as f32 } else { iv as f32 },
+            TAG_FLOAT64 => *(d as *mut f64).add(o) = if is_f { fv } else { iv as f64 },
+            _ => {}
+        }
+        (*out).len = (i + 1) as u64;
+    }
+    out
+}
