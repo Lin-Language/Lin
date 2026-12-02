@@ -78,8 +78,8 @@ fi
 # An explicit version resolves to the tag v<X.Y.Z>, accepting both "1.2.0" and
 # "v1.2.0".
 if [ -n "${LIN_DOWNLOAD_URL:-}" ]; then
-  # Undocumented testing hook (CI's package verification installs a freshly built tarball via a
-  # file:// URL).
+  # Test-only override (intentionally undocumented): used by the package dry run
+  # (scripts/verify-package.sh) to install a local file:// tarball.
   release_label="$LIN_DOWNLOAD_URL"
   url="$LIN_DOWNLOAD_URL"
 elif [ -z "${LIN_VERSION:-}" ] || [ "$VERSION" = "latest" ]; then
