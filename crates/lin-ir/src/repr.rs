@@ -513,7 +513,7 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
         for instr in &block.instructions {
             carry::classify_carry_edges(instr, &mut uf);
         }
-        if let Terminator::TailCall { args } = &block.terminator {
+        if let Terminator::TailCall { args, .. } = &block.terminator {
             // Self-tail-call arg i carries into param i (next iteration), UNLESS they have
             // different repr seeds (e.g. Trip/PackedStruct arg → Trip|Null/NullableRecord
             // param). A PackedStruct arg passed to a NullableRecord param is a representation-
@@ -1390,7 +1390,7 @@ fn flat_terminator_violations(func: &LinFunction, term: &Terminator, flat: &Hash
                 out.push(*t);
             }
         }
-        Terminator::TailCall { args } => out.extend(args.iter().filter(|a| flat.contains(a)).copied()),
+        Terminator::TailCall { args, .. } => out.extend(args.iter().filter(|a| flat.contains(a)).copied()),
         Terminator::Return(None) | Terminator::Jump(_) | Terminator::Unreachable => {}
     }
 }

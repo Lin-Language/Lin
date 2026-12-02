@@ -236,7 +236,7 @@ fn cell_pointer_is_local(blocks: &[crate::ir::BasicBlock], c: Temp) -> bool {
         // A cell pointer must never reach a terminator (Return/TailCall arg/CondJump/Switch).
         let term_uses: Vec<Temp> = match &block.terminator {
             Terminator::Return(Some(v)) => vec![*v],
-            Terminator::TailCall { args } => args.clone(),
+            Terminator::TailCall { args, .. } => args.clone(),
             Terminator::CondJump { cond, .. } => vec![*cond],
             Terminator::Switch { val, .. } => vec![*val],
             _ => vec![],
@@ -311,7 +311,7 @@ fn analyze_fn(func: &mut LinFunction) {
                 // on directly. Treat as escape to be safe (it's read by the runtime switch).
                 mark(&mut escaping, *val);
             }
-            Terminator::TailCall { args } => {
+            Terminator::TailCall { args, .. } => {
                 // Self-tail-call: arg i flows into param i's slot for the next iteration. Unify each
                 // arg with the corresponding param temp, so the param's (read-only) uses and the
                 // arg's class are one. If the param's class escapes anywhere, the arg's class does
@@ -542,7 +542,7 @@ fn array_inline_escape_ok(
         // Terminators: Return and TailCall cross frame boundaries → not safe.
         let term_uses: Vec<Temp> = match &block.terminator {
             Terminator::Return(Some(v)) => vec![*v],
-            Terminator::TailCall { args } => args.clone(),
+            Terminator::TailCall { args, .. } => args.clone(),
             Terminator::CondJump { cond, .. } => vec![*cond],
             Terminator::Switch { val, .. } => vec![*val],
             _ => vec![],
@@ -593,7 +593,7 @@ fn temp_escape_free(
         // Check terminators.
         let term_uses: Vec<Temp> = match &block.terminator {
             Terminator::Return(Some(v)) => vec![*v],
-            Terminator::TailCall { args } => args.clone(),
+            Terminator::TailCall { args, .. } => args.clone(),
             Terminator::CondJump { cond, .. } => vec![*cond],
             Terminator::Switch { val, .. } => vec![*val],
             _ => vec![],

@@ -546,7 +546,7 @@ fn run_block(
             // The returned value escapes (the caller receives the +1).
             escape(&mut st, *t);
         }
-        Terminator::TailCall { args } => {
+        Terminator::TailCall { args, .. } => {
             // Tail-call args are moved into the next iteration's param slots (ownership transferred
             // by the TCO release-old machinery). Escape them.
             for a in args {

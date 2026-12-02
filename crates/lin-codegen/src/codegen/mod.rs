@@ -3309,10 +3309,10 @@ impl<'ctx> Codegen<'ctx> {
                         // INTERMEDIATE owned values when they are overwritten, but the FINAL value
                         // left in the slot when the loop returns was never released — it leaks once
                         // per outer call (e.g. the `cur: T|Null` threaded through `scanRouteAt`).
-                        // Release it here, gated on the runtime owns-flag and (defensively) on the
-                        // slot not aliasing the returned value (a function that returns its own
-                        // owned param would otherwise double-free). Done BEFORE the `ret`.
-                        let ret_ptr = ret_val.and_then(|v| if v.is_pointer_value() { Some(v.into_pointer_value()) } else { None });
+                        // Release it here, gated on the runtime owns-flag and the slot not being a borrowed
+                        // entry param. NO return-alias guard: a returned param is `Retain`ed by the
+                        // lowerer (the caller gets its own +1), so a slot equal to the returned
+                        // pointer still owes its own release (#158). Done BEFORE the `ret`.
                         // ALL pointer-typed entry params (the borrowed caller-owned values). A TCO
                         // loop may PERMUTE borrowed array params between slots (the merge-sort
                         // ping-pong), so an exit slot must be guarded against EVERY entry, not just
@@ -3328,7 +3328,7 @@ impl<'ctx> Codegen<'ctx> {
                                     let slot_val = self.builder.load(llvm_ty, *slot, "tco_fslot");
                                     if slot_val.is_pointer_value() {
                                         let repr = func.repr_of(*_t).clone();
-                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), &tco_entry_ptrs, ret_ptr, ty, &repr);
+                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), &tco_entry_ptrs, ty, &repr);
                                     }
                                 }
                             }
@@ -3365,7 +3365,7 @@ impl<'ctx> Codegen<'ctx> {
                                     let slot_val = self.builder.load(llvm_ty, *slot, "tco_fslot");
                                     if slot_val.is_pointer_value() {
                                         let repr = func.repr_of(*_t).clone();
-                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), &tco_entry_ptrs, None, ty, &repr);
+                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), &tco_entry_ptrs, ty, &repr);
                                     }
                                 }
                             }
@@ -3389,7 +3389,7 @@ impl<'ctx> Codegen<'ctx> {
                         let else_bb = ir_block_to_llvm[else_block];
                         self.builder.conditional_branch(cond_i1, then_bb, else_bb);
                     }
-                    Terminator::TailCall { args } => {
+                    Terminator::TailCall { args, fresh } => {
                         // TCO: store the new argument values into the param allocas and
                         // branch back to the loop header (the function's first IR block).
                         //
@@ -3428,8 +3428,14 @@ impl<'ctx> Codegen<'ctx> {
                         let new_vals: Vec<Option<BasicValueEnum<'ctx>>> =
                             args.iter().map(|t| temp_map.get(t).copied()).collect();
                         // Pointer-typed new values that an old value could alias (skip non-pointers).
+                        // A `fresh` arg carries its own +1 (a retained borrowed child, #158), so it
+                        // may equal an old slot value without taking over that slot's reference:
+                        // the old +1 must still be dropped. Exclude it from the alias guard.
                         let new_ptrs: Vec<inkwell::values::PointerValue<'ctx>> = new_vals
                             .iter()
+                            .enumerate()
+                            .filter(|(i, _)| !fresh.contains(i))
+                            .map(|(_, v)| v)
                             .filter_map(|v| v.and_then(|v| if v.is_pointer_value() { Some(v.into_pointer_value()) } else { None }))
                             .collect();
                         // Load all old values (for the USER param slots only) before storing any new
