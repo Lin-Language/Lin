@@ -540,16 +540,15 @@ impl Checker {
                     }
                 }
 
-                // `std/iter` exports are receiver-dispatched (eager array vs lazy stream, ADR-051) and
-                // lowered inline by the compiler (fusion, devirtualisation, stream redirect) keyed on
-                // the symbol, so a call never reaches a swapped `Named` definition. A `replace` there
-                // would be silently ignored (#58), so reject it like an intrinsic.
-                if module_path == "std/iter" {
+                // Exports the compiler lowers inline (redirected to intrinsics / fused loops keyed on
+                // the symbol) never reach a swapped `Named` definition, so a `replace` would be
+                // silently ignored (#58). The list is shared with lin-ir's redirect functions.
+                if lin_common::inline_lowered::is_inline_lowered_export(&module_path, &export_name) {
                     return Err(Diagnostic::error(
                         *span,
                         format!(
-                            "`replace {}` targets a `std/iter` combinator, which the compiler lowers inline and cannot be mocked. Mock the function that calls it, or pass a stub callback instead (ADR-046).",
-                            name
+                            "`{}` from `{}` is lowered inline by the compiler and cannot be mocked with `replace` (ADR-046).",
+                            export_name, module_path
                         ),
                     ));
                 }

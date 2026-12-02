@@ -1,3 +1,4 @@
+pub mod inline_lowered;
 pub mod tags;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -16600,18 +16600,13 @@ print(readFile("x"))
     );
 }
 
-// ADR-046 amendment (#58): a `std/iter` combinator is lowered inline (never a swappable `Named`
-// call), so `replace reduce` used to be silently ignored; it is now a compile error.
-#[test]
-fn test_replace_std_iter_combinator_rejected() {
+// ADR-046 amendment (#58): exports the compiler lowers inline (never a swappable `Named` call) used
+// to have `replace` silently ignored; they are now a compile error. Ordinary exports stay mockable.
+fn check_test_lin(body: &str) -> (bool, String) {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
-    let path = ws.join(format!("target/lin_replace_iter_{}.test.lin", id));
-    fs::write(
-        &path,
-        "import { reduce } from \"std/iter\"\nreplace reduce = <T, U>(arr: T[], init: U, f: (U, T, Int32) => U): U => init\n",
-    )
-    .unwrap();
+    let path = ws.join(format!("target/lin_replace_inline_{}.test.lin", id));
+    fs::write(&path, body).unwrap();
     let out = lin_cmd()
         .args(["check", path.to_str().unwrap()])
         .current_dir(&ws)
@@ -16623,7 +16618,32 @@ fn test_replace_std_iter_combinator_rejected() {
         String::from_utf8_lossy(&out.stderr),
         String::from_utf8_lossy(&out.stdout)
     );
-    assert!(!out.status.success() && combined.contains("`std/iter` combinator"), "got:\n{}", combined);
+    (out.status.success(), combined)
+}
+
+#[test]
+fn test_replace_inline_lowered_exports_rejected() {
+    let cases = [
+        ("std/iter", "reduce", "<T, U>(arr: T[], init: U, f: (U, T, Int32) => U): U => init"),
+        ("std/iter", "map", "<T, U>(arr: T[], f: (T) => U): U[] => []"),
+        ("std/array", "length", "(x: AnyVal): Int32 => 0"),
+    ];
+    for (module, name, mock) in cases {
+        let (ok, out) = check_test_lin(&format!("import {{ {name} }} from \"{module}\"\nreplace {name} = {mock}\n"));
+        assert!(
+            !ok && out.contains(&format!("`{name}` from `{module}` is lowered inline")),
+            "{module} {name}: got:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn test_replace_ordinary_std_iter_export_still_allowed() {
+    let (ok, out) = check_test_lin(
+        "import { repeat } from \"std/iter\"\nreplace repeat = <T>(value: T, n: Int32 = -1): Stream => repeat(value, n)\n",
+    );
+    assert!(!out.contains("lowered inline"), "repeat wrongly rejected:\n{out}");
+    let _ = ok;
 }
 
 // -----------------------------------------------------------------------------

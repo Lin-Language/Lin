@@ -1062,10 +1062,16 @@ and its same-module siblings. The generic force-boxed marking is derived per low
 program-wide `replaced_by_path` map (`monomorphize_import_with_imports` receives it for each import),
 so e.g. `replace keys` reaches `std/encoding.buildQuery`; covered by
 `examples/replace-generic/cross-module.test.lin`. Non-generic replaces already routed every module
-through the canonical symbol. The one exception is `std/iter`: its exports are receiver-dispatched and
-lowered inline by the compiler (fusion/devirtualisation/stream redirect keyed on the symbol), so a
-`replace` of any `std/iter` export (`reduce`, `map`, `for`, ...) never reached ANY caller, including
-the test file. It is now rejected at check time, like an intrinsic, rather than silently ignored.
+through the canonical symbol. The exception is any export the compiler lowers INLINE: lowering redirects calls to an intrinsic or
+fused loop keyed on the import symbol (`stream_combinator_intrinsic_name`, `range`/`for` fusion,
+`array_op_intrinsic_name`, ...), so they never reach a swapped `Named` definition and a `replace` was
+silently ignored, even for the test file's own call. These are `std/iter`'s `map`/`filter`/`reduce`/
+`for`/`while`/`find`/`some`/`every`/`take`/`drop`/... /`range`/`length` and `std/array`'s `length`/`push`
+(the shared list lives in `lin-common/src/inline_lowered.rs`; `stream_combinator_intrinsic_name` is
+built from it and a lin-ir test pins the rest). `replace` of one is rejected at check time ("`<name>`
+from `<module>` is lowered inline by the compiler and cannot be mocked with `replace`"). Other
+exports (`count`, `repeat`, `cycle`, `iter`, ...) are ordinary compiled symbols and stay mockable. Note
+`intersperse`/`dedup`/`zipWith` are in the list because they ARE redirected for a `Stream` receiver.
 Non-test builds are unaffected (no `replace`, empty sets).
 
 **Consequences.** Mocking is a compile-time, abs-path-keyed, type-checked symbol override scoped to a
