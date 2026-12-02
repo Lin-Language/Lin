@@ -29124,6 +29124,92 @@ print(sane({ "d": 1 }))
     assert_eq!(out, vec!["3", "5", "7", "got 9", "err", "other", "str", "other", "other", "other"]);
 }
 
+/// Issue #84: an object-pattern literal that can never equal the field's type warns (never errors).
+#[test]
+fn test_dead_literal_object_pattern_warns() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let check = |name: &str, ty: &str, lit: &str| -> (bool, String) {
+        let p = ws.join(format!("target/lin_test_deadlit_{}_{}.lin", id, name));
+        let src = format!(
+            "val f = (x: {{ \"c\": {ty} }}): Int32 =>\n  match x\n    has {{ \"c\": {lit} }} => 1\n    else => 0\n"
+        );
+        fs::write(&p, src).unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout),
+        )
+    };
+    let msg = "this pattern can never match";
+    let warns = [
+        ("null_int", "Int32", "null", "field `c` is `Int32`, but the pattern requires `null`"),
+        ("int_bool", "Boolean", "1", "field `c` is `Boolean`, but the pattern requires `"),
+        ("int_str", "String", "5", "field `c` is `String`, but the pattern requires `"),
+        ("str_int", "Int32", "\"a\"", "field `c` is `Int32`, but the pattern requires `\"a\"`"),
+        ("bool_str", "String", "true", "field `c` is `String`, but the pattern requires `true`"),
+    ];
+    for (n, ty, lit, expect) in warns {
+        let (ok, o) = check(n, ty, lit);
+        assert!(ok, "{n}: warnings must not fail check: {o}");
+        assert!(o.contains(msg) && o.contains(expect), "{n}: should warn with `{expect}`: {o}");
+    }
+    let quiet = [
+        ("any", "AnyVal", "null"),
+        ("union", "Int32 | String", "\"a\""),
+        ("nullable", "Int32 | Null", "null"),
+        ("i64", "Int64", "0"),
+        ("u8", "UInt8", "0"),
+        ("f64", "Float64", "0"),
+        ("str", "String", "\"a\""),
+        ("bool", "Boolean", "true"),
+        ("float_int", "Int32", "1.0"),
+    ];
+    for (n, ty, lit) in quiet {
+        let (ok, o) = check(n, ty, lit);
+        assert!(ok && !o.contains(msg), "{n}: `{lit}` on `{ty}` must not warn: {o}");
+    }
+    // Undeclared key: records allow extra fields (width subtyping), so the arm can match.
+    let p = ws.join(format!("target/lin_test_deadlit_{}_undeclared.lin", id));
+    fs::write(
+        &p,
+        "val f = (r: { \"type\": String }): Int32 =>\n  match r\n    has { \"value\": 1 } => 1\n    else => 0\n",
+    )
+    .unwrap();
+    let out = Command::new(lin_bin())
+        .args(["check", p.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&p);
+    let o = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && !o.contains(msg), "undeclared key must not warn: {o}");
+
+    // String-map scrutinee `{ String: Int32 }`: wrong-typed literal warns; fitting ones don't.
+    for (n, lit, warns) in [("map_str", "\"x\"", true), ("map_int", "1", false), ("map_null", "null", false)] {
+        let p = ws.join(format!("target/lin_test_deadlit_{}_{}.lin", id, n));
+        fs::write(
+            &p,
+            format!("val f = (m: {{ String: Int32 }}): Int32 =>\n  match m\n    has {{ \"a\": {lit} }} => 1\n    else => 0\n"),
+        )
+        .unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        let o = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{n}: {o}");
+        assert_eq!(o.contains(msg), warns, "{n}: {o}");
+    }
+}
+
 #[test]
 fn test_nested_literal_in_recursive_record_array_field() {
     // Issue #104: a record literal nested in a recursive record's array field must be built like
