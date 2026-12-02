@@ -1113,14 +1113,33 @@ impl Checker {
                 }
             }
         }
+                // Expected type for a body with NO written return annotation (issue #78):
+        //  * the call already pinned a concrete map return (typed init / outer annotation): use it;
+        //  * otherwise, if the return slot is still FREE (a real generic var — never the AnyVal
+        //    sentinel `TypeVar(u32::MAX)` — or the empty `{}` the reduce init solved it to) and
+        //    shares that slot with a parameter the user annotated with a map type (`reduce`'s
+        //    `(acc: U, x) => U`), the annotation fixes the slot: use the annotated map type.
         let acc_ret_hint: Option<Type> = if return_type.is_none() {
-            params.iter().enumerate().find_map(|(i, p)| {
-                let ty = &typed_params.get(i)?.ty;
-                (p.type_ann.is_some()
-                    && matches!(ty, Type::Map { .. })
-                    && expected_params.get(i) == Some(expected_ret))
-                .then(|| ty.clone())
-            })
+            if matches!(expected_ret, Type::Map { .. }) && !expected_ret.contains_type_var() {
+                Some(expected_ret.clone())
+            } else {
+                let free_slot = match expected_ret {
+                    Type::TypeVar(id) => *id != u32::MAX,
+                    Type::Object { fields, .. } => fields.is_empty(),
+                    _ => false,
+                };
+                if free_slot {
+                    params.iter().enumerate().find_map(|(i, p)| {
+                        let ty = &typed_params.get(i)?.ty;
+                        (p.type_ann.is_some()
+                            && matches!(ty, Type::Map { .. })
+                            && expected_params.get(i) == Some(expected_ret))
+                        .then(|| ty.clone())
+                    })
+                } else {
+                    None
+                }
+            }
         } else {
             None
         };

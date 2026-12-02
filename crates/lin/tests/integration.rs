@@ -29091,6 +29091,31 @@ fn test_inferred_map_spread_error_says_where_value_type_came_from() {
     let err = run_expect_err(
         "val m: { String: UInt8 } = { \"a\": 1 }\nval i: Int64 = 5\nval s = { ...m, \"b\": i }\n",
     );
-    assert!(err.contains("inferred from the other entries"), "got: {err}");
+    assert!(err.contains("inferred from its entries"), "got: {err}");
     assert!(err.contains("copied without conversion"), "got: {err}");
+}
+
+#[test]
+fn test_map_expected_type_reaches_if_block_and_pinned_init() {
+    let head = "import { print } from \"std/io\"\nimport { reduce } from \"std/iter\"\nval nums: Int32[] = [5, 3, 5]\n";
+    for lambda_and_body in [
+        // `if` body, with and without a return annotation
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        "(acc: { Int32: UInt8 }, id) =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        // multi-statement block body
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  val one: UInt8 = 1\n  { ...acc, [id]: one }",
+    ] {
+        let out = run(&format!("{head}val f = nums.reduce({{}}, {lambda_and_body})\nprint(f[5])\n"));
+        assert_eq!(out, vec!["1"], "for {lambda_and_body}");
+    }
+    // The init pins a concrete map type: the body is checked against it, not a param annotation.
+    let out = run(&format!(
+        "{head}val init: {{ Int32: UInt8 }} = {{}}\nval f = nums.reduce(init, (acc, id) => {{ ...acc, [id]: 1 }})\nprint(f[5])\n"
+    ));
+    assert_eq!(out, vec!["1"]);
+    // A user HOF over AnyVal: the AnyVal sentinel must not be mistaken for a free generic slot.
+    let out = run(
+        "import { print } from \"std/io\"\nval app = (x: AnyVal, f: (AnyVal) => AnyVal): AnyVal => f(x)\nprint(app({ \"a\": 1 }, (r: { String: AnyVal }) => r[\"a\"]))\n",
+    );
+    assert_eq!(out, vec!["1"]);
 }
