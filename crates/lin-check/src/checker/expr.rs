@@ -3,7 +3,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{ArrayElement, BinOp, Expr, MatchArm, ObjectField, Stmt, StringPart};
 
 use super::Checker;
-use super::helpers::{check_int_literal_fits, default_int_literal_type, suffix_to_type, unify_types};
+use super::helpers::{check_int_literal_fits, default_int_literal_type_at, suffix_to_type, unify_types};
 use crate::resolve::resolve_type;
 use crate::typed_ir::*;
 use crate::types::Type;
@@ -252,6 +252,12 @@ impl Checker {
                     format!("Expected type {}, got {}", expected, v),
                 ));
             }
+        }
+
+        // Suffixless numeric literal against an expected UNION (`Int64 | String`, `Float64 | Null`,
+        // `Float32 | Null`): the literal takes the union's numeric member type (spec §21).
+        if let Some(t) = super::helpers::union_numeric_literal(expr, expected) {
+            return Ok(t);
         }
 
         // Float literal against an expected `Float32`. A suffixless float literal infers to
@@ -752,7 +758,7 @@ impl Checker {
                             Ok(TypedExpr::FloatLit(*v as f64, ty, *span))
                         }
                     }
-                    None => Ok(TypedExpr::IntLit(*v, default_int_literal_type(*v), *span)),
+                    None => Ok(TypedExpr::IntLit(*v, default_int_literal_type_at(*v, *span), *span)),
                 }
             }
             Expr::FloatLit(v, suffix, span) => {

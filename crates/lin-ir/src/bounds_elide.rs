@@ -734,7 +734,7 @@ fn annotate_function(
             match instr {
                 Instruction::Const { dst, val: Const::Int(v, _) } => {
                     if *v >= 0 { b_nn.insert(*dst); }
-                    b_ub.insert(*dst, *v + 1);
+                    b_ub.insert(*dst, v.saturating_add(1));
                 }
                 Instruction::Binary { dst, op: BinOp::Add, lhs, rhs, .. } => {
                     let lhs_nn = b_nn.contains(lhs) || const_vals.get(lhs).map_or(false, |&v| v >= 0);
@@ -996,7 +996,7 @@ fn extract_edge_fact(
                     if let Some(&rhs_c) = const_vals.get(rhs) {
                         return Some(EdgeFact {
                             lhs: *lhs,
-                            else_upper: Some(rhs_c + 1),
+                            else_upper: Some(rhs_c.saturating_add(1)),
                             else_nonneg: false,
                             then_nonneg: rhs_c + 1 >= 0,
                             then_upper: None,
@@ -1027,7 +1027,7 @@ fn extract_edge_fact(
                             else_upper: None,
                             else_nonneg: rhs_c + 1 >= 0,
                             then_nonneg: false,
-                            then_upper: Some(rhs_c + 1),
+                            then_upper: Some(rhs_c.saturating_add(1)),
                         });
                     }
                 }
@@ -1052,7 +1052,7 @@ fn propagate_through_block(
         match instr {
             Instruction::Const { dst, val: Const::Int(v, _) } => {
                 if *v >= 0 { nonneg.insert(*dst); }
-                upper.insert(*dst, *v + 1);
+                upper.insert(*dst, v.saturating_add(1));
             }
             Instruction::Binary { dst, op: BinOp::Add, lhs, rhs, .. } => {
                 let lhs_nn = nonneg.contains(lhs) || const_vals.get(lhs).map_or(false, |&v| v >= 0);

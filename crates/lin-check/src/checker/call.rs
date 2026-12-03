@@ -1313,6 +1313,15 @@ impl Checker {
                         }
                     }
                 }
+                // A suffixless numeric literal argument bound for a UNION param takes the union's
+                // numeric member type (spec §21), so the boxed tag matches the static member.
+                for (i, param_ty) in concrete_params.iter().enumerate() {
+                    if i < typed_args.len() && i < args.len() {
+                        if let Some(t) = super::helpers::union_numeric_literal(&args[i], param_ty) {
+                            typed_args[i] = t;
+                        }
+                    }
+                }
                 // Check argument compatibility against concrete params.
                 //
                 // ONE carve-out: a STREAMISH ARGUMENT flowing into a STREAM-ACCEPTING param. A

@@ -1625,9 +1625,16 @@ impl<'a> DescEncoder<'a> {
         }
     }
 
-    /// Does `ty` contain a string-keyed `{ String: T }` map anywhere (cycle-guarded)?
+    /// Does `ty` contain a string-keyed `{ String: T }` map or a numeric leaf anywhere (cycle-guarded)?
     fn contains_str_map(&self, ty: &Type, seen: &mut Vec<String>) -> bool {
         match ty {
+            // A numeric leaf may need its decoded representation converted (#174: an integral JSON
+            // `3` decoded into a `Float64` record field / array element / nullable must become a
+            // float, a float-tagged `3.0` into an integer target an integer): such subtrees take
+            // the decode (convert) walk, not the zero-copy validate path.
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntLit(_)
+            | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+            | Type::Float32 | Type::Float64 => true,
             Type::Map { key, .. } => !key.is_integer(),
             Type::Array(i) => self.contains_str_map(i, seen),
             Type::FixedArray(es) => es.iter().any(|e| self.contains_str_map(e, seen)),

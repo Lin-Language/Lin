@@ -14745,7 +14745,7 @@ print(if bad is Error then "bad:ERR" else "bad:OK")
             "ERR $.age",           // wrong_type
             "a ERR",               // int_range_reject (non-integral)
             "b ERR",               // int_range_reject (overflow)
-            "OK 5",                // float_accepts_int
+            "OK 5.0",              // float_accepts_int
             "OK NYC",              // nested_object (ok)
             "ERR $.address.city",  // nested_object (bad)
             "ERR $[2]",            // array
@@ -33804,4 +33804,147 @@ range(0, 200).for(i =>
 print(t)
 "#);
     assert_eq!(output, vec!["200"]);
+}
+
+#[test]
+fn test_fromjson_float_targets_convert_integral_json_numbers() {
+    // Issue #174: an integral JSON number decoded into a Float64/Float32 record field, array
+    // element or nullable must be stored as a float, not keep its integer representation.
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type Item = { "id": Int32, "price": Float64 }
+type Box = { "items": Item[] }
+type FA = Float64[]
+type F32 = Float32[]
+type NF = { "x": Float64 | Null, "y": Float32 | Null }
+type NA = (Float64 | Null)[]
+type Wide = { "w": Float32, "xs": Float64[] }
+type I = { "n": Int32 }
+
+val r = Item.fromJson({ "id": 1, "price": 3 })
+match r
+  is Error => print("ERR")
+  is Item =>
+    print(r["price"])
+    print(r["price"] + 0.5)
+    print(r)
+
+val rb = Box.fromJson({ "items": [{ "id": 1, "price": 3 }, { "id": 2, "price": 4 }] })
+match rb
+  is Error => print("ERR")
+  is Box => print(rb["items"][1]["price"] + 0.5)
+
+val ra = FA.fromJson([1, 2])
+match ra
+  is Error => print("ERR")
+  is FA =>
+    print(ra[0] + 0.5)
+    print(ra[1] + 0.5)
+
+val r32 = F32.fromJson([1, 2])
+match r32
+  is Error => print("ERR")
+  is F32 => print(r32[1] + 0.5)
+
+val rn = NF.fromJson({ "x": 4, "y": 5 })
+match rn
+  is Error => print("ERR")
+  is NF =>
+    val xv = rn["x"]
+    match xv
+      is Float64 => print(xv + 0.25)
+      is Null => print("null")
+    val yv = rn["y"]
+    match yv
+      is Float32 => print(yv + 0.5)
+      is Null => print("null")
+
+val rna = NA.fromJson([1, null, 3])
+match rna
+  is Error => print("ERR")
+  is NA =>
+    val e0 = rna[0]
+    match e0
+      is Float64 => print(e0 + 0.5)
+      is Null => print("null")
+    val e2 = rna[2]
+    match e2
+      is Float64 => print(e2 + 0.5)
+      is Null => print("null")
+
+val rw = Wide.fromJson({ "w": 2, "xs": [1, 2] })
+match rw
+  is Error => print("ERR")
+  is Wide =>
+    print(rw["w"] + 0.5)
+    print(rw["xs"][1] + 0.5)
+
+val ri = I.fromJson({ "n": 4.0 })
+match ri
+  is Error => print("ERR")
+  is I => print(ri["n"] + 1)
+"#);
+    assert_eq!(output, vec!["3.0", "3.5", "{\"id\": 1, \"price\": 3.0}", "4.5", "1.5", "2.5", "2.5", "4.25", "5.5", "1.5", "3.5", "2.5", "2.5", "5"]);
+}
+
+#[test]
+fn test_numeric_literals_take_union_member_and_wide_literal_arithmetic() {
+    // Issues #176 (an Int/Float literal bound to `Int64 | String` / `Float64 | String` takes the
+    // numeric member type, so the runtime tag matches and the match is exhaustive) and #190 (a wide
+    // literal in arithmetic under an Int64 context; Float32 | Null accepts a Float64 literal).
+    let output = run(r#"import { print } from "std/io"
+
+val a: Int64 | String = 3
+print(a is Int64)
+print(a is Int32)
+print(a is String)
+val z: Int64 = 3
+val w: Int64 | String = z
+print(w is Int64)
+val fl: Float64 | String = 3
+print(fl is Float64)
+val d = (x: Int64 | String): String =>
+  match x
+    is String => "s"
+    is Int64 => "i"
+print(d(3))
+print(d("q"))
+val b: (Int64 | String)[] = [3, "x"]
+print(d(b[0]))
+type R = { "n": Int64 | Null, "f": Float64 | Null }
+val r: R = { "n": 7, "f": 2 }
+print(r["n"] is Int64)
+print(r["f"] is Float64)
+val g = (x: Float64 | String): String =>
+  match x
+    is String => "s"
+    is Float64 => "f"
+print(g(2))
+val mk = (): Int64 | String => 4
+print(mk() is Int64)
+val big: Int64 | String = 5000000000
+print(big is Int64)
+val f32: Float32 | Null = 2.5
+print(f32 is Float32)
+val n32: Int32 | String = 3
+print(n32 is Int32)
+
+val c: Int64 = 5000000000 + 1
+print(c)
+val e: Int64 = 9223372036854775807 - 1
+print(e)
+val h: Int64 = -5000000000 - 1
+print(h)
+val m: Int64 = -9223372036854775807 - 1
+print(m)
+val d32: Float32 | Null = 2.5
+print(d32)
+val arr: (Float32 | Null)[] = [1.5, null, 2.5]
+print(arr)
+val e32: Float32 | String = 2.5
+print(e32)
+print(e32 is Float32)
+"#);
+    assert_eq!(output, vec!["true", "false", "false", "true", "true", "i", "s", "i", "true", "true", "f", "true", "true", "true", "true", "5000000001", "9223372036854775806", "-5000000001", "-9223372036854775808", "2.5", "[1.5, null, 2.5]", "2.5", "true"]);
 }

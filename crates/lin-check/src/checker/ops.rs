@@ -35,6 +35,13 @@ impl Checker {
             if let Some((lo, hi)) = integer_range(&target) {
                 let (v, lit_span) = (*v, *lit_span);
                 if (v as i128) < lo || (v as i128) > hi {
+                    // Literal-vs-literal (`5000000000 + 1`): the other side is just a default-typed
+                    // literal, not a genuine width constraint. Keep this literal at its own (wider)
+                    // inferred type; the OTHER literal then adopts it (and ADR-096 widens to the
+                    // expected type). Only a non-literal operand of a too-narrow type is an error.
+                    if matches!(other, TypedExpr::IntLit(..)) {
+                        return Ok(());
+                    }
                     let _ = op_span;
                     return Err(Diagnostic::error(
                         lit_span,

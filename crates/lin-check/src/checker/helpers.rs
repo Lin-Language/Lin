@@ -39,6 +39,61 @@ pub(crate) fn default_int_literal_type(v: i64) -> Type {
     }
 }
 
+/// `default_int_literal_type` for a literal with a known source span. The lexer folds a leading `-`
+/// into the literal, so a negative value below `i32::MIN` (`-5000000000`) is indistinguishable by
+/// value from a decimal above `i64::MAX` stored as a negative bit pattern. The span's length tells
+/// them apart: a big unsigned decimal's text is exactly the digits of its u64 value, while a negative
+/// literal's text is longer/shorter (`-` plus the magnitude's digits). A genuine negative literal
+/// defaults to `Int64` (it fits), never `UInt64`. (Ambiguous only for magnitudes in roughly
+/// 1e18..8.4e18, where the old `UInt64` default is kept.)
+pub(crate) fn default_int_literal_type_at(v: i64, span: Span) -> Type {
+    if v < i32::MIN as i64 {
+        let len = span.end.saturating_sub(span.start) as usize;
+        let u_digits = (v as u64).to_string().len();
+        if len != u_digits {
+            return Type::Int64;
+        }
+    }
+    default_int_literal_type(v)
+}
+
+/// A suffixless numeric literal checked against an expected UNION takes the union's numeric member
+/// type, so the runtime tag of the boxed value matches the static member (`val a: Int64 | String = 3`
+/// makes `a is Int64` true and an exhaustive `match` exhaustive; `Float32 | Null = 2.5` types the
+/// literal `Float32`). An `Int32` / `Float64` member keeps the default literal type (returns `None`);
+/// an int literal with no integer member but a float member becomes that float. `None` = no change.
+pub(crate) fn union_numeric_literal(expr: &lin_parse::ast::Expr, expected: &Type) -> Option<TypedExpr> {
+    use lin_parse::ast::Expr;
+    let Type::Union(members) = expected else { return None };
+    let has = |t: &Type| members.iter().any(|m| m == t);
+    match expr {
+        Expr::IntLit(v, None, span) if !has(&Type::Int32) => {
+            let fitting_int = members
+                .iter()
+                .filter(|m| m.is_integer() && check_int_literal_fits(*v, m, *span).is_ok())
+                .min_by_key(|m| m.bit_width().unwrap_or(64));
+            if let Some(t) = fitting_int {
+                return Some(TypedExpr::IntLit(*v, t.clone(), *span));
+            }
+            if members.iter().any(|m| m.is_integer()) {
+                return None;
+            }
+            let t = if has(&Type::Float64) {
+                Type::Float64
+            } else if has(&Type::Float32) {
+                Type::Float32
+            } else {
+                return None;
+            };
+            Some(TypedExpr::FloatLit(*v as f64, t, *span))
+        }
+        Expr::FloatLit(v, None, span) if !has(&Type::Float64) && has(&Type::Float32) => {
+            Some(TypedExpr::FloatLit(*v, Type::Float32, *span))
+        }
+        _ => None,
+    }
+}
+
 /// Check that integer literal `v` fits `ty`'s range. `v` is the i64 bit pattern from the lexer
 /// (a decimal > i64::MAX is stored as a negative pattern; reinterpret as u64 for unsigned
 /// targets). Returns a range-error diagnostic at `span` when it doesn't fit.
