@@ -66,10 +66,33 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
             }
         }
     }
+    // #163: a `*SumNode` local narrowed to a sub-union (a match `else` arm) passed to a param of
+    // the FULL sum (or its `Named` alias, or `S | Null`) is the same node: read it at its stored sum
+    // type instead of converting it into the sub-union and back.
+    let widened = widen_narrowed_sum_arg(a, param_ty, builder);
+    let a = widened.as_ref().unwrap_or(a);
     let t = lower_expr(a, builder, ctx);
     let coerced = lower_coerce_arg(t, &a.ty(), param_ty, builder);
     move_streamish_arg(&a.ty(), coerced, builder);
     coerced
+}
+
+/// `Some(a')` — `a` re-typed at its slot's stored sum type (`widen_narrowed_sum_local`) — when
+/// `param_ty` takes the stored sum's node layout as is (the same tag layout, its `Named` alias, or
+/// `S | Null`).
+fn widen_narrowed_sum_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &FuncBuilder) -> Option<TypedExpr> {
+    let param_ty = param_ty?;
+    let w = crate::lower::expr::widen_narrowed_sum_local(a, builder)?;
+    let stored = w.ty();
+    let same_node = match param_ty {
+        // The `Named` alias must be THIS sum (its self-name, registered with this layout).
+        Type::Named(n) => {
+            Type::sum_recursive_self_name(&stored).as_deref() == Some(n.as_str())
+                && Type::sum_disc_values(&stored).is_some_and(|t| Type::sum_alias_matches(n, &t, &stored))
+        }
+        _ => Type::same_sum_tags(&stored, param_ty),
+    };
+    same_node.then_some(w)
 }
 
 /// A streamish ARGUMENT is MOVED into the callee (streams brief §7/§9): the callee/worker takes
@@ -355,10 +378,22 @@ pub(crate) fn lower_call(
             }
             // Box concrete args to Json/union params and retain Function-typed args,
             // matching the callee's compiled signature (see imported-function path).
-            let param_tys: Vec<Type> = match func.ty() {
+            let mut param_tys: Vec<Type> = match func.ty() {
                 Type::Function { params, .. } => params,
                 _ => vec![],
             };
+            // A forward / recursive reference's signature may still name a `Named` alias where the
+            // callee body was lowered with the resolved type (a recursive sum is a `*SumNode`
+            // param): convert args against the DECLARED param type (#163).
+            if let Some(declared) = ctx.global_fn_params.get(slot) {
+                for (p, d) in param_tys.iter_mut().zip(declared.iter()) {
+                    if matches!(p, Type::Named(_))
+                        && (crate::repr::sum_type_eligible(d) || is_nullable_sum(d))
+                    {
+                        *p = d.clone();
+                    }
+                }
+            }
             let mut shell_boxes: Vec<Temp> = Vec::new();
             // Fully-owned arg boxes (sealed-record array materialized to Json) released right after
             // the call.
