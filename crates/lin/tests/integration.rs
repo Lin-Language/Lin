@@ -38405,9 +38405,9 @@ print(concat([t1], [t2]))
 }
 
 /// #268: an aliased import of a recursive sum (`Node as LNode`) next to a same-named local
-/// recursive `type Node` is still rejected by exhaustiveness (type names carry no module identity;
-/// kept conservative), but the error explains the collision, and the runtime `is LNode` test is
-/// correct (it used to be false for a real imported value).
+/// recursive `type Node`. Declarations carry module-qualified identity (stage 3), so the two
+/// `Node`s never conflate: exhaustiveness is exact (`is LNode` + `is Node` covers `LNode | Node`;
+/// either alone does not) and the runtime `is LNode` test is true for exactly the imported values.
 #[test]
 fn test_aliased_import_of_recursive_sum_colliding_with_local_type() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -38427,12 +38427,19 @@ export val sumNode = (n: Node): Int32 =>
 import { Node as LNode, leaf, pair, sumNode } from "./lib"
 type Node = { "name": String, "kids": Node[] }
 
+val d1 = (x: LNode | Node): String =>
+  match x
+    is LNode => "ln"
+    is Node => "n"
 val d4 = (x: LNode | Node): Int32 =>
   match x
     is LNode => sumNode(x)
     else => 0
+val local: Node = { "name": "a", "kids": [] }
+print(d1(pair(leaf(5), leaf(6))))
+print(d1(local))
 print(d4(pair(leaf(5), leaf(6))))
-print(d4({ "name": "a", "kids": [] }))
+print(d4(local))
 "#).unwrap();
     let bin = dir.join("main_bin");
     let out = lin_cmd()
@@ -38443,8 +38450,9 @@ print(d4({ "name": "a", "kids": [] }))
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
     let run_out = Command::new(&bin).output().unwrap();
     let stdout = String::from_utf8_lossy(&run_out.stdout);
-    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["11", "0"]);
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["ln", "n", "11", "0"]);
 
+    // Covering only ONE of the two same-named types is still an error, naming the uncovered one.
     fs::write(&main, r#"import { print } from "std/io"
 import { Node as LNode, leaf } from "./lib"
 type Node = { "name": String, "kids": Node[] }
@@ -38452,7 +38460,6 @@ type Node = { "name": String, "kids": Node[] }
 val d1 = (x: LNode | Node): String =>
   match x
     is LNode => "ln"
-    is Node => "n"
 print(d1(leaf(1)))
 "#).unwrap();
     let out = lin_cmd().args(["check", main.to_str().unwrap()]).current_dir(&ws).output().unwrap();
@@ -38460,8 +38467,7 @@ print(d1(leaf(1)))
     let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
     assert!(!out.status.success(), "{text}");
     assert!(text.contains("non-exhaustive match: the following types are not covered"), "{text}");
-    assert!(text.contains("type names carry no module identity"), "{text}");
-    assert!(text.contains("Rename the local type `Node`"), "{text}");
+    assert!(!text.contains("type names carry no module identity"), "{text}");
 }
 
 /// #274: a union of anonymous record variants (no literal discriminant) is covered by structural
@@ -38740,4 +38746,242 @@ print(b[1]["name"])
 print(b[3]["name"])
 "#);
     assert_eq!(output, vec!["4", "9", "z", "b", "d"]);
+}
+
+/// Stage 3 (declaration identity): a recursive sum that reaches `main` only THROUGH a middle
+/// module (re-exported as an alias and via function signatures) next to a same-named, differently
+/// shaped local recursive record must stay distinct, and must stay distinct again on a WARM build
+/// (typed modules restored from `.lin-cache`, declarations re-registered from `TypedModule.decls`).
+#[test]
+fn test_declaration_identity_through_reexport_and_cache_restore() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_declid_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("lib.lin"), r#"export type Node = { "kind": "leaf", "v": Int32 } | { "kind": "pair", "l": Node, "r": Node }
+export val leaf = (v: Int32): Node => { "kind": "leaf", "v": v }
+export val pair = (l: Node, r: Node): Node => { "kind": "pair", "l": l, "r": r }
+export val total = (n: Node): Int32 =>
+  match n
+    is { "kind": "leaf", "v": v } => v
+    is { "kind": "pair", "l": l, "r": r } => total(l) + total(r)
+"#).unwrap();
+    // `mid` never declares a Node of its own; it re-exports lib's under another name and wraps it.
+    fs::write(dir.join("mid.lin"), r#"import { Node, leaf, pair, total } from "./lib"
+export type Tree = Node
+export val two = (a: Int32, b: Int32): Tree => pair(leaf(a), leaf(b))
+export val sum = (t: Tree): Int32 => total(t)
+"#).unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, r#"import { print } from "std/io"
+import { Tree, two, sum } from "./mid"
+type Node = { "name": String, "kids": Node[] }
+
+val kind = (x: Tree | Node): String =>
+  match x
+    is Tree => "tree"
+    is Node => "local"
+val total = (x: Tree | Node): Int32 =>
+  match x
+    is Tree => sum(x)
+    else => 0
+val local: Node = { "name": "a", "kids": [] }
+print(kind(two(1, 2)))
+print(kind(local))
+print(total(two(3, 4)))
+print(total(local))
+"#).unwrap();
+    let bin = dir.join("main_bin");
+    // Cold build, then a warm one (the typed modules are now cached under `.lin-cache`).
+    for pass in ["cold", "warm"] {
+        let out = lin_cmd()
+            .args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pass}: {}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+        let run_out = Command::new(&bin).output().unwrap();
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["tree", "local", "7", "0"], "{pass}");
+    }
+    assert!(dir.join(".lin-cache").exists(), "the warm pass must have used a cache directory");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Stage 3: two modules that each declare a same-named recursive sum `Expr` with DIFFERENT layouts
+/// (ADR-100's registry collision) stay correct on a warm build as well as a cold one.
+#[test]
+fn test_same_named_sums_in_two_imports_cold_and_warm() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_declid2_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("a.lin"), r#"export type Expr = { "k": "num", "v": Int32 } | { "k": "add", "l": Expr, "r": Expr }
+export val num = (v: Int32): Expr => { "k": "num", "v": v }
+export val add = (l: Expr, r: Expr): Expr => { "k": "add", "l": l, "r": r }
+export val evalA = (e: Expr): Int32 =>
+  match e
+    is { "k": "num", "v": v } => v
+    is { "k": "add", "l": l, "r": r } => evalA(l) + evalA(r)
+"#).unwrap();
+    fs::write(dir.join("b.lin"), r#"export type Expr = { "k": "lit", "n": String } | { "k": "cat", "l": Expr | Null, "r": Expr | Null }
+export val lit = (n: String): Expr => { "k": "lit", "n": n }
+export val cat = (l: Expr, r: Expr): Expr => { "k": "cat", "l": l, "r": r }
+export val evalB = (e: Expr): String =>
+  match e
+    is { "k": "lit", "n": n } => n
+    is { "k": "cat", "l": l, "r": r } => "(${if l != null then evalB(l) else "-"}${if r != null then evalB(r) else "-"})"
+"#).unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, r#"import { print } from "std/io"
+import { Expr as EA, num, add, evalA } from "./a"
+import { Expr as EB, lit, cat, evalB } from "./b"
+
+val which = (x: EA | EB): String =>
+  match x
+    is EA => "a"
+    is EB => "b"
+print(which(add(num(1), num(2))))
+print(which(cat(lit("x"), lit("y"))))
+print(evalA(add(num(1), add(num(2), num(3)))))
+print(evalB(cat(lit("x"), cat(lit("y"), lit("z")))))
+"#).unwrap();
+    let bin = dir.join("main_bin");
+    for pass in ["cold", "warm"] {
+        let out = lin_cmd()
+            .args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pass}: {}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+        let run_out = Command::new(&bin).output().unwrap();
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["a", "b", "6", "(x(yz))"], "{pass}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// #295 review (1): two modules with IDENTICAL source but different resolved imports must not share
+/// declaration ids. (Ignored until #296 is fixed: the identical `./leaf` spelling makes both resolve to
+/// the same module regardless of declaration ids; the id half is covered by the
+/// `module_tag_*` unit tests in lin-check.) `a/types.lin` and `b/types.lin` are byte-identical; each `./leaf` differs. The
+/// recursive `Wrap` of one must never be resolved through the other (cold and warm build).
+#[test]
+#[ignore = "blocked by #296: same-spelled relative imports from different directories resolve to ONE module"]
+fn test_identical_source_modules_with_different_imports_keep_distinct_declarations() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_tag_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::create_dir_all(dir.join("b")).unwrap();
+    fs::write(dir.join("a/leaf.lin"), "export type Leaf = { \"x\": Int32 }\n").unwrap();
+    fs::write(dir.join("b/leaf.lin"), "export type Leaf = { \"name\": String }\n").unwrap();
+    let types = "import { Leaf } from \"./leaf\"\nexport type Wrap = { \"item\": Leaf, \"next\": Wrap | Null }\n";
+    fs::write(dir.join("a/types.lin"), types).unwrap();
+    fs::write(dir.join("b/types.lin"), types).unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, r#"import { print } from "std/io"
+import { Wrap as WA } from "./a/types"
+import { Wrap as WB } from "./b/types"
+
+val ax = (w: WA): Int32 => w["item"]["x"]
+val bn = (w: WB): String => w["item"]["name"]
+val a: WA = { "item": { "x": 1 }, "next": { "item": { "x": 2 }, "next": null } }
+val b: WB = { "item": { "name": "p" }, "next": null }
+print(ax(a))
+print(bn(b))
+"#).unwrap();
+    let bin = dir.join("main_bin");
+    for pass in ["cold", "warm"] {
+        let out = lin_cmd()
+            .args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+        assert!(out.status.success(), "{pass}: {text}");
+        assert!(!text.contains("does not exist on this object type"), "{pass}: {text}");
+        let run_out = Command::new(&bin).output().unwrap();
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["1", "p"], "{pass}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// #295 review (5): the tag comes from the module's resolved identity, not its source text, so a
+/// comment-only edit to an imported module must not change what its dependents' cache entries were
+/// keyed on (their typed modules and signatures stay valid).
+#[test]
+fn test_comment_edit_does_not_change_declaration_ids_or_dependent_cache_keys() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_tag_cmt_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.lin"), "export type Node = { \"v\": Int32, \"next\": Node | Null }\nexport val one = (): Node => { \"v\": 1, \"next\": null }\n").unwrap();
+    fs::write(dir.join("mid.lin"), "import { Node, one } from \"./lib\"\nexport val head = (): Node => one()\n").unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, "import { print } from \"std/io\"\nimport { head } from \"./mid\"\nprint(head()[\"v\"])\n").unwrap();
+    let bin = dir.join("main_bin");
+    let build = || {
+        let out = lin_cmd()
+            .args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    };
+    let sigs = || {
+        let mut v: Vec<(String, u64)> = fs::read_dir(dir.join(".lin-cache"))
+            .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().extension().map_or(false, |x| x == "sig"))
+                .map(|e| (e.file_name().to_string_lossy().to_string(), e.metadata().unwrap().len())).collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    build();
+    let mid_sig_before: Vec<String> = sigs().into_iter().map(|(n, _)| n).collect();
+    // A comment-only edit of `lib.lin`: `mid`'s cache key folds in lib's SIGNATURE hash, which must
+    // not move, so no new `.sig` for `mid` appears (only lib's own key changes).
+    fs::write(dir.join("lib.lin"), "// edited comment\nexport type Node = { \"v\": Int32, \"next\": Node | Null }\nexport val one = (): Node => { \"v\": 1, \"next\": null }\n").unwrap();
+    build();
+    let after: Vec<String> = sigs().into_iter().map(|(n, _)| n).collect();
+    let new_sigs = after.iter().filter(|n| !mid_sig_before.contains(n)).count();
+    assert_eq!(new_sigs, 1, "only lib.lin's own key may change after a comment edit; before={mid_sig_before:?} after={after:?}");
+    let run_out = Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "1");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// #295 review (4): declaration ids (`Name@<tag>`) are an internal identity; no diagnostic may show
+/// them. Covers the generic-arity message, the recursive-map key message, and a recursive type that
+/// reaches the error through an import.
+#[test]
+fn test_diagnostics_never_show_declaration_ids() {
+    // Generic recursive alias used without its type argument: the FULL message, display name only.
+    let err = run_expect_err("type Box<T> = { \"v\": T, \"self\": Box<T> | Null }\nval f = (b: Box): Int32 => 1\n");
+    assert!(err.contains("Type 'Box' requires 1 type argument(s)"), "{err}");
+    assert!(!err.contains('@'), "{err}");
+    // Recursive map keyed by String indexed by Int32.
+    let err = run_expect_err("type Tree = { String: Tree }\nval f = (t: Tree, k: Int32): Int32 => t[k]\n");
+    assert!(err.contains("a `Tree` is keyed by `String`, but the key is `Int32`"), "{err}");
+    assert!(!err.contains('@'), "{err}");
+    // An imported recursive record in a mismatch diagnostic.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_diag_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.lin"), "export type Node = { \"v\": Int32, \"next\": Node | Null }\nexport val one = (): Node => { \"v\": 1, \"next\": null }\n").unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, "import { Node, one } from \"./lib\"\nval f = (n: Node): Int32 => n\nval g = (n: Node): Int32 => n[\"next\"][\"v\"]\nval x: Int32 = one()\n").unwrap();
+    let out = lin_cmd().args(["check", main.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("Node"), "{text}");
+    assert!(!text.contains('@'), "{text}");
 }

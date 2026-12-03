@@ -29,7 +29,6 @@ pub fn check_exhaustiveness(
     scrutinee_ty: &Type,
     arms: &[TypedMatchArm],
     span: Span,
-    ambiguous_names: &std::collections::HashSet<String>,
 ) -> Vec<Diagnostic> {
     // A guarded arm (`... when cond`) may not be selected even when its pattern matches, so it
     // never contributes to coverage: a guarded `else` is not a catch-all and a guarded `is X`
@@ -40,7 +39,7 @@ pub fn check_exhaustiveness(
     if has_plain_else {
         return Vec::new();
     }
-    let mut diags = check_unguarded(scrutinee_ty, &unguarded, &all, span, ambiguous_names);
+    let mut diags = check_unguarded(scrutinee_ty, &unguarded, &all, span);
 
     // Rule: if the only catch-all is a guarded `else`, the match must be provably covered by its
     // guard-free arms (a closed type, fully covered); otherwise it is an error.
@@ -73,14 +72,13 @@ fn check_unguarded(
     arms: &[&TypedMatchArm],
     all: &[&TypedMatchArm],
     span: Span,
-    ambiguous_names: &std::collections::HashSet<String>,
 ) -> Vec<Diagnostic> {
     match scrutinee_ty {
-        Type::Union(variants) => check_union_exhaustiveness(scrutinee_ty, variants, arms, span, ambiguous_names),
+        Type::Union(variants) => check_union_exhaustiveness(scrutinee_ty, variants, arms, span),
         Type::Bool => check_bool_exhaustiveness(arms, span),
         // A single `IntLit(n)` type matched without `else` is trivially exhaustive when the sole
         // literal arm covers it — treat it as a one-variant union.
-        Type::IntLit(_) => check_union_exhaustiveness(scrutinee_ty, &[scrutinee_ty.clone()], arms, span, ambiguous_names),
+        Type::IntLit(_) => check_union_exhaustiveness(scrutinee_ty, &[scrutinee_ty.clone()], arms, span),
         _ => {
             // For non-union types, only warn if there are pattern arms that could miss.
             // We cannot prove completeness without an else arm or full type coverage.
@@ -156,7 +154,6 @@ fn check_union_exhaustiveness(
     variants: &[Type],
     arms: &[&TypedMatchArm],
     span: Span,
-    ambiguous_names: &std::collections::HashSet<String>,
 ) -> Vec<Diagnostic> {
     // For a closed int-literal union — a union whose every member is an `IntLit` — match arms use
     // `Is(Literal(IntLit(n, IntLit(n), _)))` rather than `Is(TypeCheck(IntLit(n), _))`. Detect this
@@ -260,7 +257,7 @@ fn check_union_exhaustiveness(
         {
             return false;
         }
-        !covered.iter().any(|c| types_overlap(c, v, ambiguous_names))
+        !covered.iter().any(|c| types_overlap(c, v))
     }).collect();
 
     if missing.is_empty() {
@@ -277,19 +274,7 @@ fn check_union_exhaustiveness(
         "non-exhaustive match: the following types are not covered: {}. Add an `is {}` arm or an `else` arm.",
         witness, missing[0]
     );
-    let mut help = format!("Add `is {} => ...` or a catch-all `else => ...` arm.", missing[0]);
-    // #211/#268: a missing member whose name is shared with an imported type is not provably
-    // covered by a same-named arm, because type names carry no module identity.
-    let collides = |t: &Type| match t {
-        Type::Named(n) => ambiguous_names.contains(n),
-        Type::Object { name: Some(n), .. } => ambiguous_names.contains(n),
-        _ => false,
-    };
-    if let Some(m) = missing.iter().find(|m| collides(m)) {
-        help = format!(
-            "`{m}` is also the name of a type reachable through an import, and type names carry no module identity, so an arm named `{m}` cannot be proven to cover this one. Rename the local type `{m}` so the names differ, or add an `else =>` arm."
-        );
-    }
+    let help = format!("Add `is {} => ...` or a catch-all `else => ...` arm.", missing[0]);
     // Spec §12.6: structural (`has`) coverage only warns. But a missing member that no `has` arm
     // could possibly match (a primitive, or a discriminated variant no arm names) is a hard error,
     // since the match would certainly fall through at runtime.
@@ -526,25 +511,9 @@ fn is_error_variant(v: &Type) -> bool {
 
 /// Returns true if two types overlap (for coverage purposes).
 /// For Lin's flat union check, we just use structural equality.
-fn types_overlap(a: &Type, b: &Type, ambiguous_names: &std::collections::HashSet<String>) -> bool {
-    // #211: a type name is a bare string with no module scope. When this module's own recursive
-    // `type n` shares its name with a type reachable through an import, a `Named(n)` cycle point
-    // (even one already resolved to this module's record) may really belong to the imported type,
-    // so neither the name nor structural equality proves the two sides are the same type. Stay
-    // conservative: no overlap, so the match needs an explicit arm or `else`. Non-recursive
-    // records have no `Named` cycle point and are compared structurally as before.
-    if !ambiguous_names.is_empty() {
-        let tainted = |t: &Type| match t {
-            Type::Named(n) => ambiguous_names.contains(n),
-            Type::Object { name: Some(n), fields, .. } => {
-                ambiguous_names.contains(n) && fields.values().any(|f| mentions_named(f, n))
-            }
-            _ => false,
-        };
-        if tainted(a) || tainted(b) {
-            return false;
-        }
-    }
+fn types_overlap(a: &Type, b: &Type) -> bool {
+    // Declarations carry module-qualified ids (`Named("Node@<tag>")`, `Object { name: Some("Node@<tag>") }`),
+    // so two same-named types from different modules never compare equal here (#211, #268).
     // Exact match always overlaps.
     if a == b {
         return true;
@@ -553,10 +522,9 @@ fn types_overlap(a: &Type, b: &Type, ambiguous_names: &std::collections::HashSet
     // resolved record it names (`Object { name: Some("Node"), .. }`, what an `is Node` arm
     // carries) are the same type — their bodies differ only in expansion depth (#180).
     match (a, b) {
-        // Names are bare display strings with no module scope, so a name match alone could equate
-        // an imported recursive `Node` with a local, unrelated `Node`. Require the record to
-        // actually self-reference `n` (a recursive alias), which a same-named plain record
-        // cannot satisfy.
+        // Both sides carry the declaration's module-qualified id, so equal ids mean the same
+        // declaration. Still require the record to actually self-reference `n` (a recursive alias):
+        // a non-recursive record has no `Named` cycle point to compare with.
         (Type::Named(n), Type::Object { name: Some(m), fields, .. })
         | (Type::Object { name: Some(m), fields, .. }, Type::Named(n)) => {
             return n == m && fields.values().any(|f| mentions_named(f, n));

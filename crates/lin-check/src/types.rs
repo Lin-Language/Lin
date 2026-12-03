@@ -1049,6 +1049,48 @@ impl Type {
         }
     }
 
+    /// The module-qualified identity of a `type` declaration (`Name@<module-tag>`): what a
+    /// `Type::Named` cycle reference carries so two same-named types from different modules can
+    /// never be confused. An empty `tag` (tag-less checkers: unit tests, the LSP) yields the bare name.
+    pub fn decl_id(name: &str, tag: &str) -> String {
+        if tag.is_empty() { name.to_string() } else { format!("{name}@{tag}") }
+    }
+
+    /// The identity tag of a module, from its RESOLVED identity (stage 3): `rel_path` is the
+    /// module's path relative to the project root (`std/io` for the embedded stdlib), `/`-separated.
+    /// A function of where the module is, not of its text, so comment edits do not move declaration
+    /// ids, two modules with identical source at different paths never collide, and the result is
+    /// the same on every machine and in every build of the same tree.
+    pub fn module_tag_for(rel_path: &str) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(rel_path.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// `identity` (a canonical absolute path, or a stdlib `std/...` path) relative to `root`, using
+    /// `..` segments when it is outside; `/`-separated so it is platform independent.
+    pub fn rel_module_path(identity: &str, root: &std::path::Path) -> String {
+        if identity.starts_with("std/") || !std::path::Path::new(identity).is_absolute() {
+            return identity.to_string();
+        }
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let target: Vec<_> = std::path::Path::new(identity).components().collect();
+        let base: Vec<_> = root.components().collect();
+        let common = target.iter().zip(base.iter()).take_while(|(a, b)| a == b).count();
+        let mut parts: Vec<String> = Vec::new();
+        for _ in common..base.len() {
+            parts.push("..".to_string());
+        }
+        for c in &target[common..] {
+            parts.push(c.as_os_str().to_string_lossy().to_string());
+        }
+        parts.join("/")
+    }
+
+    /// The source-level name of a declaration id (`Node@1a2b` -> `Node`), for diagnostics.
+    pub fn decl_display_name(id: &str) -> &str {
+        id.split_once('@').map_or(id, |(n, _)| n)
+    }
+
     /// True iff a `Named(name) | Null` slot names a UNION (a sum or other multi-variant union), not a
     /// raw sealed-record pointer (#224). `Named(n)` only ever arises as the cycle-breaking reference
     /// INSIDE alias `n`'s own expansion, so the check is structural, never a bare-name lookup: some
@@ -1058,6 +1100,7 @@ impl Type {
     /// reading stands). A non-recursive same-named record (`std/datetime`'s `Duration`) can never
     /// produce `Named("Duration")`, so it neither matches nor conflicts.
     pub fn is_sum_alias_name(name: &str) -> bool {
+        // (`name` is a declaration id; see `decl_id`.)
         let union_hit = UNION_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))
             || SUM_ALIASES.with(|m| {
                 m.borrow().get(name).is_some_and(|v| v.iter().any(|(_, u)| Type::mentions_named(u, name)))
@@ -1327,7 +1370,7 @@ impl fmt::Display for Type {
             }
             Type::Object { fields, name, .. } => {
                 if let Some(n) = name {
-                    return write!(f, "{}", n);
+                    return write!(f, "{}", Type::decl_display_name(n));
                 }
                 if fields.is_empty() {
                     // An empty object type (e.g. the `{}` arm of an index-map param union
@@ -1370,7 +1413,7 @@ impl fmt::Display for Type {
             }
             Type::Map { key, value, name, .. } => {
                 if let Some(n) = name {
-                    return write!(f, "{}", n);
+                    return write!(f, "{}", Type::decl_display_name(n));
                 }
                 write!(f, "{{ {}: {} }}", key, value)
             }
@@ -1386,7 +1429,7 @@ impl fmt::Display for Type {
             Type::TypeVar(id) if *id == u32::MAX => write!(f, "AnyVal"),
             Type::TypeVar(id) => write!(f, "?T{}", id),
             Type::Never => write!(f, "Never"),
-            Type::Named(name) => write!(f, "{}", name),
+            Type::Named(name) => write!(f, "{}", Type::decl_display_name(name)),
         }
     }
 }
@@ -1405,5 +1448,37 @@ mod map_key_tests {
         assert!(!Type::Int32.is_unsigned_map_key());
         assert!(!Type::IntLit(3).is_unsigned_map_key());
         assert!(!Type::Union(vec![]).is_unsigned_map_key());
+    }
+}
+
+#[cfg(test)]
+mod module_tag_tests {
+    use super::Type;
+    use std::path::Path;
+
+    #[test]
+    fn module_tag_depends_on_resolved_path_not_text() {
+        // Identical paths -> identical tag, whatever the source text is (the tag never sees it).
+        assert_eq!(Type::module_tag_for("a/types.lin"), Type::module_tag_for("a/types.lin"));
+        // Identical text at two different paths -> different tags.
+        assert_ne!(Type::module_tag_for("a/types.lin"), Type::module_tag_for("b/types.lin"));
+        assert_eq!(Type::module_tag_for("std/io").len(), 12);
+    }
+
+    #[test]
+    fn rel_module_path_is_root_relative_and_machine_independent() {
+        let root = Path::new("/home/alice/proj");
+        let other = Path::new("/srv/ci/work/proj");
+        assert_eq!(Type::rel_module_path("/home/alice/proj/a/types.lin", root), "a/types.lin");
+        // Same tree under a different checkout location: same relative path, same tag.
+        assert_eq!(Type::rel_module_path("/srv/ci/work/proj/a/types.lin", other), "a/types.lin");
+        assert_eq!(
+            Type::module_tag_for(&Type::rel_module_path("/home/alice/proj/a/types.lin", root)),
+            Type::module_tag_for(&Type::rel_module_path("/srv/ci/work/proj/a/types.lin", other)),
+        );
+        // Outside the root: `..` segments, still relative.
+        assert_eq!(Type::rel_module_path("/home/alice/shared/x.lin", root), "../shared/x.lin");
+        // The embedded stdlib is already canonical.
+        assert_eq!(Type::rel_module_path("std/io", root), "std/io");
     }
 }

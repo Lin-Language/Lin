@@ -1481,6 +1481,13 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     }
 
     let mut checker = Checker::new();
+    // Same identity model as lin-compile: the analysed buffer gets its own tag (it has no path
+    // here, and every real module's tag is a hash of a `.lin` path, so this cannot collide) and
+    // every import's tag/declarations are registered, so same-named types from different modules
+    // are distinguished exactly as `lin check` distinguishes them (#211, #268).
+    checker.module_tag = Type::module_tag_for("<buffer>");
+    checker.import_module_tags = imported.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
+    checker.seed_foreign_decls(imported.values().flat_map(|m| m.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.import_type_decls = import_type_decls;
@@ -1685,7 +1692,7 @@ fn source_hash(src: &str) -> u64 {
 /// own stale entry; a module's typed result also depends on its dependencies, which the hash does
 /// NOT cover, so `invalidate_user_module_cache` drops every non-stdlib entry whenever any document
 /// changes. Stdlib entries are built from `&'static` sources and never need invalidating.
-static MODULE_CACHE: std::sync::LazyLock<RwLock<HashMap<(String, u64), Arc<TypedModule>>>> =
+static MODULE_CACHE: std::sync::LazyLock<RwLock<HashMap<(String, u64, String), Arc<TypedModule>>>> =
     std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Drop the cached analyses invalidated by an edit to `changed_id` (a canonical module id).
@@ -1731,7 +1738,7 @@ fn invalidate_dependents_of(changed_id: &str) {
     MODULE_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|(identity, _), _| !affected.contains(identity));
+        .retain(|(identity, _, _), _| !affected.contains(identity));
     EXPORT_TYPE_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -1783,6 +1790,18 @@ fn pre_resolve_imports(
     ast_module: &lin_parse::ast::Module,
     base_dir: &Path,
     cache: &mut HashMap<String, Arc<TypedModule>>,
+    visiting: &mut HashSet<String>,
+) {
+    // The project root module identity tags are relative to: the directory the analysis starts
+    // from, exactly as lin-compile uses the entry module's directory.
+    pre_resolve_imports_in(ast_module, base_dir, base_dir, cache, visiting)
+}
+
+fn pre_resolve_imports_in(
+    ast_module: &lin_parse::ast::Module,
+    base_dir: &Path,
+    root: &Path,
+    cache: &mut HashMap<String, Arc<TypedModule>>,
     // Identities of modules currently being resolved or already resolved. Guards
     // against infinite recursion on cyclic import graphs (a now-supported language
     // feature; cf. lin-compile's Tarjan SCC handling). Unlike the compiler, the LSP
@@ -1816,7 +1835,11 @@ fn pre_resolve_imports(
             // Cache hit: reuse the already-checked module and skip its subtree entirely. Its own
             // imports don't need resolving — the only reason to descend was to seed the checker
             // for THIS module, and it is already checked.
-            let key = (identity, source_hash(&src));
+            // Declaration identity (stage 3): same tag model as lin-compile (`Type::module_tag_for` of
+            // the module's path relative to the project root), so editor diagnostics agree with
+            // `lin check` about same-named types from different modules.
+            let tag = Type::module_tag_for(&Type::rel_module_path(&identity, root));
+            let key = (identity, source_hash(&src), tag.clone());
             if let Some(hit) = MODULE_CACHE
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1834,7 +1857,7 @@ fn pre_resolve_imports(
                 parser.parse_module()
             };
 
-            pre_resolve_imports(&ast_mod, &child_base, cache, visiting);
+            pre_resolve_imports_in(&ast_mod, &child_base, root, cache, visiting);
 
             let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
             let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> =
@@ -1851,6 +1874,9 @@ fn pre_resolve_imports(
             }
 
             let mut checker = Checker::new();
+            checker.module_tag = tag;
+            checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
+            checker.seed_foreign_decls(cache.values().flat_map(|m| m.decls.iter()));
             checker.import_types = import_type_map;
             checker.import_type_decls = import_type_decls;
             // Trusted stdlib modules legitimately reference `lin_*` intrinsics (ADR-060); allow
@@ -9108,6 +9134,65 @@ export val thingCount = 7
         let files = collect_lin_files(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(files, vec![dir.join("src/main.lin")]);
+    }
+
+    /// #295 review (3): the LSP uses the same declaration-identity model as `lin check`, so an
+    /// aliased import of a recursive sum next to a same-named local recursive type (#268) is
+    /// analysed exactly (`is LNode` + `is Node` is exhaustive), and covering only one of the two
+    /// is still reported. Without a module tag the editor would disagree with the compiler.
+    #[test]
+    fn analyse_distinguishes_same_named_types_from_different_modules() {
+        let dir = std::env::temp_dir().join(format!("lin_lsp_declid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lib.lin"),
+            "export type Node = { \"kind\": \"leaf\", \"v\": Int32 } | { \"kind\": \"pair\", \"l\": Node, \"r\": Node }\n",
+        )
+        .unwrap();
+        let both = "import { Node as LNode } from \"./lib\"\n\
+                    type Node = { \"name\": String, \"kids\": Node[] }\n\
+                    val d1 = (x: LNode | Node): String =>\n  match x\n    is LNode => \"ln\"\n    is Node => \"n\"\n";
+        let one = "import { Node as LNode } from \"./lib\"\n\
+                   type Node = { \"name\": String, \"kids\": Node[] }\n\
+                   val d1 = (x: LNode | Node): String =>\n  match x\n    is LNode => \"ln\"\n";
+        let a_both = analyse(both, Some(&dir));
+        let a_one = analyse(one, Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !a_both.diagnostics.iter().any(|d| d.message.contains("non-exhaustive")),
+            "{:?}",
+            a_both.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+        assert!(
+            a_one.diagnostics.iter().any(|d| d.message.contains("non-exhaustive")),
+            "{:?}",
+            a_one.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+        assert!(!a_one.diagnostics.iter().any(|d| d.message.contains('@')));
+    }
+
+    /// #211 in the editor: a LOCAL recursive `Node` does not cover a different IMPORTED recursive
+    /// `Node` (they merely share a name), and the LSP says so like `lin check` does.
+    #[test]
+    fn analyse_local_recursive_type_does_not_cover_same_named_import() {
+        let dir = std::env::temp_dir().join(format!("lin_lsp_declid211_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.lin"),
+            "type Node = { \"v\": Int32, \"next\": Node | Null }\nexport val first = (): Node => { \"v\": 1, \"next\": null }\n",
+        )
+        .unwrap();
+        let src = "import { print } from \"std/io\"\nimport { first } from \"./a\"\n\
+                   type Node = { \"s\": String, \"next\": Node | Null }\n\
+                   val nx = first()[\"next\"]\n\
+                   match nx\n  is Null => print(\"none\")\n  is Node => print(\"node\")\n";
+        let a = analyse(src, Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        let msgs: Vec<&String> = a.diagnostics.iter().map(|d| &d.message).collect();
+        assert!(msgs.iter().any(|m| m.contains("non-exhaustive match")), "{msgs:?}");
+        assert!(!msgs.iter().any(|m| m.contains('@')), "{msgs:?}");
     }
 
     /// Cyclic import graph (A imports B, B imports A) must terminate, not

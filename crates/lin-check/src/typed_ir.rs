@@ -43,6 +43,15 @@ pub struct TypedModule {
     /// copied here (a warm build must not see aliases a cold one would not). Side-channel metadata.
     #[serde(default)]
     pub sum_aliases: Vec<(String, Type)>,
+    /// This module's identity tag (hash of its source): the `@<tag>` of every declaration id it
+    /// made (`Type::decl_id`). Empty for tag-less checks (unit tests, the LSP).
+    #[serde(default)]
+    pub module_tag: String,
+    /// `(id, params, resolved body)` of EVERY `type` declaration this module made (exported or
+    /// not), so a cache hit can re-register them: a `Named(id)` reference may reach another module
+    /// through a re-export or an imported function's signature (stage 3).
+    #[serde(default)]
+    pub decls: Vec<(String, Vec<String>, Type)>,
 }
 
 /// One `replace <name> = <expr>` override (ADR-046). See `TypedModule::replacements`.

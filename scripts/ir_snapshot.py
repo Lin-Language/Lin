@@ -50,7 +50,23 @@ def is_user_function(name):
     return not (n.startswith("std_") or n.startswith("__cls_wrap") or n.startswith("lin_") or n.startswith("llvm."))
 
 
+# Declaration identity (stage 3) puts a module tag (`Tree@f65b9df113bf`) and type-content hashes
+# (`__sumdesc_9150f6..._`) into some symbol names. They are names, not code, and they change
+# whenever an unrelated type or source line changes, so strip them: the snapshot records WHICH
+# runtime calls each function makes, not what its helpers happen to be called.
+_TAG = re.compile(r"([A-Za-z0-9_])@[0-9a-f]{12}")
+_HASH = re.compile(r"_[0-9a-f]{14,16}(?![0-9a-z])")
+_QUOTED = re.compile(r'@"([A-Za-z0-9_.$]+)"')
+
+
+def normalise_names(text):
+    text = _TAG.sub(r"\1", text)
+    text = _HASH.sub("_H", text)
+    return _QUOTED.sub(r"@\1", text)
+
+
 def summarise(ll_text):
+    ll_text = normalise_names(ll_text)
     funcs = {}
     cur = None
     for line in ll_text.splitlines():

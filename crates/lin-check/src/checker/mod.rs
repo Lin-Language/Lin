@@ -138,14 +138,17 @@ pub struct Checker {
     replacements: Vec<crate::typed_ir::Replacement>,
     /// Sum aliases this module's own type decls registered (persisted as `TypedModule.sum_aliases`).
     own_sum_aliases: Vec<(String, Type)>,
-    /// Names of this module's own `type` decls that ALSO name a type reachable through an import
-    /// (#211). Type names carry no module scope, so exhaustiveness must not equate a `Named(n)` with
-    /// a same-named record for these (see `exhaustiveness::types_overlap`).
-    ambiguous_type_names: std::collections::HashSet<String>,
-    /// Local alias -> original exported name for `import { Orig as Alias }` type imports. The
-    /// imported body refers to itself as `Named(Orig)`, which must not be resolved through THIS
-    /// module's env when a local type is also called `Orig` (#268).
-    pub(crate) import_type_origins: std::collections::HashMap<String, String>,
+    /// This module's identity tag (hash of its source). Every `type` declaration it makes gets the
+    /// module-qualified id `Name@<tag>`, which is what `Type::Named` cycle references carry
+    /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
+    /// bare names, i.e. the pre-stage-3 behaviour.
+    pub module_tag: String,
+    /// Import path -> the tag of the module that path resolved to, so an imported type's id
+    /// (`Name@<tag>`) can be rebuilt on the importing side.
+    pub import_module_tags: std::collections::HashMap<String, String>,
+    /// `(id, params, resolved body)` of every `type` declaration THIS module made, persisted in
+    /// `TypedModule.decls` so a cache hit re-registers them (stage 3).
+    own_decls: Vec<(String, Vec<String>, Type)>,
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
@@ -250,8 +253,9 @@ impl Checker {
             object_map_reader_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
-            ambiguous_type_names: std::collections::HashSet::new(),
-            import_type_origins: std::collections::HashMap::new(),
+            module_tag: String::new(),
+            import_module_tags: std::collections::HashMap::new(),
+            own_decls: Vec::new(),
             stream_only_calls: Vec::new(),
             param_def_span_types: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -317,44 +321,6 @@ impl Checker {
         }
     }
 
-    /// #211: record which of this module's own `type` names collide with a type name reachable
-    /// through an import (an imported binding's type, or an imported `type` decl).
-    fn compute_ambiguous_type_names(&mut self, module: &Module) {
-        fn collect(t: &Type, out: &mut std::collections::HashSet<String>) {
-            match t {
-                Type::Named(n) => { out.insert(n.clone()); }
-                Type::Object { fields, name, .. } => {
-                    if let Some(n) = name { out.insert(n.clone()); }
-                    fields.values().for_each(|f| collect(f, out));
-                }
-                Type::Map { key, value, name } => {
-                    if let Some(n) = name { out.insert(n.clone()); }
-                    collect(key, out);
-                    collect(value, out);
-                }
-                Type::Union(ms) | Type::FixedArray(ms) => ms.iter().for_each(|m| collect(m, out)),
-                Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => collect(e, out),
-                Type::Function { params, ret, .. } => {
-                    params.iter().for_each(|p| collect(p, out));
-                    collect(ret, out);
-                }
-                _ => {}
-            }
-        }
-        let mut foreign = std::collections::HashSet::new();
-        for t in self.import_types.values() {
-            collect(t, &mut foreign);
-        }
-        for ((_, n), (_, body)) in &self.import_type_decls {
-            foreign.insert(n.clone());
-            collect(body, &mut foreign);
-        }
-        self.ambiguous_type_names = module.statements.iter().filter_map(|s| match s {
-            Stmt::TypeDecl { name, .. } if foreign.contains(name) => Some(name.clone()),
-            _ => None,
-        }).collect();
-    }
-
     /// Mint a fresh syntactic-lambda identity (Path-11 lambda sets). Ids start at 1; 0 is reserved
     /// for "unassigned" (cache-default / synthesized functions), which `ty()` maps to `Top`.
     pub(crate) fn next_lambda_id(&mut self) -> u32 {
@@ -370,7 +336,6 @@ impl Checker {
         // brought in by `import { Foo } from "m"` resolves in type annotations below. Must
         // run before forward_declare_* (whose signatures may annotate with imported types).
         self.register_imported_types(module);
-        self.compute_ambiguous_type_names(module);
 
         // Pre-scan: forward-declare all top-level type aliases as Named placeholders
         // so that recursive types (type Tree = { ..., children: Tree[] }) can be resolved.
@@ -475,6 +440,7 @@ impl Checker {
                         self.env.lookup_type(name).and_then(|decl| {
                             let mut visiting = std::collections::HashSet::new();
                             visiting.insert(name.clone());
+                            visiting.insert(self.env.canonical_type_key(name));
                             expand_named_body(&decl.body.clone(), &self.env, &mut visiting).ok()
                         })
                     } else {
@@ -495,6 +461,8 @@ impl Checker {
                 replacements: self.replacements.clone(),
                 spec_origins: std::collections::HashMap::new(),
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
+                module_tag: self.module_tag.clone(),
+                decls: self.collect_own_decls(module),
             };
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
             let subs = self.solved_type_vars.clone();
@@ -521,6 +489,32 @@ impl Checker {
         }
     }
 
+    /// Declarations made by other modules (`TypedModule.decls`), made reachable by id.
+    pub fn seed_foreign_decls<'a>(&mut self, decls: impl IntoIterator<Item = &'a (String, Vec<String>, Type)>) {
+        for (id, params, body) in decls {
+            self.env.define_foreign_decl(id, params, body);
+        }
+    }
+
+    /// `(id, params, resolved body)` of every `type` declaration of `module`, read from the final
+    /// env, so a cache hit can re-register them (`TypedModule.decls`). Empty for a tag-less checker.
+    fn collect_own_decls(&self, module: &Module) -> Vec<(String, Vec<String>, Type)> {
+        if self.module_tag.is_empty() {
+            return Vec::new();
+        }
+        module
+            .statements
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::TypeDecl { name, .. } => {
+                    let id = Type::decl_id(name, &self.module_tag);
+                    self.env.lookup_type(name).map(|d| (id, d.params.clone(), d.body.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Register every non-generic top-level sum alias of `module` in the sum-alias registry
     /// (`Type::register_sum_alias`) once all type decls are resolved, so the sum gate sees them
     /// before any value is checked or lowered — not only once an annotation names the alias.
@@ -528,19 +522,22 @@ impl Checker {
     fn register_module_sum_aliases(&mut self, module: &Module) {
         // ADR-101: sealed RECORD aliases first — a sum whose variant record refers to its own
         // alias (`B | Null`) is only eligible once `B` is known to be a record.
+        // Registry entries are keyed by the declaration's module-qualified id (stage 3).
         for stmt in &module.statements {
             if let Stmt::TypeDecl { name, params, .. } = stmt {
                 if !params.is_empty() {
                     continue;
                 }
+                let id = Type::decl_id(name, &self.module_tag);
                 if let Some(decl) = self.env.lookup_type(name) {
                     let mut visiting = std::collections::HashSet::new();
                     visiting.insert(name.clone());
+                    visiting.insert(id.clone());
                     if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
-                        if Type::register_record_alias(name, &expanded)
-                            && !self.own_sum_aliases.iter().any(|(n, _)| n == name)
+                        if Type::register_record_alias(&id, &expanded)
+                            && !self.own_sum_aliases.iter().any(|(n, _)| *n == id)
                         {
-                            self.own_sum_aliases.push((name.clone(), expanded));
+                            self.own_sum_aliases.push((id.clone(), expanded));
                         }
                     }
                 }
@@ -551,18 +548,20 @@ impl Checker {
                 if !params.is_empty() {
                     continue;
                 }
+                let id = Type::decl_id(name, &self.module_tag);
                 if let Some(decl) = self.env.lookup_type(name) {
                     let mut visiting = std::collections::HashSet::new();
                     visiting.insert(name.clone());
+                    visiting.insert(id.clone());
                     if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
-                        if Type::register_sum_alias(name, &expanded) {
-                            if !self.own_sum_aliases.iter().any(|(n, _)| n == name) {
-                                self.own_sum_aliases.push((name.clone(), expanded));
+                        if Type::register_sum_alias(&id, &expanded) {
+                            if !self.own_sum_aliases.iter().any(|(n, _)| *n == id) {
+                                self.own_sum_aliases.push((id.clone(), expanded));
                             }
-                        } else if Type::register_union_alias(name, &expanded) {
-                            // #224: a union that is NOT an eligible sum still makes `Named(name) | Null` a
+                        } else if Type::register_union_alias(&id, &expanded) {
+                            // #224: a union that is NOT an eligible sum still makes `Named(id) | Null` a
                             // union slot (not a sealed-record pointer); persist it for cached loads.
-                            let key = format!("{}{}", crate::types::UNION_ALIAS_PREFIX, name);
+                            let key = format!("{}{}", crate::types::UNION_ALIAS_PREFIX, id);
                             if !self.own_sum_aliases.iter().any(|(n, _)| *n == key) {
                                 self.own_sum_aliases.push((key, expanded));
                             }
@@ -595,7 +594,8 @@ impl Checker {
         for stmt in &module.statements {
             if let Stmt::TypeDecl { name, params, body, .. } = stmt {
                 if let Ok(resolved) = self.resolve_type_decl_body(params, body) {
-                    self.env.define_type(name.clone(), params.clone(), resolved);
+                    let id = Type::decl_id(name, &self.module_tag);
+                    self.env.define_type_with_id(name.clone(), id, params.clone(), resolved);
                 }
             }
         }
@@ -610,6 +610,7 @@ impl Checker {
                     self.env.lookup_type(name).and_then(|decl| {
                         let mut visiting = std::collections::HashSet::new();
                         visiting.insert(name.clone());
+                            visiting.insert(self.env.canonical_type_key(name));
                         expand_named_body(&decl.body.clone(), &self.env, &mut visiting).ok()
                     })
                 } else {
@@ -806,10 +807,15 @@ impl Checker {
                     let key = (path.clone(), binding.name.clone());
                     if let Some((params, body)) = self.import_type_decls.get(&key).cloned() {
                         let local_name = binding.alias.as_ref().unwrap_or(&binding.name);
-                        if local_name != &binding.name && params.is_empty() {
-                            self.import_type_origins.insert(local_name.clone(), binding.name.clone());
+                        // The declaring module's id for this type, so `Named` references inside the
+                        // imported body resolve to THAT declaration, never to a same-named local one.
+                        match self.import_module_tags.get(path) {
+                            Some(tag) if !tag.is_empty() => {
+                                let id = Type::decl_id(&binding.name, tag);
+                                self.env.define_type_with_id(local_name.clone(), id, params, body);
+                            }
+                            _ => self.env.define_type(local_name.clone(), params, body),
                         }
-                        self.env.define_type(local_name.clone(), params, body);
                     } else if !self.fully_resolved_import_paths.contains(path) {
                         // Cyclic-import Phase 1 (ADR-083): the peer module that exports this name is
                         // still mid-resolution, so its `type` decls are not seeded yet. If this name
@@ -867,10 +873,12 @@ impl Checker {
                 // will be resolved when check_stmt processes TypeDecl.
                 // Using Named(name) as the placeholder means self-references in the body
                 // will be detected by the cycle guard in resolve.rs and left as Named(name).
-                self.env.define_type(
+                let id = Type::decl_id(name, &self.module_tag);
+                self.env.define_type_with_id(
                     name.clone(),
+                    id.clone(),
                     params.clone(),
-                    Type::Named(name.clone()),
+                    Type::Named(id),
                 );
                 // Store the raw AST body so error messages can show the source-level shape
                 // of this type before check_stmt has had a chance to resolve it.
