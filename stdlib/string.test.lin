@@ -154,6 +154,28 @@ val s = suite("std/string", [
     ]
   ),
 
+  test("split on empty delimiter yields code points", () => [
+    expect("roygbv".split("")).toBe(["r", "o", "y", "g", "b", "v"])
+  ]),
+
+  test("split empty string on empty delimiter is empty", () => [
+    expect("".split("").length()).toBe(0)
+  ]),
+
+  test("split on empty delimiter keeps multi-byte code points whole", () =>
+    val parts = "héllo👍".split("")
+    [
+      expect(parts.length()).toBe(6),
+      expect(parts[1]).toBe("é"),
+      expect(parts[5]).toBe("👍"),
+      expect(parts.join("")).toBe("héllo👍")
+    ]
+  ),
+
+  test("split on non-empty delimiter keeps edge empties", () => [
+    expect(",a,,b,".split(",")).toBe(["", "a", "", "b", ""])
+  ]),
+
   test("split result iterates as strings (not null)", () =>
     // Regression: split elements were tagged TAG_NULL, so generic map/for read them as null.
     val wrapped = "a,b,c"

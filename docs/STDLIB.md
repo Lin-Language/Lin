@@ -787,9 +787,13 @@ val split: (s: String, delimiter: String) -> String[]
 
 Splits `s` at each occurrence of `delimiter` and returns the resulting parts as an array.
 
+An empty `delimiter` splits `s` into its individual Unicode code points (never a partial UTF-8 sequence), with no leading or trailing empty strings; `split("", "")` returns `[]`.
+
 ```txt
 split("a,b,c", ",")   // ["a", "b", "c"]
 split("hello", "x")   // ["hello"]
+split("abc", "")      // ["a", "b", "c"]
+split("hé👍", "")     // ["h", "é", "👍"]
 ```
 
 ---

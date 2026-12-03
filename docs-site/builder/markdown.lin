@@ -189,13 +189,10 @@ val isOrderedItem = (line: String): Boolean =>
   else
     val head = substring(line, 0, dot)
     var allDigits = true
-    var i = 0
     head
       .split("")
       .for(ch =>
-        if ch != "" && contains("0123456789", ch) == false then
-          allDigits = false
-        i = i + 1
+        if contains("0123456789", ch) == false then allDigits = false
       )
     allDigits
 
@@ -215,7 +212,7 @@ val isTableSeparator = (line: String): Boolean =>
     t
       .split("")
       .for(ch =>
-        if ch != "" && contains("-:| ", ch) == false then ok = false
+        if contains("-:| ", ch) == false then ok = false
       )
     contains(t, "-") && ok
 
