@@ -102,6 +102,9 @@ pub enum TokenKind {
     InterpolStart, // ${
     InterpolEnd,   // } closing interpolation
     InterpString(Vec<InterpPart>),
+    /// A string literal containing an invalid escape sequence (spec 2.5.1); carries the message.
+    /// The parser turns it into a diagnostic so the typo never silently alters the string (#197).
+    InvalidString(String),
 
     // Indentation
     Newline,

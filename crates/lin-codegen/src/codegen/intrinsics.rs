@@ -160,7 +160,7 @@ impl<'ctx> Codegen<'ctx> {
                     // the AST `lin_print` handler. Without this, a boxed TaggedVal* would be
                     // dereferenced as a LinString and print garbage.
                     let in_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                    let str_val = self.compile_to_string_value(arg, &in_ty);
+                    let str_val = self.to_string_repr_aware(arg, &in_ty, arg_reprs.first());
                     self.builder.call(self.rt.print, &[str_val.into()], "");
                     // `compile_to_string_value`/`ToString` now returns an OWNED (+1) string for
                     // EVERY input type (the Str arm retains; numeric/bool/json arms allocate fresh).
@@ -176,7 +176,7 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::ToString => {
                 let arg = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let in_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                self.compile_to_string_value(arg, &in_ty)
+                self.to_string_repr_aware(arg, &in_ty, arg_reprs.first())
             }
             Intrinsic::Length => {
                 let Some(&arg) = args.first() else {
@@ -1497,6 +1497,24 @@ impl<'ctx> Codegen<'ctx> {
     /// `value_to_string_simple` so that Str returns as-is, numerics use the right
     /// width, and tagged/Array/Object values use the correct runtime dispatch.
     /// `ty` MUST be the input value's type, not the (always-Str) result type.
+    /// `compile_to_string_value`, but a RAW nullable sealed record (repr `Packed(NullableRecord)`:
+    /// a struct pointer or null, ADR-095) is boxed (TAG_RECORD / TAG_NULL) first — the type alone
+    /// (`P | Null`) cannot tell it from an already-boxed `TaggedVal*`, so the repr decides (#172).
+    pub(crate) fn to_string_repr_aware(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, repr: Option<&lin_ir::repr::Repr>) -> BasicValueEnum<'ctx> {
+        let raw_nr = val.is_pointer_value()
+            && repr.map_or(false, |r| r.nullable_record_fields().is_some())
+            && (Self::nullable_sealed_record_type(ty).is_some() || Self::is_named_nullable_union(ty));
+        if raw_nr {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let boxed = self.box_nullable_record(val.into_pointer_value(), llvm_fn);
+            let s = self.builder.call(self.rt.tagged_to_string, &[boxed.into()], "nr_ttos")
+                .try_as_basic_value().unwrap_basic();
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return s;
+        }
+        self.compile_to_string_value(val, ty)
+    }
+
     pub(crate) fn compile_to_string_value(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> BasicValueEnum<'ctx> {
         self.value_to_string_simple(val, ty)
     }
@@ -1614,7 +1632,7 @@ impl<'a> DescEncoder<'a> {
         // A subtree containing a string-keyed map may need its decoded value rebuilt (numeric
         // conversion, TAG_RECORD materialisation): mark it with a KIND_CONV wrapper so the
         // runtime decoder walks it; subtrees without maps stay on the zero-copy validate path.
-        if self.contains_str_map(ty, &mut Vec::new()) {
+        if self.needs_decode_walk(ty, &mut Vec::new()) {
             self.put_u8(KIND_CONV);
             let slot = self.reserve_u32();
             let inner = self.buf.len() as u32;
@@ -1625,19 +1643,30 @@ impl<'a> DescEncoder<'a> {
         }
     }
 
-    /// Does `ty` contain a string-keyed `{ String: T }` map anywhere (cycle-guarded)?
-    fn contains_str_map(&self, ty: &Type, seen: &mut Vec<String>) -> bool {
+    /// Does decoding `ty` possibly rebuild the value (so it takes the `KIND_CONV` decode walk rather than
+    /// the zero-copy validate path)? True for a string-keyed `{ String: T }` map or any numeric leaf
+    /// (an integral JSON number into a float target, a float into an integer target, a tagged numeric
+    /// array into its flat form), cycle-guarded. Non-numeric subtrees stay zero-copy; at run time the
+    /// decoder still returns `Ok(None)` (keep the original) when no element actually needs converting.
+    fn needs_decode_walk(&self, ty: &Type, seen: &mut Vec<String>) -> bool {
         match ty {
+            // A numeric leaf may need its decoded representation converted (#174: an integral JSON
+            // `3` decoded into a `Float64` record field / array element / nullable must become a
+            // float, a float-tagged `3.0` into an integer target an integer): such subtrees take
+            // the decode (convert) walk, not the zero-copy validate path.
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntLit(_)
+            | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+            | Type::Float32 | Type::Float64 => true,
             Type::Map { key, .. } => !key.is_integer(),
-            Type::Array(i) => self.contains_str_map(i, seen),
-            Type::FixedArray(es) => es.iter().any(|e| self.contains_str_map(e, seen)),
-            Type::Union(vs) => vs.iter().any(|v| self.contains_str_map(v, seen)),
-            Type::Object { fields, .. } => fields.values().any(|f| self.contains_str_map(f, seen)),
+            Type::Array(i) => self.needs_decode_walk(i, seen),
+            Type::FixedArray(es) => es.iter().any(|e| self.needs_decode_walk(e, seen)),
+            Type::Union(vs) => vs.iter().any(|v| self.needs_decode_walk(v, seen)),
+            Type::Object { fields, .. } => fields.values().any(|f| self.needs_decode_walk(f, seen)),
             Type::Named(n) => {
                 if seen.contains(n) { return false; }
                 seen.push(n.clone());
                 match self.named.get(n) {
-                    Some(b) => self.contains_str_map(b, seen),
+                    Some(b) => self.needs_decode_walk(b, seen),
                     None => false,
                 }
             }

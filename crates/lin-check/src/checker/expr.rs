@@ -254,6 +254,12 @@ impl Checker {
             }
         }
 
+        // Suffixless numeric literal against an expected UNION (`Int64 | String`, `Float64 | Null`,
+        // `Float32 | Null`): the literal takes the union's numeric member type (spec §21).
+        if let Some(t) = super::helpers::union_numeric_literal(expr, expected) {
+            return Ok(t);
+        }
+
         // Float literal against an expected `Float32`. A suffixless float literal infers to
         // `Float64` by default (spec §21), but when the context type is precisely `Float32`
         // it adopts that width — mirroring the suffixless integer-literal rule above. A
@@ -1223,7 +1229,11 @@ impl Checker {
         // Any other concrete, non-record body (a recursive MAP alias `type Tree = { String: Tree }`,
         // an array alias, ...): spell it out too. Left as `Named | Null`, `is_named_nullable_union`
         // misclassifies it as a raw nullable sealed pointer and the read is boxed as a record.
-        if !matches!(body, Type::Named(_) | Type::Object { .. }) {
+        // A record body that is NOT sealable (a second non-sealable field such as `Int32 | Null`,
+        // #208): the value is a boxed TaggedVal, not a raw nullable sealed pointer, so spell the
+        // body out too instead of leaving `Named | Null` for `is_named_nullable_union` to misread.
+        let unsealable_record = matches!(body, Type::Object { .. }) && Type::sealed_fields(&body).is_none();
+        if unsealable_record || !matches!(body, Type::Named(_) | Type::Object { .. }) {
             return Type::Union(
                 members.iter().map(|m| if matches!(m, Type::Null) { Type::Null } else { body.clone() }).collect(),
             );
@@ -3057,11 +3067,14 @@ impl Checker {
         let mut typed_elements: Vec<TypedExpr> = Vec::new();
         let mut typed_spreads: Vec<(usize, TypedExpr)> = Vec::new();
         let mut elem_types: Vec<Type> = Vec::new();
+        // `elem_types` index of each plain (non-spread) element, by plain-element position.
+        let mut plain_slots: Vec<usize> = Vec::new();
 
         for elem in elements {
             match elem {
                 ArrayElement::Expr(e) => {
                     let te = self.infer_expr(e)?;
+                    plain_slots.push(elem_types.len());
                     elem_types.push(te.ty());
                     typed_elements.push(te);
                 }
@@ -3098,6 +3111,28 @@ impl Checker {
             }
         }
 
+        // `[[1], []]`: an empty-literal element infers as `Never[]`, which would union with the
+        // sibling's `Int32[]` into `Int32[] | Never[]` and leave a generic consumer (`flatten`)
+        // unable to infer its type parameter. Re-check each such element against the sibling's
+        // concrete array type so the literal is the uniform `Int32[][]` (#196).
+        let plain_exprs: Vec<&Expr> = elements
+            .iter()
+            .filter_map(|e| if let ArrayElement::Expr(x) = e { Some(x) } else { None })
+            .collect();
+        let sibling = typed_elements.iter().map(|t| t.ty()).find(|t| {
+            matches!(t, Type::Array(inner) if !matches!(**inner, Type::Never) && !inner.contains_type_var())
+        });
+        if let Some(sibling) = sibling {
+            for (i, te) in typed_elements.iter_mut().enumerate() {
+                let is_empty_lit = matches!(plain_exprs.get(i), Some(Expr::Array(es, _, _)) if es.is_empty());
+                if is_empty_lit && matches!(te.ty(), Type::Array(ref inner) if matches!(**inner, Type::Never)) {
+                    if let Ok(t) = self.check_expr(plain_exprs[i], &sibling) {
+                        elem_types[plain_slots[i]] = t.ty();
+                        *te = t;
+                    }
+                }
+            }
+        }
         let ty = if elem_types.is_empty() {
             Type::Array(Box::new(Type::Never))
         } else {

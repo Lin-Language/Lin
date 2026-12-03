@@ -868,6 +868,8 @@ impl<'ctx> Codegen<'ctx> {
     /// PackedStruct → Named-nullable coerce as a pass-through identity.
     pub(crate) fn is_named_nullable_union(ty: &Type) -> bool {
         let Type::Union(members) = ty else { return false };
+        // Same gate as `lin_ir::repr::is_named_nullable_union`: a sum type is never a raw sealed record.
+        if Type::sum_type_eligible(ty) { return false; }
         let mut has_named = false;
         for m in members {
             match m {

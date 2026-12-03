@@ -188,8 +188,9 @@ impl Parser {
                 } else {
                     let mut fields = Vec::new();
                     while !self.check(TokenKind::RBrace) && !self.is_at_end() {
-                        if let TokenKind::StringLit(_) = self.peek_kind() {
-                            let key = if let TokenKind::StringLit(s) = self.advance_kind() { s } else { String::new() };
+                        let bad_key = self.report_invalid_string();
+                        if bad_key || matches!(self.peek_kind(), TokenKind::StringLit(_)) {
+                            let key = if bad_key { String::new() } else if let TokenKind::StringLit(s) = self.advance_kind() { s } else { String::new() };
                             self.expect(TokenKind::Colon);
                             let ty = self.parse_type_expr();
                             fields.push((key, ty));
@@ -252,6 +253,11 @@ impl Parser {
                 } else {
                     TypeExpr::Named(name, span)
                 }
+            }
+            TokenKind::InvalidString(_) => {
+                let span = self.current_span();
+                self.report_invalid_string();
+                TypeExpr::StringLit(String::new(), span)
             }
             TokenKind::StringLit(_) => {
                 // A string-literal singleton type, e.g. `"success"`.

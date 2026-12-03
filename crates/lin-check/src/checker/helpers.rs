@@ -39,6 +39,46 @@ pub(crate) fn default_int_literal_type(v: i64) -> Type {
     }
 }
 
+/// A suffixless numeric literal checked against an expected UNION takes the union's numeric member
+/// type, so the runtime tag of the boxed value matches the static member (`val a: Int64 | String = 3`
+/// makes `a is Int64` true and an exhaustive `match` exhaustive; `Float32 | Null = 2.5` types the
+/// literal `Float32`). An `Int32` / `Float64` member keeps the default literal type (returns `None`);
+/// an int literal with no integer member but a float member becomes that float. `None` = no change.
+pub(crate) fn union_numeric_literal(expr: &lin_parse::ast::Expr, expected: &Type) -> Option<TypedExpr> {
+    use lin_parse::ast::Expr;
+    let Type::Union(members) = expected else { return None };
+    let has = |t: &Type| members.iter().any(|m| m == t);
+    match expr {
+        Expr::IntLit(v, None, span) if !has(&Type::Int32) => {
+            let fitting_int = members
+                .iter()
+                .filter(|m| m.is_integer() && check_int_literal_fits(*v, m, *span).is_ok())
+                .min_by_key(|m| (m.bit_width().unwrap_or(64), !m.is_signed()));
+            if let Some(t) = fitting_int {
+                return Some(TypedExpr::IntLit(*v, t.clone(), *span));
+            }
+            if members.iter().any(|m| m.is_integer()) {
+                return None;
+            }
+            let t = if has(&Type::Float64) {
+                Type::Float64
+            } else if has(&Type::Float32) {
+                Type::Float32
+            } else {
+                return None;
+            };
+            // A value below `i32::MIN` can only be the folded bit pattern of a decimal above `i64::MAX`
+            // (or `i64::MIN`'s magnitude): read it unsigned, never as a negative float.
+            let f = if *v < i32::MIN as i64 { (*v as u64) as f64 } else { *v as f64 };
+            Some(TypedExpr::FloatLit(f, t, *span))
+        }
+        Expr::FloatLit(v, None, span) if !has(&Type::Float64) && has(&Type::Float32) => {
+            Some(TypedExpr::FloatLit(*v, Type::Float32, *span))
+        }
+        _ => None,
+    }
+}
+
 /// Check that integer literal `v` fits `ty`'s range. `v` is the i64 bit pattern from the lexer
 /// (a decimal > i64::MAX is stored as a negative pattern; reinterpret as u64 for unsigned
 /// targets). Returns a range-error diagnostic at `span` when it doesn't fit.
@@ -80,7 +120,15 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         // unsolved, which is exactly the pre-existing behaviour for an un-unifiable pattern.
         (Type::TypeVar(id), t) => {
             if !occurs_in(*id, t, subs) {
-                subs.insert(*id, t.clone());
+                // A second binding for the same variable that WIDENS the first (`Int32` then
+                // `Int32 | Null`) keeps the wider type, so the checker agrees with the
+                // monomorphizer (`widen_binding` in lin-ir). Otherwise last-wins as before.
+                let next = match subs.get(id) {
+                    Some(prev) if union_contains(t, prev) => t.clone(),
+                    Some(prev) if union_contains(prev, t) => prev.clone(),
+                    _ => t.clone(),
+                };
+                subs.insert(*id, next);
             }
         }
         (Type::Array(pt), Type::Array(at)) => collect_type_subs(pt, at, subs),
@@ -163,6 +211,20 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
             }
         }
         (Type::Union(pts), actual) => {
+            // `T | Null` against an `X | Null` actual: the shared `Null` arm cancels, so the bare
+            // variable binds `X`, not the whole `X | Null` (#195).
+            let stripped: Option<Type> = match actual {
+                Type::Union(ats)
+                    if pts.iter().any(|p| matches!(p, Type::Null))
+                        && ats.iter().any(|a| matches!(a, Type::Null)) =>
+                {
+                    let rest: Vec<Type> =
+                        ats.iter().filter(|a| !matches!(a, Type::Null)).cloned().collect();
+                    if rest.is_empty() { None } else { Some(Type::flatten_union(rest)) }
+                }
+                _ => None,
+            };
+            let actual = stripped.as_ref().unwrap_or(actual);
             for pt in pts {
                 match (pt, actual) {
                     // A structured (non-bare-variable) pattern arm against a union actual
@@ -188,6 +250,13 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         }
         _ => {}
     }
+}
+
+/// True when `wide` is exactly `narrow | Null` (the only widening both binding passes agree on).
+pub(crate) fn union_contains(wide: &Type, narrow: &Type) -> bool {
+    matches!(wide, Type::Union(ms) if ms.len() == 2
+        && ms.iter().any(|m| matches!(m, Type::Null))
+        && ms.iter().any(|m| m == narrow))
 }
 
 /// True for a QUANTIFIED generic type parameter (`TypeVar` in the ≥9001 range, excluding the
