@@ -1231,6 +1231,50 @@ Release builds of master (`355853d8`) and this change, `benchmarks/ab.sh` (min o
 
 Before, the first two shapes made the whole sum a boxed union (ADR-095 rule 4), and every un-narrowed field read materialized the receiver's subtree into a map to look one key up, so a walk that reads children without matching was O(n · depth). Now a nullable record field (including a variant's own `B | Null`) is an 8-byte pointer slot read as a borrowed load, and an un-narrowed read is a tag test plus a constant-offset load. `micro_sum_nullable_record` still spends part of its time in `meta(d)`: an `if … then { … } else null` returned as `Meta | Null` builds a boxed map and projects it (the literal is not directed at `Meta`), independent of the sum.
 
+### 5.24 Perf re-audit of the 2026-12-02/03 correctness merges, `cd9182bd` .. `b0cc138f` (27 merges) — 2026-12-03
+
+Baseline is the §5.20 point `cd9182bd`; current is `origin/master` `b0cc138f`. Both are release builds (`cargo build --release -p lin-runtime -p lin`, own runtime archive per tree), every benchmark in `benchmarks/*.lin` and `benchmarks/compare/*/*.lin` built from the *current* sources with each compiler and timed by `benchmarks/ab.sh` (min of 5, `ulimit -v 8000000`, all builds before any timing). Candidates moving >5% were re-run interleaved (15 runs, min) and bisected over the first-parent merges.
+
+| Benchmark | base ms | cur ms | base RSS KB | cur RSS KB | Note |
+|---|---:|---:|---:|---:|---|
+| array_pipeline / closures | 4 / 4 | 3 / 3 | 29476 / 29392 | 29480 / 29648 | |
+| async_await | 363 | 377 | 9852 | 7716 | noise |
+| cse_field_reads | 65 | 30 | 8960 | 8936 | faster (the #171 CSE regression fix from §5.20 is not in the baseline) |
+| map_flat_scalar / map_index_signature | 264 / 32 | 260 / 35 | 8928 / 28464 | 8980 / 28368 | |
+| object_access / object_equality | 87 / 153 | 83 / 152 | 285464 / 6928 | 285472 / 6940 | |
+| parallel_speedup / thread_pool / shared_lock | 32 / 39 / 50 | 34 / 39 / 37 | | | noise |
+| record_array_scan | 43 | 47 | 64280 | 64300 | noise (41 vs 42 interleaved) |
+| recursion | 72 | 84 | 6896 | 6888 | code-layout artifact, see below |
+| string_build | 44 | 47 | 36212 | 36504 | noise (40 vs 40 interleaved) |
+| sum_nullable_child | 2551 | 169 | 2964068 | 400220 | -93% time, -86% RSS |
+| sum_nullable_param | 116 | 101 | 105164 | 105708 | |
+| worker_roundtrip | 178 | 134 | 9688 | 9584 | |
+| micro_array_push_index / micro_map_rmw / micro_float32_anyval / micro_string_interp | 257 / 377 / 779 / 293 | 251 / 377 / 779 / 295 | | | flat |
+| micro_closure_loop | 101 | 109 | 145168 | 8060 | RSS -94% (#185 leak fixed) |
+| micro_fromjson_map | 344 | 202 | 36488 | 36164 | -41% (#188) |
+| micro_match_nullable / micro_tailrec_walk | 1063 / 1786 | 126 / 227 | 7032 / 6928 | 6944 / 6848 | -88% / -87% (#186 / #200) |
+| micro_sum_nullable_record | 1068 | 221 | 788980 | 180720 | -79% / -77% |
+| micro_sum_unnarrowed_read / micro_sum_variant_self_alias | 33 / 1337 | 9 / 90 | 13072 / 6556 | 7480 / 6872 | -73% / -93% |
+| micro_sum_tree_build | 3 | 2 | 7284 | 6576 | |
+| compare/async_io, binarytrees, dijkstra | 208, 196, 206 | 209, 181, 199 | 9416, 30944, 82716 | 9428, 31364, 82888 | |
+| compare/knucleotide, nbody, parallel, pipeline | 116, 253, 243, 22 | 109, 244, 244, 24 | RSS identical | RSS identical | |
+| compare/records, revcomp | 203, 177 | 200, 181 | 6756, 166848 | 7012, 166540 | |
+| **compare/interp** | 82-83 | 88-91 | 6836 | 6608 | **+8-10%, see below, #260** |
+| compare/recursion | 474 | 520 | 6896 | 6920 | +10-13%, code-layout artifact, see below |
+
+Binary size grew 0.2% (9.03 MB to 9.05 MB, about 18 KB) on every program; the runtime dominates it. Memory is flat or sharply better everywhere; no benchmark got more memory-hungry.
+
+#### Regressions found
+
+1. **`compare/interp` +8-10%** (82-83 to 88-91 ms; callgrind 1509.7M to 1574.1M instructions, +4.3%). Bisected to PR #198 (`62491ad0`, 82 to 89 ms; `4727a51e` is 82). The generated LLVM IR of every user function is byte-identical before and after (diffed per function with `LIN_EMIT_IR=1`); only `lin-runtime` changed. #198 made `sealed::release_heap_fields` / `sumnode::release_heap_fields` push nested children on a `DropStack` drained by the caller's loop, so a deep tree drops in constant native stack. Per binary AST node that is a push, a pop and loop bookkeeping where the old code made direct recursive calls (`lin_sumnode_release` 39M to 84M Ir, sealed release 54M to ~116M). The change is a correctness fix (deep chains overflowed the stack) so it stays. I tried a 16-slot uninitialised inline stack plus an "rc > 1: decrement, do not push" shortcut: no change in time or instruction count, so the stack's `Vec` allocation is not the cost. Not fixed here; **issue #260** has the numbers and the suggested direction (recurse directly under a depth bound, iterate beyond it).
+2. **`compare/recursion` +10-13% and `benchmarks/recursion` +5-10%** are *not* a code regression: `fib`'s LLVM IR is identical and its disassembly is instruction-for-instruction identical in the two binaries (only the address differs: `fib` sits at `0x129f0` in the baseline binary and `0x13b20` in the current one). It is a function-placement / alignment effect from the runtime and stdlib symbols changing size.
+
+No other benchmark moved by more than the noise floor.
+
+#### Reading the numbers
+
+Reproduce with `benchmarks/ab.sh <lin-binary> <out.tsv>` once per compiler (`SRCS="$(ls benchmarks/compare/*/*.lin)"` for the cross-language programs). Note that two programs named `recursion` exist (`benchmarks/recursion.lin` and `benchmarks/compare/recursion/recursion.lin`), so do not build both into one output directory by basename. There is no `perf` access on the audit machine (`perf_event_paranoid=4`); `valgrind --tool=callgrind` gives per-function instruction counts on the unstripped runtime symbols.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the
