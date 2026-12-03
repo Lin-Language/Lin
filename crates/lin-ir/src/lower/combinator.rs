@@ -839,12 +839,6 @@ pub(crate) fn type_repr_differs(from: &Type, to: &Type) -> bool {
         if matches!(from, Type::Null | Type::Named(_)) || matches!(to, Type::Null | Type::Named(_)) {
             return false;
         }
-        // #163: a recursive sub-union whose `Named` children name a different alias cannot be
-        // projected into (its projector would recurse with the wrong layout). Keep the pre-ADR-099
-        // pointer pass-through for it rather than introduce a crash.
-        if crate::repr::sum_type_eligible(to) && !Type::sum_self_alias_consistent(to) {
-            return false;
-        }
         return !Type::same_sum_tags(from, to);
     }
     // A sealed scalar record flowing into (or out of) a `Named` type reference: same physical
@@ -876,6 +870,11 @@ pub(crate) fn type_repr_differs(from: &Type, to: &Type) -> bool {
         return false;
     }
     if crate::repr::sum_type_eligible(from) != crate::repr::sum_type_eligible(to) {
+        return true;
+    }
+    // Two sums with DIFFERENT node layouts (a sub-union `B | C` of `A | B | C`: variant tags are
+    // positional) — a `*SumNode` of one is not a `*SumNode` of the other: re-project (#163).
+    if crate::repr::sum_type_eligible(from) && !Type::same_sum_tags(from, to) {
         return true;
     }
     // Stage 3: NullableRecord boundary. A nullable sealed ptr (`T | Null`) and a sealed struct
@@ -4777,6 +4776,12 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // Must match codegen `is_flat_scalar` (which excludes Bool).
         let flat_scalar_array = matches!(result_type, Type::Array(e) if is_inline_scalar(e) && !matches!(**e, Type::Bool));
         if is_sealed_scalar_repr(result_type) || flat_scalar_array {
+            builder.register_owned(out, result_type.clone());
+            builder.emit(Instruction::Release { val: acc, ty: json });
+        } else if crate::repr::sum_type_eligible(result_type) {
+            // A sum result is projected out of the box as a fresh +1 `*SumNode` (a keep-packed box
+            // is unwrapped and retained, a materialized map projected); the phi-owned box is still
+            // live and must be dropped, or its node (and the whole tree) leaks per call.
             builder.register_owned(out, result_type.clone());
             builder.emit(Instruction::Release { val: acc, ty: json });
         } else if is_rc_type(result_type) && !is_sealed_scalar_array(result_type) {

@@ -206,7 +206,10 @@ fn check_union_exhaustiveness(
     // arm to the variant by its discriminant VALUE instead, which is depth-insensitive and the
     // sound identity for a tagged sum. Only used when every variant carries a DISTINCT StrLit at a
     // shared key (`union_discriminant_key`); otherwise we keep the conservative structural check.
-    let discriminant_key = union_discriminant_key(variants);
+    // A `Null` member (`Expr | Null`, ADR-099) carries no discriminant and is covered by `is Null`
+    // structurally, so it does not disqualify the key of the record members.
+    let non_null: Vec<Type> = variants.iter().filter(|v| !matches!(v, Type::Null)).cloned().collect();
+    let discriminant_key = union_discriminant_key(&non_null);
 
     // Literal / arity coverage collected across the arms (Boolean, tuples).
     let covers_true = arms.iter().any(|a| is_bool_lit_arm(a, true));

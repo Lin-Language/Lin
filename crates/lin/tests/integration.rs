@@ -26749,6 +26749,356 @@ print(route(null))
     assert_eq!(output, vec!["1", "102", "7", "0"]);
 }
 
+/// The recursive sum and its sub-union used by the #163 tests: `Op`'s `Ex` children are full `Ex`
+/// nodes, not `Op` nodes.
+const SUB_UNION_163_PRELUDE: &str = r#"type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Op = Neg | Add
+val ev = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+val evOp = (o: Op): Int32 => match o
+  is Neg => 0 - ev(o["x"])
+  is Add => ev(o["l"]) + ev(o["r"])
+"#;
+
+#[test]
+fn test_recursive_sub_union_param_issue_163() {
+    // #163: an `Ex` value narrowed to `Neg | Add` and passed to an `Op` param was handed over as the
+    // wrong representation ("non-exhaustive match" at runtime); through an `Op | Null` param the
+    // projector recursed with `Op`'s layout into `Ex` children. The `Op | Null` match with
+    // `is Null` + variant arms also type-checks now (the `Null` member no longer hides the
+    // discriminant from the exhaustiveness check).
+    let output = run_rc_strict(&format!(r#"import {{ print }} from "std/io"
+{SUB_UNION_163_PRELUDE}val opS = (o: Op): Int32 => match o
+  is Neg => 1000 + ev(o["x"])
+  is Add => 2000 + ev(o["l"])
+val opN = (o: Op | Null): Int32 => match o
+  is Null => 0
+  is Neg => 1000 + ev(o["x"])
+  is Add => 2000 + ev(o["l"])
+val route = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  else => opS(e)
+val routeN = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  else => opN(e)
+val t: Ex = {{ "k": "add", "l": {{ "k": "num", "v": 3 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }} }}
+val n: Ex = {{ "k": "neg", "x": t }}
+print(route(t))
+print(routeN(t))
+print(route(n))
+print(routeN(n))
+print(route({{ "k": "num", "v": 9 }}))
+print(opN(null))
+"#));
+    assert_eq!(output, vec!["2003", "2003", "1002", "1002", "9", "0"]);
+}
+
+#[test]
+fn test_recursive_sub_union_narrowed_merge_and_nested_match() {
+    // #163: a narrowed sub-union value flowing into a match / if MERGE (`else => e` into an
+    // `Op | Null` result) kept the raw `Ex` node under the sub-union's static type (no conversion
+    // at the merge). The same held for a NON-recursive sum: `B | C` of `A | B | C` read `B` as `C`
+    // (tags are positional). A nested match on the narrowed value and a call back into the full
+    // sum (`else => 1 + kids(e)`) reuse the `Ex` node directly.
+    let output = run_rc_strict(&format!(r#"import {{ print }} from "std/io"
+import {{ for }} from "std/iter"
+{SUB_UNION_163_PRELUDE}val toOp = (e: Ex): Op | Null => match e
+  is Num => null
+  else => e
+val showPick = (e: Ex): Int32 =>
+  val o: Op | Null = match e
+    is Num => null
+    else => e
+  match o
+    is Null => 0 - 1
+    else => evOp(o)
+val nest = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  else => match e
+    is Neg => 0 - nest(e["x"])
+    is Add => nest(e["l"]) + nest(e["r"])
+val size = (e: Ex): Int32 => match e
+  is Num => 1
+  else => 1 + kids(e)
+val kids = (e: Ex): Int32 => match e
+  is Num => 0
+  is Neg => size(e["x"])
+  is Add => size(e["l"]) + size(e["r"])
+val es: Ex[] = [{{ "k": "num", "v": 4 }}, {{ "k": "neg", "x": {{ "k": "num", "v": 5 }} }}, {{ "k": "add", "l": {{ "k": "num", "v": 6 }}, "r": {{ "k": "num", "v": 7 }} }}]
+es.for(e => print(match toOp(e)
+  is Null => "null"
+  is Neg => "neg"
+  is Add => "add"))
+es.for(e => print(showPick(e)))
+es.for(e => print("${{nest(e)}} ${{size(e)}}"))
+type A = {{ "k": "a", "v": Int32 }}
+type B = {{ "k": "b", "w": Int32 }}
+type C = {{ "k": "c", "s": String }}
+type S = A | B | C
+type BC = B | C
+val toBC = (e: S): BC | Null => match e
+  is A => null
+  else => e
+val xs: S[] = [{{ "k": "a", "v": 1 }}, {{ "k": "b", "w": 2 }}, {{ "k": "c", "s": "z" }}]
+xs.for(x => print(match toBC(x)
+  is Null => "null"
+  is B => "B"
+  is C => "C"))
+"#));
+    assert_eq!(
+        output,
+        vec!["null", "neg", "add", "-1", "-5", "13", "4 1", "-5 2", "13 3", "null", "B", "C"]
+    );
+}
+
+#[test]
+fn test_recursive_sub_union_in_arrays_and_maps() {
+    // #163: sub-union values stored into an `Op[]` / `{ String: Op }` and read back, printed,
+    // compared and walked through their `Ex` children.
+    let output = run_rc_strict(&format!(r#"import {{ print }} from "std/io"
+import {{ for, map }} from "std/iter"
+import {{ push }} from "std/array"
+{SUB_UNION_163_PRELUDE}val kids = (o: Op): Ex[] => match o
+  is Neg => [o["x"]]
+  is Add => [o["l"], o["r"]]
+val deep: Ex = {{ "k": "add", "l": {{ "k": "neg", "x": {{ "k": "add", "l": {{ "k": "num", "v": 5 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 2 }} }} }} }}, "r": {{ "k": "add", "l": {{ "k": "num", "v": 10 }}, "r": {{ "k": "num", "v": 20 }} }} }}
+val ops: Op[] = []
+val es: Ex[] = [deep, {{ "k": "num", "v": 1 }}, {{ "k": "neg", "x": {{ "k": "num", "v": 4 }} }}]
+es.for(e => match e
+  is Num => null
+  else => ops.push(e))
+print(ops.map(x => evOp(x)))
+print(ops[1])
+ops.for(x => kids(x).for(k => print(ev(k))))
+val m: {{ String: Op }} = {{ "a": {{ "k": "neg", "x": {{ "k": "num", "v": 7 }} }} }}
+m["b"] = {{ "k": "add", "l": deep, "r": deep }}
+es.for(e => match e
+  is Num => null
+  else => m["e"] = e)
+val ma = m["a"]
+print(match ma
+  is Null => 0
+  else => evOp(ma))
+val mb = m["b"]
+print(match mb
+  is Null => 0
+  else => evOp(mb))
+val me = m["e"]
+print(match me
+  is Null => 0
+  else => evOp(me))
+val lit: Op = {{ "k": "add", "l": {{ "k": "neg", "x": {{ "k": "num", "v": 3 }} }}, "r": {{ "k": "num", "v": 9 }} }}
+print(evOp(lit))
+print(lit)
+print(lit == {{ "k": "add", "l": {{ "k": "neg", "x": {{ "k": "num", "v": 3 }} }}, "r": {{ "k": "num", "v": 9 }} }})
+print(lit == ops[0])
+"#));
+    assert_eq!(
+        output,
+        vec![
+            "[27, -4]",
+            r#"{"k": "neg", "x": {"k": "num", "v": 4}}"#,
+            "-3",
+            "30",
+            "4",
+            "-7",
+            "54",
+            "-4",
+            "6",
+            r#"{"k": "add", "l": {"k": "neg", "x": {"k": "num", "v": 3}}, "r": {"k": "num", "v": 9}}"#,
+            "true",
+            "false",
+        ]
+    );
+}
+
+#[test]
+fn test_recursive_sub_union_from_json() {
+    // #163: `Op.fromJson` decodes into the sub-union with `Ex` children (a `num` at the top is
+    // not an `Op`).
+    let output = run_rc_strict(&format!(r#"import {{ print }} from "std/io"
+import {{ fromJson }} from "std/json"
+{SUB_UNION_163_PRELUDE}val raw: AnyVal = {{ "k": "add", "l": {{ "k": "neg", "x": {{ "k": "add", "l": {{ "k": "num", "v": 1 }}, "r": {{ "k": "num", "v": 2 }} }} }}, "r": {{ "k": "num", "v": 100 }} }}
+val j = Op.fromJson(raw)
+print(match j
+  is Error => 0 - 1
+  else => evOp(j))
+val rawNeg: AnyVal = {{ "k": "neg", "x": {{ "k": "neg", "x": {{ "k": "num", "v": 8 }} }} }}
+val jn = Op.fromJson(rawNeg)
+print(match jn
+  is Error => 0 - 1
+  else => evOp(jn))
+val rawBad: AnyVal = {{ "k": "num", "v": 1 }}
+print(match Op.fromJson(rawBad)
+  is Error => "err"
+  else => "ok")
+"#));
+    assert_eq!(output, vec!["97", "8", "err"]);
+}
+
+#[test]
+fn test_recursive_sub_union_deep_trees() {
+    // #163 at depth: a 4-level literal through `Op` / `Op | Null`, and a built tree of depth 12
+    // (4095 `add` nodes) whose every `add` subtree is routed through the sub-union.
+    let output = run_rc_strict_mem_capped(&format!(r#"import {{ print }} from "std/io"
+{SUB_UNION_163_PRELUDE}val opN = (o: Op | Null): Int32 => match o
+  is Null => 0
+  else => evOp(o)
+val walk = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  else => walkOp(e)
+val walkOp = (o: Op): Int32 => match o
+  is Neg => 0 - walk(o["x"])
+  is Add => walk(o["l"]) + walk(o["r"])
+val routeN = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  else => opN(e)
+val mkNeg = (x: Ex): Ex => {{ "k": "neg", "x": x }}
+val build = (d: Int32): Ex => if d == 0 then {{ "k": "num", "v": 1 }} else {{ "k": "add", "l": build(d - 1), "r": build(d - 1) }}
+val d4: Ex = {{ "k": "neg", "x": {{ "k": "add", "l": {{ "k": "neg", "x": {{ "k": "add", "l": {{ "k": "num", "v": 2 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 9 }} }} }} }}, "r": {{ "k": "num", "v": 4 }} }} }}
+print(walk(d4))
+print(routeN(d4))
+print(routeN(mkNeg(d4)))
+val big = build(12)
+print(walk(big))
+print(routeN(big))
+print(walk(mkNeg(big)))
+"#));
+    assert_eq!(output, vec!["-11", "-11", "11", "4096", "4096", "-4096"]);
+}
+
+#[test]
+fn test_recursive_sub_union_captured_by_closure() {
+    // #215 review: a narrowed `*SumNode` captured by a closure was stored in the env at the
+    // sub-union's type: a recursive sub-union (boxed) `CloneBox`ed the raw node, and a
+    // non-recursive `B | C` of `A | B | C` read `B` with the wrong tags. It is now captured at the
+    // stored sum type.
+    let output = run_rc_strict(&format!(r#"import {{ print }} from "std/io"
+import {{ for, map }} from "std/iter"
+{SUB_UNION_163_PRELUDE}val f = (e: Ex): Int32 => match e
+  is Num => 0
+  else => [1].map(_ => match e
+    is Neg => 1
+    is Add => 2)[0]
+val g = (e: Ex): Int32 => match e
+  is Num => 0
+  else => [10].map(m => m + evOp(e))[0]
+print(f({{ "k": "num", "v": 1 }}))
+print(f({{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }}))
+print(f({{ "k": "add", "l": {{ "k": "num", "v": 1 }}, "r": {{ "k": "num", "v": 2 }} }}))
+print(g({{ "k": "add", "l": {{ "k": "num", "v": 1 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 5 }} }} }}))
+type A = {{ "k": "a", "v": Int32 }}
+type B = {{ "k": "b", "w": Int32 }}
+type C = {{ "k": "c", "s": String }}
+type S = A | B | C
+val h = (x: S): String => match x
+  is A => "A"
+  else => [1].map(_ => match x
+    is B => "B"
+    is C => "C")[0]
+print(h({{ "k": "b", "w": 2 }}))
+print(h({{ "k": "c", "s": "z" }}))
+"#));
+    assert_eq!(output, vec!["0", "1", "2", "6", "B", "C"]);
+}
+
+#[test]
+fn test_recursive_sub_union_bound_then_forward_call_two_modules() {
+    // #215 review: a BOXED narrowed sub-union (`val o = e` in the `else` arm) passed to a forward /
+    // mutually recursive callee whose signature still names `Named("Ex")` is converted against the
+    // callee's DECLARED `Ex` param, never by the alias name alone: an imported module defines its
+    // own, differently laid out `Ex` (and a sum `Val`), so a by-name registry lookup was ambiguous
+    // or picked the foreign layout.
+    let dir = std::env::temp_dir().join(format!("lin_sub_union_two_mods_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("other.lin"), r#"type Lit = { "k": "lit", "n": Int64 }
+type Neg = { "k": "neg", "x": Ex }
+type Mul = { "k": "mul", "a": Ex, "b": Ex, "w": Int64 }
+type Ex = Lit | Mul | Neg
+type VA = { "t": "a", "n": Int32 }
+type VB = { "t": "b", "next": Val }
+type Val = VA | VB
+val evO = (e: Ex): Int64 => match e
+  is Lit => e["n"]
+  is Neg => 0 - evO(e["x"])
+  is Mul => evO(e["a"]) * evO(e["b"]) + e["w"]
+val depth = (v: Val): Int32 => match v
+  is VA => v["n"]
+  is VB => 1 + depth(v["next"])
+export val otherTotal = (d: Int32): Int64 =>
+  val e: Ex = { "k": "mul", "a": { "k": "lit", "n": 6 }, "b": { "k": "neg", "x": { "k": "lit", "n": 7 } }, "w": d }
+  val v: Val = { "t": "b", "next": { "t": "b", "next": { "t": "a", "n": d } } }
+  evO(e) + depth(v)
+"#).unwrap();
+    std::fs::write(dir.join("main.lin"), r#"import { print } from "std/io"
+import { otherTotal } from "other"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Leaf = { "t": "leaf", "s": String }
+type Wrap = { "t": "wrap", "inner": Val, "f": (Int32) => Int32 }
+type Pair = { "t": "pair", "a": Val, "b": Val }
+type Val = Leaf | Wrap | Pair
+val size = (e: Ex): Int32 => match e
+  is Num => 1
+  else =>
+    val o = e
+    1 + kids(o)
+val kids = (e: Ex): Int32 => match e
+  is Num => 0
+  is Neg => size(e["x"])
+  is Add => size(e["l"]) + size(e["r"])
+val name = (v: Val): String => match v
+  is Leaf => v["s"]
+  else =>
+    val w = v
+    "w(${inner(w)})"
+val inner = (v: Val): String => match v
+  is Wrap => name(v["inner"])
+  is Pair => "${name(v["a"])},${name(v["b"])}"
+  else => "?"
+val t: Ex = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+print(size(t))
+val v: Val = { "t": "wrap", "inner": { "t": "pair", "a": { "t": "leaf", "s": "x" }, "b": { "t": "leaf", "s": "y" } }, "f": (n: Int32): Int32 => n }
+print(name(v))
+print(otherTotal(5))
+"#).unwrap();
+    let bin = dir.join("mainbin");
+    let b = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("failed to invoke lin");
+    assert!(b.status.success(), "build failed: {}", String::from_utf8_lossy(&b.stderr));
+    let out = std::process::Command::new(&bin).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+    assert_eq!(lines, vec!["4", "w(w(x,y))", "-30"]);
+}
+
+#[test]
+fn test_generic_recursive_sum_alias_is_rejected() {
+    // #215 review: a GENERIC recursive sum alias is rejected by the resolver, so no generic
+    // recursive sum ever reaches the sum gate (it would not be registered as a sum alias, ADR-099
+    // item 8). If generic recursive aliases become legal, they must be registered per instantiation.
+    let err = run_expect_err(r#"import { print } from "std/io"
+type Leaf<T> = { "k": "leaf", "v": T }
+type Node<T> = { "k": "node", "l": Tree<T>, "r": Tree<T> }
+type Tree<T> = Leaf<T> | Node<T>
+val t: Tree<Int32> = { "k": "leaf", "v": 3 }
+print(t)
+"#);
+    assert!(err.contains("requires 1 type argument(s)"), "got: {err}");
+}
+
 #[test]
 fn test_nullable_sumnode_closure_capture_does_not_leak() {
     // #162 review: a captured `S | Null` (a raw nullable `*SumNode`) is retained on capture and must
@@ -26887,9 +27237,9 @@ print(f(wb))
 #[test]
 fn test_nullable_sumnode_recursive_sub_union_does_not_crash() {
     // #162 review / #163: a recursive sub-union (`Neg | Add` narrowed out of `Ex`) keeps `Named("Ex")`
-    // children, so projecting into it recursed until the stack overflowed. It is no longer projected
-    // into (and its `| Null` form is not a NullableSumNode). The first two values are still wrong
-    // (#163); only the crash is pinned here.
+    // children, so projecting into it recursed until the stack overflowed. The narrowed value is now
+    // a boxed union (ADR-099 item 8) and `Op | Null` is the declared alias's own layout, whose
+    // children are `Ex` nodes, so the values are right too.
     let output = run_rc_strict(r#"import { print } from "std/io"
 type Num = { "k": "num", "v": Int32 }
 type Neg = { "k": "neg", "x": Ex }
@@ -26915,8 +27265,7 @@ print(route(n))
 print(route(null))
 print(route({ "k": "num", "v": 5 }))
 "#);
-    assert_eq!(output.len(), 4);
-    assert_eq!(&output[2..], &["-1".to_string(), "5".to_string()]);
+    assert_eq!(output, vec!["2003", "1007", "-1", "5"]);
 }
 
 #[test]
@@ -35398,6 +35747,142 @@ range(0, 500000).for(i =>
 print(toString(t))
 "#);
     assert_eq!(output, vec!["2000000"]);
+}
+
+/// #206: building a recursive sum list through a self tail call (the literal flows into the
+/// unboxed-sum param directly) and through a `reduce` accumulator (the closure returns a
+/// keep-packed sum box) is O(n), not O(n^2), and keeps the right contents. 20000 nodes took
+/// ~30 s before; the structure is also checked element by element.
+#[test]
+fn test_sum_list_built_by_tail_call_and_reduce_is_linear() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Leaf = { "k": "leaf", "v": Int64 }
+type Cons = { "k": "cons", "v": Int64, "rest": List }
+type List = Leaf | Cons
+val build = (i: Int64, n: Int64, acc: List): List =>
+  if i >= n then
+    acc
+  else
+    build(i + 1, n, { "k": "cons", "v": i, "rest": acc })
+val sumL = (e: List, s: Int64): Int64 =>
+  match e
+    is Leaf => s + e["v"]
+    is Cons => sumL(e["rest"], s + e["v"])
+val head = (e: List): Int64 =>
+  match e
+    is Leaf => -1
+    is Cons => e["v"]
+val viaReduce = (n: Int64): List =>
+  range(0, n).reduce({ "k": "leaf", "v": 0 }, (acc: List, i: Int64): List => { "k": "cons", "v": i, "rest": acc })
+val a = build(0, 20000, { "k": "leaf", "v": 0 })
+val b = viaReduce(20000)
+print(toString(sumL(a, 0)))
+print(toString(sumL(b, 0)))
+print(toString(head(a)))
+print(toString(head(b)))
+"#);
+    assert_eq!(output, vec!["199990000", "199990000", "19999", "19999"]);
+}
+
+/// #188: `fromJson` into `{ String: T }` -- the fast value pass must leave the map unchanged when
+/// nothing needs converting, still convert integral numbers into float targets, and report a bad
+/// entry with its path.
+#[test]
+fn test_fromjson_string_map_values_fast_pass_semantics() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { fromJson } from "std/json"
+type Ints = { String: Int64 }
+type Floats = { String: Float64 }
+val ok: { String: AnyVal } = { "a": 1, "b": 2, "c": 3 }
+val bad: { String: AnyVal } = { "z": 1, "b": "x", "a": "y", "c": 4 }
+val mixed: { String: AnyVal } = { "p": 1, "q": 2.5 }
+print(toString(Ints.fromJson(ok)))
+print(toString(Ints.fromJson(bad)))
+print(toString(Floats.fromJson(mixed)))
+"#);
+    assert_eq!(output.len(), 3, "{output:?}");
+    assert_eq!(output[0], r#"{"a": 1, "b": 2, "c": 3}"#);
+    assert!(output[1].contains(".b"), "{}", output[1]);
+    assert_eq!(output[2], r#"{"p": 1.0, "q": 2.5}"#);
+}
+
+/// #217 review: a closure DECLARED `: AnyVal` that returns a sum must hand dynamic code a
+/// materialized map (not a keep-packed sum box): field reads, `keys` and JSON output all work.
+#[test]
+fn test_anyval_closure_returning_sum_is_dynamically_readable() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { keys } from "std/object"
+type Leaf = { "k": "leaf", "v": Int64 }
+type Cons = { "k": "cons", "v": Int64, "rest": List }
+type List = Leaf | Cons
+val mk = (n: Int64): List => { "k": "cons", "v": n, "rest": { "k": "leaf", "v": 0 } }
+val r = [1, 2].map((n: Int64): AnyVal => mk(n))
+print(toString(r[0]["v"]))
+print(toString(keys(r[0])))
+print(toString(r))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "1",
+            r#"["k", "v", "rest"]"#,
+            r#"[{"k": "cons", "v": 1, "rest": {"k": "leaf", "v": 0}}, {"k": "cons", "v": 2, "rest": {"k": "leaf", "v": 0}}]"#,
+        ]
+    );
+}
+
+/// #217 review: a sum-variant literal whose discriminant is not a string literal falls back to the
+/// generic path; its field expressions must be evaluated exactly once.
+#[test]
+fn test_sum_literal_fallback_evaluates_fields_once() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Leaf = { "k": "leaf", "v": Int64 }
+type Cons = { "k": "cons", "v": Int64, "rest": List }
+type List = Leaf | Cons
+var calls: Int64 = 0
+val tick = (): Int64 =>
+  calls = calls + 1
+  calls
+val k: "leaf" = "leaf"
+val f = (e: List): Int64 =>
+  match e
+    is Leaf => e["v"]
+    is Cons => e["v"]
+print(toString(f({ "k": k, "v": tick() })))
+print(toString(calls))
+"#);
+    assert_eq!(output, vec!["1", "1"]);
+}
+
+/// #217 review: `reduce` over a sum accumulator with a borrowed-param seed, for an empty iteration
+/// and an identity reducer, neither over- nor under-releases (checked under LIN_VERIFY_RC / ASan).
+#[test]
+fn test_reduce_sum_accumulator_empty_and_identity() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Leaf = { "k": "leaf", "v": Int64 }
+type Cons = { "k": "cons", "v": Int64, "rest": List }
+type List = Leaf | Cons
+val mk = (n: Int64): List => { "k": "cons", "v": n, "rest": { "k": "leaf", "v": 0 } }
+val f = (e: List): Int64 =>
+  match e
+    is Leaf => e["v"]
+    is Cons => e["v"]
+val seedFn = (seed: List): List => range(0, 0).reduce(seed, (acc: List, i: Int64): List => acc)
+val idFn = (seed: List): List => range(0, 3).reduce(seed, (acc: List, i: Int64): List => acc)
+val s = mk(7)
+print(toString(f(seedFn(s))))
+print(toString(f(idFn(s))))
+print(toString(f(s)))
+"#);
+    assert_eq!(output, vec!["7", "7", "7"]);
 }
 
 #[test]

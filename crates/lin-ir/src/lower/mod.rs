@@ -93,6 +93,7 @@ pub fn lower_module_with_imports(
         {
             let fid = ctx.alloc_func_id();
             global_fn_slots.insert(*slot, fid);
+            ctx.global_fn_params.insert(*slot, params.iter().map(|p| p.ty.clone()).collect());
             // WAVE D: tag a monomorphized `std/iter` `flatMap` specialization so the fusion engine's
             // `combinator_callee_name` can recognise its call. The spec's `name` is the original
             // export name (`flatMap`) or a mangled monomorph (`flatMap$Int32_…`); match the base.
@@ -258,7 +259,24 @@ pub fn lower_module_with_imports(
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
     };
+    // Lowering errors recorded by this module (and by imports lowered before it on this thread).
+    diagnostics.extend(take_lowering_errors());
     (lin_module, diagnostics)
+}
+
+thread_local! {
+    /// Errors found while lowering (a representation the lowerer cannot convert soundly). Drained
+    /// into the main module's diagnostics, which abort the build. Imports are lowered before the
+    /// main module, on the same thread.
+    static LOWERING_ERRORS: std::cell::RefCell<Vec<lin_common::Diagnostic>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn push_lowering_error(d: lin_common::Diagnostic) {
+    LOWERING_ERRORS.with(|e| e.borrow_mut().push(d));
+}
+
+fn take_lowering_errors() -> Vec<lin_common::Diagnostic> {
+    LOWERING_ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut()))
 }
 
 /// Stamp `LinFunction.coverage_origin` for cross-module monomorphized specializations. `spec_origins`
@@ -347,11 +365,12 @@ pub fn lower_import_module_with_imports(
     for stmt in &module.statements {
         if let TypedStmt::Val {
             slot,
-            value: TypedExpr::Function { name: Some(name), .. },
+            value: TypedExpr::Function { name: Some(name), params, .. },
             ty,
             ..
         } = stmt
         {
+            ctx.global_fn_params.insert(*slot, params.iter().map(|p| p.ty.clone()).collect());
             // ADR-046: a `replace`d export is NOT emitted here. Route its slot through
             // `import_fn_slots` to the canonical symbol so even THIS module's internal sibling
             // calls become `Named` calls to the symbol the main (test) module will define. The
@@ -676,6 +695,10 @@ pub(crate) struct LowerCtx {
     func_counter: u32,
     intrinsics: HashMap<usize, String>,
     global_fn_slots: HashMap<usize, FuncId>,
+    /// Top-level function slot → its DECLARED parameter types (the resolved types the callee's body
+    /// is lowered with). A call's `func.ty()` may still carry an unexpanded `Named` alias for a
+    /// forward / recursive reference; the declared type decides the callee's physical param (#163).
+    global_fn_params: HashMap<usize, Vec<Type>>,
     /// Import binding slots that resolve to a compiled function in the LLVM module.
     /// slot → (mangled LLVM symbol name e.g. `std_io_print`, declared param types).
     /// Imported modules are compiled through the IR pipeline (`compile_import_from_ir`), so
@@ -814,6 +837,7 @@ impl LowerCtx {
             func_counter: 0,
             intrinsics: HashMap::new(),
             global_fn_slots: HashMap::new(),
+            global_fn_params: HashMap::new(),
             global_var_slots: std::collections::HashSet::new(),
             import_fn_slots: HashMap::new(),
             import_val_slots: HashMap::new(),

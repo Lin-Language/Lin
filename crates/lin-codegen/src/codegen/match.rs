@@ -305,8 +305,6 @@ impl<'ctx> Codegen<'ctx> {
             if Type::same_sum_tags(from_ty, to_ty)
                 || Type::same_sum_tags(&sum_ty, to_ty)
                 || matches!(to_ty, Type::Named(_))
-                // #163: never project into a recursive sub-union (mirrors `type_repr_differs`).
-                || (Self::is_sum_type(to_ty) && !Type::sum_self_alias_consistent(to_ty))
             {
                 return val;
             }
@@ -480,6 +478,16 @@ impl<'ctx> Codegen<'ctx> {
             if let Some(target_fields) = Self::sealed_scalar_fields(to_ty) {
                 let tf = target_fields.clone();
                 return self.sumnode_project_to_sealed(val, &sum_ty, &tf);
+            }
+            // sum → a DIFFERENT sum layout (#163: an `Ex` node narrowed to a sub-union `Op = Neg |
+            // Add`, whose resolved variants hold `Ex`-typed child slots): the destination is a
+            // `*SumNode` of its own layout, so materialize, then project into it (a fresh +1 node).
+            if Self::is_sum_type(to_ty) && !Type::same_sum_tags(&sum_ty, to_ty) {
+                let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
+                let boxed = self.box_map_of(obj);
+                let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), to_ty, llvm_fn);
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                return node;
             }
             // sum → Json / union / generic / unsealed object: materialize to a boxed LinMap, then
             // box as TAG_MAP if the target is a union/Json wildcard.

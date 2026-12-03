@@ -1186,6 +1186,38 @@ other sources, e.g. `benchmarks/compare/*/*.lin`). Build the runtime archive in 
 (`cargo build --release -p lin-runtime -p lin`) or `lin build` links nothing. Timing programs that
 other agents may be building next to is noisy at the 10-30 ms scale; always repeat and take the min.
 
+### 5.21 Sub-unions of a sum narrowed out of a match (issue #163, ADR-099 item 8) — 2026-12-03
+
+In `match e  is Num => …  else => …` over a sum `Ex = Num | Neg | Add`, the `else` arm sees `e` as the sub-union `Neg | Add`, whose layout differs from `Ex`'s: a recursive sub-union is a boxed union, a non-recursive one a sum with its own positional tags. What each use of the narrowed `e` costs:
+
+| Use in the `else` arm | Cost |
+|---|---|
+| call a param of the full sum (`size(e)`, `e: Ex`), or of `Ex \| Null` | free: the same node is passed |
+| nested `match e` | free: the arms test the same node's tag |
+| capture in a closure | free: captured as the `Ex` node |
+| pass to a declared `Op` / `Op \| Null` param, store into `Op[]` / `{ String: Op }`, return as `Op \| Null`, bind (`val o = e`) | O(subtree): the node is converted (materialized, then projected for an `Op` slot) |
+| `==`, `toString`, interpolation | O(subtree): the same materialization any sum pays for these boxed consumers |
+
+A depth-18 tree walked with a nested `match e` in the `else` arm takes 0.14 s with the free path, against 18 s if every level converted. To keep a hot recursive walk on the free path, pass the narrowed value to a function taking the full sum, or match on it directly. A declared `Op` parameter costs a full conversion per call.
+
+### 5.22 Sum-list build O(n^2), `fromJson` map values (#206, #188; #186 status) — 2026-12-03
+
+Release builds, `benchmarks/ab.sh`-style min of runs, machine shared (load ~10), so small deltas are noise.
+
+| Case | Before | After |
+|---|---|---|
+| #206 tail-call build of a `List = Leaf \| Cons` (`"rest": acc`), 12000 nodes | 20.5 s | 2 ms |
+| #206 same, `reduce` accumulator, 3000 nodes | segfault (300 nodes already crashed) | 1 ms |
+| #206 `reduce` accumulator, 20000 nodes | 31.7 s (with the crash fixed, before the keep-packed return) | 3 ms |
+| #188 `Counts.fromJson` over 50k `{String: Int64}`, 600 rounds (user s, min of 8) | 0.57-0.61 | 0.29 |
+| #186 `micro_match_nullable` / `micro_tailrec_walk` | 153 / 242 ms | unchanged (see below) |
+
+**#206 cause.** (1) A call argument that is a sum-variant literal (`{ "k": "cons", ..., "rest": acc }`) flowing into an unboxed-sum param was built as a sealed variant record and then re-materialised into a boxed map (`lin_summat` of the whole `rest` subtree) and projected back to a `SumNode`: O(n) per call. `lower_call_arg` now builds the `SumNode` directly (`try_lower_sum_literal`), moving/retaining the child. (2) An anonymous closure (uniform boxed-return ABI) returning a sum materialised the whole tree into a map to box it. It now returns a keep-packed `TAG_SUMNODE` box (O(1), `lin_box_sumnode` over a retained node), and a literal body is built as a `SumNode` first; readers already tag-dispatch. (3) The `reduce` exit leaked the final accumulator box for sum results; it is now released.
+
+**#188 cause.** For numeric value types the map goes through `decode_map` (not `validate_map_values`): a `lin_map_get` hash lookup plus path push/truncate per entry. Both loops now first do a pass over the slot table (`map_try_for_each_value`) with no lookup and no path building; any error or value needing conversion falls back to the original insertion-order walk, so error text and conversion are unchanged.
+
+**#186.** Already fixed on master by #200 (nullable-record raw path): the hot loops of `micro_match_nullable` and `micro_tailrec_walk` contain no `lin_matches_schema` or `lin_box_record` (the only remaining box is in the unused closure wrapper). Remaining `lin_matches_schema` uses are for multi-variant `P | Q | Null`, where the schema test is needed to tell `P` from `Q`.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

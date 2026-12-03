@@ -1,0 +1,30 @@
+// Micro (#206): build a recursive sum tree incrementally, once through a self tail call that
+// threads the growing tree as an argument, once through a `reduce` accumulator. Must be O(n):
+// the accumulated node is moved into the new node, not re-materialised and projected per step.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+val build = (i: Int64, n: Int64, acc: Expr): Expr =>
+  if i >= n then
+    acc
+  else
+    build(i + 1, n, {
+      "k": "add",
+      "l": acc,
+      "r": { "k": "num", "v": i }
+    })
+val sumE = (e: Expr): Int64 =>
+  match e
+    is Num => e["v"]
+    is Add => sumE(e["l"]) + sumE(e["r"])
+val viaReduce = (n: Int64): Expr =>
+  range(0, n).reduce({ "k": "num", "v": 0 }, (acc: Expr, i: Int64): Expr => {
+    "k": "add",
+    "l": acc,
+    "r": { "k": "num", "v": i }
+  })
+print(toString(sumE(build(0, 3000, { "k": "num", "v": 0 }))))
+print(toString(sumE(viaReduce(3000))))
