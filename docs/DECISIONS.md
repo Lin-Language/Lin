@@ -3528,6 +3528,14 @@ fast path is possible later (it needs the awaiting reference to be provably the 
 - `AnyVal` / union boundaries are unchanged: `Int32[] -> AnyVal` stays allowed (the runtime's flat-array write faults from #152/#155 guard it), as is object width subtyping and non-numeric covariance.
 - `FixedArray` (tuple literal types) and read-only `Iterator<T>`/`Stream<T>` stay covariant.
 - Generic calls such as `push(bytes: UInt8[], x: Int32)` previously inferred `T = Int32` through the covariant array, silently truncating `x`. They now fail and the caller narrows explicitly (`toUInt8(x)`).
-- **Residual hazard, not closed here:** record fields are observably mutable, so `{ "x": UInt8 }` flowing into `{ "x": Int32 }` and then `r["x"] = 1000` has the same shape of problem. Making field widening invariant is a much larger change (record fields widen implicitly all over user code) and is left as follow-up work.
+- Record fields were the residual hazard here; closed by ADR-104.
 
 **Fallout.** `stdlib/encoding.lin` (base64/hex/percent decoders pushed Int32 values into `UInt8[]`) and `examples/raspberry-controller/tlv.lin` now narrow with `toUInt8`.
+
+## ADR-104: Record fields are invariant in their numeric type (#230)
+
+**Context.** ADR-102 left record fields covariant: `{ "x": UInt8 }` flowed into `{ "x": Int32 }`, and `w["x"] = 1000` through the wider alias left the narrow record holding an out-of-range value.
+
+**Decision.** In `is_compatible_env`'s Object/Object arm, a field whose value type is numerically widened to a distinct numeric target type is rejected (`field_numeric_widened`), looking through unions (`UInt8 | Null -> Int32 | Null`). Nested records, record fields of arrays/maps and union members are covered because the check recurses through the same arms. Width subtyping on extra fields, non-numeric covariance and checking fresh literals against an expected type are unchanged. The error explains that record fields are mutable and suggests an explicit conversion or a changed declaration.
+
+**Fallout.** Only `stdlib/datetime.test.lin`: two untyped literals were widened to `Date` implicitly (`Int32` -> `Int64` fields); they are now annotated `: Date`.

@@ -275,6 +275,9 @@ pub fn is_compatible_env(
                 match value_fields.get(key) {
                     // Record fields are not converted either (ADR-093).
                     Some(vt) if anyval_into_concrete(vt, target_ty, env) => false,
+                    // Record fields are INVARIANT in their numeric type (ADR-104): a `{ "x": UInt8 }`
+                    // aliased as `{ "x": Int32 }` would let the receiver write an out-of-range value.
+                    Some(vt) if field_numeric_widened(vt, target_ty) => false,
                     Some(vt) => is_compatible_env(vt, target_ty, env, lenient_json, depth),
                     None => is_compatible_env(&Type::Null, target_ty, env, lenient_json, depth),
                 }
@@ -406,6 +409,18 @@ fn mentions_anyval(t: &Type, env: Option<&TypeEnv>, any_typevar: bool, depth: us
 /// widening). Used to make Array/Map element types invariant (ADR-102).
 fn numeric_widened(from: &Type, to: &Type) -> bool {
     from.is_numeric() && to.is_numeric() && from != to
+}
+
+/// Record-field invariance (ADR-104): true when a field of type `from` would be numerically widened
+/// to `to`, looking through unions (`UInt8 | Null -> Int32 | Null`).
+fn field_numeric_widened(from: &Type, to: &Type) -> bool {
+    match (from, to) {
+        (Type::Union(vs), _) => vs.iter().any(|v| field_numeric_widened(v, to)),
+        (v, Type::Union(ts)) if v.is_numeric() => {
+            !ts.iter().any(|t| t == v) && ts.iter().any(|t| t.is_numeric())
+        }
+        _ => numeric_widened(from, to),
+    }
 }
 
 fn anyval_into_concrete(from: &Type, to: &Type, env: Option<&TypeEnv>) -> bool {
@@ -589,6 +604,10 @@ fn explain_walk(
         ) => {
             for (k, tf) in target_fields {
                 let value_field_ty = value_fields.get(k).cloned().unwrap_or(Type::Null);
+                if field_numeric_widened(&value_field_ty, tf) {
+                    out.push(format!("field \"{k}\" is `{value_field_ty}` but `{tf}` is expected: record fields are mutable (the receiver could write a `{tf}` value the `{value_field_ty}` field cannot hold), so numeric field types are invariant; convert explicitly (e.g. `toUInt8`/`toInt32`, building a new record) or change the declared type"));
+                    return;
+                }
                 if !is_compatible_env(&value_field_ty, tf, env, lenient_json, &mut 0) {
                     if !value_fields.contains_key(k) {
                         out.push(format!(

@@ -187,12 +187,12 @@ val s = suite("std/datetime", [
   ),
 
   test("epoch-day round-trips a leap day and a pre-1970 date", () =>
-    val leap = {
+    val leap: Date = {
       "year": 2024,
       "month": 2,
       "day": 29
     }
-    val old = {
+    val old: Date = {
       "year": 1900,
       "month": 3,
       "day": 1
