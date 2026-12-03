@@ -39,6 +39,11 @@ in milliseconds. Results land in `benchmarks/results/<LABEL>.txt`.
 runs under `ulimit -v 8000000`). Run it once per compiler and compare the TSVs; `SRCS="a.lin b.lin"` overrides
 the benchmark list (e.g. `benchmarks/compare/*/*.lin`). Build `-p lin-runtime -p lin` in each tree first.
 
+Two programs share a basename (`benchmarks/recursion.lin` and `benchmarks/compare/recursion/recursion.lin`), so
+build them into separate output paths when scripting by hand. A few-percent difference on a call-bound program
+(`recursion`) with identical IR and machine code is function-placement alignment, not a regression: diff the
+`LIN_EMIT_IR=1` output per function and, where perf is unavailable, use `valgrind --tool=callgrind` for instruction counts.
+
 ## Comparing before/after a change
 
 ```bash
