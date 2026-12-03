@@ -254,6 +254,12 @@ impl Checker {
             }
         }
 
+        // Suffixless numeric literal against an expected UNION (`Int64 | String`, `Float64 | Null`,
+        // `Float32 | Null`): the literal takes the union's numeric member type (spec §21).
+        if let Some(t) = super::helpers::union_numeric_literal(expr, expected) {
+            return Ok(t);
+        }
+
         // Float literal against an expected `Float32`. A suffixless float literal infers to
         // `Float64` by default (spec §21), but when the context type is precisely `Float32`
         // it adopts that width — mirroring the suffixless integer-literal rule above. A

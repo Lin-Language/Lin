@@ -3082,14 +3082,19 @@ pub unsafe extern "C" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: u8) -> 
         let b = lin_array_get_tagged(arr, i);
         let (vtag, payload) = if b.is_null() { (TAG_NULL, 0u64) } else { ((*b).tag, (*b).payload) };
         let (iv, fv, is_f): (i128, f64, bool) = match vtag {
+            TAG_INT8 => ((payload as i8) as i128, 0.0, false),
+            TAG_INT16 => ((payload as i16) as i128, 0.0, false),
             TAG_INT32 => ((payload as i32) as i128, 0.0, false),
             TAG_INT64 => ((payload as i64) as i128, 0.0, false),
+            TAG_UINT8 => ((payload as u8) as i128, 0.0, false),
+            TAG_UINT16 => ((payload as u16) as i128, 0.0, false),
+            TAG_UINT32 => ((payload as u32) as i128, 0.0, false),
             TAG_UINT64 => (payload as i128, 0.0, false),
             TAG_FLOAT32 => (0, f32::from_bits(payload as u32) as f64, true),
             TAG_FLOAT64 => (0, f64::from_bits(payload), true),
             _ => (0, 0.0, false),
         };
-        let is_num = matches!(vtag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64);
+        let is_num = matches!(vtag, TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 | TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64);
         if !b.is_null() {
             lin_tagged_release(b as *mut u8);
         }
