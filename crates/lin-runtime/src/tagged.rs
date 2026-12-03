@@ -29,7 +29,8 @@ use std::alloc::{Layout, alloc};
 //     Float32 scalar (payload = the f32 bits in the low 32 bits, exact — no rounding). Boxed
 //     Float64 scalars are TAG_FLOAT64 with an f64-bits payload. Display formats a TAG_FLOAT32 at
 //     f32 precision (`0.1`); every numeric consumer widens it exactly via `tagged_as_f64`.
-//   TAG_PROMISE / TAG_HANDLE — opaque, non-refcounted runtime handles; RC is a no-op.
+//   TAG_PROMISE — `*LinPromise`, ATOMIC refcount (ADR-102); the last release frees it and its result.
+//   TAG_HANDLE — opaque, non-refcounted runtime handle; RC is a no-op.
 //   TAG_SHARED — `*const SharedBox`, ATOMIC refcount via lin_shared_retain/release.
 //   TAG_STREAM — `*const StreamBox`, refcount inside the box; final drop runs auto-close.
 pub use lin_common::tags::{
@@ -692,6 +693,7 @@ pub unsafe extern "C" fn lin_tagged_release(p: *mut u8) {
         // so the generic `lin_rc_retain` works for the retain side too.
         TAG_RECORD => crate::sealed::lin_sealed_release_self(payload as *mut u8),
         TAG_SHARED => crate::shared::lin_shared_release_box(payload as *const u8),
+        TAG_PROMISE => crate::async_rt::lin_promise_release(payload as *const u8),
         TAG_STREAM => crate::stream::lin_stream_release_box(payload as *const u8),
         // Opaque arbitrary-precision/decimal handles (std/bignum, std/decimal): refcounted Rust
         // boxes whose final drop frees the wrapped num value. Mirror of the TAG_STREAM arm.
@@ -742,6 +744,9 @@ pub(crate) unsafe fn retain_tagged_payload(tv: &TaggedVal) {
         TAG_SHARED => {
             crate::shared::lin_shared_retain_box(payload as *const u8);
         }
+        TAG_PROMISE => {
+            crate::async_rt::lin_promise_retain(payload as *const u8);
+        }
         TAG_STREAM => {
             crate::stream::lin_stream_retain_box(payload as *const u8);
         }
@@ -778,6 +783,7 @@ pub unsafe fn release_tagged_payload_pub(tv: &TaggedVal) {
         TAG_RECORD => crate::sealed::lin_sealed_release_self(payload as *mut u8),
         TAG_FUNCTION => crate::memory::lin_closure_release(payload as *mut u8),
         TAG_SHARED => crate::shared::lin_shared_release_box(payload as *const u8),
+        TAG_PROMISE => crate::async_rt::lin_promise_release(payload as *const u8),
         TAG_STREAM => crate::stream::lin_stream_release_box(payload as *const u8),
         TAG_BIGNUM => crate::bignum::lin_bignum_release_box(payload as *const u8),
         TAG_DECIMAL => crate::decimal::lin_decimal_release_box(payload as *const u8),

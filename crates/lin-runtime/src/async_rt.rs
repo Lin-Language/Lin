@@ -9,6 +9,7 @@
 //! exited by the time `await` reads it — ownership transfer, no shared access).
 
 use crate::memory::lin_alloc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -28,12 +29,69 @@ enum PromiseState {
     Failed(String),
 }
 
+impl Drop for PromiseState {
+    /// The promise state OWNS its resolved value: it is freed when the last holder of the shared
+    /// state goes away — the last `LinPromise` reference or the worker thread, whichever outlives
+    /// the other (a never-awaited promise whose worker is still running frees the value the
+    /// moment the worker publishes it). The producing thread has finished with the graph by
+    /// then, so a plain (non-atomic) release is sound.
+    fn drop(&mut self) {
+        if let PromiseState::Resolved(p) = self {
+            if !p.0.is_null() {
+                unsafe { crate::tagged::lin_tagged_release(p.0) };
+            }
+        }
+    }
+}
+
 /// A Promise — a future value computed on another OS thread (spec §24.2). Backed by a
 /// mutex+condvar so `await` blocks until the worker publishes a result.
 #[repr(C)]
 pub struct LinPromise {
+    /// ATOMIC reference count (a promise can be captured by a thunk and awaited on another
+    /// thread). Starts at 1 (the creator's reference); freed when it reaches 0. ADR-102.
+    rc: AtomicU32,
     inner: Arc<(Mutex<PromiseState>, Condvar)>,
-    handle: Option<JoinHandle<()>>,
+    /// The worker's join handle; taken (and joined) by the first awaiter. Dropped (detached) if
+    /// the promise is released before anyone awaits it.
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Allocate a `LinPromise` with refcount 1.
+unsafe fn new_promise(inner: Arc<(Mutex<PromiseState>, Condvar)>, handle: Option<JoinHandle<()>>) -> *mut LinPromise {
+    let p = lin_alloc(std::mem::size_of::<LinPromise>()) as *mut LinPromise;
+    std::ptr::write(p, LinPromise { rc: AtomicU32::new(1), inner, handle: Mutex::new(handle) });
+    p
+}
+
+/// Retain a promise (atomic +1). Null-safe.
+pub unsafe fn lin_promise_retain(p: *const u8) {
+    if p.is_null() {
+        return;
+    }
+    (*(p as *const LinPromise)).rc.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Release a promise (atomic -1); on zero drop the `Arc` (freeing the resolved value if the
+/// worker is done) and detach the worker if still running. Null-safe.
+pub unsafe fn lin_promise_release(p: *const u8) {
+    if p.is_null() {
+        return;
+    }
+    let pr = p as *mut LinPromise;
+    if (*pr).rc.fetch_sub(1, Ordering::Release) == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        // Never awaited: reap the worker if it already finished (frees its stack/TLS); if it is
+        // still running, detach it — it owns its own reference to the shared state and frees the
+        // result when it publishes (PromiseState::drop).
+        if let Some(h) = (*pr).handle.lock().unwrap().take() {
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+        std::ptr::drop_in_place(pr);
+        crate::memory::lin_alloc_free(pr as *mut u8, std::mem::size_of::<LinPromise>());
+    }
 }
 
 /// A unit of work for a thread pool: a thunk (fn_ptr + deep-copied private env) plus the
@@ -172,9 +230,7 @@ pub unsafe extern "C" fn lin_unbox_handle(p: *mut u8) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn lin_make_promise(value: *mut u8) -> *mut LinPromise {
     let inner = Arc::new((Mutex::new(PromiseState::Resolved(SendPtr(value))), Condvar::new()));
-    let p = lin_alloc(std::mem::size_of::<LinPromise>()) as *mut LinPromise;
-    std::ptr::write(p, LinPromise { inner, handle: None });
-    p
+    new_promise(inner, None)
 }
 
 /// Spawn the thunk closure `thunk` (a `*LinClosure` { rc, _pad, fn_ptr, env_ptr, .. }) on a
@@ -250,9 +306,7 @@ pub unsafe extern "C" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
         cvar.notify_all();
     });
 
-    let p = lin_alloc(std::mem::size_of::<LinPromise>()) as *mut LinPromise;
-    std::ptr::write(p, LinPromise { inner, handle: Some(handle) });
-    p
+    new_promise(inner, Some(handle))
 }
 
 /// `.promise()` (streams brief §5, Stage 8): MOVE the stream pipeline `s` onto a NEW worker
@@ -290,23 +344,28 @@ pub unsafe extern "C" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
         };
         cvar.notify_all();
     });
-    let p = lin_alloc(std::mem::size_of::<LinPromise>()) as *mut LinPromise;
-    std::ptr::write(p, LinPromise { inner, handle: Some(handle) });
-    p
+    new_promise(inner, Some(handle))
 }
 
 /// Await a promise: block until the worker publishes a result, join the thread, and return
-/// the resolved `TaggedVal*` (or a freshly-built `Error` object on fault). Ownership of the
-/// result transfers to the caller. Null promise → null (the Json null value).
+/// the resolved `TaggedVal*` (or a freshly-built `Error` object on fault). The result is an
+/// independently-owned DEEP COPY: the promise keeps (and later frees) its own value, so awaiting
+/// the same promise again returns the same result (ADR-102). Null promise → null (Json null).
 #[no_mangle]
 pub unsafe extern "C" fn lin_await_promise(promise: *mut LinPromise) -> *mut u8 {
+    await_impl(promise, false)
+}
+
+/// Shared body of `lin_await_promise`. With `take == true` the caller owns the promise outright
+/// (never exposed to user code, e.g. a thunk `parallel`/`retry` just spawned), so the value is
+/// MOVED out instead of copied.
+unsafe fn await_impl(promise: *mut LinPromise, take: bool) -> *mut u8 {
     if promise.is_null() {
         return std::ptr::null_mut();
     }
-    // Take the join handle so we can join exactly once.
-    let handle = (*promise).handle.take();
+    // The first awaiter takes the join handle and reaps the worker; later awaiters skip it.
+    let handle = (*promise).handle.lock().unwrap().take();
     let inner = Arc::clone(&(*promise).inner);
-    // Wait for resolution.
     let result = {
         let (lock, cvar) = &*inner;
         let mut state = lock.lock().unwrap();
@@ -315,26 +374,33 @@ pub unsafe extern "C" fn lin_await_promise(promise: *mut LinPromise) -> *mut u8 
                 PromiseState::Pending => {
                     state = cvar.wait(state).unwrap();
                 }
-                PromiseState::Resolved(p) => break Ok(p.0),
+                PromiseState::Resolved(p) => {
+                    let v = p.0;
+                    if take {
+                        // Overwrite in place WITHOUT running Drop on the old value (we own it now).
+                        std::ptr::write(&mut *state, PromiseState::Resolved(SendPtr(std::ptr::null_mut())));
+                        break Ok(v);
+                    }
+                    // Copy while holding the lock so concurrent awaiters/release are ordered.
+                    break Ok(crate::transfer::lin_transfer_clone(v as *const u8));
+                }
                 PromiseState::Failed(msg) => break Err(msg.clone()),
             }
         }
     };
-    // Join the worker thread (it has already published; this reaps it).
     if let Some(h) = handle {
         let _ = h.join();
     }
     match result {
         Ok(v) => {
             // Auto-flatten nested promises (spec §24.2.3): if the thunk itself returned a
-            // Promise (boxed TAG_PROMISE), resolve through it. The inner promise's result
-            // ownership transfers out; we free the now-redundant outer TAG_PROMISE box shell.
+            // Promise (boxed TAG_PROMISE), resolve through it, then free the outer box.
             let v_is_promise = !v.is_null()
                 && (*(v as *const crate::tagged::TaggedVal)).tag == crate::tagged::TAG_PROMISE;
             if v_is_promise {
                 let inner_promise = (*(v as *const crate::tagged::TaggedVal)).payload as *mut LinPromise;
                 let flattened = lin_await_promise(inner_promise);
-                crate::tagged::lin_tagged_free_box(v);
+                crate::tagged::lin_tagged_release(v);
                 flattened
             } else {
                 v
@@ -432,7 +498,8 @@ pub unsafe extern "C" fn lin_retry(thunk: *mut u8, n: i32) -> *mut LinPromise {
     let mut last: *mut u8 = std::ptr::null_mut();
     for _ in 0..attempts {
         let p = lin_async_spawn(thunk);
-        last = lin_await_promise(p);
+        last = await_impl(p, true);
+        lin_promise_release(p as *const u8);
         if !is_error_value(last) {
             return lin_make_promise(last);
         }
@@ -558,7 +625,8 @@ pub unsafe extern "C" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
             Slot::Owned(p) => {
                 // We own this promise: lin_await returns an owned result box; after push_tagged
                 // takes the inner payload we free only the now-redundant box shell.
-                let res = lin_await_promise(p);
+                let res = await_impl(p, true);
+                lin_promise_release(p as *const u8);
                 lin_array_push_tagged(out, res as *const u8);
                 if !res.is_null() {
                     crate::tagged::lin_tagged_free_box(res);
@@ -695,9 +763,7 @@ pub unsafe extern "C" fn lin_pool_async_one(pool: *mut LinThreadPool, thunk: *mu
         state.queue.push_back(task);
         q.cvar.notify_one();
     }
-    let p = lin_alloc(std::mem::size_of::<LinPromise>()) as *mut LinPromise;
-    std::ptr::write(p, LinPromise { inner: result, handle: None });
-    p
+    new_promise(result, None)
 }
 
 /// Invoke a worker closure `(env?, msg) -> reply` by raw fn/env pointers on the worker thread.

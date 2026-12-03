@@ -375,6 +375,12 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
         TAG_STR => clone_string(payload as *const LinString) as u64,
         TAG_ARRAY => clone_array(payload as *const LinArray) as u64,
         TAG_MAP => clone_map(payload as *const crate::map::LinMap) as u64,
+        // A promise embedded in a transferred value (a captured `Promise`) is SHARED, not copied:
+        // atomic +1; the worker's env release drops it through the TAG_PROMISE arm (ADR-102).
+        crate::tagged::TAG_PROMISE => {
+            crate::async_rt::lin_promise_retain(payload as *const u8);
+            payload
+        }
         TAG_SHARED => {
             // Nesting/boundary rule (ADR-028 §2.3.1): a Shared box embedded in a transferred
             // value is NOT deep-copied through — bump its atomic refcount and SHARE the box.

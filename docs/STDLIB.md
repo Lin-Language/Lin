@@ -4597,6 +4597,10 @@ match await(p)
   else     => use(p)
 ```
 
+A promise can be awaited any number of times; each `await` returns the same result. Promises are
+reference-counted and freed (with their result) when the last reference goes away, whether or not
+they were ever awaited.
+
 To await several promises at once, use [`parallel`](#parallel) (collect a whole array of
 results) or `await` each handle in turn.
 

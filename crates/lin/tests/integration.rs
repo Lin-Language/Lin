@@ -37093,3 +37093,84 @@ print(s)
         r#"{"millis": 5}"#,
     ]);
 }
+
+// ADR-102 (#170): promises are refcounted. Each loop iteration returns a ~16 KB result through the
+// promise, so a promise (or its result) that is never freed blows the 70 MB cap well before the loop ends.
+#[test]
+fn test_async_promise_loop_does_not_leak() {
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { async, await } from "std/async"
+val big = (i: Int32): Int32[] => range(0, 2000).map(x => x + i)
+val awaited = (i: Int32): Int32 =>
+  val p = async(() => big(i))
+  match await(p)
+    is Error => 0
+    else => 1
+val twice = (i: Int32): Int32 =>
+  val p = async(() => big(i))
+  val a = await(p)
+  val b = await(p)
+  match a
+    is Error => 0
+    else => 1
+val never = (i: Int32): Int32 =>
+  val p = async(() => big(i))
+  1
+var total = 0
+range(0, 4000).for(i =>
+  total = total + awaited(i) + twice(i) + never(i)
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["12000"]);
+}
+
+#[test]
+fn test_async_promise_in_array_and_closure_does_not_leak() {
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { async, await, parallel } from "std/async"
+val big = (i: Int32): Int32[] => range(0, 1000).map(x => x + i)
+val inArray = (i: Int32): Int32 =>
+  val ps = [async(() => big(i)), async(() => big(i + 1))]
+  val rs = parallel(ps)
+  val ts = parallel([() => big(i), () => big(i + 2)])
+  match ts[0]
+    is Error => 0
+    else => 1
+val inClosure = (i: Int32): Int32 =>
+  val p = async(() => big(i))
+  val f = (): Int32 =>
+    match await(p)
+      is Error => 0
+      else => 1
+  f() + f()
+var total = 0
+range(0, 3000).for(i =>
+  total = total + inArray(i) + inClosure(i)
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["9000"]);
+}
+
+#[test]
+fn test_await_same_promise_twice_returns_same_result() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+val p = async(() => [1, 2, 3])
+val a = await(p)
+val b = await(p)
+print(a)
+print(b)
+val q = async(() => { "k": "v", "n": 7 })
+val c = await(q)
+print(await(q))
+print(c)
+val outer = async(() => async(() => 42))
+print(await(outer))
+print(await(outer))
+"#);
+    assert_eq!(output, vec!["[1, 2, 3]", "[1, 2, 3]", r#"{"k": "v", "n": 7}"#, r#"{"k": "v", "n": 7}"#, "42", "42"]);
+}
