@@ -55,44 +55,6 @@ pub struct TypeDecl {
     pub id: Option<String>,
 }
 
-thread_local! {
-    /// Every module-scoped declaration seen in this compilation, keyed by its unique id. A
-    /// `Named(id)` reference can reach a module that never imported the declaring one directly
-    /// (a re-export, a type mentioned by an imported function's signature), so unfolding must not
-    /// depend on which names the current module imported. Entries are leaked on purpose: the
-    /// compiler is a short-lived process and `lookup_type` hands out `&TypeDecl`.
-    static DECLS_BY_ID: std::cell::RefCell<std::collections::HashMap<String, &'static TypeDecl>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Record (or replace) a module-scoped declaration in the compilation-wide table.
-pub fn register_decl(id: &str, params: Vec<String>, body: Type) {
-    let decl: &'static TypeDecl = Box::leak(Box::new(TypeDecl { params, body, id: Some(id.to_string()) }));
-    DECLS_BY_ID.with(|m| {
-        m.borrow_mut().insert(id.to_string(), decl);
-    });
-}
-
-/// Re-register the declarations a cached module recorded (`TypedModule.decls`), exactly as a fresh
-/// check of that module would have.
-pub fn restore_decls(entries: &[(String, Vec<String>, Type)]) {
-    for (id, params, body) in entries {
-        register_decl(id, params.clone(), body.clone());
-    }
-}
-
-/// Forget every registered declaration (a new compilation starts).
-pub fn clear_decls() {
-    DECLS_BY_ID.with(|m| m.borrow_mut().clear());
-}
-
-fn lookup_decl_by_id(id: &str) -> Option<&'static TypeDecl> {
-    if !id.contains('@') {
-        return None;
-    }
-    DECLS_BY_ID.with(|m| m.borrow().get(id).copied())
-}
-
 impl Default for TypeEnv {
     fn default() -> Self {
         Self::new()
@@ -313,11 +275,9 @@ impl TypeEnv {
     }
 
     /// Define a module-scoped declaration: visible under its local name AND under its unique id
-    /// (the payload of `Named` references to it), and recorded in the compilation-wide table.
-    /// `local_name` may be an import alias (`import { Node as LNode }`); the id is the declaring
-    /// module's.
+    /// (the payload of `Named` references to it). `local_name` may be an import alias
+    /// (`import { Node as LNode }`); the id is the declaring module's.
     pub fn define_type_with_id(&mut self, local_name: String, id: String, params: Vec<String>, body: Type) {
-        register_decl(&id, params.clone(), body.clone());
         let decl = TypeDecl { params, body, id: Some(id.clone()) };
         if local_name != id {
             self.type_decls.insert(local_name, decl.clone());
@@ -325,8 +285,21 @@ impl TypeEnv {
         self.type_decls.insert(id, decl);
     }
 
+    /// Make a declaration made by ANOTHER module reachable by its id only (no local name): a
+    /// `Named(id)` reference can reach this module through a re-export or an imported function's
+    /// signature without the declaring module being imported by name. Never overwrites a
+    /// declaration the module already has under that id.
+    pub fn define_foreign_decl(&mut self, id: &str, params: &[String], body: &Type) {
+        if !self.type_decls.contains_key(id) {
+            self.type_decls.insert(
+                id.to_string(),
+                TypeDecl { params: params.to_vec(), body: body.clone(), id: Some(id.to_string()) },
+            );
+        }
+    }
+
     pub fn lookup_type(&self, name: &str) -> Option<&TypeDecl> {
-        self.type_decls.get(name).or_else(|| lookup_decl_by_id(name))
+        self.type_decls.get(name)
     }
 
     /// The identity a `Named` reference to `name` must carry: the declaration's id, or the bare
@@ -381,5 +354,35 @@ fn fn_param_types(ty: &Type) -> Vec<Type> {
     match ty {
         Type::Function { params, .. } => params.clone(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod decl_scope_tests {
+    use super::*;
+
+    /// #295 review (2): declarations live in the env that defined them (or were seeded into), not in
+    /// a process-wide table. A long-lived process (the LSP) therefore frees them with the env, and
+    /// one analysis can never see another's.
+    #[test]
+    fn declarations_are_scoped_to_their_env() {
+        let mut a = TypeEnv::new();
+        a.define_type_with_id("Node".into(), "Node@abc".into(), Vec::new(), Type::Int32);
+        assert!(a.lookup_type("Node").is_some());
+        assert!(a.lookup_type("Node@abc").is_some());
+        assert_eq!(a.canonical_type_key("Node"), "Node@abc");
+        let b = TypeEnv::new();
+        assert!(b.lookup_type("Node@abc").is_none());
+        assert!(b.lookup_type("Node").is_none());
+    }
+
+    #[test]
+    fn foreign_decls_are_reachable_by_id_only_and_never_overwrite() {
+        let mut env = TypeEnv::new();
+        env.define_foreign_decl("T@1", &[], &Type::Int32);
+        assert!(env.lookup_type("T@1").is_some());
+        assert!(env.lookup_type("T").is_none());
+        env.define_foreign_decl("T@1", &[], &Type::Str);
+        assert!(matches!(env.lookup_type("T@1").unwrap().body, Type::Int32));
     }
 }

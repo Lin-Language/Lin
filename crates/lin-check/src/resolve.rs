@@ -665,7 +665,7 @@ fn resolve_named_cycle(
                 } else {
                     Err(format!(
                         "Type '{}' requires {} type argument(s)",
-                        name,
+                        Type::decl_display_name(name),
                         decl.params.len()
                     ))
                 }
@@ -680,7 +680,7 @@ fn resolve_named_cycle(
                      with a concrete numeric family such as `Int32` or `Float64`."
                     .to_string())
             } else {
-                Err(format!("Unknown type '{}'", name))
+                Err(format!("Unknown type '{}'", Type::decl_display_name(name)))
             }
         }
     }
@@ -767,7 +767,7 @@ fn resolve_generic(
                 if decl.params.len() != args.len() {
                     return Err(format!(
                         "Type '{}' expects {} argument(s), got {}",
-                        name,
+                        Type::decl_display_name(name),
                         decl.params.len(),
                         args.len()
                     ));
@@ -777,7 +777,7 @@ fn resolve_generic(
                 let substituted = substitute(&body, &params, args, env, visiting)?;
                 Ok(substituted)
             } else {
-                Err(format!("Unknown generic type '{}'", name))
+                Err(format!("Unknown generic type '{}'", Type::decl_display_name(name)))
             }
         }
     }

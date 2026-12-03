@@ -1118,6 +1118,9 @@ impl Checker {
             // cycle with no indexable layer) or a non-indexable type, fall through to the existing
             // "Cannot index" error — i.e. fail conservatively, never invent a result type.
             Type::Named(name) => {
+                // `name` is the declaration id (`Node@<tag>`); the user-facing name and the raw
+                // declaration table (keyed by source name) use the display form.
+                let display = Type::decl_display_name(name);
                 if let Some(resolved) = self.resolve_named_body(&obj_ty) {
                     return self.infer_index_into(typed_obj, typed_key, &resolved, span);
                 }
@@ -1133,7 +1136,7 @@ impl Checker {
                     if matches!(&decl.body, Type::Named(n) if n == name) {
                         // Forward-declaration self-cycle — env body not yet resolved.
                         // Use the raw AST body instead.
-                        self.raw_type_decls.get(name)
+                        self.raw_type_decls.get(display)
                             .map(|raw| lin_parse::fmt_type(raw))
                     } else if decl.params.is_empty() {
                         Some(format!("{}", decl.body))
@@ -1146,20 +1149,20 @@ impl Checker {
                 let key_is_string_or_unknown =
                     key_ty.is_string_ish() || matches!(key_ty, Type::TypeVar(_));
                 // Pick a headline that reflects the actual kind of type.
-                let is_fwd_index_sig = self.raw_type_decls.get(name)
+                let is_fwd_index_sig = self.raw_type_decls.get(display)
                     .is_some_and(|raw| matches!(raw, lin_parse::ast::TypeExpr::IndexSig(..)));
                 let headline = if is_fwd_index_sig {
-                    format!("`{}` is not yet resolved at this point", name)
+                    format!("`{}` is not yet resolved at this point", display)
                 } else {
-                    format!("`{}` is a fixed-shape record and cannot be indexed dynamically", name)
+                    format!("`{}` is a fixed-shape record and cannot be indexed dynamically", display)
                 };
                 let mut diag = Diagnostic::error(span, headline);
                 if is_generic {
                     diag = diag.with_help(format!(
-                        "`{}` is a generic type — provide type arguments to index into it", name
+                        "`{}` is a generic type — provide type arguments to index into it", display
                     ));
                 } else {
-                    let raw_is_index_sig = self.raw_type_decls.get(name)
+                    let raw_is_index_sig = self.raw_type_decls.get(display)
                         .is_some_and(|raw| matches!(raw, lin_parse::ast::TypeExpr::IndexSig(..)));
                     let help = if raw_is_index_sig {
                         // The type IS declared as a map (`{ KeyType: ValueType }`) but the
@@ -1168,11 +1171,11 @@ impl Checker {
                         match &expanded {
                             Some(body) => format!(
                                 "`{}` = {} — move this type declaration above its first use",
-                                name, body
+                                display, body
                             ),
                             None => format!(
                                 "`{}` is declared as a map but not yet resolved — move the type declaration above its first use",
-                                name
+                                display
                             ),
                         }
                     } else {
@@ -1181,9 +1184,9 @@ impl Checker {
                         match (&expanded, key_is_string_or_unknown) {
                             (Some(body), true) => format!(
                                 "`{}` = {} — to index dynamically, change to a map: `{{ String: <ValueType> }}`",
-                                name, body
+                                display, body
                             ),
-                            (Some(body), false) => format!("`{}` = {}", name, body),
+                            (Some(body), false) => format!("`{}` = {}", display, body),
                             (None, true) => "to index dynamically, change the type to a map: `{ String: <ValueType> }`".to_string(),
                             (None, false) => String::new(),
                         }

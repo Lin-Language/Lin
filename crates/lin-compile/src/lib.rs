@@ -140,7 +140,6 @@ struct CheckedFrontEnd {
 fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> {
     // A new compilation: forget the previous one's resolved sum aliases (ADR-099 / #163).
     lin_check::types::Type::clear_sum_aliases();
-    lin_check::env::clear_decls();
     // 1. Read source
     let source = std::fs::read_to_string(source_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -167,10 +166,15 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     let mut import_sources: HashMap<String, (String, String)> = HashMap::new();
     pre_resolve_imports_from_ast(&ast_module, &base_dir, source_path, &mut imported_modules, &mut import_order, &mut import_sources)?;
 
+    // The entry module's tag: its canonical path relative to its own directory (the project root).
+    let main_tag = tag_of(
+        &source_path.canonicalize().unwrap_or_else(|_| source_path.to_path_buf()).to_string_lossy(),
+        &base_dir,
+    );
     // 3b. Type check main module with pre-resolved import types.
     // `check_warnings` carries non-error diagnostics (e.g. the streams must-use WARNING); the
     // callers (`check()` / `compile()`) render them — `check_front_end` only collects.
-    let (typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false, &module_tag(&source))
+    let (typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false, &main_tag)
         .map_err(CompileError::TypeCheck)?;
 
     // Path-11 Leg 2, Stage 1 — shadow lambda-set statistics (env-gated; zero cost when off).
@@ -616,12 +620,14 @@ fn cache_key_salt() -> String {
 /// byte-identical source but a changed import signature produce DIFFERENT keys, so a dependent is
 /// never served a `.typed` that was checked against an older version of its imports (the core
 /// stale-cache bug). `import_content_hashes` are sorted so the key is independent of import order.
-fn compute_cache_key(source: &str, import_content_hashes: &[String]) -> String {
+fn compute_cache_key(source: &str, tag: &str, import_content_hashes: &[String]) -> String {
     use sha2::{Sha256, Digest};
     let mut sorted: Vec<&String> = import_content_hashes.iter().collect();
     sorted.sort();
     let mut hasher = Sha256::new();
     hasher.update(cache_key_salt().as_bytes());
+    hasher.update(b"\0tag\0");
+    hasher.update(tag.as_bytes());
     hasher.update(b"\0src\0");
     hasher.update(source.as_bytes());
     hasher.update(b"\0imports\0");
@@ -740,14 +746,16 @@ fn parse_source(source: &str) -> Result<Module, Vec<lin_common::Diagnostic>> {
     Ok(module)
 }
 
-/// The identity tag of a module: a short hash of its source text. Every `type` declaration the
-/// module makes gets the id `Name@<tag>` (`Type::decl_id`), so same-named types from different
-/// modules can never be confused (simplification stage 3). Source-derived rather than path-derived
-/// so a cached typed module and a fresh check agree, and a moved project keeps working.
-fn module_tag(src: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let h = Sha256::digest(src.as_bytes());
-    h.iter().take(6).map(|b| format!("{b:02x}")).collect()
+/// The identity tag of a module: a hash of its RESOLVED IDENTITY, i.e. its path relative to the
+/// project root (the entry module's directory; `std/...` for the embedded stdlib), see
+/// `Type::module_tag_for`. Every `type` declaration the module makes gets the id `Name@<tag>`
+/// (`Type::decl_id`), so same-named types from different modules can never be confused
+/// (simplification stage 3). Deliberately NOT a hash of the source text: two modules with identical
+/// text but different resolved imports live at different paths, and a comment edit must not move
+/// every declaration id (and so every dependent's cache key). The tag is also folded into the
+/// module's cache key, so a cached typed module is only reused under the tag it was checked with.
+fn tag_of(identity: &str, root: &Path) -> String {
+    Type::module_tag_for(&Type::rel_module_path(identity, root))
 }
 
 /// Build an import_types map from already-typed imported modules, then type-check `ast_module`.
@@ -783,6 +791,7 @@ fn check_module_with_imports(
     let mut checker = Checker::new();
     checker.module_tag = tag.to_string();
     checker.import_module_tags = import_module_tags;
+    checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.stdlib_export_index = build_stdlib_export_index();
@@ -858,6 +867,7 @@ fn check_module_with_seeded_imports(
     let mut checker = Checker::new();
     checker.module_tag = tag.to_string();
     checker.import_module_tags = import_module_tags;
+    checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.stdlib_export_index = build_stdlib_export_index();
@@ -1012,6 +1022,8 @@ struct LoadedModule {
     /// `Some(abs_path)` for user (non-stdlib) modules; `None` for the embedded stdlib.
     abs_path: Option<String>,
     is_stdlib: bool,
+    /// This module's identity tag (`tag_of`): path relative to the project root, not source text.
+    tag: String,
     /// Identities of the modules this module imports (graph adjacency).
     deps: Vec<String>,
 }
@@ -1020,6 +1032,8 @@ struct LoadedModule {
 /// (keyed by stable identity). SCC analysis runs over this graph so genuine cycles can be
 /// type-checked together instead of being rejected outright.
 struct ImportGraph {
+    /// The project root module tags are relative to (the entry module's directory).
+    root: PathBuf,
     /// identity -> loaded module.
     modules: HashMap<String, LoadedModule>,
     /// Insertion order of identities (first-seen DFS order), used to keep SCC processing and the
@@ -1104,6 +1118,7 @@ fn build_import_graph(
             base_dir: imported_base.clone(),
             abs_path: abs_path.clone(),
             is_stdlib,
+            tag: tag_of(&identity, &graph.root),
             deps: Vec::new(),
         });
         graph.order.push(identity.clone());
@@ -1275,7 +1290,7 @@ fn pre_resolve_imports_from_ast(
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
 ) -> Result<(), CompileError> {
-    let mut graph = ImportGraph { modules: HashMap::new(), order: Vec::new() };
+    let mut graph = ImportGraph { root: base_dir.to_path_buf(), modules: HashMap::new(), order: Vec::new() };
     build_import_graph(ast_module, base_dir, &_entry_path.display().to_string(), &mut graph)?;
     let sccs = tarjan_sccs(&graph);
 
@@ -1312,7 +1327,7 @@ fn module_cache_key(m: &LoadedModule, dep_hashes: &HashMap<String, String>) -> S
         .iter()
         .filter_map(|dep| dep_hashes.get(dep).cloned())
         .collect();
-    compute_cache_key(&m.src_text, &import_hashes)
+    compute_cache_key(&m.src_text, &m.tag, &import_hashes)
 }
 
 /// Resolve one acyclic module: consult the `.lin-cache`, else type-check it against the already
@@ -1337,7 +1352,6 @@ fn resolve_singleton(
     if let Some(cached) = load_cache(&key, &m.base_dir) {
         // Re-register the sum aliases a fresh check of this module would have (ADR-100).
         lin_check::types::Type::restore_sum_aliases(&cached.sum_aliases);
-        lin_check::env::restore_decls(&cached.decls);
         let sig = load_signature(&key, &m.base_dir)
             .unwrap_or_else(|| ModuleSignature::from_module(&cached));
         save_signature(&key, &sig, &m.base_dir);
@@ -1346,7 +1360,7 @@ fn resolve_singleton(
         return Ok(());
     }
 
-    let (typed, _warnings) = check_module_with_imports(&m.ast, cache, m.is_stdlib, &module_tag(&m.src_text))
+    let (typed, _warnings) = check_module_with_imports(&m.ast, cache, m.is_stdlib, &m.tag)
         .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
     let sig = ModuleSignature::from_module(&typed);
     save_cache(&key, &typed, &m.base_dir);
@@ -1485,7 +1499,7 @@ fn check_scc(
     let mut peer_tags: HashMap<String, String> = HashMap::new();
     for m in &members {
         for p in &m.paths {
-            peer_tags.insert(p.clone(), module_tag(&m.src_text));
+            peer_tags.insert(p.clone(), m.tag.clone());
         }
     }
     let mut acyclic_tags: HashMap<String, String> = HashMap::new();
@@ -1497,7 +1511,8 @@ fn check_scc(
         let before = provisional_types.clone();
         for m in &members {
             let mut checker = Checker::new();
-            checker.module_tag = module_tag(&m.src_text);
+            checker.module_tag = m.tag.clone();
+            checker.seed_foreign_decls(cache.values().flat_map(|t| t.decls.iter()));
             checker.import_module_tags = acyclic_tags.clone();
             checker.import_module_tags.extend(peer_tags.clone());
             // Acyclic imported type aliases first; provisional SCC-peer aliases override them.
@@ -1528,7 +1543,7 @@ fn check_scc(
     let mut provisional: HashMap<(String, String), Type> = HashMap::new();
     for m in &members {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &peer_tags, m.is_stdlib, &module_tag(&m.src_text))
+            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &peer_tags, m.is_stdlib, &m.tag)
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
         for (name, ty) in sig.exports {
@@ -1591,7 +1606,7 @@ fn check_scc(
     // import-type map, so cross-module references resolve to concrete types.
     for (identity, m) in scc.iter().zip(members.iter()) {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &peer_tags, m.is_stdlib, &module_tag(&m.src_text))
+            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &peer_tags, m.is_stdlib, &m.tag)
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
         // Cyclic members are always freshly checked (their type depends on peers), so their `.typed`

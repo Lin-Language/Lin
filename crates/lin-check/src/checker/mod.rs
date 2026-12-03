@@ -489,6 +489,13 @@ impl Checker {
         }
     }
 
+    /// Declarations made by other modules (`TypedModule.decls`), made reachable by id.
+    pub fn seed_foreign_decls<'a>(&mut self, decls: impl IntoIterator<Item = &'a (String, Vec<String>, Type)>) {
+        for (id, params, body) in decls {
+            self.env.define_foreign_decl(id, params, body);
+        }
+    }
+
     /// `(id, params, resolved body)` of every `type` declaration of `module`, read from the final
     /// env, so a cache hit can re-register them (`TypedModule.decls`). Empty for a tag-less checker.
     fn collect_own_decls(&self, module: &Module) -> Vec<(String, Vec<String>, Type)> {
