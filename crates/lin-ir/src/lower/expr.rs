@@ -2520,7 +2520,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 };
             }
             if matches!(pattern, TypedPattern::Object { .. }) {
-                return match lower_object_pattern_test(pattern, val_temp, builder, ctx) {
+                return match lower_object_pattern_test(pattern, val_temp, false, builder, ctx) {
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };

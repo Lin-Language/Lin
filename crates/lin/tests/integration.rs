@@ -32166,8 +32166,6 @@ fn test_discriminant_arm_binding_unknown_or_nullable_key_not_covering() {
     for src in [
         // `w` is not a field of variant "a"
         "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    is { \"type\": \"a\", w } => \"a\"\n    is { \"type\": \"b\", w } => w\n",
-        // `v` is nullable: an absent key fails the runtime presence test
-        "type R = { \"type\": \"a\", \"v\": Int32 | Null } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    is { \"type\": \"a\", v } => \"a\"\n    is { \"type\": \"b\", w } => w\n",
     ] {
         let (ok, output) = check_source(src);
         assert!(!ok && output.contains("non-exhaustive"), "expected error for:\n{src}\ngot: {output}");
@@ -37367,6 +37365,179 @@ print(await(outer))
 print(await(outer))
 "#);
     assert_eq!(output, vec!["[1, 2, 3]", "[1, 2, 3]", r#"{"k": "v", "n": 7}"#, r#"{"k": "v", "n": 7}"#, "42", "42"]);
+}
+
+/// #241: a fresh array literal checked against a union with an array member adopts that element type.
+#[test]
+fn test_array_literal_against_union_adopts_member_element_type() {
+    let out = run(r#"import { print } from "std/io"
+val a: Int64[] | Null = [1, 2]
+val g = (): Float64[] | Null => [1, 2]
+type R = { "xs": Int64[] | Null, "m": { String: Int64 } | Null }
+val r: R = { "xs": [1], "m": { "a": 1 } }
+val m: { String: Int64[] | Null } = { "a": [1], "b": null }
+val u: Int64[] | String = [1]
+val w: Float64[] | Int32 = [1, 2]
+print(r)
+print(a)
+print(g())
+print(m)
+print(u)
+print(w)
+"#);
+    assert_eq!(out, vec![r#"{"xs": [1], "m": {"a": 1}}"#, "[1, 2]", "[1.0, 2.0]", r#"{"a": [1], "b": null}"#, "[1]", "[1.0, 2.0]"]);
+}
+
+/// #244: the expected result type seeds a generic call's type parameters through a nested literal argument.
+#[test]
+fn test_from_entries_literal_takes_expected_value_type() {
+    let out = run(r#"import { print } from "std/io"
+import { fromEntries } from "std/object"
+val v1: { String: Int64 } = fromEntries([["k", 1]])
+val v2: { String: Float64 } = fromEntries([["k", 1]])
+print(v1)
+print(v2)
+"#);
+    assert_eq!(out, vec![r#"{"k": 1}"#, r#"{"k": 1.0}"#]);
+}
+
+/// #235: a variable sub-pattern on a nullable field is irrefutable and covers its variant, and the
+/// arm matches a record whose nullable key is null or absent.
+#[test]
+fn test_nullable_field_variable_pattern_covers_variant() {
+    let out = run(r#"import { print } from "std/io"
+type U = { "k": "a" } | { "k": "b", "x": Int32 | Null }
+val h = (u: U): Int32 =>
+  match u
+    is { "k": "a" } => 1
+    is { "k": "b", "x": x } => 2
+val absent: U = { "k": "b" }
+print(h({ "k": "b", "x": null }))
+print(h(absent))
+type E = { "k": "num", "v": Int32 } | { "k": "neg", "e": E | Null }
+val ev = (e: E | Null): Int32 =>
+  match e
+    is Null => 0
+    is { "k": "num", "v": v } => v
+    is { "k": "neg", "e": x } => 0 - ev(x)
+print(ev({ "k": "neg", "e": { "k": "num", "v": 4 } }))
+print(ev({ "k": "neg", "e": null }))
+"#);
+    assert_eq!(out, vec!["2", "2", "-4", "0"]);
+}
+
+/// #235 follow-ups: `_` on a nullable declared field covers like a variable (the `else` is never
+/// reached for an absent key); a string-map `is { "a": a }` still requires the key; reading a
+/// field (numeric and heap) declared by every variant of a recursive / untagged union is concrete.
+#[test]
+fn test_nullable_wildcard_pattern_map_pattern_and_union_field_reads() {
+    let out = run(r#"import { print } from "std/io"
+type U = { "k": "a" } | { "k": "b", "x": Int32 | Null }
+val h = (u: U): Int32 =>
+  match u
+    is { "k": "a" } => 1
+    is { "k": "b", "x": _ } => 2
+    else => 3
+val absent: U = { "k": "b" }
+print(h(absent))
+print(h({ "k": "b", "x": null }))
+val g = (q: { String: Int32 | Null }): Int32 =>
+  match q
+    is { "a": a } => 1
+    else => 2
+val z: { String: Int32 | Null } = { "b": 1 }
+print(g(z))
+type S = { "k": "leaf", "n": Int32, "s": String } | { "k": "br", "n": Int32, "s": String, "l": S | Null }
+val f = (x: S): Int32 => x["n"] + 1
+val fs = (x: S): String => x["s"]
+val s: S = { "k": "br", "n": 5, "s": "q", "l": null }
+print(f(s))
+print(fs(s))
+type T = { "k": "a", "s": String, "l": Int32[] } | { "k": "b", "s": String, "l": Int32[], "z": Int32 }
+val ht = (x: T): String => x["s"]
+val hl = (x: T): Int32[] => x["l"]
+val t: T = { "k": "b", "s": "hey", "l": [7], "z": 1 }
+print(ht(t))
+print(hl(t))
+"#);
+    assert_eq!(out, vec!["2", "2", "2", "6", "q", "hey", "[7]"]);
+}
+
+/// #252: an error literal is accepted against `T | Error` where `T` is a union of tagged records.
+#[test]
+fn test_error_literal_against_tagged_union_or_error() {
+    let out = run(r#"import { print } from "std/io"
+type U = { "k": "leaf", "v": Int32 } | { "k": "br", "l": U | Null }
+val d2: U | Error = { "type": "error", "message": "one" }
+type Res = U | Error | Null
+val c = (i: Int32): Res =>
+  if i == 1 then { "k": "leaf", "v": 1 }
+  else { "type": "error", "message": "one" }
+print(d2)
+print(c(1))
+print(c(2))
+"#);
+    assert_eq!(out, vec![r#"{"type": "error", "message": "one"}"#, r#"{"k": "leaf", "v": 1}"#, r#"{"type": "error", "message": "one"}"#]);
+}
+
+/// #239: the expected type reaches a record literal returned by a lambda passed to a generic thunk.
+#[test]
+fn test_expected_type_reaches_lambda_record_literal_for_generic_thunk() {
+    let out = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+type T = { "k": "a", "v": Int32 } | { "k": "b", "s": String }
+val mkp = <X>(g: () => X): X[] => [g()]
+val arr: T[] = mkp(() => { "k": "b", "s": "hi" })
+val tp: Promise<T> = async(() => { "k": "b", "s": "hi" })
+print(arr)
+print(await(tp))
+"#);
+    assert_eq!(out, vec![r#"[{"k": "b", "s": "hi"}]"#, r#"{"k": "b", "s": "hi"}"#]);
+}
+
+/// #246: a bare float literal default collapses into `Float32`.
+#[test]
+fn test_coalesce_float_literal_default_collapses_to_float32() {
+    let out = run(r#"import { print } from "std/io"
+val h: Float32 | Null = null
+print((h ?? 0.0) + 1)
+val m: { String: Float32 } = { "k": 3 }
+print((m["k"] ?? 0.0) / 2)
+"#);
+    assert_eq!(out, vec!["1.0", "1.5"]);
+}
+
+/// #248: a field declared by every variant of a union is not nullable when read.
+#[test]
+fn test_field_in_every_union_variant_is_not_nullable() {
+    let out = run(r#"import { print } from "std/io"
+import { groupBy } from "std/array"
+type S = { "k": "leaf", "v": Int32 } | { "k": "br", "l": S | Null }
+val k2 = (x: S): String => x["k"]
+val arr: S[] = [{ "k": "leaf", "v": 1 }]
+print(k2({ "k": "br", "l": null }))
+print(groupBy(arr, x => x["k"]))
+"#);
+    assert_eq!(out, vec!["br", r#"{"leaf": [{"k": "leaf", "v": 1}]}"#]);
+    // a field missing from some variant still reads `T | Null`
+    let err = run_expect_err(r#"type S = { "k": "leaf", "v": Int32 } | { "k": "br", "l": Int32 }
+val f = (x: S): Int32 => x["v"]
+"#);
+    assert!(err.contains("Null"), "{err}");
+}
+
+/// #245: `x has { name }` as a boolean expression does not bind `name` in the enclosing scope.
+#[test]
+fn test_has_expression_does_not_leak_bindings() {
+    let out = run(r#"import { print } from "std/io"
+val r: AnyVal = { "k": "br", "l": null }
+print(r has { l })
+val f = (x: AnyVal): Int32 =>
+  val l = 3
+  l
+print(f(r))
+"#);
+    assert_eq!(out, vec!["true", "3"]);
 }
 
 // #236: `sort` over an array of a self-recursive nullable record (`L[]` with `next: L | Null`)

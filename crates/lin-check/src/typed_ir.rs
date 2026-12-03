@@ -471,6 +471,11 @@ pub struct TypedPatternField {
     #[serde(default)]
     pub type_test: Option<Box<TypedPattern>>,
     pub ty: Type,
+    /// The scrutinee's (narrowed) record variant(s) DECLARE this key, so a nullable `ty` is the
+    /// declared field type (not a map value / unknown). Only then may an `is` variable or `_`
+    /// sub-pattern skip the key-presence test (#235).
+    #[serde(default)]
+    pub key_declared: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
