@@ -35583,6 +35583,33 @@ match nx
     assert!(text.contains("non-exhaustive match: the following types are not covered: Node"), "{text}");
 }
 
+/// #211: a local RECURSIVE `Node` sharing its name with an imported, different recursive `Node`
+/// must not count as covering the imported one (type names carry no module scope).
+#[test]
+fn test_same_named_recursive_local_type_does_not_cover_imported_node() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_samename_rec_{}", id));
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("a.lin"), r#"type Node = { "v": Int32, "next": Node | Null }
+export val first = (): Node => { "v": 1, "next": null }
+"#).unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, r#"import { print } from "std/io"
+import { first } from "./a"
+type Node = { "s": String, "next": Node | Null }
+val nx = first()["next"]
+match nx
+  is Null => print("none")
+  is Node => print("node")
+"#).unwrap();
+    let out = lin_cmd().args(["check", main.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert!(!out.status.success(), "expected non-exhaustive error, got:\n{text}");
+    assert!(text.contains("non-exhaustive match: the following types are not covered: Node"), "{text}");
+}
+
 /// #195 review: the checker and the monomorphizer must bind a variable seen at two types the
 /// same way (the wider `Int32 | Null` wins), including a runtime `null`.
 #[test]

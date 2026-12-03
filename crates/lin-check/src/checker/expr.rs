@@ -2175,7 +2175,7 @@ impl Checker {
         let result_type = join_arm_lambda_sets(result_type, &arm_types);
 
         let exhaustiveness_diags =
-            crate::exhaustiveness::check_exhaustiveness(&scrutinee_ty, &typed_arms, span);
+            crate::exhaustiveness::check_exhaustiveness(&scrutinee_ty, &typed_arms, span, &self.ambiguous_type_names);
         for d in exhaustiveness_diags {
             self.diagnostics.push(d);
         }
@@ -2225,6 +2225,7 @@ impl Checker {
             &scrutinee_ty,
             &typed_arms,
             span,
+            &self.ambiguous_type_names,
         );
         for d in exhaustiveness_diags {
             self.diagnostics.push(d);
