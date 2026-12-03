@@ -1,0 +1,1 @@
+main: lin_array_length=1 lin_array_release=1 lin_box_int32=1 lin_box_str=1 lin_flat_array_get_i32=1 lin_panic=1 lin_string_release=1 lin_tagged_free_box_if_distinct=2

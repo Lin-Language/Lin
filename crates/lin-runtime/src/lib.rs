@@ -2,9 +2,15 @@
 //! Provides memory management, string operations, array operations, and I/O
 //! that are linked into every compiled binary.
 
-#[cfg(feature = "mimalloc-allocator")]
+#[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "leak-count")]
+pub mod leak_count;
+#[cfg(feature = "leak-count")]
+#[global_allocator]
+static GLOBAL: leak_count::CountingAlloc = leak_count::CountingAlloc;
 
 pub mod array;
 pub mod async_rt;

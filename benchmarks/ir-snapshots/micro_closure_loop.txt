@@ -1,0 +1,3 @@
+__lin_fn_2: lin_box_int64=1
+main: lin_alloc=1 lin_box_int64=3 lin_box_str=1 lin_closure_release=4 lin_string_release=1 lin_tagged_free_box=2 lin_tagged_free_box_if_distinct=4 lin_unbox_int64=2
+mk: lin_alloc=2

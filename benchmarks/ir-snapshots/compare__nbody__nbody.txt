@@ -1,0 +1,5 @@
+advancePairs: lin_array_release=6
+advancePos: lin_array_release=3
+energyInner: lin_flat_array_oob=8
+main: lin_alloc=8 lin_array_release=17 lin_box_int32=1 lin_box_str=1 lin_closure_release=8 lin_flat_array_alloc_f64=7 lin_flat_array_push_f64=35 lin_map_get=3 lin_map_release=2 lin_string_build_n=1 lin_string_eq=3 lin_string_release=6 lin_tagged_free_box_if_distinct=2 lin_unbox_float64=3
+sumMomentum: lin_map_alloc=1 lin_map_set=3
