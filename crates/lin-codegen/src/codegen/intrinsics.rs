@@ -623,7 +623,10 @@ impl<'ctx> Codegen<'ctx> {
                 // raw heap pointer (`LinObject*`/`LinArray*`/`LinString*`) is not a boxed TaggedVal, and
                 // `lin_shared_*` deep-copies a boxed value across the thread boundary. Only an already-boxed
                 // (`is_union_type`) value passes through unboxed.
-                let v_boxed = if Self::is_union_type(&v_ty) { v } else { self.box_value(v, &v_ty) };
+                let raw_nr = |idx: usize| matches!(arg_reprs.get(idx), Some(lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::NullableRecord { .. })));
+                // A RAW nullable record pointer (`R | Null`) is a union TYPE but not a boxed TaggedVal.
+                let v_boxed = if raw_nr(0) && v.is_pointer_value() { self.box_value_repr(v, &v_ty, true) }
+                    else if Self::is_union_type(&v_ty) { v } else { self.box_value(v, &v_ty) };
                 let f = self.get_or_declare_fn("lin_shared_new", ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(f, &[v_boxed.into()], "ir_shared_new").try_as_basic_value().unwrap_basic()
             }
@@ -632,7 +635,12 @@ impl<'ctx> Codegen<'ctx> {
                 let s = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let f = self.get_or_declare_fn("lin_shared_get", ptr_ty.fn_type(&[ptr_ty.into()], false));
                 let tagged = self.builder.call(f, &[s.into()], "ir_shared_get").try_as_basic_value().unwrap_basic();
-                if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
+                if Self::nullable_sealed_record_type(ret_ty).is_some() {
+                    // `Shared<R | Null>`: the snapshot is an OWNED boxed `TaggedVal*`, but an `R | Null`
+                    // value is a RAW nullable struct pointer everywhere else. Project it (null / fresh +1
+                    // struct) and drop the box, else `get(sh)["v"]` reads the box as a struct.
+                    self.finish_owned_box_result(tagged, ret_ty)
+                } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
                     self.unbox_tagged_val_to_type(tagged, ret_ty)
                 } else { tagged }
             }
@@ -645,7 +653,9 @@ impl<'ctx> Codegen<'ctx> {
                 // raw heap pointer (`LinObject*`/`LinArray*`/`LinString*`) is not a boxed TaggedVal, and
                 // `lin_shared_*` deep-copies a boxed value across the thread boundary. Only an already-boxed
                 // (`is_union_type`) value passes through unboxed.
-                let v_boxed = if Self::is_union_type(&v_ty) { v } else { self.box_value(v, &v_ty) };
+                let raw_nr = matches!(arg_reprs.get(1), Some(lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::NullableRecord { .. })));
+                let v_boxed = if raw_nr && v.is_pointer_value() { self.box_value_repr(v, &v_ty, true) }
+                    else if Self::is_union_type(&v_ty) { v } else { self.box_value(v, &v_ty) };
                 let f = self.get_or_declare_fn("lin_shared_set", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 self.builder.call(f, &[s.into(), v_boxed.into()], "ir_shared_set").try_as_basic_value().unwrap_basic()
             }
@@ -659,7 +669,9 @@ impl<'ctx> Codegen<'ctx> {
                 } else { func };
                 let f = self.get_or_declare_fn("lin_shared_with_lock", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let tagged = self.builder.call(f, &[s.into(), func.into()], "ir_shared_wl").try_as_basic_value().unwrap_basic();
-                if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
+                if Self::nullable_sealed_record_type(ret_ty).is_some() {
+                    self.finish_owned_box_result(tagged, ret_ty)
+                } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
                     self.unbox_tagged_val_to_type(tagged, ret_ty)
                 } else { tagged }
             }

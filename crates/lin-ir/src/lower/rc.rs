@@ -155,6 +155,20 @@ pub(crate) fn param_elem_is_boxed_repr(param_ty: &Type) -> bool {
     }
 }
 
+/// Call-boundary variant of `param_elem_is_boxed_repr`: a packed sealed array is MATERIALIZED to a
+/// throwaway tagged `Object[]` only for a param whose element is a genuinely typed-boxed repr (union,
+/// typed map, unsealed `Object`). A bare `TypeVar`/`AnyVal` element (`xs: AnyVal[]`, the type-erased
+/// generic `T[]`) is passed THROUGH as the packed array itself: every runtime array primitive
+/// (`lin_array_get_tagged`, `lin_push_dyn`, `lin_array_concat_dyn`, `lin_array_set`, ...) dispatches on
+/// the buffer's `elem_tag`, and a copy silently dropped a callee's `push` / `set` (a mutation made
+/// through the param must reach the caller's array).
+pub(crate) fn param_elem_needs_materialize(param_ty: &Type) -> bool {
+    match param_ty {
+        Type::Array(elem) => !matches!(elem.as_ref(), Type::TypeVar(_)) && param_elem_is_boxed_repr(param_ty),
+        _ => false,
+    }
+}
+
 /// True when a sealed packed array argument flowing into `param_ty` is MATERIALIZED to a fresh boxed
 /// tagged `Object[]` at the call boundary (the §3 fix): either the param is a bare Json/union (the
 /// existing `length(sealedArr)` case) OR a boxed-element array (the type-erased boxed-fallback
@@ -171,7 +185,7 @@ pub(crate) fn sealed_array_arg_materialized(arg_ty: &Type, param_ty: &Type) -> b
         // The box shell is caller-owned and handled by `arg_box_is_caller_owned_shell`. Only
         // `param_elem_is_boxed_repr` params (the type-erased boxed-fallback `T[]`) still trigger
         // an O(n) materialize to a fresh `Object[]` that must be fully released post-call.
-        && param_elem_is_boxed_repr(param_ty)
+        && param_elem_needs_materialize(param_ty)
         // A sum-projected arg is handled by `lower_coerce_arg`'s sum arm (which runs BEFORE the
         // union-boundary materialize), so it is NOT materialized to a boxed Object[] here.
         && !sum_arg_projected(arg_ty, param_ty)
