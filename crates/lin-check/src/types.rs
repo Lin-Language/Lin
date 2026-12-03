@@ -991,27 +991,57 @@ impl Type {
         true
     }
 
-    /// True iff some sum type is registered under the alias `name`. A `Named(name) | Null` slot
-    /// then names a SUM (a `*SumNode` / boxed map), never a raw sealed-record pointer (#224).
-    pub fn is_ineligible_union_alias_name(name: &str) -> bool {
-        UNION_ALIASES.with(|m| m.borrow().contains(name))
-            && !SUM_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))
+    /// True when `ty` mentions `Named(name)` anywhere (the cycle-breaking reference the resolver
+    /// leaves for a recursive alias).
+    fn mentions_named(ty: &Type, name: &str) -> bool {
+        match ty {
+            Type::Named(n) => n == name,
+            Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => {
+                Type::mentions_named(t, name)
+            }
+            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(|t| Type::mentions_named(t, name)),
+            Type::Object { fields, .. } => fields.values().any(|t| Type::mentions_named(t, name)),
+            Type::Map { key, value, .. } => Type::mentions_named(key, name) || Type::mentions_named(value, name),
+            _ => false,
+        }
     }
 
-    /// True iff `name` is a union alias that is NOT an eligible sum, or any sum alias (see above).
+    /// True iff a `Named(name) | Null` slot names a UNION (a sum or other multi-variant union), not a
+    /// raw sealed-record pointer (#224). `Named(n)` only ever arises as the cycle-breaking reference
+    /// INSIDE alias `n`'s own expansion, so the check is structural, never a bare-name lookup: some
+    /// registered expansion under `name` must be a recursive union that mentions `Named(name)`, and no
+    /// SELF-REFERENTIAL sealed-record layout may be registered under the same name (an unrelated
+    /// module's recursive record `name` would make the reference ambiguous — then the old record
+    /// reading stands). A non-recursive same-named record (`std/datetime`'s `Duration`) can never
+    /// produce `Named("Duration")`, so it neither matches nor conflicts.
     pub fn is_sum_alias_name(name: &str) -> bool {
-        SUM_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))
-            || UNION_ALIASES.with(|m| m.borrow().contains(name))
+        let union_hit = UNION_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))
+            || SUM_ALIASES.with(|m| {
+                m.borrow().get(name).is_some_and(|v| v.iter().any(|(_, u)| Type::mentions_named(u, name)))
+            });
+        union_hit
+            && !RECORD_ALIASES.with(|m| {
+                m.borrow().get(name).is_some_and(|v| {
+                    v.iter().any(|f| f.values().any(|t| Type::mentions_named(t, name)))
+                })
+            })
     }
 
-    /// Record that alias `name` expands to a multi-variant union `ty` (two or more non-Null members).
-    /// Returns true when it did. A `T | Null` alias is a nullable record and is NOT registered.
+    /// Record that alias `name` expands to the RECURSIVE multi-variant union `ty` (two or more
+    /// non-Null members, mentioning `Named(name)`). The expansion is stored with the name and deduped
+    /// structurally. A `T | Null` alias is a nullable record and is NOT registered.
     pub fn register_union_alias(name: &str, ty: &Type) -> bool {
         let Type::Union(vs) = ty else { return false };
-        if vs.iter().filter(|m| !matches!(m, Type::Null)).count() < 2 {
+        if vs.iter().filter(|m| !matches!(m, Type::Null)).count() < 2 || !Type::mentions_named(ty, name) {
             return false;
         }
-        UNION_ALIASES.with(|m| m.borrow_mut().insert(name.to_string()));
+        UNION_ALIASES.with(|m| {
+            let mut m = m.borrow_mut();
+            let v = m.entry(name.to_string()).or_default();
+            if !v.contains(ty) {
+                v.push(ty.clone());
+            }
+        });
         true
     }
 
@@ -1212,8 +1242,8 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
     /// Names of aliases whose expansion is a multi-variant UNION (an eligible sum or not): a
     /// `Named(n) | Null` slot over one of them is a union, never a raw sealed-record pointer (#224).
-    static UNION_ALIASES: RefCell<std::collections::HashSet<String>> =
-        RefCell::new(std::collections::HashSet::new());
+    static UNION_ALIASES: RefCell<std::collections::HashMap<String, Vec<Type>>> =
+        RefCell::new(std::collections::HashMap::new());
     /// Resolved non-generic SEALED RECORD aliases (ADR-101): the sum gate admits a variant field
     /// `Named(n) | Null` as a nullable record slot only when `n` is one of these.
     static RECORD_ALIASES: RefCell<std::collections::HashMap<String, Vec<IndexMap<String, Type>>>> =

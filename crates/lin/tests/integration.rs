@@ -37056,3 +37056,40 @@ print(e0["meta"]["file"])
 "#);
     assert_eq!(output, vec!["300000", "abc"]);
 }
+
+#[test]
+fn test_union_alias_slot_is_not_confused_with_same_named_stdlib_record() {
+    // Issue #224 review: the union-alias registry is structural, not keyed by bare name. A user
+    // `type Duration = Num | Add` used as `"parent": Duration | Null` works while `std/datetime`
+    // (which exports a record also called `Duration`) is imported.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { Duration as StdDuration } from "std/datetime"
+type Meta = { "file": String, "parent": Duration | Null }
+type Num = { "k": "num", "v": Int64, "meta": Meta | Null }
+type Add = { "k": "add", "l": Duration, "r": Duration }
+type Duration = Num | Add
+val a: Duration = { "k": "num", "v": 7, "meta": null }
+val b: Duration = { "k": "num", "v": 9, "meta": { "file": "f.lin", "parent": a } }
+val s: StdDuration = { "millis": 5 }
+match b
+  is Num =>
+    val m = b["meta"]
+    match m
+      is Meta =>
+        print(m["file"])
+        val p = m["parent"]
+        match p
+          is Num => print(p["v"])
+          else => print("other")
+      else => print("nometa")
+  else => print("add")
+print(b)
+print(s)
+"#);
+    assert_eq!(output, vec![
+        "f.lin",
+        "7",
+        r#"{"k": "num", "v": 9, "meta": {"file": "f.lin", "parent": {"k": "num", "v": 7, "meta": null}}}"#,
+        r#"{"millis": 5}"#,
+    ]);
+}
