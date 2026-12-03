@@ -1804,7 +1804,9 @@ unsafe fn alloc_like(src: *const LinArray, extra: u64) -> *mut LinArray {
         return lin_sealed_array_alloc(cap, (*src).elem_stride, (*src).elem_desc, (*src).elem_named_desc);
     }
     if et == SEALED_PTR_ARRAY_TAG {
-        return lin_sealed_ptr_array_alloc(cap, (*src).elem_named_desc);
+        // `lin_sealed_ptr_array_alloc` rejects a huge initial cap (a sanity guard) and the push path
+        // grows by doubling, so start small rather than at `len + extra`.
+        return lin_sealed_ptr_array_alloc(cap.min(1024), (*src).elem_named_desc);
     }
     match et {
         TAG_INT32   => lin_flat_array_alloc_i32(cap.max(1)),
@@ -2813,7 +2815,21 @@ pub unsafe extern "C" fn lin_array_unique(arr_box: *const u8) -> *mut u8 {
     let out = if et == 0xFF { lin_array_alloc(len.max(4)) } else { alloc_like(arr, 0) };
     let true_tv = TaggedVal { tag: TAG_BOOL, _pad: [0; 7], payload: 1 };
 
-    if et == 0xFF {
+    if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
+        // Sealed-record array (0xFE/0xFD): box each element (owned TAG_RECORD), key it, push it
+        // (retaining) into the same-layout `out`, release the box. (The flat fallback below would
+        // silently drop every element.)
+        for i in 0..len as usize {
+            let boxed = lin_array_get_tagged(arr, i as i64);
+            let key = lin_value_key(boxed as *const TaggedVal);
+            if crate::map::lin_map_get(seen, key).is_null() {
+                crate::map::lin_map_set(seen, key, &true_tv);
+                lin_push_dyn(out, boxed as *const TaggedVal);
+            }
+            crate::string::lin_string_release(key);
+            lin_tagged_release(boxed as *mut u8);
+        }
+    } else if et == 0xFF {
         // Tagged array: each element is a TaggedVal at data[i].
         for i in 0..len as usize {
             let elem = (*arr).data.add(i) as *const TaggedVal;

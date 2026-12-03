@@ -284,7 +284,14 @@ impl<'ctx> Codegen<'ctx> {
         // (and re-wrapping it as TAG_RECORD) would box a box.
         if Self::is_named_nullable_union(from_ty)
             && matches!(src_repr, lin_ir::repr::Repr::Boxed(_))
-            && (matches!(to_ty, Type::TypeVar(_)) || Self::is_union_type(to_ty))
+            // Only a genuinely boxed destination: the Json wildcard or a plain boxed union — NOT a
+            // raw nullable-sum / NullableRecord / sum-type destination (those need a real coerce).
+            && (matches!(to_ty, Type::TypeVar(_))
+                || (Self::is_union_type(to_ty)
+                    && !Self::is_sum_type(to_ty)
+                    && Self::nullable_sum_type(to_ty).is_none()
+                    && Self::nullable_sealed_record_type(to_ty).is_none()
+                    && !Self::is_named_nullable_union(to_ty)))
             && val.is_pointer_value()
         {
             return val;
@@ -558,6 +565,17 @@ impl<'ctx> Codegen<'ctx> {
             phi.add_incoming(&[(&ptr_ty.const_null(), null_pred), (&proj, nn_pred)]);
             return Some(phi.as_basic_value());
         }
+        // `Named("T") | Null` whose record is NOT a sealable one (a boxed record): the slot holds a
+        // `TaggedVal*`. Hand back an independent clone so the result is a fresh +1 exactly like the
+        // projection above (the lowering registers every boxed -> Named|Null coerce as owned).
+        if Self::is_named_nullable_union(to_ty)
+            && (matches!(from_ty, Type::TypeVar(_)) || Self::is_union_type(from_ty))
+            && val.is_pointer_value()
+        {
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+            return Some(self.builder.call(clone_fn, &[val.into()], "nr_boxclone").try_as_basic_value().unwrap_basic());
+        }
         None
     }
 
@@ -566,7 +584,7 @@ impl<'ctx> Codegen<'ctx> {
         // A raw unsealed object / Json value stored into a NullableRecord slot (a nested object literal
         // in a recursive record field, #181) must be PROJECTED into the slot's sealed pointer form.
         if val.is_pointer_value()
-            && matches!(from_ty, Type::Object { sealed: false, .. })
+            && (matches!(from_ty, Type::Object { sealed: false, .. }) || matches!(from_ty, Type::TypeVar(_)))
             && Self::is_named_nullable_union(to_ty)
             && self.named_nullable_record(to_ty).is_some()
         {

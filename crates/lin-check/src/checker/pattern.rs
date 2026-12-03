@@ -159,7 +159,7 @@ impl Checker {
         match tys.len() {
             0 => None,
             1 => tys.pop(),
-            _ => Some(Type::Union(tys)),
+            _ => Some(Type::flatten_union(tys)),
         }
     }
 

@@ -33778,3 +33778,118 @@ print(sl["next"])
         r#"{"v": 2, "next": null}"#,
     ]);
 }
+
+/// PR #203 review: heap `var`s reassigned in match arms / if branches (cell-backed) must neither
+/// leak the superseded value nor double-own the join result.
+#[test]
+fn test_match_arm_heap_var_reassign_no_double_own_no_leak() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val b0 = 7
+val f1 = (x: Int32 | Null): String =>
+  var s = "init"
+  match x
+    is Null => s = "n${x}"
+    is Int32 => s = "v${x}"
+  s
+print(f1(null))
+print(f1(4))
+val f2 = (x: Int32 | Null): String =>
+  var s = "a${b0}b"
+  match x
+    is Null => s = "z${x}"
+    else => print("k")
+  s
+print(f2(null))
+print(f2(3))
+val f3 = (b: Boolean): String =>
+  var s = "a${b0}b"
+  if b then s = "q${b0}r" else print("e")
+  s
+print(f3(true))
+print(f3(false))
+"#);
+    assert_eq!(output, vec!["nnull", "v4", "znull", "k", "a7b", "q7r", "e", "a7b"]);
+}
+
+/// PR #203 review: append/prepend beyond the pointer-array initial-capacity guard (1M elements).
+#[test]
+fn test_array_append_prepend_large_sealed_arrays() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { append, prepend, length } from "std/array"
+import { map, range } from "std/iter"
+type P = { "n": String, "a": Int32 }
+type Q = { "a": Int32, "tags": Int32[] }
+val big: P[] = range(0, 1200000).map(i => { "n": "x", "a": i })
+print(big.append({ "n": "z", "a": 0 }).length())
+print(big.prepend({ "n": "y", "a": 1 }).length())
+val bq: Q[] = range(0, 1200000).map(i => { "a": i, "tags": [i] })
+print(bq.append({ "a": 1, "tags": [2] }).length())
+"#);
+    assert_eq!(output, vec!["1200001", "1200001", "1200001"]);
+}
+
+/// PR #203 review: a boxed value coerced into a self-recursive `T | Null` slot, tuple / map stores
+/// of sum values, and `unique` over a sealed-record array.
+#[test]
+fn test_recursive_nullable_slot_tuple_map_sum_stores_unique_sealed() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { unique } from "std/array"
+import { for, range } from "std/iter"
+type SN = { "v": Int32, "next": SN | Null }
+val j: AnyVal = { "v": 1, "next": { "v": 2, "next": null } }
+val x: SN | Null = j
+print(x)
+val mk = (b: Boolean): AnyVal => if b then { "v": 3, "next": null } else null
+range(0, 3).for(i =>
+  val y: SN | Null = mk(i % 2 == 0)
+  print(y)
+  val o: SN = { "v": i, "next": mk(true) }
+  print(o)
+)
+type Sh = { "k": "c", "r": Int32 } | { "k": "s", "w": Int32, "h": Int32 }
+val mkSh = (i: Int32): Sh => if i % 2 == 0 then { "k": "c", "r": i } else { "k": "s", "w": i, "h": 2 }
+var m: { String: Sh } = { "a": mkSh(1) }
+m["a"] = mkSh(4)
+m["b"] = mkSh(3)
+print(m["a"])
+print(m["b"])
+var t: [Sh, Int32] = [mkSh(1), 5]
+t[0] = mkSh(2)
+print(t)
+type P = { "n": String, "a": Int32 }
+val ps: P[] = [{ "n": "x", "a": 3 }, { "n": "x", "a": 3 }, { "n": "y", "a": 4 }]
+print(ps.unique())
+"#);
+    assert_eq!(output, vec![
+        r#"{"v": 1, "next": {"v": 2, "next": null}}"#,
+        r#"{"v": 3, "next": null}"#,
+        r#"{"v": 0, "next": {"v": 3, "next": null}}"#,
+        "null",
+        r#"{"v": 1, "next": {"v": 3, "next": null}}"#,
+        r#"{"v": 3, "next": null}"#,
+        r#"{"v": 2, "next": {"v": 3, "next": null}}"#,
+        r#"{"k": "c", "r": 4}"#,
+        r#"{"k": "s", "w": 3, "h": 2}"#,
+        r#"[{"k": "c", "r": 2}, 5]"#,
+        r#"[{"n": "x", "a": 3}, {"n": "y", "a": 4}]"#,
+    ]);
+}
+
+/// PR #203 review: an object pattern whose field has a union type in one variant and another type
+/// in a second variant must bind a FLATTENED union.
+#[test]
+fn test_object_pattern_union_field_type_flattened() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "k": "a", "v": Int32 | Null }
+type B = { "k": "b", "v": String }
+type AB = A | B
+val f = (e: AB): String =>
+  match e
+    is { "v": v } => "${v}"
+    else => "none"
+print(f({ "k": "a", "v": 5 }))
+print(f({ "k": "b", "v": "s" }))
+print(f({ "k": "a", "v": null }))
+"#);
+    assert_eq!(output, vec!["5", "s", "null"]);
+}

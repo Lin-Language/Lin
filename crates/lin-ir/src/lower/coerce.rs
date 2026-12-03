@@ -1200,6 +1200,18 @@ pub(crate) fn is_fresh_nr_projection(value_ty: &Type, slot_ty: &Type) -> bool {
     if is_fresh_ns_projection(value_ty, slot_ty) {
         return true;
     }
+    // A `Named("T") | Null` slot (self-recursive record, #181): codegen projects a boxed source into
+    // a fresh sealed child, or (for a record that is not sealable) clones the box -- either way a
+    // fresh +1.
+    if crate::repr::is_named_nullable_union(slot_ty)
+        && matches!(value_ty, Type::Union(_) | Type::TypeVar(_))
+        && !is_nullable_sealed_record(value_ty)
+        && !crate::repr::is_named_nullable_union(value_ty)
+        && !crate::repr::sum_type_eligible(value_ty)
+        && !is_nullable_sum(value_ty)
+    {
+        return true;
+    }
     is_nullable_sealed_record(slot_ty)
         // Only a genuinely BOXED source (Json wildcard / a multi-member union). A bare `Named(..)`
         // (e.g. a `match x is n` narrowing of a self-recursive record) is physically the raw

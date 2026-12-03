@@ -2388,6 +2388,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     (crate::repr::sum_type_eligible(inner) || is_nullable_sum(inner))
                         && (crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty))
                 }
+                // A tuple's slots are always tagged, so any sum-typed value needs the same box.
+                Type::FixedArray(_) => crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty),
                 _ => false,
             };
             let orig_val = (val_temp, val_ty.clone());
