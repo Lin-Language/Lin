@@ -256,7 +256,9 @@ pub(crate) fn nested_sealed_repr_change(from: &Type, to: &Type) -> bool {
     // Mirror codegen's gate: a NESTED sealed re-projection fires only when `to`'s inner contains a
     // sealed structure AND the source inner element is a DIFFERENT type (a boxed view), not a verbatim
     // same-representation array. `Type` PartialEq ignores the `sealed` flag, so equal inners ⇒ no rebuild.
-    to_contains_sealed_array(to) && inner_from.as_ref() != inner_to.as_ref()
+    to_contains_sealed_array(to)
+        && inner_from.as_ref() != inner_to.as_ref()
+        && !Type::nested_sum_array_passthrough(inner_from, inner_to)
 }
 
 /// True when `ty` is a permissible field of a sealed record. Delegates to the canonical

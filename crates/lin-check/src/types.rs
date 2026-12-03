@@ -699,6 +699,29 @@ impl Type {
         }
     }
 
+    /// #249: a nested-array coerce `X[][] -> S[][]` (`inner_from = X[]`, `inner_to = S[]`) where `S` is
+    /// an eligible SUM is a plain pointer pass-through when the source is already a TYPED array
+    /// (e.g. a generic combinator's `chunk` result): sum values live boxed inside arrays, so no
+    /// element-wise sealed re-projection exists to rebuild. A Json / `AnyVal` source (`AnyVal[]`)
+    /// keeps the element-wise rebuild. Shared by codegen's `compile_ir_coerce` and the lowerer's
+    /// `nested_sealed_repr_change` so the two gates cannot drift.
+    pub fn nested_sum_array_passthrough(inner_from: &Type, inner_to: &Type) -> bool {
+        // An element is a typed (non-Json) source view: a concrete type or a generic placeholder
+        // `TypeVar(n)`, never the `AnyVal` wildcard or a bare union.
+        fn typed(t: &Type) -> bool {
+            !t.is_any_val() && !matches!(t, Type::Union(_))
+        }
+        match (inner_from, inner_to) {
+            (Type::Array(ef), Type::Array(et)) => Type::sum_type_eligible(et) && typed(ef),
+            (Type::FixedArray(fs), Type::FixedArray(ts)) => {
+                fs.len() == ts.len()
+                    && ts.iter().all(Type::sum_type_eligible)
+                    && fs.iter().all(typed)
+            }
+            _ => false,
+        }
+    }
+
     /// THE sealed-record-ARRAY gate. `Some(elem_fields)` iff `ty` is `Array(elem)` whose element
     /// is a sealed record with all fields packable. FAIL SAFE: `None` → boxed/flat array path.
     pub fn sealed_array_elem(ty: &Type) -> Option<&IndexMap<String, Type>> {

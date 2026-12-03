@@ -680,9 +680,35 @@ impl<'ctx> Codegen<'ctx> {
                     let sf = self.get_or_declare_fn("lin_sumnode_freeze", self.context.void_type().fn_type(&[ptr_ty.into()], false));
                     self.builder.call(sf, &[v.into()], "");
                     v
+                } else if v.is_pointer_value()
+                    && matches!(arg_reprs.first(), Some(lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::NullableRecord { .. })))
+                {
+                    // A RAW nullable sealed-record pointer (`N | Null`: null or a packed struct) is
+                    // a union TYPE but not a boxed TaggedVal. Box it null-safely (null -> TAG_NULL,
+                    // else an O(1) TAG_RECORD over the retained struct), seal the ORIGINAL graph via
+                    // that box, release the transient box and return the original pointer.
+                    let boxed = self.box_value_repr(v, &v_ty, true);
+                    self.builder.call(freeze_fn, &[boxed.into()], "ir_freeze");
+                    self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                    v
                 } else if Self::is_union_type(&v_ty) {
                     // Already a boxed TaggedVal* — freeze it and return the same box.
                     self.builder.call(freeze_fn, &[v.into()], "ir_freeze").try_as_basic_value().unwrap_basic()
+                } else if v.is_pointer_value()
+                    && matches!(v_ty, Type::Object { .. })
+                    && Self::sealed_scalar_fields(&v_ty).is_some()
+                {
+                    // #253: a PACKED sealed record. `box_value` would MATERIALIZE a LinMap copy and
+                    // freeze that copy, leaving the original graph unfrozen — so the caller's later
+                    // retain/release bookkeeping (frozen assumes immortality) freed it twice.
+                    // `lin_box_record` wraps the struct pointer O(1) (TAG_RECORD, +1 retain) so
+                    // `lin_freeze` seals the ORIGINAL graph in place; the transient box is then
+                    // released (a no-op on the now-immortal struct, shell freed).
+                    let boxed = self.builder.call(self.rt.box_record, &[v.into()], "ir_freeze_rec")
+                        .try_as_basic_value().unwrap_basic();
+                    self.builder.call(freeze_fn, &[boxed.into()], "ir_freeze");
+                    self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                    v
                 } else if v.is_pointer_value() {
                     // Concrete heap value: box transiently to seal the graph, free the transient
                     // box shell, return the original concrete pointer (its graph is now frozen).
@@ -1284,7 +1310,7 @@ impl<'ctx> Codegen<'ctx> {
                 // Without this special case, the `else` branch below creates a 0xFF tagged array and
                 // stores TAG_RECORD struct-pointer TaggedVals — but later ops (IndexSet, field reads)
                 // assume 0xFD repr → wrong element layout → crash at runtime.
-                if let Some(fill_fields) = arg_reprs.get(1).and_then(|r| r.packed_struct_fields()) {
+                if let Some(fill_fields) = arg_reprs.get(1).and_then(|r| r.packed_struct_fields()).filter(|_| Self::sealed_array_elem(ret_ty).is_some()) {
                     let fill_fields = fill_fields.clone();
                     let named_desc = self.sealed_named_descriptor(&fill_fields);
                     let alloc_fn = self.get_or_declare_fn(
@@ -1334,8 +1360,29 @@ impl<'ctx> Codegen<'ctx> {
                     // re-wrapping it via `build_tagged_val_alloca` would build a NULL-tagged box
                     // around the box pointer (every slot would read back as `null`). Only a
                     // concrete unboxed scalar needs a fresh stack `TaggedVal` built around it.
-                    let is_boxed_union = Self::is_union_type(&fill_ty) && fill_val.is_pointer_value();
-                    let tagged = if is_boxed_union {
+                    //
+                    // A PACKED sealed-struct fill whose array is NOT a sealed-record array (e.g.
+                    // a self-recursive nullable record `{ v, next: L | Null }`, #236 — its
+                    // `L[]` is a boxed array of map elements) must be materialized to a boxed
+                    // map once (`box_value`), then retained per slot; the box's own reference is
+                    // released after the loop. Storing the raw struct pointer under a TAG_MAP
+                    // tag made every element read dereference a struct as a LinMap.
+                    // Materialize from the REPR's fields (not the static `fill_ty`, which may be a
+                    // `Named`/`TypeVar` that `box_value` would not recognise as a packed struct).
+                    let packed_fields = arg_reprs.get(1).and_then(|r| r.packed_struct_fields()).cloned();
+                    let boxed_packed_fill = match packed_fields {
+                        Some(fields) if fill_val.is_pointer_value() => {
+                            let obj = self.sealed_materialize_to_map(fill_val, &fields);
+                            Some(self.builder.call(self.rt.box_map, &[obj.into()], "ir_fill_boxmap")
+                                .try_as_basic_value().unwrap_basic().into_pointer_value())
+                        }
+                        _ => None,
+                    };
+                    let is_boxed_union = boxed_packed_fill.is_some()
+                        || (Self::is_union_type(&fill_ty) && fill_val.is_pointer_value());
+                    let tagged = if let Some(b) = boxed_packed_fill {
+                        b
+                    } else if is_boxed_union {
                         fill_val.into_pointer_value()
                     } else {
                         self.build_tagged_val_alloca(&fill_val, &fill_ty)
@@ -1377,6 +1424,9 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.store(i_alloc, next);
                     self.builder.unconditional_branch(check);
                     self.builder.position_at_end(exit);
+                    if boxed_packed_fill.is_some() {
+                        self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                    }
                     arr
                 }
             }
@@ -1562,7 +1612,9 @@ impl<'ctx> Codegen<'ctx> {
 //   KIND_FIXED  (7)  u32 len, then len * u32 offsets
 //   KIND_OBJECT (8)  u32 nfields, then nfields * { u16 key_len, key_bytes, u8 nullable, u32 off }
 //   KIND_UNION  (9)  u32 nvariants, then nvariants * u32 offsets
-//   KIND_MAP    (11) u32 value_offset, u8 value_needs_conv   string-keyed `{ String: T }`; values validated + converted
+//   KIND_MAP    (11) u32 value_offset, u8 value_needs_conv, u8 key_class [, u32 kind_flags, i128 lo, i128 hi, u32 nset, nset*i128]
+//                    `{ K: T }`: key_class 0 = string-keyed (values validated + converted); 1 = integer-keyed (#247):
+//                    each JSON key is parsed as an integer in [lo, hi] and an int-keyed map built with `kind_flags`
 //   KIND_CONV   (12) u32 inner_offset          wraps a node whose subtree contains a string-keyed map
 //   KIND_STRLIT (10) u16 lit_len, lit_bytes      value must be a string equal to this literal
 const KIND_JSON: u8 = 0;
@@ -1578,6 +1630,48 @@ const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
 const KIND_MAP: u8 = 11;
 const KIND_CONV: u8 = 12;
+
+/// Inclusive value range of an integer map-key type (`{ K: V }` with an integer `K`): the exact
+/// range for a fixed-width integer, the literal min..max for a union of int literals.
+fn int_key_range(key: &Type) -> (i128, i128) {
+    match key {
+        Type::Int8 => (i8::MIN as i128, i8::MAX as i128),
+        Type::Int16 => (i16::MIN as i128, i16::MAX as i128),
+        Type::Int32 => (i32::MIN as i128, i32::MAX as i128),
+        Type::Int64 => (i64::MIN as i128, i64::MAX as i128),
+        Type::UInt8 => (0, u8::MAX as i128),
+        Type::UInt16 => (0, u16::MAX as i128),
+        Type::UInt32 => (0, u32::MAX as i128),
+        Type::UInt64 => (0, u64::MAX as i128),
+        Type::IntLit(n) => (*n as i128, *n as i128),
+        Type::Union(vs) if !vs.is_empty() => {
+            let mut lo = i128::MAX;
+            let mut hi = i128::MIN;
+            for v in vs {
+                let (l, h) = int_key_range(v);
+                lo = lo.min(l);
+                hi = hi.max(h);
+            }
+            (lo, hi)
+        }
+        _ => (i64::MIN as i128, i64::MAX as i128),
+    }
+}
+
+/// The explicit allowed values of a map-key type that is a union made ONLY of int literals
+/// (`1 | 3`); empty for every other key type (a plain range check applies).
+fn int_key_literal_set(key: &Type) -> Vec<i128> {
+    match key {
+        Type::Union(vs) if !vs.is_empty() && vs.iter().all(|v| matches!(v, Type::IntLit(_))) => {
+            let mut out: Vec<i128> = vs.iter().filter_map(|v| if let Type::IntLit(n) = v { Some(*n as i128) } else { None }).collect();
+            out.sort();
+            out.dedup();
+            out
+        }
+        Type::IntLit(n) => vec![*n as i128],
+        _ => Vec::new(),
+    }
+}
 
 struct DescEncoder<'a> {
     buf: Vec<u8>,
@@ -1679,7 +1773,7 @@ impl<'a> DescEncoder<'a> {
             Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntLit(_)
             | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
             | Type::Float32 | Type::Float64 => true,
-            Type::Map { key, .. } => !key.is_integer(),
+            Type::Map { .. } => true,
             Type::Array(i) => self.needs_decode_walk(i, seen),
             Type::FixedArray(es) => es.iter().any(|e| self.needs_decode_walk(e, seen)),
             Type::Union(vs) => vs.iter().any(|v| self.needs_decode_walk(v, seen)),
@@ -1704,7 +1798,7 @@ impl<'a> DescEncoder<'a> {
             Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntLit(_)
             | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
             | Type::Float32 | Type::Float64 => true,
-            Type::Map { key, .. } => !key.is_integer(),
+            Type::Map { .. } => true,
             Type::Array(i) => self.value_needs_conv(i, seen),
             Type::FixedArray(es) => es.iter().any(|e| self.value_needs_conv(e, seen)),
             Type::Union(vs) => vs.iter().any(|v| self.value_needs_conv(v, seen)),
@@ -1763,16 +1857,37 @@ impl<'a> DescEncoder<'a> {
             // Opaque handles (e.g. `TarEntry`) are never `fromJson` targets — accept-any.
             | Type::Opaque(_) => self.put_u8(KIND_JSON),
             // String-keyed `{ String: T }` (#148): validate every value against `T` and convert.
-            Type::Map { key, value, .. } if !key.is_integer() => {
+            Type::Map { key, value, .. } => {
                 self.put_u8(KIND_MAP);
                 let slot = self.reserve_u32();
                 let needs = self.value_needs_conv(value, &mut Vec::new());
                 self.put_u8(needs as u8);
+                if key.is_int_map_key() {
+                    // #247: an integer-keyed `{ Int32: T }` map. JSON object keys are always
+                    // strings, so the decoder parses each key as an integer (rejecting
+                    // non-numeric / out-of-range ones) and rebuilds an int-keyed LinMap using the
+                    // same key kind the map-literal path allocates. Layout after `needs`:
+                    //   u8 key_class=1, u32 kind_flags, i128 lo, i128 hi (key range, LE).
+                    self.put_u8(1);
+                    let base: u32 = if key.is_dense_int_key() { 2 } else { 1 };
+                    let kind = base | if key.is_unsigned_map_key() { 0x100 } else { 0 };
+                    self.put_u32(kind);
+                    let (lo, hi) = int_key_range(key);
+                    self.buf.extend_from_slice(&lo.to_le_bytes());
+                    self.buf.extend_from_slice(&hi.to_le_bytes());
+                    // A union of int literals (`1 | 3`) admits exactly those keys: write the set
+                    // (u32 count, then i128 each); count 0 means "any key within [lo, hi]".
+                    let set = int_key_literal_set(key);
+                    self.put_u32(set.len() as u32);
+                    for v in set {
+                        self.buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                } else {
+                    self.put_u8(0);
+                }
                 let off = self.encode(value);
                 self.patch_u32(slot, off);
             }
-            // An integer-keyed map is not a fromJson target (JSON keys are strings): accept-any.
-            Type::Map { .. } => self.put_u8(KIND_JSON),
             Type::Array(inner) => {
                 self.put_u8(KIND_ARRAY);
                 let slot = self.reserve_u32();
