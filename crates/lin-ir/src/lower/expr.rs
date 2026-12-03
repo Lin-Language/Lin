@@ -1967,6 +1967,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     (obj_temp, key_temp)
                 }
             };
+            // #224: the intermediate of a chain `e["meta"]["file"]` is a +1 BOX (codegen's union read)
+            // typed as a nullable record, which nothing registered for release.
+            if is_nullable_sealed_record(&obj_ty)
+                && matches!(object.as_ref(), TypedExpr::Index { .. })
+                && matches!(key.as_ref(), TypedExpr::StringLit(..))
+                && !is_raw_nullable_ptr_expr(object)
+            {
+                builder.register_owned(obj_temp, Type::TypeVar(u32::MAX));
+            }
             let dst = builder.alloc_temp(result_type.clone());
             let obj_ty_is_sealed = is_sealed_scalar_repr(&obj_ty);
             let recv_is_map = index_receiver_is_map(&obj_ty);
@@ -1984,7 +1993,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let union_str_key_owned = is_union_ty(&obj_ty)
                 && matches!(key_ty, Type::Str | Type::StrLit(_))
                 && !obj_ty_is_sealed;
-            let result_is_fresh_owned = matches!(
+            // #224: a `(T | Null)["field"]` whose receiver is a BOXED value (a union / sum read such as
+            // `e["meta"]`, not a raw nullable struct pointer — those took the `nr_fld_*` offset path
+            // above) goes through codegen's tag-dispatch union read, which hands back a +1 BOX on every
+            // arm exactly like `union_str_key_owned`. `is_union_ty` is false for the nullable record, so
+            // the receiver fell through to `Borrow`: the result got a second `CloneBox` (leaking the
+            // original box) and a nullable-record result was never released at all.
+            let boxed_nr_recv = is_nullable_sealed_record(&obj_ty)
+                && matches!(key.as_ref(), TypedExpr::StringLit(..))
+                && matches!(key_ty, Type::Str | Type::StrLit(_))
+                && !is_raw_nullable_ptr_expr(object);
+            let result_is_fresh_owned = boxed_nr_recv || matches!(
                 crate::ownership_verify::index_result_convention(&obj_ty, &key_ty),
                 crate::ir::Convention::Own
             );

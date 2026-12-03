@@ -392,7 +392,11 @@ pub(crate) fn is_named_nullable_union(ty: &Type) -> bool {
     for m in members {
         match m {
             Type::Null => {}
-            Type::Named(_) => { has_named = true; }
+            // #224: `Named(sum) | Null` names a SUM, not a sealed record — it is never a raw `*sealed`.
+            Type::Named(n) => {
+                if Type::is_sum_alias_name(n) { return false; }
+                has_named = true;
+            }
             _ => return false,
         }
     }

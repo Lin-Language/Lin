@@ -672,7 +672,15 @@ impl<'ctx> Codegen<'ctx> {
                 let v = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let v_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
                 let freeze_fn = self.get_or_declare_fn("lin_freeze", ptr_ty.fn_type(&[ptr_ty.into()], false));
-                if Self::is_union_type(&v_ty) {
+                if (Self::is_sum_type(&v_ty) || Self::nullable_sum_type(&v_ty).is_some()) && v.is_pointer_value() {
+                    // #224: a RAW `*SumNode` (or nullable one) is a union TYPE but not a boxed TaggedVal.
+                    // Treating it as one passed the node to `lin_freeze` as a box and returned it as a
+                    // second owner, so the node was released twice. Seal the node graph in place
+                    // (null-safe, idempotent) and return the original pointer.
+                    let sf = self.get_or_declare_fn("lin_sumnode_freeze", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                    self.builder.call(sf, &[v.into()], "");
+                    v
+                } else if Self::is_union_type(&v_ty) {
                     // Already a boxed TaggedVal* — freeze it and return the same box.
                     self.builder.call(freeze_fn, &[v.into()], "ir_freeze").try_as_basic_value().unwrap_basic()
                 } else if v.is_pointer_value() {

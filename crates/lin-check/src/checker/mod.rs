@@ -530,10 +530,17 @@ impl Checker {
                     let mut visiting = std::collections::HashSet::new();
                     visiting.insert(name.clone());
                     if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
-                        if Type::register_sum_alias(name, &expanded)
-                            && !self.own_sum_aliases.iter().any(|(n, _)| n == name)
-                        {
-                            self.own_sum_aliases.push((name.clone(), expanded));
+                        if Type::register_sum_alias(name, &expanded) {
+                            if !self.own_sum_aliases.iter().any(|(n, _)| n == name) {
+                                self.own_sum_aliases.push((name.clone(), expanded));
+                            }
+                        } else if Type::register_union_alias(name, &expanded) {
+                            // #224: a union that is NOT an eligible sum still makes `Named(name) | Null` a
+                            // union slot (not a sealed-record pointer); persist it for cached loads.
+                            let key = format!("{}{}", crate::types::UNION_ALIAS_PREFIX, name);
+                            if !self.own_sum_aliases.iter().any(|(n, _)| *n == key) {
+                                self.own_sum_aliases.push((key, expanded));
+                            }
                         }
                     }
                 }

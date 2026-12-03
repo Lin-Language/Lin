@@ -653,7 +653,8 @@ impl Type {
                 for m in members {
                     match m {
                         Type::Null => {}
-                        Type::Named(_) => { has_named = true; }
+                        // #224: a `Named(sum) | Null` slot names a SUM, not a sealed record.
+                        Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; }
                         _ => { only_named_or_null = false; break; }
                     }
                 }
@@ -899,6 +900,7 @@ impl Type {
     /// expands `type n = …`, and by the checker for every top-level alias). See
     /// the sum gate (`sum_type_discriminant`, #163). Returns true when the alias is (now) registered.
     pub fn register_sum_alias(name: &str, ty: &Type) -> bool {
+        Type::register_union_alias(name, ty);
         // A sum with NULLABLE self-children (`Expr | Null` inside a variant, ADR-100) is only
         // eligible once its alias is registered (the gate checks the registry to tell a nullable
         // sum child from a variant record's own nullable self-reference), so register the
@@ -918,6 +920,30 @@ impl Type {
             }
             return false;
         }
+        true
+    }
+
+    /// True iff some sum type is registered under the alias `name`. A `Named(name) | Null` slot
+    /// then names a SUM (a `*SumNode` / boxed map), never a raw sealed-record pointer (#224).
+    pub fn is_ineligible_union_alias_name(name: &str) -> bool {
+        UNION_ALIASES.with(|m| m.borrow().contains(name))
+            && !SUM_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))
+    }
+
+    /// True iff `name` is a union alias that is NOT an eligible sum, or any sum alias (see above).
+    pub fn is_sum_alias_name(name: &str) -> bool {
+        SUM_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))
+            || UNION_ALIASES.with(|m| m.borrow().contains(name))
+    }
+
+    /// Record that alias `name` expands to a multi-variant union `ty` (two or more non-Null members).
+    /// Returns true when it did. A `T | Null` alias is a nullable record and is NOT registered.
+    pub fn register_union_alias(name: &str, ty: &Type) -> bool {
+        let Type::Union(vs) = ty else { return false };
+        if vs.iter().filter(|m| !matches!(m, Type::Null)).count() < 2 {
+            return false;
+        }
+        UNION_ALIASES.with(|m| m.borrow_mut().insert(name.to_string()));
         true
     }
 
@@ -998,6 +1024,11 @@ impl Type {
     /// exactly the aliases that module's own check registered.
     pub fn restore_sum_aliases(entries: &[(String, Type)]) {
         for (n, ty) in entries {
+            if let Some(un) = n.strip_prefix(UNION_ALIAS_PREFIX) {
+                Type::register_union_alias(un, ty);
+                continue;
+            }
+            Type::register_union_alias(n, ty);
             if let Some(tags) = Type::candidate_sum_tags(ty) {
                 Type::insert_sum_alias(n, tags, ty.clone());
             }
@@ -1034,6 +1065,7 @@ impl Type {
     /// Forget every registered sum alias (a new compilation starts).
     pub fn clear_sum_aliases() {
         SUM_ALIASES.with(|m| m.borrow_mut().clear());
+        UNION_ALIASES.with(|m| m.borrow_mut().clear());
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -1103,7 +1135,14 @@ thread_local! {
     /// Each entry keeps the expanded union too, so lookups compare layout, not just the name.
     static SUM_ALIASES: RefCell<std::collections::HashMap<String, Vec<(Vec<String>, Type)>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// Names of aliases whose expansion is a multi-variant UNION (an eligible sum or not): a
+    /// `Named(n) | Null` slot over one of them is a union, never a raw sealed-record pointer (#224).
+    static UNION_ALIASES: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
 }
+
+/// Prefix marking a `TypedModule.sum_aliases` entry that records a union alias (no sum gate).
+pub const UNION_ALIAS_PREFIX: &str = "union:";
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
