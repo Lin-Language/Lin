@@ -35979,3 +35979,94 @@ print(t)
 "#);
     assert_eq!(output, vec!["1000000"]);
 }
+
+#[test]
+fn test_local_closure_sum_param_issue_218() {
+    // #218: a closure value is a boxed-ABI wrapper, but a `*SumNode` (or `S | Null`) arg of a
+    // DIRECT call through a local closure was passed as the raw node, so the wrapper read it as a
+    // `TaggedVal*` and segfaulted. Covers plain, capturing, nullable, single-variant-narrowed
+    // arguments, and closures handed to a combinator / higher-order param.
+    let output = run_rc_strict(
+        r##"import { print } from "std/io"
+import { map } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Op = Neg | Add
+val ev = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+val w = (e: Ex): String => match e
+  is Num => "w(num)"
+  is Neg => "w(neg)"
+  is Add => "w(add)"
+val wn = (e: Ex | Null): String => match e
+  is Null => "w(null)"
+  is Num => "w(num)"
+  is Neg => "w(neg)"
+  is Add => "w(add)"
+val wo = (o: Op | Null): String => match o
+  is Null => "o(null)"
+  is Neg => "o(neg)"
+  is Add => "o(add)"
+val apply = (f: (Ex) => String, e: Ex): String => f(e)
+val mk = (n: Int32): Int32 =>
+  val e: Ex = { "k": "add", "l": { "k": "num", "v": n }, "r": { "k": "num", "v": 3 } }
+  val k = (x: Ex): Int32 => ev(x)
+  k(e)
+val mkCap = (n: Int32): Int32 =>
+  val e: Ex = { "k": "neg", "x": { "k": "num", "v": n } }
+  val k = (x: Ex): Int32 => ev(x) + n
+  k(e)
+val mkNull = (n: Int32): Int32 =>
+  val e: Ex = { "k": "neg", "x": { "k": "num", "v": n } }
+  val k = (x: Ex | Null): Int32 => match x
+    is Null => 100
+    else => ev(x)
+  k(e) + k(null)
+val mkMap = (n: Int32): Int32 =>
+  val es: Ex[] = [{ "k": "neg", "x": { "k": "num", "v": n } }]
+  val k = (x: Ex): Int32 => ev(x) + n
+  es.map(k)[0] + es.map((x: Ex): Int32 => ev(x) * 2)[0]
+val route = (e: Ex): String => match e
+  is Num => "num"
+  is Add => "add"
+  else =>
+    val a = (x: Ex): String => w(x)
+    val b = (x: Ex | Null): String => wn(x)
+    val c = (x: Op | Null): String => wo(x)
+    "${a(e)} ${b(e)} ${c(e)} ${apply(a, e)} ${apply(x => w(x), e)} ${[e].map(a)[0]}"
+val x: Ex = { "k": "neg", "x": { "k": "num", "v": 4 } }
+print(mk(2))
+print(mkCap(2))
+print(mkNull(2))
+print(mkMap(2))
+print(route(x))
+"##,
+    );
+    assert_eq!(
+        output,
+        vec!["5", "0", "98", "-4", "w(neg) w(neg) o(neg) w(neg) w(neg) w(neg)"]
+    );
+}
+
+#[test]
+fn test_same_named_local_closures_in_different_functions() {
+    // #218 (found while fixing it): local closures were emitted under their binding name, so two
+    // functions each binding a local `k` shared one symbol and the second called the first's body.
+    let output = run_rc_strict(
+        r##"import { print } from "std/io"
+val a = (n: Int32): Int32 =>
+  val k = (x: Int32): Int32 => x + 1
+  k(n)
+val b = (n: Int32): Int32 =>
+  val k = (x: Int32): Int32 => x * 10
+  k(n)
+print(a(2))
+print(b(2))
+"##,
+    );
+    assert_eq!(output, vec!["3", "20"]);
+}
