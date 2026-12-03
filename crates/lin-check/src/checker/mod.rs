@@ -136,6 +136,8 @@ pub struct Checker {
     pub(crate) object_map_reader_slots: std::collections::HashSet<usize>,
     /// Collected `replace` overrides (ADR-046), threaded into `TypedModule::replacements`.
     replacements: Vec<crate::typed_ir::Replacement>,
+    /// Sum aliases this module's own type decls registered (persisted as `TypedModule.sum_aliases`).
+    own_sum_aliases: Vec<(String, Type)>,
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
@@ -239,6 +241,7 @@ impl Checker {
             import_origins: std::collections::HashMap::new(),
             object_map_reader_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
+            own_sum_aliases: Vec::new(),
             stream_only_calls: Vec::new(),
             param_def_span_types: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -442,7 +445,7 @@ impl Checker {
                 exported_types,
                 replacements: self.replacements.clone(),
                 spec_origins: std::collections::HashMap::new(),
-                sum_aliases: Type::sum_alias_snapshot(),
+                sum_aliases: std::mem::take(&mut self.own_sum_aliases),
             };
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
             let subs = self.solved_type_vars.clone();
@@ -483,7 +486,11 @@ impl Checker {
                     let mut visiting = std::collections::HashSet::new();
                     visiting.insert(name.clone());
                     if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
-                        Type::register_sum_alias(name, &expanded);
+                        if Type::register_sum_alias(name, &expanded)
+                            && !self.own_sum_aliases.iter().any(|(n, _)| n == name)
+                        {
+                            self.own_sum_aliases.push((name.clone(), expanded));
+                        }
                     }
                 }
             }

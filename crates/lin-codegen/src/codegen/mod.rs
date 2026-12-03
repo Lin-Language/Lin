@@ -1527,6 +1527,11 @@ impl<'ctx> Codegen<'ctx> {
                                         if Self::is_union_type(ty) {
                                             return (v, false, false);
                                         }
+                                        // A sealed record side (`e == n`, `n: Num`) is MATERIALIZED to a
+                                        // fresh map box: release it fully, not just the shell.
+                                        if Self::box_value_yields_fresh_owned(ty) {
+                                            return (this.box_value(v, ty), true, false);
+                                        }
                                         (this.box_value(v, ty), false, true)
                                     };
                                     let (lb, l_own, l_shell) = box_side(self, lv, &l_ns, &lrepr, operand_ty);

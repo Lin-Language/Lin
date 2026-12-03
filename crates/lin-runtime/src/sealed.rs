@@ -153,8 +153,12 @@ unsafe fn release_field(payload: *mut u8, kind: u32) {
 /// Walk a sealed struct's field descriptor and release every heap field. Called by
 /// `lin_sealed_release` exactly once, when the refcount reaches zero, BEFORE freeing the block.
 /// No-op when the descriptor pointer is NULL (a scalar-only record).
+///
+/// A nested sealed child (`KIND_SEALED`, e.g. a recursive `T | Null` record's child) is pushed on
+/// `pending` instead of released recursively, so a deep chain of records is dropped in constant
+/// native stack by the callers' loop (`drop_pending`).
 #[inline]
-unsafe fn release_heap_fields(ptr: *mut u8) {
+unsafe fn release_heap_fields(ptr: *mut u8, pending: &mut crate::sumnode::DropStack) {
     let desc = desc_of(ptr);
     if desc.is_null() {
         return;
@@ -168,7 +172,34 @@ unsafe fn release_heap_fields(ptr: *mut u8) {
         let kind = *((ent.add(4)) as *const u32);
         // The field slot holds an owned heap-payload pointer (8 bytes).
         let slot = ptr.add(offset) as *mut *mut u8;
-        release_field(*slot, kind);
+        let payload = *slot;
+        if kind == KIND_SEALED && !payload.is_null() {
+            pending.push(payload);
+            continue;
+        }
+        release_field(payload, kind);
+    }
+}
+
+/// Release every deferred nested sealed child (see `release_heap_fields`) iteratively: each is one
+/// owned reference (the `lin_sealed_release_self` contract), whose own children join the stack.
+#[inline]
+unsafe fn drop_pending(pending: &mut crate::sumnode::DropStack) {
+    while let Some(p) = pending.pop() {
+        if crate::memory::RC_COUNT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let rc = p as *mut u32;
+        if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
+            continue;
+        }
+        *rc -= 1;
+        if *rc == 0 {
+            let size = *((p as *const u32).add(1)) as usize;
+            release_heap_fields(p, pending);
+            let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+            dealloc(p, layout);
+        }
     }
 }
 
@@ -201,10 +232,12 @@ pub unsafe extern "C" fn lin_sealed_release(ptr: *mut u8, size: usize) {
     }
     *rc -= 1;
     if *rc == 0 {
-        release_heap_fields(ptr);
+        let mut pending = crate::sumnode::DropStack::new();
+        release_heap_fields(ptr, &mut pending);
         let size = size.max(SEALED_HEADER);
         let layout = Layout::from_size_align_unchecked(size, 8);
         dealloc(ptr, layout);
+        drop_pending(&mut pending);
     }
 }
 
@@ -281,10 +314,12 @@ pub unsafe extern "C" fn retain_sealed_payload_fields(payload: *mut u8, desc: *c
 /// cold path is only reached for live heap allocations with no immortal flag. NOT null-safe.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_drop_at_zero(ptr: *mut u8, size: usize) {
-    release_heap_fields(ptr);
+    let mut pending = crate::sumnode::DropStack::new();
+    release_heap_fields(ptr, &mut pending);
     let size = size.max(SEALED_HEADER);
     let layout = Layout::from_size_align_unchecked(size, 8);
     dealloc(ptr, layout);
+    drop_pending(&mut pending);
 }
 
 /// Release a sealed-record struct, reading its byte `size` from the header (offset 4) instead of

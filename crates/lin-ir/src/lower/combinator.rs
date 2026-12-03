@@ -3520,10 +3520,16 @@ pub(crate) fn free_combinator_sealed_elem(elem: Temp, _iterable_ty: &Type, elem_
 
 /// A `map` result value that is a FRESH (+1) `*SumNode` / `S | Null` (a call or literal in the
 /// callback) is never moved into the output array: `push_output` stores a MATERIALIZED copy, so
-/// the node is released here (it leaked one tree per `map(x => build(x))` element). Skipped when
-/// the callback returned the element itself (`mapped == elem`), which the element reclaim frees.
-pub(crate) fn release_pushed_sum_result(mapped: Temp, mapped_ty: &Type, elem: Temp, builder: &mut FuncBuilder) {
-    if mapped != elem && (crate::repr::sum_type_eligible(mapped_ty) || is_nullable_sum(mapped_ty)) {
+/// the node is released here (it leaked one tree per `map(x => build(x))` element). `fresh` says
+/// the callback result carries its own +1 (a call result, or an inline body that is a fresh
+/// allocation): a BORROWED result (`x => t` returning a captured / local sum, or the element
+/// itself) has no reference to give up. A result still registered in a scope is released there.
+pub(crate) fn release_pushed_sum_result(mapped: Temp, mapped_ty: &Type, elem: Temp, fresh: bool, builder: &mut FuncBuilder) {
+    if fresh
+        && mapped != elem
+        && !builder.is_owned_in_scope(mapped)
+        && (crate::repr::sum_type_eligible(mapped_ty) || is_nullable_sum(mapped_ty))
+    {
         builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
     }
 }
@@ -3787,7 +3793,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             let mapped = call_body_direct(
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &cb_ret, b);
             push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
-            release_pushed_sum_result(mapped, &cb_ret, elem, b);
+            release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
             free_combinator_elem_box(elem, &elem_ty, b);
             free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         });
@@ -3827,7 +3833,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // `mapped` is the lambda's freshly-owned result (+1) — MOVE it into the result array.
             push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
-            release_pushed_sum_result(mapped, &mapped_ty, elem, b);
+            release_pushed_sum_result(mapped, &mapped_ty, elem, expr_is_fresh_alloc(&lam_body), b);
             free_combinator_elem_box(elem, &elem_ty, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; the body read a
             // copy out of it (scalar field / re-boxed object), so release it or it leaks per element.
@@ -3844,7 +3850,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         let mapped = call_body_closure(f, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &cb_ret, b);
         // `mapped` is the callback's freshly-owned result (+1) — MOVE it into the result array.
         push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
-        release_pushed_sum_result(mapped, &cb_ret, elem, b);
+        release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
         free_combinator_elem_box(elem, &elem_ty, b);
         free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
     });

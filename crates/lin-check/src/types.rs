@@ -811,7 +811,7 @@ impl Type {
                                 _ => None,
                             })
                             .collect();
-                        if tags.is_some_and(|t| Type::sum_alias_has_tags(n, &t)) {
+                        if tags.is_some_and(|t| Type::sum_alias_matches(n, &t, ty)) {
                             continue;
                         }
                         return None;
@@ -885,62 +885,94 @@ impl Type {
         if Type::sum_type_eligible(&sum) && Type::sum_self_alias_consistent(&sum) { Some(sum) } else { None }
     }
 
-    /// Record the discriminant list of a resolved type alias whose body is an eligible sum (called
-    /// by the resolver when it expands `type n = …`). See [`Type::sum_self_alias_consistent`].
-    pub fn register_sum_alias(name: &str, ty: &Type) {
+    /// Record a resolved type alias whose body is an eligible sum (called by the resolver when it
+    /// expands `type n = …`, and by the checker for every top-level alias). See
+    /// [`Type::sum_self_alias_consistent`]. Returns true when the alias is (now) registered.
+    pub fn register_sum_alias(name: &str, ty: &Type) -> bool {
         // A sum with NULLABLE self-children (`Expr | Null` inside a variant, ADR-100) is only
         // eligible once its alias is registered (the gate checks the registry to tell a nullable
         // sum child from a variant record's own nullable self-reference), so register the
-        // CANDIDATE discriminant list first and withdraw it if the sum turns out ineligible.
-        let Some(tags) = Type::candidate_sum_tags(ty) else { return };
-        let fresh = !Type::sum_alias_has_tags(name, &tags);
+        // CANDIDATE first and withdraw it if the sum turns out ineligible.
+        let Some(tags) = Type::candidate_sum_tags(ty) else { return false };
+        let fresh = !Type::sum_alias_matches(name, &tags, ty);
         if fresh {
-            Type::insert_sum_alias(name, tags.clone());
+            Type::insert_sum_alias(name, tags.clone(), ty.clone());
         }
         if !Type::sum_type_eligible(ty) || Type::sum_tags_of(ty).as_ref() != Some(&tags) {
             if fresh {
                 SUM_ALIASES.with(|m| {
                     if let Some(v) = m.borrow_mut().get_mut(name) {
-                        v.retain(|t| *t != tags);
+                        v.retain(|(t, u)| !(*t == tags && Type::same_sum_layout(u, ty)));
                     }
                 });
             }
+            return false;
         }
+        true
     }
 
-    fn insert_sum_alias(name: &str, tags: Vec<String>) {
+    fn insert_sum_alias(name: &str, tags: Vec<String>, ty: Type) {
         SUM_ALIASES.with(|m| {
             let mut m = m.borrow_mut();
             let v = m.entry(name.to_string()).or_default();
-            if !v.contains(&tags) {
-                v.push(tags);
+            if !v.iter().any(|(t, u)| *t == tags && Type::same_sum_layout(u, &ty)) {
+                v.push((tags, ty));
             }
         });
     }
 
-    /// True iff a sum alias `name` was registered with exactly the discriminant list `tags`.
-    pub fn sum_alias_has_tags(name: &str, tags: &[String]) -> bool {
-        SUM_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| v.iter().any(|t| t == tags)))
-    }
-
-    /// Every registered sum alias (name, discriminant list) — persisted with a `TypedModule` so a
-    /// cache hit re-registers what a fresh check would have (see `restore_sum_aliases`).
-    pub fn sum_alias_snapshot() -> Vec<(String, Vec<String>)> {
+    /// True iff a sum alias `name` was registered with the discriminant list `tags` AND the same
+    /// node layout as `sum` (ADR-100 review): two modules may each define an `Expr`, so a bare
+    /// name is not an identity — the registered union must have `sum`'s variants, field names,
+    /// field order and slot types (a recursive child matches in any expansion).
+    pub fn sum_alias_matches(name: &str, tags: &[String], sum: &Type) -> bool {
         SUM_ALIASES.with(|m| {
-            let mut out: Vec<(String, Vec<String>)> = m
-                .borrow()
-                .iter()
-                .flat_map(|(n, v)| v.iter().map(move |t| (n.clone(), t.clone())))
-                .collect();
-            out.sort();
-            out
+            m.borrow()
+                .get(name)
+                .is_some_and(|v| v.iter().any(|(t, u)| t == tags && Type::same_sum_layout(u, sum)))
         })
     }
 
-    /// Re-register sum aliases recorded by [`Type::sum_alias_snapshot`] (a cached module load).
-    pub fn restore_sum_aliases(entries: &[(String, Vec<String>)]) {
-        for (n, t) in entries {
-            Type::insert_sum_alias(n, t.clone());
+    /// Structural node-layout equality of two candidate sum unions, without consulting the sum
+    /// gate (it is used BY the gate): the same variants in order, each with the same ordered field
+    /// names, each field the same type or both a recursive-child shape (`Named`, a union of
+    /// records / `Named`s, or either of those plus `Null`).
+    fn same_sum_layout(a: &Type, b: &Type) -> bool {
+        fn child_like(t: &Type) -> bool {
+            match t {
+                Type::Named(_) => true,
+                Type::Union(ms) => {
+                    ms.iter().any(|m| matches!(m, Type::Named(_) | Type::Object { .. } | Type::Union(_)))
+                        && ms.iter().all(|m| matches!(m, Type::Named(_) | Type::Object { .. } | Type::Union(_) | Type::Null))
+                }
+                _ => false,
+            }
+        }
+        fn nullable(t: &Type) -> bool {
+            matches!(t, Type::Union(ms) if ms.iter().any(|m| matches!(m, Type::Null)))
+        }
+        let (Type::Union(va), Type::Union(vb)) = (a, b) else { return false };
+        va.len() == vb.len()
+            && va.iter().zip(vb.iter()).all(|(x, y)| match (x, y) {
+                (Type::Object { fields: fx, .. }, Type::Object { fields: fy, .. }) => {
+                    fx.len() == fy.len()
+                        && fx.iter().zip(fy.iter()).all(|((nx, tx), (ny, ty))| {
+                            nx == ny
+                                && (tx == ty
+                                    || (child_like(tx) && child_like(ty) && nullable(tx) == nullable(ty)))
+                        })
+                }
+                _ => false,
+            })
+    }
+
+    /// Re-register sum aliases a module recorded (`TypedModule.sum_aliases`, a cached module load):
+    /// exactly the aliases that module's own check registered.
+    pub fn restore_sum_aliases(entries: &[(String, Type)]) {
+        for (n, ty) in entries {
+            if let Some(tags) = Type::candidate_sum_tags(ty) {
+                Type::insert_sum_alias(n, tags, ty.clone());
+            }
         }
     }
 
@@ -984,7 +1016,7 @@ impl Type {
     pub fn sum_self_alias_consistent(sum: &Type) -> bool {
         let Some(n) = Type::sum_recursive_self_name(sum) else { return true };
         let Some(tags) = Type::sum_tags_of(sum) else { return false };
-        Type::sum_alias_has_tags(&n, &tags)
+        Type::sum_alias_matches(&n, &tags, sum)
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -1051,7 +1083,8 @@ thread_local! {
     /// the resolver and read by [`Type::sum_self_alias_consistent`] (#163, ADR-099).
     /// A name maps to every discriminant list registered under it (two modules may each define
     /// an `Expr`), so the registry only grows during a compilation.
-    static SUM_ALIASES: RefCell<std::collections::HashMap<String, Vec<Vec<String>>>> =
+    /// Each entry keeps the expanded union too, so lookups compare layout, not just the name.
+    static SUM_ALIASES: RefCell<std::collections::HashMap<String, Vec<(Vec<String>, Type)>>> =
         RefCell::new(std::collections::HashMap::new());
 }
 
