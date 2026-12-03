@@ -907,6 +907,7 @@ pub(crate) fn lower_match(
         && arms.iter().all(|a| {
             Type::same_sum_tags(&a.body.ty(), result_type)
                 || matches!(&a.body, TypedExpr::MakeObject { spreads, .. } if spreads.is_empty())
+                || narrowed_sum_slot_read(&a.body, result_type, builder, ctx)
         });
     let branch_owned = is_nullable_sum(result_type)
         || sum_arms_direct
@@ -985,6 +986,14 @@ pub(crate) fn lower_match(
         let lit_target = sum_literal_target(result_type);
         let (arm_raw, arm_ty) = match lit_target.as_ref().and_then(|lt| try_lower_sum_literal(&arm.body, lt, builder, ctx)) {
             Some(t) => (t, lit_target.clone().unwrap()),
+            None if sum_arms_direct && narrowed_sum_slot_read(&arm.body, result_type, builder, ctx) => {
+                // #213: an arm returning the narrowed scrutinee (`is Num => e`) forwards the SUM
+                // value itself. Lowering the narrowing Coerce (sum -> variant record) and
+                // re-projecting it back built two fresh nodes nothing released. Forward the raw
+                // node (borrowed): `coerce_if_branch` below takes the merge's own +1.
+                super::rc::lower_sum_scrutinee_raw(&arm.body, builder, ctx)
+                    .expect("narrowed_sum_slot_read checked")
+            }
             None => (lower_expr(&arm.body, builder, ctx), arm.body.ty()),
         };
         if !builder.is_current_block_terminated() {
@@ -1090,6 +1099,18 @@ pub(crate) fn lower_match(
         builder.register_owned(result_dst, result_type.clone());
     }
     result_dst
+}
+
+/// A match-arm body that is a bare read of a plain slot physically holding a `*SumNode` of the
+/// match's own sum type, merely NARROWED by the checker to a variant (`is Num => e` / `else => e`
+/// where `e: Ex`): the narrowing is an identity on the node, so the arm can forward the sum itself.
+fn narrowed_sum_slot_read(body: &TypedExpr, result_type: &Type, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    if !super::rc::is_sum_scrutinee_slot(body, builder, ctx) {
+        return false;
+    }
+    let TypedExpr::LocalGet { slot, .. } = body else { return false };
+    let Some(t) = builder.slots.get(slot) else { return false };
+    builder.temp_types.get(t).is_some_and(|st| Type::same_sum_tags(st, result_type))
 }
 
 pub enum PatternTest {
