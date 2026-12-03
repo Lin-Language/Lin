@@ -26346,7 +26346,7 @@ print(n == x)
 fn test_sum_and_record_deep_chains_drop_iteratively() {
     // PR #198 review: dropping a 200000-deep tree recursed once per level whichever child slot the
     // chain runs through (left- or right-leaning sum, a recursive `T | Null` record) and overflowed
-    // the stack. The drop walks now use an explicit work stack. Also covers a captured `var` of a
+    // the stack. The drop walks recurse to a bounded depth, then switch to an explicit work stack. Also covers a captured `var` of a
     // plain sum reassigned in a closure (its release-old used `lin_tagged_release` on a node).
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { range, for } from "std/iter"

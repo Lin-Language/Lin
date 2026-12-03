@@ -1275,6 +1275,21 @@ No other benchmark moved by more than the noise floor.
 
 Reproduce with `benchmarks/ab.sh <lin-binary> <out.tsv>` once per compiler (`SRCS="$(ls benchmarks/compare/*/*.lin)"` for the cross-language programs). Note that two programs named `recursion` exist (`benchmarks/recursion.lin` and `benchmarks/compare/recursion/recursion.lin`), so do not build both into one output directory by basename. There is no `perf` access on the audit machine (`perf_event_paranoid=4`); `valgrind --tool=callgrind` gives per-function instruction counts on the unstripped runtime symbols.
 
+### 5.25 Bounded-recursion drop of recursive children (issue #260) — 2026-12-03
+
+#198 made sealed/sum drops iterative (a `DropStack` for every nested child), which cost `compare/interp` about 8% (82 to 88-91 ms). Drops now recurse directly down to `MAX_DROP_DEPTH` (64) levels, the original code shape, and only a child at the bound is handed to a cold iterative loop that finishes its whole subtree in constant native stack (a 200000-deep left- or right-leaning chain still drops under `ulimit -s 1024`). Release builds, min of 7, two interleaved rounds, same machine state; "#198" is the master before this change, "pre" is `4727a51e` (before #198):
+
+| Benchmark | pre ms | #198 ms | now ms |
+|---|---:|---:|---:|
+| compare/interp | 81-86 | 86-97 | 81-87 (83 / 82 in the cleanest round) |
+| compare/binarytrees | 173-180 | 172-179 | 171-176 |
+| sum_nullable_child | 2483 (pre-ADR-100) | 163-165 | 153-160 |
+| sum_nullable_param | 116-119 | 97-100 | 97-98 |
+| micro_sum_nullable_record | 950-978 | 203-205 | 204-208 |
+| micro_sum_variant_self_alias | 1225-1227 | 86-89 | 81-83 |
+
+Two non-obvious details. (1) Fewer instructions was not faster: a first version with a depth-threaded `release_node` and a `DropStack` argument ran fewer instructions than master yet 10-20% slower on `binarytrees`/`sum_nullable_child`; recursive `drop_rec` must be `#[inline(never)]` (inlined, the recursive closure body bloated and `binarytrees` lost 8%). (2) Child free order matters on a balanced tree: the sum-node walk releases heap fields in reverse descriptor order (right child first), which matches the old stack's pop order and is what keeps `sum_nullable_child` fast; the sealed walk keeps forward order (`interp`).
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the
