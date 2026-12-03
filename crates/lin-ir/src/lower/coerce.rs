@@ -753,6 +753,15 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         if is_sealed_scalar_repr(param_ty) {
             builder.register_owned(dst, param_ty.clone());
         }
+        // A packed sealed record flowing into a BOXED-object param (a record type with a
+        // non-packable field, e.g. `String | Null`): codegen materializes a fresh `LinMap` the
+        // callee only borrows. Own it so the call scope releases it (#250).
+        if is_sealed_scalar_repr(arg_ty)
+            && matches!(param_ty, Type::Object { .. })
+            && !is_sealed_scalar_repr(param_ty)
+        {
+            builder.register_owned(dst, param_ty.clone());
+        }
         // A `*SumNode` arg flowing into a NON-sum union param (`S | Null`, Json): codegen MATERIALIZES
         // it into a fresh boxed map (`TaggedVal*` + `LinObject`) the callee only borrows. Register
         // it owned so the call scope releases it, else every call leaks the whole subtree (#159).
@@ -1514,6 +1523,15 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
     {
         // `*SumNode` bound into a non-sum union slot (`val o: Ex | Null = e`): codegen MATERIALIZES a
         // fresh independent boxed map; the source node keeps its own scope. Own the box (#159).
+        builder.register_owned(coerced, slot_ty.clone());
+    } else if coerced != t
+        && is_sealed_scalar_repr(value_ty)
+        && matches!(slot_ty, Type::Object { .. })
+        && !is_sealed_scalar_repr(slot_ty)
+    {
+        // A packed sealed record bound to a BOXED-object slot (a record type with a non-sealable
+        // field, e.g. `{ v: Int32, n: Int32 | Null }`): codegen MATERIALIZES a fresh independent
+        // `LinMap` (+1); the source keeps its own scope. Own the map or it leaks (#250).
         builder.register_owned(coerced, slot_ty.clone());
     } else {
         let _ = register_nr_projection(t, coerced, value_ty, slot_ty, builder);

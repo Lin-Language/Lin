@@ -417,6 +417,20 @@ pub(crate) fn inline_lambda_body_tracking_elem_boxes(
             {
                 elem_boxes.push(bound);
             }
+            // A BORROWED concrete heap element (String / Array / boxed Object — NOT a packed sealed
+            // record, whose box RETAINS the struct) bound to a union/Json param (a generic `T` lambda
+            // param left un-substituted in an anon-struct specialization, e.g. `reverse$Obj_..`'s
+            // `arr.for(item => …)`): codegen's box wraps the pointer WITHOUT bumping its rc, so the
+            // 16-byte shell is the only fresh allocation and nothing reclaimed it (#240).
+            if bound != *t
+                && is_union_ty(&param.ty)
+                && !is_union_ty(arg_ty)
+                && !is_sealed_scalar_repr(arg_ty)
+                && matches!(arg_ty, Type::Str | Type::Array(_) | Type::Object { .. })
+                && !crate::repr::sum_type_eligible(arg_ty)
+            {
+                elem_boxes.push(bound);
+            }
             builder.slots.insert(param.slot, bound);
         }
     }
@@ -3204,11 +3218,16 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         });
         builder.terminate(Terminator::Jump(header));
         builder.switch_to(exit);
+        // A union/Json element read is a fresh +1 box (`lin_array_get_tagged`); the kept one is the
+        // result, so the caller owns it — register it or every hit leaks the box + inner (#242).
+        let own = is_union_ty(&elem_ty);
         if !matches!(result_type, Type::TypeVar(_)) {
             let dst = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::Coerce { dst, src: result, from_ty: json, to_ty: result_type.clone() });
+            if own { builder.register_owned(dst, result_type.clone()); }
             return dst;
         }
+        if own { builder.register_owned(result, result_type.clone()); }
         return result;
     }
 
@@ -3332,11 +3351,16 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 
         builder.switch_to(exit);
         // Coerce result to the declared return type (T | Null).
+        // A union/Json element read is a fresh +1 box (`lin_array_get_tagged`); the kept one is the
+        // result, so the caller owns it — register it or every hit leaks the box + inner (#242).
+        let own = is_union_ty(&elem_ty);
         if !matches!(result_type, Type::TypeVar(_)) {
             let dst = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::Coerce { dst, src: result, from_ty: json, to_ty: result_type.clone() });
+            if own { builder.register_owned(dst, result_type.clone()); }
             return dst;
         }
+        if own { builder.register_owned(result, result_type.clone()); }
         return result;
     }
 
@@ -3456,11 +3480,14 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
     builder.terminate(Terminator::Jump(header2));
 
     builder.switch_to(exit2);
+    // The kept element is a fresh +1 box (`lin_array_get_tagged`) the caller owns (#242).
     if !matches!(result_type, Type::TypeVar(_)) {
         let dst = builder.alloc_temp(result_type.clone());
         builder.emit(Instruction::Coerce { dst, src: result2, from_ty: json, to_ty: result_type.clone() });
+        builder.register_owned(dst, result_type.clone());
         return dst;
     }
+    builder.register_owned(result2, result_type.clone());
     result2
 }
 
@@ -3819,7 +3846,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &cb_ret, b);
             push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
             release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
-            free_combinator_elem_box(elem, &elem_ty, b);
+            free_combinator_elem_box_full(elem, &elem_ty, b);
             free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         });
         return out;
@@ -3859,7 +3886,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             // `mapped` is the lambda's freshly-owned result (+1) — MOVE it into the result array.
             push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
             release_pushed_sum_result(mapped, &mapped_ty, elem, expr_is_fresh_alloc(&lam_body), b);
-            free_combinator_elem_box(elem, &elem_ty, b);
+            free_combinator_elem_box_full(elem, &elem_ty, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; the body read a
             // copy out of it (scalar field / re-boxed object), so release it or it leaks per element.
             free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
@@ -3876,7 +3903,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         // `mapped` is the callback's freshly-owned result (+1) — MOVE it into the result array.
         push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
         release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
-        free_combinator_elem_box(elem, &elem_ty, b);
+        free_combinator_elem_box_full(elem, &elem_ty, b);
         free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
     });
     out

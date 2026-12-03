@@ -1118,7 +1118,9 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
 /// Look up `key` (String map). Returns borrowed pointer or null if absent.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) -> *const TaggedVal {
-    if map.is_null() || (*map).ctrl.is_null() || (*map).len == 0 {
+    // A string key never matches an int-keyed map (SwissTable or dense). Dense maps' `ctrl` is a
+    // presence bitmap (`cap/8` bytes), so probing it as `cap` control bytes read out of bounds (#256).
+    if map.is_null() || (*map).ctrl.is_null() || (*map).len == 0 || (*map).key_kind != KEY_KIND_STRING {
         return std::ptr::null();
     }
     let khash = hash_string_key(key);
@@ -1285,7 +1287,7 @@ pub unsafe extern "C" fn lin_map_get_bytes(
     key_ptr: *const u8,
     key_len: u32,
 ) -> *const TaggedVal {
-    if map.is_null() || (*map).ctrl.is_null() || (*map).len == 0 {
+    if map.is_null() || (*map).ctrl.is_null() || (*map).len == 0 || (*map).key_kind != KEY_KIND_STRING {
         return std::ptr::null();
     }
     let bytes = std::slice::from_raw_parts(key_ptr, key_len as usize);
