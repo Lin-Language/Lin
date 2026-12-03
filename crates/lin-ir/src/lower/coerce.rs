@@ -1091,6 +1091,12 @@ pub(crate) fn try_lower_sum_literal(
             TypedExpr::StringLit(s, _, _) => crate::repr::sumnode_variant_by_disc(slot_ty, s),
             _ => None,
         });
+    // Bail BEFORE lowering any field (a field expression with side effects must not be lowered twice
+    // when the caller falls back to the generic path): the discriminant value must be a string
+    // literal naming a known variant.
+    if variant_fields.is_none() {
+        return None;
+    }
     // The unique recursive self-name: a variant field typed `Named(self_name)` is a recursive child
     // whose CHILD SUM TYPE is `slot_ty` itself (direct self-recursion). Used to push a nested literal
     // into the right child sum slot so it constructs a `SumNode`.

@@ -462,6 +462,13 @@ pub unsafe fn tagged_to_json(tv: *const u8) -> serde_json::Value {
             });
             serde_json::Value::Object(smap)
         }
+        crate::tagged::TAG_SUMNODE => {
+            let m = crate::map::dynamic_to_map(t);
+            let tmp = TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: m as u64 };
+            let v = tagged_to_json(&tmp as *const TaggedVal as *const u8);
+            crate::map::lin_map_release(m);
+            v
+        }
         _ => serde_json::Value::Null,
     }
 }
