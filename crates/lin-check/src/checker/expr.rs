@@ -3063,11 +3063,14 @@ impl Checker {
         let mut typed_elements: Vec<TypedExpr> = Vec::new();
         let mut typed_spreads: Vec<(usize, TypedExpr)> = Vec::new();
         let mut elem_types: Vec<Type> = Vec::new();
+        // `elem_types` index of each plain (non-spread) element, by plain-element position.
+        let mut plain_slots: Vec<usize> = Vec::new();
 
         for elem in elements {
             match elem {
                 ArrayElement::Expr(e) => {
                     let te = self.infer_expr(e)?;
+                    plain_slots.push(elem_types.len());
                     elem_types.push(te.ty());
                     typed_elements.push(te);
                 }
@@ -3120,10 +3123,7 @@ impl Checker {
                 let is_empty_lit = matches!(plain_exprs.get(i), Some(Expr::Array(es, _, _)) if es.is_empty());
                 if is_empty_lit && matches!(te.ty(), Type::Array(ref inner) if matches!(**inner, Type::Never)) {
                     if let Ok(t) = self.check_expr(plain_exprs[i], &sibling) {
-                        // keep `elem_types` in step (spreads shift positions, so match by value)
-                        if let Some(slot) = elem_types.iter_mut().find(|t| matches!(t, Type::Array(inner) if matches!(**inner, Type::Never))) {
-                            *slot = t.ty();
-                        }
+                        elem_types[plain_slots[i]] = t.ty();
                         *te = t;
                     }
                 }

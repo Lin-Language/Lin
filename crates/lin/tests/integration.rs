@@ -34840,6 +34840,7 @@ print("a\tb\\c\"d\u{41}\$x")
 print("${1 + 1}\u{1F600}")
 "#);
     assert_eq!(output, vec!["a\tb\\c\"dA$x", "2😀"]);
+}
 
 #[test]
 fn test_numeric_repr_review_fixes_205() {
@@ -34892,4 +34893,74 @@ val sf: Int64 = 5000000000 + 1u8
 print(sf)
 "#);
     assert!(err.contains("out of range for type UInt8"), "got: {}", err);
+}
+
+/// #180 review: `Named`/`Object` coverage must not match by bare name across modules. An imported
+/// recursive `Node` is NOT covered by an `is Node` arm naming a different local `Node`.
+#[test]
+fn test_same_named_local_type_does_not_cover_imported_recursive_node() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_samename_{}", id));
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("a.lin"), r#"type Node = { "v": Int32, "next": Node | Null, "w": Int32 | Null }
+export val first = (): Node | Null => { "v": 1, "next": null, "w": null }
+"#).unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, r#"import { print } from "std/io"
+import { first } from "./a"
+type Node = { "s": String }
+val nx = first()
+match nx
+  is Null => print("none")
+  is Node => print("node")
+"#).unwrap();
+    let out = lin_cmd().args(["check", main.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert!(!out.status.success(), "expected non-exhaustive error, got:\n{text}");
+    assert!(text.contains("non-exhaustive match: the following types are not covered: Node"), "{text}");
+}
+
+/// #195 review: the checker and the monomorphizer must bind a variable seen at two types the
+/// same way (the wider `Int32 | Null` wins), including a runtime `null`.
+#[test]
+fn test_generic_conflicting_bindings_join_consistently() {
+    let output = run(r#"import { print } from "std/io"
+val pick = <T>(b: T | Null, a: T): T | Null => b ?? a
+val x: Int32 | Null = 5
+val y: Int32 | Null = null
+print(pick(x, y))
+print(pick(y, x))
+print(pick(y, y))
+"#);
+    assert_eq!(output, vec!["5", "5", "null"]);
+}
+
+/// #197 review: a bad escape in an object-type key, a string singleton type, an object pattern
+/// key and an import path reports the escape error, not a generic one.
+#[test]
+fn test_invalid_escape_reported_in_type_and_pattern_positions() {
+    for (src, what) in [
+        ("type T = { \"a\\q\": Int32 }\n", "type key"),
+        ("type T = \"a\\q\"\n", "string singleton type"),
+        ("val f = (x: AnyVal) =>\n  match x\n    is { \"a\\q\": v } => v\n    else => 0\n", "pattern key"),
+        ("import { z } from \"a\\q\"\n", "import path"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains("unknown escape sequence `\\q`"), "{what}: {err}");
+    }
+}
+
+/// #196 review: an empty literal's type slot is tracked by its own element index, so a spread
+/// before or after it cannot be updated by mistake.
+#[test]
+fn test_flatten_empty_literal_after_spread_of_empties() {
+    let output = run(r#"import { print } from "std/io"
+import { flatten } from "std/iter"
+val e: Int32[][] = [[2]]
+print([[1], ...e, []].flatten())
+print([[], ...e, [3]].flatten())
+"#);
+    assert_eq!(output, vec!["[1, 2]", "[2, 3]"]);
 }

@@ -296,7 +296,24 @@ impl Parser {
         }
     }
 
+    /// If the current token is a string literal with an invalid escape (`InvalidString`), report
+    /// its diagnostic, consume it and return true. Lets every string-expecting site (keys, types,
+    /// patterns, imports) give the clear escape error instead of a generic one (#197).
+    pub(crate) fn report_invalid_string(&mut self) -> bool {
+        if let TokenKind::InvalidString(msg) = self.peek_kind() {
+            let span = self.current_span();
+            self.diagnostics.push(Diagnostic::error(span, msg));
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn expect_string(&mut self) -> String {
+        if self.report_invalid_string() {
+            return String::new();
+        }
         if let TokenKind::StringLit(s) = self.peek_kind() {
             self.advance();
             s

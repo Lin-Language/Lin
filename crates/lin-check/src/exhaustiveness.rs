@@ -471,8 +471,14 @@ fn types_overlap(a: &Type, b: &Type) -> bool {
     // resolved record it names (`Object { name: Some("Node"), .. }`, what an `is Node` arm
     // carries) are the same type — their bodies differ only in expansion depth (#180).
     match (a, b) {
-        (Type::Named(n), Type::Object { name: Some(m), .. })
-        | (Type::Object { name: Some(m), .. }, Type::Named(n)) => return n == m,
+        // Names are bare display strings with no module scope, so a name match alone could equate
+        // an imported recursive `Node` with a local, unrelated `Node`. Require the record to
+        // actually self-reference `n` (a recursive alias), which a same-named plain record
+        // cannot satisfy.
+        (Type::Named(n), Type::Object { name: Some(m), fields, .. })
+        | (Type::Object { name: Some(m), fields, .. }, Type::Named(n)) => {
+            return n == m && fields.values().any(|f| mentions_named(f, n));
+        }
         _ => {}
     }
     // Int8/Int16/Int32/UInt8/UInt16/UInt32 all have tag 2 — an `is Int32` arm covers Int32 only.
@@ -485,6 +491,16 @@ fn type_admits_null(t: &Type) -> bool {
     match t {
         Type::Null => true,
         Type::Union(vs) => vs.iter().any(type_admits_null),
+        _ => false,
+    }
+}
+
+/// True if `t` mentions `Named(n)` anywhere (directly, or inside a union / array member).
+fn mentions_named(t: &Type, n: &str) -> bool {
+    match t {
+        Type::Named(m) => m == n,
+        Type::Union(ms) | Type::FixedArray(ms) => ms.iter().any(|m| mentions_named(m, n)),
+        Type::Array(e) => mentions_named(e, n),
         _ => false,
     }
 }

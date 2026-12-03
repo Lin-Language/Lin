@@ -306,6 +306,16 @@ fn erase_nonconcrete_typevars(ty: &Type) -> Type {
 fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
     match (pattern, actual) {
         (Type::TypeVar(id), t) if *id >= GENERIC_TV_BASE && *id != u32::MAX => {
+            // First-wins, except a later binding that WIDENS the first (`Int32` then
+            // `Int32 | Null`) replaces it — the same rule as the checker's `collect_type_subs`.
+            match subs.get(id) {
+                Some(Type::Union(_)) | None => {}
+                Some(prev) if matches!(t, Type::Union(ms) if ms.iter().any(|m| m == prev)) => {
+                    subs.insert(*id, t.clone());
+                    return;
+                }
+                _ => return,
+            }
             subs.entry(*id).or_insert_with(|| t.clone());
         }
         (Type::Array(p), Type::Array(a)) => collect_subs(p, a, subs),
