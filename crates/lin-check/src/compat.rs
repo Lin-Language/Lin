@@ -236,6 +236,9 @@ pub fn is_compatible_env(
         // concrete element type would be misread (boxed value as flat scalar). Reject
         // `AnyVal[] -> T[]` (ADR-093); decode via `fromJson`/narrowing instead.
         (Type::Array(a), Type::Array(b)) if anyval_into_concrete(a, b, env) => false,
+        // Mutable containers are INVARIANT in their numeric element type (ADR-102): a widening
+        // `UInt8[] -> Int32[]` would let the receiver write an out-of-range value into the narrow array.
+        (Type::Array(a), Type::Array(b)) if numeric_widened(a, b) => false,
         (Type::Array(a), Type::Array(b)) => is_compatible_env(a, b, env, lenient_json, depth),
 
         // Fixed arrays hold their elements the same way: reject AnyVal element -> concrete (ADR-093).
@@ -345,7 +348,7 @@ pub fn is_compatible_env(
         (Type::Map { value: v1, .. }, Type::Map { key: k2, value: v2, .. })
             if matches!(**k2, Type::Str) && matches!(**v2, Type::TypeVar(n) if n == u32::MAX) =>
         {
-            is_compatible_env(v1, v2, env, lenient_json, depth)
+            !numeric_widened(v1, v2) && is_compatible_env(v1, v2, env, lenient_json, depth)
         }
 
         // A fixed `Object` RECORD flowing into a map parameter whose key is a QUANTIFIED-GENERIC
@@ -370,6 +373,7 @@ pub fn is_compatible_env(
         // structured decode in user code).
         // `{ K: AnyVal } -> { K: Concrete }` is rejected (ADR-093): no value conversion happens.
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if anyval_into_concrete(v1, v2, env) => false,
+        (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if numeric_widened(v1, v2) => false,
         (Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. }) => k1 == k2 && is_compatible_env(v1, v2, env, lenient_json, depth),
 
         _ => false,
@@ -398,6 +402,12 @@ fn mentions_anyval(t: &Type, env: Option<&TypeEnv>, any_typevar: bool, depth: us
 /// True when a container's element/value/field type is (or contains, via union/alias) the dynamic
 /// `AnyVal` and the target's contains none. Containers are not converted on assignment, so the
 /// contents would be read back in the wrong representation (ADR-093).
+/// True when `from` and `to` are distinct numeric types (so `from -> to` would be a numeric
+/// widening). Used to make Array/Map element types invariant (ADR-102).
+fn numeric_widened(from: &Type, to: &Type) -> bool {
+    from.is_numeric() && to.is_numeric() && from != to
+}
+
 fn anyval_into_concrete(from: &Type, to: &Type, env: Option<&TypeEnv>) -> bool {
     mentions_anyval(from, env, false, 0) && !mentions_anyval(to, env, true, 0)
 }
@@ -601,6 +611,9 @@ fn explain_walk(
             if k1 != k2 {
                 out.push(format!("the key type `{k1}` doesn't match `{k2}`"));
             } else {
+                if numeric_widened(v1, v2) {
+                    out.push(format!("`{{ {k1}: {v1} }}` is not assignable to `{{ {k2}: {v2} }}` because maps are mutable (the receiver could write a `{v2}` value the `{v1}` map cannot hold); copy with `.map(...)`/`fromEntries` or change the declared type"));
+                }
                 if anyval_into_concrete(v1, v2, env) {
                     out.push(format!("a map of `AnyVal` values is not converted to `{v2}` values; decode it with `fromJson` or narrow each value (no implicit AnyVal -> concrete container coercion)"));
                 }
@@ -611,6 +624,9 @@ fn explain_walk(
 
         // Array / Array
         (Type::Array(a), Type::Array(b)) => {
+            if numeric_widened(a, b) {
+                out.push(format!("`{a}[]` is not assignable to `{b}[]` because arrays are mutable (the receiver could write a `{b}` value the `{a}` array cannot hold); copy with `.map(...)` or change the declared type"));
+            }
             if anyval_into_concrete(a, b, env) {
                 out.push(format!("an `AnyVal` array is not converted to `{b}` elements; decode it with `fromJson` or narrow each element (no implicit AnyVal -> concrete container coercion)"));
             }

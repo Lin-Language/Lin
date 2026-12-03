@@ -3993,15 +3993,16 @@ fn test_flat_array_widening_bind() {
     // (zext/sext/sitofp/fpext) at the coercion site — so indexed reads and the whole-array view AGREE.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
+import { map } from "std/iter"
 val bytes: UInt8[] = [10, 20, 30, 40]
-val asInt: Int32[] = bytes
+val asInt: Int32[] = bytes.map((b: UInt8): Int32 => b)
 print("whole: ${asInt.toString()}")   // [10, 20, 30, 40]
 print("idx0: ${asInt[0].toString()}") // 10 (was 673059850 — 4 bytes read as one i32)
 print("idx3: ${asInt[3].toString()}") // 40
 
 // Int32[] -> Float64[]: each element converted via sitofp at the bind, both views agree.
 val ints: Int32[] = [1, 2, 3]
-val flts: Float64[] = ints
+val flts: Float64[] = ints.map((i: Int32): Float64 => i)
 print("fidx: ${flts[1].toString()}")   // 2.0
 print("fwhole: ${flts.toString()}")    // [1.0, 2.0, 3.0]
 "#);
@@ -4009,6 +4010,31 @@ print("fwhole: ${flts.toString()}")    // [1.0, 2.0, 3.0]
         output,
         vec!["whole: [10, 20, 30, 40]", "idx0: 10", "idx3: 40", "fidx: 2.0", "fwhole: [1.0, 2.0, 3.0]"]
     );
+}
+
+/// #110 / ADR-102: mutable containers are invariant in their numeric element type.
+#[test]
+fn test_mutable_containers_invariant_in_numeric_element() {
+    let err = run_expect_err(r#"val f = (m: { String: Int32 }): Int32 => 1
+val u: { String: UInt8 } = { "a": 1 }
+f(u)
+"#);
+    assert!(err.contains("maps are mutable"), "{err}");
+    let err = run_expect_err(r#"val g = (a: Int32[]): Int32 => 1
+val b: UInt8[] = [1, 2]
+g(b)
+"#);
+    assert!(err.contains("arrays are mutable"), "{err}");
+    // fresh literals are never aliased
+    let out = run(r#"import { print } from "std/io"
+val g = (a: Int32[]): Int32 => a[1]
+val xs: Int64[] = [1, 2]
+val m: { String: Int64 } = { "a": 1 }
+print(g([5, 6]))
+print(xs[1])
+print(m["a"])
+"#);
+    assert_eq!(out, vec!["6", "2", "1"]);
 }
 
 #[test]
@@ -13271,11 +13297,12 @@ fn test_generic_push_concrete_object_element_reads_back() {
     let out = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push } from "std/array"
+import { map } from "std/iter"
 type Field = { "tag": Int32, "bytes": Int32[] }
 val out: Field[] = []
 push(out, { "tag": 5, "bytes": [1, 2, 3] })
 val b: UInt8[] = [7, 8]
-push(out, { "tag": b[0], "bytes": b })
+push(out, { "tag": b[0], "bytes": b.map((x: UInt8): Int32 => x) })
 print(toString(out[0]["tag"]))
 print(toString(out[1]["tag"]))
 print(toString(out[1]["bytes"]))
@@ -13372,13 +13399,21 @@ print(sayHello(o))
 // item must clobber `T` to `Int32` (the runtime coerces it down to a byte). The narrow
 // record-omission guard must NOT fire here (numeric, not a deficient-record conflict).
 #[test]
-fn test_generic_push_int32_into_uint8_array_still_coerces() {
+fn test_generic_push_int32_into_uint8_array_needs_explicit_narrowing() {
+    let err = run_expect_err(r#"import { push } from "std/array"
+val encodeField = (buf: UInt8[], tag: Int32): Null =>
+  push(buf, tag)
+val buf: UInt8[] = []
+encodeField(buf, 5)
+"#);
+    assert!(err.contains("not assignable"), "{err}");
     let out = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push } from "std/array"
+import { toUInt8 } from "std/number"
 type Field = { "tag": Int32, "bytes": Int32[] }
 val encodeField = (buf: UInt8[], field: Field): Null =>
-  push(buf, field["tag"])
+  push(buf, toUInt8(field["tag"]))
 val buf: UInt8[] = []
 val f: Field = { "tag": 5, "bytes": [1, 2] }
 encodeField(buf, f)
@@ -24569,7 +24604,7 @@ fn test_empty_array_arg_into_multi_array_union_param() {
     let output = run(r#"import { print } from "std/io"
 import { length } from "std/array"
 val h = <T>(a: T[] | String[], b: T[], g: (T) => Boolean): Int32 => length(a) + length(b)
-val u: UInt8[] = [1, 2]
+val u: Int64[] = [1, 2]
 print(h([], u, (x: Int64) => x > 1))
 "#);
     assert_eq!(output, vec!["2"]);
@@ -32859,15 +32894,16 @@ fn test_array_literal_expected_type_rejects_mismatched_spread() {
 #[test]
 fn test_array_branch_value_widens_to_expected_array() {
     let out = run(r#"import { print } from "std/io"
-val xs: Int32[] = [1, 2, 3]
+val xs: Int64[] = [1, 2, 3]
+val ys: Int64[] = [3]
 val c = true
-val f = (): Int64[] => if c then xs else [3]
-val v: Int64[] = if c then xs else [3]
+val f = (): Int64[] => if c then xs else ys
+val v: Int64[] = if c then xs else ys
 val w: Int64[] = if c then [1, 2] else [3]
 val m = (): Int64[] =>
   match c
     is true => xs
-    else => [3]
+    else => ys
 print(f()[2] * 4000000000)
 print(v[2] * 4000000000)
 print(w[1] * 4000000000)
