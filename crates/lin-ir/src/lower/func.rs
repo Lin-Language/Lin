@@ -795,7 +795,8 @@ pub(crate) fn lower_function_expr_with_id(
             // MakeCell dominates the FreeCell (LLVM SSA dominance). A cell created inside a
             // conditional/loop branch is left leaking (sound — see `created_cells` doc).
             .filter(|(c, _, blk)| {
-                *blk == BlockId(0)
+                (*blk == BlockId(0)
+                    || block_dominates_exit_acyclic(&inner_builder.blocks, *blk, inner_builder.current_block))
                     && !inner_builder.escaping_cells.contains(c)
                     && !return_keep.contains(c)
             })
@@ -903,13 +904,22 @@ pub(crate) fn lower_function_expr_with_id(
             // source's reference; the source's scope-exit release is SUPPRESSED (the slot is
             // recorded as moved-out below) so the fd closes exactly once, on the worker that owns
             // the env copy. The affine check (Stage 6) guarantees the source never touches it again.
-            capture_temps.push(base);
-            capture_kinds.push(CaptureRelease::Move);
-            // Suppress the source's scope-exit release of this very temp — its +1 has been
-            // transferred to the env. Without this, the source scope AND the worker's
-            // `release_env_copy` would both release the same boxed-stream pointer (double-free /
-            // double-close). `unregister_owned` is the established "ownership moved out" hook.
-            builder.unregister_owned(base);
+            // A source NOT owned in this scope (a borrowed param: its caller releases it) has no +1 to
+            // hand over — moving it verbatim would make the caller AND the worker release the same
+            // box (double free). Take the env its own reference with a CloneBox instead.
+            if builder.is_owned_in_scope(base) {
+                capture_temps.push(base);
+                capture_kinds.push(CaptureRelease::Move);
+                // Suppress the source's scope-exit release of this very temp — its +1 has been
+                // transferred to the env, so the source scope and the worker's `release_env_copy`
+                // never both release the same boxed-stream pointer (double-free / double-close).
+                builder.unregister_owned(base);
+            } else {
+                let owned = builder.alloc_temp(cap.ty.clone());
+                builder.emit(Instruction::CloneBox { dst: owned, src: base, ty: cap.ty.clone() });
+                capture_temps.push(owned);
+                capture_kinds.push(CaptureRelease::Move);
+            }
         } else if crate::repr::sum_type_eligible(&cap.ty) {
             // A `*SumNode` (ADR-064) is a raw refcounted node, not a box: retain it and release
             // it with the sumnode release (deep-copied across threads by `clone_sumnode`).
@@ -1166,4 +1176,52 @@ fn capture_value_ty(cap: &Capture, builder: &FuncBuilder) -> Type {
         }
     }
     cap.ty.clone()
+}
+
+/// True when `cand` (a non-entry block) provably dominates `exit` AND is executed at most once per
+/// call: every entry->exit path passes through it (exit is unreachable from the entry once `cand` is
+/// removed) and it is not on a cycle. A cell created in such a block (e.g. after a top-level
+/// `val x = if … else …`, which opens a merge block) is initialised before the function-exit
+/// `FreeCell`, so freeing it there is sound (#273: `drop`'s `var i` cell leaked 4 B/call). A function
+/// with a tail-call back-edge is excluded (its body re-runs).
+fn block_dominates_exit_acyclic(blocks: &[BasicBlock], cand: BlockId, exit: BlockId) -> bool {
+    use std::collections::{HashMap, HashSet};
+    let index: HashMap<BlockId, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let succs = |b: &BasicBlock| -> Vec<BlockId> {
+        match &b.terminator {
+            Terminator::Jump(t) => vec![*t],
+            Terminator::CondJump { then_block, else_block, .. } => vec![*then_block, *else_block],
+            Terminator::Switch { cases, default, .. } => {
+                let mut v: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
+                v.push(*default);
+                v
+            }
+            _ => vec![],
+        }
+    };
+    if blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+        return false;
+    }
+    let (Some(_), Some(_)) = (index.get(&cand), index.get(&exit)) else { return false };
+    // Reachability from `start` avoiding `skip`.
+    let reach = |start: BlockId, skip: Option<BlockId>| -> HashSet<BlockId> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(b) = stack.pop() {
+            if Some(b) == skip || !seen.insert(b) { continue; }
+            if let Some(&i) = index.get(&b) {
+                stack.extend(succs(&blocks[i]));
+            }
+        }
+        seen
+    };
+    let entry = blocks[0].id;
+    if cand == entry { return true; }
+    if reach(entry, Some(cand)).contains(&exit) { return false; }
+    // Not on a cycle: cand is unreachable from its own successors.
+    let own = &blocks[index[&cand]];
+    for s in succs(own) {
+        if reach(s, None).contains(&cand) { return false; }
+    }
+    true
 }

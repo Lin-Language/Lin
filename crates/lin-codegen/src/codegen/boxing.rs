@@ -569,6 +569,21 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// FULLY release the fresh +1 boxes (a sealed record materialised to a `LinMap` by
+    /// `box_value`) that an indirect closure call's args were boxed into. The boxed-ABI callee only
+    /// borrows its args (its wrapper projects a fresh copy), so the caller owns these (#262). Skipped
+    /// when pointer-equal to the call's result (a union-returning closure may return an arg box +0).
+    pub(crate) fn release_owned_arg_boxes_if_distinct(&mut self, boxes: &[BasicValueEnum<'ctx>], result: BasicValueEnum<'ctx>) {
+        if boxes.is_empty() || !result.is_pointer_value() { return; }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let f = self.get_or_declare_fn("lin_tagged_release_if_distinct", self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        for b in boxes {
+            if b.is_pointer_value() {
+                self.builder.call(f, &[(*b).into(), result.into()], "");
+            }
+        }
+    }
+
     /// After an INDIRECT closure call whose concrete (non-union) return was unboxed out of the
     /// boxed-ABI return `TaggedVal*`: free that box's 16-byte SHELL. The wrapper boxed the callee's
     /// result into a fresh box (cached small-int/bool boxes are immutable statics, which

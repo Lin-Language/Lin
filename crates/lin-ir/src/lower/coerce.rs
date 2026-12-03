@@ -723,6 +723,13 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         if matches!(arg_ty, Type::Named(_)) && is_sealed_scalar_repr(param_ty) {
             builder.register_owned(dst, param_ty.clone());
         }
+        // Likewise a boxed Json/generic-`T` (`TypeVar`) arg into a SEALED record param (an un-substituted
+        // generic lambda param passed on to a typed callback: `arr.for(item => keyFn(item))`): the
+        // unbox PROJECTS a fresh +1 struct the callee only borrows (#262: countBy/groupBy/scan/… leaked
+        // one struct per element).
+        if matches!(arg_ty, Type::TypeVar(_)) && is_sealed_scalar_repr(param_ty) {
+            builder.register_owned(dst, param_ty.clone());
+        }
         return dst;
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array
@@ -1409,6 +1416,19 @@ pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, sl
         return true;
     }
     if coerced != t && (is_fresh_nr_projection(value_ty, slot_ty) || is_fresh_nr_box(value_ty, slot_ty)) {
+        builder.register_owned(coerced, slot_ty.clone());
+        return true;
+    }
+    false
+}
+
+/// A boxed union / Json value (e.g. a `lin_array_slice_dyn` result) coerced into a packed
+/// sealed-record ARRAY slot is PROJECTED by `sealed_array_project_owned` into a fresh +1 array
+/// independent of the source box. When the result is then stored (retained) into a cell / global,
+/// that projection's own +1 must be reclaimed: register it for scope-exit release (#273: `sliding`
+/// leaked one packed array per call). Returns true when registered.
+pub(crate) fn register_sealed_array_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> bool {
+    if coerced != t && is_sealed_scalar_array(slot_ty) && is_union_ty(value_ty) && !is_sealed_scalar_array(value_ty) {
         builder.register_owned(coerced, slot_ty.clone());
         return true;
     }

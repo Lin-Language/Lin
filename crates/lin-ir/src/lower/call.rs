@@ -73,7 +73,6 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
     let a = widened.as_ref().unwrap_or(a);
     let t = lower_expr(a, builder, ctx);
     let coerced = lower_coerce_arg(t, &a.ty(), param_ty, builder);
-    move_streamish_arg(&a.ty(), coerced, builder);
     coerced
 }
 
@@ -93,16 +92,6 @@ fn widen_narrowed_sum_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &Func
         _ => Type::same_sum_tags(&stored, param_ty),
     };
     same_node.then_some(w)
-}
-
-/// A streamish ARGUMENT is MOVED into the callee (streams brief §7/§9): the callee/worker takes
-/// ownership of the boxed-stream pointer, so the caller must NOT release it at scope exit.
-/// Unregister the lowered arg temp from the caller's owning scope. The affine check guarantees
-/// the caller never uses it again. No-op for non-stream args.
-pub(crate) fn move_streamish_arg(arg_ty: &Type, t: Temp, builder: &mut FuncBuilder) {
-    if type_is_streamish_ir(arg_ty) {
-        builder.unregister_owned(t);
-    }
 }
 
 /// Lower argument `i` of a call, combining two concerns:
@@ -167,7 +156,6 @@ pub(crate) fn lower_call_arg_tracked(
         let raw = lower_expr(a, builder, ctx);
         let coerced = lower_coerce_arg(raw, &a.ty(), param_ty, builder);
         let tracked = if coerced != raw { Some(raw) } else { None };
-        move_streamish_arg(&a.ty(), coerced, builder);
         return (coerced, tracked);
     }
     // Combinator callback position: enable the safe captured-cell context while lowering.
@@ -876,16 +864,6 @@ pub(crate) fn lower_intrinsic_call(
                 *last = boxed;
                 ns_elem_boxed = true;
             }
-        }
-    }
-
-    // `.promise()` MOVES its stream argument onto the worker (Stage 8): the runtime takes
-    // ownership of the boxed-stream pointer, so the caller must NOT release it (handoff). Suppress
-    // the source temp's scope-exit release — without this the caller AND the worker would both
-    // release the box (double-free / double-close). The affine check guarantees no further use.
-    if matches!(intrinsic, Intrinsic::StreamPromise) {
-        if let Some(&arg0) = lowered_args.first() {
-            builder.unregister_owned(arg0);
         }
     }
 

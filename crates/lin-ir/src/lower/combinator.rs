@@ -431,6 +431,17 @@ pub(crate) fn inline_lambda_body_tracking_elem_boxes(
             {
                 elem_boxes.push(bound);
             }
+            // A PACKED sealed-record element bound to a union/Json param is boxed by a fresh
+            // `lin_box_record` (+1, RETAINS the struct): shell-only reclaim would leak the box AND the
+            // retained struct (#262: `scan`/`takeWhile`/`groupBy`/… over sealed elements). Nothing else
+            // owns it, so the inline body scope releases it fully (kept if the body returns it).
+            if bound != *t
+                && is_union_ty(&param.ty)
+                && !is_union_ty(arg_ty)
+                && is_sealed_scalar_repr(arg_ty)
+            {
+                builder.register_owned(bound, param.ty.clone());
+            }
             builder.slots.insert(param.slot, bound);
         }
     }
@@ -3255,13 +3266,18 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         // A union/Json element read is a fresh +1 box (`lin_array_get_tagged`); the kept one is the
         // result, so the caller owns it — register it or every hit leaks the box + inner (#242).
         let own = is_union_ty(&elem_ty);
+        // A PACKED sealed-record element is kept as a `lin_box_record` box (+1, RETAINS the struct):
+        // that fresh phi box is the caller's to release too, on top of the projection the coerce
+        // below makes (#273: `find` leaked a box + a struct per hit).
+        let own_box = is_sealed_scalar_repr(&elem_ty);
+        if own_box { builder.register_owned(result, json.clone()); }
         if !matches!(result_type, Type::TypeVar(_)) {
             let dst = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::Coerce { dst, src: result, from_ty: json, to_ty: result_type.clone() });
-            if own { builder.register_owned(dst, result_type.clone()); }
+            if own || own_box { builder.register_owned(dst, result_type.clone()); }
             return dst;
         }
-        if own { builder.register_owned(result, result_type.clone()); }
+        if own && !own_box { builder.register_owned(result, result_type.clone()); }
         return result;
     }
 
@@ -3388,13 +3404,18 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         // A union/Json element read is a fresh +1 box (`lin_array_get_tagged`); the kept one is the
         // result, so the caller owns it — register it or every hit leaks the box + inner (#242).
         let own = is_union_ty(&elem_ty);
+        // A PACKED sealed-record element is kept as a `lin_box_record` box (+1, RETAINS the struct):
+        // that fresh phi box is the caller's to release too, on top of the projection the coerce
+        // below makes (#273: `find` leaked a box + a struct per hit).
+        let own_box = is_sealed_scalar_repr(&elem_ty);
+        if own_box { builder.register_owned(result, json.clone()); }
         if !matches!(result_type, Type::TypeVar(_)) {
             let dst = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::Coerce { dst, src: result, from_ty: json, to_ty: result_type.clone() });
-            if own { builder.register_owned(dst, result_type.clone()); }
+            if own || own_box { builder.register_owned(dst, result_type.clone()); }
             return dst;
         }
-        if own { builder.register_owned(result, result_type.clone()); }
+        if own && !own_box { builder.register_owned(result, result_type.clone()); }
         return result;
     }
 
@@ -4833,6 +4854,10 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     // Coerce the Json accumulator back to the declared result type. A sum-eligible union is
     // physically a `*SumNode`, not a boxed value, so it is projected out of the Json box.
     if is_union_ty(result_type) && !crate::repr::sum_type_eligible(result_type) {
+        // The phi owns the final accumulator box (a fresh +1: the cloned init, or the last callback
+        // result) and a union result hands it to the caller AS the value — register it so the
+        // enclosing scope releases it (#273: `minBy`/`maxBy`'s `_reduceJ` leaked one box + pair per call).
+        builder.register_owned(acc, result_type.clone());
         acc
     } else {
         let out = builder.alloc_temp(result_type.clone());

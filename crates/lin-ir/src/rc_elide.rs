@@ -202,8 +202,13 @@ fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention
                 // SOUNDNESS: the Release must be reached on EVERY path leaving the
                 // Retain. If the release block only post-dominates the retain block
                 // along some successor edges, eliding the Retain leaks on the others.
+                // ...and every path TO the Release must pass through the Retain's block: a Release
+                // also reachable from an entry path that skips the Retain (e.g. a `match`/`if` merge
+                // after an arm that retained plus an arm that did not) would lose its decrement on
+                // that other path -- a leak on the bypassing path (#272: generic stream `collect`).
                 let release_postdominates =
-                    postdom.post_dominates(release_block_id, retain_block_id);
+                    postdom.post_dominates(release_block_id, retain_block_id)
+                        && !release_reachable_bypassing(func, retain_block_id, release_block_id);
                 // Liveness gate: a pair is elided either when the Release is the
                 // temp's true last-use (the normal last-drop case), OR when the full
                 // path tail→intermediates→prefix is interference-free (`tail_clean &&
@@ -671,6 +676,36 @@ impl PostDom {
 }
 
 /// Extract successor BlockIds from a terminator.
+/// True when `release_block` is reachable from the function entry along a path that does NOT pass
+/// through `retain_block` (and the two blocks differ). Eliding a cross-block Retain/Release pair is
+/// only balanced on every path when the Retain's block DOMINATES the Release's block; otherwise the
+/// Release's decrement is also needed by the bypassing path, which has no Retain to cancel it.
+fn release_reachable_bypassing(func: &LinFunction, retain_block: BlockId, release_block: BlockId) -> bool {
+    if retain_block == release_block {
+        return false;
+    }
+    let Some(entry) = func.blocks.first().map(|b| b.id) else { return false };
+    if entry == retain_block {
+        return false;
+    }
+    let succs: HashMap<BlockId, Vec<BlockId>> =
+        func.blocks.iter().map(|b| (b.id, terminator_successors(&b.terminator))).collect();
+    let mut seen: HashSet<BlockId> = HashSet::new();
+    let mut stack = vec![entry];
+    while let Some(b) = stack.pop() {
+        if b == retain_block || !seen.insert(b) {
+            continue;
+        }
+        if b == release_block {
+            return true;
+        }
+        if let Some(ss) = succs.get(&b) {
+            stack.extend(ss.iter().copied());
+        }
+    }
+    false
+}
+
 fn terminator_successors(term: &Terminator) -> Vec<BlockId> {
     match term {
         Terminator::Jump(b) => vec![*b],
@@ -893,7 +928,9 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
             }
 
             // STEP 4: Verify Bm (release block) post-dominates B0 (clone block).
-            if !postdom.post_dominates(release_block_id, clone_block_id) {
+            if !postdom.post_dominates(release_block_id, clone_block_id)
+                || release_reachable_bypassing(func, clone_block_id, release_block_id)
+            {
                 continue;
             }
 
@@ -1132,7 +1169,9 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, V
             }
 
             // STEP 4: Verify release block post-dominates retain block.
-            if !postdom.post_dominates(release_block_id, retain_block_id) {
+            if !postdom.post_dominates(release_block_id, retain_block_id)
+                || release_reachable_bypassing(func, retain_block_id, release_block_id)
+            {
                 continue;
             }
 

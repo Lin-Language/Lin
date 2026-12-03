@@ -310,8 +310,8 @@ pub unsafe extern "C" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
 }
 
 /// `.promise()` (streams brief §5, Stage 8): MOVE the stream pipeline `s` onto a NEW worker
-/// thread that drives it to EOF, and return a `Promise<Null | Error>`. The stream pointer is
-/// handed off VERBATIM (the IR suppresses the caller's release via the move), so the worker owns
+/// thread that drives it to EOF, and return a `Promise<Null | Error>`. The worker takes its own
+/// reference to the stream (the caller keeps and releases its own), so the worker owns
 /// the whole pipeline graph — disjoint from the parent's, keeping non-atomic RC sound. A fault
 /// inside a transform closure is caught at the async boundary (`with_async_boundary`) and surfaces
 /// as the awaited `Error` (ADR-045 / §32.2.2). The worker closes the fd exactly once.
@@ -327,9 +327,17 @@ pub unsafe extern "C" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
     }
     let inner = Arc::new((Mutex::new(PromiseState::Pending), Condvar::new()));
     let inner_for_thread = Arc::clone(&inner);
-    // The stream box pointer is Send-by-handoff: the parent will not touch it again (the move
-    // suppressed its release), so the worker is its sole owner. Carry it as a usize.
-    let stream_addr = s as usize;
+    // The caller BORROWS `s` (like every other stream op: it releases its own reference at scope
+    // exit, #272), so the worker takes its OWN shell + `StreamBox` reference (atomic rc). The
+    // pointer is Send-by-handoff: the parent will not touch the stream again (affine), so the
+    // worker is the only user of the graph. Carry it as a usize.
+    // A non-stream value (the in-band `Error` map of a failed `readStream`) is NOT cloned: its
+    // non-atomic refcount would be shared with the worker thread. Resolve it eagerly on THIS thread
+    // (`drain` surfaces the carried error as the awaited result) and spawn nothing.
+    if (*(s as *const crate::tagged::TaggedVal)).tag != crate::tagged::TAG_STREAM {
+        return lin_make_promise(crate::stream::lin_stream_drain(s));
+    }
+    let stream_addr = crate::tagged::lin_tagged_clone(s) as usize;
     let handle = std::thread::spawn(move || {
         let s = stream_addr as *mut u8;
         let outcome = crate::fault::with_async_boundary(|| {
