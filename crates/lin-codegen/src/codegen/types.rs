@@ -846,6 +846,14 @@ impl<'ctx> Codegen<'ctx> {
         matches!(fty, Type::Named(n) if n == self_name) || Self::is_sum_nullable_child(fty, self_name)
     }
 
+    /// True when `fty` is a NULLABLE RECORD slot of a sum variant (ADR-101): `P | Null` with `P` a
+    /// sealed record (resolved), or the `Named(n) | Null` self-reference of a variant record's own
+    /// alias. The slot holds a raw nullable `*sealed P` (`KIND_SEALED`). Callers test
+    /// [`Self::is_sum_recursive_child`] FIRST: a nullable SUM child is also `Named(n) | Null`.
+    pub(crate) fn is_sum_nullable_record_field(fty: &Type) -> bool {
+        Self::nullable_sealed_record_type(fty).is_some() || Self::is_named_nullable_union(fty)
+    }
+
     /// True when `fty` is a NULLABLE recursive self-child slot (`Named(self_name) | Null`) of an
     /// eligible sum — the sum gate admits that shape only when `self_name` names the sum itself.
     pub(crate) fn is_sum_nullable_child(fty: &Type, self_name: &str) -> bool {

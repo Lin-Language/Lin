@@ -1,0 +1,33 @@
+// Micro: a recursive sum whose variants carry a nullable RECORD field (`Meta | Null`, issue #87
+// stage 3, ADR-101). Builds a depth-20 binary tree (1M leaves), half the nodes with a `Meta`, and
+// sums it, reading the record through the narrowed variant. Before ADR-101 the nullable record
+// field made the whole sum a boxed union (every node a string-keyed map).
+import { print } from "std/io"
+type Meta = { "line": Int32, "col": Int32 }
+type Num = { "k": "num", "v": Int64, "meta": Meta | Null }
+type Add = { "k": "add", "meta": Meta | Null, "l": Expr, "r": Expr }
+type Expr = Num | Add
+val meta = (d: Int32): Meta | Null => if d % 2 == 0 then { "line": d, "col": 1 } else null
+val build = (d: Int32): Expr =>
+  if d == 0 then
+    {
+      "k": "num",
+      "v": 1,
+      "meta": meta(d)
+    }
+  else
+    {
+      "k": "add",
+      "meta": meta(d),
+      "l": build(d - 1),
+      "r": build(d - 1)
+    }
+val lineOf = (m: Meta | Null): Int64 =>
+  match m
+    is Meta => m["line"]
+    else => 0
+val sumN = (e: Expr): Int64 =>
+  match e
+    is Num => e["v"] + lineOf(e["meta"])
+    is Add => lineOf(e["meta"]) + sumN(e["l"]) + sumN(e["r"])
+print(sumN(build(20)))

@@ -1512,6 +1512,20 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
             return s;
         }
+        // A `*SumNode` operand (a sum value interpolated: `"${e}"`) is not a `TaggedVal*`: the
+        // tagged formatter read its refcount word as a tag (`"true"`). Materialize it to a fresh
+        // boxed map first and release the box after formatting.
+        if val.is_pointer_value() {
+            if let Some(sum_ty) = repr.and_then(|r| r.sumnode_sum_ty()).cloned() {
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let map = self.sumnode_materialize_to_map(val, &sum_ty, llvm_fn);
+                let boxed = self.box_map_of(map);
+                let s = self.builder.call(self.rt.tagged_to_string, &[boxed.into()], "sn_ttos")
+                    .try_as_basic_value().unwrap_basic();
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                return s;
+            }
+        }
         self.compile_to_string_value(val, ty)
     }
 

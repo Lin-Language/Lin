@@ -653,6 +653,7 @@ fn resolve_named_cycle(
                     // ADR-099 / #163: remember which discriminants the alias `name` really has, so
                     // a sub-union that still carries `Named(name)` children is not taken for it.
                     if visiting.is_empty() {
+                        let _ = Type::register_record_alias(name, &expanded);
                         let _ = Type::register_sum_alias(name, &expanded);
                     }
                     Ok(expanded.with_type_name(name))
