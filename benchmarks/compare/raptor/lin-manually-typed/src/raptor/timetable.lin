@@ -45,12 +45,13 @@ export val packDeparture = (t: Time, pickUp: Boolean): Time => if pickUp then t 
 
 // Descriptor for one route — where its data lives in the global flat arrays, plus its dimensions.
 // (`numStops` is constant across the route's trips; trip t's data starts at the *Base offsets + t*…)
+// Fields:
+//   stopTimesBase   -> stopTimes[]
+//   routeStopsBase  -> routeStops[]
+//   tripsBase       -> tripServiceId[] / tripIds[]
+//   numStops        stops per trip on this route
+//   numTrips        trips on this route
 export type Route = { "stopTimesBase": Offset, "routeStopsBase": Offset, "tripsBase": Offset, "numStops": UInt32, "numTrips": UInt32 }
-// → stopTimes[]
-// → routeStops[]
-// → tripServiceId[] / tripIds[]
-// stops per trip on this route
-// trips on this route
 
 // Index into the global trip-major `stopTimes` array for this route's trip `tripIndex` at stop
 // position `stopPos`: `stopTimesBase + tripIndex*numStops + stopPos`.
@@ -72,14 +73,14 @@ export type Transfer = { "origin": StopIntId, "destination": StopIntId, "duratio
 export type TransfersByOrigin = { StopIntId: Transfer[] }
 
 // Timetable as per Raptor paper's design (int packed arrays)
+//   routes.routes          indexed by RouteIntId
+//   routes.routeStops      each route's stop sequence, concatenated (slice at routeStopsBase)
+//   trips.stopTimes        all stop times, route["stopTimesBase"] + t*numStops + s
+//   trips.tripServiceId    tripId -> serviceId
+//   trips.services         packed service array
+//   trips.tripIds          tripId -> trip id string (journey output only, cold)
+//   stops.stopIds          stopCode -> stopId
+//   stops.stopNames        stopId -> stopCode
+//   stops.transfers        stopId -> Transfers[]
+//   stops.interchange      stopId -> Time
 export type Timetable = { "routes": { "routes": Route[], "routeStops": StopIntId[] }, "trips": { "stopTimes": StopTimeEntry[], "tripServiceId": ServiceIntId[], "services": Service[], "tripIds": String[] }, "stops": { "stopIds": { StopId: StopIntId }, "stopNames": String[], "transfers": TransfersByOrigin, "interchange": Interchange } }
-// indexed by RouteIntId
-// each route's stop sequence, concatenated (slice at routeStopsBase)
-// all stop times, route["stopTimesBase"] + t*numStops + s
-// tripId → serviceId
-// packed service array
-// tripId → trip id string (journey output only, cold)
-// stopCode → stopId
-// stopId → stopCode
-// stopId -> Transfers[]
-// stopId -> Time

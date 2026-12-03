@@ -38715,3 +38715,29 @@ print(t)
 "#);
     assert_eq!(output, vec!["200000"]);
 }
+
+#[test]
+fn test_frozen_record_array_append_then_push_and_set_is_mutable() {
+    // `append` over a frozen (0xFE-repacked) record array must yield a fresh MUTABLE 0xFD array:
+    // sealed `push` / index-set write 8-byte pointer slots, which corrupted a 0xFE stride buffer.
+    // (The array is built in a function so its elements are exclusively owned and freeze repacks it.)
+    let output = run(r#"import { print } from "std/io"
+import { frozen } from "std/async"
+import { append, push, length } from "std/array"
+type P = { "x": Int32, "name": String }
+val mk = (): P[] =>
+  var a: P[] = []
+  a.push({ "x": 1, "name": "a" })
+  a.push({ "x": 2, "name": "b" })
+  a
+val b = frozen(mk()).append({ "x": 3, "name": "c" })
+b.push({ "x": 4, "name": "d" })
+b[0] = { "x": 9, "name": "z" }
+print(b.length())
+print(b[0]["x"])
+print(b[0]["name"])
+print(b[1]["name"])
+print(b[3]["name"])
+"#);
+    assert_eq!(output, vec!["4", "9", "z", "b", "d"]);
+}

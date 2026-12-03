@@ -30,6 +30,8 @@ export val service1: Service = {
 
 var tripCounter = 0
 
+// Unique serviceId per trip: the timetable builder dedupes services BY serviceId (the real GTFS
+// invariant), so tests that give a trip its own (possibly mutated) calendar must not share an id.
 export val t = (stopTimes: StopTime[]): Trip =>
   val id = tripCounter
   tripCounter = tripCounter + 1
@@ -39,8 +41,6 @@ export val t = (stopTimes: StopTime[]): Trip =>
     "serviceId": "svc${id}",
     "service": service1
   }
-// Unique serviceId per trip: the timetable builder dedupes services BY serviceId (the real GTFS
-// invariant), so tests that give a trip its own (possibly mutated) calendar must not share an id.
 
 // st(stop, arr, dep): arr/dep may be null.
 // arrivalTime = arr ?? dep; departureTime = dep ?? arr; dropOff = arr != null; pickUp = dep != null.

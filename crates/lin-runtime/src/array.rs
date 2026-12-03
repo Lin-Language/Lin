@@ -1816,13 +1816,12 @@ unsafe fn alloc_like(src: *const LinArray, extra: u64) -> *mut LinArray {
     use crate::tagged::*;
     let et = if src.is_null() { 0xFF } else { (*src).elem_tag };
     let cap = (if src.is_null() { 0 } else { (*src).len }) + extra;
-    // Sealed-record sources (0xFE inline / 0xFD pointer-backed) must yield a result of the SAME
-    // layout: `lin_push_dyn` packs into the destination by its `elem_tag`, and a tagged result
+    // Sealed-record sources must yield a sealed (0xFD) result: `lin_push_dyn` packs into the destination by its `elem_tag`, and a tagged result
     // would be read back with the sealed layout (#182).
-    if et == SEALED_ARRAY_TAG {
-        return lin_sealed_array_alloc(cap, (*src).elem_stride, (*src).elem_desc, (*src).elem_named_desc);
-    }
-    if et == SEALED_PTR_ARRAY_TAG {
+    // A 0xFE source (only ever frozen/immutable, or a detached copy) yields a MUTABLE 0xFD result:
+    // sealed `push` and `IndexSet` always use the pointer-backed (8-byte slot) write paths, which
+    // would corrupt a fresh 0xFE (stride-sized slot) buffer.
+    if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
         // `lin_sealed_ptr_array_alloc` rejects a huge initial cap (a sanity guard) and the push path
         // grows by doubling, so start small rather than at `len + extra`.
         return lin_sealed_ptr_array_alloc(cap.min(1024), (*src).elem_named_desc);
