@@ -557,7 +557,8 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // the cache automatically. `CACHE_FORMAT_VERSION` is now only a belt-and-braces layout marker.
 // v12 (perf/nullable-sum-child-slots, ADR-100): `TypedModule` gained `sum_aliases`.
 // v13: `sum_aliases` holds (name, expanded union) for this module's own aliases only.
-const CACHE_FORMAT_VERSION: u32 = 13;
+// v14 (ADR-101): `sum_aliases` also holds this module's sealed RECORD aliases (name, record).
+const CACHE_FORMAT_VERSION: u32 = 14;
 
 /// Hash of the compiler sources that affect typed output, computed by `build.rs`.
 const COMPILER_FINGERPRINT: &str = env!("LIN_COMPILER_FINGERPRINT");

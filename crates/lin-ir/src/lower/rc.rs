@@ -333,8 +333,10 @@ pub(crate) fn coerce_and_own_store(t: Temp, value_ty: &Type, slot_ty: &Type, bui
     );
     let coerced = coerce_to_slot_type(t, value_ty, slot_ty, builder);
     let stored = own_for_store(coerced, slot_ty, builder);
-    register_nr_projection(t, coerced, value_ty, slot_ty, builder);
-    if made_fresh_box {
+    // A fresh `P | Null` box registered for the scope (ADR-101) is released in full there: its
+    // shell must not also be freed here.
+    let registered = register_nr_projection(t, coerced, value_ty, slot_ty, builder);
+    if made_fresh_box && !registered {
         builder.emit(Instruction::FreeBoxShell { val: coerced });
     }
     stored

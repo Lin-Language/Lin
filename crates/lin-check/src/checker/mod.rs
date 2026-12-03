@@ -521,6 +521,26 @@ impl Checker {
     /// before any value is checked or lowered — not only once an annotation names the alias.
     /// The expansion mirrors the resolver's (`visiting` pre-seeded with the alias' own name).
     fn register_module_sum_aliases(&mut self, module: &Module) {
+        // ADR-101: sealed RECORD aliases first — a sum whose variant record refers to its own
+        // alias (`B | Null`) is only eligible once `B` is known to be a record.
+        for stmt in &module.statements {
+            if let Stmt::TypeDecl { name, params, .. } = stmt {
+                if !params.is_empty() {
+                    continue;
+                }
+                if let Some(decl) = self.env.lookup_type(name) {
+                    let mut visiting = std::collections::HashSet::new();
+                    visiting.insert(name.clone());
+                    if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
+                        if Type::register_record_alias(name, &expanded)
+                            && !self.own_sum_aliases.iter().any(|(n, _)| n == name)
+                        {
+                            self.own_sum_aliases.push((name.clone(), expanded));
+                        }
+                    }
+                }
+            }
+        }
         for stmt in &module.statements {
             if let Stmt::TypeDecl { name, params, .. } = stmt {
                 if !params.is_empty() {

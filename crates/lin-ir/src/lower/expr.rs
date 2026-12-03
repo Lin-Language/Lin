@@ -103,6 +103,271 @@ pub(crate) fn own_ns_narrowed(d: Temp, stored: &Type, want: &Type, builder: &mut
     d
 }
 
+/// The receiver expression and its physical sum type for an un-narrowed sum field read
+/// (`try_lower_sum_field_read`), or `None` when the receiver is not physically a `*SumNode`.
+/// A local narrowed to a sub-union, or a top-level `val` narrowed to a variant inside a closure,
+/// is read at its STORED sum type (the same node; no conversion).
+fn sum_field_read_receiver(object: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<TypedExpr> {
+    let sumish = |t: &Type| crate::repr::sum_type_eligible(t) || is_nullable_sum(t);
+    let obj_ty = object.ty();
+    if let Some(w) = widen_narrowed_sum_local(object, builder) {
+        return Some(w);
+    }
+    if sumish(&obj_ty) {
+        return Some(object.clone());
+    }
+    // A narrowed variant (or sub-union) read of a top-level immutable `val` from inside a closure:
+    // `GlobalValGet` loads the stored sum node itself.
+    if let TypedExpr::LocalGet { slot, .. } = object {
+        if !builder.slots.contains_key(slot)
+            && !builder.cell_slots.contains_key(slot)
+            && !ctx.global_var_slots.contains(slot)
+        {
+            if let Some(gty) = ctx.global_val_slots.get(slot) {
+                if sumish(gty) {
+                    let mut w = object.clone();
+                    if let TypedExpr::LocalGet { ty, .. } = &mut w {
+                        *ty = gty.clone();
+                    }
+                    return Some(w);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// True when `try_lower_sum_field_read` serves `object["name"]` (non-emitting twin): the receiver
+/// is physically a sum node and some variant carries `name` as a payload field.
+pub(crate) fn sum_field_read_applies(object: &TypedExpr, name: &str, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    let Some(recv) = sum_field_read_receiver(object, builder, ctx) else { return false };
+    let recv_ty = recv.ty();
+    let Some(sum_ty) = crate::repr::nullable_sum(&recv_ty).or_else(|| {
+        crate::repr::sum_type_eligible(&recv_ty).then(|| recv_ty.clone())
+    }) else {
+        return false;
+    };
+    let Some(disc_key) = crate::repr::sum_type_discriminant_of(&sum_ty) else { return false };
+    if name == disc_key {
+        return false;
+    }
+    matches!(&sum_ty, Type::Union(vs) if vs.iter().any(|v| matches!(v, Type::Object { fields, .. } if fields.contains_key(name))))
+}
+
+/// ADR-101 (issue #87 stage 3): read `object["name"]` straight off a `*SumNode` receiver that the
+/// borrowed narrowed-slot fast path does not serve — an un-narrowed sum or `S | Null` value (a
+/// param, a call result, a map read), a sub-union-narrowed local, or a narrowed top-level `val`
+/// read from a closure. Before, codegen's `Index` materialized the receiver's whole subtree into a
+/// map to look one key up (O(subtree) per read). Now:
+///   - a null `S | Null` receiver reads `Null`;
+///   - a receiver whose static type proves the variant (a variant record) reads the field at its
+///     constant offset with no tag test;
+///   - otherwise a tag switch over the variants that carry the field reads it at each one's offset
+///     (a variant without it reads `Null`, the safe-access rule); when every variant carries it,
+///     the last one needs no test.
+/// A packed-pointer field (a recursive child, a nullable record) whose every arm is the same
+/// pointer (or null) stays BORROWED, exactly like the narrowed fast path; any arm that converts
+/// (a scalar boxed into a `T | Null` union, a child materialized into a wider union) makes every
+/// arm OWNED (+1) and the merge is registered.
+pub(crate) fn try_lower_sum_field_read(
+    object: &TypedExpr,
+    name: &str,
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    if !sum_field_read_applies(object, name, builder, ctx) {
+        return None;
+    }
+    let recv = sum_field_read_receiver(object, builder, ctx)?;
+    let recv_ty = recv.ty();
+    let nullable_recv = is_nullable_sum(&recv_ty);
+    let sum_ty = crate::repr::nullable_sum(&recv_ty).unwrap_or_else(|| recv_ty.clone());
+    let disc_key = crate::repr::sum_type_discriminant_of(&sum_ty)?;
+    let self_name = crate::repr::sum_recursive_self_name(&sum_ty);
+    let Type::Union(variants) = &sum_ty else { return None };
+    // The variant the receiver's static type proves (a narrowed variant record), if any.
+    let proven: Option<String> = match &object.ty() {
+        Type::Object { fields, .. } => match fields.get(&disc_key) {
+            Some(Type::StrLit(s)) => Some(s.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    // The variants the receiver's STATIC type admits (a narrowed sub-union read at its stored sum
+    // only ever holds the sub-union's variants); `None` = every variant of the sum.
+    let disc_of = |v: &Type| match v {
+        Type::Object { fields, .. } => match fields.get(&disc_key) {
+            Some(Type::StrLit(d)) => Some(d.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let static_discs: Option<Vec<String>> = match &object.ty() {
+        Type::Union(ms) => {
+            let ds: Option<Vec<String>> = ms.iter().filter(|m| !matches!(m, Type::Null)).map(&disc_of).collect();
+            ds.filter(|d| !d.is_empty())
+        }
+        _ => None,
+    };
+    let admitted = |d: &String| {
+        proven.as_ref().is_none_or(|p| p == d) && static_discs.as_ref().is_none_or(|ds| ds.contains(d))
+    };
+    let carriers: Vec<(String, Type)> = variants
+        .iter()
+        .filter_map(|v| match v {
+            Type::Object { fields, .. } if fields.contains_key(name) => match disc_of(v) {
+                Some(d) if admitted(&d) => Some((d, v.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    if carriers.is_empty() {
+        return None;
+    }
+    let admitted_count = variants.iter().filter_map(&disc_of).filter(|d| admitted(d)).count();
+    // A result that cannot hold `Null` (the checker proved every admitted variant carries the
+    // field) gets no Null arm: the last carrier is read unconditionally.
+    let result_nullable = matches!(result_type, Type::Null | Type::TypeVar(_))
+        || matches!(result_type, Type::Union(ms) if ms.iter().any(|m| matches!(m, Type::Null | Type::TypeVar(_))));
+    let every_variant = proven.is_some() || carriers.len() == admitted_count || !result_nullable;
+    // The FieldGet `(obj_ty, result_ty)` of one carrier: a recursive child reads as the child sum
+    // (`S` / `S | Null`, `obj_ty` the sum); any other field reads at its own type off the variant
+    // (a variant record's own `Named(B) | Null` slot reads as the unrolled `B | Null`).
+    let field_read = |variant: &Type| -> (Type, Type) {
+        let Type::Object { fields, .. } = variant else { unreachable!() };
+        let fty = fields.get(name).cloned().unwrap_or(Type::Null);
+        if let Some(n) = self_name.as_deref() {
+            if matches!(&fty, Type::Named(x) if x == n) {
+                return (sum_ty.clone(), sum_ty.clone());
+            }
+            if Type::is_nullable_named(&fty, n) {
+                return (sum_ty.clone(), super::coerce::nullable_sum_slot_ty(&sum_ty));
+            }
+        }
+        if Type::nullable_named_name(&fty).is_some() {
+            return (variant.clone(), Type::Union(vec![variant.clone(), Type::Null]));
+        }
+        (variant.clone(), fty)
+    };
+    let packed_ptr = |t: &Type| {
+        crate::repr::sum_type_eligible(t) || is_nullable_sum(t) || is_nullable_sealed_record(t)
+    };
+    // Borrowed regime: every arm is a packed pointer that reaches the result unchanged (or null).
+    let borrowed = packed_ptr(result_type)
+        && carriers.iter().all(|(_, v)| {
+            let (_, fty) = field_read(v);
+            packed_ptr(&fty) && !type_repr_differs(&fty, result_type)
+        });
+
+    let recv_t = lower_expr(&recv, builder, ctx);
+    // A receiver whose physical temp is still the boxed union it was narrowed from: project it
+    // into the sum first (a fresh +1, owned by this scope).
+    let phys = builder.temp_types.get(&recv_t).cloned().unwrap_or_else(|| recv_ty.clone());
+    let recv_t = if crate::repr::sum_type_eligible(&phys) || is_nullable_sum(&phys) {
+        recv_t
+    } else {
+        let d = builder.alloc_temp(recv_ty.clone());
+        builder.emit(Instruction::Coerce { dst: d, src: recv_t, from_ty: phys, to_ty: recv_ty.clone() });
+        builder.register_owned(d, recv_ty.clone());
+        d
+    };
+
+    let result_dst = builder.alloc_temp(result_type.clone());
+    let merge_bb = builder.alloc_block("sfr_merge");
+    let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
+
+    // One arm producing `Null` in the result representation.
+    let null_arm = |builder: &mut FuncBuilder, incomings: &mut Vec<(Temp, BlockId)>| {
+        let n = builder.const_temp(Const::Null);
+        let out = coerce_to_slot_type(n, &Type::Null, result_type, builder);
+        incomings.push((out, builder.current_block));
+        builder.terminate(Terminator::Jump(merge_bb));
+    };
+
+    // `S | Null` receiver: null reads Null; the node is re-typed to `S` (identity) for the reads.
+    let node = if nullable_recv {
+        let null_c = builder.const_temp(Const::Null);
+        let is_null = builder.alloc_temp(Type::Bool);
+        builder.emit(Instruction::Binary {
+            dst: is_null,
+            op: BinOp::Eq,
+            lhs: recv_t,
+            rhs: null_c,
+            operand_ty: recv_ty.clone(),
+            ty: Type::Bool,
+        });
+        let null_bb = builder.alloc_block("sfr_null");
+        let nn_bb = builder.alloc_block("sfr_nn");
+        builder.terminate(Terminator::CondJump { cond: is_null, then_block: null_bb, else_block: nn_bb });
+        builder.switch_to(null_bb);
+        null_arm(builder, &mut incomings);
+        builder.switch_to(nn_bb);
+        let d = builder.alloc_temp(sum_ty.clone());
+        builder.emit(Instruction::Coerce { dst: d, src: recv_t, from_ty: recv_ty.clone(), to_ty: sum_ty.clone() });
+        d
+    } else {
+        recv_t
+    };
+
+    let n = carriers.len();
+    for (i, (disc, variant)) in carriers.iter().enumerate() {
+        let unconditional = every_variant && i + 1 == n;
+        let next_bb = if unconditional {
+            None
+        } else {
+            let cond = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::SumTagEq { dst: cond, val: node, sum_ty: sum_ty.clone(), disc_value: disc.clone() });
+            let hit_bb = builder.alloc_block("sfr_hit");
+            let next = builder.alloc_block("sfr_next");
+            builder.terminate(Terminator::CondJump { cond, then_block: hit_bb, else_block: next });
+            builder.switch_to(hit_bb);
+            Some(next)
+        };
+        let (fobj_ty, fty) = field_read(variant);
+        let v = builder.alloc_temp(fty.clone());
+        builder.emit(Instruction::FieldGet {
+            dst: v,
+            object: node,
+            field: name.to_string(),
+            obj_ty: fobj_ty,
+            result_ty: fty.clone(),
+        });
+        let out = if borrowed {
+            coerce_to_slot_type(v, &fty, result_type, builder)
+        } else if packed_ptr(&fty) && !type_repr_differs(&fty, result_type) {
+            // The same pointer in the result: take the arm's own reference.
+            let o = coerce_to_slot_type(v, &fty, result_type, builder);
+            builder.emit(Instruction::Retain { val: o, ty: result_type.clone() });
+            o
+        } else if is_rc_type(&fty) {
+            // A heap field (String / Array / sealed record) is a borrowed interior pointer: retain
+            // it; a box into a union result wraps that reference without another retain.
+            builder.emit(Instruction::Retain { val: v, ty: fty.clone() });
+            coerce_to_slot_type(v, &fty, result_type, builder)
+        } else {
+            // A scalar (boxed fresh into a union result), or a packed pointer converted (boxed /
+            // materialized) into a wider union: a fresh value.
+            coerce_to_slot_type(v, &fty, result_type, builder)
+        };
+        incomings.push((out, builder.current_block));
+        builder.terminate(Terminator::Jump(merge_bb));
+        if let Some(next) = next_bb {
+            builder.switch_to(next);
+        }
+    }
+    if !every_variant {
+        null_arm(builder, &mut incomings);
+    }
+    builder.switch_to(merge_bb);
+    builder.emit(Instruction::Phi { dst: result_dst, ty: result_type.clone(), incomings });
+    if !borrowed {
+        builder.register_owned(result_dst, result_type.clone());
+    }
+    Some(result_dst)
+}
+
 /// Returns true when `expr` is guaranteed to produce a RAW NullableRecord pointer (not a boxed
 /// TaggedVal). The repr analysis seeds `Packed(NullableRecord)` for exactly these cases; this
 /// predicate mirrors that logic at lowering time so the NullableRecord FieldGet path only fires
@@ -134,6 +399,12 @@ fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
                 // take the null-guarded offset path rather than the boxed general Index.
                 || matches!(key.as_ref(), TypedExpr::StringLit(name, _, _)
                     if Type::sealed_fields(&container.ty()).is_some_and(|f| f.contains_key(name.as_str())))
+                // A nullable-record field read off a sum / `S | Null` receiver (ADR-101,
+                // `try_lower_sum_field_read`) yields the raw slot pointer too, so `e["meta"]["line"]`
+                // on an un-narrowed sum takes the null-guarded offset path.
+                || (matches!(key.as_ref(), TypedExpr::StringLit(..))
+                    && (crate::repr::sum_type_eligible(&container.ty())
+                        || crate::repr::nullable_sum(&container.ty()).is_some()))
         }
         _ => false,
     }
@@ -960,7 +1231,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(cell_ty) = builder.cell_slots.get(slot).cloned() {
                 if let Some(&cell) = builder.slots.get(slot) {
                     let v = coerce_to_slot_type(val_temp, &value.ty(), &cell_ty, builder);
-                    register_nr_projection(val_temp, v, &value.ty(), &cell_ty, builder);
+                    let nr_registered = register_nr_projection(val_temp, v, &value.ty(), &cell_ty, builder);
                     // When the slot is a union and the value was concrete, `coerce_to_slot_type`
                     // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
                     // raw value keeps its own +1, released at scope exit). We clone `v` once for the
@@ -992,7 +1263,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // earlier would be a use-after-free of the shell). A fresh box implies a
                         // union slot, so this only runs on the owning path. `result` is a distinct
                         // box, so freeing `v`'s shell can't touch it.
-                        if made_fresh_box {
+                        if made_fresh_box && !nr_registered {
                             builder.emit(Instruction::FreeBoxShell { val: v });
                         }
                         return result;
@@ -1007,7 +1278,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // to the global's declared representation first.
             if let Some(gty) = ctx.global_val_slots.get(slot).cloned() {
                 let v = coerce_to_slot_type(val_temp, &value.ty(), &gty, builder);
-                register_nr_projection(val_temp, v, &value.ty(), &gty, builder);
+                let nr_registered = register_nr_projection(val_temp, v, &value.ty(), &gty, builder);
                 // When the slot is a union and the value was concrete, `coerce_to_slot_type`
                 // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
                 // raw value keeps its own +1, released at scope exit). Below we clone `v` once for
@@ -1044,7 +1315,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // be a use-after-free of the shell those clones read. A fresh box implies a
                     // union slot, so this only runs on the owning path here. (`result` is a
                     // distinct, independently-owned box, so freeing `v`'s shell can't touch it.)
-                    if made_fresh_box {
+                    if made_fresh_box && !nr_registered {
                         builder.emit(Instruction::FreeBoxShell { val: v });
                     }
                     return result;
@@ -1442,6 +1713,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             });
                             builder.register_owned(dst, to);
                             lowered_spreads_opt[si] = Some(dst);
+                        } else if crate::repr::sum_type_eligible(&sty) || is_nullable_sum(&sty) {
+                            // A `*SumNode` (or `S | Null`) spread source is not a LinObject either:
+                            // box it (a fresh materialized map, or the null box) for the spread.
+                            let to = Type::TypeVar(u32::MAX);
+                            let dst = builder.alloc_temp(to.clone());
+                            builder.emit(Instruction::Coerce { dst, src: st, from_ty: sty.clone(), to_ty: to.clone() });
+                            builder.register_owned(dst, to);
+                            lowered_spreads_opt[si] = Some(dst);
                         } else {
                             lowered_spreads_opt[si] = Some(st);
                         }
@@ -1795,6 +2074,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // KIND_SUMNODE drop walk). Scalar: value type — no RC. Neither needs an owned ref.
                         return dst;
                     }
+                }
+            }
+            // ADR-101 (issue #87 stage 3): any other `x["field"]` whose receiver is physically a
+            // `*SumNode` / nullable `*SumNode` (an un-narrowed sum or `S | Null`, a narrowed global
+            // or sub-union read) reads the field straight off the node — a tag switch over the
+            // variants that carry it — instead of materializing the whole subtree into a map.
+            if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
+                if let Some(t) = try_lower_sum_field_read(object, name, result_type, builder, ctx) {
+                    return t;
                 }
             }
             // NULLABLE SEALED RECORD + string-literal key: `(T | Null)["field"]`.

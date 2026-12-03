@@ -728,12 +728,16 @@ impl Type {
                     if let Type::Named(n) = fty {
                         names.insert(n.clone());
                     }
-                    // A nullable self-reference (`E | Null`) also names the recursive alias; it
-                    // is then REJECTED by `sum_type_discriminant` (ADR-095).
+                    // A nullable self-reference (`E | Null`) also names the recursive alias (a
+                    // nullable child slot, ADR-100) — unless `n` is a variant record's OWN alias
+                    // (`type B = { "k": "b", "c": B | Null }` inside `E = A | B`): that is a
+                    // nullable RECORD field (ADR-101), not a reference to the sum.
                     if let Type::Union(ms) = fty {
                         if ms.len() == 2 && ms.iter().any(|m| matches!(m, Type::Null)) {
                             if let Some(Type::Named(n)) = ms.iter().find(|m| matches!(m, Type::Named(_))) {
-                                names.insert(n.clone());
+                                if !Type::record_alias_is_variant(n, fields) {
+                                    names.insert(n.clone());
+                                }
                             }
                         }
                     }
@@ -806,7 +810,25 @@ impl Type {
                     if self_name.as_deref().is_some_and(|n| Type::is_nullable_named(fty, n)) {
                         continue;
                     }
-                    if Type::nullable_sealed_record(fty).is_some() || (!fty.is_sealed_field() && !is_recursive_child) {
+                    // ADR-101 (issue #87 stage 3): a NULLABLE RECORD field (`P | Null`, `P` a
+                    // sealed record — resolved, or the `Named(n) | Null` self-reference of a
+                    // variant record's own alias) is a raw nullable sealed pointer slot
+                    // (`KIND_SEALED`, null-safe in every runtime walk). A `Named(n) | Null` is only
+                    // taken for a record when `n` is a registered sealed RECORD alias: any other
+                    // name (a sub-union alias on the expansion path, a mutually recursive sum)
+                    // keeps the sum boxed (fail-safe).
+                    if let Some(n) = Type::nullable_named_name(fty) {
+                        // ... and only when `n` is THIS variant's own record (the same ordered
+                        // fields as a record registered under `n`): a bare name is no identity
+                        // (another module's, or the stdlib's, `Duration` record must not turn a
+                        // `Duration | Null` sum child into a record slot), and codegen resolves
+                        // the slot's record as the enclosing variant itself.
+                        if !Type::record_alias_is_variant(&n, rec) {
+                            return None;
+                        }
+                        continue;
+                    }
+                    if !fty.is_sealed_field() && !is_recursive_child {
                         return None;
                     }
                 }
@@ -835,6 +857,52 @@ impl Type {
             return Some(key.clone());
         }
         None
+    }
+
+    /// The `n` of a field type that is exactly `Named(n) | Null` (either member order).
+    pub fn nullable_named_name(ty: &Type) -> Option<String> {
+        let Type::Union(ms) = ty else { return None };
+        if ms.len() != 2 || !ms.iter().any(|m| matches!(m, Type::Null)) {
+            return None;
+        }
+        ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n.clone()) } else { None })
+    }
+
+    /// Record a resolved non-generic type alias whose body is a SEALED RECORD (ADR-101). The sum
+    /// gate reads this to tell a variant record's own nullable self-reference (`B | Null` inside
+    /// `type B = { "k": "b", "c": B | Null }`) from a nullable sum child. Returns true when `name`
+    /// is (now) registered.
+    pub fn register_record_alias(name: &str, ty: &Type) -> bool {
+        if !matches!(ty, Type::Object { .. }) || Type::sealed_fields(ty).is_none() {
+            return false;
+        }
+        Type::insert_record_alias(name, ty);
+        true
+    }
+
+    fn insert_record_alias(name: &str, ty: &Type) {
+        let Type::Object { fields, .. } = ty else { return };
+        RECORD_ALIASES.with(|m| {
+            let mut m = m.borrow_mut();
+            let v = m.entry(name.to_string()).or_default();
+            if !v.iter().any(|f| Type::same_record_fields(f, fields)) {
+                v.push(fields.clone());
+            }
+        });
+    }
+
+    /// Same ordered field names, each field the same type.
+    fn same_record_fields(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
+        a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, ta), (kb, tb))| ka == kb && ta == tb)
+    }
+
+    /// True iff a sealed record alias `name` was registered with exactly the fields `variant`
+    /// has (ordered names and types) — i.e. `Named(name)` inside that variant names the variant's
+    /// own record (ADR-101). Layout-keyed, never a bare-name lookup.
+    pub fn record_alias_is_variant(name: &str, variant: &IndexMap<String, Type>) -> bool {
+        RECORD_ALIASES.with(|m| {
+            m.borrow().get(name).is_some_and(|v| v.iter().any(|f| Type::same_record_fields(f, variant)))
+        })
     }
 
     /// True when `ty` is exactly `Named(name) | Null` (either member order).
@@ -1023,6 +1091,12 @@ impl Type {
     /// Re-register sum aliases a module recorded (`TypedModule.sum_aliases`, a cached module load):
     /// exactly the aliases that module's own check registered.
     pub fn restore_sum_aliases(entries: &[(String, Type)]) {
+        // Records first: a sum's gate may depend on a record alias (ADR-101).
+        for (n, ty) in entries {
+            if matches!(ty, Type::Object { .. }) {
+                Type::insert_record_alias(n, ty);
+            }
+        }
         for (n, ty) in entries {
             if let Some(un) = n.strip_prefix(UNION_ALIAS_PREFIX) {
                 Type::register_union_alias(un, ty);
@@ -1066,6 +1140,7 @@ impl Type {
     pub fn clear_sum_aliases() {
         SUM_ALIASES.with(|m| m.borrow_mut().clear());
         UNION_ALIASES.with(|m| m.borrow_mut().clear());
+        RECORD_ALIASES.with(|m| m.borrow_mut().clear());
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -1139,6 +1214,10 @@ thread_local! {
     /// `Named(n) | Null` slot over one of them is a union, never a raw sealed-record pointer (#224).
     static UNION_ALIASES: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
+    /// Resolved non-generic SEALED RECORD aliases (ADR-101): the sum gate admits a variant field
+    /// `Named(n) | Null` as a nullable record slot only when `n` is one of these.
+    static RECORD_ALIASES: RefCell<std::collections::HashMap<String, Vec<IndexMap<String, Type>>>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 /// Prefix marking a `TypedModule.sum_aliases` entry that records a union alias (no sum gate).
