@@ -252,9 +252,11 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
     }
 }
 
-/// True when `wide` is a union that has `narrow` as a member (`Int32 | Null` ⊇ `Int32`).
+/// True when `wide` is exactly `narrow | Null` (the only widening both binding passes agree on).
 pub(crate) fn union_contains(wide: &Type, narrow: &Type) -> bool {
-    matches!(wide, Type::Union(ms) if wide != narrow && ms.iter().any(|m| m == narrow))
+    matches!(wide, Type::Union(ms) if ms.len() == 2
+        && ms.iter().any(|m| matches!(m, Type::Null))
+        && ms.iter().any(|m| m == narrow))
 }
 
 /// True for a QUANTIFIED generic type parameter (`TypeVar` in the ≥9001 range, excluding the
