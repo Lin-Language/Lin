@@ -574,6 +574,24 @@ pub(crate) fn lower_call(
                     return proj;
                 }
             }
+            // #218: every closure value is a boxed-ABI wrapper (`__cls_wrapb_*`) that reads each
+            // arg as a `TaggedVal*` and projects a sum param out of it. A raw `*SumNode` (or
+            // nullable one) arg must therefore be boxed here, like the named-call boundary does.
+            let aty = builder.temp_types.get(&arg).cloned();
+            if let Some(aty) = aty {
+                if crate::repr::sum_type_eligible(&aty) || is_nullable_sum(&aty) {
+                    let json_ty = Type::TypeVar(u32::MAX);
+                    let boxed = builder.alloc_temp(json_ty.clone());
+                    builder.emit(Instruction::Coerce {
+                        dst: boxed,
+                        src: arg,
+                        from_ty: aty,
+                        to_ty: json_ty.clone(),
+                    });
+                    builder.register_owned(boxed, json_ty);
+                    return boxed;
+                }
+            }
             arg
         })
         .collect();

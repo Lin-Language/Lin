@@ -1070,6 +1070,7 @@ impl<'ctx> Codegen<'ctx> {
         let mut ir_fn_to_llvm: StdMap<lir::FuncId, FunctionValue<'ctx>> = StdMap::new();
         // Exact emitted symbol name per FuncId, used by coverage to name its globals.
         let mut ir_fn_symbol: StdMap<lir::FuncId, String> = StdMap::new();
+        let mut seen_fn_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         for func in &module.functions {
             // Build LLVM function type from params/ret.
             let ret_ty = &func.ret_ty;
@@ -1085,6 +1086,14 @@ impl<'ctx> Codegen<'ctx> {
                 else { format!("{}__lin_fn_{}", self.ir_anon_prefix, func.id.0) }
             } else {
                 func.name.clone().unwrap()
+            };
+            // Local closures are named after their binding, so two top-level functions that each
+            // bind a local `k` collide on the symbol and the second silently reuses the first's
+            // body (and boxed-ABI wrapper, which is named after the symbol). Keep them distinct.
+            let name = if func.name.is_some() && !seen_fn_names.insert(name.clone()) {
+                format!("{}{}__lin_dup_{}", self.ir_anon_prefix, name, func.id.0)
+            } else {
+                name
             };
 
             let llvm_fn = if matches!(ret_ty, Type::Null | Type::Never) {
