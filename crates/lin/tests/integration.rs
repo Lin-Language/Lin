@@ -37508,3 +37508,62 @@ show(Rec.fromJson({ "name": "n", "scores": { "5": "x" } }))
         "expected an integer at $.scores.5",
     ]);
 }
+
+// #247 (review): an ALREADY int-keyed source map is re-checked against the target key range in
+// insertion order, instead of being copied verbatim.
+#[test]
+fn test_from_json_int_keyed_source_map_rechecked() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { keys } from "std/object"
+type MI = { Int32: Float64 }
+type MS = { Int8: Float64 }
+val bad: MI = { 5: 1.5, 300: 2.0 }
+print(MS.fromJson(bad))
+val ok: MI = { 7: 2.0, 5: 1.5 }
+val r = MS.fromJson(ok)
+match r
+  is Error => print("err")
+  else =>
+    print(keys(r))
+    print(r[5])
+"#);
+    assert_eq!(output, vec![
+        r#"{"type": "error", "message": "key out of range at $.300", "path": "$.300"}"#,
+        "[7, 5]",
+        "1.5",
+    ]);
+}
+
+// #249 (review): a Json/AnyVal source into `S[][]` still round-trips element-wise.
+#[test]
+fn test_anyval_nested_array_into_sum_array() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type S = { "k": "leaf", "v": Int32 } | { "k": "br", "l": S | Null }
+val raw: AnyVal = [[{ "k": "leaf", "v": 1 }], [{ "k": "leaf", "v": 2 }]]
+val x: S[][] = raw
+print(x)
+print(x[1][0])
+"#);
+    assert_eq!(output, vec![
+        r#"[[{"k": "leaf", "v": 1}], [{"k": "leaf", "v": 2}]]"#,
+        r#"{"k": "leaf", "v": 2}"#,
+    ]);
+}
+
+// #253 (review): `frozen()` of a raw nullable record (`N | Null`), non-null and null.
+#[test]
+fn test_frozen_nullable_record_value() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { frozen } from "std/async"
+type N = { "v": Int32, "next": N | Null }
+val n: N = { "v": 1, "next": { "v": 2, "next": null } }
+val a: N | Null = n
+val fa = frozen(a)
+print(fa)
+val b: N | Null = null
+val fb = frozen(b)
+print(fb)
+"#);
+    assert_eq!(output, vec![r#"{"v": 1, "next": {"v": 2, "next": null}}"#, "null"]);
+}

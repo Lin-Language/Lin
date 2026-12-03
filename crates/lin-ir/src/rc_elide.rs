@@ -102,7 +102,6 @@ fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention
     // Post-dominators over the CFG: used to require that a cross-block Release is
     // reached on every path leaving the Retain before we elide the pair.
     let postdom = PostDom::compute(func);
-    let alias_info = AliasInfo::compute(func);
 
     // Build a map from BlockId → index in func.blocks for fast lookup.
     let block_index: HashMap<BlockId, usize> = func
@@ -124,16 +123,6 @@ fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention
                 continue;
             };
             if !is_rc_type(ty) {
-                continue;
-            }
-
-            // ALIAS GUARD (#251): a `Coerce` result may be an unboxed ALIAS of its source (e.g. a
-            // boxed `TypeVar` accumulator coerced to its concrete `T[]`): the Retain on the
-            // alias is then the only thing keeping the payload alive past the Release of the
-            // SOURCE box. Eliding the alias's Retain/Release pair would leave a use of the alias
-            // after the source's Release freed the payload. Skip any retain whose Coerce-alias
-            // class is released anywhere in the function.
-            if alias_info.alias_class_released(*retain_val) {
                 continue;
             }
 
@@ -256,55 +245,6 @@ fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention
                 func.blocks[block_idx].instr_spans.remove(idx);
             }
         }
-    }
-}
-
-/// `Coerce`-alias adjacency (undirected) plus the set of temps that are the subject of a
-/// `Release` / `ReleaseIfDistinct`, built once per function.
-struct AliasInfo {
-    adj: HashMap<Temp, Vec<Temp>>,
-    released: HashSet<Temp>,
-}
-
-impl AliasInfo {
-    fn compute(func: &LinFunction) -> Self {
-        let mut adj: HashMap<Temp, Vec<Temp>> = HashMap::new();
-        let mut released = HashSet::new();
-        for b in &func.blocks {
-            for ins in &b.instructions {
-                match ins {
-                    Instruction::Coerce { dst, src, .. } => {
-                        adj.entry(*dst).or_default().push(*src);
-                        adj.entry(*src).or_default().push(*dst);
-                    }
-                    Instruction::Release { val, .. } | Instruction::ReleaseIfDistinct { val, .. } => {
-                        released.insert(*val);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        AliasInfo { adj, released }
-    }
-
-    /// True when a temp other than `temp` in its `Coerce`-connected alias class is released.
-    fn alias_class_released(&self, temp: Temp) -> bool {
-        let mut seen: HashSet<Temp> = HashSet::new();
-        seen.insert(temp);
-        let mut stack = vec![temp];
-        while let Some(t) = stack.pop() {
-            if let Some(ns) = self.adj.get(&t) {
-                for &n in ns {
-                    if seen.insert(n) {
-                        if self.released.contains(&n) {
-                            return true;
-                        }
-                        stack.push(n);
-                    }
-                }
-            }
-        }
-        false
     }
 }
 
