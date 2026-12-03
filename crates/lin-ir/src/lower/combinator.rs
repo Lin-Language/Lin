@@ -647,6 +647,10 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
     // (call as Json, register the +1 box, `Coerce` to the raw nullable); a `Call` typed `R | Null`
     // would seed the result `Packed(NullableRecord)` over a boxed pointer (garbage `{}` / segfault).
     let bridge_nr = is_nullable_sealed_record(ret_ty) || is_nullable_sum(ret_ty);
+    // The temp the closure's RESULT BOX lives in (what an arg box can alias): the Json `call_dst` when
+    // bridged, else `dst` itself. The arg-box reclaim below must compare against THIS, not the projected
+    // raw value (a closure returning its own arg box would otherwise be released twice).
+    let mut result_box: Option<Temp> = None;
     let dst = if bridge_nr {
         let json_ty = Type::TypeVar(u32::MAX);
         let call_dst = builder.alloc_temp(json_ty.clone());
@@ -660,7 +664,7 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
         // away (a scope-exit release would land outside the combinator loop body).
         let raw = builder.alloc_temp(ret_ty.clone());
         builder.emit(Instruction::Coerce { dst: raw, src: call_dst, from_ty: json_ty.clone(), to_ty: ret_ty.clone() });
-        builder.emit(Instruction::Release { val: call_dst, ty: json_ty });
+        result_box = Some(call_dst);
         raw
     } else {
         let dst = builder.alloc_temp(ret_ty.clone());
@@ -687,10 +691,14 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
             || crate::repr::sum_type_eligible(&orig_ty);
         match (owns, unconditional) {
             (true, true) => builder.emit(Instruction::Release { val: bx, ty: Type::TypeVar(u32::MAX) }),
-            (true, false) => builder.emit(Instruction::ReleaseIfDistinct { val: bx, other: dst }),
+            (true, false) => builder.emit(Instruction::ReleaseIfDistinct { val: bx, other: result_box.unwrap_or(dst) }),
             (false, true) => builder.emit(Instruction::FreeBoxShell { val: bx }),
-            (false, false) => builder.emit(Instruction::FreeBoxShellIfDistinct { val: bx, other: dst }),
+            (false, false) => builder.emit(Instruction::FreeBoxShellIfDistinct { val: bx, other: result_box.unwrap_or(dst) }),
         }
+    }
+    // Drop the closure's result box AFTER the arg-box reclaim (it may BE an arg box, released once).
+    if let Some(rb) = result_box {
+        builder.emit(Instruction::Release { val: rb, ty: Type::TypeVar(u32::MAX) });
     }
     dst
 }
@@ -761,6 +769,9 @@ pub(crate) fn narrow_loop_index(i: Temp, builder: &mut FuncBuilder) -> Temp {
 pub(crate) fn coerce_arg_to_param(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>, builder: &mut FuncBuilder) -> Temp {
     match param_ty {
         Some(pty) if is_union_ty(pty) && !is_union_ty(arg_ty) => box_to_json(arg, arg_ty, builder),
+        // A closure is a boxed-ABI wrapper: a RAW `R | Null` element/arg (`is_union_ty` excludes it) must
+        // be boxed (null -> TAG_NULL, else a TAG_RECORD over a retained struct) like any other union arg.
+        Some(_) if is_nullable_sealed_record(arg_ty) => box_to_json(arg, arg_ty, builder),
         _ => arg,
     }
 }

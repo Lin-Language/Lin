@@ -91,20 +91,27 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(g) = self.module.get_global(&key) {
             return g.as_pointer_value();
         }
-        // Resolve nested named-desc pointers BEFORE adding this global (recursion). A directly
-        // self-recursive record survives resolution as `Type::Named` (never an inlined sealed
-        // `Object`), so `sealed_named_field_kind` returns None/Sealed only for an inlined sealed
-        // field — the recursion terminates exactly as `sealed_fields` does.
-        let mut nested_ptrs: Vec<inkwell::values::PointerValue<'ctx>> = Vec::with_capacity(fields.len());
+        // Resolve nested named-desc pointers BEFORE adding this global (recursion). `None` marks a
+        // SELF-recursive nullable field (`next: T | Null` surviving as `Union([Named(T), Null])`): it
+        // points back at THIS descriptor (patched in once the global exists). The array packing gate
+        // (`Type::sealed_array_elem`) only admits the Named form when it names the element itself, so
+        // "the enclosing record" is exactly what it refers to. A resolved nullable record
+        // (`In | Null`) gets the inner record's descriptor via `nullable_sealed_record_type` (the
+        // nested row is otherwise NULL and the runtime's boxed-element packer / materializer faults).
+        let mut nested_ptrs: Vec<Option<inkwell::values::PointerValue<'ctx>>> = Vec::with_capacity(fields.len());
         for fty in fields.values() {
             if Self::sealed_named_field_kind(fty) == Some(Self::NKIND_SEALED) {
-                if let Some(nf) = Self::sealed_fields(fty) {
+                if let Some(nf) = Self::sealed_fields(fty).or_else(|| Self::nullable_sealed_record_type(fty)) {
                     let nf = nf.clone();
-                    nested_ptrs.push(self.sealed_named_descriptor(&nf));
+                    nested_ptrs.push(Some(self.sealed_named_descriptor(&nf)));
+                    continue;
+                }
+                if Self::is_named_nullable_union(fty) {
+                    nested_ptrs.push(None);
                     continue;
                 }
             }
-            nested_ptrs.push(ptr_ty.const_null());
+            nested_ptrs.push(Some(ptr_ty.const_null()));
         }
         // Assemble the packed struct field-by-field so byte offsets are exact (no struct padding).
         //
@@ -117,6 +124,9 @@ impl<'ctx> Codegen<'ctx> {
         // it lands on an 8-byte boundary. The runtime reads the blob byte-by-byte (offset-walked, not
         // strided), so it is agnostic to this padding as long as it skips the header pad and rounds the
         // row stride up to 8 — see `read_named_field` / the `cur` init in `lin-runtime/src/sealed.rs`.
+        // Built twice: member TYPES do not depend on pointer values, so pass 1 (self = null) fixes the
+        // global's type, pass 2 fills in the self-reference.
+        let build = |self_ptr: inkwell::values::PointerValue<'ctx>| {
         let mut members: Vec<inkwell::values::BasicValueEnum<'ctx>> = Vec::new();
         let mut member_tys: Vec<inkwell::types::BasicTypeEnum<'ctx>> = Vec::new();
         // field_count (u32) + u32 pad → 8-byte header so the first row starts 8-aligned.
@@ -125,6 +135,7 @@ impl<'ctx> Codegen<'ctx> {
         members.push(i32_ty.const_int(0, false).into());
         member_tys.push(i32_ty.into());
         for ((k, fty), nested) in fields.iter().zip(nested_ptrs.iter()) {
+            let nested = nested.unwrap_or(self_ptr);
             let (off, _) = Self::sealed_field_layout(fields, k);
             let nkind = Self::sealed_named_field_kind(fty).unwrap_or(0);
             // u32 offset
@@ -134,7 +145,7 @@ impl<'ctx> Codegen<'ctx> {
             members.push(i32_ty.const_int(nkind as u64, false).into());
             member_tys.push(i32_ty.into());
             // u64 nested_named_desc_ptr (a real pointer global, or NULL) — at row_start+8, kept aligned.
-            members.push((*nested).into());
+            members.push(nested.into());
             member_tys.push(ptr_ty.into());
             // u16 name_len
             members.push(i16_ty.const_int(k.len() as u64, false).into());
@@ -156,9 +167,13 @@ impl<'ctx> Codegen<'ctx> {
                 members.push(pad_arr.into());
             }
         }
+        (members, member_tys)
+        };
+        let (_, member_tys) = build(ptr_ty.const_null());
         let desc_ty = self.context.struct_type(&member_tys, true); // PACKED
-        let desc_val = self.context.const_struct(&members, true);
         let global = self.module.add_global(desc_ty, None, &key);
+        let (members, _) = build(global.as_pointer_value());
+        let desc_val = self.context.const_struct(&members, true);
         global.set_initializer(&desc_val);
         global.set_constant(true);
         global.set_alignment(8); // macOS ld64: pointer fixups in the blob must be 8-byte aligned.

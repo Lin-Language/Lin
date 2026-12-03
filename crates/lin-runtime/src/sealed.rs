@@ -441,11 +441,13 @@ pub unsafe fn sealed_elem_payload_to_record_box(
 ///   reference, so the CALLER decides whether to consume `obj`'s ownership afterwards (the move
 ///   sinks `lin_array_push`/`lin_array_push_tagged`/`lin_array_set` release `obj` once; the
 ///   retaining sink `lin_push_dyn` leaves it to the caller);
-/// - `NKIND_SEALED` (a nested standalone sealed-struct field) faults loudly: re-building a nested
-///   sealed STRUCT from a boxed object needs the nested KIND descriptor + alloc size, which the
-///   NamedDesc row does not carry. Unreachable while the packing gate
-///   (`Type::is_sealed_array_field_packable`) admits scalars + Bool only; the gate-widening work
-///   must extend this before admitting nested records.
+/// - `NKIND_SEALED` (a nested sealed-struct field, including a nullable `R | Null` slot and a
+///   self-recursive `T | Null` slot) is rebuilt from the boxed field via the row's NESTED named
+///   descriptor (`nested`): a TAG_MAP source allocates a fresh struct (`alloc_sealed_struct_from_map`),
+///   a TAG_RECORD source is retained, anything else (TAG_NULL) stores NULL. The codegen's
+///   `sealed_named_descriptor` therefore MUST emit a non-NULL nested descriptor for every
+///   NKIND_SEALED row (the gate `Type::is_sealed_array_field_packable` admits nullable-record fields;
+///   a self-recursive row points back at its own descriptor).
 /// Shared implementation: pack one field per descriptor entry using a caller-supplied lookup
 /// function `get_tv(key) -> *const TaggedVal` (borrowed interior pointer or null).
 unsafe fn pack_named_payload_impl(

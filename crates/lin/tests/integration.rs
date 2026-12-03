@@ -38081,6 +38081,7 @@ print(u2)
 fn test_from_json_nullable_field_with_record_array_field() {
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { fromJson } from "std/json"
+import { length } from "std/array"
 type Pt = { "x": Float64, "y": Float64 }
 type C = { "pts": Pt[], "w": String | Null }
 val j: AnyVal = { "pts": [{ "x": 1.0, "y": 2.0 }], "w": null }
@@ -38091,6 +38092,157 @@ match c
 match j
   is C => print(j["pts"][0]["y"])
   else => print("no")
+// reading the field twice (no in-place mutation of the shared input)
+print(c["pts"][0]["y"])
+print(c["pts"].length())
+match j
+  is C => print(j["pts"][0]["x"])
+  else => print("no")
 "#);
-    assert_eq!(output, vec!["1.0", "2.0"]);
+    assert_eq!(output, vec!["1.0", "2.0", "2.0", "1", "1.0"]);
+}
+
+// #265: the same read from a `frozen()` (immutable, cross-thread) value must not write to it.
+#[test]
+fn test_from_json_record_array_field_frozen_read() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { frozen } from "std/async"
+import { length } from "std/array"
+type Pt = { "x": Float64, "y": Float64 }
+type C = { "pts": Pt[], "w": String | Null }
+val j: AnyVal = frozen({ "pts": [{ "x": 1.0, "y": 2.0 }, { "x": 3.0, "y": 4.0 }], "w": null })
+match j
+  is C =>
+    print(j["pts"][1]["x"])
+    print(j["pts"][1]["x"])
+    print(j["pts"].length())
+  else => print("no")
+"#);
+    assert_eq!(output, vec!["3.0", "3.0", "2"]);
+}
+
+// Review follow-ups for the nullable-record boundaries.
+
+// Packed `O[]` / self-recursive `T[]` built from boxed (Json / fromJson) elements; the named
+// descriptor's nested row must be non-NULL for the nullable-record slot.
+#[test]
+fn test_packed_nullable_record_array_from_boxed_elements() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { fromJson } from "std/json"
+type In = { "a": Int32 }
+type O = { "v": Int32, "in": In | Null }
+type OA = O[]
+type T = { "v": Int32, "l": T | Null }
+val j: AnyVal = { "v": 1, "in": { "a": 5 } }
+val r = O.fromJson(j)
+var acc: O[] = []
+match r
+  is O => acc.push(r)
+  else => print("no")
+print(acc)
+val k: AnyVal = [{ "v": 1, "in": { "a": 5 } }, { "v": 2, "in": null }]
+val ra = OA.fromJson(k)
+match ra
+  is Error => print("err")
+  is OA =>
+    print(ra[0]["in"]["a"])
+    var acc2: O[] = []
+    acc2.push(ra[1])
+    acc2.push(ra[0])
+    print(acc2)
+val tj: AnyVal = { "v": 1, "l": { "v": 2, "l": null } }
+var tacc: T[] = []
+match tj
+  is T => tacc.push(tj)
+  else => print("no")
+print(tacc[0]["l"]["v"])
+print(tacc)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[{"v": 1, "in": {"a": 5}}]"#,
+            "5",
+            r#"[{"v": 2, "in": null}, {"v": 1, "in": {"a": 5}}]"#,
+            "2",
+            r#"[{"v": 1, "l": {"v": 2, "l": null}}]"#,
+        ]
+    );
+}
+
+// `Shared<R | Null>`: new/get/set/withLock box and project the raw nullable record.
+#[test]
+fn test_shared_nullable_record_get_index() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { shared, get, set, withLock } from "std/async"
+type N = { "v": Int32, "name": String }
+val n: N = { "v": 1, "name": "x" }
+val init: N | Null = n
+val sh = shared(init)
+print(get(sh)["v"])
+val x = get(sh)
+print(x["v"])
+print(get(sh) == null)
+print(withLock(sh, c => c)["v"])
+"#);
+    assert_eq!(output, vec!["1", "1", "false", "1"]);
+}
+
+// `(R | Null)[]` element reads: chained field read and passing an element to a closure value.
+#[test]
+fn test_nullable_record_array_element_chained_and_closure_arg() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null }
+val depth = (t: Tree | Null): Int32 =>
+  match t
+    is Tree => 1 + depth(t["l"])
+    else => 0
+val mk: Tree = { "v": 1, "l": { "v": 2, "l": null } }
+val app = (x: Tree | Null, f: (Tree | Null) => Int32): Int32 => f(x)
+val arr: (Tree | Null)[] = [mk, null]
+print(arr[0]["v"])
+print(app(arr[0], y => 7))
+print(app(arr[0], depth))
+print(app(arr[1], depth))
+"#);
+    assert_eq!(output, vec!["1", "7", "2", "0"]);
+}
+
+// A combinator callback that returns its own `R | Null` argument (the result box IS the arg box).
+#[test]
+fn test_generic_map_nullable_record_closure_returns_its_arg() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { map } from "std/iter"
+type In = { "a": Int32, "b": String }
+val i0: In = { "a": 5, "b": "x" }
+val mapT = <T, U>(xs: T[], f: (T) => U): U[] => xs.map(f)
+print(mapT([i0], (t: In | Null): In | Null => t))
+print(mapT([i0, i0], (t: In): In | Null => t))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[{"a": 5, "b": "x"}]"#,
+            r#"[{"a": 5, "b": "x"}, {"a": 5, "b": "x"}]"#,
+        ]
+    );
+}
+
+// Self tail call with a nullable-sum argument must not box into the raw `*SumNode` slot.
+#[test]
+fn test_self_tail_call_nullable_sum_arg() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "l": E | Null }
+type E = A | B
+val walk = (e: E | Null, acc: Int32): Int32 =>
+  match e
+    is A => acc + e["n"]
+    is B => walk(e["l"], acc + 1)
+    else => acc
+val t: E = { "k": "b", "l": { "k": "b", "l": { "k": "a", "n": 10 } } }
+print(walk(t, 0))
+"#);
+    assert_eq!(output, vec!["12"]);
 }

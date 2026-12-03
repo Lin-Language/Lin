@@ -459,7 +459,9 @@ impl Type {
             // standalone sealed record. Keeping it out of the gate made `O[]` a BOXED array whose
             // elements were COPIED out of the sealed struct (breaking reference semantics, #271) and
             // whose field reads mis-typed the boxed slot as a raw pointer (#269).
-            || (matches!(self, Type::Union(_)) && !Type::sum_type_eligible(self) && self.is_sealed_heap_field())
+            || (matches!(self, Type::Union(_))
+                && Type::nullable_sealed_record(self)
+                    .is_some_and(|f| f.values().all(|v| v.is_sealed_array_field_packable())))
     }
 
     /// Returns true for the `AnyVal` dynamic top type (`TypeVar(u32::MAX)`).
@@ -736,7 +738,19 @@ impl Type {
             _ => return None,
         };
         let fields = Type::sealed_fields(elem)?;
-        if fields.values().all(|f| f.is_sealed_array_field_packable()) {
+        // A self-recursive nullable field (`next: T | Null`, the cycle-breaking `Named` form) is
+        // packable ONLY when it names the element record itself: the array's named descriptor points
+        // that nested row back at itself. A `Named` naming some OTHER record has no descriptor to point
+        // at, so such an array stays boxed.
+        let elem_name = match elem {
+            Type::Object { name, .. } => name.as_deref(),
+            _ => None,
+        };
+        let packable = |f: &Type| {
+            f.is_sealed_array_field_packable()
+                || Type::nullable_named_name(f).is_some_and(|n| Some(n.as_str()) == elem_name)
+        };
+        if fields.values().all(packable) {
             Some(fields)
         } else {
             None

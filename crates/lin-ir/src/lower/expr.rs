@@ -379,6 +379,15 @@ pub(crate) fn try_lower_sum_field_read(
 ///
 /// Everything else (e.g. `lin_object_get` on an unsealed Object) returns a `TaggedVal*` (boxed
 /// union); those must fall through to the existing materialize → lin_map_get path.
+/// `obj["f"]` where `obj` is a map-backed (non-packable) record and `f` is a sealed-record-ARRAY
+/// field: codegen's `read_sealed_array_slot_owned` returns an owned (+1) packed array.
+fn boxed_obj_sealed_array_read(obj_ty: &Type, key: &TypedExpr, result_ty: &Type) -> bool {
+    matches!(obj_ty, Type::Object { .. })
+        && Type::sealed_fields(obj_ty).is_none()
+        && matches!(key, TypedExpr::StringLit(..))
+        && Type::sealed_array_elem(result_ty).is_some()
+}
+
 pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
     if crate::repr::nullable_sealed_record(&expr.ty()).is_none() {
         return false;
@@ -393,6 +402,11 @@ pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
         TypedExpr::Call { .. } | TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. } => true,
         TypedExpr::Index { object: container, key, .. } => {
             matches!(container.ty(), Type::Map { .. })
+                // A `(R | Null)[]` element read: codegen's array arm projects the element box into a raw
+                // nullable struct (`finish_owned_box_result`, #187), so `arr[i]["v"]` / `f(arr[i])` see a
+                // raw pointer, not a `TaggedVal` (the boxed Index path returned `null`).
+                || (matches!(container.ty(), Type::Array(_) | Type::FixedArray(_))
+                    && !matches!(key.as_ref(), TypedExpr::StringLit(..)))
                 // `(T | Null)["field"]` over a raw nullable receiver lowers to the null-guarded
                 // offset FieldGet below, whose merged result is itself a raw nullable pointer
                 // (a chain like `t["l"]["v"]` over a recursive `Tree | Null`, ADR-095).
@@ -2378,6 +2392,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }
+            // #265: a sealed-record-ARRAY field read off a map-backed (boxed) object: codegen returns an
+            // OWNED +1 packed array (retained slot buffer, or a fresh repack of a tagged `fromJson`
+            // array) and never mutates the slot, so register it owned without a second retain.
+            if boxed_obj_sealed_array_read(&obj_ty_for_nr, key.as_ref(), result_type) {
+                builder.register_owned(dst, result_type.clone());
+                return dst;
+            }
             if is_union_ty(result_type) {
                 // Array path: `dst` is ALREADY a fresh, fully-owned +1 box from
                 // `lin_array_get_tagged` (it allocated a standalone TaggedVal — for a flat array
@@ -2448,6 +2469,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 return t;
             }
             let obj_ty = object.ty();
+            let boxed_sarr_read = matches!(&obj_ty, Type::Object { .. })
+                && Type::sealed_fields(&obj_ty).is_none()
+                && Type::sealed_array_elem(result_type).is_some();
             let obj_temp = lower_expr(object, builder, ctx);
             let dst = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::FieldGet {
@@ -2457,6 +2481,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 obj_ty,
                 result_ty: result_type.clone(),
             });
+            if boxed_sarr_read {
+                // Same +1 contract as the Index read (#265): codegen returns an owned packed array.
+                builder.register_owned(dst, result_type.clone());
+                return dst;
+            }
             // Projection has VALUE (snapshot) semantics — materialize an owned value. See the
             // Index case above for the full rationale. A union/Json field is an INTERIOR
             // `*TaggedVal` into the (movable) container storage, so relocate it into a fresh
