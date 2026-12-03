@@ -79,6 +79,18 @@ val s = suite("std/stream", [
     ]
   ),
 
+  test("lines splits on LF, CRLF and a lone CR", () =>
+    writeFile(fixture, "a\r\nb\rc\nd\r")
+    val out = readStream(fixture).lines().collect()
+    [
+      expect(length(out)).toBe(4),
+      expect(out[0]).toBe("a"),
+      expect(out[1]).toBe("b"),
+      expect(out[2]).toBe("c"),
+      expect(out[3]).toBe("d")
+    ]
+  ),
+
   test("lines + take limits the number of lines pulled", () =>
     writeFile(fixture, "a\nb\nc\nd\ne")
     val out = readStream(fixture)

@@ -253,6 +253,13 @@ fn check_union_exhaustiveness(
                 });
             }
         }
+        // Structural `is { "k": T, .. }` arms (no literal discriminant) cover a record variant
+        // every value of which satisfies the pattern (#274).
+        if matches!(v, Type::Object { .. })
+            && arms.iter().any(|a| structural_arm_covers(&a.pattern, v))
+        {
+            return false;
+        }
         !covered.iter().any(|c| types_overlap(c, v, ambiguous_names))
     }).collect();
 
@@ -270,7 +277,19 @@ fn check_union_exhaustiveness(
         "non-exhaustive match: the following types are not covered: {}. Add an `is {}` arm or an `else` arm.",
         witness, missing[0]
     );
-    let help = format!("Add `is {} => ...` or a catch-all `else => ...` arm.", missing[0]);
+    let mut help = format!("Add `is {} => ...` or a catch-all `else => ...` arm.", missing[0]);
+    // #211/#268: a missing member whose name is shared with an imported type is not provably
+    // covered by a same-named arm, because type names carry no module identity.
+    let collides = |t: &Type| match t {
+        Type::Named(n) => ambiguous_names.contains(n),
+        Type::Object { name: Some(n), .. } => ambiguous_names.contains(n),
+        _ => false,
+    };
+    if let Some(m) = missing.iter().find(|m| collides(m)) {
+        help = format!(
+            "`{m}` is also the name of a type reachable through an import, and type names carry no module identity, so an arm named `{m}` cannot be proven to cover this one. Rename the local type `{m}` so the names differ, or add an `else =>` arm."
+        );
+    }
     // Spec §12.6: structural (`has`) coverage only warns. But a missing member that no `has` arm
     // could possibly match (a primitive, or a discriminated variant no arm names) is a hard error,
     // since the match would certainly fall through at runtime.
@@ -356,6 +375,41 @@ fn object_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str, variant: &Typ
     } else {
         false
     }
+}
+
+/// An `is { "k": T, "j": x, .. }` arm covers record variant `variant` when EVERY value of that
+/// variant satisfies the pattern: each pattern field is declared by the variant, carries no
+/// literal constraint, and is either a plain binding (irrefutable unless the field is nullable and
+/// the variant does not declare it) or a type test whose type equals the variant's field type.
+/// `has` arms are excluded (they stay soft, spec §12.6). Conservative: any doubt means "not covered".
+fn structural_arm_covers(p: &TypedMatchPattern, variant: &Type) -> bool {
+    let TypedMatchPattern::Is(TypedPattern::Object { fields, .. }) = p else { return false };
+    let Type::Object { fields: vf, .. } = variant else { return false };
+    if fields.iter().any(|f| {
+        f.key == "type"
+            && matches!(f.value_pattern.as_deref(),
+                Some(crate::typed_ir::TypedExpr::StringLit(s, _, _)) if s == "error")
+    }) {
+        return false;
+    }
+    fields.iter().all(|f| {
+        if f.value_pattern.is_some() {
+            return false;
+        }
+        let Some(vt) = vf.get(&f.key) else { return false };
+        match f.type_test.as_deref() {
+            // A test whose type admits Null is not irrefutable: lowering still requires the key.
+            Some(TypedPattern::TypeCheck(t, _)) | Some(TypedPattern::TypeCheckDeep(t, _, _)) => {
+                t == vt && !type_admits_null(t) && !matches!(vt, Type::TypeVar(_))
+            }
+            Some(_) => false,
+            // A binding on an `AnyVal`/TypeVar field is not irrefutable: the field may be absent.
+            None => {
+                !matches!(vt, Type::TypeVar(_))
+                    && (!type_admits_null(vt) || (f.key_declared && type_admits_null(&f.ty)))
+            }
+        }
+    })
 }
 
 /// Check that both `true` and `false` are covered in a Boolean match.
