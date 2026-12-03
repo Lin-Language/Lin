@@ -527,7 +527,7 @@ impl<'ctx> Codegen<'ctx> {
             // representation produces a FRESH +1, so the stored value is owned regardless of the
             // caller's flag.
             let repr_change = Self::sealed_repr_differs(val_ty, &fld_ty);
-            let stored = if repr_change { self.compile_ir_coerce(*val, val_ty, &fld_ty) } else { *val };
+            let stored =if repr_change { self.compile_ir_coerce(*val, val_ty, &fld_ty) } else { *val };
             let p = unsafe {
                 self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "sealed_set_p")
             };
@@ -792,7 +792,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// The record behind a nullable-record field type: `Named(n) | Null` when `n` is a known sealed
     /// record, or the already-resolved `{..sealed..} | Null` form. Returns a label and its fields.
-    fn named_nullable_record(&self, fty: &Type) -> Option<(String, indexmap::IndexMap<String, Type>)> {
+    pub(crate) fn named_nullable_record(&self, fty: &Type) -> Option<(String, indexmap::IndexMap<String, Type>)> {
         if let Some(f) = Self::nullable_sealed_record_type(fty) {
             return Some(("anon".to_string(), f.clone()));
         }

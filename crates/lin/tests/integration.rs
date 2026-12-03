@@ -33805,3 +33805,275 @@ print(t)
 "#);
     assert_eq!(output, vec!["200"]);
 }
+
+/// #194: `arr[i] = <sum-typed value>` into a `Sh[]` stored a raw `*SumNode` where the boxed array
+/// slot needs a materialized box (printed `true` / a pointer-as-integer, later reads crashed).
+#[test]
+fn test_index_store_sum_value_into_sum_array_194() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { length } from "std/array"
+import { filter } from "std/iter"
+type Sh = { "k": "c", "r": Int32 } | { "k": "s", "w": Int32, "h": Int32 }
+val mkSh = (i: Int32): Sh => if i % 2 == 0 then { "k": "c", "r": i } else { "k": "s", "w": i, "h": 2 }
+var arr: Sh[] = [mkSh(1), mkSh(2)]
+arr[0] = mkSh(4)
+print(arr)
+arr[1] = { "k": "c", "r": 9 }
+print(arr)
+val x = mkSh(6)
+arr[0] = x
+print(arr)
+arr[1] = mkSh(3)
+print(arr)
+print(x)
+print(arr.filter(s => s["k"] == "c").length())
+"#);
+    assert_eq!(output, vec![
+        r#"[{"k": "c", "r": 4}, {"k": "c", "r": 2}]"#,
+        r#"[{"k": "c", "r": 4}, {"k": "c", "r": 9}]"#,
+        r#"[{"k": "c", "r": 6}, {"k": "c", "r": 9}]"#,
+        r#"[{"k": "c", "r": 6}, {"k": "s", "w": 3, "h": 2}]"#,
+        r#"{"k": "c", "r": 6}"#,
+        "1",
+    ]);
+}
+
+/// #182: `std/array` `append`/`prepend` on a sealed-record array (0xFE inline layout) built a TAGGED
+/// result and read the packed elements as `TaggedVal`s (null-pointer abort / heap overflow).
+#[test]
+fn test_array_append_prepend_sealed_records_182() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { append, prepend } from "std/array"
+type P = { "n": String, "a": Int32 }
+val ps: P[] = [{ "n": "x", "a": 3 }]
+print(ps.append({ "n": "z", "a": 0 }))
+print(ps.prepend({ "n": "y", "a": 1 }))
+print(ps)
+"#);
+    assert_eq!(output, vec![
+        r#"[{"n": "x", "a": 3}, {"n": "z", "a": 0}]"#,
+        r#"[{"n": "y", "a": 1}, {"n": "x", "a": 3}]"#,
+        r#"[{"n": "x", "a": 3}]"#,
+    ]);
+}
+
+/// #183: a `var` assigned in match arms and read after the match referenced an arm-local SSA temp
+/// (codegen panic "Binary: undefined lhs temp"); the join now merges plain var slots with phis.
+#[test]
+fn test_match_arms_assign_var_read_after_183() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { for } from "std/iter"
+type N = { "v": Int32, "next": N | Null }
+val mkN = (v: Int32): N | Null => { "v": v, "next": null }
+val f = (x: Int32 | Null): Int32 =>
+  var c = 0
+  match x
+    is Null => c = 0
+    is Int32 => c = x
+  c + 1
+print(f(3))
+print(f(null))
+val g = (x: Int32 | Null): String =>
+  var s = "init"
+  match x
+    is Null => s = "null"
+    is Int32 when x > 5 => s = "big${x}"
+    else => print("small")
+  s
+print(g(null))
+print(g(9))
+print(g(2))
+var sink = 0
+[1, 2, 3].for(i =>
+  val cur = mkN(i)
+  var c = 0
+  match cur
+    is Null => c = 0
+    is N => c = cur["v"]
+  sink = sink + c)
+print(sink)
+"#);
+    assert_eq!(output, vec!["4", "1", "null", "big9", "small", "init", "6"]);
+}
+
+/// #177: object-pattern destructuring of a recursive sum's child fields bound an unresolved type
+/// variable, so the child was handed on as a boxed value instead of the `*SumNode` it is.
+#[test]
+fn test_object_pattern_recursive_sum_fields_177() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Expr = { "k": "num", "n": Int32 } | { "k": "add", "l": Expr, "r": Expr } | { "k": "neg", "e": Expr }
+val ev = (e: Expr): Int32 =>
+  match e
+    is { "k": "num", "n": n } => n
+    is { "k": "add", "l": l, "r": r } => ev(l) + ev(r)
+    is { "k": "neg", "e": inner } => 0 - ev(inner)
+val show = (e: Expr): String =>
+  match e
+    is { "k": "num", "n": n } => "${n}"
+    is { "k": "add", "l": l, "r": r } => "(${show(l)} + ${show(r)})"
+    is { "k": "neg", "e": inner } => "-${show(inner)}"
+val t: Expr = { "k": "add", "l": { "k": "num", "n": 10 }, "r": { "k": "neg", "e": { "k": "add", "l": { "k": "num", "n": 3 }, "r": { "k": "num", "n": 4 } } } }
+print(ev(t))
+print(show(t))
+type Num = { "k": "num", "n": Int32 }
+type Add = { "k": "add", "l": E2, "r": E2 }
+type E2 = Num | Add
+val ev3 = (e: E2): Int32 =>
+  match e
+    is { "k": "add", "l": l, "r": r } => ev3(l) + ev3(r)
+    else => 1
+val x: E2 = { "k": "add", "l": { "k": "num", "n": 1 }, "r": { "k": "num", "n": 2 } }
+print(ev3(x))
+"#);
+    assert_eq!(output, vec!["3", "(10 + -(3 + 4))", "2"]);
+}
+
+/// #181: a recursive record with a non-sealable sibling field (`label: String | Null`) was built as
+/// a packed literal with a boxed child where the raw sealed child pointer belongs; reading or
+/// printing the child (incl. via `fromJson`, with an omitted optional field) crashed.
+#[test]
+fn test_recursive_record_nullable_sibling_field_181() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Node = { "v": Int32, "next": Node | Null, "label": String | Null }
+val j: AnyVal = { "v": 1, "label": "a", "next": { "v": 2, "next": null } }
+val n = Node.fromJson(j)
+match n
+  is Error => print("e2")
+  is Node =>
+    print(n["v"])
+    print(n["label"])
+    print(n["next"])
+val lit: Node = { "v": 1, "label": "a", "next": { "v": 2, "label": "b", "next": null } }
+print(lit)
+print(lit["next"])
+type SN = { "v": Int32, "next": SN | Null }
+val sl: SN = { "v": 1, "next": { "v": 2, "next": null } }
+print(sl)
+print(sl["next"])
+"#);
+    assert_eq!(output, vec![
+        "1",
+        "a",
+        r#"{"v": 2, "next": null}"#,
+        r#"{"v": 1, "label": "a", "next": {"v": 2, "label": "b", "next": null}}"#,
+        r#"{"v": 2, "label": "b", "next": null}"#,
+        r#"{"v": 1, "next": {"v": 2, "next": null}}"#,
+        r#"{"v": 2, "next": null}"#,
+    ]);
+}
+
+/// PR #203 review: heap `var`s reassigned in match arms / if branches (cell-backed) must neither
+/// leak the superseded value nor double-own the join result.
+#[test]
+fn test_match_arm_heap_var_reassign_no_double_own_no_leak() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val b0 = 7
+val f1 = (x: Int32 | Null): String =>
+  var s = "init"
+  match x
+    is Null => s = "n${x}"
+    is Int32 => s = "v${x}"
+  s
+print(f1(null))
+print(f1(4))
+val f2 = (x: Int32 | Null): String =>
+  var s = "a${b0}b"
+  match x
+    is Null => s = "z${x}"
+    else => print("k")
+  s
+print(f2(null))
+print(f2(3))
+val f3 = (b: Boolean): String =>
+  var s = "a${b0}b"
+  if b then s = "q${b0}r" else print("e")
+  s
+print(f3(true))
+print(f3(false))
+"#);
+    assert_eq!(output, vec!["nnull", "v4", "znull", "k", "a7b", "q7r", "e", "a7b"]);
+}
+
+/// PR #203 review: append/prepend beyond the pointer-array initial-capacity guard (1M elements).
+#[test]
+fn test_array_append_prepend_large_sealed_arrays() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { append, prepend, length } from "std/array"
+import { map, range } from "std/iter"
+type P = { "n": String, "a": Int32 }
+type Q = { "a": Int32, "tags": Int32[] }
+val big: P[] = range(0, 1200000).map(i => { "n": "x", "a": i })
+print(big.append({ "n": "z", "a": 0 }).length())
+print(big.prepend({ "n": "y", "a": 1 }).length())
+val bq: Q[] = range(0, 1200000).map(i => { "a": i, "tags": [i] })
+print(bq.append({ "a": 1, "tags": [2] }).length())
+"#);
+    assert_eq!(output, vec!["1200001", "1200001", "1200001"]);
+}
+
+/// PR #203 review: a boxed value coerced into a self-recursive `T | Null` slot, tuple / map stores
+/// of sum values, and `unique` over a sealed-record array.
+#[test]
+fn test_recursive_nullable_slot_tuple_map_sum_stores_unique_sealed() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { unique } from "std/array"
+import { for, range } from "std/iter"
+type SN = { "v": Int32, "next": SN | Null }
+val j: AnyVal = { "v": 1, "next": { "v": 2, "next": null } }
+val x: SN | Null = j
+print(x)
+val mk = (b: Boolean): AnyVal => if b then { "v": 3, "next": null } else null
+range(0, 3).for(i =>
+  val y: SN | Null = mk(i % 2 == 0)
+  print(y)
+  val o: SN = { "v": i, "next": mk(true) }
+  print(o)
+)
+type Sh = { "k": "c", "r": Int32 } | { "k": "s", "w": Int32, "h": Int32 }
+val mkSh = (i: Int32): Sh => if i % 2 == 0 then { "k": "c", "r": i } else { "k": "s", "w": i, "h": 2 }
+var m: { String: Sh } = { "a": mkSh(1) }
+m["a"] = mkSh(4)
+m["b"] = mkSh(3)
+print(m["a"])
+print(m["b"])
+var t: [Sh, Int32] = [mkSh(1), 5]
+t[0] = mkSh(2)
+print(t)
+type P = { "n": String, "a": Int32 }
+val ps: P[] = [{ "n": "x", "a": 3 }, { "n": "x", "a": 3 }, { "n": "y", "a": 4 }]
+print(ps.unique())
+"#);
+    assert_eq!(output, vec![
+        r#"{"v": 1, "next": {"v": 2, "next": null}}"#,
+        r#"{"v": 3, "next": null}"#,
+        r#"{"v": 0, "next": {"v": 3, "next": null}}"#,
+        "null",
+        r#"{"v": 1, "next": {"v": 3, "next": null}}"#,
+        r#"{"v": 3, "next": null}"#,
+        r#"{"v": 2, "next": {"v": 3, "next": null}}"#,
+        r#"{"k": "c", "r": 4}"#,
+        r#"{"k": "s", "w": 3, "h": 2}"#,
+        r#"[{"k": "c", "r": 2}, 5]"#,
+        r#"[{"n": "x", "a": 3}, {"n": "y", "a": 4}]"#,
+    ]);
+}
+
+/// PR #203 review: an object pattern whose field has a union type in one variant and another type
+/// in a second variant must bind a FLATTENED union.
+#[test]
+fn test_object_pattern_union_field_type_flattened() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "k": "a", "v": Int32 | Null }
+type B = { "k": "b", "v": String }
+type AB = A | B
+val f = (e: AB): String =>
+  match e
+    is { "v": v } => "${v}"
+    else => "none"
+print(f({ "k": "a", "v": 5 }))
+print(f({ "k": "b", "v": "s" }))
+print(f({ "k": "a", "v": null }))
+"#);
+    assert_eq!(output, vec!["5", "s", "null"]);
+}

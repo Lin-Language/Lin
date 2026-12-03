@@ -2385,6 +2385,30 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             //     style) store via `lin_object_set`, which RETAINS the inner ⇒ no consume.
             // A concrete heap value is consumed by every store regardless of this flag.
             let op_consumes_union = matches!(obj_ty, Type::Array(_) | Type::FixedArray(_));
+            // UNBOXED SUM TYPE (#194): a `Shape[]` / `(Shape | Null)[]` is a BOXED array (the element
+            // slot is the dynamic Json wildcard, see the MakeArray lowering), but a sum-typed VALUE is
+            // a raw `*SumNode` (or nullable one) — not a `TaggedVal*`. Storing it raw made the array
+            // read the node pointer as a box (`true` / pointer-as-integer). Materialize it into a
+            // fresh independent box first (as `MakeArray`/`push` do); the source keeps its own +1
+            // (released by its scope), the array MOVES the box, and only the orphaned box shell is
+            // freed after the store.
+            let sum_slot_store = match &obj_ty {
+                Type::Array(inner) => {
+                    (crate::repr::sum_type_eligible(inner) || is_nullable_sum(inner))
+                        && (crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty))
+                }
+                // A tuple's slots are always tagged, so any sum-typed value needs the same box.
+                Type::FixedArray(_) => crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty),
+                _ => false,
+            };
+            let orig_val = (val_temp, val_ty.clone());
+            let (val_temp, val_ty) = if sum_slot_store {
+                let dyn_ty = Type::TypeVar(u32::MAX);
+                let boxed = coerce_to_slot_type(val_temp, &val_ty, &dyn_ty, builder);
+                (boxed, dyn_ty)
+            } else {
+                (val_temp, val_ty)
+            };
             // A sealed-record array store COPIES the element struct's payload (`lin_sealed_array_set`
             // retains heap fields per descriptor); the source struct stays OWNED and is released at
             // scope exit (dropping its heap fields, balancing the retains). Skip the transfer.
@@ -2406,12 +2430,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // reference is taken on the source struct: it stays owned by its temp (released at scope
             // exit), and codegen's box fully accounts for the slot (#130).
             let nr_into_dynamic_slot = is_nullable_sealed_record(&val_ty) && index_set_dynamic_container(&obj_ty);
-            if !is_sealed_scalar_array(&obj_ty) && !set_sealed_elem_into_tagged && !nr_into_dynamic_slot {
+            if !is_sealed_scalar_array(&obj_ty) && !set_sealed_elem_into_tagged && !nr_into_dynamic_slot && !sum_slot_store {
                 builder.transfer_into_container(val_temp, value, op_consumes_union);
             }
-            let free_shell = op_consumes_union
-                && is_union_ty(&val_ty)
-                && expr_is_fresh_alloc(value);
+            let free_shell = sum_slot_store
+                || (op_consumes_union
+                    && is_union_ty(&val_ty)
+                    && expr_is_fresh_alloc(value));
             // Unlike the read path (which is positive-only since ADR-XXX), writes preserve
             // negative-index wrap semantics: `arr[-1] = x` stores to the last element.
             // Only set nonneg when the key is a provably-nonneg range IV — never unconditionally.
@@ -2434,7 +2459,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // (concrete rc) / clones the box (union) / is a no-op (scalar) and registers the result
             // for scope-exit release. Done BEFORE `FreeBoxShell` so a union clone reads the box
             // before its orphaned shell is reclaimed.
-            let result = own_for_read(val_temp, &val_ty, builder);
+            let result = if sum_slot_store {
+                own_for_read(orig_val.0, &orig_val.1, builder)
+            } else {
+                own_for_read(val_temp, &val_ty, builder)
+            };
             // A fresh union box consumed by `lin_array_set` leaves an orphaned 16-byte shell
             // (the slot owns the inner; the source box header is unreferenced) — free it after
             // the set has read from it. Mirrors the `ArraySetDyn` intrinsic path. (`result` is a
