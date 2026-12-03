@@ -38544,3 +38544,44 @@ print(concat([t1], [t2]))
     let t = r#"[{"v": 1, "l": null}, {"v": 2, "l": {"v": 1, "l": null}}]"#;
     assert_eq!(output, vec![p, p, p, o, o, o, t, t, t]);
 }
+
+#[test]
+fn test_stream_param_captured_by_async_thunk_is_not_double_freed() {
+    // #283 review: a BORROWED stream param captured by an `async` thunk (CAP_MOVE) was handed to the
+    // worker verbatim while its caller also released it -> double free. The env now takes its own
+    // reference when the captured stream is not owned in the capturing scope.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { range, for } from "std/iter"
+import { readStream, drain } from "std/stream"
+val run = (s: Stream<UInt8[]>): Int32 =>
+  val r = async(() => s.drain()).await()
+  match r
+    is Error => 1
+    else => 0
+var t = 0
+range(0, 200).for(i => t = t + run(readStream("Cargo.toml")))
+print(t)
+"#);
+    assert_eq!(output, vec!["0"]);
+}
+
+#[test]
+fn test_promise_on_failed_open_stream_resolves_to_error() {
+    // #283 review: `.promise()` on a failed-open stream (an Error map, not a stream) must not share
+    // its non-atomic refcount with a worker thread; it resolves eagerly on the calling thread.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { await } from "std/async"
+import { range, for } from "std/iter"
+import { readStream, promise } from "std/stream"
+val f = (): Int32 =>
+  val r = readStream("missing.txt").promise().await()
+  match r
+    is Error => 1
+    else => 0
+var t = 0
+range(0, 200000).for(i => t = t + f())
+print(t)
+"#);
+    assert_eq!(output, vec!["200000"]);
+}

@@ -904,13 +904,22 @@ pub(crate) fn lower_function_expr_with_id(
             // source's reference; the source's scope-exit release is SUPPRESSED (the slot is
             // recorded as moved-out below) so the fd closes exactly once, on the worker that owns
             // the env copy. The affine check (Stage 6) guarantees the source never touches it again.
-            capture_temps.push(base);
-            capture_kinds.push(CaptureRelease::Move);
-            // Suppress the source's scope-exit release of this very temp — its +1 has been
-            // transferred to the env. Without this, the source scope AND the worker's
-            // `release_env_copy` would both release the same boxed-stream pointer (double-free /
-            // double-close). `unregister_owned` is the established "ownership moved out" hook.
-            builder.unregister_owned(base);
+            // A source NOT owned in this scope (a borrowed param: its caller releases it) has no +1 to
+            // hand over — moving it verbatim would make the caller AND the worker release the same
+            // box (double free). Take the env its own reference with a CloneBox instead.
+            if builder.is_owned_in_scope(base) {
+                capture_temps.push(base);
+                capture_kinds.push(CaptureRelease::Move);
+                // Suppress the source's scope-exit release of this very temp — its +1 has been
+                // transferred to the env, so the source scope and the worker's `release_env_copy`
+                // never both release the same boxed-stream pointer (double-free / double-close).
+                builder.unregister_owned(base);
+            } else {
+                let owned = builder.alloc_temp(cap.ty.clone());
+                builder.emit(Instruction::CloneBox { dst: owned, src: base, ty: cap.ty.clone() });
+                capture_temps.push(owned);
+                capture_kinds.push(CaptureRelease::Move);
+            }
         } else if crate::repr::sum_type_eligible(&cap.ty) {
             // A `*SumNode` (ADR-064) is a raw refcounted node, not a box: retain it and release
             // it with the sumnode release (deep-copied across threads by `clone_sumnode`).

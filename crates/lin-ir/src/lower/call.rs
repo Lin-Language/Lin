@@ -867,16 +867,6 @@ pub(crate) fn lower_intrinsic_call(
         }
     }
 
-    // `.promise()` MOVES its stream argument onto the worker (Stage 8): the runtime takes
-    // ownership of the boxed-stream pointer, so the caller must NOT release it (handoff). Suppress
-    // the source temp's scope-exit release — without this the caller AND the worker would both
-    // release the box (double-free / double-close). The affine check guarantees no further use.
-    if matches!(intrinsic, Intrinsic::StreamPromise) {
-        if let Some(&arg0) = lowered_args.first() {
-            builder.unregister_owned(arg0);
-        }
-    }
-
     // `push(arr, elem)` / `set(arr, idx, elem)` / `object_set(obj, key, val)` all transfer a
     // reference to their LAST argument into the container. For push/set, codegen stores the
     // pointer / copies the boxed value without retaining; for object_set, codegen boxes the

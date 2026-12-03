@@ -331,6 +331,12 @@ pub unsafe extern "C" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
     // exit, #272), so the worker takes its OWN shell + `StreamBox` reference (atomic rc). The
     // pointer is Send-by-handoff: the parent will not touch the stream again (affine), so the
     // worker is the only user of the graph. Carry it as a usize.
+    // A non-stream value (the in-band `Error` map of a failed `readStream`) is NOT cloned: its
+    // non-atomic refcount would be shared with the worker thread. Resolve it eagerly on THIS thread
+    // (`drain` surfaces the carried error as the awaited result) and spawn nothing.
+    if (*(s as *const crate::tagged::TaggedVal)).tag != crate::tagged::TAG_STREAM {
+        return lin_make_promise(crate::stream::lin_stream_drain(s));
+    }
     let stream_addr = crate::tagged::lin_tagged_clone(s) as usize;
     let handle = std::thread::spawn(move || {
         let s = stream_addr as *mut u8;
