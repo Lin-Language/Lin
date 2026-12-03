@@ -4373,9 +4373,11 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     //   - init is lowered raw (no boxing) → phi starts at init (owned +1)
     //   - body is inlined; the accumulator param binds to `acc` (borrowed)
     //   - body result `acc_next` is the new accumulator (same ptr → identity; new ptr → +1)
-    //   - `ReleaseRawIfDistinct { val: acc, other: acc_next, ty: acc_ty }` releases the old
-    //     accumulator ONLY when distinct from the new one (correct for both identity and
-    //     non-identity reducers)
+    //   - the old accumulator is released every iteration: unconditionally when the body result has
+    //     `acc_ty` (an independent +1; an identity body's owning read took a second reference on
+    //     the same pointer), or via `ReleaseRawIfDistinct` when the result needed a coerce back to
+    //     `acc_ty` (borrowed from a box; identity => no release)
+    //   - the final accumulator is registered owned at the exit block
     //
     // Gate: `result_type` is a CONCRETE non-union heap type (Map or non-sealed open Object); a
     // sealed record accumulator would need a projection coerce not covered here; a union/Json
@@ -4453,7 +4455,24 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // Release the OLD accumulator raw ptr only when the body returned a NEW one. For an
             // identity reducer (body returns acc unchanged) this is a no-op. For a non-identity
             // reducer, this frees the old accumulator via the correct type-dispatched release fn.
-            builder.emit(Instruction::Release { val: acc, ty: acc_ty.clone() });
+            // When the body's result already has the accumulator's own type it is an independent +1
+            // reference (a fresh value, or an owning read of `acc` itself), so the phi's reference to
+            // the OLD accumulator is dropped unconditionally — for an identity reducer the owning read
+            // took a second reference on the same pointer, and this release cancels it. When the body
+            // result needed a representation coerce back to `acc_ty` (e.g. an `AnyVal`-typed
+            // accumulator param unboxed again), the coerced pointer is only BORROWED from the body's
+            // box, so keep the pointer-distinct guard (identity => no release, no double free).
+            if acc_next_ty == acc_ty {
+                builder.emit(Instruction::Release { val: acc, ty: acc_ty.clone() });
+            } else {
+                builder.emit(Instruction::ReleaseRawIfDistinct { val: acc, other: acc_next, ty: acc_ty.clone() });
+                // The body result was a boxed (union/AnyVal) value unboxed back to `acc_ty`: only the
+                // 16-byte box SHELL is garbage now (the inner pointer lives on as `acc_next`), so
+                // reclaim it or every iteration leaks a shell.
+                if is_union_ty(&acc_next_ty) && acc_next_raw != acc_next {
+                    builder.emit(Instruction::FreeBoxShell { val: acc_next_raw });
+                }
+            }
             let one = builder.const_temp(Const::Int(1, Type::Int64));
             builder.emit(Instruction::Binary {
                 dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64,
@@ -4676,7 +4695,8 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // already owned (register only).
         // Likewise a flat-scalar array result: the AnyVal -> `T[]` coerce (`lin_array_as_flat`) hands
         // back a +1-owned array (a retained alias or a converted copy).
-        let flat_scalar_array = matches!(result_type, Type::Array(e) if is_inline_scalar(e));
+        // Must match codegen `is_flat_scalar` (which excludes Bool).
+        let flat_scalar_array = matches!(result_type, Type::Array(e) if is_inline_scalar(e) && !matches!(**e, Type::Bool));
         if is_sealed_scalar_repr(result_type) || flat_scalar_array {
             builder.register_owned(out, result_type.clone());
             builder.emit(Instruction::Release { val: acc, ty: json });

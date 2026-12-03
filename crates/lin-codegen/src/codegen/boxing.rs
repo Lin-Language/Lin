@@ -547,12 +547,19 @@ impl<'ctx> Codegen<'ctx> {
             | Type::Float32 | Type::Float64 | Type::Bool)
     }
 
-    /// Free just the 16-byte shell of a boxed scalar (`lin_tagged_free_box`: null/cached-safe).
-    pub(crate) fn free_box_shell_value(&mut self, boxed: BasicValueEnum<'ctx>) {
-        if !boxed.is_pointer_value() { return; }
+    /// Free the 16-byte shells of boxed scalar args after an indirect call, but only those that are
+    /// pointer-DISTINCT from the call's boxed result: a union-returning closure may hand back one
+    /// of its arg boxes at +0 (`(a, b) => b`), and that box is then the result the caller owns.
+    /// `lin_tagged_free_box_if_distinct` is null/cached-box safe.
+    pub(crate) fn free_arg_shells_if_distinct(&mut self, shells: &[BasicValueEnum<'ctx>], result: BasicValueEnum<'ctx>) {
+        if shells.is_empty() || !result.is_pointer_value() { return; }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
-        let f = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
-        self.builder.call(f, &[boxed.into()], "");
+        let f = self.get_or_declare_fn("lin_tagged_free_box_if_distinct", self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        for sh in shells {
+            if sh.is_pointer_value() {
+                self.builder.call(f, &[(*sh).into(), result.into()], "");
+            }
+        }
     }
 
     /// After an INDIRECT closure call whose concrete (non-union) return was unboxed out of the

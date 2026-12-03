@@ -33720,3 +33720,88 @@ print(big)
 "#);
     assert_eq!(output.len(), 1);
 }
+
+#[test]
+fn test_reduce_boolean_array_accumulator_is_not_over_released() {
+    // Review of #199: a `Boolean[]` reduce result is a BORROWED unbox (not the +1 `lin_array_as_flat`
+    // result), so it must be retained, not registered owned as-is (use-after-free under ASan).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+import { push, length } from "std/array"
+
+val emptyB = (): Boolean[] => []
+var n = 0
+range(0, 50).for(i =>
+  val b = [1, 2, 3].reduce(emptyB(), (acc: Boolean[], k) =>
+    acc.push(k > 1)
+    acc
+  )
+  n = n + b.length()
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["150"]);
+}
+
+#[test]
+fn test_reduce_anyval_param_identity_is_not_double_freed() {
+    // Review of #199: the accumulator param's repr (AnyVal) differs from the Map acc type, so the
+    // coerce back is a +0 unbox of the same pointer; the old accumulator must not be released.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+
+var n = 0
+range(0, 50).for(i =>
+  val m = [1, 2, 3].reduce({}, (acc: AnyVal, k) => acc)
+  n = n + 1
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["50"]);
+}
+
+#[test]
+fn test_recursive_record_next_arg_not_over_released() {
+    // Review of #199: passing a narrowed `L | Null` child to an `L` param must not over-release the
+    // parent's child (Named -> sealed coerce identity on a NullableRecord-repr value).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+
+type L = { "v": Int32, "next": L | Null }
+val get = (l: L) => l["v"]
+val len = (l: L): Int32 =>
+  val n = l["next"]
+  if n == null then get(l) else get(n) + len(n)
+val cnt = (l: L, acc: Int32): Int32 =>
+  val n = l["next"]
+  if n == null then acc + get(l) else cnt(n, acc + get(n))
+
+var t = 0
+range(0, 50).for(i =>
+  val l: L = { "v": i, "next": { "v": 2, "next": { "v": 3, "next": null } } }
+  val m = l["next"]
+  t = t + len(l) + cnt(l, 0)
+  if m != null then t = t + get(m) + len(m) else t = t
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["1200"]);
+}
+
+#[test]
+fn test_indirect_closure_returning_arg_box_is_not_freed() {
+    // Review of #199: a union-returning closure may return one of its arg boxes at +0; the caller's
+    // arg-shell free must be pointer-distinct from the result.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+
+var t = 0
+range(0, 200).for(i =>
+  val pick = (a: Int32 | Null, b: Int32 | Null): Int32 | Null => if i > 100 then b else a
+  val r = pick(1000, 2000)
+  if r != null then t = t + 1 else t = t
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["200"]);
+}

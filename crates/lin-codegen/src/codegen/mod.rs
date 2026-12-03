@@ -2217,11 +2217,12 @@ impl<'ctx> Codegen<'ctx> {
                                                     ptr_ty.fn_type(&fn_param_types, false)
                                                 };
                                                 let call = self.builder.indirect_call(fn_ty, entry_fn, &call_args, "ir_desc_call");
-                                                for sh in &scalar_arg_shells { self.free_box_shell_value(*sh); }
                                                 let result = if returns_void {
+                                                    self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
                                                     ptr_ty.const_null().into()
                                                 } else {
                                                     let boxed = call.try_as_basic_value().unwrap_basic();
+                                                    self.free_arg_shells_if_distinct(&scalar_arg_shells, boxed);
                                                     if Self::is_union_type(ret_ty) { boxed }
                                                     else {
                                                         let r = self.unbox_tagged_val_to_type(boxed, ret_ty);
@@ -2270,11 +2271,12 @@ impl<'ctx> Codegen<'ctx> {
                                                 ptr_ty.fn_type(&fn_param_types, false)
                                             };
                                             let call = self.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind");
-                                            for sh in &scalar_arg_shells { self.free_box_shell_value(*sh); }
                                             if returns_void {
+                                                self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
                                                 ptr_ty.const_null().into()
                                             } else {
                                                 let boxed = call.try_as_basic_value().unwrap_basic();
+                                                self.free_arg_shells_if_distinct(&scalar_arg_shells, boxed);
                                                 if Self::is_union_type(ret_ty) { boxed }
                                                 else {
                                                     let r = self.unbox_tagged_val_to_type(boxed, ret_ty);
@@ -3355,6 +3357,20 @@ impl<'ctx> Codegen<'ctx> {
                                 // SumNode pointer as a TaggedVal → UAF). Threaded for the call ABI.
                                 let src_repr = func.repr_of(*src);
                                 let result = self.compile_ir_coerce_with_repr(sv, from_ty, to_ty, &src_repr, llvm_fn);
+                                // `Named` -> sealed record: the lowerer registers `dst` OWNED (a boxed
+                                // source is PROJECTED into a fresh +1 struct). When the source was
+                                // already the raw sealed pointer (a `T | Null` slot's NullableRecord
+                                // repr) the coerce is the IDENTITY, so take the +1 here to keep the
+                                // owned registration balanced instead of over-releasing the parent's
+                                // child.
+                                if matches!(from_ty, lin_check::types::Type::Named(_))
+                                    && Self::sealed_scalar_fields(to_ty).is_some()
+                                    && result.is_pointer_value()
+                                    && sv.is_pointer_value()
+                                    && result.into_pointer_value() == sv.into_pointer_value()
+                                {
+                                    self.emit_rc_retain_inline(result.into_pointer_value());
+                                }
                                 temp_map.insert(*dst, result);
                             }
                         }
