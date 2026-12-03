@@ -290,6 +290,18 @@ impl Checker {
             }
         }
 
+        // Array literal against an expected UNION with array member(s) (`Int64[] | Null`): a fresh
+        // literal is never aliased, so check it against an array member so it adopts that element
+        // type (the numeric-invariance rule, ADR-102, would otherwise reject the default `Int32[]`).
+        // A member that fails to accept the literal is skipped; if none does, fall through.
+        if let (Expr::Array(..), Type::Union(variants)) = (expr, expected) {
+            for member in variants.iter().filter(|v| matches!(v, Type::Array(_))) {
+                if let Ok(t) = self.check_expr(expr, member) {
+                    return Ok(t);
+                }
+            }
+        }
+
         // Array literals: push the expected element type into each element so suffixless
         // integer literals adopt the correct width (and so the produced MakeArray carries the
         // expected element representation, matching the slot type at codegen). Mirrors the
@@ -797,12 +809,22 @@ impl Checker {
             Expr::StringInterp(parts, span)           => self.infer_string_interp(parts, *span),
             Expr::Is { expr, pattern, span } => {
                 let typed_expr = self.infer_expr(expr)?;
-                let typed_pattern = self.check_pattern(pattern, &typed_expr.ty())?;
+                // The pattern's bindings are scoped to this boolean expression: they are never
+                // readable afterwards, and must not leak into the enclosing scope (#245).
+                self.env.push_scope();
+                let typed_pattern = self.check_pattern(pattern, &typed_expr.ty());
+                self.env.pop_scope();
+                let typed_pattern = typed_pattern?;
                 Ok(TypedExpr::Is { expr: Box::new(typed_expr), pattern: typed_pattern, span: *span })
             }
             Expr::Has { expr, pattern, span } => {
                 let typed_expr = self.infer_expr(expr)?;
-                let typed_pattern = self.check_pattern(pattern, &typed_expr.ty())?;
+                // The pattern's bindings are scoped to this boolean expression: they are never
+                // readable afterwards, and must not leak into the enclosing scope (#245).
+                self.env.push_scope();
+                let typed_pattern = self.check_pattern(pattern, &typed_expr.ty());
+                self.env.pop_scope();
+                let typed_pattern = typed_pattern?;
                 Ok(TypedExpr::Has { expr: Box::new(typed_expr), pattern: typed_pattern, span: *span })
             }
             Expr::TupleArgs(exprs, span) => {
@@ -1009,6 +1031,9 @@ impl Checker {
                 if non_null.is_empty() {
                     Type::Null
                 } else {
+                    // Set when the key is a string literal declared by EVERY variant of a union with
+                    // no `Null` member: the read can never miss, so no `| Null` is added (#248).
+                    let mut key_in_every_variant = false;
                     let inner = if non_null.len() == 1 {
                         match &non_null[0] {
                             Type::Object { fields, .. } => {
@@ -1063,6 +1088,8 @@ impl Checker {
                             }
                         }
                         if any_present {
+                            key_in_every_variant = non_null.len() == variants.len()
+                                && found.len() == non_null.len();
                             Type::flatten_union(found)
                         } else {
                             self.env.fresh_type_var()
@@ -1072,7 +1099,11 @@ impl Checker {
                         // performs a DYNAMIC field lookup (see the string-literal note above).
                         self.env.fresh_type_var()
                     };
-                    Type::flatten_union(vec![inner, Type::Null])
+                    if key_in_every_variant {
+                        inner
+                    } else {
+                        Type::flatten_union(vec![inner, Type::Null])
+                    }
                 }
             }
             // A value whose static type is a `Type::Named("X")` (e.g. the result of a
@@ -2066,7 +2097,7 @@ impl Checker {
     fn check_expr_branch_inner(&mut self, body: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         match body {
             Expr::Object(..) | Expr::If { .. } | Expr::Match { .. } | Expr::StringLit(..)
-            | Expr::IntLit(..) | Expr::Array(..) | Expr::Block(..) | Expr::Function { .. } => {
+            | Expr::IntLit(..) | Expr::FloatLit(..) | Expr::Array(..) | Expr::Block(..) | Expr::Function { .. } => {
                 // These have bidirectional handling in check_expr that does not spuriously reject
                 // a Json value (objects/literals refine; nested if/match recurse through this same
                 // branch logic via expected_pushes_into_branches).
@@ -2897,6 +2928,21 @@ impl Checker {
                     // them UNSEALED preserves existing behaviour (the discriminant still narrows).
                     Some(vf) => Ok(Some(self.check_object_fields(fields, vf, false, span)?)),
                     None => {
+                        // The union also has a non-discriminated record member (`T | Error`, whose
+                        // `Error` is `{ "type": String, "message": String }`): the literal may be
+                        // that member, so leave it to plain inference + the compatibility check
+                        // instead of rejecting on the tagged variants alone (#252).
+                        let has_untagged_record = variants.iter().any(|v| {
+                            let resolved = match v {
+                                Type::Named(n) => self.expand_alias_record(n),
+                                other => Some(other.clone()),
+                            };
+                            matches!(resolved, Some(Type::Object { ref fields, .. })
+                                if !fields.values().any(|t| matches!(t, Type::StrLit(_))))
+                        });
+                        if has_untagged_record {
+                            return Ok(None);
+                        }
                         // No variant matched: report the valid discriminant tags.
                         let mut tags = Vec::new();
                         for vf in &literal_variants {

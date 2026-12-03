@@ -322,8 +322,9 @@ fn tuple_arm_covers(p: &TypedMatchPattern, arity: usize) -> bool {
 /// An object arm (`is`/`has`) pinning `key` to the string literal `disc`, with every other field
 /// pattern irrefutable (plain binding), covers the variant whose discriminant is `disc`.
 fn object_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str, variant: &Type) -> bool {
-    let pat = match p {
-        TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) => p,
+    let (pat, is_form) = match p {
+        TypedMatchPattern::Is(p) => (p, true),
+        TypedMatchPattern::Has(p) => (p, false),
         TypedMatchPattern::Else => return false,
     };
     if let TypedPattern::Object { fields, .. } = pat {
@@ -341,7 +342,10 @@ fn object_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str, variant: &Typ
                 // nullable (an absent nullable key fails the runtime presence test).
                 match variant {
                     Type::Object { fields: vf, .. } => match vf.get(&f.key) {
-                        Some(t) if !type_admits_null(t) => {}
+                        // `is` form: a variable sub-pattern on a nullable field is irrefutable —
+                        // the lowering does not require the key present then (#235). `has`
+                        // keeps the presence test, so it still needs a non-nullable field.
+                        Some(t) if !type_admits_null(t) || (is_form && type_admits_null(&f.ty)) => {}
                         _ => return false,
                     },
                     _ => return false,
