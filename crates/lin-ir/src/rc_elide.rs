@@ -990,12 +990,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
 /// allocated by `lin_tagged_clone`. Concrete-RC CloneBox degrades to a plain
 /// Retain (no allocation), so the Retain/Release pass already handles it.
 fn is_union_clonebox_ty(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Union(_) | Type::TypeVar(_) | Type::Named(_)
-            | Type::Shared(_) | Type::Stream(_) | Type::Promise(_)
-            | Type::Opaque(_)
-    )
+    lin_check::classify::classify(ty).is_union_shaped()
 }
 
 // ===========================================================================

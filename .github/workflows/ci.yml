@@ -89,6 +89,8 @@ jobs:
         # Fails when a benchmark's own functions gain runtime call sites (boxing, allocation, RC,
         # hash lookups) compared with benchmarks/ir-snapshots/. ~20s. If a rise is intended, run
         # `scripts/ir_snapshot.py --update` and explain it in the PR.
+        env:
+          LIN_CLASSIFY_DRIFT: "1"
         run: python3 scripts/ir_snapshot.py --check
 
       - name: Boundary fuzzer smoke run with the leak-count oracle
@@ -137,6 +139,9 @@ jobs:
         # surfacing later as a multi-minute ASan/lldb bisect. (docs/COMPILER_COHERENCE.md Phase 0.)
         env:
           LIN_VERIFY_RC: strict
+          # Stage-1 drift gate: every compile also compares the frozen pre-`classify` predicates with
+          # the live `classify`-based ones over all lowered types (lin-ir classify_drift).
+          LIN_CLASSIFY_DRIFT: "1"
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
       - name: Type-check the RAPTOR port (every module and entry point)

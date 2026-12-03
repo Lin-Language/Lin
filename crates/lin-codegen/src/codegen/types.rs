@@ -76,10 +76,7 @@ impl<'ctx> Codegen<'ctx> {
     /// treat it as an already-boxed tagged value (never re-box or reinterpret it as a scalar).
     pub(crate) fn is_union_type(ty: &Type) -> bool {
         // ADR-099: `S | Null` (S an eligible sum) is a raw nullable `*SumNode`, not a TaggedVal.
-        if Type::nullable_sum(ty).is_some() {
-            return false;
-        }
-        matches!(ty, Type::Union(_) | Type::TypeVar(_) | Type::Named(_) | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_))
+        lin_check::classify::classify(ty).is_boxed_union_codegen()
     }
 
     /// KEEP-PACKED-INTO-UNION gate. `true` iff a SEALED record may be stored into a slot of this
@@ -465,20 +462,7 @@ impl<'ctx> Codegen<'ctx> {
     /// result, since the lowerer then never released it at scope exit.)
     pub(crate) fn ty_is_concrete_rc(ty: &Type) -> bool {
         // ADR-099: a `S | Null` sum value is a raw refcounted `*SumNode` (or null).
-        if Type::nullable_sum(ty).is_some() {
-            return true;
-        }
-        matches!(
-            ty,
-            Type::Str
-                | Type::StrLit(_)
-                | Type::Array(_)
-                | Type::FixedArray(_)
-                | Type::Object { .. }
-                | Type::Map { .. }
-                | Type::Iterator(_)
-                | Type::Function { .. }
-        )
+        lin_check::classify::classify(ty).is_concrete_rc_codegen()
     }
 
     /// True when `ty` is a sealed (packed) record carrying at least one HEAP field (String / Array /

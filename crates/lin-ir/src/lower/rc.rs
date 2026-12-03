@@ -8,17 +8,7 @@ use super::*;
 // Sum types are also excluded: a SumNode IS refcounted but ownership is tracked via
 // construction-site `register_owned` + the runtime KIND_SUMNODE drop walk, not here.
 pub(crate) fn is_rc_type(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Str
-            | Type::StrLit(_)
-            | Type::Array(_)
-            | Type::FixedArray(_)
-            | Type::Object { .. }
-            | Type::Map { .. }
-            | Type::Iterator(_)
-            | Type::Function { .. }
-    )
+    lin_check::classify::classify(ty).is_plain_rc()
 }
 
 /// The CHILD SUM TYPE of a recursive-child field read (unboxed-sumtype Stage 2), or `None`.
@@ -293,15 +283,11 @@ pub(crate) fn is_sealed_field_ty(ty: &Type) -> bool {
 /// (`*SumNode` recursive child), a nullable sealed record (`T | Null` / `Named | Null`), or a sealed
 /// record (a nested packed struct). See `FuncBuilder::retain_borrowed_tail_args`.
 pub(crate) fn is_packed_child_ty(ty: &Type) -> bool {
-    crate::repr::sum_type_eligible(ty)
-        || is_nullable_sum(ty)
-        || is_nullable_sealed_record(ty)
-        || crate::repr::is_named_nullable_union(ty)
-        || is_sealed_scalar_repr(ty)
+    lin_check::classify::classify(ty).is_packed_child()
 }
 
 pub(crate) fn needs_owning(ty: &Type) -> bool {
-    is_rc_type(ty) || is_union_ty(ty) || is_nullable_sealed_record(ty) || is_nullable_sum(ty)
+    lin_check::classify::classify(ty).needs_owning()
 }
 
 /// STORE side of the owning model: produce a value the cell/global will OWN.
