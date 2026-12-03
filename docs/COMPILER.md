@@ -549,3 +549,11 @@ pub struct CompileOptions {
 2. Add arms in `liveness.rs`:`instr_use_def()` (return the correct `(uses, defs)`).
 3. Handle it in `rc_elide.rs` if it could alias a refcounted value.
 4. Emit it in `lower.rs`, and add a codegen arm in the relevant `codegen/*.rs` file (the instruction-dispatch loop is in `codegen/mod.rs`:`compile_module_from_ir`).
+
+## Representation-bug safety nets
+
+Three tools exist to catch the representation/ownership bug class (a value changing physical form at a boundary, with one side getting the conversion or the ownership wrong):
+
+- **Boundary fuzzer** (`crates/lin/tests/boundary_fuzz.rs`). Generates programs that push a value of a random type through a random chain of identity crossings (call, generic call, closure, array/map/record store-and-read, `var`, captured `var`, `if` merge, self tail call, `map`/`filter`/`reduce`) and checks: (1) the output equals the chain-free program's, (3) `LIN_NO_OPT=1` prints the same, (4) the chain builds under `LIN_VERIFY_RC=strict` (run the suite with `LIN_SANITIZE=address` for ASan), (5) the live-allocation count at exit equals the chain-free program's, (6) writing through the result is visible through the original. `cargo test -p lin --test boundary_fuzz` is the fixed-seed smoke run (also in CI); `scripts/fuzz-boundaries.sh [count] [start]` is the long run. Pairs known to be broken on master are listed in `KNOWN_LEAKS` / `KNOWN_CRASHES` at the top of the test (tracking issues #289, #290, #291; a multi-function segfault is #292) and are skipped; shrink those tables as they are fixed.
+- **Leak-count oracle** (`lin-runtime` feature `leak-count`, `scripts/build-leakcount-runtime.sh`). A counting global allocator that prints `LEAK_COUNT: live_allocs=N live_bytes=M` to stderr at exit. Absolute numbers include whatever the runtime and program-lifetime globals keep on purpose, so compare two runs; `LIN_RUNTIME_LIB=target/leakcount-runtime/debug/liblin_runtime.a lin build ...` selects it.
+- **Benchmark IR snapshot gate** (`scripts/ir_snapshot.py`, snapshots in `benchmarks/ir-snapshots/`). Per benchmark function, the number of `@lin_*` runtime call sites at `LIN_NO_OPT=1`. `--check` (CI) fails when a count rises; `--update` rewrites the snapshots in the PR that changes them. This catches boxing/allocation/RC/hash-lookup regressions that timing noise on a shared machine hides.

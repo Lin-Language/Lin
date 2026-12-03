@@ -1,0 +1,4 @@
+__lin_sproj_Tree_1e970b367ce92898: lin_get_tag=3 lin_map_get=2 lin_map_release=1 lin_record_read_ptr_retain=2 lin_sealed_alloc=2 lin_unbox_ptr=1 lin_union_force_to_map=1
+check: lin_sealed_drop_at_zero=3
+main: lin_alloc=3 lin_array_length=1 lin_array_release=1 lin_box_int64=1 lin_box_str=1 lin_closure_release=3 lin_flat_array_get_i32=1 lin_sealed_drop_at_zero=5 lin_string_build_n=1 lin_string_release=3 lin_tagged_free_box_if_distinct=2
+make: lin_sealed_alloc=2 lin_sealed_drop_at_zero=2

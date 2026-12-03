@@ -1,0 +1,550 @@
+// Differential boundary fuzzer (simplification programme, stage 0).
+//
+// The recurring bug class in this compiler is a value changing physical representation at a
+// "boundary" (call, closure, container store/read, merge, tail call, ...) and one side getting the
+// conversion or the ownership wrong. This test builds small programs that take a value of some
+// type (scalar-with-null, record, nullable record, recursive sum, arrays, maps, ...) and push it
+// through a random chain of boundary crossings that are all semantically the identity, then print it.
+//
+// Oracles (all derived from "a crossing is the identity"):
+//   1. metamorphic      output(chain) == output(same program with the chain removed)
+//   3. optimisation     LIN_NO_OPT=1 build prints the same as the default build
+//   4. memory / RC      the chain build runs under `LIN_VERIFY_RC=strict`; run the whole suite with
+//                       `LIN_SANITIZE=address` (the environment is inherited) for ASan
+//   5. leak count       linked against the counting runtime (scripts/build-leakcount-runtime.sh,
+//                       `LIN_RUNTIME_LIB=...`), the chain and chain-free programs must leave the same
+//                       number of live allocations at exit
+//   6. reference semantics  record chains write through the result and read through the original;
+//                       the chain-free program defines the expected (aliased) answer
+// Oracle 2 (typed vs `AnyVal`) is not implemented: the `AnyVal -> typed` direction needs `fromJson`
+// per type, which would make the chains type-specific.
+//
+// Smoke run (CI): a fixed seed range, `cargo test -p lin --test boundary_fuzz`.
+// Long run:       `LIN_FUZZ_COUNT=300 LIN_FUZZ_START=1000 cargo test -p lin --test boundary_fuzz \
+//                   boundary_fuzz_long -- --ignored --nocapture`
+//                 (`scripts/fuzz-boundaries.sh` wraps this and builds the leak-count runtime).
+// A failing program is written to target/fuzz-failures/ together with the failing oracle.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static FILE_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tiny deterministic RNG (xorshift64*), so a seed always generates the same program.
+// ---------------------------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03 | 1)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Value kinds and crossings
+// ---------------------------------------------------------------------------------------------
+
+struct Kind {
+    /// Lin type spelling (parenthesise before `[]`).
+    ty: &'static str,
+    /// Alternative literal builds (each a Lin expression of type `ty`).
+    builds: &'static [&'static str],
+    /// The type contains `Null`, so `m[k] ?? v` would change meaning.
+    nullable: bool,
+    /// A packed record with an `Int32` field "x" that can be assigned through (oracle 6).
+    writable_x: bool,
+}
+
+const KINDS: &[Kind] = &[
+    Kind { ty: "String", builds: &["\"s\"", "\"hello world\""], nullable: false, writable_x: false },
+    Kind { ty: "Int32 | Null", builds: &["5", "null"], nullable: true, writable_x: false },
+    Kind { ty: "String | Null", builds: &["\"a\"", "null"], nullable: true, writable_x: false },
+    Kind { ty: "P", builds: &["{ \"x\": 1, \"name\": \"p\" }"], nullable: false, writable_x: true },
+    Kind { ty: "P | Null", builds: &["{ \"x\": 2, \"name\": \"q\" }", "null"], nullable: true, writable_x: false },
+    Kind { ty: "N", builds: &["{ \"x\": 3, \"tag\": \"t\" }", "{ \"x\": 4, \"tag\": null }"], nullable: false, writable_x: true },
+    Kind {
+        ty: "E",
+        builds: &[
+            "{ \"k\": \"num\", \"v\": 7 }",
+            "{ \"k\": \"add\", \"l\": { \"k\": \"num\", \"v\": 1 }, \"r\": { \"k\": \"num\", \"v\": 2 } }",
+        ],
+        nullable: false,
+        writable_x: false,
+    },
+    Kind { ty: "E | Null", builds: &["{ \"k\": \"num\", \"v\": 9 }", "null"], nullable: true, writable_x: false },
+    Kind { ty: "Int32[]", builds: &["[1, 2, 3]", "[]"], nullable: false, writable_x: false },
+    Kind { ty: "String[]", builds: &["[\"a\", \"b\"]", "[]"], nullable: false, writable_x: false },
+    Kind { ty: "P[]", builds: &["[{ \"x\": 1, \"name\": \"a\" }, { \"x\": 2, \"name\": \"b\" }]", "[]"], nullable: false, writable_x: false },
+    Kind {
+        ty: "E[]",
+        builds: &["[{ \"k\": \"num\", \"v\": 1 }, { \"k\": \"add\", \"l\": { \"k\": \"num\", \"v\": 1 }, \"r\": { \"k\": \"num\", \"v\": 2 } }]"],
+        nullable: false,
+        writable_x: false,
+    },
+    Kind { ty: "{ String: P }", builds: &["{ \"a\": { \"x\": 1, \"name\": \"m\" } }", "{}"], nullable: false, writable_x: false },
+    Kind { ty: "{ String: Int32 }", builds: &["{ \"a\": 1, \"b\": 2 }"], nullable: false, writable_x: false },
+];
+
+/// (type, crossing) pairs that break on master and are therefore not generated unless
+/// `LIN_FUZZ_KNOWN_CRASHES=1`:
+///   * `P | Null` via `rec` crashes the compiled program (tracking issue #289);
+///   * `P` via these crossings returns a COPY of the record, so a write through the result is not
+///     visible through the original (oracle 6, reference semantics; tracking issue #291).
+const KNOWN_CRASHES: &[(&str, &str)] = &[
+    ("P | Null", "rec"),
+    ("P", "capvar"),
+    ("P", "closure"),
+    ("P", "filter"),
+    ("P", "map"),
+    ("P", "mapiter"),
+    ("P", "rec"),
+    ("P", "reduce"),
+];
+
+const CROSSINGS: &[&str] = &[
+    "id", "gid", "closure", "arr", "map", "rec", "var", "capvar", "if", "tail", "mapiter", "filter", "reduce",
+];
+
+#[derive(Clone)]
+struct Chain {
+    kind: usize,
+    build: usize,
+    crossings: Vec<&'static str>,
+}
+
+fn gen_chain(rng: &mut Rng) -> Chain {
+    let kind = rng.below(KINDS.len());
+    let build = rng.below(KINDS[kind].builds.len());
+    let len = 1 + rng.below(4);
+    let mut crossings = Vec::new();
+    for _ in 0..len {
+        loop {
+            let c = CROSSINGS[rng.below(CROSSINGS.len())];
+            if c == "map" && KINDS[kind].nullable {
+                continue;
+            }
+            if std::env::var_os("LIN_FUZZ_KNOWN_CRASHES").is_none()
+                && KNOWN_CRASHES.iter().any(|(t, k)| *t == KINDS[kind].ty && *k == c)
+            {
+                continue;
+            }
+            crossings.push(c);
+            break;
+        }
+    }
+    Chain { kind, build, crossings }
+}
+
+/// Emit the top-level helpers and the function `c{idx}` for one chain. `with_chain == false`
+/// emits the chain-free baseline (same build, same prints, no crossings).
+fn emit_chain(idx: usize, ch: &Chain, with_chain: bool, out: &mut String) {
+    let k = &KINDS[ch.kind];
+    let t = k.ty;
+    let mut body = String::new();
+    let mut cur = "v0".to_string();
+    body.push_str("  val flag = length([1, 2, 3]) > 2\n");
+    body.push_str(&format!("  val v0: {t} = {}\n", k.builds[ch.build]));
+    if k.writable_x {
+        // Keep an alias to the original to observe reference semantics (oracle 6).
+        body.push_str("  val orig: ");
+        body.push_str(t);
+        body.push_str(" = v0\n");
+    }
+    // The top-level helper functions are emitted in BOTH programs (the baseline simply never calls
+    // them) so that their program-lifetime initialisation allocates identically in each; only the
+    // function body differs.
+    let prefix = body.clone();
+    {
+        for (step, c) in ch.crossings.iter().enumerate() {
+            let n = step + 1;
+            let prev = cur.clone();
+            let next = format!("v{n}");
+            match *c {
+                "id" => {
+                    out.push_str(&format!("val id{idx}_{n} = (x: {t}): {t} => x\n"));
+                    body.push_str(&format!("  val {next}: {t} = id{idx}_{n}({prev})\n"));
+                }
+                "gid" => body.push_str(&format!("  val {next}: {t} = gid({prev})\n")),
+                "closure" => {
+                    body.push_str(&format!("  val f{n} = () => {prev}\n"));
+                    body.push_str(&format!("  val {next}: {t} = f{n}()\n"));
+                }
+                "arr" => {
+                    body.push_str(&format!("  val a{n}: ({t})[] = [{prev}]\n"));
+                    body.push_str(&format!("  val {next}: {t} = a{n}[0]\n"));
+                }
+                "map" => {
+                    body.push_str(&format!("  val m{n}: {{ String: {t} }} = {{ \"k\": {prev} }}\n"));
+                    body.push_str(&format!("  val {next}: {t} = m{n}[\"k\"] ?? {prev}\n"));
+                }
+                "rec" => {
+                    body.push_str(&format!("  val w{n}: {{ \"f\": {t} }} = {{ \"f\": {prev} }}\n"));
+                    body.push_str(&format!("  val {next}: {t} = w{n}[\"f\"]\n"));
+                }
+                "var" => {
+                    body.push_str(&format!("  var t{n}: {t} = {prev}\n"));
+                    body.push_str(&format!("  val {next}: {t} = t{n}\n"));
+                }
+                "capvar" => {
+                    body.push_str(&format!("  var t{n}: {t} = {prev}\n"));
+                    body.push_str(&format!("  val g{n} = () => t{n}\n"));
+                    body.push_str(&format!("  val {next}: {t} = g{n}()\n"));
+                }
+                "if" => body.push_str(&format!("  val {next}: {t} = if flag then {prev} else {prev}\n")),
+                "tail" => {
+                    out.push_str(&format!(
+                        "val loop{idx}_{n} = (x: {t}, n: Int32): {t} => if n == 0 then x else loop{idx}_{n}(x, n - 1)\n"
+                    ));
+                    body.push_str(&format!("  val {next}: {t} = loop{idx}_{n}({prev}, 3)\n"));
+                }
+                "mapiter" => {
+                    body.push_str(&format!("  val m{n}: ({t})[] = [{prev}].map(x => x)\n"));
+                    body.push_str(&format!("  val {next}: {t} = m{n}[0]\n"));
+                }
+                "filter" => {
+                    body.push_str(&format!("  val m{n}: ({t})[] = [{prev}].filter(x => true)\n"));
+                    body.push_str(&format!("  val {next}: {t} = m{n}[0]\n"));
+                }
+                "reduce" => {
+                    body.push_str(&format!("  val {next}: {t} = [{prev}].reduce({prev}, (acc, x) => x)\n"));
+                }
+                other => panic!("unknown crossing {other}"),
+            }
+            cur = next;
+        }
+    }
+    if !with_chain {
+        body = prefix;
+        cur = "v0".to_string();
+    }
+    body.push_str(&format!("  print(\"c{idx} ${{toString({cur})}}\")\n"));
+    if k.writable_x {
+        body.push_str(&format!("  {cur}[\"x\"] = 99\n"));
+        body.push_str(&format!("  print(\"c{idx} alias ${{orig[\"x\"]}}\")\n"));
+    }
+    body.push_str("  null\n");
+    out.push_str(&format!("val c{idx} = (): Null =>\n{body}"));
+}
+
+fn emit_program(chains: &[Chain], with_chain: bool) -> String {
+    let mut s = String::new();
+    s.push_str("import { print } from \"std/io\"\n");
+    s.push_str("import { toString } from \"std/string\"\n");
+    s.push_str("import { push, length } from \"std/array\"\n");
+    s.push_str("import { map, filter, reduce } from \"std/iter\"\n");
+    s.push_str("type P = { \"x\": Int32, \"name\": String }\n");
+    s.push_str("type N = { \"x\": Int32, \"tag\": String | Null }\n");
+    s.push_str("type Num = { \"k\": \"num\", \"v\": Int32 }\n");
+    s.push_str("type Add = { \"k\": \"add\", \"l\": E, \"r\": E }\n");
+    s.push_str("type E = Num | Add\n");
+    s.push_str("val gid = <T>(x: T): T => x\n");
+    for (i, ch) in chains.iter().enumerate() {
+        emit_chain(i, ch, with_chain, &mut s);
+    }
+    for i in 0..chains.len() {
+        s.push_str(&format!("c{i}()\n"));
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Building and running
+// ---------------------------------------------------------------------------------------------
+
+struct Ran {
+    stdout: String,
+    live_allocs: Option<i64>,
+}
+
+fn leak_runtime() -> Option<PathBuf> {
+    let p = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
+        Some(p) => PathBuf::from(p),
+        None => workspace_root().join("target/leakcount-runtime/debug/liblin_runtime.a"),
+    };
+    if p.exists() { Some(p) } else { None }
+}
+
+/// Build `source` and run it. `envs` are extra environment variables for the build.
+fn build_and_run(source: &str, envs: &[(&str, &str)], runtime: Option<&Path>) -> Result<Ran, String> {
+    let ws = workspace_root();
+    let id = FILE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = ws.join("target/fuzz");
+    fs::create_dir_all(&dir).unwrap();
+    let stem = format!("f{}_{}", std::process::id(), id);
+    let src = dir.join(format!("{stem}.lin"));
+    let bin = dir.join(&stem);
+    fs::write(&src, source).unwrap();
+    let mut cmd = Command::new(ws.join("target/debug/lin"));
+    cmd.args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws);
+    if let Some(rt) = runtime {
+        cmd.env("LIN_RUNTIME_LIB", rt);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let compile = cmd.output().map_err(|e| format!("cannot run lin: {e}"))?;
+    let _ = fs::remove_file(&src);
+    if !compile.status.success() {
+        return Err(format!("build failed: {}", String::from_utf8_lossy(&compile.stderr)));
+    }
+    let run = Command::new(&bin).output().map_err(|e| format!("cannot run binary: {e}"))?;
+    let _ = fs::remove_file(&bin);
+    let stderr = String::from_utf8_lossy(&run.stderr).to_string();
+    if !run.status.success() {
+        return Err(format!("run failed ({:?}): {}", run.status.code(), stderr));
+    }
+    let live_allocs = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("LEAK_COUNT: live_allocs="))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse::<i64>().ok());
+    Ok(Ran { stdout: String::from_utf8_lossy(&run.stdout).to_string(), live_allocs })
+}
+
+/// (type, crossing) pairs where the leak oracle (5) currently reports a real, linear leak on master
+/// (tracking issue #290). Chains containing one of these skip oracle 5
+/// so the smoke run stays green and keeps guarding everything else; set `LIN_FUZZ_KNOWN_LEAKS=1`
+/// to include them. Regenerate the table with the ignored `boundary_fuzz_leak_matrix` test.
+const KNOWN_LEAKS: &[(&str, &[&str])] = &[
+    // LEAK_MATRIX_BEGIN
+    ("E", &["capvar", "closure"]),
+    ("E | Null", &["capvar", "mapiter", "reduce"]),
+    ("E[]", &["capvar"]),
+    ("Int32 | Null", &["capvar"]),
+    ("Int32[]", &["capvar"]),
+    ("N", &["capvar", "reduce"]),
+    ("P", &["arr", "capvar", "closure", "filter", "mapiter", "rec", "reduce"]),
+    ("P | Null", &["capvar", "closure", "if", "mapiter", "reduce"]),
+    ("P[]", &["capvar", "map", "reduce"]),
+    ("String", &["capvar"]),
+    ("String | Null", &["capvar"]),
+    ("String[]", &["capvar"]),
+    ("{ String: Int32 }", &["capvar", "closure", "map", "reduce"]),
+    ("{ String: P }", &["capvar", "closure", "filter", "map", "reduce"]),
+    // LEAK_MATRIX_END
+];
+
+fn is_known_leak(ch: &Chain) -> bool {
+    if std::env::var_os("LIN_FUZZ_KNOWN_LEAKS").is_some() {
+        return false;
+    }
+    let ty = KINDS[ch.kind].ty;
+    KNOWN_LEAKS
+        .iter()
+        .any(|(t, cs)| *t == ty && ch.crossings.iter().any(|c| cs.contains(c)))
+}
+
+/// Run every oracle on one set of chains. `Err` describes the first violated oracle.
+fn check(chains: &[Chain]) -> Result<(), String> {
+    let chain_src = emit_program(chains, true);
+    let base_src = emit_program(chains, false);
+    let leak_rt = leak_runtime();
+
+    // Baseline (chain-free). A baseline failure is a generator bug, not a compiler bug.
+    let base = build_and_run(&base_src, &[], leak_rt.as_deref())
+        .map_err(|e| format!("GENERATOR: baseline program failed: {e}"))?;
+
+    // Oracle 4 (+ 1): chain build under strict RC verification.
+    let chain = build_and_run(&chain_src, &[("LIN_VERIFY_RC", "strict")], None)
+        .map_err(|e| format!("oracle 4 (strict RC build/run): {e}"))?;
+    if chain.stdout != base.stdout {
+        return Err(format!("oracle 1/6 (metamorphic/aliasing): outputs differ\n--- chain ---\n{}\n--- baseline ---\n{}", chain.stdout, base.stdout));
+    }
+
+    // Oracle 3: optimisation level.
+    let noopt = build_and_run(&chain_src, &[("LIN_NO_OPT", "1")], None)
+        .map_err(|e| format!("oracle 3 (LIN_NO_OPT build/run): {e}"))?;
+    if noopt.stdout != chain.stdout {
+        return Err(format!("oracle 3 (opt levels): outputs differ\n--- default ---\n{}\n--- no-opt ---\n{}", chain.stdout, noopt.stdout));
+    }
+
+    // Oracle 5: live allocations at exit, chain vs chain-free, on the counting runtime.
+    if let (Some(rt), false) = (leak_rt.as_deref(), chains.iter().any(is_known_leak)) {
+        let leaky = build_and_run(&chain_src, &[], Some(rt))
+            .map_err(|e| format!("oracle 5 (leak-count build/run): {e}"))?;
+        match (leaky.live_allocs, base.live_allocs) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => {
+                return Err(format!("oracle 5 (leak count): chain leaves {a} live allocations, chain-free leaves {b} (delta {})", a - b));
+            }
+            _ => return Err("oracle 5: LEAK_COUNT line missing (is LIN_FUZZ_LEAK_RUNTIME the leak-count runtime?)".to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn describe(chains: &[Chain]) -> String {
+    chains
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("c{i}: {} [{}] via {}", KINDS[c.kind].ty, c.build, c.crossings.join(" -> ")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Run one seed. On failure, isolate the failing chain, save the program, and return a report.
+fn run_seed(seed: u64, n_chains: usize) -> Result<(), String> {
+    let mut rng = Rng::new(seed);
+    let chains: Vec<Chain> = (0..n_chains).map(|_| gen_chain(&mut rng)).collect();
+    let Err(first) = check(&chains) else { return Ok(()) };
+    // Isolate: find the smallest single chain that still fails.
+    let mut culprit = (chains.clone(), first.clone());
+    for (i, ch) in chains.iter().enumerate() {
+        if let Err(e) = check(std::slice::from_ref(ch)) {
+            culprit = (vec![ch.clone()], e);
+            let _ = i;
+            break;
+        }
+    }
+    let dir = workspace_root().join("target/fuzz-failures");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("seed-{seed}.lin"));
+    fs::write(&path, emit_program(&culprit.0, true)).unwrap();
+    fs::write(dir.join(format!("seed-{seed}.base.lin")), emit_program(&culprit.0, false)).unwrap();
+    Err(format!(
+        "seed {seed}: {}\n  chains:\n{}\n  program saved to {}",
+        culprit.1.lines().next().unwrap_or(""),
+        describe(&culprit.0),
+        path.display()
+    ))
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn run_range(start: u64, count: u64, n_chains: usize) {
+    let threads = env_u64("LIN_FUZZ_THREADS", 4).max(1);
+    let seeds: Vec<u64> = (start..start + count).collect();
+    let failures = std::sync::Mutex::new(Vec::<String>::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= seeds.len() {
+                    break;
+                }
+                if let Err(e) = run_seed(seeds[i], n_chains) {
+                    failures.lock().unwrap().push(e);
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    assert!(
+        failures.is_empty(),
+        "{} of {} seeds failed (leak oracle active: {}):\n\n{}",
+        failures.len(),
+        count,
+        leak_runtime().is_some(),
+        failures.join("\n\n")
+    );
+}
+
+/// Fixed-seed smoke run, cheap enough for CI.
+#[test]
+fn boundary_fuzz_smoke() {
+    run_range(env_u64("LIN_FUZZ_SMOKE_START", 0), env_u64("LIN_FUZZ_SMOKE_COUNT", 6), 5);
+}
+
+/// Long run (not part of `cargo test`): `scripts/fuzz-boundaries.sh`.
+#[test]
+#[ignore]
+fn boundary_fuzz_long() {
+    run_range(env_u64("LIN_FUZZ_START", 1000), env_u64("LIN_FUZZ_COUNT", 200), env_u64("LIN_FUZZ_CHAINS", 5) as usize);
+}
+
+/// Generator self-check: the programs we emit must be deterministic per seed.
+#[test]
+fn boundary_fuzz_generator_is_deterministic() {
+    let gen = |seed| {
+        let mut r = Rng::new(seed);
+        let chains: Vec<Chain> = (0..5).map(|_| gen_chain(&mut r)).collect();
+        emit_program(&chains, true)
+    };
+    assert_eq!(gen(3), gen(3));
+    assert_ne!(gen(3), gen(4));
+}
+
+/// Leak matrix: every kind x every single crossing, oracle 5 only. Prints the `KNOWN_LEAKS` table.
+/// `cargo test -p lin --test boundary_fuzz boundary_fuzz_leak_matrix -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn boundary_fuzz_leak_matrix() {
+    let rt = leak_runtime().expect("build the leak-count runtime first: scripts/build-leakcount-runtime.sh");
+    let mut found: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> = Default::default();
+    let jobs: Vec<(usize, usize, &str)> = (0..KINDS.len())
+        .flat_map(|k| (0..KINDS[k].builds.len()).flat_map(move |b| CROSSINGS.iter().map(move |c| (k, b, *c))))
+        .filter(|(k, _, c)| !(*c == "map" && KINDS[*k].nullable))
+        .filter(|(k, _, c)| !KNOWN_CRASHES.iter().any(|(t, kc)| *t == KINDS[*k].ty && kc == c))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let hits = std::sync::Mutex::new(Vec::<(usize, &str)>::new());
+    let crashes = std::sync::Mutex::new(Vec::<String>::new());
+    let mismatches = std::sync::Mutex::new(Vec::<(usize, &str)>::new());
+    std::thread::scope(|s| {
+        for _ in 0..env_u64("LIN_FUZZ_THREADS", 4) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= jobs.len() {
+                    break;
+                }
+                let (k, b, c) = jobs[i];
+                let ch = Chain { kind: k, build: b, crossings: vec![c] };
+                let base = build_and_run(&emit_program(std::slice::from_ref(&ch), false), &[], Some(&rt));
+                let chain = build_and_run(&emit_program(std::slice::from_ref(&ch), true), &[], Some(&rt));
+                match (base, chain) {
+                    (Ok(a), Ok(b2)) if a.stdout != b2.stdout => mismatches.lock().unwrap().push((k, c)),
+                    (Ok(a), Ok(b2)) if a.live_allocs != b2.live_allocs => hits.lock().unwrap().push((k, c)),
+                    (Ok(_), Ok(_)) => {}
+                    (a, b2) => crashes.lock().unwrap().push(format!(
+                        "{} [{}] via {}: base {:?} / chain {:?}",
+                        KINDS[k].ty,
+                        b,
+                        c,
+                        a.err().map(|e| e.lines().last().unwrap_or("").to_string()),
+                        b2.err().map(|e| e.lines().last().unwrap_or("").to_string())
+                    )),
+                }
+            });
+        }
+    });
+    for (k, c) in hits.into_inner().unwrap() {
+        found.entry(KINDS[k].ty).or_default().insert(c);
+    }
+    let mut mm: std::collections::BTreeSet<(&str, &str)> = Default::default();
+    for (k, c) in mismatches.into_inner().unwrap() {
+        mm.insert((KINDS[k].ty, c));
+    }
+    println!("OUTPUT MISMATCHES (chain-free vs chain; reference semantics, oracle 1/6): {:?}", mm);
+    for c in crashes.into_inner().unwrap() {
+        println!("CRASH/BUILD FAILURE: {c}");
+    }
+    println!("    // LEAK_MATRIX_BEGIN");
+    for (ty, cs) in &found {
+        let mut cs: Vec<&&str> = cs.iter().collect();
+        cs.sort();
+        println!("    ({:?}, &[{}]),", ty, cs.iter().map(|c| format!("{:?}", c)).collect::<Vec<_>>().join(", "));
+    }
+    println!("    // LEAK_MATRIX_END");
+}
