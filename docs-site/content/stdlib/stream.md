@@ -67,7 +67,7 @@ readStream("notes.txt").readText()   // file contents as String | Error
 val lines = (s: Stream<UInt8[]>): Stream<String>
 ```
 
-Adapter: split the upstream byte stream into newline-delimited `String` items. Lazy (no reads yet).
+Adapter: split the upstream byte stream into `String` lines on `\n`, `\r\n` or a lone `\r` (terminators dropped). Lazy (no reads yet).
 - **`s`** — the upstream byte stream.
 - **Returns** a `Stream<String>`. A single line is capped at 64 MiB, so a newline-less input fails
   in-band with an `Error` rather than buffering the whole stream; use `linesMax` to change the

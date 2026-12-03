@@ -277,7 +277,19 @@ fn check_union_exhaustiveness(
         "non-exhaustive match: the following types are not covered: {}. Add an `is {}` arm or an `else` arm.",
         witness, missing[0]
     );
-    let help = format!("Add `is {} => ...` or a catch-all `else => ...` arm.", missing[0]);
+    let mut help = format!("Add `is {} => ...` or a catch-all `else => ...` arm.", missing[0]);
+    // #211/#268: a missing member whose name is shared with an imported type is not provably
+    // covered by a same-named arm, because type names carry no module identity.
+    let collides = |t: &Type| match t {
+        Type::Named(n) => ambiguous_names.contains(n),
+        Type::Object { name: Some(n), .. } => ambiguous_names.contains(n),
+        _ => false,
+    };
+    if let Some(m) = missing.iter().find(|m| collides(m)) {
+        help = format!(
+            "`{m}` is also the name of a type reachable through an import, and type names carry no module identity, so an arm named `{m}` cannot be proven to cover this one. Rename the local type `{m}` so the names differ, or add an `else =>` arm."
+        );
+    }
     // Spec §12.6: structural (`has`) coverage only warns. But a missing member that no `has` arm
     // could possibly match (a primitive, or a discriminated variant no arm names) is a hard error,
     // since the match would certainly fall through at runtime.
@@ -386,9 +398,16 @@ fn structural_arm_covers(p: &TypedMatchPattern, variant: &Type) -> bool {
         }
         let Some(vt) = vf.get(&f.key) else { return false };
         match f.type_test.as_deref() {
-            Some(TypedPattern::TypeCheck(t, _)) | Some(TypedPattern::TypeCheckDeep(t, _, _)) => t == vt,
+            // A test whose type admits Null is not irrefutable: lowering still requires the key.
+            Some(TypedPattern::TypeCheck(t, _)) | Some(TypedPattern::TypeCheckDeep(t, _, _)) => {
+                t == vt && !type_admits_null(t) && !matches!(vt, Type::TypeVar(_))
+            }
             Some(_) => false,
-            None => !type_admits_null(vt) || (f.key_declared && type_admits_null(&f.ty)),
+            // A binding on an `AnyVal`/TypeVar field is not irrefutable: the field may be absent.
+            None => {
+                !matches!(vt, Type::TypeVar(_))
+                    && (!type_admits_null(vt) || (f.key_declared && type_admits_null(&f.ty)))
+            }
         }
     })
 }

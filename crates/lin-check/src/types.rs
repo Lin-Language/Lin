@@ -251,44 +251,6 @@ impl PartialEq for Type {
 }
 
 impl Type {
-    /// Rename the type name `from` to `to` everywhere it appears: `Named` cycle references and the
-    /// display `name` of records / maps. Used to give an aliased import (`import { Node as LNode }`)
-    /// a module-local identity when its original name collides with a local `type Node` (#268).
-    pub fn rename_type_name(&self, from: &str, to: &str) -> Type {
-        let r = |t: &Type| t.rename_type_name(from, to);
-        let rn = |n: &Option<String>| match n {
-            Some(n) if n == from => Some(to.to_string()),
-            other => other.clone(),
-        };
-        match self {
-            Type::Named(n) if n == from => Type::Named(to.to_string()),
-            Type::Array(t) => Type::Array(Box::new(r(t))),
-            Type::Iterator(t) => Type::Iterator(Box::new(r(t))),
-            Type::Shared(t) => Type::Shared(Box::new(r(t))),
-            Type::Stream(t) => Type::Stream(Box::new(r(t))),
-            Type::Promise(t) => Type::Promise(Box::new(r(t))),
-            Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(r).collect()),
-            Type::Union(ts) => Type::Union(ts.iter().map(r).collect()),
-            Type::Object { fields, sealed, name } => Type::Object {
-                fields: fields.iter().map(|(k, v)| (k.clone(), r(v))).collect(),
-                sealed: *sealed,
-                name: rn(name),
-            },
-            Type::Map { key, value, name } => Type::Map {
-                key: Box::new(r(key)),
-                value: Box::new(r(value)),
-                name: rn(name),
-            },
-            Type::Function { params, ret, required, lset } => Type::Function {
-                params: params.iter().map(r).collect(),
-                ret: Box::new(r(ret)),
-                required: *required,
-                lset: lset.clone(),
-            },
-            other => other.clone(),
-        }
-    }
-
     /// Construct an UNSEALED structural object type (the default: anonymous literals, inferred
     /// shapes, built-in aliases). See the `Object` variant docs for the `sealed` semantics.
     pub fn object(fields: IndexMap<String, Type>) -> Type {
@@ -1074,7 +1036,7 @@ impl Type {
 
     /// True when `ty` mentions `Named(name)` anywhere (the cycle-breaking reference the resolver
     /// leaves for a recursive alias).
-    fn mentions_named(ty: &Type, name: &str) -> bool {
+    pub fn mentions_named(ty: &Type, name: &str) -> bool {
         match ty {
             Type::Named(n) => n == name,
             Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => {

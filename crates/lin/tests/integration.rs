@@ -38405,8 +38405,9 @@ print(concat([t1], [t2]))
 }
 
 /// #268: an aliased import of a recursive sum (`Node as LNode`) next to a same-named local
-/// recursive `type Node` must keep the two distinct: exhaustiveness accepts `is LNode`/`is Node`
-/// arms and the runtime `is LNode` test recognises the imported value.
+/// recursive `type Node` is still rejected by exhaustiveness (type names carry no module identity;
+/// kept conservative), but the error explains the collision, and the runtime `is LNode` test is
+/// correct (it used to be false for a real imported value).
 #[test]
 fn test_aliased_import_of_recursive_sum_colliding_with_local_type() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -38426,18 +38427,11 @@ export val sumNode = (n: Node): Int32 =>
 import { Node as LNode, leaf, pair, sumNode } from "./lib"
 type Node = { "name": String, "kids": Node[] }
 
-val d1 = (x: LNode | Node): String =>
-  match x
-    is LNode => "ln"
-    is Node => "n"
-
 val d4 = (x: LNode | Node): Int32 =>
   match x
     is LNode => sumNode(x)
     else => 0
 print(d4(pair(leaf(5), leaf(6))))
-print(d1(pair(leaf(5), leaf(6))))
-print(d1({ "name": "a", "kids": [] }))
 print(d4({ "name": "a", "kids": [] }))
 "#).unwrap();
     let bin = dir.join("main_bin");
@@ -38448,9 +38442,26 @@ print(d4({ "name": "a", "kids": [] }))
         .unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
     let run_out = Command::new(&bin).output().unwrap();
-    let _ = fs::remove_dir_all(&dir);
     let stdout = String::from_utf8_lossy(&run_out.stdout);
-    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["11", "ln", "n", "0"]);
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["11", "0"]);
+
+    fs::write(&main, r#"import { print } from "std/io"
+import { Node as LNode, leaf } from "./lib"
+type Node = { "name": String, "kids": Node[] }
+
+val d1 = (x: LNode | Node): String =>
+  match x
+    is LNode => "ln"
+    is Node => "n"
+print(d1(leaf(1)))
+"#).unwrap();
+    let out = lin_cmd().args(["check", main.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("non-exhaustive match: the following types are not covered"), "{text}");
+    assert!(text.contains("type names carry no module identity"), "{text}");
+    assert!(text.contains("Rename the local type `Node`"), "{text}");
 }
 
 /// #274: a union of anonymous record variants (no literal discriminant) is covered by structural
@@ -38484,7 +38495,32 @@ print(f({ "n": 3 }))
     assert!(err.contains("non-exhaustive match: the following types are not covered: { \"s\": String }"), "{err}");
 }
 
-/// #277: the decode error's `path` is readable after `is Error` with no warning.
+/// #274: an arm whose type test admits Null, or a plain binding on an `AnyVal` field, does not
+/// cover its variant (lowering still requires the key to be present).
+#[test]
+fn test_structural_is_arm_nullable_and_anyval_do_not_cover() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+type N = Int32 | Null
+type U = { "n": N } | { "s": String }
+val f = (w: U): String =>
+  match w
+    is { "n": N } => "n"
+    is { "s": String } => "s"
+print(f({ "s": "x" }))
+"#);
+    assert!(err.contains("non-exhaustive match"), "{err}");
+    let err = run_expect_err(r#"import { print } from "std/io"
+type U = { "a": AnyVal } | { "s": String }
+val f = (w: U): String =>
+  match w
+    is { "a": a } => "a"
+    is { "s": s } => s
+print(f({ "s": "x" }))
+"#);
+    assert!(err.contains("non-exhaustive match"), "{err}");
+}
+
+/// #277: the decode error's `path` is readable (documented route: view the narrowed `Error` as `AnyVal`).
 #[test]
 fn test_from_json_error_path_readable() {
     let output = run(r#"import { print } from "std/io"
@@ -38492,7 +38528,9 @@ import { fromJson } from "std/json"
 type P = { "x": Int32 }
 val r = P.fromJson({ "x": "no" })
 match r
-  is Error => print(r["path"])
+  is Error =>
+    val raw: AnyVal = r
+    print(raw["path"])
   else => print("ok")
 "#);
     assert_eq!(output, vec!["$.x"]);

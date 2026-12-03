@@ -2768,10 +2768,14 @@ val p = Person.fromJson({ "name": "Bob", "age": 30 })
 object — it stops at the first error and does not collect all of them. The `Error` shape is:
 
 ```txt
-{ "type": "error", "message": String, "path": String | Null }
+{ "type": "error", "message": String, "path": String }
 ```
 
-`path` (typed `String | Null` because other `Error` values omit it; always a `String` on a decode error) is a JSONPath-ish location of the mismatch, e.g. `$.address.city` or `$[2]`. Detect a
+`path` is a JSONPath-ish location of the mismatch, e.g. `$.address.city` or `$[2]`; it is also
+embedded in `message` (`expected an integer at $.address.age`). The built-in `Error` type only
+declares `type` and `message`, so `r["path"]` on a value narrowed to `Error` warns and reads
+`null`; to read `path`, view the value as `AnyVal` first (`val raw: AnyVal = r`, then
+`raw["path"]`). Detect a
 decode failure with `is Error` or, equivalently, the discriminant `result["type"] == "error"`.
 `is Error` is special-cased to check the `"type": "error"` discriminant (not just the object
 tag), so it distinguishes a decode failure from a successfully-decoded value.
@@ -2782,13 +2786,15 @@ tag), so it distinguishes a decode failure from a successfully-decoded value.
 // also catch the Error object (union first-match-wins).
 val describe = (r: Person | Error): Null =>
   match r
-    is Error => print("decode failed at ${r["path"]}: ${r["message"]}")
+    is Error =>
+      val raw: AnyVal = r
+      print("decode failed at ${raw["path"]}: ${r["message"]}")
     is Person => print("hello, ${r["name"]}")
 
 // Equivalent, using the discriminant directly:
 val r = Person.fromJson(input)
 if r["type"] == "error" then
-  print("decode failed at ${r["path"]}: ${r["message"]}")
+  print("decode failed: ${r["message"]}")
 else
   print("hello, ${r["name"]}")
 ```
@@ -4136,7 +4142,7 @@ match text
 val lines: (Stream<UInt8[]>) -> Stream<String>
 ```
 
-Lazily views a byte stream as a stream of lines (splitting on `\n`, stripping a trailing `\r` so CRLF input yields clean lines, decoding UTF-8 per line). An adapter — it reads nothing until driven.
+Lazily views a byte stream as a stream of lines (splitting on `\n`, `\r\n` and a lone `\r`, like `std/string` `lines`, decoding UTF-8 per line). An adapter — it reads nothing until driven.
 
 ```txt
 readStream("access.log").lines().for(line => print(line))   // `for` from std/iter
