@@ -35672,6 +35672,38 @@ print(toString(sink))
 }
 
 #[test]
+fn test_reduce_sealed_record_literal_seed_does_not_leak() {
+    // Issue #220: a `reduce` whose accumulator is a sealed record and whose seed is a FRESH literal
+    // leaked one sealed struct per call (40 B): the generic boxed path boxed the seed
+    // (`lin_box_record` retains), then cloned the box and freed only its shell, stranding the retain.
+    // Covers the inline lambda, the generic boxed path (`fold` through a function-typed param),
+    // an empty iteration, an identity reducer, a rebuilding reducer, and a local (non-global) seed.
+    // 3M iterations x 40 B would blow the 70 MB cap if any one case leaked.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { reduce, for, range } from "std/iter"
+type Acc = { "n": Int32, "s": Int64 }
+val step = (acc: Acc, x: Int32): Acc => ({ "n": acc["n"] + 1, "s": acc["s"] + x })
+val fold = (f: (Acc, Int32) => Acc, xs: Int32[]): Acc => xs.reduce({ "n": 0, "s": 0 }, f)
+var sink: Int64 = 0
+range(0, 3000000).for(i =>
+  val em: Int32[] = []
+  val xs: Int32[] = [1, 2, 3]
+  val local: Acc = { "n": 10, "s": 0 }
+  val a: Acc = em.reduce({ "n": 0, "s": 0 }, (acc: Acc, x) => acc)
+  val b: Acc = xs.reduce({ "n": 0, "s": 0 }, (acc: Acc, x) => acc)
+  val c: Acc = xs.reduce({ "n": 0, "s": 0 }, (acc: Acc, x) => ({ "n": acc["n"] + 1, "s": acc["s"] + x }))
+  val d: Acc = fold(step, xs)
+  val e: Acc = xs.reduce(local, step)
+  sink = sink + a["n"] + b["n"] + c["s"] + d["n"] + e["n"]
+)
+print(toString(sink))
+"#);
+    // per iteration: 0 + 0 + 6 + 3 + 13
+    assert_eq!(output, vec!["66000000"]);
+}
+
+#[test]
 fn test_generic_filter_does_not_leak_per_element() {
     // Issue #202: the non-inlined generic `filter` leaked one reference per kept element (the
     // per-element box's inner was only shell-freed although the retaining push had already taken its
