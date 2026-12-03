@@ -3486,6 +3486,36 @@ patterns that bind a recursive child still see the un-unrolled `Named | Null` ty
 
 **Consequences.** Every shape issue #87 listed is now unboxed; ADR-095 rule 4 is gone. A nullable record field costs what it costs in a sealed record (an 8-byte pointer slot, a borrowed read). Benchmarks in PERFORMANCE.md §5.23.
 
+## ADR-103: Promises are atomically refcounted values; `await` returns a copy (#170)
+
+**Problem.** `async()` leaked a 32-byte `LinPromise` plus its `Arc` (and, for a never-awaited promise, the
+resolved result) every call, because `TAG_PROMISE` RC was a no-op. Freeing the promise on `await` was not an
+option: the documented model lets the same promise be awaited twice.
+
+**Decision.** A promise is an ordinary refcounted value.
+- `LinPromise` carries an **atomic** `rc` (it can be captured by an `async` thunk and awaited on another
+  thread). `TAG_PROMISE` now participates in `lin_tagged_retain`/`release`, the array element release/overwrite
+  paths, and `release_tagged_payload_pub` (maps, objects, closure envs), so locals, captures, containers,
+  `AnyVal` boxing and returns follow the existing owning-model RC with no IR change.
+- The promise's shared state (`Arc<(Mutex<PromiseState>, Condvar)>`) is also held by the worker thread, so the
+  worker keeps its own reference until it publishes. `PromiseState::drop` frees the resolved value, so the
+  result lives exactly as long as the last of {any promise reference, the running worker}. A promise released
+  before it is awaited detaches its worker (or joins it if it has already finished); the worker frees the result.
+- `await` returns an **independent deep copy** of the result (`lin_transfer_clone`), taken under the state lock,
+  so awaiting twice (or from two threads) is sound and returns the same value. `parallel`/`retry` own the
+  promises they spawn themselves and MOVE the result out instead (no copy), then release the promise.
+- Crossing a thread boundary (a captured `Promise` in a deep-copied thunk env) SHARES the promise with an atomic
+  +1 rather than copying it, like `Shared<T>`. ADR-022 rules (no `var` capture, non-transferable returns) are
+  unchanged.
+- A fresh opaque-handle element (`Promise`/`Shared`/`Stream`/`Opaque`) moved into an array literal now frees the
+  orphaned source box shell (it leaked one 16-byte box per element).
+
+**Cost.** The first `await` of a large result now copies it rather than moving it. A move-on-last-reference
+fast path is possible later (it needs the awaiting reference to be provably the last).
+
+**Not done.** Array element release still ignores `TAG_SHARED`/`TAG_STREAM` elements (pre-existing; arrays of
+`Shared` leak their boxes). A closure-call result scrutinised with `match f() is Error` leaks its box
+(pre-existing, unrelated to promises).
 
 ## ADR-102: Mutable containers are invariant in their numeric element type (#110)
 

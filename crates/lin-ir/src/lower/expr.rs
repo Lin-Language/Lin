@@ -1909,6 +1909,16 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             && !matches!(elem_ty, Type::Named(_)));
                     // D3b-projected element is already fresh (RC=1) — skip the retain/transfer that
                     // `transfer_into_container` would emit; the MakeArray takes sole ownership as-is.
+                    // A FRESH opaque-handle element (`Promise`/`Shared`/`Stream`/`Opaque` call result) is
+                    // MOVED into the array: the push raw-copies its 16-byte box and the array owns the
+                    // inner reference, so the now-unregistered SOURCE shell is an orphan — reclaim it
+                    // (shell-only) after the array is built, or it leaks one box per element (#170).
+                    let fresh_handle_shell = matches!(ety, Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(_))
+                        && is_union_ty(&elem_ty)
+                        && expr_is_fresh_alloc(e);
+                    if fresh_handle_shell {
+                        fresh_box_shells.push(t);
+                    }
                     if !materializes_fresh_box && !d3b_projected {
                         // The array owns a reference to each heap element (lin_array_release
                         // recursively releases them when the array is freed) — apply the standard
