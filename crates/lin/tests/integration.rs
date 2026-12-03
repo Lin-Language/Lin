@@ -15177,13 +15177,14 @@ val main = (): Null =>
   val v3: AnyVal = ok["data"]
   if v3 is Person then print("age+1=${toString(v3["age"] + 1)}") else print("no")
 
-  // number_policy: a non-integral number fails an Int target; an integral float (5.0) satisfies it.
+  // number_policy: a non-integral number fails an Int target; `is` converts nothing (#207), so a
+  // float-tagged value (even integral 5.0) also fails an Int target (it would be misread as an int).
   val frac: DataBox = { "data": { "n": 3.14 } }
   val v4: AnyVal = frac["data"]
   print(if v4 is NumBox then "WRONG-frac" else "frac-rejected")
   val whole: DataBox = { "data": { "n": 5.0 } }
   val w4: AnyVal = whole["data"]
-  print(if w4 is NumBox then "integral-matched" else "WRONG-int")
+  print(if w4 is NumBox then "WRONG-int" else "integral-float-rejected")
 main()
 "#);
     assert_eq!(
@@ -15192,7 +15193,7 @@ main()
             "rejected", "matched",                  // rejects_wrong_field_type
             "nested-rejected", "nested-matched",    // deep_nested
             "age+1=37",                             // accepts_valid_and_narrows
-            "frac-rejected", "integral-matched",    // number_policy
+            "frac-rejected", "integral-float-rejected", // number_policy
         ]
     );
 }
@@ -34724,11 +34725,53 @@ print(sf)
     assert!(err.contains("out of range for type UInt8"), "got: {}", err);
 }
 
-// ---------------------------------------------------------------------------
-// Nullable sealed record (`P | Null`, ADR-095) representation at boundaries: issues #172, #187,
-// #191, #192. A `P | Null` value is a RAW struct pointer (or null) in a typed slot, but a boxed
-// `TaggedVal*` in a container / closure-ABI / async-result slot: every crossing must convert.
-// ---------------------------------------------------------------------------
+// #208: a `Node | Null` field of a recursive record that is NOT sealable (second nullable scalar
+// field) is a boxed value, not a raw nullable sealed pointer.
+#[test]
+fn test_unsealable_recursive_record_nullable_self_field_issue_208() {
+    let out = run_rc_strict(r#"import { print } from "std/io"
+type Node = { "v": Int32, "next": Node | Null, "w": Int32 | Null }
+val mk = (): Node => { "v": 1, "next": { "v": 2, "next": { "v": 3, "next": null, "w": 9 }, "w": null }, "w": null }
+val f = (m: Node | Null): Int32 =>
+  match m
+    is Null => 0
+    else => m["v"]
+val walk = (m: Node | Null): Int32 =>
+  match m
+    is Null => 0
+    else => m["v"] + walk(m["next"])
+val n = mk()
+print(f(n))
+print(f(null))
+print(f(n["next"]))
+print(walk(n))
+val nx = n["next"]
+match nx
+  is Null => print("no next")
+  else => print(nx["v"])
+print(f(n["next"]["next"]["next"]))
+"#);
+    assert_eq!(out, vec!["1", "0", "2", "6", "2", "0"]);
+}
+
+// #207: `is <Record>` converts nothing, so a Float64 field requires a float-tagged value
+// (consistent with string-keyed maps, #148).
+#[test]
+fn test_is_record_requires_exact_float_tag_issue_207() {
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Item = { "name": String, "price": Float64 }
+val check = (x: AnyVal): String =>
+  match x
+    is Item => "item ${toString(x["price"])}"
+    else => "other"
+val a: AnyVal = { "name": "a", "price": 3 }
+val b: AnyVal = { "name": "b", "price": 2.5 }
+print(check(a))
+print(check(b))
+"#);
+    assert_eq!(out, vec!["other", "item 2.5"]);
+}
 
 #[test]
 fn test_nullable_record_string_interpolation_issue_172() {

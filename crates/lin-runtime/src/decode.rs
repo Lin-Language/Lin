@@ -40,8 +40,8 @@ const KIND_MAP: u8 = 11;
 const KIND_CONV: u8 = 12;
 
 /// Validation context. `is_mode`: the `is <T>` test (no conversion follows, and the decode `Error`
-/// object is not a string map). `in_map`: under a string-keyed map's values, where numeric
-/// representations matter.
+/// object is not a string map). `in_map`: strict numerics — numeric representations must match
+/// exactly. Set under a string-keyed map's values and, in `is` mode, everywhere (#207).
 #[derive(Clone, Copy)]
 struct Cx {
     is_mode: bool,
@@ -828,12 +828,13 @@ pub unsafe extern "C" fn lin_from_json(value: *const u8, desc: *const u8) -> *mu
 /// `1` when `value` fully conforms to the target type (recursively, with fromJson's number
 /// policy), `0` otherwise. The input is borrowed (never cloned/consumed); the descriptor is a
 /// static const global. The mismatch error string is discarded (cold path). In `is` mode a
-/// string-map target excludes the decode `Error` shape and requires the exact float
-/// representation for numeric map values (nothing converts, so the narrowed binding must
-/// already carry the target representation).
+/// string-map target excludes the decode `Error` shape, and numeric leaves (record fields, array
+/// elements and map values alike, #148/#207) require the exact representation: nothing converts,
+/// so the narrowed binding must already carry the target representation (`in_map: true` is the
+/// "strict numerics" flag).
 #[no_mangle]
 pub unsafe extern "C" fn lin_matches_schema(value: *const u8, desc: *const u8) -> u8 {
     let d = Desc { base: desc };
     let mut p = String::new();
-    validate(value, &d, 0, &mut p, Cx { is_mode: true, in_map: false }).is_ok() as u8
+    validate(value, &d, 0, &mut p, Cx { is_mode: true, in_map: true }).is_ok() as u8
 }
