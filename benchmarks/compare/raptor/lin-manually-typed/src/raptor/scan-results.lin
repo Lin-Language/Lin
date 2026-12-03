@@ -17,14 +17,7 @@ export type ArrivalsByNumChanges = Arrivals[]
 export type Connection = [RouteIntId, TripIndex, RoutePosition, RoutePosition]
 export type ConnectionIndex = { StopIndex: { UInt8: Connection | Transfer } }
 
-export type ScanResults = {
-  "bestArrivals": Arrivals,
-  "kArrivals": ArrivalsByNumChanges,
-  "kConnections": ConnectionIndex,
-  "marked": StopIndex[],
-  "numStops": Int32,
-  "k": UInt8
-}
+export type ScanResults = { "bestArrivals": Arrivals, "kArrivals": ArrivalsByNumChanges, "kConnections": ConnectionIndex, "marked": StopIndex[], "numStops": Int32, "k": UInt8 }
 
 //
 // Builds the initial ScanResults for a query: dense arrival arrays seeded with each origin's
@@ -35,11 +28,13 @@ export val createScanResults = (numStops: Int32, origins: StopTimes): ScanResult
   val bestArrivals: Arrivals = arrayAllocateFilled(numStops, MAX_TIME)
   val round0: Arrivals = arrayAllocateFilled(numStops, MAX_TIME)
 
-  origins.keys().for(stop =>
-    val t = origins[stop] ?? MAX_TIME
-    bestArrivals[stop] = t
-    round0[stop] = t
-  )
+  origins
+    .keys()
+    .for(stop =>
+      val t = origins[stop] ?? MAX_TIME
+      bestArrivals[stop] = t
+      round0[stop] = t
+    )
 
   {
     "bestArrivals": bestArrivals,

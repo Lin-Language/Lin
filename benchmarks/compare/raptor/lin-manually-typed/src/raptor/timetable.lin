@@ -45,13 +45,12 @@ export val packDeparture = (t: Time, pickUp: Boolean): Time => if pickUp then t 
 
 // Descriptor for one route — where its data lives in the global flat arrays, plus its dimensions.
 // (`numStops` is constant across the route's trips; trip t's data starts at the *Base offsets + t*…)
-export type Route = {
-  "stopTimesBase": Offset,   // → stopTimes[]
-  "routeStopsBase": Offset,  // → routeStops[]
-  "tripsBase": Offset,       // → tripServiceId[] / tripIds[]
-  "numStops": UInt32,        // stops per trip on this route
-  "numTrips": UInt32         // trips on this route
-}
+export type Route = { "stopTimesBase": Offset, "routeStopsBase": Offset, "tripsBase": Offset, "numStops": UInt32, "numTrips": UInt32 }
+// → stopTimes[]
+// → routeStops[]
+// → tripServiceId[] / tripIds[]
+// stops per trip on this route
+// trips on this route
 
 // Index into the global trip-major `stopTimes` array for this route's trip `tripIndex` at stop
 // position `stopPos`: `stopTimesBase + tripIndex*numStops + stopPos`.
@@ -59,7 +58,7 @@ export val stopTimeIndexOf = (route: Route, tripIndex: TripIndex, stopPos: Route
   route["stopTimesBase"] + tripIndex * route["numStops"] + stopPos
 
 // dense array of route id → (stop id → that stop's position on the route)
-export type RouteStopIndex = { StopIntId: RoutePosition }[] 
+export type RouteStopIndex = { StopIntId: RoutePosition }[]
 
 // stop id → interchange (transfer) time in seconds; dense array indexed by StopIntId (0..numStops-1)
 export type Interchange = Time[]
@@ -68,34 +67,19 @@ export type Interchange = Time[]
 // A footpath transfer with INTERNED (int) endpoints. Everything inside the algorithm uses int stop
 // ids; results/journey-factory reads them straight through. (The GTFS `Transfer` in gtfs.lin keeps
 // string endpoints — that is the loader's input, interned to these in raptor-algorithm-factory.)
-export type Transfer = {
-  "origin": StopIntId,
-  "destination": StopIntId,
-  "duration": Duration,
-  "startTime": Time,
-  "endTime": Time
-}
+export type Transfer = { "origin": StopIntId, "destination": StopIntId, "duration": Duration, "startTime": Time, "endTime": Time }
 
 export type TransfersByOrigin = { StopIntId: Transfer[] }
 
-
-
 // Timetable as per Raptor paper's design (int packed arrays)
-export type Timetable = {
-  "routes": {
-    "routes": Route[],         // indexed by RouteIntId
-    "routeStops": StopIntId[], // each route's stop sequence, concatenated (slice at routeStopsBase)
-  }
-  "trips": {
-    "stopTimes": StopTimeEntry[],     // all stop times, route["stopTimesBase"] + t*numStops + s
-    "tripServiceId": ServiceIntId[],  // tripId → serviceId
-    "services": Service[],            // packed service array
-    "tripIds": String[],              // tripId → trip id string (journey output only, cold)
-  }
-  "stops": {
-    "stopIds": { StopId: StopIntId }, // stopCode → stopId
-    "stopNames": String[],            // stopId → stopCode 
-    "transfers": TransfersByOrigin,   // stopId -> Transfers[]
-    "interchange": Interchange        // stopId -> Time
-  }
-}
+export type Timetable = { "routes": { "routes": Route[], "routeStops": StopIntId[] }, "trips": { "stopTimes": StopTimeEntry[], "tripServiceId": ServiceIntId[], "services": Service[], "tripIds": String[] }, "stops": { "stopIds": { StopId: StopIntId }, "stopNames": String[], "transfers": TransfersByOrigin, "interchange": Interchange } }
+// indexed by RouteIntId
+// each route's stop sequence, concatenated (slice at routeStopsBase)
+// all stop times, route["stopTimesBase"] + t*numStops + s
+// tripId → serviceId
+// packed service array
+// tripId → trip id string (journey output only, cold)
+// stopCode → stopId
+// stopId → stopCode
+// stopId -> Transfers[]
+// stopId -> Time

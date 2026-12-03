@@ -14,11 +14,24 @@ import { recordRows } from "std/csv"
 // Fallback for a trip whose service_id is absent from calendar.txt (never happens in a
 // consistent feed): an empty-days, zero-range service that never runs.
 // TODO maybe the service should be nullable then we wouldn't need IncompleteTrip
-val emptyService: Service = { "startDate": 0, "endDate": 0, "days": { 0: false, 1: false, 2: false, 3: false, 4: false, 5: false, 6: false }, "dates": {  } }
+val emptyService: Service = {
+  "startDate": 0,
+  "endDate": 0,
+  "days": {
+    0: false,
+    1: false,
+    2: false,
+    3: false,
+    4: false,
+    5: false,
+    6: false
+  },
+  "dates": {}
+}
 
-// 
+//
 // Returns trips, transfers, interchange time and calendars from a GTFS zip.
-// 
+//
 export val loadGtfs = (path: String): GtfsData =>
   val parseTime = createTimeParser()
   val trips: IncompleteTrip[] = []
@@ -30,26 +43,90 @@ export val loadGtfs = (path: String): GtfsData =>
   val stops: StopIndex = {}
 
   val processZip = () =>
-    readStream(path).gunzip().entries().for(e =>
-      val file = e.header()["name"]
+    readStream(path)
+      .gunzip()
+      .entries()
+      .for(e =>
+        val file = e.header()["name"]
 
-      if file == "links.txt" then
-        e.body().recordRows({ "columns": ["from_stop_id", "to_stop_id", "duration", "start_time", "end_time"] }).for(addLink)
-      else if file == "calendar.txt" then
-        e.body().recordRows({ "columns": ["service_id", "start_date", "end_date", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"] }).for(addCalendar)
-      else if file == "calendar_dates.txt" then
-        e.body().recordRows({ "columns": ["service_id", "date", "exception_type"] }).for(addDate)
-      else if file == "trips.txt" then
-        e.body().recordRows({ "columns": ["service_id", "trip_id"] }).for(addTrip)
-      else if file == "stop_times.txt" then
-        e.body().recordRows({ "columns": ["trip_id", "arrival_time", "departure_time", "stop_id", "pickup_type", "drop_off_type"] }).for(addStopTimes)
-      else if file == "transfers.txt" then
-        e.body().recordRows({ "columns": ["from_stop_id", "to_stop_id", "min_transfer_time"] }).for(addTransfer)
-      else if file == "stops.txt" then
-        e.body().recordRows({ "columns": ["stop_id", "stop_code", "stop_name", "stop_desc", "stop_lat", "stop_lon", "zone_id"] }).for(addStop)
-      else
-        e.body().drain()
-    )
+        if file == "links.txt" then
+          e
+            .body()
+            .recordRows({
+              "columns": [
+                "from_stop_id",
+                "to_stop_id",
+                "duration",
+                "start_time",
+                "end_time"
+              ]
+            })
+            .for(addLink)
+        else if file == "calendar.txt" then
+          e
+            .body()
+            .recordRows({
+              "columns": [
+                "service_id",
+                "start_date",
+                "end_date",
+                "sunday",
+                "monday",
+                "tuesday",
+                "wednesday",
+                "thursday",
+                "friday",
+                "saturday"
+              ]
+            })
+            .for(addCalendar)
+        else if file == "calendar_dates.txt" then
+          e
+            .body()
+            .recordRows({ "columns": ["service_id", "date", "exception_type"] })
+            .for(addDate)
+        else if file == "trips.txt" then
+          e
+            .body()
+            .recordRows({ "columns": ["service_id", "trip_id"] })
+            .for(addTrip)
+        else if file == "stop_times.txt" then
+          e
+            .body()
+            .recordRows({
+              "columns": [
+                "trip_id",
+                "arrival_time",
+                "departure_time",
+                "stop_id",
+                "pickup_type",
+                "drop_off_type"
+              ]
+            })
+            .for(addStopTimes)
+        else if file == "transfers.txt" then
+          e
+            .body()
+            .recordRows({ "columns": ["from_stop_id", "to_stop_id", "min_transfer_time"] })
+            .for(addTransfer)
+        else if file == "stops.txt" then
+          e
+            .body()
+            .recordRows({
+              "columns": [
+                "stop_id",
+                "stop_code",
+                "stop_name",
+                "stop_desc",
+                "stop_lat",
+                "stop_lon",
+                "zone_id"
+              ]
+            })
+            .for(addStop)
+        else
+          e.body().drain()
+      )
 
   val addLink = (row: AnyVal) =>
     transfers[row["from_stop_id"]] = transfers[row["from_stop_id"]] ?? []
@@ -60,8 +137,8 @@ export val loadGtfs = (path: String): GtfsData =>
       "startTime": row["start_time"].parseTime(),
       "endTime": row["end_time"].parseTime()
     })
-    
-  val addCalendar = (row: AnyVal) => 
+
+  val addCalendar = (row: AnyVal) =>
     calendars[row["service_id"]] = {
       "serviceId": row["service_id"],
       "startDate": row["start_date"].parseUInt32(),
@@ -84,9 +161,9 @@ export val loadGtfs = (path: String): GtfsData =>
     dates[row["service_id"]][row["date"].parseUInt32()] = row["exception_type"] == "1"
 
   val addTrip = (row: AnyVal) =>
-    trips.push({ "serviceId": row["service_id"], "tripId": row["trip_id"], "stopTimes": [] }) 
+    trips.push({ "serviceId": row["service_id"], "tripId": row["trip_id"], "stopTimes": [] })
 
-  val addStopTimes = (row: AnyVal) => 
+  val addStopTimes = (row: AnyVal) =>
     stopTimes[row["trip_id"]] = stopTimes[row["trip_id"]] ?? []
     stopTimes[row["trip_id"]].push({
       "stop": row["stop_id"],
@@ -97,10 +174,10 @@ export val loadGtfs = (path: String): GtfsData =>
     })
 
   val addTransfer = (row: AnyVal) =>
-    if row["from_stop_id"] == row["to_stop_id"] then 
+    if row["from_stop_id"] == row["to_stop_id"] then
       interchange[row["from_stop_id"]] = row["min_transfer_time"].parseUInt32()
     else
-      transfers[row["from_stop_id"]] = transfers[row["from_stop_id"]] ?? []      
+      transfers[row["from_stop_id"]] = transfers[row["from_stop_id"]] ?? []
       transfers[row["from_stop_id"]].push({
         "origin": row["from_stop_id"],
         "destination": row["to_stop_id"],
@@ -108,8 +185,8 @@ export val loadGtfs = (path: String): GtfsData =>
         "startTime": 0,
         "endTime": MAX_TIME
       })
-    
-  val addStop = (row: AnyVal) => 
+
+  val addStop = (row: AnyVal) =>
     stops[row["stop_id"]] = {
       "id": row["stop_id"],
       "code": row["stop_code"],
@@ -123,29 +200,29 @@ export val loadGtfs = (path: String): GtfsData =>
   val addCalendarsAndStopTimesToTrips = () =>
     val services: { ServiceId: Service } = {}
 
-    calendars.values().for(c =>
-      services[c["serviceId"]] = {
-        "startDate": c["startDate"],
-        "endDate": c["endDate"],
-        "days": c["days"],
-        "dates": dates[c["serviceId"]] ?? {}
-      }
-    )
+    calendars
+      .values()
+      .for(c =>
+        services[c["serviceId"]] = {
+          "startDate": c["startDate"],
+          "endDate": c["endDate"],
+          "days": c["days"],
+          "dates": dates[c["serviceId"]] ?? {}
+        }
+      )
 
     trips.map(t =>
-      { 
-        ...t, 
+      {
+        ...t,
         "service": services[t["serviceId"]] ?? emptyService,
         "stopTimes": stopTimes[t["tripId"]] ?? []
       }
     )
-  
-  
+
   processZip()
   val completeTrips: Trip[] = addCalendarsAndStopTimesToTrips()
-  
+
   [completeTrips, transfers, interchange, stops]
-    
 
 type IncompleteTrip = Omit<Trip, "service">
 
@@ -153,15 +230,15 @@ type ServiceDates = { ServiceId: DateIndex }
 
 type StopsByTripId = { TripId: StopTime[] }
 
-// 
+//
 // Contents of the GTFS zip file
-// 
+//
 export type GtfsData = [Trip[], TransfersByOrigin, Interchange, StopIndex]
 
 //
 // Interchange time in seconds indexed by stop
 //
-export type Interchange = { StopId : UInt32 }
+export type Interchange = { StopId: UInt32 }
 
 //
 // Fixed transfers available at any given stop

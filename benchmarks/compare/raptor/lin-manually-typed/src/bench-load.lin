@@ -20,7 +20,7 @@ val main = () =>
   val ftrips = frozen(trips)
   val ftransfers = frozen(transfers)
   val loadMs = now() - t0
-  print("LOAD ms=${ toString(loadMs) }")
+  print("LOAD ms=${toString(loadMs)}")
 
   // Cheap loader-shape digest: trip count, total stop-times, sum of arrival times,
   // transfer-origin count, stop count, interchange count.
@@ -32,6 +32,8 @@ val main = () =>
   val nTransferOrigins = length(keys(ftransfers))
   val nStops = length(keys(stops))
   val nInterchange = length(keys(interchange))
-  print("LDIGEST trips=${ toString(nTrips) } stopTimes=${ toString(totalStopTimes) } arrSum=${ toString(arrSum) } transferOrigins=${ toString(nTransferOrigins) } stops=${ toString(nStops) } interchange=${ toString(nInterchange) }")
+  print(
+    "LDIGEST trips=${toString(nTrips)} stopTimes=${toString(totalStopTimes)} arrSum=${toString(arrSum)} transferOrigins=${toString(nTransferOrigins)} stops=${toString(nStops)} interchange=${toString(nInterchange)}"
+  )
 
 main()

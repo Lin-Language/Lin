@@ -15,10 +15,26 @@ import { length } from "std/array"
 
 val jf: ResultsFactory = getResults
 
-val date20181016 = { "year": 2018, "month": 10, "day": 16 }
-val date20181022 = { "year": 2018, "month": 10, "day": 22 }
-val date20181231 = { "year": 2018, "month": 12, "day": 31 }
-val date20190423 = { "year": 2019, "month": 4, "day": 23 }
+val date20181016 = {
+  "year": 2018,
+  "month": 10,
+  "day": 16
+}
+val date20181022 = {
+  "year": 2018,
+  "month": 10,
+  "day": 22
+}
+val date20181231 = {
+  "year": 2018,
+  "month": 12,
+  "day": 31
+}
+val date20190423 = {
+  "year": 2019,
+  "month": 4,
+  "day": 23
+}
 
 val allDays: ServiceDays = {
   0: true,
@@ -64,12 +80,29 @@ val runPlanTI = (trips: Trip[], transfers: TransfersByOrigin, interchange: Inter
 val s = suite("DepartAfterQuery", [
   test("finds journeys with direct connections", () =>
     val result = runPlan(
-      [t([st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1100u32, null)])],
-      "A", "C", date20181016, 900u32
+      [
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1035u32),
+          st("C", 1100u32, null)
+        ])
+      ],
+      "A",
+      "C",
+      date20181016,
+      900u32
     )
     [
       expect(result).toSatisfy(r =>
-        journeysEq(r, [j([[st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1100u32, null)]])])
+        journeysEq(r, [
+          j([
+            [
+              st("A", null, 1000u32),
+              st("B", 1030u32, 1035u32),
+              st("C", 1100u32, null)
+            ]
+          ])
+        ])
       )
     ]
   ),
@@ -77,14 +110,33 @@ val s = suite("DepartAfterQuery", [
   test("finds the earliest calendars", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1400u32), st("B", 1430u32, 1435u32), st("C", 1500u32, null)]),
-        t([st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1100u32, null)])
+        t([
+          st("A", null, 1400u32),
+          st("B", 1430u32, 1435u32),
+          st("C", 1500u32, null)
+        ]),
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1035u32),
+          st("C", 1100u32, null)
+        ])
       ],
-      "A", "C", date20181016, 900u32
+      "A",
+      "C",
+      date20181016,
+      900u32
     )
     [
       expect(result).toSatisfy(r =>
-        journeysEq(r, [j([[st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1100u32, null)]])])
+        journeysEq(r, [
+          j([
+            [
+              st("A", null, 1000u32),
+              st("B", 1030u32, 1035u32),
+              st("C", 1100u32, null)
+            ]
+          ])
+        ])
       )
     ]
   ),
@@ -92,17 +144,34 @@ val s = suite("DepartAfterQuery", [
   test("finds journeys with a single connection", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1100u32, null)]),
-        t([st("D", null, 1000u32), st("B", 1030u32, 1035u32), st("E", 1100u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1035u32),
+          st("C", 1100u32, null)
+        ]),
+        t([
+          st("D", null, 1000u32),
+          st("B", 1030u32, 1035u32),
+          st("E", 1100u32, null)
+        ])
       ],
-      "A", "E", date20181016, 900u32
+      "A",
+      "E",
+      date20181016,
+      900u32
     )
     [
       expect(result).toSatisfy(r =>
         journeysEq(r, [
           j([
-            [st("A", null, 1000u32), st("B", 1030u32, 1035u32)],
-            [st("B", 1030u32, 1035u32), st("E", 1100u32, null)]
+            [
+              st("A", null, 1000u32),
+              st("B", 1030u32, 1035u32)
+            ],
+            [
+              st("B", 1030u32, 1035u32),
+              st("E", 1100u32, null)
+            ]
           ])
         ])
       )
@@ -113,10 +182,22 @@ val s = suite("DepartAfterQuery", [
     // maxSearchDays=1: A->B arrives 1035, B->E boards at 1030 — connection impossible.
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1035u32, 1035u32), st("C", 1100u32, null)]),
-        t([st("D", null, 1000u32), st("B", 1030u32, 1030u32), st("E", 1100u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1035u32, 1035u32),
+          st("C", 1100u32, null)
+        ]),
+        t([
+          st("D", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("E", 1100u32, null)
+        ])
       ],
-      "A", "E", date20181016, 900u32, 1u8
+      "A",
+      "E",
+      date20181016,
+      900u32,
+      1u8
     )
     [expect(result.length()).toBe(0)]
   ),
@@ -124,15 +205,37 @@ val s = suite("DepartAfterQuery", [
   test("returns the fastest and the least changes", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1200u32, null)]),
-        t([st("B", null, 1030u32), st("C", 1100u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("C", 1200u32, null)
+        ]),
+        t([
+          st("B", null, 1030u32),
+          st("C", 1100u32, null)
+        ])
       ],
-      "A", "C", date20181016, 900u32
+      "A",
+      "C",
+      date20181016,
+      900u32
     )
-    val direct = j([[st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1200u32, null)]])
+    val direct = j([
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1030u32),
+        st("C", 1200u32, null)
+      ]
+    ])
     val change = j([
-      [st("A", null, 1000u32), st("B", 1030u32, 1030u32)],
-      [st("B", null, 1030u32), st("C", 1100u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1030u32)
+      ],
+      [
+        st("B", null, 1030u32),
+        st("C", 1100u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [direct, change]))]
   ),
@@ -140,16 +243,43 @@ val s = suite("DepartAfterQuery", [
   test("chooses the fastest journey where the number of journeys is the same", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1100u32, null)]),
-        t([st("C", null, 1200u32), st("D", 1230u32, 1230u32), st("E", 1300u32, null)]),
-        t([st("A", null, 1100u32), st("F", 1130u32, 1130u32), st("G", 1200u32, null)]),
-        t([st("G", null, 1200u32), st("H", 1230u32, 1230u32), st("E", 1255u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("C", 1100u32, null)
+        ]),
+        t([
+          st("C", null, 1200u32),
+          st("D", 1230u32, 1230u32),
+          st("E", 1300u32, null)
+        ]),
+        t([
+          st("A", null, 1100u32),
+          st("F", 1130u32, 1130u32),
+          st("G", 1200u32, null)
+        ]),
+        t([
+          st("G", null, 1200u32),
+          st("H", 1230u32, 1230u32),
+          st("E", 1255u32, null)
+        ])
       ],
-      "A", "E", date20181016, 900u32
+      "A",
+      "E",
+      date20181016,
+      900u32
     )
     val fastest = j([
-      [st("A", null, 1100u32), st("F", 1130u32, 1130u32), st("G", 1200u32, null)],
-      [st("G", null, 1200u32), st("H", 1230u32, 1230u32), st("E", 1255u32, null)]
+      [
+        st("A", null, 1100u32),
+        st("F", 1130u32, 1130u32),
+        st("G", 1200u32, null)
+      ],
+      [
+        st("G", null, 1200u32),
+        st("H", 1230u32, 1230u32),
+        st("E", 1255u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [fastest]))]
   ),
@@ -157,16 +287,43 @@ val s = suite("DepartAfterQuery", [
   test("chooses an arbitrary journey when they are the same", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1100u32, null)]),
-        t([st("C", null, 1200u32), st("D", 1230u32, 1230u32), st("E", 1300u32, null)]),
-        t([st("A", null, 1100u32), st("F", 1130u32, 1130u32), st("G", 1200u32, null)]),
-        t([st("G", null, 1200u32), st("H", 1230u32, 1230u32), st("E", 1300u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("C", 1100u32, null)
+        ]),
+        t([
+          st("C", null, 1200u32),
+          st("D", 1230u32, 1230u32),
+          st("E", 1300u32, null)
+        ]),
+        t([
+          st("A", null, 1100u32),
+          st("F", 1130u32, 1130u32),
+          st("G", 1200u32, null)
+        ]),
+        t([
+          st("G", null, 1200u32),
+          st("H", 1230u32, 1230u32),
+          st("E", 1300u32, null)
+        ])
       ],
-      "A", "E", date20181016, 900u32
+      "A",
+      "E",
+      date20181016,
+      900u32
     )
     val journey1 = j([
-      [st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1100u32, null)],
-      [st("C", null, 1200u32), st("D", 1230u32, 1230u32), st("E", 1300u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1030u32),
+        st("C", 1100u32, null)
+      ],
+      [
+        st("C", null, 1200u32),
+        st("D", 1230u32, 1230u32),
+        st("E", 1300u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [journey1]))]
   ),
@@ -174,16 +331,39 @@ val s = suite("DepartAfterQuery", [
   test("chooses the correct change point", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, null)]),
-        t([st("A", null, 1030u32), st("C", 1200u32, null)]),
-        t([st("C", null, 1000u32), st("B", 1030u32, 1030u32), st("E", 1100u32, null)]),
-        t([st("C", null, 1200u32), st("B", 1230u32, 1230u32), st("E", 1300u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, null)
+        ]),
+        t([
+          st("A", null, 1030u32),
+          st("C", 1200u32, null)
+        ]),
+        t([
+          st("C", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("E", 1100u32, null)
+        ]),
+        t([
+          st("C", null, 1200u32),
+          st("B", 1230u32, 1230u32),
+          st("E", 1300u32, null)
+        ])
       ],
-      "A", "E", date20181016, 900u32
+      "A",
+      "E",
+      date20181016,
+      900u32
     )
     val change = j([
-      [st("A", null, 1000u32), st("B", 1030u32, null)],
-      [st("B", 1030u32, 1030u32), st("E", 1100u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, null)
+      ],
+      [
+        st("B", 1030u32, 1030u32),
+        st("E", 1100u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [change]))]
   ),
@@ -191,19 +371,36 @@ val s = suite("DepartAfterQuery", [
   test("finds journeys with a transfer", () =>
     val result = runPlanT(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1100u32, null)]),
-        t([st("D", null, 1200u32), st("E", 1300u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1035u32),
+          st("C", 1100u32, null)
+        ]),
+        t([
+          st("D", null, 1200u32),
+          st("E", 1300u32, null)
+        ])
       ],
       { "C": [tf("C", "D", 10u16)] },
-      "A", "E", date20181016, 900u32
+      "A",
+      "E",
+      date20181016,
+      900u32
     )
     [
       expect(result).toSatisfy(r =>
         journeysEq(r, [
           j([
-            [st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1100u32, null)],
+            [
+              st("A", null, 1000u32),
+              st("B", 1030u32, 1035u32),
+              st("C", 1100u32, null)
+            ],
             tf("C", "D", 10u16),
-            [st("D", null, 1200u32), st("E", 1300u32, null)]
+            [
+              st("D", null, 1200u32),
+              st("E", 1300u32, null)
+            ]
           ])
         ])
       )
@@ -213,14 +410,28 @@ val s = suite("DepartAfterQuery", [
   test("uses a transfer if it is faster", () =>
     val result = runPlanT(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1100u32, null)]),
-        t([st("C", null, 1130u32), st("D", 1200u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("C", 1100u32, null)
+        ]),
+        t([
+          st("C", null, 1130u32),
+          st("D", 1200u32, null)
+        ])
       ],
       { "C": [tf("C", "D", 10u16)] },
-      "A", "D", date20181016, 900u32
+      "A",
+      "D",
+      date20181016,
+      900u32
     )
     val transfer = j([
-      [st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1100u32, null)],
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1030u32),
+        st("C", 1100u32, null)
+      ],
       tf("C", "D", 10u16)
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [transfer]))]
@@ -229,22 +440,50 @@ val s = suite("DepartAfterQuery", [
   test("doesn't allow pick up from locations without pickup specified", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1200u32, null)]),
-        t([st("E", null, 1000u32), st("B", 1030u32, null), st("C", 1100u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("C", 1200u32, null)
+        ]),
+        t([
+          st("E", null, 1000u32),
+          st("B", 1030u32, null),
+          st("C", 1100u32, null)
+        ])
       ],
-      "A", "C", date20181016, 900u32
+      "A",
+      "C",
+      date20181016,
+      900u32
     )
-    val direct = j([[st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1200u32, null)]])
+    val direct = j([
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1030u32),
+        st("C", 1200u32, null)
+      ]
+    ])
     [expect(result).toSatisfy(r => journeysEq(r, [direct]))]
   ),
 
   test("doesn't allow drop off at non-drop off locations", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", null, 1030u32), st("C", 1200u32, null)]),
-        t([st("E", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1100u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", null, 1030u32),
+          st("C", 1200u32, null)
+        ]),
+        t([
+          st("E", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("C", 1100u32, null)
+        ])
       ],
-      "A", "C", date20181016, 900u32
+      "A",
+      "C",
+      date20181016,
+      900u32
     )
     val direct = j([[st("A", null, 1000u32), st("B", null, 1030u32), st("C", 1200u32, null)]])
     [expect(result).toSatisfy(r => journeysEq(r, [direct]))]
@@ -253,17 +492,42 @@ val s = suite("DepartAfterQuery", [
   test("applies interchange times", () =>
     val result = runPlanI(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1200u32, null)]),
-        t([st("B", null, 1030u32), st("C", 1100u32, null)]),
-        t([st("B", null, 1040u32), st("C", 1110u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("C", 1200u32, null)
+        ]),
+        t([
+          st("B", null, 1030u32),
+          st("C", 1100u32, null)
+        ]),
+        t([
+          st("B", null, 1040u32),
+          st("C", 1110u32, null)
+        ])
       ],
       { "B": 10u32 },
-      "A", "C", date20181016, 900u32
+      "A",
+      "C",
+      date20181016,
+      900u32
     )
-    val direct = j([[st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1200u32, null)]])
+    val direct = j([
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1030u32),
+        st("C", 1200u32, null)
+      ]
+    ])
     val change = j([
-      [st("A", null, 1000u32), st("B", 1030u32, 1030u32)],
-      [st("B", null, 1040u32), st("C", 1110u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1030u32)
+      ],
+      [
+        st("B", null, 1040u32),
+        st("C", 1110u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [direct, change]))]
   ),
@@ -271,26 +535,50 @@ val s = suite("DepartAfterQuery", [
   test("applies interchange times to transfers", () =>
     val result = runPlanTI(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, null)]),
-        t([st("C", null, 1030u32), st("D", 1100u32, null)]),
-        t([st("C", null, 1050u32), st("D", 1110u32, null)]),
-        t([st("C", null, 1100u32), st("D", 1120u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, null)
+        ]),
+        t([
+          st("C", null, 1030u32),
+          st("D", 1100u32, null)
+        ]),
+        t([
+          st("C", null, 1050u32),
+          st("D", 1110u32, null)
+        ]),
+        t([
+          st("C", null, 1100u32),
+          st("D", 1120u32, null)
+        ])
       ],
       { "B": [tf("B", "C", 10u16)] },
       { "B": 10u32, "C": 10u32 },
-      "A", "D", date20181016, 900u32
+      "A",
+      "D",
+      date20181016,
+      900u32
     )
     val lastPossible = j([
-      [st("A", null, 1000u32), st("B", 1030u32, null)],
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, null)
+      ],
       tf("B", "C", 10u16),
-      [st("C", null, 1100u32), st("D", 1120u32, null)]
+      [
+        st("C", null, 1100u32),
+        st("D", 1120u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [lastPossible]))]
   ),
 
   test("omits calendars not running that day", () =>
     // trip1 service ends 20181015; the scan date 20181016 is outside range.
-    val trip1 = t([st("B", null, 1030u32), st("C", 1100u32, null)])
+    val trip1 = t([
+      st("B", null, 1030u32),
+      st("C", 1100u32, null)
+    ])
     trip1["service"] = {
       "startDate": 20181001u32,
       "endDate": 20181015u32,
@@ -299,23 +587,49 @@ val s = suite("DepartAfterQuery", [
     }
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, null)]),
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, null)
+        ]),
         trip1,
-        t([st("B", null, 1040u32), st("C", 1110u32, null)])
+        t([
+          st("B", null, 1040u32),
+          st("C", 1110u32, null)
+        ])
       ],
-      "A", "C", date20181016, 900u32
+      "A",
+      "C",
+      date20181016,
+      900u32
     )
     val change = j([
-      [st("A", null, 1000u32), st("B", 1030u32, null)],
-      [st("B", null, 1040u32), st("C", 1110u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, null)
+      ],
+      [
+        st("B", null, 1040u32),
+        st("C", 1110u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [change]))]
   ),
 
   test("omits calendars not running that day of the week", () =>
     // 2018-10-22 is a Monday (dow=1); the service blocks Mondays.
-    val noMonday: ServiceDays = { 0: true, 1: false, 2: true, 3: true, 4: true, 5: true, 6: true }
-    val trip1 = t([st("B", null, 1030u32), st("C", 1100u32, null)])
+    val noMonday: ServiceDays = {
+      0: true,
+      1: false,
+      2: true,
+      3: true,
+      4: true,
+      5: true,
+      6: true
+    }
+    val trip1 = t([
+      st("B", null, 1030u32),
+      st("C", 1100u32, null)
+    ])
     trip1["service"] = {
       "startDate": 20181001u32,
       "endDate": 20991231u32,
@@ -324,22 +638,40 @@ val s = suite("DepartAfterQuery", [
     }
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, null)]),
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, null)
+        ]),
         trip1,
-        t([st("B", null, 1040u32), st("C", 1110u32, null)])
+        t([
+          st("B", null, 1040u32),
+          st("C", 1110u32, null)
+        ])
       ],
-      "A", "C", date20181022, 900u32
+      "A",
+      "C",
+      date20181022,
+      900u32
     )
     val change = j([
-      [st("A", null, 1000u32), st("B", 1030u32, null)],
-      [st("B", null, 1040u32), st("C", 1110u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, null)
+      ],
+      [
+        st("B", null, 1040u32),
+        st("C", 1110u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [change]))]
   ),
 
   test("includes calendars with an include day", () =>
     // Service expired but has an include exception for 20181022.
-    val trip1 = t([st("B", null, 1030u32), st("C", 1100u32, null)])
+    val trip1 = t([
+      st("B", null, 1030u32),
+      st("C", 1100u32, null)
+    ])
     trip1["service"] = {
       "startDate": 20991231u32,
       "endDate": 20991231u32,
@@ -348,21 +680,39 @@ val s = suite("DepartAfterQuery", [
     }
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, null)]),
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, null)
+        ]),
         trip1,
-        t([st("B", null, 1040u32), st("C", 1110u32, null)])
+        t([
+          st("B", null, 1040u32),
+          st("C", 1110u32, null)
+        ])
       ],
-      "A", "C", date20181022, 900u32
+      "A",
+      "C",
+      date20181022,
+      900u32
     )
     val change = j([
-      [st("A", null, 1000u32), st("B", 1030u32, null)],
-      [st("B", null, 1030u32), st("C", 1100u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, null)
+      ],
+      [
+        st("B", null, 1030u32),
+        st("C", 1100u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [change]))]
   ),
 
   test("omits calendars with an exclude day", () =>
-    val trip1 = t([st("B", null, 1030u32), st("C", 1100u32, null)])
+    val trip1 = t([
+      st("B", null, 1030u32),
+      st("C", 1100u32, null)
+    ])
     trip1["service"] = {
       "startDate": 20181001u32,
       "endDate": 20991231u32,
@@ -371,15 +721,30 @@ val s = suite("DepartAfterQuery", [
     }
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, null)]),
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, null)
+        ]),
         trip1,
-        t([st("B", null, 1040u32), st("C", 1110u32, null)])
+        t([
+          st("B", null, 1040u32),
+          st("C", 1110u32, null)
+        ])
       ],
-      "A", "C", date20181022, 900u32
+      "A",
+      "C",
+      date20181022,
+      900u32
     )
     val change = j([
-      [st("A", null, 1000u32), st("B", 1030u32, null)],
-      [st("B", null, 1040u32), st("C", 1110u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, null)
+      ],
+      [
+        st("B", null, 1040u32),
+        st("C", 1110u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [change]))]
   ),
@@ -387,25 +752,71 @@ val s = suite("DepartAfterQuery", [
   test("finds journeys after gaps in rounds", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1400u32, null)]),
-        t([st("B", null, 1035u32), st("D", 1100u32, null)]),
-        t([st("D", null, 1100u32), st("E", 1130u32, null)]),
-        t([st("E", null, 1130u32), st("C", 1200u32, null)]),
-        t([st("A", null, 1000u32), st("E", 1135u32, null)]),
-        t([st("E", null, 1135u32), st("C", 1330u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1035u32),
+          st("C", 1400u32, null)
+        ]),
+        t([
+          st("B", null, 1035u32),
+          st("D", 1100u32, null)
+        ]),
+        t([
+          st("D", null, 1100u32),
+          st("E", 1130u32, null)
+        ]),
+        t([
+          st("E", null, 1130u32),
+          st("C", 1200u32, null)
+        ]),
+        t([
+          st("A", null, 1000u32),
+          st("E", 1135u32, null)
+        ]),
+        t([
+          st("E", null, 1135u32),
+          st("C", 1330u32, null)
+        ])
       ],
-      "A", "C", date20181016, 900u32
+      "A",
+      "C",
+      date20181016,
+      900u32
     )
-    val direct = j([[st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1400u32, null)]])
+    val direct = j([
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1035u32),
+        st("C", 1400u32, null)
+      ]
+    ])
     val slowChange = j([
-      [st("A", null, 1000u32), st("E", 1135u32, null)],
-      [st("E", null, 1135u32), st("C", 1330u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("E", 1135u32, null)
+      ],
+      [
+        st("E", null, 1135u32),
+        st("C", 1330u32, null)
+      ]
     ])
     val change = j([
-      [st("A", null, 1000u32), st("B", 1030u32, 1035u32)],
-      [st("B", null, 1035u32), st("D", 1100u32, null)],
-      [st("D", null, 1100u32), st("E", 1130u32, null)],
-      [st("E", null, 1130u32), st("C", 1200u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1035u32)
+      ],
+      [
+        st("B", null, 1035u32),
+        st("D", 1100u32, null)
+      ],
+      [
+        st("D", null, 1100u32),
+        st("E", 1130u32, null)
+      ],
+      [
+        st("E", null, 1130u32),
+        st("C", 1200u32, null)
+      ]
     ])
     [expect(result).toSatisfy(r => journeysEq(r, [direct, slowChange, change]))]
   ),
@@ -414,20 +825,34 @@ val s = suite("DepartAfterQuery", [
     val result = runPlan(
       [
         t([
-          st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1100u32, 1110u32),
-          st("D", 1130u32, 1130u32), st("E", 1200u32, null)
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("C", 1100u32, 1110u32),
+          st("D", 1130u32, 1130u32),
+          st("E", 1200u32, null)
         ]),
         t([
-          st("A", null, 1010u32), st("B", 1040u32, 1040u32), st("C", 1050u32, 1100u32),
-          st("D", 1120u32, 1120u32), st("E", 1150u32, null)
+          st("A", null, 1010u32),
+          st("B", 1040u32, 1040u32),
+          st("C", 1050u32, 1100u32),
+          st("D", 1120u32, 1120u32),
+          st("E", 1150u32, null)
         ])
       ],
-      "A", "E", date20181016, 900u32
+      "A",
+      "E",
+      date20181016,
+      900u32
     )
-    val faster = j([[
-      st("A", null, 1010u32), st("B", 1040u32, 1040u32), st("C", 1050u32, 1100u32),
-      st("D", 1120u32, 1120u32), st("E", 1150u32, null)
-    ]])
+    val faster = j([
+      [
+        st("A", null, 1010u32),
+        st("B", 1040u32, 1040u32),
+        st("C", 1050u32, 1100u32),
+        st("D", 1120u32, 1120u32),
+        st("E", 1150u32, null)
+      ]
+    ])
     [expect(result).toSatisfy(r => journeysEq(r, [faster]))]
   ),
 
@@ -435,14 +860,32 @@ val s = suite("DepartAfterQuery", [
     // A->B arrives 1035, B->E boards at 1030. With maxSearchDays=2 the search rolls to day+1.
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1035u32, 1035u32), st("C", 1100u32, null)]),
-        t([st("D", null, 1000u32), st("B", 1030u32, 1030u32), st("E", 1100u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1035u32, 1035u32),
+          st("C", 1100u32, null)
+        ]),
+        t([
+          st("D", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("E", 1100u32, null)
+        ])
       ],
-      "A", "E", date20181016, 900u32, 2u8
+      "A",
+      "E",
+      date20181016,
+      900u32,
+      2u8
     )
     val expected = j([
-      [st("A", null, 1000u32), st("B", 1035u32, 1035u32)],
-      [st("B", 1030u32, 1030u32), st("E", 1100u32, null)]
+      [
+        st("A", null, 1000u32),
+        st("B", 1035u32, 1035u32)
+      ],
+      [
+        st("B", 1030u32, 1030u32),
+        st("E", 1100u32, null)
+      ]
     ])
     [
       expect(result.length()).toBe(1),
@@ -453,10 +896,22 @@ val s = suite("DepartAfterQuery", [
   test("adds a day to the arrival time of journeys that are made overnight", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1035u32, 1035u32), st("C", 1100u32, null)]),
-        t([st("D", null, 1000u32), st("B", 1030u32, 1030u32), st("E", 1100u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1035u32, 1035u32),
+          st("C", 1100u32, null)
+        ]),
+        t([
+          st("D", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("E", 1100u32, null)
+        ])
       ],
-      "A", "E", date20181016, 900u32, 2u8
+      "A",
+      "E",
+      date20181016,
+      900u32,
+      2u8
     )
     // Non-vacuous: this would be 1100 (no +86400) if the day-offset logic were absent.
     [expect(result[0]["arrivalTime"]).toBe(1100u32 + 86400u32)]
@@ -470,14 +925,26 @@ val s = suite("DepartAfterQuery", [
       "days": allDays,
       "dates": noDates
     }
-    val trip2 = t([st("D", null, 1000u32), st("B", 1035u32, 1035u32), st("E", 1100u32, null)])
+    val trip2 = t([
+      st("D", null, 1000u32),
+      st("B", 1035u32, 1035u32),
+      st("E", 1100u32, null)
+    ])
     trip2["service"] = service2
     val result = runPlan(
       [
-        t([st("A", null, 1000u32), st("B", 1030u32, 1030u32), st("C", 1100u32, null)]),
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1030u32),
+          st("C", 1100u32, null)
+        ]),
         trip2
       ],
-      "A", "E", date20181231, 900u32, 2u8
+      "A",
+      "E",
+      date20181231,
+      900u32,
+      2u8
     )
     [expect(result[0]["arrivalTime"]).toBe(1100u32 + 86400u32)]
   ),
@@ -485,21 +952,54 @@ val s = suite("DepartAfterQuery", [
   test("uses all results from every day", () =>
     val result = runPlan(
       [
-        t([st("A", null, 1900u32), st("B", 1930u32, 1935u32), st("C", 2000u32, null)]),
-        t([st("B", null, 1035u32), st("D", 1100u32, null)]),
-        t([st("D", null, 1100u32), st("E", 1130u32, null)]),
-        t([st("C", null, 1130u32), st("E", 1200u32, null)])
+        t([
+          st("A", null, 1900u32),
+          st("B", 1930u32, 1935u32),
+          st("C", 2000u32, null)
+        ]),
+        t([
+          st("B", null, 1035u32),
+          st("D", 1100u32, null)
+        ]),
+        t([
+          st("D", null, 1100u32),
+          st("E", 1130u32, null)
+        ]),
+        t([
+          st("C", null, 1130u32),
+          st("E", 1200u32, null)
+        ])
       ],
-      "A", "E", date20190423, 900u32, 2u8
+      "A",
+      "E",
+      date20190423,
+      900u32,
+      2u8
     )
     val change = j([
-      [st("A", null, 1900u32), st("B", 1930u32, 1935u32)],
-      [st("B", null, 1035u32), st("D", 1100u32, null)],
-      [st("D", null, 1100u32), st("E", 1130u32, null)]
+      [
+        st("A", null, 1900u32),
+        st("B", 1930u32, 1935u32)
+      ],
+      [
+        st("B", null, 1035u32),
+        st("D", 1100u32, null)
+      ],
+      [
+        st("D", null, 1100u32),
+        st("E", 1130u32, null)
+      ]
     ])
     val noChange = j([
-      [st("A", null, 1900u32), st("B", 1930u32, 1935u32), st("C", 2000u32, null)],
-      [st("C", null, 1130u32), st("E", 1200u32, null)]
+      [
+        st("A", null, 1900u32),
+        st("B", 1930u32, 1935u32),
+        st("C", 2000u32, null)
+      ],
+      [
+        st("C", null, 1130u32),
+        st("E", 1200u32, null)
+      ]
     ])
     // Both journeys are made overnight: arrival times get +86400 (as TS does journey.arrivalTime += 86400).
     val expectedChange: Journey = {
@@ -512,23 +1012,35 @@ val s = suite("DepartAfterQuery", [
       "arrivalTime": noChange["arrivalTime"] + 86400u32,
       "legs": noChange["legs"]
     }
-    [expect(result).toSatisfy(r => journeysEq(r, [expectedNoChange, expectedChange]))]
+    [
+      expect(result).toSatisfy(r => journeysEq(r, [expectedNoChange, expectedChange]))
+    ]
   ),
 
   test("does not return overnight journeys that cannot be made", () =>
     val result = runPlan(
       [
         t([
-          st("A", null, 86000u32), st("B", 86400u32, 86400u32),
+          st("A", null, 86000u32),
+          st("B", 86400u32, 86400u32),
           st("C", 86400u32 + 3600u32 + 3600u32, null)
         ]),
-        t([st("C", null, 3600u32), st("D", 3635u32, 3635u32), st("E", 3700u32, null)]),
         t([
-          st("C", null, 3600u32 + 3600u32), st("D", 3635u32 + 3600u32, 3635u32 + 3600u32),
+          st("C", null, 3600u32),
+          st("D", 3635u32, 3635u32),
+          st("E", 3700u32, null)
+        ]),
+        t([
+          st("C", null, 3600u32 + 3600u32),
+          st("D", 3635u32 + 3600u32, 3635u32 + 3600u32),
           st("E", 3700u32 + 3600u32, null)
         ])
       ],
-      "A", "E", date20181231, 50000u32, 2u8
+      "A",
+      "E",
+      date20181231,
+      50000u32,
+      2u8
     )
     [expect(result[0]["arrivalTime"]).toBe(86400u32 + 3700u32 + 3600u32)]
   )

@@ -66,9 +66,7 @@ jobs:
 
       - name: Check formatting
         if: runner.os == 'Linux'
-        # `lin-manually-typed` is a work-in-progress hand-port that is not yet valid
-        # Lin; exclude it from the fmt gate until it parses.
-        run: cargo run -p lin -- fmt --check stdlib/ examples/ crates/lin/tests/ benchmarks/ docs-site/builder/ --exclude '**/lin-manually-typed/**'
+        run: cargo run -p lin -- fmt --check stdlib/ examples/ crates/lin/tests/ benchmarks/ docs-site/builder/
 
       - name: Check stdlib reference pages are up to date
         if: runner.os == 'Linux'
@@ -125,6 +123,16 @@ jobs:
         env:
           LIN_VERIFY_RC: strict
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
+
+      - name: Type-check the RAPTOR port (every module and entry point)
+        # The typed RAPTOR port is the reference workload for the simplification programme
+        # (docs/design/SIMPLIFICATION.md). CI only compiles it and runs its unit tests; the full
+        # workload (bench.sh) is far too slow for CI.
+        run: |
+          for f in $(find benchmarks/compare/raptor/lin-manually-typed -name '*.lin' ! -name '*.test.lin'); do
+            echo "==> $f"
+            ./target/debug/lin check "$f" || exit 1
+          done
 
       - name: Run RAPTOR benchmark unit tests
         # Run from repo root so gtfs-loader.test.lin resolves its fixture path correctly.
