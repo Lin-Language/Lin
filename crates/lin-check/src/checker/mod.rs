@@ -136,6 +136,8 @@ pub struct Checker {
     pub(crate) object_map_reader_slots: std::collections::HashSet<usize>,
     /// Collected `replace` overrides (ADR-046), threaded into `TypedModule::replacements`.
     replacements: Vec<crate::typed_ir::Replacement>,
+    /// Sum aliases this module's own type decls registered (persisted as `TypedModule.sum_aliases`).
+    own_sum_aliases: Vec<(String, Type)>,
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
@@ -239,6 +241,7 @@ impl Checker {
             import_origins: std::collections::HashMap::new(),
             object_map_reader_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
+            own_sum_aliases: Vec::new(),
             stream_only_calls: Vec::new(),
             param_def_span_types: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -347,13 +350,23 @@ impl Checker {
         let module_scope_depth = self.env.scope_depth();
         let module_fsd = self.function_scope_depths.len();
         let module_cap = self.capture_stack.len();
-        for stmt in type_decls.into_iter().chain(other_stmts) {
+        let n_type_decls = type_decls.len();
+        let mut aliases_registered = false;
+        for (i, stmt) in type_decls.into_iter().chain(other_stmts).enumerate() {
+            if i == n_type_decls {
+                self.register_module_sum_aliases(module);
+                aliases_registered = true;
+            }
             if let Err(diag) = self.check_stmt_into(stmt, &mut stmts) {
                 self.diagnostics.push(diag);
             }
             self.env.truncate_scopes(module_scope_depth);
             self.function_scope_depths.truncate(module_fsd);
             self.capture_stack.truncate(module_cap);
+        }
+        if !aliases_registered {
+            // Only type decls (or none): register after them.
+            self.register_module_sum_aliases(module);
         }
 
         // #89: a `replace` of a stream-redirected combinator cannot reach a Stream-receiver call.
@@ -432,6 +445,7 @@ impl Checker {
                 exported_types,
                 replacements: self.replacements.clone(),
                 spec_origins: std::collections::HashMap::new(),
+                sum_aliases: std::mem::take(&mut self.own_sum_aliases),
             };
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
             let subs = self.solved_type_vars.clone();
@@ -455,6 +469,31 @@ impl Checker {
                 self.span_type_map.push((name_span, resolved.to_string(), Some(name_span)));
             }
             Ok(typed_module)
+        }
+    }
+
+    /// Register every non-generic top-level sum alias of `module` in the sum-alias registry
+    /// (`Type::register_sum_alias`) once all type decls are resolved, so the sum gate sees them
+    /// before any value is checked or lowered — not only once an annotation names the alias.
+    /// The expansion mirrors the resolver's (`visiting` pre-seeded with the alias' own name).
+    fn register_module_sum_aliases(&mut self, module: &Module) {
+        for stmt in &module.statements {
+            if let Stmt::TypeDecl { name, params, .. } = stmt {
+                if !params.is_empty() {
+                    continue;
+                }
+                if let Some(decl) = self.env.lookup_type(name) {
+                    let mut visiting = std::collections::HashSet::new();
+                    visiting.insert(name.clone());
+                    if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
+                        if Type::register_sum_alias(name, &expanded)
+                            && !self.own_sum_aliases.iter().any(|(n, _)| n == name)
+                        {
+                            self.own_sum_aliases.push((name.clone(), expanded));
+                        }
+                    }
+                }
+            }
         }
     }
 

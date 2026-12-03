@@ -1516,9 +1516,12 @@ impl FuncBuilder {
     /// borrowed or a `null` constant. Called from `emit` for every instruction.
     fn note_borrowed(&mut self, instr: &Instruction) {
         match instr {
-            // (An ADR-099 `S | Null` read off a boxed object is a fresh +1 projection, not borrowed.)
-            Instruction::FieldGet { dst, result_ty, .. }
-                if is_packed_child_ty(result_ty) && !is_nullable_sum(result_ty) =>
+            // (An ADR-099 `S | Null` read off a boxed object is a fresh +1 projection, not borrowed;
+            // a nullable child slot read off a SumNode — `obj_ty` the sum itself — is borrowed,
+            // ADR-100.)
+            Instruction::FieldGet { dst, result_ty, obj_ty, .. }
+                if is_packed_child_ty(result_ty)
+                    && (!is_nullable_sum(result_ty) || crate::repr::sum_type_eligible(obj_ty)) =>
             {
                 self.borrowed_packed.insert(*dst);
             }

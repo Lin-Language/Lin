@@ -3024,7 +3024,20 @@ impl Checker {
         let all_fields_sealed =
             !obj_type.is_empty() && obj_type.values().all(|t| t.is_sealed_field());
         let has_sum_field = obj_type.values().any(|t| Type::sum_type_eligible(t));
-        let ty = if all_fields_sealed && (sealed || has_sum_field) {
+        // A self-recursive child field (`next: Node | Null`, a `Named` alias) is accepted by
+        // `is_sealed_field` eagerly, on the promise that the named record is itself sealed. When the
+        // EXPECTED record is not sealable as a whole (e.g. a sibling `label: String | Null`), the
+        // consumer reads it as a boxed record, so a packed literal here would carry a boxed/raw child
+        // where its `*sealed` child pointer belongs (#181). Keep such a literal boxed.
+        let named_child = |t: &Type| match t {
+            Type::Named(_) => true,
+            Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Named(_)))
+                && ms.iter().all(|m| matches!(m, Type::Named(_) | Type::Null)),
+            _ => false,
+        };
+        let expected_sealable = expected_fields.values().all(|t| t.is_sealed_field());
+        let unsealable_named_child = !expected_sealable && obj_type.values().any(|t| named_child(t));
+        let ty = if all_fields_sealed && (sealed || has_sum_field) && !unsealable_named_child {
             // Use the EXPECTED field order for the sealed struct descriptor, not the literal's
             // field order. The sealed struct's byte layout is determined by the type's field order,
             // and the consumer (field reads, function return coerces) uses the declared type's
