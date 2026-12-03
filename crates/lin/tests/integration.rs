@@ -33781,3 +33781,114 @@ print(got)
 "#);
     assert_eq!(output, vec!["true", "true", "13333"]);
 }
+
+#[test]
+fn test_recursive_nullable_record_stores_into_containers_pr200_review() {
+    // Stores of a (resolved or self-recursive `Named | Null`) nullable record into typed array /
+    // map slots box the value; boxed-repr `P | Null` values (union-object index) are cloned.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+type Node = { "v": Int64, "next": Node | Null }
+type Addr = { "city": String }
+type NP = { "a": Addr | Null, "n": Int32 }
+type E = { "err": String }
+val n: Node | Null = { "v": 1, "next": { "v": 2, "next": null } }
+var l: (Node | Null)[] = [null, null]
+l[0] = n
+l[1] = n["next"]
+print(l)
+var m: { String: Node | Null } = {}
+m["a"] = n["next"]
+m["b"] = n
+print(m)
+val lit: { String: Node | Null } = { "x": n, "y": null }
+print(lit)
+var pushed: (Node | Null)[] = []
+pushed.push(n)
+pushed.push(n["next"])
+print(pushed)
+val mk = (b: Boolean): NP | E => if b then { "a": { "city": "NYC" }, "n": 1 } else { "err": "x" }
+val v = mk(true)
+var arr: (Addr | Null)[] = [null, null]
+range(0, 3).for(i =>
+  arr[0] = v["a"]
+  arr[1] = mk(false)["a"]
+)
+print(arr)
+"#);
+    assert_eq!(output, vec![
+        r#"[{"v": 1, "next": {"v": 2, "next": null}}, {"v": 2, "next": null}]"#,
+        r#"{"a": {"v": 2, "next": null}, "b": {"v": 1, "next": {"v": 2, "next": null}}}"#,
+        r#"{"x": {"v": 1, "next": {"v": 2, "next": null}}, "y": null}"#,
+        r#"[{"v": 1, "next": {"v": 2, "next": null}}, {"v": 2, "next": null}]"#,
+        r#"[{"city": "NYC"}, null]"#,
+    ]);
+}
+
+#[test]
+fn test_recursive_nullable_record_container_stores_do_not_leak() {
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Node = { "v": Int64, "s": String, "next": Node | Null }
+var total = 0
+range(0, 1000000).for(i =>
+  val n: Node | Null = { "v": i, "s": "hello world this is a long string payload", "next": { "v": 1, "s": "x", "next": null } }
+  var l: (Node | Null)[] = [null, null]
+  l[0] = n
+  l[1] = n["next"]
+  var m: { String: Node | Null } = {}
+  m["a"] = n
+  val lit: { String: Node | Null } = { "x": n, "y": null }
+  total = total + 1
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["1000000"]);
+}
+
+#[test]
+fn test_recursive_sum_nullable_child_array_is_not_raw_record_pr200_review() {
+    // `Tree | Null` where `Tree` is a SUM (not a sealed record) must not take the raw-record paths.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+type Leaf = { "k": "leaf", "v": Int32 }
+type Branch = { "k": "branch", "left": Tree | Null, "right": Tree | Null }
+type Tree = Leaf | Branch
+val t: Branch = { "k": "branch", "left": { "k": "leaf", "v": 1 }, "right": null }
+val ls = [t["left"], t["right"]]
+print(ls)
+print(ls[0])
+print(ls[1])
+var xs: (Tree | Null)[] = []
+xs.push(t["left"])
+print(xs[0])
+val f = (x: Tree | Null): Int32 =>
+  match x
+    is Leaf => x["v"]
+    else => 0
+print(f(ls[0]))
+print("${ls[0]}")
+"#);
+    assert_eq!(output, vec![
+        r#"[{"k": "leaf", "v": 1}, null]"#,
+        r#"{"k": "leaf", "v": 1}"#,
+        "null",
+        r#"{"k": "leaf", "v": 1}"#,
+        "1",
+        r#"{"k": "leaf", "v": 1}"#,
+    ]);
+}
+
+#[test]
+fn test_nullable_record_array_literal_owns_its_element_pr200_review() {
+    // `[{ ... }, null]` into a `(T | Null)[]` pushes the raw struct pointer: the array needs its own
+    // reference (it used to share the literal's, a use-after-free at array release under ASan).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type T = { "v": Int32, "w": Int32 }
+val arr: (T | Null)[] = [{ "v": 1, "w": 2 }, null]
+print(arr[0])
+print(arr[1])
+"#);
+    assert_eq!(output, vec![r#"{"v": 1, "w": 2}"#, "null"]);
+}

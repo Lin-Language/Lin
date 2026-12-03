@@ -1569,6 +1569,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // scope-exit release then freed → double free on array drop).
                     let materializes_fresh_box = (is_sealed_scalar_repr(&ety)
                         && !is_sealed_scalar_repr(&elem_ty)
+                        // A `T | Null` slot takes the raw struct pointer (`push_raw_nullable_record`,
+                        // no materialization), so the array needs its own +1 like any raw element.
+                        && !is_nullable_sealed_record(&elem_ty)
                         && !matches!(elem_ty, Type::Named(_)))
                         || (is_nullable_sum(&ety) && !is_nullable_sum(&elem_ty));
                     // D3b-projected element is already fresh (RC=1) — skip the retain/transfer that
@@ -2402,7 +2405,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // flat / sealed copy / out-of-range — is only known at runtime). So no container-insert
             // reference is taken on the source struct: it stays owned by its temp (released at scope
             // exit), and codegen's box fully accounts for the slot (#130).
-            let nr_into_dynamic_slot = is_nullable_sealed_record(&val_ty) && index_set_dynamic_container(&obj_ty);
+            let nr_into_dynamic_slot = (is_nullable_sealed_record(&val_ty) || crate::repr::is_named_nullable_union(&val_ty))
+                && index_set_dynamic_container(&obj_ty);
             if !is_sealed_scalar_array(&obj_ty) && !set_sealed_elem_into_tagged && !nr_into_dynamic_slot {
                 builder.transfer_into_container(val_temp, value, op_consumes_union);
             }
@@ -2452,8 +2456,7 @@ use crate::repr::index_receiver_is_map;
 pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
     fn dyn_slot(t: &Type) -> bool {
         matches!(t, Type::TypeVar(_))
-            || (matches!(t, Type::Union(_))
-                && !crate::repr::is_named_nullable_union(t))
+            || matches!(t, Type::Union(_))
     }
     match t {
         Type::Array(e) => dyn_slot(e),

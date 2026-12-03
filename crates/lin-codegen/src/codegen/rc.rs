@@ -317,7 +317,16 @@ impl<'ctx> Codegen<'ctx> {
         let cont_bb = self.context.append_basic_block(llvm_fn, "nr_relcont");
         self.builder.conditional_branch(is_null, cont_bb, rel_bb);
         self.builder.position_at_end(rel_bb);
-        self.emit_sealed_release(ptr.into(), fields);
+        if fields.is_empty() {
+            // Self-recursive `Named | Null`: the field layout is unknown here, but the struct header
+            // records its own size — `lin_sealed_release_self` deallocs with the right size.
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            let f = self.get_or_declare_fn("lin_sealed_release_self",
+                self.context.void_type().fn_type(&[ptr_ty.into()], false));
+            self.builder.call(f, &[ptr.into()], "");
+        } else {
+            self.emit_sealed_release(ptr.into(), fields);
+        }
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
     }
