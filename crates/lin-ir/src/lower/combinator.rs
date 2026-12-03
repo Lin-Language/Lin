@@ -642,13 +642,36 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
             arg
         })
         .collect();
-    let dst = builder.alloc_temp(ret_ty.clone());
-    builder.emit(Instruction::Call {
-        dst,
-        callee: CallTarget::Indirect(body),
-        args: call_args,
-        ret_ty: ret_ty.clone(),
-    });
+    // #270: a closure ALWAYS returns a boxed `TaggedVal*`. A declared `R | Null` (raw nullable `*R`
+    // repr) result must go through the same boxed->raw bridge `lower_call`'s indirect path uses
+    // (call as Json, register the +1 box, `Coerce` to the raw nullable); a `Call` typed `R | Null`
+    // would seed the result `Packed(NullableRecord)` over a boxed pointer (garbage `{}` / segfault).
+    let bridge_nr = is_nullable_sealed_record(ret_ty) || is_nullable_sum(ret_ty);
+    let dst = if bridge_nr {
+        let json_ty = Type::TypeVar(u32::MAX);
+        let call_dst = builder.alloc_temp(json_ty.clone());
+        builder.emit(Instruction::Call {
+            dst: call_dst,
+            callee: CallTarget::Indirect(body),
+            args: call_args,
+            ret_ty: json_ty.clone(),
+        });
+        // Project into a fresh +1 raw value (null -> null), then drop the closure's result box right
+        // away (a scope-exit release would land outside the combinator loop body).
+        let raw = builder.alloc_temp(ret_ty.clone());
+        builder.emit(Instruction::Coerce { dst: raw, src: call_dst, from_ty: json_ty.clone(), to_ty: ret_ty.clone() });
+        builder.emit(Instruction::Release { val: call_dst, ty: json_ty });
+        raw
+    } else {
+        let dst = builder.alloc_temp(ret_ty.clone());
+        builder.emit(Instruction::Call {
+            dst,
+            callee: CallTarget::Indirect(body),
+            args: call_args,
+            ret_ty: ret_ty.clone(),
+        });
+        dst
+    };
     // A plain scalar result (a predicate's Bool) cannot alias an arg box: free unconditionally.
     // Any other result may BE the arg box (`x => x` over a union param returns it), so the free is
     // guarded against `dst` (#214: a non-inline `map` with a union-param callback leaked one box,
@@ -3903,6 +3926,11 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         // `mapped` is the callback's freshly-owned result (+1) — MOVE it into the result array.
         push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
         release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
+        // The bridged `R | Null` result is a fresh +1 raw struct (`call_body_closure`); the push boxed
+        // it into its OWN reference, so give this one up (null-safe).
+        if is_nullable_sealed_record(&cb_ret) {
+            b.emit(Instruction::Release { val: mapped, ty: cb_ret.clone() });
+        }
         free_combinator_elem_box_full(elem, &elem_ty, b);
         free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
     });

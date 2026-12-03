@@ -379,12 +379,18 @@ pub(crate) fn try_lower_sum_field_read(
 ///
 /// Everything else (e.g. `lin_object_get` on an unsealed Object) returns a `TaggedVal*` (boxed
 /// union); those must fall through to the existing materialize → lin_map_get path.
-fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
+pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
     if crate::repr::nullable_sealed_record(&expr.ty()).is_none() {
         return false;
     }
     match expr {
         TypedExpr::LocalGet { .. } => true,
+        // A CALL result / `if` / `match` / block value whose static type is `R | Null` is the raw
+        // nullable `*R` (call results are coerced to the callee's declared return repr, branch phis
+        // carry the raw pointer), so `g()["v"]` takes the null-guarded offset path rather than the
+        // boxed general Index, which misread the raw struct pointer as a `TaggedVal` and yielded
+        // `null` (#266).
+        TypedExpr::Call { .. } | TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. } => true,
         TypedExpr::Index { object: container, key, .. } => {
             matches!(container.ty(), Type::Map { .. })
                 // `(T | Null)["field"]` over a raw nullable receiver lowers to the null-guarded

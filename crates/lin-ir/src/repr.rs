@@ -757,7 +757,9 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
         // (KIND_SEALED) is stored as an 8-byte POINTER to the inner packed struct, so `sealed_field_get`
         // loads that pointer and the result is itself a Packed struct (e.g. `line["a"]` : Pt). Seed both
         // so a chained `line["a"]["x"]` reads t10 (the inner Pt) as Packed at the second FieldGet.
-        Instruction::FieldGet { dst, result_ty, .. } => {
+        // `SealedArrayFieldGet` (`arr[i]["f"]` on a packed element) reads the SAME struct slot, so it
+        // seeds identically — notably a nullable-record field (`R | Null`) is a raw `*R` (#269).
+        Instruction::FieldGet { dst, result_ty, .. } | Instruction::SealedArrayFieldGet { dst, result_ty, .. } => {
             if let Some(s) = ScalarTy::from_type(result_ty) {
                 set(seeds, *dst, Repr::FlatScalar(s));
             } else if sum_type_eligible(result_ty) {
@@ -791,20 +793,6 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 set(seeds, *dst, Repr::Packed(Layout::PackedSealedArray {
                     elem_layout: elem_fields.clone(),
                     inline: false, // nested arrays read from struct fields are always pointer-backed (0xFD)
-                }));
-            } else if let Some(f) = sealed_fields(result_ty) {
-                set(seeds, *dst, Repr::Packed(Layout::PackedStruct { fields: f.clone() }));
-            }
-        }
-        Instruction::SealedArrayFieldGet { dst, result_ty, .. } => {
-            if let Some(s) = ScalarTy::from_type(result_ty) {
-                set(seeds, *dst, Repr::FlatScalar(s));
-            } else if let Some(elem_fields) = sealed_array_elem(result_ty) {
-                // Same as FieldGet: a packed element's nested sealed-record-ARRAY field read yields a
-                // PackedSealedArray (the dedicated packed-element field-read op).
-                set(seeds, *dst, Repr::Packed(Layout::PackedSealedArray {
-                    elem_layout: elem_fields.clone(),
-                    inline: false, // nested arrays from packed-element reads are pointer-backed (0xFD)
                 }));
             } else if let Some(f) = sealed_fields(result_ty) {
                 set(seeds, *dst, Repr::Packed(Layout::PackedStruct { fields: f.clone() }));

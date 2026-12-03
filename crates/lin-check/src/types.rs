@@ -454,6 +454,12 @@ impl Type {
             || matches!(self, Type::Map { .. })
             || matches!(self, Type::Object { fields, sealed: true, .. }
                 if !fields.is_empty() && fields.values().all(|f| f.is_sealed_array_field_packable()))
+            // ADR-095: a nullable-record field (`R | Null`, resolved or a self-recursive `Named`) is an
+            // 8-byte nullable struct pointer slot with null-safe RC in the descriptor, exactly as in a
+            // standalone sealed record. Keeping it out of the gate made `O[]` a BOXED array whose
+            // elements were COPIED out of the sealed struct (breaking reference semantics, #271) and
+            // whose field reads mis-typed the boxed slot as a raw pointer (#269).
+            || (matches!(self, Type::Union(_)) && !Type::sum_type_eligible(self) && self.is_sealed_heap_field())
     }
 
     /// Returns true for the `AnyVal` dynamic top type (`TypeVar(u32::MAX)`).

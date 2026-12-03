@@ -1,7 +1,7 @@
 use super::super::builder_ext::BuilderExt;
 use inkwell::values::BasicValueEnum;
 use inkwell::{AddressSpace, IntPredicate};
-use lin_common::tags::{TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64};
+use lin_common::tags::{TAG_ARRAY, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64};
 use lin_check::types::Type;
 use super::super::Codegen;
 
@@ -901,7 +901,7 @@ impl<'ctx> Codegen<'ctx> {
         // Stage 6b Phase 2: concrete open-object container is now a LinMap*; use map_get.
         // Inline the first-probe hit path; runtime fallback for misses/collisions.
         let tagged = self.inline_map_get_str(container, key_str, "ir_oget");
-        self.unbox_tagged_val_to_type(tagged, result_ty)
+        self.read_sealed_array_slot_repacking(container, key_str, tagged, result_ty)
     }
 
     /// Store `value` into a typed index-signature map (`lin_map_set`, ADR-055).
@@ -2236,8 +2236,68 @@ impl<'ctx> Codegen<'ctx> {
             // node (the historical path). This runtime-tag dispatch is what makes the optimization sound
             // (no asymmetric keep-packed/materialize decision). A `sum | Null` read is handled the same
             // — a null payload tags as TAG_NULL → the project/unwrap both yield a null node.
-            self.unbox_tagged_val_to_type(tagged, result_ty)
+            self.read_sealed_array_slot_repacking(container, key_str.into(), tagged, result_ty)
         } else { ptr_ty.const_null().into() }
+    }
+
+
+    /// Read a SEALED-RECORD-ARRAY field (`Pt[]`) out of a MAP-BACKED (boxed) object slot. A literal-built
+    /// object stores the still-packed `0xFD`/`0xFE` array there, but a `fromJson` / `is`-narrowed Json
+    /// value carries the TAGGED `0xFF` array of boxed maps (the decoder cannot build packed structs), and
+    /// typed code then reads it at the packed stride (#265: segfault on `c["pts"][0]["x"]`). Dispatch on
+    /// the buffer's runtime `elem_tag`: packed -> as is; tagged -> rebuild a packed array ONCE and WRITE
+    /// IT BACK into the slot (a representation-only change), so the result stays a BORROWED interior
+    /// pointer exactly like a literal-built read. `tagged` is the borrowed slot `TaggedVal*` (or null).
+    pub(crate) fn read_sealed_array_slot_repacking(
+        &mut self,
+        container: BasicValueEnum<'ctx>,
+        key_str: BasicValueEnum<'ctx>,
+        tagged: BasicValueEnum<'ctx>,
+        result_ty: &Type,
+    ) -> BasicValueEnum<'ctx> {
+        if Self::sealed_array_elem(result_ty).is_none() || !tagged.is_pointer_value() || !container.is_pointer_value() {
+            return self.unbox_tagged_val_to_type(tagged, result_ty);
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let entry_b = self.builder.get_insert_block().unwrap();
+        let chk_b = self.context.append_basic_block(llvm_fn, "sarr_slot_chk");
+        let rebuild_b = self.context.append_basic_block(llvm_fn, "sarr_slot_rebuild");
+        let merge_b = self.context.append_basic_block(llvm_fn, "sarr_slot_merge");
+        let tag = self.builder.call(self.rt.get_tag, &[tagged.into()], "sarr_slot_tag").try_as_basic_value().unwrap_basic().into_int_value();
+        // Only a TAG_ARRAY slot is an array to repack (a missing key -> TAG_NULL / null reads as null).
+        let is_arr = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_ARRAY as u64, false), "sarr_slot_isarr");
+        self.builder.conditional_branch(is_arr, chk_b, merge_b);
+        self.builder.position_at_end(chk_b);
+        let arr_raw = self.builder.call(self.rt.unbox_ptr, &[tagged.into()], "sarr_slot_unbox").try_as_basic_value().unwrap_basic().into_pointer_value();
+        let arr_i = self.builder.ptr_to_int(arr_raw, i64_ty, "sarr_slot_p2i");
+        let nn = self.builder.int_compare(IntPredicate::NE, arr_i, i64_ty.const_zero(), "sarr_slot_nn");
+        let etag_b = self.context.append_basic_block(llvm_fn, "sarr_slot_etag");
+        self.builder.conditional_branch(nn, etag_b, merge_b);
+        self.builder.position_at_end(etag_b);
+        let etag_p = unsafe { self.builder.gep(i8_ty, arr_raw, &[i64_ty.const_int(4, false)], "sarr_slot_etagp") };
+        let etag = self.builder.load(i8_ty, etag_p, "sarr_slot_etag").into_int_value();
+        let is_fe = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFE, false), "sarr_slot_fe");
+        let is_fd = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFD, false), "sarr_slot_fd");
+        let packed = self.builder.or(is_fe, is_fd, "sarr_slot_packed");
+        let packed_exit = self.builder.get_insert_block().unwrap();
+        self.builder.conditional_branch(packed, merge_b, rebuild_b);
+        self.builder.position_at_end(rebuild_b);
+        let rebuilt = self.sealed_array_rebuild_from_boxed(arr_raw.into(), result_ty);
+        let boxed = self.builder.call(self.rt.box_array, &[rebuilt.into()], "sarr_slot_box").try_as_basic_value().unwrap_basic();
+        // `lin_map_set` copies the box inline, RETAINS the packed array for the slot and releases the old
+        // tagged array; releasing the (borrowing) box then drops the rebuild's own +1.
+        self.builder.call(self.rt.map_set, &[container.into(), key_str.into(), boxed.into()], "");
+        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+        let rebuild_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_b);
+        self.builder.position_at_end(merge_b);
+        let phi = self.builder.phi(ptr_ty, "sarr_slot_phi");
+        let null_v = ptr_ty.const_null();
+        phi.add_incoming(&[(&null_v, entry_b), (&null_v, chk_b), (&arr_raw, packed_exit), (&rebuilt, rebuild_exit)]);
+        phi.as_basic_value()
     }
 
     /// Inline the FAST (hit) path of `lin_map_get` for string-keyed maps.

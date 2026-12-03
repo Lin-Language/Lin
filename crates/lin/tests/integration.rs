@@ -37935,3 +37935,162 @@ fn test_int_literal_union_key_inline_errors() {
 "#);
     assert!(err.contains("index-signature key must be a type name"), "{err}");
 }
+
+// Round-4 nullable-record boundaries (#265 #266 #267 #269 #270 #271).
+
+// #269 / #271: `O[]` (O has a nullable-record field) is a packed sealed array, so a stored element
+// ALIASES the record and a chained `arr[i]["f"]["g"]` reads the raw nullable slot.
+#[test]
+fn test_nullable_record_field_in_array_chained_read_and_alias() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+type In = { "a": Int32, "b": String }
+type O = { "v": Int32, "in": In | Null }
+type T = { "v": Int32, "l": T | Null }
+val o: O = { "v": 1, "in": { "a": 5, "b": "x" } }
+val ws: O[] = [o]
+print(ws[0]["in"]["a"])
+print(ws[0]["in"])
+print(ws)
+val t2: T = { "v": 1, "l": { "v": 2, "l": null } }
+val ts: T[] = [t2]
+print(ts[0]["l"]["v"])
+print((ts[0]["l"] ?? t2)["v"])
+val x = ts[0]["l"]
+print(x == null)
+print(x["v"])
+val o2: O = { "v": 1, "in": null }
+val os: O[] = [o2]
+o2["v"] = 5
+print(os[0]["v"])
+val t: T = { "v": 1, "l": null }
+val tl: T[] = [t]
+t["v"] = 5
+print(tl[0]["v"])
+os[0]["v"] = 9
+print(o2["v"])
+var arr: O[] = []
+arr.push(o2)
+o2["v"] = 11
+print(arr[0]["v"])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "5",
+            r#"{"a": 5, "b": "x"}"#,
+            r#"[{"v": 1, "in": {"a": 5, "b": "x"}}]"#,
+            "2",
+            "2",
+            "false",
+            "2",
+            "5",
+            "5",
+            "9",
+            "11",
+        ]
+    );
+}
+
+// #266: indexing a field directly on a `R | Null` call / if / match result.
+#[test]
+fn test_index_field_on_nullable_record_call_result() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type N = { "v": Int32, "name": String }
+type Tree = { "v": Int32, "l": Tree | Null }
+val n: N = { "v": 1, "name": "x" }
+val g = (): N | Null => n
+val h = (c: Boolean): N | Null => if c then n else null
+val mk = (f: () => N | Null): () => N | Null => f
+print(g()["v"])
+print(g()["name"])
+print(h(true)["v"])
+print(h(false)["v"])
+print(mk(g)()["v"])
+val c = true
+print((if c then g() else null)["v"])
+print((match c
+  is true => g()
+  else => null)["v"])
+val t: Tree = { "v": 1, "l": { "v": 2, "l": null } }
+val gt = (): Tree | Null => t
+print(gt()["v"])
+print(gt()["l"]["v"])
+print(gt()["l"]["l"])
+"#);
+    assert_eq!(output, vec!["1", "x", "1", "null", "1", "1", "1", "1", "2", "null"]);
+}
+
+// #267: a closure value called with a non-null `Tree | Null` argument (boxed closure ABI).
+#[test]
+fn test_closure_nullable_record_param_non_null_arg() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { map, for } from "std/iter"
+type Tree = { "v": Int32, "l": Tree | Null }
+val depth = (t: Tree | Null): Int32 =>
+  match t
+    is Tree => 1 + depth(t["l"])
+    else => 0
+val mk: Tree = { "v": 1, "l": { "v": 2, "l": null } }
+val app = (x: Tree | Null, f: (Tree | Null) => Int32): Int32 => f(x)
+print(app(mk, y => 7))
+print(app(mk, depth))
+print(app(mk, y => depth(y)))
+print(app(null, y => depth(y)))
+val gen2 = <T>(xs: T[], f: (T) => Int32): Int32 =>
+  var s = 0
+  xs.map(x => f(x)).for(k => s = s + k)
+  s
+val arr: (Tree | Null)[] = [mk, null, mk]
+print(arr.gen2(x => depth(x)))
+"#);
+    assert_eq!(output, vec!["7", "2", "2", "0", "4"]);
+}
+
+// #270: a generic `xs.map(f)` wrapper with `U = R | Null` (boxed closure return -> raw nullable).
+#[test]
+fn test_generic_map_wrapper_nullable_record_result() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { map } from "std/iter"
+type In = { "a": Int32, "b": String }
+type O = { "v": Int32, "in": In | Null }
+val i0: In = { "a": 5, "b": "x" }
+val mapT = <T, U>(xs: T[], f: (T) => U): U[] => xs.map(f)
+val u = mapT([i0], (t: In): In | Null => t)
+print(u)
+val o: O = { "v": 1, "in": i0 }
+val o2: O = { "v": 2, "in": null }
+val u2 = mapT([o, o2], t => t["in"])
+print(u2[0] == null)
+print(u2[1] == null)
+print(u2)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[{"a": 5, "b": "x"}]"#,
+            "false",
+            "true",
+            r#"[{"a": 5, "b": "x"}, null]"#,
+        ]
+    );
+}
+
+// #265: `fromJson` / `is` into a record with a nullable field AND a sealed-record-array field.
+#[test]
+fn test_from_json_nullable_field_with_record_array_field() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Pt = { "x": Float64, "y": Float64 }
+type C = { "pts": Pt[], "w": String | Null }
+val j: AnyVal = { "pts": [{ "x": 1.0, "y": 2.0 }], "w": null }
+val c = C.fromJson(j)
+match c
+  is Error => print("err")
+  is C => print(c["pts"][0]["x"])
+match j
+  is C => print(j["pts"][0]["y"])
+  else => print("no")
+"#);
+    assert_eq!(output, vec!["1.0", "2.0"]);
+}
