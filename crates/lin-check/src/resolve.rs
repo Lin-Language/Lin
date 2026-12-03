@@ -843,6 +843,8 @@ pub fn error_type() -> Type {
     let mut fields = IndexMap::new();
     fields.insert("type".to_string(), Type::Str);
     fields.insert("message".to_string(), Type::Str);
+    // `path` is present only on `fromJson` decode errors (#277); other errors omit it.
+    fields.insert("path".to_string(), Type::Union(vec![Type::Str, Type::Null]));
     // `Error` is a built-in STRUCTURAL alias, NOT a sealed named record — it is used with extra
     // fields in practice (e.g. the decode-error `"path"`). Keep it UNSEALED. See §6 Q5.
     Type::object(fields)

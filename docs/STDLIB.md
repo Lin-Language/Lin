@@ -2768,10 +2768,10 @@ val p = Person.fromJson({ "name": "Bob", "age": 30 })
 object — it stops at the first error and does not collect all of them. The `Error` shape is:
 
 ```txt
-{ "type": "error", "message": String, "path": String }
+{ "type": "error", "message": String, "path": String | Null }
 ```
 
-`path` is a JSONPath-ish location of the mismatch, e.g. `$.address.city` or `$[2]`. Detect a
+`path` (typed `String | Null` because other `Error` values omit it; always a `String` on a decode error) is a JSONPath-ish location of the mismatch, e.g. `$.address.city` or `$[2]`. Detect a
 decode failure with `is Error` or, equivalently, the discriminant `result["type"] == "error"`.
 `is Error` is special-cased to check the `"type": "error"` discriminant (not just the object
 tag), so it distinguishes a decode failure from a successfully-decoded value.
@@ -4136,7 +4136,7 @@ match text
 val lines: (Stream<UInt8[]>) -> Stream<String>
 ```
 
-Lazily views a byte stream as a stream of lines (splitting on newlines, decoding UTF-8 per line). An adapter — it reads nothing until driven.
+Lazily views a byte stream as a stream of lines (splitting on `\n`, stripping a trailing `\r` so CRLF input yields clean lines, decoding UTF-8 per line). An adapter — it reads nothing until driven.
 
 ```txt
 readStream("access.log").lines().for(line => print(line))   // `for` from std/iter

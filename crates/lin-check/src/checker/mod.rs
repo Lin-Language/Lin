@@ -142,6 +142,8 @@ pub struct Checker {
     /// (#211). Type names carry no module scope, so exhaustiveness must not equate a `Named(n)` with
     /// a same-named record for these (see `exhaustiveness::types_overlap`).
     ambiguous_type_names: std::collections::HashSet<String>,
+    /// `(path, name)` import type decls renamed to their alias by `rename_colliding_aliased_imports` (#268).
+    renamed_type_imports: std::collections::HashSet<(String, String)>,
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
@@ -247,6 +249,7 @@ impl Checker {
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
             ambiguous_type_names: std::collections::HashSet::new(),
+            renamed_type_imports: std::collections::HashSet::new(),
             stream_only_calls: Vec::new(),
             param_def_span_types: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -312,6 +315,48 @@ impl Checker {
         }
     }
 
+    /// #268: type names carry no module identity, so `import { Node as LNode } from "./lib"` next
+    /// to a local `type Node` would conflate the two wherever the imported body refers to itself as
+    /// `Named("Node")` (schema/`is` lowering and exhaustiveness resolve that name in THIS module's
+    /// env, i.e. to the local type). The import's alias is already a unique name in this module's
+    /// type namespace, so when an aliased type import collides with a local `type` declaration,
+    /// rename the original name to the alias throughout everything this import brings in (its type
+    /// decls and the types of its value bindings). Only the importer's view changes; the imported
+    /// module itself is untouched. A same-named type reachable WITHOUT a type import (e.g. only via
+    /// a function's return type) is still handled conservatively by `ambiguous_type_names`.
+    fn rename_colliding_aliased_imports(&mut self, module: &Module) {
+        let local: std::collections::HashSet<&str> = module.statements.iter().filter_map(|s| match s {
+            Stmt::TypeDecl { name, .. } => Some(name.as_str()),
+            _ => None,
+        }).collect();
+        if local.is_empty() {
+            return;
+        }
+        for stmt in &module.statements {
+            let Stmt::Import { bindings, path, .. } = stmt else { continue };
+            for b in bindings {
+                let Some(alias) = b.alias.as_ref() else { continue };
+                if alias == &b.name || !local.contains(b.name.as_str()) {
+                    continue;
+                }
+                if !self.import_type_decls.contains_key(&(path.clone(), b.name.clone())) {
+                    continue;
+                }
+                self.renamed_type_imports.insert((path.clone(), b.name.clone()));
+                for ((p, _), (_, body)) in self.import_type_decls.iter_mut() {
+                    if p == path {
+                        *body = body.rename_type_name(&b.name, alias);
+                    }
+                }
+                for ((p, _), t) in self.import_types.iter_mut() {
+                    if p == path {
+                        *t = t.rename_type_name(&b.name, alias);
+                    }
+                }
+            }
+        }
+    }
+
     /// #211: record which of this module's own `type` names collide with a type name reachable
     /// through an import (an imported binding's type, or an imported `type` decl).
     fn compute_ambiguous_type_names(&mut self, module: &Module) {
@@ -340,8 +385,10 @@ impl Checker {
         for t in self.import_types.values() {
             collect(t, &mut foreign);
         }
-        for ((_, n), (_, body)) in &self.import_type_decls {
-            foreign.insert(n.clone());
+        for ((p, n), (_, body)) in &self.import_type_decls {
+            if !self.renamed_type_imports.contains(&(p.clone(), n.clone())) {
+                foreign.insert(n.clone());
+            }
             collect(body, &mut foreign);
         }
         self.ambiguous_type_names = module.statements.iter().filter_map(|s| match s {
@@ -364,6 +411,7 @@ impl Checker {
         // Pre-scan: register any imported `type` decls into the type env, so that a name
         // brought in by `import { Foo } from "m"` resolves in type annotations below. Must
         // run before forward_declare_* (whose signatures may annotate with imported types).
+        self.rename_colliding_aliased_imports(module);
         self.register_imported_types(module);
         self.compute_ambiguous_type_names(module);
 

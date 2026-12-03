@@ -253,6 +253,13 @@ fn check_union_exhaustiveness(
                 });
             }
         }
+        // Structural `is { "k": T, .. }` arms (no literal discriminant) cover a record variant
+        // every value of which satisfies the pattern (#274).
+        if matches!(v, Type::Object { .. })
+            && arms.iter().any(|a| structural_arm_covers(&a.pattern, v))
+        {
+            return false;
+        }
         !covered.iter().any(|c| types_overlap(c, v, ambiguous_names))
     }).collect();
 
@@ -356,6 +363,34 @@ fn object_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str, variant: &Typ
     } else {
         false
     }
+}
+
+/// An `is { "k": T, "j": x, .. }` arm covers record variant `variant` when EVERY value of that
+/// variant satisfies the pattern: each pattern field is declared by the variant, carries no
+/// literal constraint, and is either a plain binding (irrefutable unless the field is nullable and
+/// the variant does not declare it) or a type test whose type equals the variant's field type.
+/// `has` arms are excluded (they stay soft, spec §12.6). Conservative: any doubt means "not covered".
+fn structural_arm_covers(p: &TypedMatchPattern, variant: &Type) -> bool {
+    let TypedMatchPattern::Is(TypedPattern::Object { fields, .. }) = p else { return false };
+    let Type::Object { fields: vf, .. } = variant else { return false };
+    if fields.iter().any(|f| {
+        f.key == "type"
+            && matches!(f.value_pattern.as_deref(),
+                Some(crate::typed_ir::TypedExpr::StringLit(s, _, _)) if s == "error")
+    }) {
+        return false;
+    }
+    fields.iter().all(|f| {
+        if f.value_pattern.is_some() {
+            return false;
+        }
+        let Some(vt) = vf.get(&f.key) else { return false };
+        match f.type_test.as_deref() {
+            Some(TypedPattern::TypeCheck(t, _)) | Some(TypedPattern::TypeCheckDeep(t, _, _)) => t == vt,
+            Some(_) => false,
+            None => !type_admits_null(vt) || (f.key_declared && type_admits_null(&f.ty)),
+        }
+    })
 }
 
 /// Check that both `true` and `false` are covered in a Boolean match.

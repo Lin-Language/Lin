@@ -4,7 +4,7 @@ std/json — type-directed JSON decoding.
 
 `fromJson` decodes a AnyVal value against a target type T, written either as `Person.fromJson(json)`
 or `fromJson(Person, json)`, and returns `T | Error`. Decoding stops at the first structural
-mismatch and returns a single Error value: { "type": "error", "message": String, "path": String },
+mismatch and returns a single Error value: { "type": "error", "message": String, "path": String | Null },
 where `path` is a JSONPath-style location such as `$.address.city`.
 
 Number handling is driven by the target: an integer target requires an in-range integral number,

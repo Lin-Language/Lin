@@ -38403,3 +38403,97 @@ print(concat([t1], [t2]))
     let t = r#"[{"v": 1, "l": null}, {"v": 2, "l": {"v": 1, "l": null}}]"#;
     assert_eq!(output, vec![p, p, p, o, o, o, t, t, t]);
 }
+
+/// #268: an aliased import of a recursive sum (`Node as LNode`) next to a same-named local
+/// recursive `type Node` must keep the two distinct: exhaustiveness accepts `is LNode`/`is Node`
+/// arms and the runtime `is LNode` test recognises the imported value.
+#[test]
+fn test_aliased_import_of_recursive_sum_colliding_with_local_type() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_alias_rec_{}", id));
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("lib.lin"), r#"export type Node = { "kind": "leaf", "v": Int32 } | { "kind": "pair", "l": Node, "r": Node }
+export val leaf = (v: Int32): Node => { "kind": "leaf", "v": v }
+export val pair = (l: Node, r: Node): Node => { "kind": "pair", "l": l, "r": r }
+export val sumNode = (n: Node): Int32 =>
+  match n
+    is { "kind": "leaf", "v": v } => v
+    is { "kind": "pair", "l": l, "r": r } => sumNode(l) + sumNode(r)
+"#).unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, r#"import { print } from "std/io"
+import { Node as LNode, leaf, pair, sumNode } from "./lib"
+type Node = { "name": String, "kids": Node[] }
+
+val d1 = (x: LNode | Node): String =>
+  match x
+    is LNode => "ln"
+    is Node => "n"
+
+val d4 = (x: LNode | Node): Int32 =>
+  match x
+    is LNode => sumNode(x)
+    else => 0
+print(d4(pair(leaf(5), leaf(6))))
+print(d1(pair(leaf(5), leaf(6))))
+print(d1({ "name": "a", "kids": [] }))
+print(d4({ "name": "a", "kids": [] }))
+"#).unwrap();
+    let bin = dir.join("main_bin");
+    let out = lin_cmd()
+        .args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    let run_out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["11", "ln", "n", "0"]);
+}
+
+/// #274: a union of anonymous record variants (no literal discriminant) is covered by structural
+/// `is { .. }` arms; a genuine gap is still an error.
+#[test]
+fn test_structural_is_arms_cover_anonymous_record_union() {
+    let output = run(r#"import { print } from "std/io"
+type U = { "n": Int32 } | { "s": String }
+val f = (w: U): String =>
+  match w
+    is { "n": Int32 } => "n"
+    is { "s": String } => "s"
+val g = (w: U): String =>
+  match w
+    is { "n": n } => "n${n}"
+    is { "s": s } => s
+print(f({ "n": 3 }))
+print(f({ "s": "x" }))
+print(g({ "n": 3 }))
+print(g({ "s": "x" }))
+"#);
+    assert_eq!(output, vec!["n", "s", "n3", "x"]);
+    let err = run_expect_err(r#"import { print } from "std/io"
+type U = { "n": Int32 } | { "s": String }
+val f = (w: U): String =>
+  match w
+    is { "n": Int32 } => "n"
+    is { "s": "lit" } => "s"
+print(f({ "n": 3 }))
+"#);
+    assert!(err.contains("non-exhaustive match: the following types are not covered: { \"s\": String }"), "{err}");
+}
+
+/// #277: the decode error's `path` is readable after `is Error` with no warning.
+#[test]
+fn test_from_json_error_path_readable() {
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type P = { "x": Int32 }
+val r = P.fromJson({ "x": "no" })
+match r
+  is Error => print(r["path"])
+  else => print("ok")
+"#);
+    assert_eq!(output, vec!["$.x"]);
+}
