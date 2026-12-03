@@ -3067,11 +3067,14 @@ impl Checker {
         let mut typed_elements: Vec<TypedExpr> = Vec::new();
         let mut typed_spreads: Vec<(usize, TypedExpr)> = Vec::new();
         let mut elem_types: Vec<Type> = Vec::new();
+        // `elem_types` index of each plain (non-spread) element, by plain-element position.
+        let mut plain_slots: Vec<usize> = Vec::new();
 
         for elem in elements {
             match elem {
                 ArrayElement::Expr(e) => {
                     let te = self.infer_expr(e)?;
+                    plain_slots.push(elem_types.len());
                     elem_types.push(te.ty());
                     typed_elements.push(te);
                 }
@@ -3108,6 +3111,28 @@ impl Checker {
             }
         }
 
+        // `[[1], []]`: an empty-literal element infers as `Never[]`, which would union with the
+        // sibling's `Int32[]` into `Int32[] | Never[]` and leave a generic consumer (`flatten`)
+        // unable to infer its type parameter. Re-check each such element against the sibling's
+        // concrete array type so the literal is the uniform `Int32[][]` (#196).
+        let plain_exprs: Vec<&Expr> = elements
+            .iter()
+            .filter_map(|e| if let ArrayElement::Expr(x) = e { Some(x) } else { None })
+            .collect();
+        let sibling = typed_elements.iter().map(|t| t.ty()).find(|t| {
+            matches!(t, Type::Array(inner) if !matches!(**inner, Type::Never) && !inner.contains_type_var())
+        });
+        if let Some(sibling) = sibling {
+            for (i, te) in typed_elements.iter_mut().enumerate() {
+                let is_empty_lit = matches!(plain_exprs.get(i), Some(Expr::Array(es, _, _)) if es.is_empty());
+                if is_empty_lit && matches!(te.ty(), Type::Array(ref inner) if matches!(**inner, Type::Never)) {
+                    if let Ok(t) = self.check_expr(plain_exprs[i], &sibling) {
+                        elem_types[plain_slots[i]] = t.ty();
+                        *te = t;
+                    }
+                }
+            }
+        }
         let ty = if elem_types.is_empty() {
             Type::Array(Box::new(Type::Never))
         } else {

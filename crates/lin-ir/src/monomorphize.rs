@@ -303,9 +303,26 @@ fn erase_nonconcrete_typevars(ty: &Type) -> Type {
 
 /// Unify a generic `pattern` type against a concrete `actual` type, accumulating
 /// `TypeVar id -> concrete` bindings. Only quantified ids (≥ base) are recorded.
+/// True when `wide` is exactly `narrow | Null` (the only widening the two binding passes agree on).
+fn is_nullable_of(wide: &Type, narrow: &Type) -> bool {
+    matches!(wide, Type::Union(ms) if ms.len() == 2
+        && ms.iter().any(|m| matches!(m, Type::Null))
+        && ms.iter().any(|m| m == narrow))
+}
+
 fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
     match (pattern, actual) {
         (Type::TypeVar(id), t) if *id >= GENERIC_TV_BASE && *id != u32::MAX => {
+            // First-wins, except a later binding that WIDENS the first (`Int32` then
+            // `Int32 | Null`) replaces it — the same rule as the checker's `collect_type_subs`.
+            match subs.get(id) {
+                Some(Type::Union(_)) | None => {}
+                Some(prev) if is_nullable_of(t, prev) => {
+                    subs.insert(*id, t.clone());
+                    return;
+                }
+                _ => return,
+            }
             subs.entry(*id).or_insert_with(|| t.clone());
         }
         (Type::Array(p), Type::Array(a)) => collect_subs(p, a, subs),
@@ -395,7 +412,10 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
                             !pts.iter().any(|other| {
                                 !std::ptr::eq(other, pt)
                                     && !matches!(other, Type::TypeVar(_))
-                                    && union_shape_score(other, at) > 0
+                                    && (union_shape_score(other, at) > 0
+                                        // An identical concrete member (`Null` in `T | Null`
+                                        // vs `X | Null`) cancels, so `T` binds `X` (#195).
+                                        || (matches!(other, Type::Null) && other == *at))
                             })
                         })
                         .cloned()
@@ -412,7 +432,11 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
                     // false and spuriously trips the "cannot infer" error for a param whose value
                     // is genuinely determined elsewhere (or legitimately erased to `$Json`).
                     if !mentions_generic_tv(&bound) {
-                        collect_subs(pt, &bound, subs);
+                        // Union-leftover bindings stay first-wins (no widening): they also arrive
+                        // from the expected-result seed, where widening would corrupt `T`.
+                        if let Type::TypeVar(id) = pt {
+                            subs.entry(*id).or_insert(bound);
+                        }
                     }
                 } else if let Some(at) = best_union_match(pt, ats) {
                     // Case 1: structural pattern member → best-matching actual member.

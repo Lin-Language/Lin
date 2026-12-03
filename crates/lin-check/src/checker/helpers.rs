@@ -120,7 +120,15 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         // unsolved, which is exactly the pre-existing behaviour for an un-unifiable pattern.
         (Type::TypeVar(id), t) => {
             if !occurs_in(*id, t, subs) {
-                subs.insert(*id, t.clone());
+                // A second binding for the same variable that WIDENS the first (`Int32` then
+                // `Int32 | Null`) keeps the wider type, so the checker agrees with the
+                // monomorphizer (`widen_binding` in lin-ir). Otherwise last-wins as before.
+                let next = match subs.get(id) {
+                    Some(prev) if union_contains(t, prev) => t.clone(),
+                    Some(prev) if union_contains(prev, t) => prev.clone(),
+                    _ => t.clone(),
+                };
+                subs.insert(*id, next);
             }
         }
         (Type::Array(pt), Type::Array(at)) => collect_type_subs(pt, at, subs),
@@ -203,6 +211,20 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
             }
         }
         (Type::Union(pts), actual) => {
+            // `T | Null` against an `X | Null` actual: the shared `Null` arm cancels, so the bare
+            // variable binds `X`, not the whole `X | Null` (#195).
+            let stripped: Option<Type> = match actual {
+                Type::Union(ats)
+                    if pts.iter().any(|p| matches!(p, Type::Null))
+                        && ats.iter().any(|a| matches!(a, Type::Null)) =>
+                {
+                    let rest: Vec<Type> =
+                        ats.iter().filter(|a| !matches!(a, Type::Null)).cloned().collect();
+                    if rest.is_empty() { None } else { Some(Type::flatten_union(rest)) }
+                }
+                _ => None,
+            };
+            let actual = stripped.as_ref().unwrap_or(actual);
             for pt in pts {
                 match (pt, actual) {
                     // A structured (non-bare-variable) pattern arm against a union actual
@@ -228,6 +250,13 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         }
         _ => {}
     }
+}
+
+/// True when `wide` is exactly `narrow | Null` (the only widening both binding passes agree on).
+pub(crate) fn union_contains(wide: &Type, narrow: &Type) -> bool {
+    matches!(wide, Type::Union(ms) if ms.len() == 2
+        && ms.iter().any(|m| matches!(m, Type::Null))
+        && ms.iter().any(|m| m == narrow))
 }
 
 /// True for a QUANTIFIED generic type parameter (`TypeVar` in the ≥9001 range, excluding the
