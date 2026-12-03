@@ -1231,7 +1231,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(cell_ty) = builder.cell_slots.get(slot).cloned() {
                 if let Some(&cell) = builder.slots.get(slot) {
                     let v = coerce_to_slot_type(val_temp, &value.ty(), &cell_ty, builder);
-                    let nr_registered = register_nr_projection(val_temp, v, &value.ty(), &cell_ty, builder);
+                    let nr_registered = register_nr_projection(val_temp, v, &value.ty(), &cell_ty, builder)
+                        || register_sealed_array_projection(val_temp, v, &value.ty(), &cell_ty, builder);
                     // When the slot is a union and the value was concrete, `coerce_to_slot_type`
                     // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
                     // raw value keeps its own +1, released at scope exit). We clone `v` once for the
@@ -1278,7 +1279,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // to the global's declared representation first.
             if let Some(gty) = ctx.global_val_slots.get(slot).cloned() {
                 let v = coerce_to_slot_type(val_temp, &value.ty(), &gty, builder);
-                let nr_registered = register_nr_projection(val_temp, v, &value.ty(), &gty, builder);
+                let nr_registered = register_nr_projection(val_temp, v, &value.ty(), &gty, builder)
+                    || register_sealed_array_projection(val_temp, v, &value.ty(), &gty, builder);
                 // When the slot is a union and the value was concrete, `coerce_to_slot_type`
                 // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
                 // raw value keeps its own +1, released at scope exit). Below we clone `v` once for
@@ -1903,6 +1905,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         && !is_nullable_sealed_record(&elem_ty)
                         && !matches!(elem_ty, Type::Named(_)))
                         || (is_nullable_sum(&ety) && !is_nullable_sum(&elem_ty))
+                        // A raw nullable record (`Row | Null`) boxed into a union/Json element slot is a
+                        // FRESH +1 `TAG_RECORD` box over a RETAINED struct (`box_nullable_record`): the
+                        // array takes that reference by move, so no extra container-insert retain
+                        // (#273: `pairwise`'s `[prev, item]` leaked one struct per pair).
+                        || is_fresh_nr_box(&ety, &elem_ty)
                         || (crate::repr::sum_type_eligible(&ety)
                             && !crate::repr::sum_type_eligible(&elem_ty)
                             && !is_nullable_sum(&elem_ty)
@@ -2879,7 +2886,10 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
     match t {
         Type::Array(e) => dyn_slot(e),
         Type::FixedArray(_) => true,
-        Type::Map { value: e, .. } => dyn_slot(e),
+        // A map slot is ALWAYS a boxed `TaggedVal`, so a raw nullable record stored into a `{ K: Row }`
+        // map (`result[k] = a[k]`, `a[k]: Row | Null`) is boxed too (#273: `merge` stored the raw struct
+        // pointer as a box -> garbage values + a leaked struct per entry).
+        Type::Map { value: e, .. } => dyn_slot(e) || is_sealed_scalar_repr(e),
         Type::Object { sealed: false, .. } | Type::TypeVar(_) => true,
         Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(index_set_dynamic_container),
         _ => false,

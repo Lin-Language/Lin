@@ -38043,3 +38043,144 @@ print(ua == 0.0)
         "false", "false", "false", "false",
     ]);
 }
+
+// ── Leak cluster round 4 (#262, #272, #273): capped loops under `LIN_VERIFY_RC=strict` ───────────
+
+#[test]
+fn test_indirect_closure_sealed_arg_does_not_leak() {
+    // #262: an indirect call of a closure PARAMETER with a sealed-record arg materialises the arg to
+    // a boxed map for the boxed closure ABI; that temporary was never released (~370 B per call).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { length } from "std/array"
+type Row = { "name": String, "pay": Int32 }
+val rows: Row[] = [{ "name": "a", "pay": 10 }, { "name": "b", "pay": 20 }]
+val app = (arr: Row[], kf: (Row) => String): Int32 =>
+  kf(arr[0]).length()
+val f = (): Int32 =>
+  rows.app(r => r["name"])
+var t = 0
+range(0, 1000000).for(i => t = t + f())
+print(t)
+"#);
+    assert_eq!(output, vec!["1000000"]);
+}
+
+#[test]
+fn test_callback_combinators_over_sealed_records_do_not_leak() {
+    // #262: countBy/groupBy/scan/takeWhile/dropWhile/zipWith/findMap over sealed-record elements
+    // leaked per element (the generic lambda param re-projected the boxed element into a fresh
+    // sealed struct that nothing released, and the inline element box kept its retained struct).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { range, for, takeWhile, dropWhile, zipWith, findMap } from "std/iter"
+import { scan, length, groupBy, countBy } from "std/array"
+import { keys } from "std/object"
+type Row = { "name": String, "pay": Int32 }
+val rows: Row[] = [{ "name": "a", "pay": 10 }, { "name": "b", "pay": 20 }, { "name": "c", "pay": 5 }]
+val f = (): Int32 =>
+  val a = rows.countBy(r => r["name"]).keys().length()
+  val b = rows.groupBy(r => r["name"]).keys().length()
+  val c = rows.scan(0, (acc, r) => acc + r["pay"]).length()
+  val d = rows.takeWhile(r => r["pay"] > 7).length()
+  val e = rows.dropWhile(r => r["pay"] > 7).length()
+  val g = rows.zipWith(rows, (x, y) => x["pay"] + y["pay"]).length()
+  val h = match rows.findMap(r => if r["pay"] > 7 then r["name"] else null)
+    is String => 1
+    else => 0
+  a + b + c + d + e + g + h
+var t = 0
+range(0, 300000).for(i => t = t + f())
+print(t)
+"#);
+    assert_eq!(output, vec!["5100000"]);
+}
+
+#[test]
+fn test_iter_object_helpers_over_sealed_records_do_not_leak() {
+    // #273: drop/pairwise/sliding/entries/merge/omit/minBy/maxBy/find leaked per call over sealed
+    // records (a nullable-record array element, an un-registered sealed-array projection, a raw
+    // nullable record stored into a map slot, an unowned union `reduce` result, ...).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { range, for, drop, pairwise, sliding, find } from "std/iter"
+import { length, minBy, maxBy } from "std/array"
+import { entries, merge, omit, keys } from "std/object"
+type Row = { "name": String, "pay": Int32 }
+val rows: Row[] = [{ "name": "a", "pay": 10 }, { "name": "b", "pay": 20 }, { "name": "c", "pay": 5 }]
+val m: { String: Row } = { "a": { "name": "a", "pay": 10 }, "b": { "name": "b", "pay": 20 } }
+val f = (): Int32 =>
+  val a = rows.drop(1).length() + rows.pairwise().length() + rows.sliding(2).length()
+  val b = m.entries().length() + m.merge(m).keys().length() + m.omit(["a"]).keys().length()
+  val c = match rows.minBy(r => r["pay"])
+    is Row => 1
+    else => 0
+  val d = match rows.maxBy(r => r["pay"])
+    is Row => 1
+    else => 0
+  val e = match rows.find(r => r["pay"] > 15)
+    is Row => 1
+    else => 0
+  a + b + c + d + e
+var t = 0
+range(0, 300000).for(i => t = t + f())
+print(t)
+"#);
+    assert_eq!(output, vec!["4200000"]);
+}
+
+#[test]
+fn test_merge_of_sealed_record_maps_keeps_values() {
+    // #273: `merge` stored the raw sealed struct pointer into the result map as if it were a boxed
+    // value (garbage numbers instead of the records).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { merge } from "std/object"
+type Row = { "name": String, "pay": Int32 }
+val m: { String: Row } = { "a": { "name": "a", "pay": 10 }, "b": { "name": "b", "pay": 20 } }
+val n: { String: Row } = { "b": { "name": "bb", "pay": 21 }, "c": { "name": "c", "pay": 30 } }
+print(m.merge(n))
+"#);
+    assert_eq!(output, vec![r#"{"a": {"name": "a", "pay": 10}, "b": {"name": "bb", "pay": 21}, "c": {"name": "c", "pay": 30}}"#]);
+}
+
+#[test]
+fn test_read_stream_pipelines_do_not_leak_stream_node() {
+    // #272: `readStream(..)` pipelines leaked the stream node (box shell + StreamBox, ~80 B on success)
+    // and, for a failed open, the in-band Error box (~430 B+): the lowering unregistered every stream
+    // call arg ("moved into the callee") although every runtime stream op only borrows it. Also covers
+    // the generic `collect`'s `match r is Error => r else => out` result (an unowned match-merge box
+    // plus an unbalanced cross-block RC-elision) on both the Ok and Error paths.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { readStream, collect, readText, lines, drain } from "std/stream"
+import { length } from "std/array"
+val f1 = (): Int32 =>
+  val r = readStream("does-not-exist.txt").collect()
+  match r
+    is Error => 1
+    else => 0
+val f2 = (): Int32 =>
+  val r = readStream("Cargo.toml").readText()
+  match r
+    is Error => 1
+    else => 0
+val f3 = (): Int32 =>
+  val s = readStream("Cargo.toml")
+  val r = s.drain()
+  match r
+    is Error => 1
+    else => 0
+val f4 = (): Int32 =>
+  val r = readStream("does-not-exist.txt").lines().map(l => l.length()).collect()
+  match r
+    is Error => 1
+    else => 0
+val f5 = (): Int32 =>
+  val r = readStream("Cargo.toml").lines().map(l => l.length()).collect()
+  match r
+    is Error => 1
+    else => 0
+var t = 0
+range(0, 400000).for(i => t = t + f1() + f2() + f3() + f4() + f5())
+print(t)
+"#);
+    assert_eq!(output, vec!["800000"]);
+}

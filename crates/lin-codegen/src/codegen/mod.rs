@@ -2221,11 +2221,13 @@ impl<'ctx> Codegen<'ctx> {
                                                 // the all-ptr adapter wrapper unboxes them correctly.
                                                 let mut fn_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
                                                 let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
+                                                let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
                                                 let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
                                                 for (av, a_temp) in arg_vals.iter().zip(args.iter()) {
                                                     let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
                                                     let boxed = self.box_arg_for_closure_abi(*av, &arg_ty);
                                                     if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
+                                                    else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
                                                     fn_param_types.push(ptr_ty.into());
                                                     call_args.push(boxed.into());
                                                 }
@@ -2238,10 +2240,12 @@ impl<'ctx> Codegen<'ctx> {
                                                 let call = self.builder.indirect_call(fn_ty, entry_fn, &call_args, "ir_desc_call");
                                                 let result = if returns_void {
                                                     self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
+                                                    self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
                                                     ptr_ty.const_null().into()
                                                 } else {
                                                     let boxed = call.try_as_basic_value().unwrap_basic();
                                                     self.free_arg_shells_if_distinct(&scalar_arg_shells, boxed);
+                                                    self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, boxed);
                                                     if Self::is_union_type(ret_ty) { boxed }
                                                     else {
                                                         let r = self.unbox_tagged_val_to_type(boxed, ret_ty);
@@ -2273,11 +2277,13 @@ impl<'ctx> Codegen<'ctx> {
                                             // union/Json args pass through (no double-box).
                                             let mut fn_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
                                             let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
+                                            let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
                                             let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
                                             for (av, a_temp) in arg_vals.iter().zip(args.iter()) {
                                                 let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
                                                 let boxed = self.box_arg_for_closure_abi(*av, &arg_ty);
                                                 if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
+                                            else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
                                                 fn_param_types.push(ptr_ty.into());
                                                 call_args.push(boxed.into());
                                             }
@@ -2292,10 +2298,12 @@ impl<'ctx> Codegen<'ctx> {
                                             let call = self.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind");
                                             if returns_void {
                                                 self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
+                                                self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
                                                 ptr_ty.const_null().into()
                                             } else {
                                                 let boxed = call.try_as_basic_value().unwrap_basic();
                                                 self.free_arg_shells_if_distinct(&scalar_arg_shells, boxed);
+                                                self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, boxed);
                                                 if Self::is_union_type(ret_ty) { boxed }
                                                 else {
                                                     let r = self.unbox_tagged_val_to_type(boxed, ret_ty);

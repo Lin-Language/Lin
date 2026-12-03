@@ -200,7 +200,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // deep-CLONES values for cross-thread transfer — it never frees the caller's arg), and
         // returns a FRESH +1 result (a `LinPromise`/`LinArray`/handle, boxed by codegen). So the
         // family is overwhelmingly Borrow-in / Own-out. The two exceptions are documented inline:
-        // `Worker` (RETAINS its handler closures → Own) and `StreamPromise` (MOVES its stream → Own).
+        // `Worker` (RETAINS its handler closures → Own).
         // =====================================================================================
 
         // async(thunk) → lin_async_spawn(thunk): reads the thunk's fn/env/cap fields and deep-COPIES
@@ -290,7 +290,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // ref). Terminals `unwrap_stream` + `close_box` but do NOT release the caller's outer box.
         // => Streams, closures, and cloned value-args are all BORROW; adapters/terminals return a
         // FRESH +1 (a new Stream box, or a boxed result/error union) = Own. EXCEPTIONS: `StreamReduce`'s
-        // INIT accumulator is CONSUMED (Own), and `StreamPromise` MOVES its stream (Own). Both inline.
+        // INIT accumulator is CONSUMED (Own).
         // =====================================================================================
 
         // open/read/close (StreamOpen=lin_fs_open(path), StreamRead=lin_stream_read(s),
@@ -367,11 +367,10 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // reduce) would be released by BOTH the runtime and the caller's scope. CONFIDENT on the
         // convention; the double-free risk is a SEPARATE codegen question, not a table error.
         StreamReduce => IntrinsicConv::new(vec![Borrow, Own, Borrow], Own),
-        // .promise() (StreamPromise=lin_stream_promise(s)): EXCEPTION — MOVES the stream onto a worker
-        // thread; the lowerer `unregister_owned`s the stream arg (lower.rs:4807) and the worker drives
-        // + releases it via `lin_stream_drive_owned` (stream.rs:2222 lin_tagged_release(s)). So the
-        // stream is CONSUMED (Own); ret = fresh Promise (boxed → Own). CONFIDENT (async_rt.rs:279).
-        StreamPromise => IntrinsicConv::new(vec![Own], Own),
+        // .promise() (StreamPromise=lin_stream_promise(s)): the worker takes its OWN clone of the stream
+        // box (`lin_tagged_clone`: a fresh shell + a StreamBox reference), so the caller keeps and
+        // releases its reference like every other stream op → Borrow (#272); ret = fresh Promise (Own).
+        StreamPromise => IntrinsicConv::new(vec![Borrow], Own),
 
         // fromJson(value) → lin_from_json(value, desc): the runtime BORROWS the input (decode.rs:289
         // "the input is borrowed (never consumed)") and returns either the same pointer cloned (+1) on
@@ -1466,8 +1465,8 @@ mod tests {
             intrinsic_conventions(&Intrinsic::Worker).unwrap().params,
             vec![Convention::Own, Convention::Own]
         );
-        // EXCEPTION 2 — StreamPromise MOVES (consumes) its stream → Own.
-        assert_eq!(intrinsic_conventions(&Intrinsic::StreamPromise).unwrap().params, vec![Convention::Own]);
+        // StreamPromise clones the stream box for its worker (the caller keeps its own ref) → Borrow.
+        assert_eq!(intrinsic_conventions(&Intrinsic::StreamPromise).unwrap().params, vec![Convention::Borrow]);
         // EXCEPTION 3 — StreamReduce CONSUMES its init accumulator (arg 1 = Own), borrows s + f.
         assert_eq!(
             intrinsic_conventions(&Intrinsic::StreamReduce).unwrap().params,

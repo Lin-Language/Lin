@@ -1263,7 +1263,8 @@ impl<'ctx> Codegen<'ctx> {
                 Type::Array(e) => dyn_slot(e),
                 // Tuples are always tagged, whatever their element types.
                 Type::FixedArray(_) => true,
-                Type::Map { value: e, .. } => dyn_slot(e),
+                // Mirrors `index_set_dynamic_container` (lin-ir): a map slot is always a boxed `TaggedVal`.
+                Type::Map { value: e, .. } => dyn_slot(e) || Type::sealed_fields(e).is_some(),
                 Type::Object { sealed: false, .. } | Type::TypeVar(_) => true,
                 Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(dyn_container),
                 _ => false,

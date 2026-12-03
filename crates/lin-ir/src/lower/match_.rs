@@ -890,6 +890,11 @@ pub(crate) fn lower_match(
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
     let mut sum_mat_arms = 0usize;
     let mut other_arms = 0usize;
+    // True while EVERY arm that reached the merge was a CONCRETE (non-union) heap/scalar value boxed
+    // into the union result by `coerce_to_slot_type`: such an arm box wraps the arm's own +1 (the
+    // read-retained inner is kept with it), so the merged box is solely owned here (#272: the generic
+    // stream `collect`'s `match r is Error => r else => out` leaked a box + its inner per call).
+    let mut all_arms_fresh_concrete_box = true;
     // Plain SSA `var` slots reassigned inside arms are reconciled at the merge with join phis
     // (same scheme as `lower_if`); otherwise a read after the match sees an arm-local temp.
     let pre_slots = builder.plain_var_slot_snapshot(ctx);
@@ -1045,6 +1050,17 @@ pub(crate) fn lower_match(
             } else if !matches!(arm_ty, Type::Null) {
                 other_arms += 1;
             }
+            let concrete_boxed_arm = !branch_owned
+                && (arm_val != arm_raw || matches!(arm_ty, Type::Null))
+                && !is_union_ty(&arm_ty)
+                && !is_sealed_scalar_repr(&arm_ty)
+                && !crate::repr::sum_type_eligible(&arm_ty)
+                && matches!(arm_ty,
+                    Type::Null | Type::Str | Type::Array(_) | Type::Map { .. }
+                    | Type::Object { sealed: false, .. });
+            if !concrete_boxed_arm {
+                all_arms_fresh_concrete_box = false;
+            }
             // Slots this arm rebound survive the arm scope pop (their +1 transfers up to the
             // phi that becomes the slot's owner at the merge).
             let arm_reassigned = builder.collect_reassigned_slots(&pre_slots, ctx);
@@ -1092,6 +1108,13 @@ pub(crate) fn lower_match(
     // a borrowed arm value (carrying no +1), so registering+releasing it would double-free.
     // ADR-099: every `S | Null` arm value carries its own +1 (or is null), so the merge owns it.
     if is_rc_type(result_type) || branch_owned {
+        builder.register_owned(result_dst, result_type.clone());
+    } else if is_union_ty(result_type)
+        && !crate::repr::sum_type_eligible(result_type)
+        && other_arms > 0
+        && sum_mat_arms == 0
+        && all_arms_fresh_concrete_box
+    {
         builder.register_owned(result_dst, result_type.clone());
     } else if sum_mat_arms > 0 && other_arms == 0 && is_union_ty(result_type) {
         // Every non-Null arm produced a FRESH materialized box (sum -> non-sum union, #159) and Null
