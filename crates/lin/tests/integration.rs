@@ -37426,6 +37426,43 @@ print(ev({ "k": "neg", "e": null }))
     assert_eq!(out, vec!["2", "2", "-4", "0"]);
 }
 
+/// #235 follow-ups: `_` on a nullable declared field covers like a variable (the `else` is never
+/// reached for an absent key); a string-map `is { "a": a }` still requires the key; reading a
+/// field (numeric and heap) declared by every variant of a recursive / untagged union is concrete.
+#[test]
+fn test_nullable_wildcard_pattern_map_pattern_and_union_field_reads() {
+    let out = run(r#"import { print } from "std/io"
+type U = { "k": "a" } | { "k": "b", "x": Int32 | Null }
+val h = (u: U): Int32 =>
+  match u
+    is { "k": "a" } => 1
+    is { "k": "b", "x": _ } => 2
+    else => 3
+val absent: U = { "k": "b" }
+print(h(absent))
+print(h({ "k": "b", "x": null }))
+val g = (q: { String: Int32 | Null }): Int32 =>
+  match q
+    is { "a": a } => 1
+    else => 2
+val z: { String: Int32 | Null } = { "b": 1 }
+print(g(z))
+type S = { "k": "leaf", "n": Int32, "s": String } | { "k": "br", "n": Int32, "s": String, "l": S | Null }
+val f = (x: S): Int32 => x["n"] + 1
+val fs = (x: S): String => x["s"]
+val s: S = { "k": "br", "n": 5, "s": "q", "l": null }
+print(f(s))
+print(fs(s))
+type T = { "k": "a", "s": String, "l": Int32[] } | { "k": "b", "s": String, "l": Int32[], "z": Int32 }
+val ht = (x: T): String => x["s"]
+val hl = (x: T): Int32[] => x["l"]
+val t: T = { "k": "b", "s": "hey", "l": [7], "z": 1 }
+print(ht(t))
+print(hl(t))
+"#);
+    assert_eq!(out, vec!["2", "2", "2", "6", "q", "hey", "[7]"]);
+}
+
 /// #252: an error literal is accepted against `T | Error` where `T` is a union of tagged records.
 #[test]
 fn test_error_literal_against_tagged_union_or_error() {

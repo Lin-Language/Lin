@@ -1255,7 +1255,15 @@ impl Checker {
                 && matches!(expected_ret, Type::Union(vs) if vs.iter().any(|v| matches!(v, Type::Object { .. })))
                 && !expected_ret.contains_type_var() =>
             {
-                self.check_expr(body, expected_ret)?
+                // Speculative: on failure discard the attempt and infer the body bottom-up.
+                let snap = self.checker_state_snapshot();
+                match self.check_expr(body, expected_ret) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.restore_checker_state(snap);
+                        self.infer_expr(body)?
+                    }
+                }
             }
             None if acc_ret_hint.is_some() => {
                 let hint = acc_ret_hint.as_ref().unwrap();

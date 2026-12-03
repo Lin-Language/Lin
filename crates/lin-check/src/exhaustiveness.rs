@@ -345,7 +345,7 @@ fn object_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str, variant: &Typ
                         // `is` form: a variable sub-pattern on a nullable field is irrefutable —
                         // the lowering does not require the key present then (#235). `has`
                         // keeps the presence test, so it still needs a non-nullable field.
-                        Some(t) if !type_admits_null(t) || (is_form && type_admits_null(&f.ty)) => {}
+                        Some(t) if !type_admits_null(t) || (is_form && f.key_declared && type_admits_null(&f.ty)) => {}
                         _ => return false,
                     },
                     _ => return false,

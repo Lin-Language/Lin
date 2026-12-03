@@ -296,8 +296,10 @@ impl Checker {
         // A member that fails to accept the literal is skipped; if none does, fall through.
         if let (Expr::Array(..), Type::Union(variants)) = (expr, expected) {
             for member in variants.iter().filter(|v| matches!(v, Type::Array(_))) {
-                if let Ok(t) = self.check_expr(expr, member) {
-                    return Ok(t);
+                let snap = self.checker_state_snapshot();
+                match self.check_expr(expr, member) {
+                    Ok(t) => return Ok(t),
+                    Err(_) => self.restore_checker_state(snap),
                 }
             }
         }

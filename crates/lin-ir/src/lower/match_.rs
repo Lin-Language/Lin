@@ -1389,7 +1389,7 @@ pub(crate) fn lower_object_pattern_test(
         // exhaustiveness pass, which counts such an arm as covering its variant (#235).
         if let TypedPattern::Object { fields, .. } = tp {
             for f in fields {
-                if f.value_pattern.is_none() && f.type_test.is_none() && f.binding_slot.is_some()
+                if f.value_pattern.is_none() && f.type_test.is_none() && f.key_declared
                     && ty_admits_null(&f.ty)
                 {
                     required_fields.retain(|k| *k != f.key);
