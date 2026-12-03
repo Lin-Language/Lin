@@ -1491,7 +1491,12 @@ impl<'ctx> Codegen<'ctx> {
                                 // with `lin_tagged_eq`, and release the fresh boxes.
                                 let l_ns = lrepr.nullable_sumnode_sum_ty().cloned();
                                 let r_ns = rrepr.nullable_sumnode_sum_ty().cloned();
-                                if (l_ns.is_some() && lv.is_pointer_value()) || (r_ns.is_some() && rv.is_pointer_value()) {
+                                // A plain SumNode operand takes the same path (its materialized box is a
+                                // fresh +1 released after the compare — the generic union arm below
+                                // leaked it, one tree per `==`).
+                                let l_sn = lrepr.sumnode_sum_ty().is_some() && lv.is_pointer_value();
+                                let r_sn = rrepr.sumnode_sum_ty().is_some() && rv.is_pointer_value();
+                                if (l_ns.is_some() && lv.is_pointer_value()) || (r_ns.is_some() && rv.is_pointer_value()) || l_sn || r_sn {
                                     let lhs_null_ty = matches!(func.temp_types.get(lhs), Some(Type::Null));
                                     let rhs_null_ty = matches!(&rty, Type::Null);
                                     let null_side = if l_ns.is_some() && rhs_null_ty { Some(lv) }
@@ -1521,6 +1526,11 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                         if Self::is_union_type(ty) {
                                             return (v, false, false);
+                                        }
+                                        // A sealed record side (`e == n`, `n: Num`) is MATERIALIZED to a
+                                        // fresh map box: release it fully, not just the shell.
+                                        if Self::box_value_yields_fresh_owned(ty) {
+                                            return (this.box_value(v, ty), true, false);
                                         }
                                         (this.box_value(v, ty), false, true)
                                     };

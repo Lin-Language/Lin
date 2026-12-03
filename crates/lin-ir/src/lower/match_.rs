@@ -848,7 +848,19 @@ pub(crate) fn lower_match(
     // ADR-099: when the result is `S | Null`, or a boxed union that some arm reaches from a
     // `*SumNode` / `S | Null` (a fresh materialized box), every arm goes through
     // `coerce_if_branch` (as `lower_if` does) so each yields an independent +1 the merge owns.
+    // A plain sum result (`S`) likewise: an arm that builds a fresh node and an arm that
+    // forwards a borrowed one (`is Add => { …swapped… }` / `else => e`) merged unowned and the
+    // return then retained the merge, leaking every freshly built node.
+    // Only when every arm is a same-layout sum value or a literal built straight into the sum:
+    // an arm of a DIFFERENT union type (a generic `err(...)` returning a wider union) keeps the
+    // projecting `coerce_to_slot_type` path.
+    let sum_arms_direct = crate::repr::sum_type_eligible(result_type)
+        && arms.iter().all(|a| {
+            Type::same_sum_tags(&a.body.ty(), result_type)
+                || matches!(&a.body, TypedExpr::MakeObject { spreads, .. } if spreads.is_empty())
+        });
     let branch_owned = is_nullable_sum(result_type)
+        || sum_arms_direct
         || (is_union_ty(result_type)
             && !crate::repr::sum_type_eligible(result_type)
             && arms.iter().any(|a| {

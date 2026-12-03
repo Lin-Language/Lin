@@ -459,6 +459,14 @@ unsafe fn num_as_i128(tag: u8, payload: u64) -> i128 {
     }
 }
 
+/// Runtime tag of an integer target of `width` bytes.
+fn int_elem_tag(width: u8, signed: bool) -> u8 {
+    match (width, signed) {
+        (1, true) => TAG_INT8, (2, true) => TAG_INT16, (4, true) => TAG_INT32, (_, true) => TAG_INT64,
+        (1, false) => TAG_UINT8, (2, false) => TAG_UINT16, (4, false) => TAG_UINT32, (_, false) => TAG_UINT64,
+    }
+}
+
 /// Follow a `KIND_CONV` wrapper to the node it wraps.
 #[inline]
 unsafe fn unwrap_node(desc: &Desc, node: usize) -> usize {
@@ -663,6 +671,20 @@ unsafe fn decode_array(
             return Err(format!("expected an array of length {} at {}, got length {}", count, path, len));
         }
     }
+    // Already the target's flat representation (e.g. an `Int64[]` literal into `Int64[]`): any
+    // element is a number of that kind, so validate in one pass and keep the original (zero-copy).
+    if !fixed && !in_map && !arr.is_null() {
+        let elem = unwrap_node(desc, desc.u32_at(n + 1) as usize);
+        let target = match desc.u8_at(elem) {
+            KIND_FLOAT => Some(if desc.u8_at(elem + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
+            KIND_INT => Some(int_elem_tag(desc.u8_at(elem + 1), desc.u8_at(elem + 2) != 0)),
+            _ => None,
+        };
+        if target == Some((*arr).elem_tag) {
+            validate(value, desc, n, path, Cx { is_mode: false, in_map })?;
+            return Ok(None);
+        }
+    }
     let mut out: *mut LinArray = std::ptr::null_mut();
     for i in 0..len {
         let off = if fixed {
@@ -701,6 +723,26 @@ unsafe fn decode_array(
             }
         }
         crate::tagged::lin_tagged_release(elem as *mut u8);
+    }
+    // A decoded array of numeric scalars (`Float64[]`, `Int32[]`, ...) is read by typed code at the
+    // element type's FLAT stride, so hand back the flat representation (#174): a tagged array of
+    // converted elements would be read as packed scalars (garbage). Not under a string-keyed map,
+    // whose values keep the tagged form.
+    if !fixed && !in_map {
+        let elem = unwrap_node(desc, desc.u32_at(n + 1) as usize);
+        let tag = match desc.u8_at(elem) {
+            KIND_FLOAT => Some(if desc.u8_at(elem + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
+            KIND_INT => Some(int_elem_tag(desc.u8_at(elem + 1), desc.u8_at(elem + 2) != 0)),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            let src = if out.is_null() { arr as *mut LinArray } else { out };
+            if !src.is_null() && (*src).elem_tag != tag {
+                let flat = crate::array::lin_array_as_flat(src, tag);
+                if !out.is_null() { crate::array::lin_array_release(out); }
+                return Ok(Some(alloc_tagged(TAG_ARRAY, flat as u64)));
+            }
+        }
     }
     if out.is_null() { Ok(None) } else { Ok(Some(alloc_tagged(TAG_ARRAY, out as u64))) }
 }

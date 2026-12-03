@@ -36,6 +36,13 @@ pub struct TypedModule {
     /// statement values themselves ignores it.
     #[serde(default)]
     pub spec_origins: HashMap<usize, String>,
+    /// The sum-type aliases THIS module's own top-level `type` decls registered (name, expanded
+    /// union). A cache hit re-registers them (`Type::restore_sum_aliases`) so the sum gate — which
+    /// consults the registry to admit nullable sum children (ADR-100) — decides exactly as a fresh
+    /// check did. Aliases registered by other modules are restored from THEIR entries, never
+    /// copied here (a warm build must not see aliases a cold one would not). Side-channel metadata.
+    #[serde(default)]
+    pub sum_aliases: Vec<(String, Type)>,
 }
 
 /// One `replace <name> = <expr>` override (ADR-046). See `TypedModule::replacements`.

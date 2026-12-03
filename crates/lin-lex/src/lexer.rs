@@ -142,7 +142,7 @@ impl Lexer {
             return self.lex_number();
         }
 
-        if ch == '-' && self.is_negative_literal() {
+        if ch == '-' && self.is_negative_literal() && !self.is_wide_negative_decimal() {
             return self.lex_number();
         }
 
@@ -263,6 +263,35 @@ impl Lexer {
 
     fn span(&self, start: usize, end: usize) -> Span {
         Span::new(self.file_id, start as u32, end as u32)
+    }
+
+    /// A `-` followed by a plain decimal integer whose magnitude is above `2^31` but fits `i64`
+    /// (`-5000000000`) is NOT folded into one negative literal: the checker types the literal as the
+    /// unary-negation form `0 - 5000000000` (an `Int64`). Folded, its negative bit pattern would be
+    /// indistinguishable from a decimal above `i64::MAX` (which defaults to `UInt64`). `-2147483648`
+    /// and below, radix/float literals, and `i64::MIN`'s magnitude keep the folded form.
+    fn is_wide_negative_decimal(&self) -> bool {
+        let mut i = self.pos + 1;
+        if i + 1 < self.source.len() && self.source[i] == '0'
+            && matches!(self.source[i + 1], 'x' | 'X' | 'b' | 'B' | 'o' | 'O')
+        {
+            return false;
+        }
+        let mut mag: u128 = 0;
+        while i < self.source.len() && (self.source[i].is_ascii_digit() || self.source[i] == '_') {
+            if let Some(d) = self.source[i].to_digit(10) {
+                mag = mag.saturating_mul(10).saturating_add(d as u128);
+            }
+            i += 1;
+        }
+        // A fractional part or exponent makes it a float literal.
+        if i < self.source.len() {
+            let c = self.source[i];
+            if (c == '.' && i + 1 < self.source.len() && self.source[i + 1].is_ascii_digit()) || c == 'e' || c == 'E' {
+                return false;
+            }
+        }
+        mag > (1u128 << 31) && mag <= i64::MAX as u128
     }
 
     fn is_negative_literal(&self) -> bool {
