@@ -714,13 +714,11 @@ pub(crate) fn lower_call(
     for (b, bty) in &full_release_boxes {
         builder.emit(Instruction::Release { val: *b, ty: bty.clone() });
     }
-    // Concrete rc results are owned (+1) here; a UNION result from an INDIRECT closure call is
-    // NOT registered, because the closure return ABI does NOT guarantee +1 for a boxed-union
-    // return: a closure whose body yields a borrowed param/local box (e.g. minBy's
-    // `(acc, x) => if x[0] < acc[0] then x else acc`) hands back a +0 box. Registering it would
-    // make scope-exit release a box the callee never owned us → double-free. (Concrete rc returns
-    // ARE +1: a concrete param read retains in place before the closure keeps it on return.)
-    if is_rc_type(result_type) {
+    // Every closure result is an owned (+1) reference. A closure body that yields a BORROWED
+    // union box (a param/local/interior projection) CLONES it at the return boundary
+    // (`lower_function_expr_with_id`, da9ec08), so a union result is a fresh box here too and
+    // scope-exit releases it (#232: `match f() is Error` on a closure call leaked the 16-byte box).
+    if is_rc_type(result_type) || is_union_ty(result_type) {
         builder.register_owned(dst, result_type.clone());
     }
     // No transfer-on-escape aliasing — see the named/imported call paths above: union param
