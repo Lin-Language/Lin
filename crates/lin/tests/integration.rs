@@ -37892,3 +37892,46 @@ print(show2(mk32()))
 "#);
     assert_eq!(out, vec!["ok", "ok", "ok", r#"{"1": "a", "2": "b"}"#, r#"{"300": 1}"#, r#"{"3": 1}"#]);
 }
+
+// #257: `x is { Int32: T }` validates deeply (key kind + values), not just the tag.
+#[test]
+fn test_is_int_keyed_map_deep() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type MI = { Int32: String }
+val a: MI = { [1]: "a" }
+val x: AnyVal = { "x": 2 }
+print(x is MI)
+print(a is MI)
+val y: AnyVal = a
+print(y is MI)
+val z: AnyVal = { [1]: 5 }
+print(z is MI)
+val w: AnyVal = { [1]: "q", [7]: "r" }
+print(w is MI)
+val v: AnyVal = [1, 2]
+print(v is MI)
+val u: AnyVal = { [1]: 5 }
+print(if u is MI then "yes" else "no")
+"#);
+    assert_eq!(output, vec!["false", "true", "true", "false", "true", "false", "no"]);
+}
+
+// #257: an int-literal-union key is sugar for a fixed record (spec 5.1.1), via an alias.
+#[test]
+fn test_int_literal_union_key_alias_is_record() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type K = 1 | 3
+type R = { K: String }
+val r: R = { "1": "a", "3": "b" }
+print(r)
+"#);
+    assert_eq!(output, vec![r#"{"1": "a", "3": "b"}"#]);
+}
+
+// #257: the inline `{ 1 | 3: V }` form is a clear error.
+#[test]
+fn test_int_literal_union_key_inline_errors() {
+    let err = run_expect_err(r#"type R = { 1 | 3: String }
+"#);
+    assert!(err.contains("index-signature key must be a type name"), "{err}");
+}
