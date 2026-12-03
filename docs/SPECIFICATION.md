@@ -2096,6 +2096,11 @@ Object key access never causes a runtime error — missing keys produce `Null` (
 
 Floating-point operations follow IEEE 754: division by zero produces `±Infinity` or `NaN`, not an error. Integer `%` follows the sign of the dividend (Rust convention).
 
+**Integer overflow in division and shifts wraps (like Rust release builds).** These cases are fully defined and give the same result at every optimisation level and whether the operands are compile-time constants or runtime values:
+
+- Signed division overflow: `MIN / -1 = MIN` and `MIN % -1 = 0`, for every signed width (`Int8`, `Int16`, `Int32`, `Int64`). Division and modulo by zero remain runtime errors (table above). Unsigned division has no overflow case.
+- Shift amounts are masked to the bit width of the left operand (`amount & (bits - 1)`), like Rust's `wrapping_shl`/`wrapping_shr`. So for an `Int32` `x`, `x << 33` equals `x << 1`, and `x << 32` equals `x`. A negative amount is reinterpreted as unsigned and then masked (`x << -1` on an `Int32` is `x << 31`). This applies to `<<` and `>>` on both signed and unsigned types (§27.2).
+
 > **Note on import cycles.** Imports are resolved eagerly at compile time (§22.5). Cyclic **function** references between modules are supported and compile as written; only a cyclic **value** initialisation (a top-level value reading an imported value from a module that imports it back) is a compile-time error.
 
 ---
