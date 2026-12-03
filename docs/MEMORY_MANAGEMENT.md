@@ -63,7 +63,6 @@ pub struct LinArray {
 | a scalar tag (`TAG_INT32`, `TAG_FLOAT64`, `TAG_UINT8`, …) | **flat scalar** — raw `T` elements, no per-element box | none (no pointers) |
 | `0xFE` (`SEALED_ARRAY_TAG`) | inline contiguous **sealed-record payloads** (header-less, `elem_stride` apart) | descriptor-walk each slot |
 | `0xFD` (`SEALED_PTR_ARRAY_TAG`) | pointer-backed sealed-record elements | release each pointer |
-| `0xFC` (`COLUMNAR_ARRAY_TAG`, `columnar.rs`) | struct-of-arrays columnar layout | release columns |
 
 All variants share `lin_array_release`, which dispatches on `elem_tag` at drop time. Flat scalar arrays skip element recursion entirely.
 

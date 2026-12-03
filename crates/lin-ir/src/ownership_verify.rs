@@ -1314,7 +1314,7 @@ mod tests {
             vec![
                 blk(
                     0,
-                    vec![Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32, inline: false, columnar: false }],
+                    vec![Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32 }],
                     Terminator::TailCall { args: vec![], fresh: vec![] },
                 ),
                 // Dead block: never reached (TailCall has no successors).
@@ -1342,7 +1342,7 @@ mod tests {
                 blk(
                     0,
                     vec![
-                        Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32, inline: false, columnar: false },
+                        Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32 },
                         Instruction::Release { val: Temp(0), ty: arr.clone() },
                     ],
                     Terminator::TailCall { args: vec![], fresh: vec![] },
@@ -1368,7 +1368,7 @@ mod tests {
             vec![blk(
                 0,
                 vec![
-                    Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32, inline: false, columnar: false },
+                    Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32 },
                     Instruction::Release { val: Temp(0), ty: arr.clone() },
                     Instruction::Release { val: Temp(0), ty: arr.clone() },
                 ],
@@ -1390,7 +1390,7 @@ mod tests {
             vec![blk(
                 0,
                 vec![
-                    Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32, inline: false, columnar: false },
+                    Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32 },
                     Instruction::Retain { val: Temp(0), ty: arr.clone() },
                     Instruction::Release { val: Temp(0), ty: arr.clone() },
                     Instruction::Release { val: Temp(0), ty: arr.clone() },

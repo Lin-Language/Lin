@@ -1832,14 +1832,14 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// FUSED `arr[idx].field` over a SEALED-RECORD ARRAY: a single constant-offset scalar load from
-    /// the element — no per-element struct materialization. Dispatches on the array's repr:
+    /// the element — no per-element struct materialization. Dispatches on the runtime `elem_tag`:
     ///
-    /// - **0xFE inline** (`arr_repr.is_inline_sealed_array()`): element payload at
-    ///   `data + actual*stride + (field_off - SEALED_HEADER)`. Stride is loaded from `arr+32`.
-    ///   OOB cold-path: `lin_sealed_array_elem_ptr(arr, idx)` (faults).
+    /// - **0xFD pointer-backed** (what compiled code builds): struct pointer at
+    ///   `*(ptr*)(data + actual*8)`; field at `sptr + field_off` (full struct-relative offset).
+    ///   OOB: `lin_sealed_ptr_array_get_ptr`.
     ///
-    /// - **0xFD pointer-backed** (default): struct pointer at `*(ptr*)(data + actual*8)`; field at
-    ///   `sptr + field_off` (full struct-relative offset). OOB: `lin_sealed_ptr_array_get_ptr`.
+    /// - **0xFE inline** (only produced by the runtime `frozen()` repack): element payload at
+    ///   `data + actual*stride + (field_off - SEALED_HEADER)`; stride is loaded from `arr+32`.
     ///
     /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u64 @ 32.
     pub(crate) fn compile_ir_sealed_array_field_get(
@@ -1859,62 +1859,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         let arr_ptr = arr.into_pointer_value();
 
-        // ── 0xFC Columnar fast path (BEFORE the PackedSealedArray early-return guard) ─────────
-        // Two-pointer-load + stride-N load: col_ptrs @ arr+24; col_ptr = col_ptrs[col_idx];
-        // elem_ptr = col_ptr + i * elem_size.
-        if arr_repr.is_columnar_array() {
-            let col_fields = arr_repr.columnar_array_layout().unwrap().clone();
-            let col_idx = match Self::col_field_index(&col_fields, field) {
-                Some(i) => i,
-                None => return self.null_value_for(result_ty),
-            };
-            let fld_ty_col = col_fields.get(field).cloned().unwrap_or(Type::Null);
-            let (_, elem_sz) = Self::col_field_kind_and_size(&fld_ty_col);
-            let elem_sz = elem_sz as u64;
-            let llvm_fld_col = self.llvm_type(&fld_ty_col);
-
-            // Normalise idx to i64.
-            let idx_i64 = if idx.is_int_value() {
-                let iv = idx.into_int_value();
-                if iv.get_type().get_bit_width() == 64 { iv } else { self.builder.int_s_extend(iv, i64_ty, "carr_idx64") }
-            } else {
-                self.unbox_value(idx, &Type::Int64).into_int_value()
-            };
-            // len @ arr+8; bounds-check; wrap negative index.
-            let len_p = unsafe { self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(8, false)], "carr_len_p") };
-            let len = self.builder.load(i64_ty, len_p, "carr_len").into_int_value();
-            let zero = i64_ty.const_zero();
-            let is_neg = self.builder.int_compare(IntPredicate::SLT, idx_i64, zero, "carr_neg");
-            let wrapped = self.builder.int_add(len, idx_i64, "carr_wrap");
-            let actual = self.builder.select(is_neg, wrapped, idx_i64, "carr_actual").into_int_value();
-            let oob = self.builder.int_compare(IntPredicate::UGE, actual, len, "carr_oob");
-
-            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-            let ok_b  = self.context.append_basic_block(llvm_fn, "carr_ok");
-            let oob_b = self.context.append_basic_block(llvm_fn, "carr_oob");
-            self.builder.conditional_branch(oob, oob_b, ok_b);
-            // OOB: fault via lin_sealed_array_elem_ptr (reuses the 0xFE fault path).
-            self.builder.position_at_end(oob_b);
-            let elem_fn = self.get_or_declare_fn("lin_sealed_array_elem_ptr",
-                ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-            self.builder.call(elem_fn, &[arr_ptr.into(), idx_i64.into()], "carr_oob_call");
-            self.builder.unreachable();
-
-            self.builder.position_at_end(ok_b);
-            // col_ptrs = *(ptr*)(arr + 24)
-            let col_ptrs_pp = unsafe { self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(24, false)], "carr_cpp") };
-            let col_ptrs = self.builder.load(ptr_ty, col_ptrs_pp, "carr_colptrs").into_pointer_value();
-            // col_ptr = col_ptrs[col_idx]  (col_ptrs is an array of pointers, each 8 bytes on 64-bit)
-            let col_ptr_p = unsafe { self.builder.gep(self.context.i8_type(), col_ptrs, &[i64_ty.const_int((col_idx * 8) as u64, false)], "carr_cp_p") };
-            let col_ptr = self.builder.load(ptr_ty, col_ptr_p, "carr_cp").into_pointer_value();
-            // elem_ptr = col_ptr + actual * elem_size
-            let byte_off = self.builder.int_mul(actual, i64_ty.const_int(elem_sz, false), "carr_boff");
-            let elem_p = unsafe { self.builder.gep(self.context.i8_type(), col_ptr, &[byte_off], "carr_ep") };
-            let loaded = self.builder.load(llvm_fld_col, elem_p, "carr_val");
-            return if &fld_ty_col == result_ty { loaded } else { self.compile_ir_coerce(loaded, &fld_ty_col, result_ty) };
-        }
-
-        // ── 0xFE / 0xFD packed sealed array path ─────────────────────────────────────────────
+        // ── packed sealed array path: 0xFD, or a `frozen()`-repacked 0xFE detected via runtime elem_tag ──
         let Some(fields) = arr_repr.packed_sealed_array_layout() else {
             return ptr_ty.const_null().into();
         };
@@ -1925,8 +1870,6 @@ impl<'ctx> Codegen<'ctx> {
         let (field_off, _total) = Self::sealed_field_layout(&fields, field);
         let fld_ty = fields.get(field).cloned().unwrap_or(Type::Null);
         let llvm_fld = self.llvm_type(&fld_ty);
-
-        let is_inline = arr_repr.is_inline_sealed_array();
 
         // Normalise idx to i64.
         let idx = if idx.is_int_value() {
@@ -1950,17 +1893,11 @@ impl<'ctx> Codegen<'ctx> {
         let oob_b = self.context.append_basic_block(llvm_fn, "sarr_oob");
         self.builder.conditional_branch(oob, oob_b, ok_b);
 
-        // Cold OOB path: delegate to a runtime fault function (same for both layouts).
+        // Cold OOB path: delegate to a runtime fault function.
         self.builder.position_at_end(oob_b);
-        if is_inline {
-            let elem_fn = self.get_or_declare_fn("lin_sealed_array_elem_ptr",
-                ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-            self.builder.call(elem_fn, &[arr_ptr.into(), idx.into()], "sarr_oob_call");
-        } else {
-            let elem_fn = self.get_or_declare_fn("lin_sealed_ptr_array_get_ptr",
-                ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-            self.builder.call(elem_fn, &[arr_ptr.into(), idx.into()], "sarr_oob_call");
-        }
+        let elem_fn = self.get_or_declare_fn("lin_sealed_ptr_array_get_ptr",
+            ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        self.builder.call(elem_fn, &[arr_ptr.into(), idx.into()], "sarr_oob_call");
         self.builder.unreachable();
 
         self.builder.position_at_end(ok_b);
@@ -1968,15 +1905,7 @@ impl<'ctx> Codegen<'ctx> {
         let data_pp = unsafe { self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(24, false)], "sarr_data_pp") };
         let data = self.builder.load(ptr_ty, data_pp, "sarr_data").into_pointer_value();
 
-        let fld_p = if is_inline {
-            // 0xFE inline (statically known): stride from arr+32; field at data + actual*stride + payload_off.
-            let stride_pp = unsafe { self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(32, false)], "sarr_str_p") };
-            let stride = self.builder.load(i64_ty, stride_pp, "sarr_stride").into_int_value();
-            let elem_off = self.builder.int_mul(actual, stride, "sarr_elem_off");
-            let payload_off = field_off - Self::SEALED_HEADER;
-            let byte_off = self.builder.int_add(elem_off, i64_ty.const_int(payload_off, false), "sarr_byte_off");
-            unsafe { self.builder.gep(self.context.i8_type(), data, &[byte_off], "sarr_fld_p") }
-        } else {
+        let fld_p = {
             // repr is 0xFD (or unknown/container-sourced). Check the runtime elem_tag to handle
             // 0xFE arrays that escaped via a container store (Phase-2: the array pointer was kept
             // packed and stored into a map value / record field; on read-back the repr is not

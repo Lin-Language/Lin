@@ -457,7 +457,7 @@ arena's 17 %). And `frozen` already delivers the arena's RC-churn-elimination su
 machinery. So `frozen` covers the shippable program-lifetime case; the bump-arena spike is parked on
 `explore/arena` as a complementary follow-up *after* representation, not before.
 
-**Columnar (struct-of-arrays) record arrays (MERGED `20876032`).** Beyond 0xFE's array-of-structs: a `0xFC`
+**Columnar (struct-of-arrays) record arrays (MERGED `20876032`; DELETED by ADR-105, as was the compile-time 0xFE inline flag).** Beyond 0xFE's array-of-structs: a `0xFC`
 columnar array stores each field in its own contiguous buffer (`dep[]`, `arr[]`, `stop[]`) instead of
 interleaved records. The win is **field-at-a-time scans** — RAPTOR's hot loop scans `trip.dep` across all
 trips of a route, and on AoS (0xFE, stride 24 B) each cache line loads ~2–3 elements with the unused `arr`/

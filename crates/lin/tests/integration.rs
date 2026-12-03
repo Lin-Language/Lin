@@ -30978,7 +30978,7 @@ print(1.5 * 4.0)
 #[test]
 fn bundled_toolchain_examples_match_system_cc_output() {
     let Some(tc) = bundled_toolchain_dir() else { return };
-    for example in ["calc", "columnar-poc", "int-lit-types", "int-map", "overloading", "report"] {
+    for example in ["calc", "int-lit-types", "int-map", "overloading", "report"] {
         let main = workspace_root().join(format!("examples/{}/main.lin", example));
         assert_bundled_matches_system(&tc, &main, &format!("example_{}", example), true);
     }
