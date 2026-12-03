@@ -29,6 +29,7 @@ pub fn check_exhaustiveness(
     scrutinee_ty: &Type,
     arms: &[TypedMatchArm],
     span: Span,
+    ambiguous_names: &std::collections::HashSet<String>,
 ) -> Vec<Diagnostic> {
     // A guarded arm (`... when cond`) may not be selected even when its pattern matches, so it
     // never contributes to coverage: a guarded `else` is not a catch-all and a guarded `is X`
@@ -39,7 +40,7 @@ pub fn check_exhaustiveness(
     if has_plain_else {
         return Vec::new();
     }
-    let mut diags = check_unguarded(scrutinee_ty, &unguarded, &all, span);
+    let mut diags = check_unguarded(scrutinee_ty, &unguarded, &all, span, ambiguous_names);
 
     // Rule: if the only catch-all is a guarded `else`, the match must be provably covered by its
     // guard-free arms (a closed type, fully covered); otherwise it is an error.
@@ -72,13 +73,14 @@ fn check_unguarded(
     arms: &[&TypedMatchArm],
     all: &[&TypedMatchArm],
     span: Span,
+    ambiguous_names: &std::collections::HashSet<String>,
 ) -> Vec<Diagnostic> {
     match scrutinee_ty {
-        Type::Union(variants) => check_union_exhaustiveness(scrutinee_ty, variants, arms, span),
+        Type::Union(variants) => check_union_exhaustiveness(scrutinee_ty, variants, arms, span, ambiguous_names),
         Type::Bool => check_bool_exhaustiveness(arms, span),
         // A single `IntLit(n)` type matched without `else` is trivially exhaustive when the sole
         // literal arm covers it — treat it as a one-variant union.
-        Type::IntLit(_) => check_union_exhaustiveness(scrutinee_ty, &[scrutinee_ty.clone()], arms, span),
+        Type::IntLit(_) => check_union_exhaustiveness(scrutinee_ty, &[scrutinee_ty.clone()], arms, span, ambiguous_names),
         _ => {
             // For non-union types, only warn if there are pattern arms that could miss.
             // We cannot prove completeness without an else arm or full type coverage.
@@ -154,6 +156,7 @@ fn check_union_exhaustiveness(
     variants: &[Type],
     arms: &[&TypedMatchArm],
     span: Span,
+    ambiguous_names: &std::collections::HashSet<String>,
 ) -> Vec<Diagnostic> {
     // For a closed int-literal union — a union whose every member is an `IntLit` — match arms use
     // `Is(Literal(IntLit(n, IntLit(n), _)))` rather than `Is(TypeCheck(IntLit(n), _))`. Detect this
@@ -250,7 +253,7 @@ fn check_union_exhaustiveness(
                 });
             }
         }
-        !covered.iter().any(|c| types_overlap(c, v))
+        !covered.iter().any(|c| types_overlap(c, v, ambiguous_names))
     }).collect();
 
     if missing.is_empty() {
@@ -465,7 +468,25 @@ fn is_error_variant(v: &Type) -> bool {
 
 /// Returns true if two types overlap (for coverage purposes).
 /// For Lin's flat union check, we just use structural equality.
-fn types_overlap(a: &Type, b: &Type) -> bool {
+fn types_overlap(a: &Type, b: &Type, ambiguous_names: &std::collections::HashSet<String>) -> bool {
+    // #211: a type name is a bare string with no module scope. When this module's own recursive
+    // `type n` shares its name with a type reachable through an import, a `Named(n)` cycle point
+    // (even one already resolved to this module's record) may really belong to the imported type,
+    // so neither the name nor structural equality proves the two sides are the same type. Stay
+    // conservative: no overlap, so the match needs an explicit arm or `else`. Non-recursive
+    // records have no `Named` cycle point and are compared structurally as before.
+    if !ambiguous_names.is_empty() {
+        let tainted = |t: &Type| match t {
+            Type::Named(n) => ambiguous_names.contains(n),
+            Type::Object { name: Some(n), fields, .. } => {
+                ambiguous_names.contains(n) && fields.values().any(|f| mentions_named(f, n))
+            }
+            _ => false,
+        };
+        if tainted(a) || tainted(b) {
+            return false;
+        }
+    }
     // Exact match always overlaps.
     if a == b {
         return true;
