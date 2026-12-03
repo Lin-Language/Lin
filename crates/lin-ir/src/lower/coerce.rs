@@ -556,6 +556,24 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         builder.register_owned(dst, param_ty.clone());
         return dst;
     }
+    // The same for a `Named(n)` param naming a registered sum alias (a recursive / forward call,
+    // whose signature still carries the alias): the callee reads a `*SumNode`, so a BOXED union arg
+    // (a sub-union of a recursive sum narrowed out of a match, #163) is projected into the alias's
+    // sum. A sum / `Named` / `S | Null` arg is already a node pointer and falls through.
+    if let Type::Named(n) = param_ty {
+        if is_union_ty(arg_ty)
+            && !matches!(arg_ty, Type::Named(_))
+            && !crate::repr::sum_type_eligible(arg_ty)
+            && matches!(arg_ty, Type::Union(_))
+        {
+            if let Some(sum) = Type::registered_sum_alias(n) {
+                let dst = builder.alloc_temp(sum.clone());
+                builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: sum.clone() });
+                builder.register_owned(dst, sum);
+                return dst;
+            }
+        }
+    }
     // Stage 3 NullableRecord: `T → T|Null` where the param is NullableRecord-eligible. The
     // raw sealed struct ptr IS the NullableRecord repr — pass through with no coerce/boxing.
     // Similarly `Null → T|Null` and `T|Null → T|Null` (same type) pass through naturally.

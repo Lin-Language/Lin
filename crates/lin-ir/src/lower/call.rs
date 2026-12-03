@@ -54,10 +54,29 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
             }
         }
     }
+    // #163: a `*SumNode` local narrowed to a sub-union (a match `else` arm) passed to a param of
+    // the FULL sum (or its `Named` alias, or `S | Null`) is the same node: read it at its stored sum
+    // type instead of converting it into the sub-union and back.
+    let widened = widen_narrowed_sum_arg(a, param_ty, builder);
+    let a = widened.as_ref().unwrap_or(a);
     let t = lower_expr(a, builder, ctx);
     let coerced = lower_coerce_arg(t, &a.ty(), param_ty, builder);
     move_streamish_arg(&a.ty(), coerced, builder);
     coerced
+}
+
+/// `Some(a')` — `a` re-typed at its slot's stored sum type (`widen_narrowed_sum_local`) — when
+/// `param_ty` takes the stored sum's node layout as is (the same tag layout, its `Named` alias, or
+/// `S | Null`).
+fn widen_narrowed_sum_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &FuncBuilder) -> Option<TypedExpr> {
+    let param_ty = param_ty?;
+    let w = crate::lower::expr::widen_narrowed_sum_local(a, builder)?;
+    let stored = w.ty();
+    let same_node = match param_ty {
+        Type::Named(n) => Type::sum_recursive_self_name(&stored).as_deref() == Some(n.as_str()),
+        _ => Type::same_sum_tags(&stored, param_ty),
+    };
+    same_node.then_some(w)
 }
 
 /// A streamish ARGUMENT is MOVED into the callee (streams brief §7/§9): the callee/worker takes

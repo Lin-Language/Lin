@@ -61,6 +61,35 @@ fn definitely_is_tag(val: &Type, check_ty: &Type) -> bool {
 /// value projected into `S | Null`) yields a FRESH +1: register it. A same-pointer re-typing (`S`,
 /// `S | Null` with the same tags) aliases the slot: retain it so the read owns its own reference.
 /// `Null` carries nothing.
+/// #163: a `*SumNode` slot (an eligible sum `S`) read at a narrower UNION whose physical
+/// representation differs — a match `else` arm's residual sub-union. A sub-union of a non-recursive
+/// sum is a sum with its own positional tag layout; a sub-union of a RECURSIVE sum is a boxed union
+/// (its `Named` children name the full sum, ADR-099 item 8). Without a conversion at the read, the
+/// raw node flows on under the sub-union's static type, and every consumer that does not itself
+/// re-project — a match/if merge, an array push, a map store — mis-reads it (wrong variant, or a
+/// node read as a `TaggedVal*`). The read is a Coerce into the narrowed type: a fresh +1 projection
+/// (or materialized box), registered owned.
+pub(crate) fn sum_read_narrowed(stored: &Type, want: &Type) -> bool {
+    crate::repr::sum_type_eligible(stored) && matches!(want, Type::Union(_)) && type_repr_differs(stored, want)
+}
+
+/// `Some(a')` — `a` re-typed at its slot's STORED sum type — when `a` is a local read of a
+/// `*SumNode` slot narrowed to a sub-union (`sum_read_narrowed`). Consumers that accept the full
+/// sum's node as is (a call param of that sum, a match scrutinee) use it to skip the conversion
+/// into the sub-union: the runtime value is the same node either way (#163).
+pub(crate) fn widen_narrowed_sum_local(a: &TypedExpr, builder: &FuncBuilder) -> Option<TypedExpr> {
+    let TypedExpr::LocalGet { slot, ty, .. } = a else { return None };
+    let stored = builder.temp_types.get(builder.slots.get(slot)?)?;
+    if !sum_read_narrowed(stored, ty) {
+        return None;
+    }
+    let mut w = a.clone();
+    if let TypedExpr::LocalGet { ty, .. } = &mut w {
+        *ty = stored.clone();
+    }
+    Some(w)
+}
+
 pub(crate) fn own_ns_narrowed(d: Temp, stored: &Type, want: &Type, builder: &mut FuncBuilder) -> Temp {
     if matches!(want, Type::Null) {
         return d;
@@ -680,6 +709,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: gty.clone(), to_ty: ty.clone() });
                     return own_ns_narrowed(d, &gty, ty, builder);
                 }
+                if sum_read_narrowed(&gty, ty) {
+                    let d = builder.alloc_temp(ty.clone());
+                    builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: gty.clone(), to_ty: ty.clone() });
+                    builder.register_owned(d, ty.clone());
+                    return d;
+                }
                 if narrowed {
                     // Narrow the loaded box to the requested concrete type. Unboxing (Coerce)
                     // does not add a reference, so the narrowed concrete value aliases the
@@ -719,6 +754,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let d = builder.alloc_temp(ty.clone());
                         builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: cell_ty.clone(), to_ty: ty.clone() });
                         return own_ns_narrowed(d, &cell_ty, ty, builder);
+                    }
+                    if sum_read_narrowed(&cell_ty, ty) {
+                        let d = builder.alloc_temp(ty.clone());
+                        builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: cell_ty.clone(), to_ty: ty.clone() });
+                        builder.register_owned(d, ty.clone());
+                        return d;
                     }
                     if narrowed || narrowed_from_nullable {
                         let d = builder.alloc_temp(ty.clone());
@@ -779,6 +820,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     let d = builder.alloc_temp(ty.clone());
                     builder.emit(Instruction::Coerce { dst: d, src: t, from_ty: stored_ty.clone(), to_ty: ty.clone() });
                     return own_ns_narrowed(d, &stored_ty, ty, builder);
+                }
+                if sum_read_narrowed(&stored_ty, ty) {
+                    let d = builder.alloc_temp(ty.clone());
+                    builder.emit(Instruction::Coerce { dst: d, src: t, from_ty: stored_ty.clone(), to_ty: ty.clone() });
+                    builder.register_owned(d, ty.clone());
+                    return d;
                 }
                 // A boxed union (`Ex | Error`, `Ex | Null`) read at a narrower SUM-eligible union (`Ex`,
                 // after `is Error`/`is Null` narrowing) is physically a boxed value but the use

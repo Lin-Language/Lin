@@ -800,25 +800,35 @@ impl Type {
                     // provably names THIS sum — `n` is a resolved sum alias registered with exactly
                     // this union's discriminant list — is a NULLABLE CHILD SLOT (a raw `*SumNode` or
                     // null). A `Named(n) | Null` whose `n` is a variant record's own alias
-                    // (`type B = { "k": "b", "c": B | Null }`) is not, and still goes boxed.
-                    let is_nullable_named_self = self_name.as_deref().is_some_and(|n| Type::is_nullable_named(fty, n));
-                    if is_nullable_named_self {
-                        let n = self_name.as_deref().unwrap();
-                        let tags: Option<Vec<String>> = recs
-                            .iter()
-                            .map(|r| match r.get(key) {
-                                Some(Type::StrLit(s)) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        if tags.is_some_and(|t| Type::sum_alias_matches(n, &t, ty)) {
-                            continue;
-                        }
-                        return None;
+                    // (`type B = { "k": "b", "c": B | Null }`) is not, and still goes boxed. The
+                    // registry check itself is the one every recursive sum passes below (#163).
+                    if self_name.as_deref().is_some_and(|n| Type::is_nullable_named(fty, n)) {
+                        continue;
                     }
                     if Type::nullable_sealed_record(fty).is_some() || (!fty.is_sealed_field() && !is_recursive_child) {
                         return None;
                     }
+                }
+            }
+            // #163: a RECURSIVE sum is only a SumNode sum when its `Named(n)` children provably
+            // name THIS union — `n` is a registered sum alias with exactly this discriminant list
+            // and node layout. Every SumNode helper (descriptor, construct, projector, materializer,
+            // child reads) takes a `Named(n)` child to be a node of the sum itself, so a sub-union
+            // of a recursive sum (`type Op = Neg | Add` of `Ex = Num | Neg | Add`, whose children
+            // are `Ex` nodes) would be built and read with its own layout. Such a sub-union (and a
+            // reordered union of the same variants) stays a BOXED union, where children are
+            // ordinary boxed values of their own type. The alias's own registration
+            // (`register_sum_alias`) registers the candidate before asking the gate.
+            if let Some(n) = self_name.as_deref() {
+                let tags: Option<Vec<String>> = recs
+                    .iter()
+                    .map(|r| match r.get(key) {
+                        Some(Type::StrLit(s)) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !tags.is_some_and(|t| Type::sum_alias_matches(n, &t, ty)) {
+                    return None;
                 }
             }
             return Some(key.clone());
@@ -882,12 +892,12 @@ impl Type {
             }
             Type::Union(rest)
         };
-        if Type::sum_type_eligible(&sum) && Type::sum_self_alias_consistent(&sum) { Some(sum) } else { None }
+        if Type::sum_type_eligible(&sum) { Some(sum) } else { None }
     }
 
     /// Record a resolved type alias whose body is an eligible sum (called by the resolver when it
     /// expands `type n = …`, and by the checker for every top-level alias). See
-    /// [`Type::sum_self_alias_consistent`]. Returns true when the alias is (now) registered.
+    /// the sum gate (`sum_type_discriminant`, #163). Returns true when the alias is (now) registered.
     pub fn register_sum_alias(name: &str, ty: &Type) -> bool {
         // A sum with NULLABLE self-children (`Expr | Null` inside a variant, ADR-100) is only
         // eligible once its alias is registered (the gate checks the registry to tell a nullable
@@ -925,6 +935,16 @@ impl Type {
     /// node layout as `sum` (ADR-100 review): two modules may each define an `Expr`, so a bare
     /// name is not an identity — the registered union must have `sum`'s variants, field names,
     /// field order and slot types (a recursive child matches in any expansion).
+    /// The expanded union of the sum alias `name` when exactly ONE sum is registered under that
+    /// name (#163: a recursive call's `Named(name)` parameter, resolved to project a boxed argument).
+    /// `None` when the name is unknown or ambiguous (two modules each define one).
+    pub fn registered_sum_alias(name: &str) -> Option<Type> {
+        SUM_ALIASES.with(|m| match m.borrow().get(name).map(|v| v.as_slice()) {
+            Some([(_, ty)]) if Type::sum_type_eligible(ty) => Some(ty.clone()),
+            _ => None,
+        })
+    }
+
     pub fn sum_alias_matches(name: &str, tags: &[String], sum: &Type) -> bool {
         SUM_ALIASES.with(|m| {
             m.borrow()
@@ -1008,17 +1028,6 @@ impl Type {
         SUM_ALIASES.with(|m| m.borrow_mut().clear());
     }
 
-    /// Whether a recursive sum's `Named(n)` self-references really name THIS union (#163). A
-    /// sub-union of a recursive sum (`Neg | Add` narrowed out of `Ex = Num | Neg | Add`) keeps the
-    /// `Named("Ex")` children, which every SumNode helper would read as the sub-union itself — a
-    /// projector then recurses with the wrong layout. Consistent iff the sum is non-recursive, or
-    /// the alias `n` was registered with exactly this discriminant list.
-    pub fn sum_self_alias_consistent(sum: &Type) -> bool {
-        let Some(n) = Type::sum_recursive_self_name(sum) else { return true };
-        let Some(tags) = Type::sum_tags_of(sum) else { return false };
-        Type::sum_alias_matches(&n, &tags, sum)
-    }
-
     /// The ordered discriminant values of an eligible sum `S` itself.
     fn sum_tags_of(sum: &Type) -> Option<Vec<String>> {
         let key = Type::sum_type_discriminant(sum)?;
@@ -1080,7 +1089,7 @@ impl Type {
 
 thread_local! {
     /// Resolved sum-type aliases (`type Ex = Num | Neg | Add`) → their discriminant lists, filled by
-    /// the resolver and read by [`Type::sum_self_alias_consistent`] (#163, ADR-099).
+    /// the resolver and read by the sum gate (#163, ADR-099 item 8).
     /// A name maps to every discriminant list registered under it (two modules may each define
     /// an `Expr`), so the registry only grows during a compilation.
     /// Each entry keeps the expanded union too, so lookups compare layout, not just the name.
