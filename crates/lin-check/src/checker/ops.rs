@@ -23,6 +23,7 @@ impl Checker {
         cand: &mut TypedExpr,
         other: &TypedExpr,
         cand_suffixed: bool,
+        other_suffixed: bool,
         op_span: Span,
     ) -> Result<(), Diagnostic> {
         if cand_suffixed {
@@ -39,7 +40,7 @@ impl Checker {
                     // literal, not a genuine width constraint. Keep this literal at its own (wider)
                     // inferred type; the OTHER literal then adopts it (and ADR-096 widens to the
                     // expected type). Only a non-literal operand of a too-narrow type is an error.
-                    if matches!(other, TypedExpr::IntLit(..)) {
+                    if !other_suffixed && matches!(other, TypedExpr::IntLit(..)) {
                         return Ok(());
                     }
                     let _ = op_span;
@@ -228,13 +229,13 @@ impl Checker {
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
             | BinOp::BAnd | BinOp::BOr | BinOp::BXor => {
-                self.retype_literal_operand(&mut typed_left, &typed_right, left_suffixed, span)?;
-                self.retype_literal_operand(&mut typed_right, &typed_left, right_suffixed, span)?;
+                self.retype_literal_operand(&mut typed_left, &typed_right, left_suffixed, right_suffixed, span)?;
+                self.retype_literal_operand(&mut typed_right, &typed_left, right_suffixed, left_suffixed, span)?;
             }
             BinOp::Shl | BinOp::Shr => {
                 // Only the left operand's type matters for the result; retype a literal LEFT
                 // against a concrete-int RIGHT. A literal RIGHT (shift count) stays Int32.
-                self.retype_literal_operand(&mut typed_left, &typed_right, left_suffixed, span)?;
+                self.retype_literal_operand(&mut typed_left, &typed_right, left_suffixed, right_suffixed, span)?;
             }
             _ => {}
         }

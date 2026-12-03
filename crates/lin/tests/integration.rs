@@ -34397,6 +34397,8 @@ print(e32)
 print(e32 is Float32)
 "#);
     assert_eq!(output, vec!["true", "false", "false", "true", "true", "i", "s", "i", "true", "true", "f", "true", "true", "true", "true", "5000000001", "9223372036854775806", "-5000000001", "-9223372036854775808", "2.5", "[1.5, null, 2.5]", "2.5", "true"]);
+}
+
 /// #194: `arr[i] = <sum-typed value>` into a `Sh[]` stored a raw `*SumNode` where the boxed array
 /// slot needs a materialized box (printed `true` / a pointer-as-integer, later reads crashed).
 #[test]
@@ -34667,4 +34669,57 @@ print(f({ "k": "b", "v": "s" }))
 print(f({ "k": "a", "v": null }))
 "#);
     assert_eq!(output, vec!["5", "s", "null"]);
+}
+
+#[test]
+fn test_numeric_repr_review_fixes_205() {
+    // PR #205 review: narrow int arrays decoded from float JSON, underscore/leading-zero/negative
+    // wide literals, a > i64::MAX int literal into a float union, same-width union-member ties.
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type U8 = UInt8[]
+type I16 = Int16[]
+type U32 = UInt32[]
+type I64A = Int64[]
+val u = U8.fromJson([1.0, 2.0])
+match u
+  is Error => print("ERR")
+  is U8 => print(u[1] + 1u8)
+val i = I16.fromJson([3.0, -4.0])
+match i
+  is Error => print("ERR")
+  is I16 => print(i[1])
+val w = U32.fromJson([5.0, 6.0])
+match w
+  is Error => print("ERR")
+  is U32 => print(w[0])
+val l = I64A.fromJson([7, 8])
+match l
+  is Error => print("ERR")
+  is I64A => print(l[1])
+
+val big = 10_000_000_000_000_000_000
+print(big)
+val z: Int64 = 0000005000000000
+print(z)
+val nz: Int64 = -0000005000000000
+print(nz)
+val f: Float64 | Null = 10000000000000000000
+print(f)
+val s: Int64 | UInt64 | String = 3
+print(s is Int64)
+val s2: UInt64 | Int64 | String = 3
+print(s2 is Int64)
+"#);
+    assert_eq!(output, vec!["3", "-4", "5", "8", "10000000000000000000", "5000000000", "-5000000000", "10000000000000000000", "true", "true"]);
+}
+
+#[test]
+fn test_suffixed_literal_keeps_range_error_in_wide_literal_arithmetic() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val sf: Int64 = 5000000000 + 1u8
+print(sf)
+"#);
+    assert!(err.contains("out of range for type UInt8"), "got: {}", err);
 }

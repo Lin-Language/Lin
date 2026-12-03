@@ -998,7 +998,7 @@ fn extract_edge_fact(
                             lhs: *lhs,
                             else_upper: Some(rhs_c.saturating_add(1)),
                             else_nonneg: false,
-                            then_nonneg: rhs_c + 1 >= 0,
+                            then_nonneg: rhs_c >= -1,
                             then_upper: None,
                         });
                     }
@@ -1025,7 +1025,7 @@ fn extract_edge_fact(
                         return Some(EdgeFact {
                             lhs: *lhs,
                             else_upper: None,
-                            else_nonneg: rhs_c + 1 >= 0,
+                            else_nonneg: rhs_c >= -1,
                             then_nonneg: false,
                             then_upper: Some(rhs_c.saturating_add(1)),
                         });

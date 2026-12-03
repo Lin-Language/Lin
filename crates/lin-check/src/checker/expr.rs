@@ -3,7 +3,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{ArrayElement, BinOp, Expr, MatchArm, ObjectField, Stmt, StringPart};
 
 use super::Checker;
-use super::helpers::{check_int_literal_fits, default_int_literal_type_at, suffix_to_type, unify_types};
+use super::helpers::{check_int_literal_fits, default_int_literal_type, suffix_to_type, unify_types};
 use crate::resolve::resolve_type;
 use crate::typed_ir::*;
 use crate::types::Type;
@@ -758,7 +758,7 @@ impl Checker {
                             Ok(TypedExpr::FloatLit(*v as f64, ty, *span))
                         }
                     }
-                    None => Ok(TypedExpr::IntLit(*v, default_int_literal_type_at(*v, *span), *span)),
+                    None => Ok(TypedExpr::IntLit(*v, default_int_literal_type(*v), *span)),
                 }
             }
             Expr::FloatLit(v, suffix, span) => {
