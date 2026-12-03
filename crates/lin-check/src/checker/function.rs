@@ -1247,6 +1247,24 @@ impl Checker {
             // with a map type. The annotation fixes that slot, so the body's expected return is the
             // annotated map type — it reaches the map literal's entries (`{ ...acc, [k]: 1 }` makes
             // `1` a `UInt8`, issue #78) instead of the call's earlier guess (e.g. the `{}` init).
+            // A lambda whose body is a record literal and whose expected return is a concrete
+            // UNION of records (`Promise<T>`/`T[]` seeding a generic thunk's `X = T`): check the
+            // literal against it so the discriminant adopts its singleton type rather than
+            // widening to `String` (#239).
+            None if matches!(Self::body_tail_expr(body), Some(Expr::Object(..)))
+                && matches!(expected_ret, Type::Union(vs) if vs.iter().any(|v| matches!(v, Type::Object { .. })))
+                && !expected_ret.contains_type_var() =>
+            {
+                // Speculative: on failure discard the attempt and infer the body bottom-up.
+                let snap = self.checker_state_snapshot();
+                match self.check_expr(body, expected_ret) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.restore_checker_state(snap);
+                        self.infer_expr(body)?
+                    }
+                }
+            }
             None if acc_ret_hint.is_some() => {
                 let hint = acc_ret_hint.as_ref().unwrap();
                 self.check_expr(body, hint)?

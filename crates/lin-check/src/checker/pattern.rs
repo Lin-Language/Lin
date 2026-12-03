@@ -22,6 +22,7 @@ impl Checker {
                     value_pattern: Some(Box::new(TypedExpr::StringLit("error".to_string(), Type::Str, span))),
                     type_test: None,
                     ty: Type::Str,
+                    key_declared: false,
                 },
                 TypedPatternField {
                     key: "message".to_string(),
@@ -29,6 +30,7 @@ impl Checker {
                     value_pattern: None,
                     type_test: None,
                     ty: Type::Str,
+                    key_declared: false,
                 },
             ],
             rest: None,
@@ -344,9 +346,12 @@ impl Checker {
                         })
                         .unwrap_or_default();
 
+                    let mut key_declared = false;
                     let field_ty = if let Type::Object { fields: ref obj_fields, .. } = scrutinee_ty {
+                        key_declared = obj_fields.contains_key(&key);
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
                     } else if let Some(t) = Self::union_object_field_ty(scrutinee_ty, &key, fields) {
+                        key_declared = true;
                         // A union of records (e.g. a recursive sum `Num | Add`): type the binding
                         // from the variants that can match this pattern, instead of an unresolved
                         // inference variable (which left a recursive-child binding mis-represented
@@ -412,6 +417,7 @@ impl Checker {
                         value_pattern,
                         type_test,
                         ty: field_ty,
+                        key_declared,
                     });
                 }
 

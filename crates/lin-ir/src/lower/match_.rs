@@ -1185,7 +1185,7 @@ pub(crate) fn lower_match_pattern(
         // bare `IsType` is wrong here — `pattern_type_check` maps an object pattern to
         // `Type::Never`, whose tag constant is 0xFF, so the tag check would never match.
         TypedMatchPattern::Is(tp @ TypedPattern::Object { .. }) => {
-            lower_object_pattern_test(tp, scrut, builder, ctx)
+            lower_object_pattern_test(tp, scrut, true, builder, ctx)
         }
         // `is <name>` (a binding) and `is _` (wildcard) match ANY value unconditionally —
         // they are named/anonymous catch-alls, not type checks. The generic arm below would
@@ -1273,7 +1273,7 @@ pub(crate) fn lower_match_pattern(
         TypedMatchPattern::Has(TypedPattern::Array { elements, rest, .. }) => {
             lower_array_pattern_test(elements, rest.is_some(), scrut, builder, ctx)
         }
-        TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, builder, ctx),
+        TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, false, builder, ctx),
     }
 }
 
@@ -1356,6 +1356,7 @@ pub(crate) fn lower_array_pattern_test(
 pub(crate) fn lower_object_pattern_test(
     tp: &TypedPattern,
     scrut: Temp,
+    is_form: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> PatternTest {
@@ -1380,7 +1381,22 @@ pub(crate) fn lower_object_pattern_test(
             scrut
         }
     };
-    let required_fields = pattern_required_fields(tp);
+    let mut required_fields = pattern_required_fields(tp);
+    if is_form {
+        // `is { "k": "b", "x": x }`: a plain variable sub-pattern on a NULLABLE field is
+        // irrefutable (an absent key reads as `null`, which the field type admits), so it does not
+        // require the key to be present. Must agree with `object_arm_covers` in lin-check's
+        // exhaustiveness pass, which counts such an arm as covering its variant (#235).
+        if let TypedPattern::Object { fields, .. } = tp {
+            for f in fields {
+                if f.value_pattern.is_none() && f.type_test.is_none() && f.key_declared
+                    && ty_admits_null(&f.ty)
+                {
+                    required_fields.retain(|k| *k != f.key);
+                }
+            }
+        }
+    }
     let mut cond = builder.alloc_temp(Type::Bool);
     builder.emit(Instruction::HasPattern {
         dst: cond,
@@ -1409,7 +1425,7 @@ pub(crate) fn lower_object_pattern_test(
                 let test = match &**tt {
                     // `is Error` desugars to an object discriminant pattern: test the fetched
                     // field with the full object-pattern lowering.
-                    TypedPattern::Object { .. } => match lower_object_pattern_test(tt, got, builder, ctx) {
+                    TypedPattern::Object { .. } => match lower_object_pattern_test(tt, got, false, builder, ctx) {
                         PatternTest::Cond(c) => c,
                         PatternTest::Always => builder.const_temp(Const::Bool(true)),
                     },
@@ -1683,3 +1699,13 @@ pub(crate) fn pattern_elem_type(pattern: &TypedPattern) -> Type {
     }
 }
 
+
+/// True if `t` is `Null` or a union with a `Null` member (the only forms that make a bare
+/// variable sub-pattern irrefutable; deliberately not `AnyVal`/aliases).
+fn ty_admits_null(t: &Type) -> bool {
+    match t {
+        Type::Null => true,
+        Type::Union(vs) => vs.iter().any(ty_admits_null),
+        _ => false,
+    }
+}

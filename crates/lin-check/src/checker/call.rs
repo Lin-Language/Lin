@@ -827,7 +827,27 @@ impl Checker {
                             || object_lit_against_concrete_record
                             || array_lit_against_tuple_array
                         {
-                            self.check_expr(arg, param_ty)?
+                            // When an expected-result seed (or an earlier argument) already
+                            // determines every type parameter of this param, check the literal
+                            // against THAT concrete type so a fresh literal adopts it (`val m:
+                            // { String: Int64 } = fromEntries([["k", 1]])` -> `[String, Int64][]`)
+                            // instead of defaulting to `Int32` and clashing with the seeded `V`.
+                            // Speculative: on failure fall back to the generic param.
+                            if param_ty.contains_type_var()
+                                && !super::expr::type_mentions_generic_tv(&substituted_param)
+                                && substituted_param != *param_ty
+                            {
+                                let snap = self.checker_state_snapshot();
+                                match self.check_expr(arg, &substituted_param) {
+                                    Ok(t) => t,
+                                    Err(_) => {
+                                        self.restore_checker_state(snap);
+                                        self.check_expr(arg, param_ty)?
+                                    }
+                                }
+                            } else {
+                                self.check_expr(arg, param_ty)?
+                            }
                         } else if let Some(target) = &tuple_lit_target {
                             let snap = self.checker_state_snapshot();
                             // Speculative: a bottom-up failure (e.g. an unannotated lambda element
