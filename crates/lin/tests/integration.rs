@@ -34994,3 +34994,507 @@ print(check(b))
 "#);
     assert_eq!(out, vec!["other", "item 2.5"]);
 }
+
+#[test]
+fn test_nullable_record_string_interpolation_issue_172() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { join } from "std/string"
+type P = { "x": Int32 }
+type Node = { "v": Int32, "next": Node | Null }
+val mk = (b: Boolean): P | Null => if b then { "x": 1 } else null
+val a = mk(true)
+print("${a}")
+print("v=${mk(true)} n=${mk(false)}")
+print("${[mk(true), mk(false)]}")
+val n: Node | Null = { "v": 1, "next": { "v": 2, "next": null } }
+print("${n}")
+print("${n["next"]}")
+val l: (Node | Null)[] = [n, null]
+print(l.map(x => "i=${x}").join(","))
+"#);
+    assert_eq!(output, vec![
+        r#"{"x": 1}"#,
+        r#"v={"x": 1} n=null"#,
+        r#"[{"x": 1}, null]"#,
+        r#"{"v": 1, "next": {"v": 2, "next": null}}"#,
+        r#"{"v": 2, "next": null}"#,
+        r#"i={"v": 1, "next": {"v": 2, "next": null}},i=null"#,
+    ]);
+}
+
+#[test]
+fn test_nullable_record_array_filter_find_issue_191() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { filter, find } from "std/iter"
+type P = { "x": Int32 }
+val arr: (P | Null)[] = [{ "x": 1 }, null, { "x": 2 }]
+print(arr.filter(p => p != null))
+print(arr.filter(p => p == null))
+print(arr.filter(p => match p
+  is Null => false
+  else => true))
+print(arr.find((p, i) => p != null))
+val isP = (p: P | Null): Boolean => p != null
+print(arr.filter(isP))
+"#);
+    assert_eq!(output, vec![
+        r#"[{"x": 1}, {"x": 2}]"#,
+        "[null]",
+        r#"[{"x": 1}, {"x": 2}]"#,
+        r#"{"x": 1}"#,
+        r#"[{"x": 1}, {"x": 2}]"#,
+    ]);
+}
+
+#[test]
+fn test_nullable_record_map_store_and_async_issue_192() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+type P = { "x": Int32 }
+val mk = (i: Int32): P | Null => if i % 3 == 0 then null else { "x": i }
+var m: { String: P | Null } = {}
+m["a"] = mk(1)
+m["z"] = mk(3)
+print(m)
+print(m["a"])
+print(m["z"])
+val m2: { String: P | Null } = { "a": mk(1), "b": mk(3) }
+print(m2)
+print(await(async(() => mk(2))))
+print(await(async(() => mk(3))))
+"#);
+    assert_eq!(output, vec![
+        r#"{"a": {"x": 1}, "z": null}"#,
+        r#"{"x": 1}"#,
+        "null",
+        r#"{"a": {"x": 1}, "b": null}"#,
+        r#"{"x": 2}"#,
+        "null",
+    ]);
+}
+
+#[test]
+fn test_nullable_record_array_element_param_and_recursive_is_issue_187() {
+    // Symptom B: a `(P | Null)[]` element read into a `P | Null` parameter.
+    // Symptom A: `match is Node` over a recursive `Node | Null` is a null test, not a schema walk
+    // (it used to be O(n) per step, so this 8000-node walk took seconds and 100k nodes overflowed).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { toString } from "std/string"
+type P = { "x": Int64, "y": Int64 }
+val items: (P | Null)[] = [null, { "x": 1, "y": 2 }]
+val score = (p: P | Null): Int64 =>
+  match p
+    is P => p["x"] + p["y"]
+    else => 1
+print(toString(score(items[1])))
+print(toString(score(items[0])))
+items.push({ "x": 5, "y": 6 })
+print(toString(score(items[2])))
+type Node = { "v": Int64, "next": Node | Null }
+val build = (n: Int64, acc: Node | Null): Node | Null =>
+  if n == 0 then
+    acc
+  else
+    build(n - 1, { "v": n, "next": acc })
+val walk = (l: Node | Null, acc: Int64): Int64 =>
+  match l
+    is Node => walk(l["next"], acc + l["v"])
+    else => acc
+print(toString(walk(build(8000, null), 0)))
+val isNode = (l: Node | Null): Boolean => l is Node
+print(isNode(build(3, null)))
+print(isNode(null))
+"#);
+    assert_eq!(output, vec!["3", "1", "11", "32004000", "true", "false"]);
+}
+
+#[test]
+fn test_nullable_record_boundaries_do_not_leak() {
+    // Per-iteration leak guard (70 MB cap) over the boundaries above: array element -> param,
+    // closure-ABI params (inline lambda + bare fn), map store / literal, interpolation, async result.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { length } from "std/array"
+import { async, await } from "std/async"
+import { map, for, range } from "std/iter"
+type T = { "v": Int32, "s": String }
+val mk = (i: Int32): T | Null => if i % 3 == 0 then null else { "v": i, "s": "hello world this is a long string payload" }
+val isT = (p: T | Null): Boolean => p != null
+val score = (p: T | Null): Int32 =>
+  match p
+    is T => p["v"]
+    else => 1
+var total = 0
+var chars = 0
+range(0, 1000000).for(i =>
+  val arr: (T | Null)[] = [mk(i), null, mk(i + 1)]
+  total = total + arr.map(p => p != null).length() + arr.map(isT).length() + score(arr[0]) % 2 + score(arr[1])
+  var m: { String: T | Null } = {}
+  m["a"] = mk(i)
+  val m2: { String: T | Null } = { "a": mk(i), "b": null }
+  chars = chars + "${m["a"]}".length() % 2 + "${m2}".length() % 2 + "${arr}".length() % 2 + "${mk(i)}".length() % 2
+)
+var got = 0
+range(0, 20000).for(i =>
+  val r = await(async(() => mk(i)))
+  match r
+    is T => got = got + 1
+    else => got = got
+)
+print(total > 0)
+print(chars > 0)
+print(got)
+"#);
+    assert_eq!(output, vec!["true", "true", "13333"]);
+}
+
+#[test]
+fn test_recursive_nullable_record_stores_into_containers_pr200_review() {
+    // Stores of a (resolved or self-recursive `Named | Null`) nullable record into typed array /
+    // map slots box the value; boxed-repr `P | Null` values (union-object index) are cloned.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+type Node = { "v": Int64, "next": Node | Null }
+type Addr = { "city": String }
+type NP = { "a": Addr | Null, "n": Int32 }
+type E = { "err": String }
+val n: Node | Null = { "v": 1, "next": { "v": 2, "next": null } }
+var l: (Node | Null)[] = [null, null]
+l[0] = n
+l[1] = n["next"]
+print(l)
+var m: { String: Node | Null } = {}
+m["a"] = n["next"]
+m["b"] = n
+print(m)
+val lit: { String: Node | Null } = { "x": n, "y": null }
+print(lit)
+var pushed: (Node | Null)[] = []
+pushed.push(n)
+pushed.push(n["next"])
+print(pushed)
+val mk = (b: Boolean): NP | E => if b then { "a": { "city": "NYC" }, "n": 1 } else { "err": "x" }
+val v = mk(true)
+var arr: (Addr | Null)[] = [null, null]
+range(0, 3).for(i =>
+  arr[0] = v["a"]
+  arr[1] = mk(false)["a"]
+)
+print(arr)
+"#);
+    assert_eq!(output, vec![
+        r#"[{"v": 1, "next": {"v": 2, "next": null}}, {"v": 2, "next": null}]"#,
+        r#"{"a": {"v": 2, "next": null}, "b": {"v": 1, "next": {"v": 2, "next": null}}}"#,
+        r#"{"x": {"v": 1, "next": {"v": 2, "next": null}}, "y": null}"#,
+        r#"[{"v": 1, "next": {"v": 2, "next": null}}, {"v": 2, "next": null}]"#,
+        r#"[{"city": "NYC"}, null]"#,
+    ]);
+}
+
+#[test]
+fn test_recursive_nullable_record_container_stores_do_not_leak() {
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Node = { "v": Int64, "s": String, "next": Node | Null }
+var total = 0
+range(0, 1000000).for(i =>
+  val n: Node | Null = { "v": i, "s": "hello world this is a long string payload", "next": { "v": 1, "s": "x", "next": null } }
+  var l: (Node | Null)[] = [null, null]
+  l[0] = n
+  l[1] = n["next"]
+  var m: { String: Node | Null } = {}
+  m["a"] = n
+  val lit: { String: Node | Null } = { "x": n, "y": null }
+  total = total + 1
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["1000000"]);
+}
+
+#[test]
+fn test_recursive_sum_nullable_child_array_is_not_raw_record_pr200_review() {
+    // `Tree | Null` where `Tree` is a SUM (not a sealed record) must not take the raw-record paths.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+type Leaf = { "k": "leaf", "v": Int32 }
+type Branch = { "k": "branch", "left": Tree | Null, "right": Tree | Null }
+type Tree = Leaf | Branch
+val t: Branch = { "k": "branch", "left": { "k": "leaf", "v": 1 }, "right": null }
+val ls = [t["left"], t["right"]]
+print(ls)
+print(ls[0])
+print(ls[1])
+var xs: (Tree | Null)[] = []
+xs.push(t["left"])
+print(xs[0])
+val f = (x: Tree | Null): Int32 =>
+  match x
+    is Leaf => x["v"]
+    else => 0
+print(f(ls[0]))
+print("${ls[0]}")
+"#);
+    assert_eq!(output, vec![
+        r#"[{"k": "leaf", "v": 1}, null]"#,
+        r#"{"k": "leaf", "v": 1}"#,
+        "null",
+        r#"{"k": "leaf", "v": 1}"#,
+        "1",
+        r#"{"k": "leaf", "v": 1}"#,
+    ]);
+}
+
+#[test]
+fn test_nullable_record_array_literal_owns_its_element_pr200_review() {
+    // `[{ ... }, null]` into a `(T | Null)[]` pushes the raw struct pointer: the array needs its own
+    // reference (it used to share the literal's, a use-after-free at array release under ASan).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type T = { "v": Int32, "w": Int32 }
+val arr: (T | Null)[] = [{ "v": 1, "w": 2 }, null]
+print(arr[0])
+print(arr[1])
+"#);
+    assert_eq!(output, vec![r#"{"v": 1, "w": 2}"#, "null"]);
+}
+
+/// #175: an `is <UnionAlias>` arm tests the whole union, so it covers every variant (including the
+/// documented `fromJson` idiom and a literal-discriminated alias beside another variant).
+#[test]
+fn test_is_union_alias_arm_covers_all_variants() {
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type A = { "r": Float64 }
+type B = { "w": Float64 }
+type S1 = A | B
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (x: S1 | Null): String =>
+  match x
+    is Null => "null"
+    is S1 => "shape"
+val g = (x: Shape | Int32): String =>
+  match x
+    is Int32 => "int"
+    is Shape => "shape"
+val h = (j: AnyVal): String =>
+  match Shape.fromJson(j)
+    is Error => "bad"
+    is Shape => "ok"
+print(f(null))
+print(f({ "r": 1.0 }))
+print(g(3))
+print(g({ "kind": "circle", "r": 1 }))
+print(h({ "kind": "square", "s": 2 }))
+print(h({ "kind": "tri" }))
+"#);
+    assert_eq!(output, vec!["null", "shape", "int", "shape", "ok", "bad"]);
+}
+
+/// #175 soundness: an `is <UnionAlias>` arm must NOT paper over a genuinely uncovered variant.
+#[test]
+fn test_is_union_alias_arm_still_requires_other_variants() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+type A = { "r": Float64 }
+type B = { "w": Float64 }
+type S1 = A | B
+val f = (x: S1 | Int32 | Null): String =>
+  match x
+    is Null => "null"
+    is S1 => "shape"
+print(f(null))
+"#);
+    assert!(err.contains("non-exhaustive match: the following types are not covered: Int32"), "{err}");
+}
+
+/// #180: a recursive record with a second nullable field must not report its own `is Node` arm
+/// as non-covering (the exact repro from the issue must type-check).
+#[test]
+fn test_recursive_record_two_nullable_fields_exhaustive() {
+    let (ok, out) = check_source(r#"import { print } from "std/io"
+
+type Node = { "v": Int32, "next": Node | Null, "w": Int32 | Null }
+
+val mk = (): Node => { "v": 1, "next": { "v": 2, "next": null, "w": null }, "w": null }
+val n = mk()
+val nx = n["next"]
+match nx
+  is Null => print("no next")
+  is Node => print(nx["v"])
+"#);
+    assert!(ok, "expected the match to type-check, got:\n{out}");
+    assert!(!out.contains("non-exhaustive"), "{out}");
+}
+
+/// #180: the same record walked through the `else` arm runs and prints the nested value.
+#[test]
+fn test_recursive_record_two_nullable_fields_runs() {
+    let output = run(r#"import { print } from "std/io"
+
+type Node = { "v": Int32, "next": Node | Null, "w": Int32 | Null }
+
+val mk = (): Node => { "v": 1, "next": { "v": 2, "next": null, "w": null }, "w": null }
+val n = mk()
+val nx = n["next"]
+match nx
+  is Null => print("no next")
+  else => print(nx["v"])
+"#);
+    assert_eq!(output, vec!["2"]);
+}
+
+/// #184: bindings from object patterns over a union keep their variant types when the return type
+/// is inferred (fixed on master by #203; regression test).
+#[test]
+fn test_object_pattern_bindings_typed_with_inferred_return() {
+    let output = run(r#"import { print } from "std/io"
+import { map } from "std/iter"
+
+type Sh = { "k": "c", "r": Int32 } | { "k": "s", "w": Int32, "h": Int32 }
+val s: Sh = { "k": "c", "r": 3 }
+val f = (x: Sh) =>
+  match x
+    is { "k": "c", "r": r } => r
+    is { "k": "s", "w": w, "h": h } => w
+print(f(s) + 1)
+val ar = [s].map(x =>
+  match x
+    is { "k": "c", "r": r } => r
+    is { "k": "s", "w": w, "h": h } => w)
+print(ar[0] + 1)
+"#);
+    assert_eq!(output, vec!["4", "4"]);
+}
+
+/// #195: `X | Null` passed to a `T | Null` parameter binds `T = X` (the shared `Null` cancels).
+#[test]
+fn test_generic_nullable_param_binds_inner_type() {
+    let output = run(r#"import { print } from "std/io"
+type P = { "x": Int32 }
+
+val mapOpt = <T, U>(x: T | Null, f: (T) => U): U | Null =>
+  match x
+    is Null => null
+    else => f(x)
+
+print(mapOpt(3, n => n + 1))
+val nn: Int32 | Null = null
+print(mapOpt(nn, n => n + 1))
+val pn: P | Null = { "x": 5 }
+print(mapOpt(pn, p => p["x"] * 2))
+"#);
+    assert_eq!(output, vec!["4", "null", "10"]);
+}
+
+/// #196: an empty `[]` element beside a concrete array element must not stop `T` being inferred.
+#[test]
+fn test_flatten_with_empty_array_element() {
+    let output = run(r#"import { print } from "std/io"
+import { flatten } from "std/iter"
+print([[1], [2, 3]].flatten())
+print([[1], []].flatten())
+print([[], [1]].flatten())
+print([[1], [], [2]].flatten())
+"#);
+    assert_eq!(output, vec!["[1, 2, 3]", "[1]", "[1]", "[1, 2]"]);
+}
+
+/// #197: only the escapes in spec 2.5.1 are accepted; everything else is a diagnostic.
+#[test]
+fn test_invalid_string_escapes_rejected() {
+    for (lit, msg) in [
+        (r#""[\q]""#, "unknown escape sequence `\\q`"),
+        (r#""[\x41]""#, "unknown escape sequence `\\x`"),
+        (r#""C:\path""#, "unknown escape sequence `\\p`"),
+        (r#""[\u0041]""#, "invalid unicode escape: expected `\\u{HHHH}`"),
+        (r#""[\u{110000}]""#, "invalid unicode escape `\\u{110000}`"),
+        (r#""[\u{zz}]""#, "invalid unicode escape `\\u{zz}`"),
+        (r#""[\u{}]""#, "invalid unicode escape `\\u{}`"),
+        (r#""[\u{41]""#, "unterminated unicode escape"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nprint({lit})\n"));
+        assert!(err.contains(msg), "literal {lit}: expected `{msg}`, got:\n{err}");
+    }
+}
+
+#[test]
+fn test_valid_string_escapes_accepted() {
+    let output = run(r#"import { print } from "std/io"
+print("a\tb\\c\"d\u{41}\$x")
+print("${1 + 1}\u{1F600}")
+"#);
+    assert_eq!(output, vec!["a\tb\\c\"dA$x", "2😀"]);
+}
+
+/// #180 review: `Named`/`Object` coverage must not match by bare name across modules. An imported
+/// recursive `Node` is NOT covered by an `is Node` arm naming a different local `Node`.
+#[test]
+fn test_same_named_local_type_does_not_cover_imported_recursive_node() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_samename_{}", id));
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("a.lin"), r#"type Node = { "v": Int32, "next": Node | Null, "w": Int32 | Null }
+export val first = (): Node | Null => { "v": 1, "next": null, "w": null }
+"#).unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, r#"import { print } from "std/io"
+import { first } from "./a"
+type Node = { "s": String }
+val nx = first()
+match nx
+  is Null => print("none")
+  is Node => print("node")
+"#).unwrap();
+    let out = lin_cmd().args(["check", main.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert!(!out.status.success(), "expected non-exhaustive error, got:\n{text}");
+    assert!(text.contains("non-exhaustive match: the following types are not covered: Node"), "{text}");
+}
+
+/// #195 review: the checker and the monomorphizer must bind a variable seen at two types the
+/// same way (the wider `Int32 | Null` wins), including a runtime `null`.
+#[test]
+fn test_generic_conflicting_bindings_join_consistently() {
+    let output = run(r#"import { print } from "std/io"
+val pick = <T>(b: T | Null, a: T): T | Null => b ?? a
+val x: Int32 | Null = 5
+val y: Int32 | Null = null
+print(pick(x, y))
+print(pick(y, x))
+print(pick(y, y))
+"#);
+    assert_eq!(output, vec!["5", "5", "null"]);
+}
+
+/// #197 review: a bad escape in an object-type key, a string singleton type, an object pattern
+/// key and an import path reports the escape error, not a generic one.
+#[test]
+fn test_invalid_escape_reported_in_type_and_pattern_positions() {
+    for (src, what) in [
+        ("type T = { \"a\\q\": Int32 }\n", "type key"),
+        ("type T = \"a\\q\"\n", "string singleton type"),
+        ("val f = (x: AnyVal) =>\n  match x\n    is { \"a\\q\": v } => v\n    else => 0\n", "pattern key"),
+        ("import { z } from \"a\\q\"\n", "import path"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains("unknown escape sequence `\\q`"), "{what}: {err}");
+    }
+}
+
+/// #196 review: an empty literal's type slot is tracked by its own element index, so a spread
+/// before or after it cannot be updated by mistake.
+#[test]
+fn test_flatten_empty_literal_after_spread_of_empties() {
+    let output = run(r#"import { print } from "std/io"
+import { flatten } from "std/iter"
+val e: Int32[][] = [[2]]
+print([[1], ...e, []].flatten())
+print([[], ...e, [3]].flatten())
+"#);
+    assert_eq!(output, vec!["[1, 2]", "[2, 3]"]);
+}

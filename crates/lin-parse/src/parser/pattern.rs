@@ -106,6 +106,11 @@ impl Parser {
         match self.peek_kind() {
             TokenKind::LBrace => self.parse_object_pattern(),
             TokenKind::LBracket => self.parse_array_pattern(),
+            TokenKind::InvalidString(_) => {
+                let span = self.current_span();
+                self.report_invalid_string();
+                Pattern::Literal(Box::new(Expr::StringLit(String::new(), span)))
+            }
             TokenKind::StringLit(_) => {
                 let span = self.current_span();
                 if let TokenKind::StringLit(s) = self.advance_kind() {
@@ -183,9 +188,10 @@ impl Parser {
             }
 
             // Could be "key": pattern or just name (shorthand)
-            if let TokenKind::StringLit(_) = self.peek_kind() {
+            let bad_key = self.report_invalid_string();
+            if bad_key || matches!(self.peek_kind(), TokenKind::StringLit(_)) {
                 let key_span = self.current_span();
-                let key = if let TokenKind::StringLit(s) = self.advance_kind() { s } else { String::new() };
+                let key = if bad_key { String::new() } else if let TokenKind::StringLit(s) = self.advance_kind() { s } else { String::new() };
                 if self.check(TokenKind::Colon) {
                     self.advance();
                     self.skip_newlines();

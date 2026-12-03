@@ -174,6 +174,19 @@ fn check_union_exhaustiveness(
             _ => None,
         }
     }).collect();
+    // An `is <UnionAlias>` arm tests the whole union at runtime, so it covers every member of that
+    // union: flatten union-typed arms into their members (#175).
+    let covered: Vec<&Type> = {
+        fn flat<'a>(t: &'a Type, out: &mut Vec<&'a Type>) {
+            match t {
+                Type::Union(ms) => ms.iter().for_each(|m| flat(m, out)),
+                _ => out.push(t),
+            }
+        }
+        let mut out = Vec::new();
+        covered.into_iter().for_each(|t| flat(t, &mut out));
+        out
+    };
 
     // `is Error` desugars to a value-constrained object pattern `{ "type": "error", .. }`
     // (ADR-031), so it is NOT a `TypeCheck` arm. Recognise it here so it counts as covering the
@@ -457,6 +470,20 @@ fn types_overlap(a: &Type, b: &Type) -> bool {
     if a == b {
         return true;
     }
+    // A self-referential alias reference `Named("Node")` (a recursive field's type) and the
+    // resolved record it names (`Object { name: Some("Node"), .. }`, what an `is Node` arm
+    // carries) are the same type — their bodies differ only in expansion depth (#180).
+    match (a, b) {
+        // Names are bare display strings with no module scope, so a name match alone could equate
+        // an imported recursive `Node` with a local, unrelated `Node`. Require the record to
+        // actually self-reference `n` (a recursive alias), which a same-named plain record
+        // cannot satisfy.
+        (Type::Named(n), Type::Object { name: Some(m), fields, .. })
+        | (Type::Object { name: Some(m), fields, .. }, Type::Named(n)) => {
+            return n == m && fields.values().any(|f| mentions_named(f, n));
+        }
+        _ => {}
+    }
     // Int8/Int16/Int32/UInt8/UInt16/UInt32 all have tag 2 — an `is Int32` arm covers Int32 only.
     // We match exactly here: coverage is per-type, not per-tag.
     false
@@ -467,6 +494,16 @@ fn type_admits_null(t: &Type) -> bool {
     match t {
         Type::Null => true,
         Type::Union(vs) => vs.iter().any(type_admits_null),
+        _ => false,
+    }
+}
+
+/// True if `t` mentions `Named(n)` anywhere (directly, or inside a union / array member).
+fn mentions_named(t: &Type, n: &str) -> bool {
+    match t {
+        Type::Named(m) => m == n,
+        Type::Union(ms) | Type::FixedArray(ms) => ms.iter().any(|m| mentions_named(m, n)),
+        Type::Array(e) => mentions_named(e, n),
         _ => false,
     }
 }
