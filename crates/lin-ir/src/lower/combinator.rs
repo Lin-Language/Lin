@@ -402,6 +402,12 @@ pub(crate) fn inline_lambda_body_tracking_elem_boxes(
             // A boxed element bound to a `T | Null` sealed-record param is a FRESH +1 `nr_proj` projection
             // that the inline body scope must release (no other owner).
             register_nr_projection(*t, bound, arg_ty, &param.ty, builder);
+            // An unsealed object / boxed value bound to a SEALED-record param (`(acc: Rec, k) => …`)
+            // is PROJECTED into a fresh +1 packed struct that nothing else owns: the inline body
+            // scope releases it (kept if the body returns the param itself) — #201.
+            if bound != *t && is_sealed_scalar_repr(&param.ty) {
+                builder.register_owned(bound, param.ty.clone());
+            }
             // A SCALAR→union bind allocated a fresh box shell (`bound != *t`, arg is a flat scalar,
             // param is a union). Track it so the caller reclaims the shell after the body. Excludes
             // the no-op case (`bound == *t`, same repr) and heap-element coercions (handled elsewhere).
@@ -605,13 +611,21 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
     // (The checker normally PADS a shorter callback to the expected arity, but this stays correct
     // even for a callback value that reached here un-padded.)
     let n = param_tys.len();
+    // Args that `coerce_arg_to_param` BOXED here (a concrete element passed to a union/Json
+    // callback param) are fresh per-call `TaggedVal*` shells nothing else tracks: reclaim them
+    // after the call (#202/#185: one leaked shell per element per call).
+    let mut fresh_boxes: Vec<(Temp, Type)> = Vec::new();
     let call_args: Vec<Temp> = raw_args
         .iter()
         .take(n)
         .enumerate()
         .map(|(i, (t, ty))| {
             let pty = param_tys.get(i);
-            coerce_arg_to_param(*t, ty, pty, builder)
+            let arg = coerce_arg_to_param(*t, ty, pty, builder);
+            if arg != *t {
+                fresh_boxes.push((arg, ty.clone()));
+            }
+            arg
         })
         .collect();
     let dst = builder.alloc_temp(ret_ty.clone());
@@ -621,6 +635,23 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
         args: call_args,
         ret_ty: ret_ty.clone(),
     });
+    // Only when the result cannot alias an arg box (a plain scalar such as a predicate's Bool).
+    if matches!(ret_ty, Type::Bool) {
+        for (bx, orig_ty) in fresh_boxes {
+            // A box that OWNS its payload (sealed record / sum node: `lin_box_record` retains,
+            // sum boxing materializes a fresh map) needs a full release; a borrowing shell
+            // (String/Array/Map/scalar: `lin_box_str` etc. take no reference) only its shell freed.
+            if is_sealed_scalar_repr(&orig_ty)
+                || is_nullable_sealed_record(&orig_ty)
+                || is_nullable_sum(&orig_ty)
+                || crate::repr::sum_type_eligible(&orig_ty)
+            {
+                builder.emit(Instruction::Release { val: bx, ty: Type::TypeVar(u32::MAX) });
+            } else {
+                builder.emit(Instruction::FreeBoxShell { val: bx });
+            }
+        }
+    }
     dst
 }
 
@@ -3968,12 +3999,12 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             b.terminate(Terminator::CondJump { cond: keep, then_block: keep_block, else_block: drop_block });
             b.switch_to(keep_block);
             push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
-            free_combinator_elem_box(elem, &elem_ty, b);
-            free_combinator_sum_elem(elem, &elem_ty, b);
+            free_combinator_elem_box_full(elem, &elem_ty, b);
+            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(drop_block);
             free_combinator_elem_box_full(elem, &elem_ty, b);
-            free_combinator_sum_elem(elem, &elem_ty, b);
+            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
@@ -4013,15 +4044,15 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             // reference (retain on a tagged concrete-rc push; see `push_output`). The push consumed
             // the per-element box's inner; reclaim only the box SHELL (shell-only — see helper doc).
             push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
-            free_combinator_elem_box(elem, &elem_ty, b);
-            free_combinator_sum_elem(elem, &elem_ty, b);
+            free_combinator_elem_box_full(elem, &elem_ty, b);
+            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(drop_block);
             // SKIP: the element is dropped, nothing owns it — FULLY release the per-element box
             // (shell + the inner +1 that `lin_array_get_tagged` retained), else every skipped
             // element's inner leaks (the `filter`-over-`split` residual).
             free_combinator_elem_box_full(elem, &elem_ty, b);
-            free_combinator_sum_elem(elem, &elem_ty, b);
+            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
@@ -4040,13 +4071,13 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         b.switch_to(keep_block);
         // KEEP: retain on the tagged concrete-rc push, then reclaim the box shell.
         push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
-        free_combinator_elem_box(elem, &elem_ty, b);
-        free_combinator_sum_elem(elem, &elem_ty, b);
+        free_combinator_elem_box_full(elem, &elem_ty, b);
+        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         b.terminate(Terminator::Jump(join_block));
         b.switch_to(drop_block);
         // SKIP: fully release the dropped element's box.
         free_combinator_elem_box_full(elem, &elem_ty, b);
-        free_combinator_sum_elem(elem, &elem_ty, b);
+        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         b.terminate(Terminator::Jump(join_block));
         b.switch_to(join_block);
     });

@@ -1206,6 +1206,14 @@ pub(crate) fn try_lower_sum_literal(
         let raw_owned = builder.is_owned_in_scope(*t_raw);
         let coerce_fired = t_coerced != t_raw;
         let pfb_provides_plus1 = coerce_fired && raw_owned;
+        // The coerced child is a fresh +1 projection that `coerce_to_slot_type_owning_bind`
+        // REGISTERED for this scope (e.g. a sealed variant record `Num` projected into the sum's
+        // child slot): MOVE that +1 into the node instead of leaving the scope to release it (a
+        // double-release of the child; #204).
+        if coerce_fired && builder.is_owned_in_scope(*t_coerced) {
+            builder.unregister_owned_once(*t_coerced);
+            continue;
+        }
         if !pfb_provides_plus1 {
             builder.transfer_into_container(*t_coerced, src, true);
         }

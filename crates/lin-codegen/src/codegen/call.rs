@@ -93,6 +93,9 @@ impl<'ctx> Codegen<'ctx> {
             fwd_args.push(wf.get_nth_param(0).unwrap().into());
         }
         let mut projected_sum_args: Vec<(BasicValueEnum<'ctx>, Type)> = Vec::new();
+        // A sealed-record arg is likewise projected into a FRESH +1 packed struct the wrapper owns
+        // (`unbox_value` → `sealed_project_from_hint`); the body only borrows it, so release after.
+        let mut projected_sealed_args: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = Vec::new();
         for i in 0..n_args {
             let boxed_arg = wf.get_nth_param((i + 1) as u32).unwrap();
             // Concrete param type for the body's nth real argument. Prefer the true Lin type;
@@ -132,9 +135,17 @@ impl<'ctx> Codegen<'ctx> {
                     projected_sum_args.push((unboxed, sum_ty));
                 }
             }
+            if unboxed.is_pointer_value() {
+                if let Some(f) = Self::sealed_scalar_fields(&lin_ty) {
+                    projected_sealed_args.push((unboxed, f.clone()));
+                }
+            }
             fwd_args.push(unboxed.into());
         }
         let call = self.builder.call(named_fn, &fwd_args, "wfwd");
+        for (node, fields) in projected_sealed_args {
+            self.emit_sealed_release(node, &fields);
+        }
         for (node, sum_ty) in projected_sum_args {
             let total = Self::sumnode_total_size(&sum_ty);
             let size = self.context.i64_type().const_int(total, false);
@@ -195,7 +206,19 @@ impl<'ctx> Codegen<'ctx> {
                 };
                 // Union/Json/Named values arrive already boxed; pass through. Everything else
                 // (scalars, Str, Array, Object) is boxed into a TaggedVal*.
-                if Self::is_union_type(&lin_ty) { rv } else { self.box_value(rv, &lin_ty) }
+                if Self::is_union_type(&lin_ty) { rv } else {
+                    let boxed_rv = self.box_value(rv, &lin_ty);
+                    // A SEALED-record return is an owned +1 packed struct that `box_value`
+                    // MATERIALIZES into a fresh boxed map (a copy): the original struct is
+                    // otherwise orphaned (#201).
+                    if rv.is_pointer_value() {
+                        if let Some(f) = Self::sealed_scalar_fields(&lin_ty) {
+                            let f = f.clone();
+                            self.emit_sealed_release(rv, &f);
+                        }
+                    }
+                    boxed_rv
+                }
                 }
             }
             None => ptr_ty.const_null().into(),
