@@ -710,6 +710,12 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // A boxed union arg into a `T | Null` sealed-record param is PROJECTED into a fresh +1
         // struct (#123 family): reclaim it with the call's arg scope.
         let _ = register_nr_projection(arg, dst, arg_ty, param_ty, builder);
+        // #224: a raw `*SumNode` arg flowing into a CONCRETE (non-union) param — `keys(sum)` /
+        // `values(sum)` take `{ K: V }` — is MATERIALIZED to a fresh +1 `LinMap`, independent of the
+        // node. Own it so the call scope releases it (it leaked the whole materialized map per call).
+        if crate::repr::sum_type_eligible(arg_ty) && !is_union_ty(param_ty) && is_rc_type(param_ty) {
+            builder.register_owned(dst, param_ty.clone());
+        }
         // A `Named` (unexpanded recursive-alias) arg into a SEALED scalar-record param — e.g. an
         // element read from a `Tree[]` field (`kids.for(k => walk(k))`) — is PROJECTED by the unbox
         // into a fresh +1 struct that the callee only borrows. Reclaim it with the call's arg scope,
@@ -790,7 +796,17 @@ pub(crate) fn try_lower_sealed_literal(
         .iter()
         .map(|(k, v)| {
             let t = lower_expr(v, builder, ctx);
-            (k.clone(), coerce_tuple_field_to_flat(t, &v.ty(), target_fields.get(k), builder))
+            let vty = v.ty();
+            // #224: a BOXED (union / Json) value flowing into a raw nullable-record slot (`m: M | Null`
+            // filled by `if c then {..} else null`, whose type is the anonymous union) must be
+            // PROJECTED to the raw `*sealed M` / null first — storing the box pointer in the slot made
+            // every later read walk a TaggedVal as a struct.
+            if let Some(ft) = target_fields.get(k) {
+                if is_nullable_sealed_record(ft) && is_fresh_nr_projection(&vty, ft) {
+                    return (k.clone(), coerce_to_slot_type_owning_bind(t, &vty, ft, builder));
+                }
+            }
+            (k.clone(), coerce_tuple_field_to_flat(t, &vty, target_fields.get(k), builder))
         })
         .collect();
     let dst = builder.alloc_temp(slot_ty.clone());

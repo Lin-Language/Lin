@@ -653,7 +653,8 @@ impl Type {
                 for m in members {
                     match m {
                         Type::Null => {}
-                        Type::Named(_) => { has_named = true; }
+                        // #224: a `Named(sum) | Null` slot names a SUM, not a sealed record.
+                        Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; }
                         _ => { only_named_or_null = false; break; }
                     }
                 }
@@ -967,6 +968,7 @@ impl Type {
     /// expands `type n = …`, and by the checker for every top-level alias). See
     /// the sum gate (`sum_type_discriminant`, #163). Returns true when the alias is (now) registered.
     pub fn register_sum_alias(name: &str, ty: &Type) -> bool {
+        Type::register_union_alias(name, ty);
         // A sum with NULLABLE self-children (`Expr | Null` inside a variant, ADR-100) is only
         // eligible once its alias is registered (the gate checks the registry to tell a nullable
         // sum child from a variant record's own nullable self-reference), so register the
@@ -986,6 +988,60 @@ impl Type {
             }
             return false;
         }
+        true
+    }
+
+    /// True when `ty` mentions `Named(name)` anywhere (the cycle-breaking reference the resolver
+    /// leaves for a recursive alias).
+    fn mentions_named(ty: &Type, name: &str) -> bool {
+        match ty {
+            Type::Named(n) => n == name,
+            Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => {
+                Type::mentions_named(t, name)
+            }
+            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(|t| Type::mentions_named(t, name)),
+            Type::Object { fields, .. } => fields.values().any(|t| Type::mentions_named(t, name)),
+            Type::Map { key, value, .. } => Type::mentions_named(key, name) || Type::mentions_named(value, name),
+            _ => false,
+        }
+    }
+
+    /// True iff a `Named(name) | Null` slot names a UNION (a sum or other multi-variant union), not a
+    /// raw sealed-record pointer (#224). `Named(n)` only ever arises as the cycle-breaking reference
+    /// INSIDE alias `n`'s own expansion, so the check is structural, never a bare-name lookup: some
+    /// registered expansion under `name` must be a recursive union that mentions `Named(name)`, and no
+    /// SELF-REFERENTIAL sealed-record layout may be registered under the same name (an unrelated
+    /// module's recursive record `name` would make the reference ambiguous — then the old record
+    /// reading stands). A non-recursive same-named record (`std/datetime`'s `Duration`) can never
+    /// produce `Named("Duration")`, so it neither matches nor conflicts.
+    pub fn is_sum_alias_name(name: &str) -> bool {
+        let union_hit = UNION_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))
+            || SUM_ALIASES.with(|m| {
+                m.borrow().get(name).is_some_and(|v| v.iter().any(|(_, u)| Type::mentions_named(u, name)))
+            });
+        union_hit
+            && !RECORD_ALIASES.with(|m| {
+                m.borrow().get(name).is_some_and(|v| {
+                    v.iter().any(|f| f.values().any(|t| Type::mentions_named(t, name)))
+                })
+            })
+    }
+
+    /// Record that alias `name` expands to the RECURSIVE multi-variant union `ty` (two or more
+    /// non-Null members, mentioning `Named(name)`). The expansion is stored with the name and deduped
+    /// structurally. A `T | Null` alias is a nullable record and is NOT registered.
+    pub fn register_union_alias(name: &str, ty: &Type) -> bool {
+        let Type::Union(vs) = ty else { return false };
+        if vs.iter().filter(|m| !matches!(m, Type::Null)).count() < 2 || !Type::mentions_named(ty, name) {
+            return false;
+        }
+        UNION_ALIASES.with(|m| {
+            let mut m = m.borrow_mut();
+            let v = m.entry(name.to_string()).or_default();
+            if !v.contains(ty) {
+                v.push(ty.clone());
+            }
+        });
         true
     }
 
@@ -1072,6 +1128,11 @@ impl Type {
             }
         }
         for (n, ty) in entries {
+            if let Some(un) = n.strip_prefix(UNION_ALIAS_PREFIX) {
+                Type::register_union_alias(un, ty);
+                continue;
+            }
+            Type::register_union_alias(n, ty);
             if let Some(tags) = Type::candidate_sum_tags(ty) {
                 Type::insert_sum_alias(n, tags, ty.clone());
             }
@@ -1108,6 +1169,7 @@ impl Type {
     /// Forget every registered sum alias (a new compilation starts).
     pub fn clear_sum_aliases() {
         SUM_ALIASES.with(|m| m.borrow_mut().clear());
+        UNION_ALIASES.with(|m| m.borrow_mut().clear());
         RECORD_ALIASES.with(|m| m.borrow_mut().clear());
     }
 
@@ -1178,11 +1240,18 @@ thread_local! {
     /// Each entry keeps the expanded union too, so lookups compare layout, not just the name.
     static SUM_ALIASES: RefCell<std::collections::HashMap<String, Vec<(Vec<String>, Type)>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// Names of aliases whose expansion is a multi-variant UNION (an eligible sum or not): a
+    /// `Named(n) | Null` slot over one of them is a union, never a raw sealed-record pointer (#224).
+    static UNION_ALIASES: RefCell<std::collections::HashMap<String, Vec<Type>>> =
+        RefCell::new(std::collections::HashMap::new());
     /// Resolved non-generic SEALED RECORD aliases (ADR-101): the sum gate admits a variant field
     /// `Named(n) | Null` as a nullable record slot only when `n` is one of these.
     static RECORD_ALIASES: RefCell<std::collections::HashMap<String, Vec<IndexMap<String, Type>>>> =
         RefCell::new(std::collections::HashMap::new());
 }
+
+/// Prefix marking a `TypedModule.sum_aliases` entry that records a union alias (no sum gate).
+pub const UNION_ALIAS_PREFIX: &str = "union:";
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

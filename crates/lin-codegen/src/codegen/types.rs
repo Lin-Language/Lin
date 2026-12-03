@@ -610,7 +610,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Union(members) if {
                 let mut has_named = false;
                 let mut ok = true;
-                for m in members { match m { Type::Null => {} Type::Named(_) => { has_named = true; } _ => { ok = false; break; } } }
+                for m in members { match m { Type::Null => {} Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; } _ => { ok = false; break; } } }
                 has_named && ok
             } => Some(Self::KIND_SEALED),
             _ => None,
@@ -701,7 +701,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Union(members) if {
                 let mut has_named = false;
                 let mut ok = true;
-                for m in members { match m { Type::Null => {} Type::Named(_) => { has_named = true; } _ => { ok = false; break; } } }
+                for m in members { match m { Type::Null => {} Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; } _ => { ok = false; break; } } }
                 has_named && ok
             } => Some(Self::NKIND_SEALED),
             _ => None,
@@ -899,7 +899,11 @@ impl<'ctx> Codegen<'ctx> {
         for m in members {
             match m {
                 Type::Null => {}
-                Type::Named(_) => { has_named = true; }
+                // #224: `Named(sum) | Null` names a SUM, not a sealed record — never a raw `*sealed`.
+                Type::Named(n) => {
+                    if Type::is_sum_alias_name(n) { return false; }
+                    has_named = true;
+                }
                 _ => return false,
             }
         }
@@ -931,12 +935,28 @@ impl<'ctx> Codegen<'ctx> {
             .collect()
     }
 
+    /// `Union([Named(n), Null])` where `n` names a registered sum/union alias: an 8-byte nullable
+    /// pointer slot inside a sum node (ADR-100 nullable child). Outside a sum node such a slot is NOT a
+    /// sealed-record pointer (#224), which is why `sealed_field_kind` no longer claims it.
+    fn is_nullable_sum_alias_ref(fty: &Type) -> bool {
+        let Type::Union(ms) = fty else { return false };
+        let mut named = false;
+        for m in ms {
+            match m {
+                Type::Null => {}
+                Type::Named(n) if Type::is_sum_alias_name(n) => named = true,
+                _ => return false,
+            }
+        }
+        named
+    }
+
     /// Byte width of one variant-payload field SLOT. A scalar occupies its natural width (1/2/4/8); a
     /// RECURSIVE child (`Type::Named`, Stage 2) occupies an 8-byte `*SumNode` pointer slot. A HEAP
     /// field (String/Array/nested-sealed, Stage 3) occupies an 8-byte owned pointer slot (same as the
     /// recursive child — both are RC heap pointers). Scalars use their natural width.
     fn sumnode_slot_size(fty: &Type) -> u64 {
-        if matches!(fty, Type::Named(_)) || Type::nullable_sum(fty).is_some() {
+        if matches!(fty, Type::Named(_)) || Type::nullable_sum(fty).is_some() || Self::is_nullable_sum_alias_ref(fty) {
             // recursive child: owned *SumNode pointer slot. A NULLABLE child (ADR-100) is the same
             // slot — `Named(self) | Null` (KIND_SEALED below would agree) or, in a narrowed
             // variant whose child the checker unrolled, the `S | Null` union itself.

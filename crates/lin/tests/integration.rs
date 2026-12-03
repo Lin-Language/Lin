@@ -36902,3 +36902,194 @@ print(b(2))
     );
     assert_eq!(output, vec!["3", "20"]);
 }
+
+#[test]
+fn test_sum_record_field_pointing_back_to_sum_reads_correctly() {
+    // Issue #224 (1): `Meta = { "parent": Expr | Null }` names the SUM `Expr`; `Named(sum) | Null` was
+    // taken for a nullable sealed-record pointer, so `parent` read as `{}` / `m is Meta` failed.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Meta = { "file": String, "parent": Expr | Null }
+type Num = { "k": "num", "v": Int64, "meta": Meta | Null }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+val a: Expr = { "k": "num", "v": 7, "meta": null }
+val b: Expr = { "k": "num", "v": 9, "meta": { "file": "f.lin", "parent": a } }
+match b
+  is Num =>
+    val m = b["meta"]
+    match m
+      is Meta =>
+        print(m["file"])
+        val p = m["parent"]
+        match p
+          is Num => print(p["v"])
+          else => print("other")
+      else => print("nometa")
+  else => print("add")
+print(b)
+"#);
+    assert_eq!(output, vec![
+        "f.lin",
+        "7",
+        r#"{"k": "num", "v": 9, "meta": {"file": "f.lin", "parent": {"k": "num", "v": 7, "meta": null}}}"#,
+    ]);
+}
+
+#[test]
+fn test_sum_variant_with_self_alias_and_sum_child() {
+    // Issue #224 (2): `B = { "c": B | Null, "e": E | Null }` has BOTH a self-alias child and a sum child;
+    // the `E | Null` slot was taken for a sealed-record pointer (wrong values / segfault).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "c": B | Null, "e": E | Null }
+type E = A | B
+val mk = (d: Int32): E =>
+  if d == 0 then { "k": "a", "n": 1 } else { "k": "b", "c": null, "e": mk(d - 1) }
+val sumE = (x: E | Null): Int32 => match x
+  is A => x["n"]
+  is B => sumE(x["e"]) + sumE(x["c"]) + 10
+  else => 0
+print(sumE(mk(4)))
+val b: B = { "k": "b", "c": { "k": "b", "c": null, "e": { "k": "a", "n": 2 } }, "e": { "k": "a", "n": 3 } }
+print(b)
+val c = b["c"]
+match c
+  is B => print(c["e"])
+  else => print("none")
+val x: E = { "k": "b", "c": { "k": "b", "c": null, "e": { "k": "a", "n": 5 } }, "e": { "k": "a", "n": 3 } }
+match x
+  is B =>
+    val e = x["e"]
+    match e
+      is A => print(e["n"])
+      else => print("no")
+  else => print("a")
+"#);
+    assert_eq!(output, vec![
+        "41",
+        r#"{"k": "b", "c": {"k": "b", "c": null, "e": {"k": "a", "n": 2}}, "e": {"k": "a", "n": 3}}"#,
+        r#"{"k": "a", "n": 2}"#,
+        "3",
+    ]);
+}
+
+#[test]
+fn test_frozen_sum_releases_node_once() {
+    // Issue #224 (3): `frozen(sum)` passed the raw `*SumNode` to `lin_freeze` as a box and returned it as
+    // a second owner, so the node was released twice (heap-use-after-free under ASan).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { frozen } from "std/async"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "l": E | Null, "n": Int32 }
+type E = A | B
+val x: E = { "k": "b", "l": { "k": "a", "n": 1 }, "n": 2 }
+val f = frozen(x)
+print(f)
+match f
+  is B => print(f["n"])
+  else => print("a")
+"#);
+    assert_eq!(output, vec![r#"{"k": "b", "l": {"k": "a", "n": 1}, "n": 2}"#, "2"]);
+}
+
+#[test]
+fn test_record_literal_if_null_field_into_nullable_record_slot() {
+    // Issue #224 (4): `{ "m": if c then { .. } else null }` stored the boxed `if` value raw in the
+    // nullable-record slot `m: M | Null` (crash on release / read).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type M = { "line": Int32 }
+type R = { "k": "r", "m": M | Null }
+val mk = (d: Int32): R => { "k": "r", "m": if d > 0 then { "line": d } else null }
+print(mk(3))
+print(mk(0))
+val r = mk(2)
+print(r["m"]["line"])
+"#);
+    assert_eq!(output, vec![r#"{"k": "r", "m": {"line": 3}}"#, r#"{"k": "r", "m": null}"#, "2"]);
+}
+
+#[test]
+fn test_keys_of_sum_does_not_leak_materialised_map() {
+    // Issue #224 (5): `keys(sum)` materialises the node into a fresh map that was never released.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "l": E | Null, "n": Int32 }
+type E = A | B
+var total = 0
+range(0, 400000).for(i =>
+  val x: E = { "k": "b", "l": { "k": "a", "n": i }, "n": 2 }
+  total = total + keys(x).length()
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["1200000"]);
+}
+
+#[test]
+fn test_nullable_record_string_field_in_match_arm_does_not_leak() {
+    // Issue #224 (6): `e["meta"]["file"]` over a boxed union receiver leaked the intermediate and the
+    // final box (the IR cloned codegen's already-owned result and never released the nullable box).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Meta = { "file": String, "line": Int32 }
+type Num = { "k": "num", "v": Int64, "meta": Meta | Null }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+val f = (x: Expr): Int32 => match x
+  is Num =>
+    val s = x["meta"]["file"]
+    match s
+      is String => 1
+      else => 0
+  else => 0
+var total = 0
+range(0, 300000).for(i =>
+  val e: Expr = { "k": "num", "v": i, "meta": { "file": "abcdefghijklmnopqrstuvwxyz", "line": 1 } }
+  total = total + f(e)
+)
+print(total)
+val e0: Expr = { "k": "num", "v": 7, "meta": { "file": "abc", "line": 1 } }
+print(e0["meta"]["file"])
+"#);
+    assert_eq!(output, vec!["300000", "abc"]);
+}
+
+#[test]
+fn test_union_alias_slot_is_not_confused_with_same_named_stdlib_record() {
+    // Issue #224 review: the union-alias registry is structural, not keyed by bare name. A user
+    // `type Duration = Num | Add` used as `"parent": Duration | Null` works while `std/datetime`
+    // (which exports a record also called `Duration`) is imported.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { Duration as StdDuration } from "std/datetime"
+type Meta = { "file": String, "parent": Duration | Null }
+type Num = { "k": "num", "v": Int64, "meta": Meta | Null }
+type Add = { "k": "add", "l": Duration, "r": Duration }
+type Duration = Num | Add
+val a: Duration = { "k": "num", "v": 7, "meta": null }
+val b: Duration = { "k": "num", "v": 9, "meta": { "file": "f.lin", "parent": a } }
+val s: StdDuration = { "millis": 5 }
+match b
+  is Num =>
+    val m = b["meta"]
+    match m
+      is Meta =>
+        print(m["file"])
+        val p = m["parent"]
+        match p
+          is Num => print(p["v"])
+          else => print("other")
+      else => print("nometa")
+  else => print("add")
+print(b)
+print(s)
+"#);
+    assert_eq!(output, vec![
+        "f.lin",
+        "7",
+        r#"{"k": "num", "v": 9, "meta": {"file": "f.lin", "parent": {"k": "num", "v": 7, "meta": null}}}"#,
+        r#"{"millis": 5}"#,
+    ]);
+}
