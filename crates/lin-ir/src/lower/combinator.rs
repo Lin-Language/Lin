@@ -4660,12 +4660,20 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // a union init may alias a borrowed local, and a freshly boxed concrete init shares its
         // inner payload with the raw value that its own scope still releases.
         let boxed = box_to_json(init_raw, &init_ty, builder);
-        let owned = builder.alloc_temp(json.clone());
-        builder.emit(Instruction::CloneBox { dst: owned, src: boxed, ty: json.clone() });
-        if boxed != init_raw {
-            builder.emit(Instruction::FreeBoxShell { val: boxed });
+        if is_sealed_scalar_repr(&init_ty) {
+            // Boxing a sealed record (`lin_box_record`) RETAINS the struct, so the fresh box already
+            // owns an independent +1 on it: take the box as the phi's owned accumulator. Cloning it
+            // and freeing only the shell (below) would strand the box's retain — one leaked sealed
+            // struct per reduce call (#220).
+            boxed
+        } else {
+            let owned = builder.alloc_temp(json.clone());
+            builder.emit(Instruction::CloneBox { dst: owned, src: boxed, ty: json.clone() });
+            if boxed != init_raw {
+                builder.emit(Instruction::FreeBoxShell { val: boxed });
+            }
+            owned
         }
-        owned
     };
     let f = lower_callback_in_safe_ctx(&args[2], builder, ctx);
 
