@@ -185,6 +185,34 @@ impl Parser {
                     }
                     self.expect(TokenKind::RBrace);
                     TypeExpr::IndexSig(Box::new(key_ty), Box::new(val_ty), span)
+                } else if matches!(self.peek_kind(), TokenKind::IntLit(..)) {
+                    // `{ 1 | 3: V }` (#257): an index-signature key must be a type NAME. A closed
+                    // union of int literals is supported only through an alias, where it is sugar
+                    // for a fixed record with keys "1", "3" (spec 5.1.1) — not an int-keyed map.
+                    let hint_span = self.current_span();
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            hint_span,
+                            "an index-signature key must be a type name, not an integer literal",
+                        )
+                        .with_help(
+                            "name the key type first: `type K = 1 | 3` then `{ K: V }` (a closed \
+                             union of integer literals is sugar for a fixed record with keys \
+                             \"1\", \"3\", not an integer-keyed map; use `{ Int32: V }` for a map)",
+                        ),
+                    );
+                    let mut depth: usize = 1;
+                    while !self.is_at_end() && depth > 0 {
+                        match self.peek_kind() {
+                            TokenKind::LBrace => { self.advance(); depth += 1; }
+                            TokenKind::RBrace => {
+                                depth -= 1;
+                                self.advance();
+                            }
+                            _ => { self.advance(); }
+                        }
+                    }
+                    TypeExpr::Object(Vec::new(), span)
                 } else {
                     let mut fields = Vec::new();
                     while !self.check(TokenKind::RBrace) && !self.is_at_end() {

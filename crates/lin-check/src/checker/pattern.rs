@@ -290,7 +290,9 @@ impl Checker {
                     // `T` like `is <Record>` validates its fields. A Json/AnyVal value type has
                     // nothing to check, so it keeps the cheap structural test (O(1)).
                     Type::Map { ref key, ref value, .. } => {
-                        !key.is_integer() && !matches!(**value, Type::TypeVar(_))
+                        // An integer-keyed map ALWAYS needs the deep check (#257): the key kind
+                        // / allowed key set must be validated even when the values are AnyVal.
+                        key.is_integer() || !matches!(**value, Type::TypeVar(_))
                     }
                     // `is <UnionAlias>` where the alias resolves to a union whose members include
                     // at least one non-empty record: a bare tag check matches ANY record for ANY
@@ -301,7 +303,7 @@ impl Checker {
                     Type::Union(ref members) => members.iter().any(|m| {
                         matches!(m, Type::Object { fields, .. } if !fields.is_empty())
                             || matches!(m, Type::Map { key, value, .. }
-                                if !key.is_integer() && !matches!(**value, Type::TypeVar(_)))
+                                if key.is_integer() || !matches!(**value, Type::TypeVar(_)))
                     }),
                     _ => false,
                 };

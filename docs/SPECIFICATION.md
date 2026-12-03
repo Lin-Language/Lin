@@ -536,6 +536,11 @@ type Calendar  = { DayOfWeek: Boolean }
 // type Calendar = { "Monday": Boolean, "Tuesday": Boolean, … , "Sunday": Boolean }
 ```
 
+A closed union of **integer literals** behind an alias behaves the same way: `type K = 1 | 3` then
+`{ K: V }` is sugar for the fixed record `{ "1": V, "3": V }` — it is *not* an integer-keyed map (use
+`{ Int32: V }` for that). The key must be a type name: the inline form `{ 1 | 3: V }` is a
+compile-time error (`an index-signature key must be a type name, not an integer literal`).
+
 This is an ordinary fixed record (not a map): structurally identical to the hand-written form and
 interchangeable with it. Indexing it by a key of the *same* literal union is **provably total** —
 `calendar[dow]` has type `Boolean`, with no `| Null`, because every member of the union is a present
@@ -1168,6 +1173,7 @@ The inner `if`'s `else` is at the same indent as the `if` itself; the outer `mat
 
 - For a named object type `T`, `value is T` is true if `value` is an object that has every field of `T` **present and of the correct type** (checked recursively into nested objects, arrays, and literal-typed fields). Extra fields are permitted — `is` validates field *types*, not field *count*. This is what makes the post-match narrowing to `T` sound (ADR-036): if `value is T` succeeds, `value` genuinely conforms to `T`, so the narrowed field types are not a lie. Field-type checking follows the same structural-validation semantics and number policy as `fromJson` (§19, `std/json`): an integer-typed field requires an in-range integer, a literal-typed field requires the exact value. Because `is` converts nothing, numeric fields must already carry the target representation (#207, consistent with maps below): a `Float64` field requires a float-tagged value (an integer value is not a `Float64`) and an integer field requires an integer-tagged value (a float such as `3.0` is not an integer here). `fromJson` is the converting form.
 - For a string-keyed map type `M = { String: T }`, `value is M` is true if `value` is an object with string keys (not the decode `Error` object) and **every value** conforms to `T` (same validator and number policy as `fromJson`, `std/json`, #148). Because `is` converts nothing, a numeric value must already carry the target representation: a float-valued map requires float-tagged values (an integer value is not a `Float64`), an integer-valued map requires integer values. `fromJson` is the converting form. With `T = AnyVal` there is nothing to check per value and the test is a cheap structural one. A union member that is such a map is checked the same way.
+- For an integer-keyed map type `M = { Int32: T }` (any integer key family), `value is M` is true only if `value` is an int-keyed map whose keys are of that kind and every value conforms to `T`. A string-keyed object such as `{ "x": 2 }` is not an `M`. This is the same descriptor-based check `fromJson`/`validate` use, and it is constant-folded when the static type already is `M`.
 - For a primitive type, `value is T` is true only if the runtime value has that exact type.
 - For a literal, `value is "Dave"` is true only if the value equals the literal.
 
