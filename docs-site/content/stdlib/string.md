@@ -452,9 +452,15 @@ fromCharCode(65)   // "A"
 val lines = (s: String): String[]
 ```
 
-Split `s` into its lines on `\n`.
+Split `s` into its lines on `\n`, `\r\n`, or `\r`; terminators are not included.
 - **`s`** — the source string.
 - **Returns** the array of lines.
+
+**Example:**
+
+```lin
+lines("a\r\nb\rc\nd")   // ["a", "b", "c", "d"]
+```
 
 #### `codePointAt`
 

@@ -1036,7 +1036,7 @@ impl Type {
 
     /// True when `ty` mentions `Named(name)` anywhere (the cycle-breaking reference the resolver
     /// leaves for a recursive alias).
-    fn mentions_named(ty: &Type, name: &str) -> bool {
+    pub fn mentions_named(ty: &Type, name: &str) -> bool {
         match ty {
             Type::Named(n) => n == name,
             Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => {

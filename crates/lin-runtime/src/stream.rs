@@ -670,8 +670,7 @@ impl StreamSource for TakeSource {
     }
 }
 
-/// `lines(s)`: re-frame a `UInt8[]` byte stream into `String` lines (split on `\n`, `\r\n`
-/// tolerated by trimming a trailing `\r`). Buffers partial lines across chunks; flushes a final
+/// `lines(s)`: re-frame a `UInt8[]` byte stream into `String` lines (split on `\n`, `\r\n`, or a lone `\r`). Buffers partial lines across chunks; flushes a final
 /// unterminated line at EOF.
 struct LinesSource {
     up: Upstream,
@@ -682,19 +681,24 @@ struct LinesSource {
     max_line_bytes: usize,
 }
 impl LinesSource {
-    /// Pop the next complete line from `buf` (up to and including a `\n`), returning the line
-    /// bytes WITHOUT the terminator. Returns None if `buf` holds no full line.
+    /// Pop the next complete line from `buf`, returning the line bytes WITHOUT its terminator
+    /// (`\n`, `\r\n`, or a lone `\r`). Returns None if `buf` holds no full line. A `\r` that is
+    /// the last buffered byte is held back until more input (or EOF) shows whether a `\n` follows.
     fn pop_line(&mut self) -> Option<Vec<u8>> {
-        if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
-            line.pop(); // drop '\n'
-            if line.last() == Some(&b'\r') {
-                line.pop(); // drop '\r' (CRLF)
-            }
-            Some(line)
+        let pos = self.buf.iter().position(|&b| b == b'\n' || b == b'\r')?;
+        let term_len = if self.buf[pos] == b'\n' {
+            1
         } else {
-            None
-        }
+            match self.buf.get(pos + 1) {
+                Some(b'\n') => 2,
+                Some(_) => 1,
+                None if self.upstream_done => 1,
+                None => return None,
+            }
+        };
+        let mut line: Vec<u8> = self.buf.drain(..pos + term_len).collect();
+        line.truncate(pos);
+        Some(line)
     }
 }
 impl StreamSource for LinesSource {

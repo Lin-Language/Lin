@@ -142,6 +142,10 @@ pub struct Checker {
     /// (#211). Type names carry no module scope, so exhaustiveness must not equate a `Named(n)` with
     /// a same-named record for these (see `exhaustiveness::types_overlap`).
     ambiguous_type_names: std::collections::HashSet<String>,
+    /// Local alias -> original exported name for `import { Orig as Alias }` type imports. The
+    /// imported body refers to itself as `Named(Orig)`, which must not be resolved through THIS
+    /// module's env when a local type is also called `Orig` (#268).
+    pub(crate) import_type_origins: std::collections::HashMap<String, String>,
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
@@ -247,6 +251,7 @@ impl Checker {
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
             ambiguous_type_names: std::collections::HashSet::new(),
+            import_type_origins: std::collections::HashMap::new(),
             stream_only_calls: Vec::new(),
             param_def_span_types: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -801,6 +806,9 @@ impl Checker {
                     let key = (path.clone(), binding.name.clone());
                     if let Some((params, body)) = self.import_type_decls.get(&key).cloned() {
                         let local_name = binding.alias.as_ref().unwrap_or(&binding.name);
+                        if local_name != &binding.name && params.is_empty() {
+                            self.import_type_origins.insert(local_name.clone(), binding.name.clone());
+                        }
                         self.env.define_type(local_name.clone(), params, body);
                     } else if !self.fully_resolved_import_paths.contains(path) {
                         // Cyclic-import Phase 1 (ADR-083): the peer module that exports this name is

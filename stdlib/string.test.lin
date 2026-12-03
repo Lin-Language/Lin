@@ -223,6 +223,17 @@ val s = suite("std/string", [
     ]
   ),
 
+  test("lines splits on CRLF, CR and LF", () =>
+    val parts = "a\r\nb\rc\nd".lines()
+    [
+      expect(parts.length()).toBe(4),
+      expect(parts[0]).toBe("a"),
+      expect(parts[1]).toBe("b"),
+      expect(parts[2]).toBe("c"),
+      expect(parts[3]).toBe("d")
+    ]
+  ),
+
   test("lines returns single line when no newline", () =>
     val parts = "hello".lines()
     [

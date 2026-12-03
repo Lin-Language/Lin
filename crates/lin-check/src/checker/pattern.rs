@@ -311,6 +311,29 @@ impl Checker {
                     let mut named_defs: Vec<(String, Type)> = Vec::new();
                     let mut seen: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
+                    // #268: `is LNode` for `import { Node as LNode }`: the imported body refers to
+                    // itself as `Named("Node")`; resolving that through this module's env would
+                    // pick up a local `type Node`. Bind the original name to the imported body
+                    // itself, and skip the scrutinee lookup table (it would resolve names the
+                    // same ambiguous way; the table is only an IR fast-path hint).
+                    let imported_self = self
+                        .import_type_origins
+                        .get(name)
+                        .filter(|orig| Type::mentions_named(&ty, orig))
+                        .cloned();
+                    if let Some(orig) = imported_self {
+                        // `resolve_type` already expanded the self-reference through THIS
+                        // module's env (to the local `type Node`); use the import's own body,
+                        // whose self-references are still `Named(orig)`.
+                        let ty = match self.env.lookup_type(name) {
+                            Some(decl) if decl.params.is_empty() => decl.body.clone(),
+                            _ => ty,
+                        };
+                        seen.insert(orig.clone());
+                        named_defs.push((orig, ty.clone()));
+                        self.collect_named_defs(&ty, &mut seen, &mut named_defs);
+                        return Ok(TypedPattern::TypeCheckDeep(ty, named_defs, *span));
+                    }
                     self.collect_named_defs(&ty, &mut seen, &mut named_defs);
                     // Also collect the named-type bodies reachable from the
                     // SCRUTINEE type (e.g. the `Ast = Num | BinOp` alias and its

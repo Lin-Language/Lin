@@ -245,11 +245,15 @@ export val lengthBytes = (s: String): Int32 =>
 export val fromCharCode = (code: Int32): String =>
   lin_string_from_char_code(code)
 
-// Split `s` into its lines on `\n`.
+// Split `s` into its lines on `\n`, `\r\n`, or `\r`; terminators are not included.
 // @param s  the source string.
 // @returns the array of lines.
+// @example lines("a\r\nb\rc\nd")   // ["a", "b", "c", "d"]
 export val lines = (s: String): String[] =>
-  lin_string_split(s, "\n")
+  lin_string_split(
+    lin_string_replace_all(lin_string_replace_all(s, "\r\n", "\n"), "\r", "\n"),
+    "\n"
+  )
 
 // Get the Unicode code point at character index `index`.
 // @param s      the source string.
