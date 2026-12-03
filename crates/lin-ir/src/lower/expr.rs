@@ -194,11 +194,30 @@ pub(crate) fn try_lower_sum_field_read(
         },
         _ => None,
     };
+    // The variants the receiver's STATIC type admits (a narrowed sub-union read at its stored sum
+    // only ever holds the sub-union's variants); `None` = every variant of the sum.
+    let disc_of = |v: &Type| match v {
+        Type::Object { fields, .. } => match fields.get(&disc_key) {
+            Some(Type::StrLit(d)) => Some(d.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let static_discs: Option<Vec<String>> = match &object.ty() {
+        Type::Union(ms) => {
+            let ds: Option<Vec<String>> = ms.iter().filter(|m| !matches!(m, Type::Null)).map(&disc_of).collect();
+            ds.filter(|d| !d.is_empty())
+        }
+        _ => None,
+    };
+    let admitted = |d: &String| {
+        proven.as_ref().is_none_or(|p| p == d) && static_discs.as_ref().is_none_or(|ds| ds.contains(d))
+    };
     let carriers: Vec<(String, Type)> = variants
         .iter()
         .filter_map(|v| match v {
-            Type::Object { fields, .. } if fields.contains_key(name) => match fields.get(&disc_key) {
-                Some(Type::StrLit(d)) if proven.as_ref().is_none_or(|p| p == d) => Some((d.clone(), v.clone())),
+            Type::Object { fields, .. } if fields.contains_key(name) => match disc_of(v) {
+                Some(d) if admitted(&d) => Some((d, v.clone())),
                 _ => None,
             },
             _ => None,
@@ -207,7 +226,12 @@ pub(crate) fn try_lower_sum_field_read(
     if carriers.is_empty() {
         return None;
     }
-    let every_variant = proven.is_some() || carriers.len() == variants.len();
+    let admitted_count = variants.iter().filter_map(&disc_of).filter(|d| admitted(d)).count();
+    // A result that cannot hold `Null` (the checker proved every admitted variant carries the
+    // field) gets no Null arm: the last carrier is read unconditionally.
+    let result_nullable = matches!(result_type, Type::Null | Type::TypeVar(_))
+        || matches!(result_type, Type::Union(ms) if ms.iter().any(|m| matches!(m, Type::Null | Type::TypeVar(_))));
+    let every_variant = proven.is_some() || carriers.len() == admitted_count || !result_nullable;
     // The FieldGet `(obj_ty, result_ty)` of one carrier: a recursive child reads as the child sum
     // (`S` / `S | Null`, `obj_ty` the sum); any other field reads at its own type off the variant
     // (a variant record's own `Named(B) | Null` slot reads as the unrolled `B | Null`).
@@ -1207,7 +1231,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(cell_ty) = builder.cell_slots.get(slot).cloned() {
                 if let Some(&cell) = builder.slots.get(slot) {
                     let v = coerce_to_slot_type(val_temp, &value.ty(), &cell_ty, builder);
-                    register_nr_projection(val_temp, v, &value.ty(), &cell_ty, builder);
+                    let nr_registered = register_nr_projection(val_temp, v, &value.ty(), &cell_ty, builder);
                     // When the slot is a union and the value was concrete, `coerce_to_slot_type`
                     // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
                     // raw value keeps its own +1, released at scope exit). We clone `v` once for the
@@ -1239,7 +1263,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // earlier would be a use-after-free of the shell). A fresh box implies a
                         // union slot, so this only runs on the owning path. `result` is a distinct
                         // box, so freeing `v`'s shell can't touch it.
-                        if made_fresh_box {
+                        if made_fresh_box && !nr_registered {
                             builder.emit(Instruction::FreeBoxShell { val: v });
                         }
                         return result;
@@ -1254,7 +1278,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // to the global's declared representation first.
             if let Some(gty) = ctx.global_val_slots.get(slot).cloned() {
                 let v = coerce_to_slot_type(val_temp, &value.ty(), &gty, builder);
-                register_nr_projection(val_temp, v, &value.ty(), &gty, builder);
+                let nr_registered = register_nr_projection(val_temp, v, &value.ty(), &gty, builder);
                 // When the slot is a union and the value was concrete, `coerce_to_slot_type`
                 // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
                 // raw value keeps its own +1, released at scope exit). Below we clone `v` once for
@@ -1291,7 +1315,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // be a use-after-free of the shell those clones read. A fresh box implies a
                     // union slot, so this only runs on the owning path here. (`result` is a
                     // distinct, independently-owned box, so freeing `v`'s shell can't touch it.)
-                    if made_fresh_box {
+                    if made_fresh_box && !nr_registered {
                         builder.emit(Instruction::FreeBoxShell { val: v });
                     }
                     return result;

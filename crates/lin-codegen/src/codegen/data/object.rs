@@ -1295,6 +1295,11 @@ impl<'ctx> Codegen<'ctx> {
                     && (matches!(val_ty, Type::Null)
                         || (matches!(val_ty, Type::Object { .. }) && Self::sealed_fields(val_ty).is_some())
                         || Self::is_sum_nullable_record_field(val_ty));
+                if Self::is_sum_nullable_record_field(&fld_ty) && !raw_nr && val_ty != &fld_ty {
+                    // Never store a box in a sealed slot: the lowerer coerces every value to the
+                    // slot's resolved record type first, so reaching here is a lowering bug.
+                    panic!("sumnode_construct: a `{val_ty}` value reached the nullable record slot `{name}` unconverted");
+                }
                 let stored = if val_ty == &fld_ty || raw_nr { *val } else { self.compile_ir_coerce(*val, val_ty, &fld_ty) };
                 self.builder.store(p, stored);
                 if stored.is_pointer_value() {
@@ -1817,10 +1822,12 @@ impl<'ctx> Codegen<'ctx> {
         // Phase 2: container is now LinMap* (materializer returns LinMap*). Use map_get.
         let disc_box = self.builder.call(self.rt.map_get, &[container.into(), dk.into()], "sumnode_pfb_disc").try_as_basic_value().unwrap_basic();
         let mut variant_info: Vec<(String, indexmap::IndexMap<String, Type>)> = Vec::new();
+        let mut variant_full: Vec<indexmap::IndexMap<String, Type>> = Vec::new();
         for v in &variants {
             if let Type::Object { fields, .. } = v {
                 if let Some(Type::StrLit(s)) = fields.get(&disc_key) {
                     variant_info.push((s.clone(), Self::sumnode_variant_payload_fields(fields, &disc_key)));
+                    variant_full.push(fields.clone());
                 }
             }
         }
@@ -1880,7 +1887,7 @@ impl<'ctx> Codegen<'ctx> {
                             self.sumnode_project_from_boxed(tagged, &Type::TypeVar(u32::MAX), sum_ty, llvm_fn)
                         }
                     } else if let Some((rn, rf)) = Self::is_sum_nullable_record_field(fty)
-                        .then(|| self.named_nullable_record(fty))
+                        .then(|| Self::sum_nullable_record_slot(fty, &variant_full[idx]))
                         .flatten()
                     {
                         // Nullable record slot (ADR-101): `TAG_NULL` / a missing key → null, else a

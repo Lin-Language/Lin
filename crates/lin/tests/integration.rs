@@ -27039,6 +27039,163 @@ print(g(z))
 }
 
 #[test]
+fn test_nullable_record_into_anyval_var_cell_global_no_double_free() {
+    // #223 review: a `P | Null` stored into an AnyVal `var` (module global, captured cell, local) is
+    // boxed into a fresh box the scope now releases in full; the store paths also freed its shell,
+    // a double free (heap corruption: the program hung at exit). Looped under the memory cap.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Meta = { "line": Int32, "file": String }
+val mk = (n: Int32): Meta | Null => if n % 2 == 0 then null else { "line": n, "file": "f" }
+var x: AnyVal = null
+x = mk(1)
+print(x)
+var y: AnyVal = mk(1)
+print(y)
+var g: AnyVal = null
+val setG = (n: Int32) =>
+  g = mk(n)
+setG(3)
+print(g)
+var c: AnyVal = null
+range(0, 100000).for(i =>
+  c = mk(i)
+  setG(i)
+)
+print(c)
+print(g)
+val f = (n: Int32) =>
+  var z: AnyVal = mk(n)
+  val h = () =>
+    z = mk(n + 2)
+  h()
+  z
+print(f(5))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"line": 1, "file": "f"}"#,
+            r#"{"line": 1, "file": "f"}"#,
+            r#"{"line": 3, "file": "f"}"#,
+            r#"{"line": 99999, "file": "f"}"#,
+            r#"{"line": 99999, "file": "f"}"#,
+            r#"{"line": 7, "file": "f"}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_child_named_like_an_imported_record_stays_a_sum_child() {
+    // #223 review: the record-alias registry is keyed by name AND layout, and a `Named(n) | Null`
+    // is a record slot only when `n` is the enclosing variant's own record. A user sum named like a
+    // stdlib record (`std/datetime` exports `Duration = { "millis": Int64 }`) has `Duration | Null`
+    // SUM children; they were stored as sealed-record slots (crash).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { millis } from "std/datetime"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Duration | Null, "r": Duration | Null }
+type Duration = Num | Add
+val build = (d: Int32): Duration =>
+  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 1) }
+val sumN = (e: Duration | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => sumN(e["l"]) + sumN(e["r"])
+  else => 0
+print(sumN(build(5)))
+print(build(2))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"8"#,
+            r#"{"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 1}, "r": {"k": "num", "v": 1}}, "r": null}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_field_read_on_narrowed_sub_union() {
+    // #223 review: an un-narrowed read through a local narrowed to a sub-union (the `else` of
+    // `is Num`) only considers the sub-union's variants; a non-nullable result never gets a Null arm.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "w": Int32, "x": Ex }
+type Add = { "k": "add", "w": Int32, "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val wOf = (e: Ex) =>
+  match e
+    is Num => 0
+    else => e["w"]
+val n: Ex = { "k": "num", "v": 1 }
+print(wOf({ "k": "add", "w": 5, "l": n, "r": n }))
+print(wOf({ "k": "neg", "w": 3, "x": n }))
+print(wOf(n))
+"#);
+    assert_eq!(output, vec!["5", "3", "0"]);
+}
+
+#[test]
+fn test_sum_of_imported_self_alias_variant_records() {
+    // #223 review: `type E = A | B` built from records imported from another module (`B` holds its
+    // own `B | Null`), and through a re-alias (`type B2 = B`). The slot's record is resolved as the
+    // enclosing variant (no name lookup that may miss an imported alias), so `fromJson`, literals and
+    // walks never put a box in the sealed slot. Built twice (cold, then from `.lin-cache`).
+    let dir = std::env::temp_dir().join(format!("lin_sum_imported_self_alias_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("lib.lin"), "export type A = { \"k\": \"a\", \"v\": Int64 }\nexport type B = { \"k\": \"b\", \"x\": Int64, \"c\": B | Null }\n").unwrap();
+    std::fs::write(dir.join("main.lin"), r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { A, B } from "lib"
+type E = A | B
+val walk = (b: B | Null, acc: Int64): Int64 => match b
+  is B => walk(b["c"], acc + b["x"])
+  else => acc
+val tot = (e: E): Int64 => match e
+  is A => e["v"]
+  is B => walk(e["c"], e["x"])
+val p = E.fromJson({ "k": "b", "x": 1, "c": { "k": "b", "x": 2, "c": { "k": "b", "x": 3, "c": null } } })
+match p
+  is Error => print("error")
+  else =>
+    print(p)
+    print(tot(p))
+val q: E = { "k": "b", "x": 4, "c": { "k": "b", "x": 5, "c": null } }
+print(q)
+print(tot(q))
+type B2 = B
+type E2 = A | B2
+val r = E2.fromJson({ "k": "b", "x": 1, "c": { "k": "b", "x": 2, "c": null } })
+print(r)
+"#).unwrap();
+    let bin = dir.join("mainbin");
+    for round in 0..2 {
+        let b = lin_cmd()
+            .env("LIN_VERIFY_RC", "strict")
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .expect("failed to invoke lin");
+        assert!(b.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&b.stderr));
+        let out = std::process::Command::new(&bin).output().expect("run");
+        assert!(out.status.success(), "round {round}: {}", String::from_utf8_lossy(&out.stderr));
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+        assert_eq!(
+            lines,
+            vec![
+                r#"{"k": "b", "x": 1, "c": {"k": "b", "x": 2, "c": {"k": "b", "x": 3, "c": null}}}"#,
+                "6",
+                r#"{"k": "b", "x": 4, "c": {"k": "b", "x": 5, "c": null}}"#,
+                "9",
+                r#"{"k": "b", "x": 1, "c": {"k": "b", "x": 2, "c": null}}"#,
+            ],
+            "round {round}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_nullable_sumnode_values() {
     // Issue #87 stage 1 (ADR-099): an `S | Null` value (S an eligible sum) is a raw nullable
     // `*SumNode`. Params, returns, `if`/`match` results, `==`, `var`s, arrays, map reads, record

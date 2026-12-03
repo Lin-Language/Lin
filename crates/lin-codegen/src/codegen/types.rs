@@ -854,6 +854,23 @@ impl<'ctx> Codegen<'ctx> {
         Self::nullable_sealed_record_type(fty).is_some() || Self::is_named_nullable_union(fty)
     }
 
+    /// The record of a nullable record slot of a sum variant (ADR-101): the resolved `P` of a
+    /// `P | Null` field, or — for a variant record's own `Named(n) | Null` — the enclosing
+    /// variant itself (`variant_full`, its fields including the discriminant). The sum gate only
+    /// admits a `Named(n) | Null` slot whose `n` is that variant's own record, so no name lookup
+    /// (which may miss an imported alias) is needed. Returns a label and the record's fields.
+    pub(crate) fn sum_nullable_record_slot(
+        fty: &Type,
+        variant_full: &indexmap::IndexMap<String, Type>,
+    ) -> Option<(String, indexmap::IndexMap<String, Type>)> {
+        if let Some(f) = Self::nullable_sealed_record_type(fty) {
+            return Some(("anon".to_string(), f.clone()));
+        }
+        let Type::Union(ms) = fty else { return None };
+        let n = ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n.clone()) } else { None })?;
+        Some((n, variant_full.clone()))
+    }
+
     /// True when `fty` is a NULLABLE recursive self-child slot (`Named(self_name) | Null`) of an
     /// eligible sum — the sum gate admits that shape only when `self_name` names the sum itself.
     pub(crate) fn is_sum_nullable_child(fty: &Type, self_name: &str) -> bool {

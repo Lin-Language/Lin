@@ -734,7 +734,7 @@ impl Type {
                     if let Type::Union(ms) = fty {
                         if ms.len() == 2 && ms.iter().any(|m| matches!(m, Type::Null)) {
                             if let Some(Type::Named(n)) = ms.iter().find(|m| matches!(m, Type::Named(_))) {
-                                if !Type::is_record_alias(n) {
+                                if !Type::record_alias_is_variant(n, fields) {
                                     names.insert(n.clone());
                                 }
                             }
@@ -817,7 +817,12 @@ impl Type {
                     // name (a sub-union alias on the expansion path, a mutually recursive sum)
                     // keeps the sum boxed (fail-safe).
                     if let Some(n) = Type::nullable_named_name(fty) {
-                        if !Type::is_record_alias(&n) {
+                        // ... and only when `n` is THIS variant's own record (the same ordered
+                        // fields as a record registered under `n`): a bare name is no identity
+                        // (another module's, or the stdlib's, `Duration` record must not turn a
+                        // `Duration | Null` sum child into a record slot), and codegen resolves
+                        // the slot's record as the enclosing variant itself.
+                        if !Type::record_alias_is_variant(&n, rec) {
                             return None;
                         }
                         continue;
@@ -870,15 +875,33 @@ impl Type {
         if !matches!(ty, Type::Object { .. }) || Type::sealed_fields(ty).is_none() {
             return false;
         }
-        RECORD_ALIASES.with(|m| {
-            m.borrow_mut().insert(name.to_string());
-        });
+        Type::insert_record_alias(name, ty);
         true
     }
 
-    /// True iff `name` was registered as a sealed record alias (`register_record_alias`).
-    pub fn is_record_alias(name: &str) -> bool {
-        RECORD_ALIASES.with(|m| m.borrow().contains(name))
+    fn insert_record_alias(name: &str, ty: &Type) {
+        let Type::Object { fields, .. } = ty else { return };
+        RECORD_ALIASES.with(|m| {
+            let mut m = m.borrow_mut();
+            let v = m.entry(name.to_string()).or_default();
+            if !v.iter().any(|f| Type::same_record_fields(f, fields)) {
+                v.push(fields.clone());
+            }
+        });
+    }
+
+    /// Same ordered field names, each field the same type.
+    fn same_record_fields(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
+        a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, ta), (kb, tb))| ka == kb && ta == tb)
+    }
+
+    /// True iff a sealed record alias `name` was registered with exactly the fields `variant`
+    /// has (ordered names and types) — i.e. `Named(name)` inside that variant names the variant's
+    /// own record (ADR-101). Layout-keyed, never a bare-name lookup.
+    pub fn record_alias_is_variant(name: &str, variant: &IndexMap<String, Type>) -> bool {
+        RECORD_ALIASES.with(|m| {
+            m.borrow().get(name).is_some_and(|v| v.iter().any(|f| Type::same_record_fields(f, variant)))
+        })
     }
 
     /// True when `ty` is exactly `Named(name) | Null` (either member order).
@@ -1045,9 +1068,7 @@ impl Type {
         // Records first: a sum's gate may depend on a record alias (ADR-101).
         for (n, ty) in entries {
             if matches!(ty, Type::Object { .. }) {
-                RECORD_ALIASES.with(|m| {
-                    m.borrow_mut().insert(n.clone());
-                });
+                Type::insert_record_alias(n, ty);
             }
         }
         for (n, ty) in entries {
@@ -1159,8 +1180,8 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
     /// Resolved non-generic SEALED RECORD aliases (ADR-101): the sum gate admits a variant field
     /// `Named(n) | Null` as a nullable record slot only when `n` is one of these.
-    static RECORD_ALIASES: RefCell<std::collections::HashSet<String>> =
-        RefCell::new(std::collections::HashSet::new());
+    static RECORD_ALIASES: RefCell<std::collections::HashMap<String, Vec<IndexMap<String, Type>>>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 impl fmt::Display for Type {
