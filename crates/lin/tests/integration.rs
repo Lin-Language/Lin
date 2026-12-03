@@ -35276,3 +35276,126 @@ print([[], ...e, [3]].flatten())
 "#);
     assert_eq!(output, vec!["[1, 2]", "[2, 3]"]);
 }
+
+#[test]
+fn test_indirect_int64_closure_call_does_not_leak() {
+    // Issue #185 (already fixed on master by #199's indirect-call arg/result shell reclaim; this
+    // pins it): 3M indirect `(Int64) => Int64` calls with values outside the small-int cache used
+    // to leak ~32 B per call (~98 MB), tripping the 70 MB cap.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+val g = (x: Int64): Int64 => x + 1
+val h = (f: (Int64) => Int64, x: Int64): Int64 => f(x)
+var total: Int64 = 0
+range(0, 3000000).for(i =>
+  total = total + h(g, i + 100000)
+)
+print(toString(total))
+"#);
+    assert_eq!(output, vec!["4800001500000"]);
+}
+
+#[test]
+fn test_reduce_named_record_accumulator_typed_lambda_does_not_leak() {
+    // Issue #201: `reduce` with a named sealed-record accumulator through a typed lambda param
+    // leaked ~4 allocations per reducer call (the closure wrapper's projected arg struct was never
+    // released, and the callee's boxed return left its retained struct behind). Even an identity
+    // reducer leaked.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { reduce, for, range } from "std/iter"
+import { length } from "std/array"
+type Rec = { "x": Int64, "s": String }
+val step = (acc: Rec, k: Int32): Rec => { "x": acc["x"] + k, "s": "${acc["s"]}${k}" }
+val seed: Rec = { "x": 0, "s": "" }
+val fold = (f: (Rec, Int32) => Rec, xs: Int32[]): Rec => xs.reduce(seed, f)
+var sink: Int64 = 0
+range(0, 600000).for(i =>
+  val r = [1, 2, 3].reduce({ "x": 0, "s": "" }, (acc: Rec, k) => acc)
+  val q = [1, 2, 3].reduce({ "x": 0, "s": "" }, (acc: Rec, k) => { "x": acc["x"] + k, "s": "${acc["s"]}${k}" })
+  val w = fold(step, [1, 2, 3])
+  sink = sink + r["x"] + q["x"] + q["s"].length() + w["x"] + w["s"].length()
+)
+print(toString(sink))
+"#);
+    assert_eq!(output, vec!["10800000"]);
+}
+
+#[test]
+fn test_generic_filter_does_not_leak_per_element() {
+    // Issue #202: the non-inlined generic `filter` leaked one reference per kept element (the
+    // per-element box's inner was only shell-freed although the retaining push had already taken its
+    // own reference), and a monomorphised `filter` called through a closure param leaked the
+    // per-call boxed element shell. Sealed-record elements and String elements.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, for, range } from "std/iter"
+import { length } from "std/array"
+type P = { "a": Int32, "s": String }
+val gen = <T>(a: T[], k: (T) => Boolean): T[] => a.filter(k)
+var sink = 0
+range(0, 300000).for(i =>
+  val ps: P[] = [{ "a": 1, "s": "x${i}" }, { "a": 2, "s": "y${i}" }, { "a": 3, "s": "z${i}" }]
+  val qs = ps.filter(p => p["a"] > 1)
+  val xs: String[] = ["a${i}", "bb${i}", "c", "dddd"]
+  val ys = gen(xs, s => s.length() > 1)
+  val zs = gen(ps, p => p["a"] > 2)
+  sink = sink + qs.length() + ys.length() + zs.length()
+)
+print(toString(sink))
+"#);
+    assert_eq!(output, vec!["1800000"]);
+}
+
+#[test]
+fn test_sum_record_constructor_with_projected_child_is_balanced() {
+    // Issue #204: a constructor whose recursive sum-typed field is a sealed variant record (`Num`)
+    // projected into the sum's child slot. The projected child is a fresh +1 the node must take
+    // OVER; the scope also released it, over-releasing the child (use-after-free under ASan /
+    // valgrind, and corrupted counts). Many iterations under the cap with correct results.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type Num = { "kind": "num", "value": Int32 }
+type Neg = { "kind": "neg", "inner": Expr }
+type Expr = Num | Neg
+val ev = (e: Expr): Int32 =>
+  match e
+    is Num => e["value"]
+    is Neg => 0 - ev(e["inner"])
+val mkNeg = (l: Num): Expr => { "kind": "neg", "inner": l }
+var t = 0
+range(0, 800000).for(i =>
+  val x: Num = { "kind": "num", "value": i % 7 }
+  t = t + ev(mkNeg(x))
+)
+print(toString(t))
+"#);
+    assert_eq!(output, vec!["-2399995"]);
+}
+
+#[test]
+fn test_map_over_sum_array_does_not_leak() {
+    // Issue #170 (map half; already fixed on master by #198): `map` over an `S[]` array leaked the
+    // per-element boxes. (The `async()` half — an unfreed 32 B `LinPromise` per spawn — remains.)
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { length } from "std/array"
+type Num = { "kind": "num", "value": Int32 }
+type Neg = { "kind": "neg", "inner": Int32 }
+type S = Num | Neg
+var t = 0
+range(0, 500000).for(i =>
+  val xs: S[] = [{ "kind": "num", "value": i }, { "kind": "neg", "inner": i }]
+  val ys = xs.map(x => x)
+  val zs = xs.map(x => match x
+    is Num => x["value"]
+    is Neg => x["inner"])
+  t = t + ys.length() + zs.length()
+)
+print(toString(t))
+"#);
+    assert_eq!(output, vec!["2000000"]);
+}

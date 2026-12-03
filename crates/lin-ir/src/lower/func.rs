@@ -685,6 +685,14 @@ pub(crate) fn lower_function_expr_with_id(
     let nullable_record_boxed_return = ret_coerced
         && (is_nullable_sealed_record(&body_ty) || is_nullable_sum(&body_ty))
         && is_union_ty(&effective_ret);
+    // SEALED-RECORD BOX: a packed sealed-record body returned through a union/Json slot is wrapped by
+    // codegen's sealed->union Coerce (`lin_box_record`, which RETAINS the struct, or a fresh
+    // materialized map). Either way `ret_temp` owns an independent +1 and `raw_ret` (an owning
+    // read / call result / retained param) keeps its own +1, so it must be released at scope exit,
+    // not kept (it leaked one sealed struct per call, e.g. a `(acc: Rec, k) => acc` reducer, #201).
+    let sealed_record_boxed_return = ret_coerced
+        && is_sealed_scalar_repr(&body_ty)
+        && is_union_ty(&effective_ret);
     let return_keep: Vec<Temp> = if void_ret {
         // A void (`: Null`/`Never`) function emits `Return(None)` — the body value is NOT returned.
         // Keep NOTHING, so an OWNED heap body value (now possible since a `: Null` body may be any
@@ -698,6 +706,7 @@ pub(crate) fn lower_function_expr_with_id(
         || sealed_array_projection_from_union
         || sum_materialized_return
         || nullable_record_boxed_return
+        || sealed_record_boxed_return
     {
         // For these cases `raw_ret` does not alias `ret_temp`: release it via scope-exit. For
         // `sealed_array_projection_from_union`, `raw_ret` is a union box whose full release

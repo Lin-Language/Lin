@@ -544,7 +544,14 @@ impl<'ctx> Codegen<'ctx> {
         matches!(ty,
             Type::Int8 | Type::Int16 | Type::Int32 | Type::IntLit(_)
             | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 | Type::UInt64
-            | Type::Float32 | Type::Float64 | Type::Bool)
+            | Type::Float32 | Type::Float64 | Type::Bool
+            // BORROWING heap boxes: `lin_box_str`/`_array`/`_function`/`_map` wrap the raw pointer in
+            // a fresh 16-byte shell WITHOUT taking a reference, so the shell alone is the caller's
+            // to reclaim (#202: one leaked shell per element at a generic `filter` predicate call).
+            // A sealed record / sum (box_record retains, materialize allocates) is NOT here.
+            | Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_)
+            | Type::Function { .. } | Type::Map { .. })
+            || matches!(ty, Type::Object { .. }) && Self::sealed_scalar_fields(ty).is_none()
     }
 
     /// Free the 16-byte shells of boxed scalar args after an indirect call, but only those that are
