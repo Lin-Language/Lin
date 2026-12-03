@@ -93,6 +93,7 @@ impl<'ctx> Codegen<'ctx> {
             fwd_args.push(wf.get_nth_param(0).unwrap().into());
         }
         let mut projected_sum_args: Vec<(BasicValueEnum<'ctx>, Type)> = Vec::new();
+        let mut projected_nr_args: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = Vec::new();
         for i in 0..n_args {
             let boxed_arg = wf.get_nth_param((i + 1) as u32).unwrap();
             // Concrete param type for the body's nth real argument. Prefer the true Lin type;
@@ -121,6 +122,15 @@ impl<'ctx> Codegen<'ctx> {
             // Union/Json params are already a boxed `ptr` — pass through (unbox_value returns the
             // pointer unchanged for these). Concrete types are unboxed to their scalar/raw
             // pointer representation matching the body's declared param type.
+            // A `T | Null` (sealed record `T`) param is a RAW nullable struct pointer in the body
+            // (ADR-095), but the indirect caller hands it a boxed `TaggedVal*`: PROJECT it (fresh +1
+            // struct, or null) and release it after the call — the body only borrows it (#191).
+            if let Some(fields) = Self::nr_like_fields(&lin_ty) {
+                let proj = self.project_nr_from_box(boxed_arg.into(), &fields);
+                projected_nr_args.push((proj, fields));
+                fwd_args.push(proj.into());
+                continue;
+            }
             let unboxed = self.unbox_value(boxed_arg, &lin_ty);
             // A sum-typed arg is projected into a FRESH `*SumNode` the wrapper owns; the body only
             // borrows it, so the wrapper releases it after the call.
@@ -135,6 +145,9 @@ impl<'ctx> Codegen<'ctx> {
             fwd_args.push(unboxed.into());
         }
         let call = self.builder.call(named_fn, &fwd_args, "wfwd");
+        for (p, fields) in projected_nr_args {
+            self.emit_raw_nullable_record_release(p.into_pointer_value(), &fields);
+        }
         for (node, sum_ty) in projected_sum_args {
             let total = Self::sumnode_total_size(&sum_ty);
             let size = self.context.i64_type().const_int(total, false);
@@ -195,7 +208,14 @@ impl<'ctx> Codegen<'ctx> {
                 };
                 // Union/Json/Named values arrive already boxed; pass through. Everything else
                 // (scalars, Str, Array, Object) is boxed into a TaggedVal*.
-                if Self::is_union_type(&lin_ty) { rv } else { self.box_value(rv, &lin_ty) }
+                if let (Some(fields), true) = (Self::nr_like_fields(&lin_ty), rv.is_pointer_value()) {
+                    // A `T | Null` return is a RAW owned struct pointer (or null): box it
+                    // (TAG_RECORD retains the struct / TAG_NULL) and drop the body's +1 (#192).
+                    let wf_llvm = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let b = self.box_nullable_record(rv.into_pointer_value(), wf_llvm);
+                    self.emit_raw_nullable_record_release(rv.into_pointer_value(), &fields);
+                    b
+                } else if Self::is_union_type(&lin_ty) { rv } else { self.box_value(rv, &lin_ty) }
                 }
             }
             None => ptr_ty.const_null().into(),

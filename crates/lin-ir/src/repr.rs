@@ -720,9 +720,13 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // Stage 3 NullableRecord: a `{String: T}` typed-map index returning `T | Null`
                 // yields a nullable sealed pointer. Gated on obj_ty being Type::Map so a union-
                 // object index (NestedPerson|Error → Addr|Null) keeps Boxed(Opaque) repr.
-                if index_receiver_is_map(obj_ty) {
+                // A `(T | Null)[]` element read is projected to the raw nullable struct too
+                // (codegen's array arm, #187), so it is a NullableRecord as well.
+                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
+            } else if is_named_nullable_union(result_ty) && matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+                set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: IndexMap::new() }));
             } else if let Some(f) = sealed_fields(result_ty) {
                 set(seeds, *dst, Repr::Packed(Layout::PackedStruct { fields: f.clone() }));
             } else if let Some(elem_fields) = sealed_array_elem(result_ty) {
