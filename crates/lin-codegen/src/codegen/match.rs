@@ -841,6 +841,12 @@ impl<'ctx> Codegen<'ctx> {
                 // array supplies the slot's owned +1 (`lin_box_array` borrows), so RC stays balanced.
                 return self.box_value(val, from_ty);
             }
+            // `AnyVal[]` / generic `T[]` target: the SAME array, passed through (keep-packed). Every
+            // runtime array primitive dispatches on `elem_tag`, and a throwaway tagged copy silently
+            // dropped a callee's `push` / `set`. Mirrors `param_elem_needs_materialize`.
+            if matches!(to_ty, Type::Array(e) if matches!(e.as_ref(), Type::TypeVar(_))) {
+                return val;
+            }
             // Non-union target (a plain `Object[]` Json array): materialize to the tagged view.
             return self.sealed_array_to_tagged(val, from_ty);
         }

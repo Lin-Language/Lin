@@ -500,7 +500,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     // pass-through guards above.
     if is_sealed_scalar_array(arg_ty)
         && !is_sealed_scalar_array(param_ty)
-        && param_elem_is_boxed_repr(param_ty)
+        && param_elem_needs_materialize(param_ty)
     {
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });

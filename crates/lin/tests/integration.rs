@@ -38246,3 +38246,56 @@ print(walk(t, 0))
 "#);
     assert_eq!(output, vec!["12"]);
 }
+
+// A callee that pushes into a packed record array through a generic `T[]` / `AnyVal[]` param must
+// mutate the CALLER's array (no throwaway copy), and `concat` over packed record arrays must box
+// the elements (not copy raw packed slots). Plain packable record `P`, nullable-record `O`, and the
+// self-recursive `T`.
+#[test]
+fn test_push_and_concat_over_packed_record_arrays() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { concat } from "std/iter"
+type In = { "a": Int32 }
+type P = { "v": Int32, "w": String }
+type O = { "v": Int32, "in": In | Null }
+type T = { "v": Int32, "l": T | Null }
+val p1: P = { "v": 1, "w": "a" }
+val p2: P = { "v": 2, "w": "b" }
+val o1: O = { "v": 1, "in": { "a": 5 } }
+val o2: O = { "v": 2, "in": null }
+val t1: T = { "v": 1, "l": null }
+val t2: T = { "v": 2, "l": t1 }
+val gpush = <E>(xs: E[], x: E): Null =>
+  xs.push(x)
+  null
+val ppush = (xs: AnyVal[], x: AnyVal): Null =>
+  xs.push(x)
+  null
+val ps: P[] = [p1]
+gpush(ps, p2)
+print(ps)
+val ps2: P[] = [p1]
+ppush(ps2, p2)
+print(ps2)
+print(concat([p1], [p2]))
+val os: O[] = [o1]
+gpush(os, o2)
+print(os)
+val os2: O[] = [o1]
+ppush(os2, o2)
+print(os2)
+print(concat([o1], [o2]))
+val ts: T[] = [t1]
+gpush(ts, t2)
+print(ts)
+val ts2: T[] = [t1]
+ppush(ts2, t2)
+print(ts2)
+print(concat([t1], [t2]))
+"#);
+    let p = r#"[{"v": 1, "w": "a"}, {"v": 2, "w": "b"}]"#;
+    let o = r#"[{"v": 1, "in": {"a": 5}}, {"v": 2, "in": null}]"#;
+    let t = r#"[{"v": 1, "l": null}, {"v": 2, "l": {"v": 1, "l": null}}]"#;
+    assert_eq!(output, vec![p, p, p, o, o, o, t, t, t]);
+}

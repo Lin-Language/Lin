@@ -1721,6 +1721,10 @@ pub unsafe extern "C" fn lin_array_concat_dyn(a: *const u8, b: *const u8) -> *mu
             lin_array_concat_into_retaining(out, src);
             return;
         }
+        if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
+            append_sealed_boxed(out, src);
+            return;
+        }
         let widened: *mut LinArray = match et {
             TAG_INT32   => lin_flat_to_tagged_i32(src),
             TAG_INT64   => lin_flat_to_tagged_i64(src),
@@ -1744,6 +1748,19 @@ pub unsafe extern "C" fn lin_array_concat_dyn(a: *const u8, b: *const u8) -> *mu
     alloc_tagged(TAG_ARRAY, out as u64)
 }
 
+/// Append every element of a SEALED (0xFE inline / 0xFD pointer-backed) record array `src` to the
+/// TAGGED array `dst`, as boxed records. The raw slots must never be copied as 16-byte TaggedVals (the
+/// packed layout is not that); `lin_array_get_tagged` materializes each element into a fresh owned box
+/// whose inner ownership MOVES into `dst` (`lin_array_push_tagged`), then only the shell is freed.
+/// `src` stays alive and untouched.
+unsafe fn append_sealed_boxed(dst: *mut LinArray, src: *const LinArray) {
+    for i in 0..(*src).len as i64 {
+        let boxed = lin_array_get_tagged(src, i) as *mut u8;
+        lin_array_push_tagged(dst, boxed);
+        crate::tagged::lin_tagged_free_box(boxed);
+    }
+}
+
 /// Append all elements of `src` into `dst` (a tagged array built by `lin_array_alloc`),
 /// handling both flat-scalar and tagged source arrays. For a flat source, scalars are widened
 /// to TaggedVal and retained; for a tagged source, each element's heap payload is retained.
@@ -1756,6 +1773,10 @@ pub unsafe extern "C" fn lin_array_spread_into(dst: *mut LinArray, src: *const L
     if et == 0xFF {
         // Tagged source: retain each element's heap payload before copying into dst.
         lin_array_concat_into_retaining(dst, src);
+        return;
+    }
+    if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
+        append_sealed_boxed(dst, src);
         return;
     }
     // Flat source: widen scalars to tagged ValTag, then concat (move) into dst.
