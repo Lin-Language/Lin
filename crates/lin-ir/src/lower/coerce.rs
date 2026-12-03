@@ -556,6 +556,26 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         builder.register_owned(dst, param_ty.clone());
         return dst;
     }
+    // #163: a BOXED sub-union of a recursive sum (`Named(n)` children) passed to a parameter that
+    // still names the sum alias `n`. The callee reads a `*SumNode` of `n`'s layout, but which `n`
+    // (two modules may each define one) is not decidable here. Top-level callees resolve their
+    // declared param type before this point (`global_fn_params`); anything that still reaches here
+    // is a compile error rather than a box passed where a node is read.
+    if let Type::Named(n) = param_ty {
+        if matches!(arg_ty, Type::Union(_))
+            && !crate::repr::sum_type_eligible(arg_ty)
+            && !is_nullable_sum(arg_ty)
+            && Type::sum_recursive_self_name(arg_ty).as_deref() == Some(n.as_str())
+            && Type::sum_alias_has_variants_of(n, arg_ty)
+        {
+            crate::lower::push_lowering_error(lin_common::Diagnostic::error(
+                builder.current_span.unwrap_or_else(lin_common::Span::dummy),
+                format!(
+                    "cannot pass a narrowed sub-union of `{n}` to a parameter typed `{n}` through this call; pass it to a top-level function, or match on it first"
+                ),
+            ));
+        }
+    }
     // Stage 3 NullableRecord: `T → T|Null` where the param is NullableRecord-eligible. The
     // raw sealed struct ptr IS the NullableRecord repr — pass through with no coerce/boxing.
     // Similarly `Null → T|Null` and `T|Null → T|Null` (same type) pass through naturally.

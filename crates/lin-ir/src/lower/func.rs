@@ -389,7 +389,7 @@ pub(crate) fn lower_function_expr_with_id(
         for (i, cap) in captures.iter().enumerate() {
             // A mutable capture holds a heap-cell POINTER (shared by reference); an
             // immutable one holds the captured value directly.
-            let cap_ty = if cap.is_mutable { Type::TypeVar(u32::MAX) } else { cap.ty.clone() };
+            let cap_ty = if cap.is_mutable { Type::TypeVar(u32::MAX) } else { capture_value_ty(cap, builder) };
             let cap_t = inner_builder.alloc_temp(cap_ty.clone());
             // Env access is a raw struct load by index, NOT a Lin object field access.
             inner_builder.emit(Instruction::EnvCapture {
@@ -798,6 +798,15 @@ pub(crate) fn lower_function_expr_with_id(
     let mut capture_temps: Vec<Temp> = Vec::with_capacity(captures.len());
     let mut capture_kinds: Vec<CaptureRelease> = Vec::with_capacity(captures.len());
     for cap in captures {
+        // #163: capture a narrowed `*SumNode` at its STORED sum type (`capture_value_ty`), the
+        // same type the closure body's capture slot was given above.
+        let widened_cap;
+        let cap = if !cap.is_mutable && capture_value_ty(cap, builder) != cap.ty {
+            widened_cap = Capture { ty: capture_value_ty(cap, builder), ..cap.clone() };
+            &widened_cap
+        } else {
+            cap
+        };
         let base = builder.slots.get(&cap.outer_slot).copied().unwrap_or_else(|| {
             // A packed-array-element VIEW (`val r = arr[i]`) is VIRTUAL — no materialized slot
             // (reads re-emit a const-offset field load), so the slot lookup above MISSES. Capturing
@@ -1084,4 +1093,19 @@ pub(crate) fn expr_reassigns_slot(expr: &TypedExpr, slot: usize) -> bool {
         }),
         _ => false,
     }
+}
+
+/// The type a non-mutable capture is stored in the closure env at. A local `*SumNode` narrowed to a
+/// sub-union (an outer match's `else` arm, `sum_read_narrowed`) is captured at its STORED sum type:
+/// the outer slot's temp is the raw node, and the closure body's reads of the capture then narrow
+/// (or widen, for a nested match / a full-sum call) exactly as an outer read does (#163). Capturing
+/// it at the narrowed type cloned the node as a `TaggedVal` box, or read a `B | C` sub-union with
+/// the full sum's tags.
+fn capture_value_ty(cap: &Capture, builder: &FuncBuilder) -> Type {
+    if let Some(stored) = builder.slots.get(&cap.outer_slot).and_then(|t| builder.temp_types.get(t)) {
+        if crate::lower::expr::sum_read_narrowed(stored, &cap.ty) {
+            return stored.clone();
+        }
+    }
+    cap.ty.clone()
 }

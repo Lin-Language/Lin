@@ -1186,6 +1186,20 @@ other sources, e.g. `benchmarks/compare/*/*.lin`). Build the runtime archive in 
 (`cargo build --release -p lin-runtime -p lin`) or `lin build` links nothing. Timing programs that
 other agents may be building next to is noisy at the 10-30 ms scale; always repeat and take the min.
 
+### 5.21 Sub-unions of a sum narrowed out of a match (issue #163, ADR-099 item 8) — 2026-12-03
+
+In `match e  is Num => …  else => …` over a sum `Ex = Num | Neg | Add`, the `else` arm sees `e` as the sub-union `Neg | Add`, whose layout differs from `Ex`'s: a recursive sub-union is a boxed union, a non-recursive one a sum with its own positional tags. What each use of the narrowed `e` costs:
+
+| Use in the `else` arm | Cost |
+|---|---|
+| call a param of the full sum (`size(e)`, `e: Ex`), or of `Ex \| Null` | free: the same node is passed |
+| nested `match e` | free: the arms test the same node's tag |
+| capture in a closure | free: captured as the `Ex` node |
+| pass to a declared `Op` / `Op \| Null` param, store into `Op[]` / `{ String: Op }`, return as `Op \| Null`, bind (`val o = e`) | O(subtree): the node is converted (materialized, then projected for an `Op` slot) |
+| `==`, `toString`, interpolation | O(subtree): the same materialization any sum pays for these boxed consumers |
+
+A depth-18 tree walked with a nested `match e` in the `else` arm takes 0.14 s with the free path, against 18 s if every level converted. To keep a hot recursive walk on the free path, pass the narrowed value to a function taking the full sum, or match on it directly. A declared `Op` parameter costs a full conversion per call.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

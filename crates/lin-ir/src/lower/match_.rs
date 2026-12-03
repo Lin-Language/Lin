@@ -830,6 +830,11 @@ pub(crate) fn lower_match(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
+    // #163: a `*SumNode` local narrowed to a sub-union (an outer match's `else` arm) is matched as
+    // the stored sum: the arms test the same node's tag, without converting it into the sub-union
+    // (a projection or a materialized box of the whole subtree per nested match).
+    let widened = crate::lower::expr::widen_narrowed_sum_local(scrutinee, builder);
+    let scrutinee = widened.as_ref().unwrap_or(scrutinee);
     let scrut_ty = scrutinee.ty();
     let raw_scrut = lower_expr(scrutinee, builder, ctx);
     // ADR-099: a `S | Null` scrutinee is a raw nullable `*SumNode`. Variant arms test the inline

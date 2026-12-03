@@ -1749,8 +1749,16 @@ mod tests {
     }
 
     /// The canonical recursive `Ast` union as it reaches the gate (the checker leaves the recursive
-    /// child as `Named("Ast")`): `Num | BinOp` with `BinOp.left/right : Named("Ast")`.
+    /// child as `Named("Ast")`): `Num | BinOp` with `BinOp.left/right : Named("Ast")`. Registered
+    /// as the sum alias `Ast`, as the checker does for every top-level alias (a recursive sum is
+    /// only eligible when its self-name names it, #163).
     fn ast_union() -> Type {
+        let ast = ast_union_unregistered();
+        assert!(Type::register_sum_alias("Ast", &ast));
+        ast
+    }
+
+    fn ast_union_unregistered() -> Type {
         let mut num = IndexMap::new();
         num.insert("kind".into(), Type::StrLit("num".into()));
         num.insert("value".into(), Type::Int32);
@@ -1772,6 +1780,30 @@ mod tests {
         assert!(super::sum_type_eligible(&ast), "recursive sum type must be eligible");
         assert_eq!(super::sum_type_discriminant_of(&ast).as_deref(), Some("kind"));
         assert_eq!(super::sum_recursive_self_name(&ast).as_deref(), Some("Ast"));
+    }
+
+    #[test]
+    fn sum_type_gate_rejects_recursive_sub_union() {
+        // #163: a sub-union whose `Named` children name a DIFFERENT sum (`Neg | Add` of
+        // `Ex = Num | Neg | Add`) is not a sum of its own layout: it stays boxed.
+        let leaf = |k: &str| {
+            let mut f = IndexMap::new();
+            f.insert("k".into(), Type::StrLit(k.into()));
+            f
+        };
+        let mut num = leaf("num");
+        num.insert("v".into(), Type::Int32);
+        let mut neg = leaf("neg");
+        neg.insert("x".into(), Type::Named("Ex163".into()));
+        let mut add = leaf("add");
+        add.insert("l".into(), Type::Named("Ex163".into()));
+        add.insert("r".into(), Type::Named("Ex163".into()));
+        let obj = |f: IndexMap<String, Type>| Type::Object { fields: f, sealed: true, name: None };
+        let ex = Type::Union(vec![obj(num), obj(neg.clone()), obj(add.clone())]);
+        assert!(Type::register_sum_alias("Ex163", &ex));
+        assert!(super::sum_type_eligible(&ex));
+        let op = Type::Union(vec![obj(neg), obj(add)]);
+        assert!(!super::sum_type_eligible(&op), "a recursive sub-union must be boxed");
     }
 
     #[test]
