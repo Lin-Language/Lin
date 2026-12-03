@@ -1229,7 +1229,11 @@ impl Checker {
         // Any other concrete, non-record body (a recursive MAP alias `type Tree = { String: Tree }`,
         // an array alias, ...): spell it out too. Left as `Named | Null`, `is_named_nullable_union`
         // misclassifies it as a raw nullable sealed pointer and the read is boxed as a record.
-        if !matches!(body, Type::Named(_) | Type::Object { .. }) {
+        // A record body that is NOT sealable (a second non-sealable field such as `Int32 | Null`,
+        // #208): the value is a boxed TaggedVal, not a raw nullable sealed pointer, so spell the
+        // body out too instead of leaving `Named | Null` for `is_named_nullable_union` to misread.
+        let unsealable_record = matches!(body, Type::Object { .. }) && Type::sealed_fields(&body).is_none();
+        if unsealable_record || !matches!(body, Type::Named(_) | Type::Object { .. }) {
             return Type::Union(
                 members.iter().map(|m| if matches!(m, Type::Null) { Type::Null } else { body.clone() }).collect(),
             );
