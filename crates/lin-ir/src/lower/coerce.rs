@@ -1144,15 +1144,19 @@ pub(crate) fn try_lower_sum_literal(
                 // pfb-Coerce case (raw_temp IS owned — the CloneBox result — but the returned
                 // coerced SumNode* is NOT, because pfb already provides +1) from a bare-param
                 // case (raw_temp NOT owned either).
-                let t_raw = if let Some(inner) = try_lower_sum_literal(v, slot_ty, builder, ctx) {
-                    // Nested literal: already a SumNode*, registered owned. No coerce needed.
-                    inner
+                let (t_raw, raw_ty) = if let Some(inner) = try_lower_sum_literal(v, slot_ty, builder, ctx) {
+                    // Nested literal: already a SumNode* (type = the child sum slot), registered
+                    // owned. No coerce needed. Using the literal's own variant-record type here (#216)
+                    // emitted an identity Coerce whose result aliased `inner`; with a heap-field
+                    // variant (`{ "k": "neg", "x": build(d) }`) it neither moved nor retained, so the
+                    // scope released the node the parent still referenced (use-after-free).
+                    (inner, slot_ty.clone())
                 } else if let Some(inner) = try_lower_sealed_literal(v, slot_ty, builder, ctx) {
-                    inner
+                    (inner, v.ty())
                 } else {
-                    lower_expr(v, builder, ctx)
+                    (lower_expr(v, builder, ctx), v.ty())
                 };
-                let t_coerced = coerce_to_slot_type_owning_bind(t_raw, &v.ty(), slot_ty, builder);
+                let t_coerced = coerce_to_slot_type_owning_bind(t_raw, &raw_ty, slot_ty, builder);
                 recursive_children.push((t_coerced, v, t_raw));
                 t_coerced
             } else {
