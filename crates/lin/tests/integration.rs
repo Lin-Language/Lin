@@ -38013,11 +38013,33 @@ print(n == s)
 print(1 == 1.0)
 print(i == 0.0)
 print(s == "1")
+val ua: AnyVal = null
+val ub: Int32 | Null = null
+val uc: AnyVal = true
+val ud: AnyVal = "1"
+val ue: Int32 | String = 1
+print(ua == 0)
+print(ub == 0)
+print(uc == 1)
+print(ud == 1)
+print(ue == "1")
+print(ua != 0)
+print(ub != 0)
+print(uc != 1)
+print(ud != 1)
+print(ue != "1")
+print(0 == ua)
+print(1 == uc)
+print(uc == 1.0)
+print(ua == 0.0)
 "#);
     assert_eq!(output, vec![
         "false", "false", "false", "false", "false", "true", "true", "false",
         "false", "false", "false", "true", "true",
         "false", "true", "false", "false", "false", "false", "false", "false",
         "true", "true", "true",
+        "false", "false", "false", "false", "false",
+        "true", "true", "true", "true", "true",
+        "false", "false", "false", "false",
     ]);
 }
