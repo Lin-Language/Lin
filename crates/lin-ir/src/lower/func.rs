@@ -742,6 +742,14 @@ pub(crate) fn lower_function_expr_with_id(
     let sealed_record_boxed_return = ret_coerced
         && is_sealed_scalar_repr(&body_ty)
         && is_union_ty(&effective_ret);
+    // SEALED -> BOXED-OBJECT RETURN: a packed sealed record body returned as a declared record type
+    // that is NOT packable (a nullable-scalar field, `{ v: Int32, n: Int32 | Null }`): codegen
+    // MATERIALIZES a fresh independent `LinMap`, so `raw_ret` keeps its own +1 and must be released
+    // at scope exit, not kept (#250).
+    let sealed_to_boxed_object_return = ret_coerced
+        && is_sealed_scalar_repr(&body_ty)
+        && matches!(effective_ret, Type::Object { .. })
+        && !is_sealed_scalar_repr(&effective_ret);
     let return_keep: Vec<Temp> = if void_ret {
         // A void (`: Null`/`Never`) function emits `Return(None)` — the body value is NOT returned.
         // Keep NOTHING, so an OWNED heap body value (now possible since a `: Null` body may be any
@@ -756,6 +764,7 @@ pub(crate) fn lower_function_expr_with_id(
         || sum_materialized_return
         || nullable_record_boxed_return
         || sealed_record_boxed_return
+        || sealed_to_boxed_object_return
     {
         // For these cases `raw_ret` does not alias `ret_temp`: release it via scope-exit. For
         // `sealed_array_projection_from_union`, `raw_ret` is a union box whose full release

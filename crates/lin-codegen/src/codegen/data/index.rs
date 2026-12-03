@@ -2305,7 +2305,15 @@ impl<'ctx> Codegen<'ctx> {
         let slots_v = self.builder.load(ptr_ty, slots_pp, &format!("{label}_slots")).into_pointer_value();
         let slots_p2i = self.builder.ptr_to_int(slots_v, i64_ty, &format!("{label}_sp2i"));
         let slots_null = self.builder.int_compare(IntPredicate::EQ, slots_p2i, i64_ty.const_zero(), &format!("{label}_slnull"));
-        let need_fallback_early = self.builder.or(is_empty, slots_null, &format!("{label}_fb_early"));
+        // key_kind @ offset 12: only STRING-keyed maps (`KEY_KIND_STRING == 0`) are probed inline. An
+        // int-keyed map (SwissTable or the flat DENSE layout, whose `ctrl` is a presence BITMAP of
+        // `cap/8` bytes, not `cap` control bytes) probed with a string key's hash reads `ctrl` out of
+        // bounds (#256) — defer to the runtime `lin_map_get`, which handles every key kind.
+        let kk_p = unsafe { self.builder.gep(i8_ty, map_ptr_v, &[i64_ty.const_int(12, false)], &format!("{label}_kk_p")) };
+        let kk_v = self.builder.load(i32_ty, kk_p, &format!("{label}_kk")).into_int_value();
+        let not_str_keyed = self.builder.int_compare(IntPredicate::NE, kk_v, i32_ty.const_zero(), &format!("{label}_notstr"));
+        let need_fb_a = self.builder.or(is_empty, slots_null, &format!("{label}_fb_a"));
+        let need_fallback_early = self.builder.or(need_fb_a, not_str_keyed, &format!("{label}_fb_early"));
 
         let guard_b  = self.context.append_basic_block(llvm_fn, &format!("{label}_guard"));
         let probe_b  = self.context.append_basic_block(llvm_fn, &format!("{label}_probe"));
