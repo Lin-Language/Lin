@@ -29,7 +29,7 @@ use std::alloc::{Layout, alloc};
 //     Float32 scalar (payload = the f32 bits in the low 32 bits, exact — no rounding). Boxed
 //     Float64 scalars are TAG_FLOAT64 with an f64-bits payload. Display formats a TAG_FLOAT32 at
 //     f32 precision (`0.1`); every numeric consumer widens it exactly via `tagged_as_f64`.
-//   TAG_PROMISE — `*LinPromise`, ATOMIC refcount (ADR-102); the last release frees it and its result.
+//   TAG_PROMISE — `*LinPromise`, ATOMIC refcount (ADR-103); the last release frees it and its result.
 //   TAG_HANDLE — opaque, non-refcounted runtime handle; RC is a no-op.
 //   TAG_SHARED — `*const SharedBox`, ATOMIC refcount via lin_shared_retain/release.
 //   TAG_STREAM — `*const StreamBox`, refcount inside the box; final drop runs auto-close.

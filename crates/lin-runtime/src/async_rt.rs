@@ -49,7 +49,7 @@ impl Drop for PromiseState {
 #[repr(C)]
 pub struct LinPromise {
     /// ATOMIC reference count (a promise can be captured by a thunk and awaited on another
-    /// thread). Starts at 1 (the creator's reference); freed when it reaches 0. ADR-102.
+    /// thread). Starts at 1 (the creator's reference); freed when it reaches 0. ADR-103.
     rc: AtomicU32,
     inner: Arc<(Mutex<PromiseState>, Condvar)>,
     /// The worker's join handle; taken (and joined) by the first awaiter. Dropped (detached) if
@@ -350,7 +350,7 @@ pub unsafe extern "C" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
 /// Await a promise: block until the worker publishes a result, join the thread, and return
 /// the resolved `TaggedVal*` (or a freshly-built `Error` object on fault). The result is an
 /// independently-owned DEEP COPY: the promise keeps (and later frees) its own value, so awaiting
-/// the same promise again returns the same result (ADR-102). Null promise → null (Json null).
+/// the same promise again returns the same result (ADR-103). Null promise → null (Json null).
 #[no_mangle]
 pub unsafe extern "C" fn lin_await_promise(promise: *mut LinPromise) -> *mut u8 {
     await_impl(promise, false)

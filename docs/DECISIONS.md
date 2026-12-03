@@ -3486,7 +3486,7 @@ patterns that bind a recursive child still see the un-unrolled `Named | Null` ty
 
 **Consequences.** Every shape issue #87 listed is now unboxed; ADR-095 rule 4 is gone. A nullable record field costs what it costs in a sealed record (an 8-byte pointer slot, a borrowed read). Benchmarks in PERFORMANCE.md §5.23.
 
-## ADR-102: Promises are atomically refcounted values; `await` returns a copy (#170)
+## ADR-103: Promises are atomically refcounted values; `await` returns a copy (#170)
 
 **Problem.** `async()` leaked a 32-byte `LinPromise` plus its `Arc` (and, for a never-awaited promise, the
 resolved result) every call, because `TAG_PROMISE` RC was a no-op. Freeing the promise on `await` was not an

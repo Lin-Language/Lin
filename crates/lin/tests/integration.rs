@@ -37094,7 +37094,7 @@ print(s)
     ]);
 }
 
-// ADR-102 (#170): promises are refcounted. Each loop iteration returns a ~16 KB result through the
+// ADR-103 (#170): promises are refcounted. Each loop iteration returns a ~16 KB result through the
 // promise, so a promise (or its result) that is never freed blows the 70 MB cap well before the loop ends.
 #[test]
 fn test_async_promise_loop_does_not_leak() {
