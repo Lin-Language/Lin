@@ -86,8 +86,26 @@ impl<'ctx> Codegen<'ctx> {
         // would over-decrement the inner RC → UAF. Only free the box shell.
         if elem_box.is_pointer_value() {
             use inkwell::values::{AnyValue, AsValueRef};
-            let coerce_is_passthrough = coerced.is_pointer_value()
-                && coerced.as_any_value_enum().as_value_ref() == elem_box.as_any_value_enum().as_value_ref();
+            // Also an ALIAS when the target holds no sealed representation: coercing the boxed
+            // element to a plain boxed-pointer type (a tuple/array/map/string) is just `unbox_ptr`,
+            // a DIFFERENT LLVM value that still points at the SAME inner heap object, with no retain.
+            // The push moved the box's +1 to the output slot, so releasing the box here as well
+            // double-releases the element (issue #263: `zip` of sealed-record arrays freed the
+            // tuples twice, corrupting the source records).
+            //
+            // Mirrors the `unbox_tagged_val_to_type` arms: a sealed-scalar record and an array that
+            // holds a sealed representation are PROJECTED (fresh +1, release the box); a tuple
+            // (`FixedArray`), string, function, map, unsealed object, or sealed-free array is a bare
+            // unbox (alias).
+            let unbox_aliases = match inner_to {
+                Type::FixedArray(_) | Type::Str | Type::StrLit(_) | Type::Function { .. } | Type::Map { .. } => true,
+                Type::Object { .. } => Self::sealed_scalar_fields(inner_to).is_none(),
+                Type::Array(_) => !Self::ty_contains_sealed(inner_to),
+                _ => false,
+            };
+            let coerce_is_passthrough = unbox_aliases
+                || (coerced.is_pointer_value()
+                    && coerced.as_any_value_enum().as_value_ref() == elem_box.as_any_value_enum().as_value_ref());
             if coerce_is_passthrough {
                 let free_box = self.get_or_declare_fn("lin_tagged_free_box",
                     self.context.void_type().fn_type(&[self.context.ptr_type(inkwell::AddressSpace::default()).into()], false));

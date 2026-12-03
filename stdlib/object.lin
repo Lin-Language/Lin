@@ -158,7 +158,8 @@ export val mapValues = <V, W>(obj: { String: V }, f: (V) => W): { String: W } =>
   val ks = lin_keys_any(obj)
   var result: { String: W } = {}
   ks.for(k =>
-    result[k] = f(obj[k])
+    val v: V = obj[k]
+    result[k] = f(v)
   )
   result
 
