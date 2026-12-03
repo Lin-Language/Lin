@@ -26973,6 +26973,133 @@ print(walk(mkNeg(big)))
 }
 
 #[test]
+fn test_recursive_sub_union_captured_by_closure() {
+    // #215 review: a narrowed `*SumNode` captured by a closure was stored in the env at the
+    // sub-union's type: a recursive sub-union (boxed) `CloneBox`ed the raw node, and a
+    // non-recursive `B | C` of `A | B | C` read `B` with the wrong tags. It is now captured at the
+    // stored sum type.
+    let output = run_rc_strict(&format!(r#"import {{ print }} from "std/io"
+import {{ for, map }} from "std/iter"
+{SUB_UNION_163_PRELUDE}val f = (e: Ex): Int32 => match e
+  is Num => 0
+  else => [1].map(_ => match e
+    is Neg => 1
+    is Add => 2)[0]
+val g = (e: Ex): Int32 => match e
+  is Num => 0
+  else => [10].map(m => m + evOp(e))[0]
+print(f({{ "k": "num", "v": 1 }}))
+print(f({{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }}))
+print(f({{ "k": "add", "l": {{ "k": "num", "v": 1 }}, "r": {{ "k": "num", "v": 2 }} }}))
+print(g({{ "k": "add", "l": {{ "k": "num", "v": 1 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 5 }} }} }}))
+type A = {{ "k": "a", "v": Int32 }}
+type B = {{ "k": "b", "w": Int32 }}
+type C = {{ "k": "c", "s": String }}
+type S = A | B | C
+val h = (x: S): String => match x
+  is A => "A"
+  else => [1].map(_ => match x
+    is B => "B"
+    is C => "C")[0]
+print(h({{ "k": "b", "w": 2 }}))
+print(h({{ "k": "c", "s": "z" }}))
+"#));
+    assert_eq!(output, vec!["0", "1", "2", "6", "B", "C"]);
+}
+
+#[test]
+fn test_recursive_sub_union_bound_then_forward_call_two_modules() {
+    // #215 review: a BOXED narrowed sub-union (`val o = e` in the `else` arm) passed to a forward /
+    // mutually recursive callee whose signature still names `Named("Ex")` is converted against the
+    // callee's DECLARED `Ex` param, never by the alias name alone: an imported module defines its
+    // own, differently laid out `Ex` (and a sum `Val`), so a by-name registry lookup was ambiguous
+    // or picked the foreign layout.
+    let dir = std::env::temp_dir().join(format!("lin_sub_union_two_mods_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("other.lin"), r#"type Lit = { "k": "lit", "n": Int64 }
+type Neg = { "k": "neg", "x": Ex }
+type Mul = { "k": "mul", "a": Ex, "b": Ex, "w": Int64 }
+type Ex = Lit | Mul | Neg
+type VA = { "t": "a", "n": Int32 }
+type VB = { "t": "b", "next": Val }
+type Val = VA | VB
+val evO = (e: Ex): Int64 => match e
+  is Lit => e["n"]
+  is Neg => 0 - evO(e["x"])
+  is Mul => evO(e["a"]) * evO(e["b"]) + e["w"]
+val depth = (v: Val): Int32 => match v
+  is VA => v["n"]
+  is VB => 1 + depth(v["next"])
+export val otherTotal = (d: Int32): Int64 =>
+  val e: Ex = { "k": "mul", "a": { "k": "lit", "n": 6 }, "b": { "k": "neg", "x": { "k": "lit", "n": 7 } }, "w": d }
+  val v: Val = { "t": "b", "next": { "t": "b", "next": { "t": "a", "n": d } } }
+  evO(e) + depth(v)
+"#).unwrap();
+    std::fs::write(dir.join("main.lin"), r#"import { print } from "std/io"
+import { otherTotal } from "other"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Leaf = { "t": "leaf", "s": String }
+type Wrap = { "t": "wrap", "inner": Val, "f": (Int32) => Int32 }
+type Pair = { "t": "pair", "a": Val, "b": Val }
+type Val = Leaf | Wrap | Pair
+val size = (e: Ex): Int32 => match e
+  is Num => 1
+  else =>
+    val o = e
+    1 + kids(o)
+val kids = (e: Ex): Int32 => match e
+  is Num => 0
+  is Neg => size(e["x"])
+  is Add => size(e["l"]) + size(e["r"])
+val name = (v: Val): String => match v
+  is Leaf => v["s"]
+  else =>
+    val w = v
+    "w(${inner(w)})"
+val inner = (v: Val): String => match v
+  is Wrap => name(v["inner"])
+  is Pair => "${name(v["a"])},${name(v["b"])}"
+  else => "?"
+val t: Ex = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+print(size(t))
+val v: Val = { "t": "wrap", "inner": { "t": "pair", "a": { "t": "leaf", "s": "x" }, "b": { "t": "leaf", "s": "y" } }, "f": (n: Int32): Int32 => n }
+print(name(v))
+print(otherTotal(5))
+"#).unwrap();
+    let bin = dir.join("mainbin");
+    let b = lin_cmd()
+        .env("LIN_VERIFY_RC", "strict")
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("failed to invoke lin");
+    assert!(b.status.success(), "build failed: {}", String::from_utf8_lossy(&b.stderr));
+    let out = std::process::Command::new(&bin).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+    assert_eq!(lines, vec!["4", "w(w(x,y))", "-30"]);
+}
+
+#[test]
+fn test_generic_recursive_sum_alias_is_rejected() {
+    // #215 review: a GENERIC recursive sum alias is rejected by the resolver, so no generic
+    // recursive sum ever reaches the sum gate (it would not be registered as a sum alias, ADR-099
+    // item 8). If generic recursive aliases become legal, they must be registered per instantiation.
+    let err = run_expect_err(r#"import { print } from "std/io"
+type Leaf<T> = { "k": "leaf", "v": T }
+type Node<T> = { "k": "node", "l": Tree<T>, "r": Tree<T> }
+type Tree<T> = Leaf<T> | Node<T>
+val t: Tree<Int32> = { "k": "leaf", "v": 3 }
+print(t)
+"#);
+    assert!(err.contains("requires 1 type argument(s)"), "got: {err}");
+}
+
+#[test]
 fn test_nullable_sumnode_closure_capture_does_not_leak() {
     // #162 review: a captured `S | Null` (a raw nullable `*SumNode`) is retained on capture and must
     // be released by `lin_closure_release` (`CaptureRelease::SumNode`); it fell to `None` and leaked

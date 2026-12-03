@@ -935,13 +935,21 @@ impl Type {
     /// node layout as `sum` (ADR-100 review): two modules may each define an `Expr`, so a bare
     /// name is not an identity — the registered union must have `sum`'s variants, field names,
     /// field order and slot types (a recursive child matches in any expansion).
-    /// The expanded union of the sum alias `name` when exactly ONE sum is registered under that
-    /// name (#163: a recursive call's `Named(name)` parameter, resolved to project a boxed argument).
-    /// `None` when the name is unknown or ambiguous (two modules each define one).
-    pub fn registered_sum_alias(name: &str) -> Option<Type> {
-        SUM_ALIASES.with(|m| match m.borrow().get(name).map(|v| v.as_slice()) {
-            Some([(_, ty)]) if Type::sum_type_eligible(ty) => Some(ty.clone()),
-            _ => None,
+    /// True iff some sum registered under `name` has every variant of the union `sub` (same
+    /// discriminant, field names and slot types): `sub` may be a sub-union narrowed out of it.
+    pub fn sum_alias_has_variants_of(name: &str, sub: &Type) -> bool {
+        let Type::Union(subs) = sub else { return false };
+        SUM_ALIASES.with(|m| {
+            m.borrow().get(name).is_some_and(|v| {
+                v.iter().any(|(_, full)| {
+                    let Type::Union(fvs) = full else { return false };
+                    subs.iter().filter(|x| !matches!(x, Type::Null)).all(|x| {
+                        fvs.iter().any(|y| {
+                            Type::same_sum_layout(&Type::Union(vec![x.clone()]), &Type::Union(vec![y.clone()]))
+                        })
+                    })
+                })
+            })
         })
     }
 

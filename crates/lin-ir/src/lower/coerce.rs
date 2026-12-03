@@ -556,22 +556,24 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         builder.register_owned(dst, param_ty.clone());
         return dst;
     }
-    // The same for a `Named(n)` param naming a registered sum alias (a recursive / forward call,
-    // whose signature still carries the alias): the callee reads a `*SumNode`, so a BOXED union arg
-    // (a sub-union of a recursive sum narrowed out of a match, #163) is projected into the alias's
-    // sum. A sum / `Named` / `S | Null` arg is already a node pointer and falls through.
+    // #163: a BOXED sub-union of a recursive sum (`Named(n)` children) passed to a parameter that
+    // still names the sum alias `n`. The callee reads a `*SumNode` of `n`'s layout, but which `n`
+    // (two modules may each define one) is not decidable here. Top-level callees resolve their
+    // declared param type before this point (`global_fn_params`); anything that still reaches here
+    // is a compile error rather than a box passed where a node is read.
     if let Type::Named(n) = param_ty {
-        if is_union_ty(arg_ty)
-            && !matches!(arg_ty, Type::Named(_))
+        if matches!(arg_ty, Type::Union(_))
             && !crate::repr::sum_type_eligible(arg_ty)
-            && matches!(arg_ty, Type::Union(_))
+            && !is_nullable_sum(arg_ty)
+            && Type::sum_recursive_self_name(arg_ty).as_deref() == Some(n.as_str())
+            && Type::sum_alias_has_variants_of(n, arg_ty)
         {
-            if let Some(sum) = Type::registered_sum_alias(n) {
-                let dst = builder.alloc_temp(sum.clone());
-                builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: sum.clone() });
-                builder.register_owned(dst, sum);
-                return dst;
-            }
+            crate::lower::push_lowering_error(lin_common::Diagnostic::error(
+                builder.current_span.unwrap_or_else(lin_common::Span::dummy),
+                format!(
+                    "cannot pass a narrowed sub-union of `{n}` to a parameter typed `{n}` through this call; pass it to a top-level function, or match on it first"
+                ),
+            ));
         }
     }
     // Stage 3 NullableRecord: `T → T|Null` where the param is NullableRecord-eligible. The
