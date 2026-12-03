@@ -37738,3 +37738,157 @@ print(fb)
 "#);
     assert_eq!(output, vec![r#"{"v": 1, "next": {"v": 2, "next": null}}"#, "null"]);
 }
+
+#[test]
+fn test_record_literal_with_nullable_field_does_not_leak() {
+    // Issue #250: a record literal with a non-null value in a `T | Null` field (not packable, so the
+    // record is a boxed map) leaked the materialized map at the bind, the return and the call-arg
+    // boundary (~260 B each). Build/drop them in a loop under a memory cap.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+type R = { "v": Int32, "n": Int32 | Null }
+type Addr = { "city": String, "zip": String | Null }
+val mk = (i: Int32): Addr => { "city": "c", "zip": "z" }
+val use = (a: Addr): Int32 => a["city"].length
+var t = 0
+range(0, 600000).for(i =>
+  val a: R = { "v": i, "n": 3 }
+  val b = mk(i)
+  t = t + a["v"] - i + use(b) + use({ "city": "Q", "zip": "w" })
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["1200000"]);
+}
+
+#[test]
+fn test_reverse_sort_of_record_array_does_not_leak() {
+    // Issue #240: `reverse`/`sort` on `{..}[]` leaked the per-element box shell of the generic
+    // `arr.for(item => ..)` body (an un-substituted `T` lambda param bound to a borrowed object).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { reverse, sort } from "std/array"
+var t = 0
+range(0, 1500000).for(i =>
+  val a: { "v": Int32 }[] = [{ "v": 7 }, { "v": 5 }, { "v": 5 }, { "v": 5 }]
+  val b = reverse(a)
+  val c = sort(a, (x, y) => x["v"] - y["v"])
+  t = t + b[0]["v"] + c[3]["v"]
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["18000000"]);
+}
+
+#[test]
+fn test_find_on_record_array_does_not_leak() {
+    // Issue #242: `find` returned its matched element box without owning it, leaking every hit.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, find } from "std/iter"
+var t = 0
+range(0, 600000).for(i =>
+  val qs: { "c": String }[] = [{ "c": "X" }, { "c": "Y" }]
+  val z = qs.find(p => p["c"] == "Y")
+  t = t + 1
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["600000"]);
+}
+
+#[test]
+fn test_map_over_nullable_record_array_does_not_leak() {
+    // Issue #243: `map` over `(P | Null)[]` freed only the element box SHELL, leaking the retained
+    // inner record per call.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+type Addr = { "city": String, "zip": String | Null }
+var t = 0
+range(0, 600000).for(i =>
+  val qs: (Addr | Null)[] = [{ "city": "X", "zip": null }, null]
+  val r = qs.map(p => 1)
+  val s = qs.map(p => p)
+  t = t + 1
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["600000"]);
+}
+
+#[test]
+fn test_map_over_promise_array_does_not_leak() {
+    // Issue #237: `map` over `Promise<T>[]` leaked every promise (and its worker thread bookkeeping).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { map, for, range } from "std/iter"
+import { async, await } from "std/async"
+val f = (i: Int32): Int32 =>
+  val arr: Promise<Int32>[] = [async(() => i), async(() => i + 1)]
+  val r = arr.map(p => 1)
+  r[0] + (match await(arr[0])
+    is Error => 0
+    else => 1) + (match await(arr[1])
+    is Error => 0
+    else => 1)
+var t = 0
+range(0, 20000).for(i =>
+  t = t + f(i)
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["60000"]);
+}
+
+#[test]
+fn test_awaited_promise_from_local_closure_does_not_leak() {
+    // Issue #238: a promise returned from a local closure and awaited must be released each call.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { async, await } from "std/async"
+var t = 0
+range(0, 200000).for(i =>
+  val mk = (): Promise<Int32> => async(() => i)
+  val r = await(mk())
+  t = t + 1
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["200000"]);
+}
+
+#[test]
+fn test_match_is_error_on_dense_keyed_map_in_anyval() {
+    // Issue #256: a string-key lookup on a dense integer-keyed map (UInt8/UInt16/UInt32) probed its
+    // presence bitmap as `cap` control bytes (out of bounds under ASan). `is Error` must be false and
+    // the map must pass through unchanged.
+    let out = run(r#"import { print } from "std/io"
+val mk8 = (): AnyVal =>
+  var m: { UInt8: String } = {}
+  m[1] = "a"
+  m[2] = "b"
+  m
+val mk16 = (): AnyVal =>
+  var m: { UInt16: Int32 } = {}
+  m[300] = 1
+  m
+val mk32 = (): AnyVal =>
+  var m: { UInt32: Int32 } = {}
+  m[3] = 1
+  m
+val show = (r: AnyVal): String =>
+  match r
+    is Error => "err"
+    else => "ok"
+val show2 = (r: AnyVal): AnyVal =>
+  match r
+    is Error => r["message"]
+    else => r
+print(show(mk8()))
+print(show(mk16()))
+print(show(mk32()))
+print(show2(mk8()))
+print(show2(mk16()))
+print(show2(mk32()))
+"#);
+    assert_eq!(out, vec!["ok", "ok", "ok", r#"{"1": "a", "2": "b"}"#, r#"{"300": 1}"#, r#"{"3": 1}"#]);
+}
