@@ -1080,6 +1080,8 @@ pub(crate) fn try_lower_sum_literal(
     // `raw_temp_before_coerce` is the temp produced by lower_expr BEFORE any coerce was
     // applied; it may equal `slot_temp` when no coerce was needed.
     let mut recursive_children: Vec<(Temp, &TypedExpr, Temp)> = Vec::new();
+    // Nullable child slots (ADR-100), same triple: their ownership transfer differs (below).
+    let mut nullable_children: Vec<(Temp, &TypedExpr, Temp)> = Vec::new();
     let lowered_fields: Vec<(String, Temp)> = fields
         .iter()
         .map(|(k, v)| {
@@ -1091,7 +1093,26 @@ pub(crate) fn try_lower_sum_literal(
                 matches!(variant_fields.as_ref().and_then(|vf| vf.get(k)),
                     Some(Type::Named(fn_name)) if fn_name == n)
             });
-            let t = if is_recursive_child {
+            // A NULLABLE recursive child (`Named(self) | Null`, ADR-100): the slot holds a raw
+            // `*SumNode` or null, i.e. an `S | Null` value. Coerce the field value to that type
+            // (identity for `S` / `S | Null` / `Null`, a projection from a boxed source).
+            let is_nullable_child = self_name.as_deref().is_some_and(|n| {
+                variant_fields.as_ref().and_then(|vf| vf.get(k)).is_some_and(|ft| Type::is_nullable_named(ft, n))
+            });
+            let t = if is_nullable_child {
+                let ns_ty = nullable_sum_slot_ty(slot_ty);
+                // A nested literal is built straight into the child sum (`slot_ty`): its temp is
+                // already a `*SumNode`, so the coerce into `S | Null` is the identity (no
+                // projection of the variant-record-typed value, no second owned registration).
+                let (t_raw, raw_ty) = if let Some(inner) = try_lower_sum_literal(v, slot_ty, builder, ctx) {
+                    (inner, slot_ty.clone())
+                } else {
+                    (lower_expr(v, builder, ctx), v.ty())
+                };
+                let t_coerced = coerce_to_slot_type_owning_bind(t_raw, &raw_ty, &ns_ty, builder);
+                nullable_children.push((t_coerced, v, t_raw));
+                t_coerced
+            } else if is_recursive_child {
                 // Lower the raw value first (without the coerce), then coerce to the slot type.
                 // We record BOTH so the ownership-transfer decision below can distinguish a
                 // pfb-Coerce case (raw_temp IS owned — the CloneBox result — but the returned
@@ -1165,6 +1186,22 @@ pub(crate) fn try_lower_sum_literal(
     //   `t_raw NOT owned` AND `t_coerced == t_raw` (no Coerce, same repr) → Retain STILL fires.
     // For a FRESH literal child (nested SumNode literal, `try_lower_sum_literal` path):
     //   `t_raw IS owned` AND `t_coerced == t_raw` (no Coerce, already SumNode*) → Transfer.
+    // A nullable child: when a conversion fired (a variant record / boxed value PROJECTED into
+    // `S | Null`), the projection is a fresh +1 that `coerce_to_slot_type_owning_bind` registered
+    // for this scope — MOVE it into the node (the scope would otherwise free the slot's node). The
+    // raw source keeps its own registration. Same pointer (no conversion): the standard
+    // container-insert rule (transfer a fresh value, retain a borrowed one).
+    for (t_coerced, src, t_raw) in &nullable_children {
+        if t_coerced != t_raw {
+            if builder.is_owned_in_scope(*t_coerced) {
+                builder.unregister_owned_once(*t_coerced);
+            } else {
+                builder.emit(Instruction::Retain { val: *t_coerced, ty: nullable_sum_slot_ty(slot_ty) });
+            }
+        } else {
+            builder.transfer_into_container(*t_coerced, src, true);
+        }
+    }
     for (t_coerced, src, t_raw) in &recursive_children {
         let raw_owned = builder.is_owned_in_scope(*t_raw);
         let coerce_fired = t_coerced != t_raw;
@@ -1177,6 +1214,19 @@ pub(crate) fn try_lower_sum_literal(
     }
     builder.register_owned(dst, slot_ty.clone());
     Some(dst)
+}
+
+/// The `S | Null` type of a nullable child slot of the eligible sum `sum_ty` (ADR-100): the
+/// flattened `Union([V1, …, Vn, Null])` the checker produces for `S | Null`.
+pub(crate) fn nullable_sum_slot_ty(sum_ty: &Type) -> Type {
+    match sum_ty {
+        Type::Union(vs) => {
+            let mut ms = vs.clone();
+            ms.push(Type::Null);
+            Type::Union(ms)
+        }
+        other => Type::Union(vec![other.clone(), Type::Null]),
+    }
 }
 
 /// True when `from` and `to` are BOTH UNSEALED OBJECTS with DIFFERENT field sets

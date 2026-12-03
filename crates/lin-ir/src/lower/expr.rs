@@ -1567,10 +1567,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // pushed raw (TAG_RECORD) and the array must own a +1 of it, so the container-insert
                     // rule must still fire (#165: skipping it left the array holding a pointer the
                     // scope-exit release then freed → double free on array drop).
+                    // A plain `*SumNode` element boxed into a union / AnyVal element slot is
+                    // likewise MATERIALIZED (a fresh `TAG_MAP` copy): the node keeps its own
+                    // registration (a fresh call result leaked one tree per literal before).
                     let materializes_fresh_box = (is_sealed_scalar_repr(&ety)
                         && !is_sealed_scalar_repr(&elem_ty)
                         && !matches!(elem_ty, Type::Named(_)))
-                        || (is_nullable_sum(&ety) && !is_nullable_sum(&elem_ty));
+                        || (is_nullable_sum(&ety) && !is_nullable_sum(&elem_ty))
+                        || (crate::repr::sum_type_eligible(&ety)
+                            && !crate::repr::sum_type_eligible(&elem_ty)
+                            && !is_nullable_sum(&elem_ty)
+                            && !matches!(elem_ty, Type::Named(_)));
                     // D3b-projected element is already fresh (RC=1) — skip the retain/transfer that
                     // `transfer_into_container` would emit; the MakeArray takes sole ownership as-is.
                     if !materializes_fresh_box && !d3b_projected {
@@ -1930,6 +1937,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 crate::ownership_verify::index_result_convention(&obj_ty, &key_ty),
                 crate::ir::Convention::Own
             );
+            // ADR-099 `(S | Null)[k]`: codegen boxes the node (a fresh materialized map), reads
+            // the key, CLONES the slot and finishes the owned box into `result_type`
+            // (`finish_owned_box_result`, which already retains a heap result). The result is a
+            // fresh +1 on every path — no CloneBox / Retain of its own (each leaked one box).
+            let ns_receiver = is_nullable_sum(&obj_ty);
             // `[]` is positive-only: flat-scalar arrays no longer support negative-index wrap
             // (`arr[-1]` traps as OOB). Set nonneg so codegen skips the cmovs; a negative value
             // reinterpreted as a huge unsigned still fails the UGE bounds check → runtime trap.
@@ -1985,6 +1997,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // ADR-099: an `S | Null` result is likewise a FRESH +1 node (or null) on every codegen
             // path (`unbox_tagged_val_to_type` / `finish_owned_box_result` project it).
             if crate::repr::sum_type_eligible(result_type) || is_nullable_sum(result_type) {
+                builder.register_owned(dst, result_type.clone());
+                return dst;
+            }
+            if ns_receiver && (is_union_ty(result_type) || is_rc_type(result_type)) {
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }

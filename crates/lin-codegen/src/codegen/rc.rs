@@ -362,6 +362,15 @@ impl<'ctx> Codegen<'ctx> {
                 let i64_ty = self.context.i64_type();
                 self.builder.call(self.rt.sumnode_release, &[ptr.into(), i64_ty.const_int(total, false).into()], "");
             }
+            // A plain eligible sum `S` is likewise a raw `*SumNode` wherever it is released by static
+            // type (a captured `var` cell's release-old / FreeCell, a global reassign): routing it to
+            // `lin_tagged_release` read the node's refcount as a tag and freed it as a 16-byte box
+            // (`var acc: Ex` reassigned inside a closure crashed).
+            Type::Union(_) if Self::is_sum_type(ty) => {
+                let total = Self::sumnode_total_size(ty);
+                let i64_ty = self.context.i64_type();
+                self.builder.call(self.rt.sumnode_release, &[ptr.into(), i64_ty.const_int(total, false).into()], "");
+            }
             Type::TypeVar(_) | Type::Union(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
             // Stream<T> is a boxed TaggedVal*(TAG_STREAM); its release dispatches the tag-aware
             // `lin_tagged_release`, whose TAG_STREAM arm decrements the stream box's refcount and

@@ -209,6 +209,11 @@ impl<'ctx> Codegen<'ctx> {
                 got
             };
             self.builder.call(self.rt.map_release, &[obj_box.into()], "");
+            if Self::nullable_sum_type(result_ty).is_some() {
+                // A recursive child read through an un-narrowed receiver (`z["c"]`, typed
+                // `S | Null` — ADR-099/100): the owned box → a fresh +1 node, or null.
+                return self.finish_owned_box_result(cloned, result_ty);
+            }
             return cloned;
         }
         // `AnyVal` receiver with a statically-numeric key (`j[1]`): the receiver could be an array, a
@@ -553,7 +558,11 @@ impl<'ctx> Codegen<'ctx> {
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 let tagged = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_sum").try_as_basic_value().unwrap_basic();
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                return self.sumnode_project_from_boxed(tagged, result_ty, result_ty, llvm_fn);
+                let node = self.sumnode_project_from_boxed(tagged, result_ty, result_ty, llvm_fn);
+                // `lin_array_get_tagged` returned a FRESH +1 box; the projection is an independent
+                // +1 node (a retained kept-packed node or a rebuilt one), so drop the box.
+                self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                return node;
             }
             // For TypeVar/Union result, use lin_array_get_tagged so the result is always
             // a valid TaggedVal* regardless of whether the array is flat or tagged.

@@ -25984,6 +25984,456 @@ print(same)
 }
 
 #[test]
+fn test_sum_nullable_child_slots_functions_closures_async() {
+    // Issue #87 stage 2 (ADR-100): `Ex | Null` variant children are inline nullable `*SumNode` slots.
+    // Children built by functions and literals (null and non-null, depth >= 3), match + child reads,
+    // plain and tail-recursive walks, `==`, toString, closure capture, `async` (deep copy of a tree
+    // with null slots), a match arm rebuilding a node from its own children, `map`, a `{ String: Ex | Null }`
+    // map, and an AnyVal / `fromJson` round trip.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+import { map } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex | Null }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Neg | Add
+val ev = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 0
+val leftDepth = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Add => leftDepth(e["l"], acc + 1)
+  is Neg => leftDepth(e["x"], acc + 1)
+  else => acc
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+val neg = (x: Ex | Null): Ex => { "k": "neg", "x": x }
+val t = add(neg(add(num(1), null)), add(num(2), add(null, num(3))))
+print(t)
+print(ev(t))
+print(leftDepth(t, 0))
+print(toString(neg(null)))
+val lit: Ex = { "k": "neg", "x": { "k": "add", "l": { "k": "neg", "x": null }, "r": { "k": "num", "v": 7 } } }
+print(ev(lit))
+print(lit == neg(add(neg(null), num(7))))
+print(lit == neg(null))
+val kids = (e: Ex): Int32 => match e
+  is Add =>
+    val l = e["l"]
+    val r = e["r"]
+    (if l == null then 0 else 1) + (if r == null then 0 else 1)
+  is Neg => if e["x"] == null then 0 else 1
+  else => 0
+print(kids(t))
+print(kids(add(null, null)))
+print(kids(neg(null)))
+val f = () => ev(t) + ev(lit)
+print(f())
+val p = async(() => ev(t))
+print(await(p))
+val q = async(() => ev(neg(t)))
+print(await(q))
+val swap = (e: Ex): Ex => match e
+  is Add => { "k": "add", "l": e["r"], "r": e["l"] }
+  else => e
+print(swap(add(num(1), null)))
+print([t, lit].map(x => ev(x)))
+var byName: { String: Ex | Null } = {}
+byName["t"] = t
+byName["n"] = null
+print(ev(byName["t"]))
+print(byName["n"])
+val a: AnyVal = lit
+print(a)
+val back = Ex.fromJson(a)
+match back
+  is Error => print("error")
+  else => print(ev(back))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"k": "add", "l": {"k": "neg", "x": {"k": "add", "l": {"k": "num", "v": 1}, "r": null}}, "r": {"k": "add", "l": {"k": "num", "v": 2}, "r": {"k": "add", "l": null, "r": {"k": "num", "v": 3}}}}"#,
+            r#"4"#,
+            r#"3"#,
+            r#"{"k": "neg", "x": null}"#,
+            r#"-7"#,
+            r#"true"#,
+            r#"false"#,
+            r#"2"#,
+            r#"0"#,
+            r#"0"#,
+            r#"-3"#,
+            r#"4"#,
+            r#"-4"#,
+            r#"{"k": "add", "l": null, "r": {"k": "num", "v": 1}}"#,
+            r#"[4, -7]"#,
+            r#"4"#,
+            r#"null"#,
+            r#"{"k": "neg", "x": {"k": "add", "l": {"k": "neg", "x": null}, "r": {"k": "num", "v": 7}}}"#,
+            r#"-7"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_nullable_child_slots_combinators_and_arrays() {
+    // Issue #87 stage 2 (ADR-100): arrays of a sum with nullable children through `map` (identity,
+    // scalar, rebuilding), `filter`, `reduce`, `for` and direct index reads.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { map, filter, for, reduce } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val ev = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 0
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+val xs: Ex[] = [add(num(1), null), num(2), add(add(num(3), num(4)), null)]
+print(xs.map(x => ev(x)))
+print(xs.map(x => x))
+print(xs.filter(x => ev(x) > 1))
+print(xs.map(x => add(x, null)))
+print(xs.reduce(0, (acc, x) => acc + ev(x)))
+xs.for(x => print(ev(x)))
+print(xs[2])
+print(ev(xs[0]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[1, 2, 7]"#,
+            r#"[{"k": "add", "l": {"k": "num", "v": 1}, "r": null}, {"k": "num", "v": 2}, {"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 3}, "r": {"k": "num", "v": 4}}, "r": null}]"#,
+            r#"[{"k": "num", "v": 2}, {"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 3}, "r": {"k": "num", "v": 4}}, "r": null}]"#,
+            r#"[{"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 1}, "r": null}, "r": null}, {"k": "add", "l": {"k": "num", "v": 2}, "r": null}, {"k": "add", "l": {"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 3}, "r": {"k": "num", "v": 4}}, "r": null}, "r": null}]"#,
+            r#"10"#,
+            r#"1"#,
+            r#"2"#,
+            r#"7"#,
+            r#"{"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 3}, "r": {"k": "num", "v": 4}}, "r": null}"#,
+            r#"1"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_nullable_child_slots_loop_mem_capped() {
+    // Issue #87 stage 2 (ADR-100): build / walk / rebuild / compare / stringify / map+reduce trees with
+    // nullable sum children (mixed with a non-null child) in a loop under the memory cap. Each line
+    // leaked on the SumNode path before (match-merge rebuild, `==` boxes, combinator elements).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map, reduce } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Neg | Add
+val ev = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 0
+val walk = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Add => walk(e["r"], acc + 1)
+  is Neg => walk(e["x"], acc + 1)
+  else => acc
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+val build = (d: Int32): Ex =>
+  if d <= 0 then { "k": "num", "v": 1 } else if d % 3 == 0 then { "k": "neg", "x": build(d - 1) } else add(build(d - 1), if d % 2 == 0 then null else build(d - 2))
+val swap = (e: Ex): Ex => match e
+  is Add => { "k": "add", "l": e["r"], "r": e["l"] }
+  else => e
+var total = 0
+var same = 0
+range(0, 20000).for(i =>
+  val t = build(6)
+  val u = swap(add(t, { "k": "num", "v": 2 }))
+  total = total + ev(u) + walk(u, 0)
+  if t == build(6) then same = same + 1
+  if toString(u) == "" then same = same - 1
+  val xs: Ex[] = [t, u]
+  total = total + xs.map(x => ev(add(x, null))).reduce(0, (a, b) => a + b)
+)
+print(total)
+print(same)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"420000"#,
+            r#"20000"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_match_result_arm_of_wider_union_is_projected() {
+    // ADR-100 review: a `match` whose result is a sum owns one reference per arm only when every arm
+    // is a same-layout sum value or a literal. Here the `else` arm is a generic `err(...)` returning a
+    // WIDER union (`error: String | Null`), which must still be projected into the sum (it printed
+    // `{}` / `null` when that arm's boxed value reached the merge as a node).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val ok = <T, E>(v: T): Result<T, E> => { "type": "success", "value": v }
+val err = <T, E>(e: E): Result<T, E> => { "type": "failure", "error": e }
+val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
+  match r
+    has { "type": "success", value } => ok(f(value))
+    else => err(r["error"])
+val dbl = (n: Int32): Int32 => n * 2
+val r: Result<Int32, String> = ok(21)
+print(mapOk(r, dbl))
+print(mapOk(r, dbl)["value"])
+val b: Result<Int32, String> = err("e")
+print(mapOk(b, dbl)["error"])
+"#);
+    assert_eq!(output, vec![r#"{"type": "success", "value": 42}"#, "42", "e"]);
+}
+
+#[test]
+fn test_sum_review_borrowed_arms_conversions_and_map_results() {
+    // PR #198 review (ADR-100): match arms forwarding a borrowed local / `var` / captured sum, a
+    // `swap` of a non-`Add` argument, a nullable child slot filled through a projection
+    // (`mk(1): Num` into `Ex | Null` — the projection was released by the scope while the node held
+    // it), and `map(z => c)` returning a captured sum (it was released per element). The memory cap
+    // catches the leaks; the final `print(t)` read freed memory before the fixes.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { length } from "std/array"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val pickLocal = (n: Int32): Ex =>
+  val a = num(1)
+  val b = num(2)
+  match n
+    is 0 => a
+    else => b
+val pickVar = (n: Int32): Ex =>
+  var a = num(1)
+  a = num(3)
+  match n
+    is 0 => a
+    else => num(4)
+val t = num(9)
+val pickCap = (n: Int32): Ex => match n
+  is 0 => t
+  else => t
+val swap = (e: Ex): Ex => match e
+  is Add => { "k": "add", "l": e["r"], "r": e["l"] }
+  else => e
+val mk = (v: Int32): Num => { "k": "num", "v": v }
+var total = 0
+range(0, 3000).for(i =>
+  val p = pickLocal(i % 2)
+  val q = pickVar(i % 2)
+  val c = pickCap(i % 2)
+  val w = swap(num(i))
+  val u: Ex = { "k": "add", "l": mk(1), "r": null }
+  val xs: Ex[] = [p, q]
+  val ys = xs.map(z => c)
+  total = total + ys.length
+)
+print(total)
+print(t)
+print(pickCap(0))
+"#);
+    assert_eq!(output, vec!["6000", r#"{"k": "num", "v": 9}"#, r#"{"k": "num", "v": 9}"#]);
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val pick = (a: Ex, b: Ex, n: Int32): Ex => match n
+  is 0 => a
+  else => b
+val x = num(1)
+val s = pick(x, x, 0)
+print(s)
+print(x)
+val n: Num = { "k": "num", "v": 1 }
+print(x == n)
+print(n == x)
+"#);
+    assert_eq!(output, vec![r#"{"k": "num", "v": 1}"#, r#"{"k": "num", "v": 1}"#, "true", "true"]);
+}
+
+#[test]
+fn test_sum_and_record_deep_chains_drop_iteratively() {
+    // PR #198 review: dropping a 200000-deep tree recursed once per level whichever child slot the
+    // chain runs through (left- or right-leaning sum, a recursive `T | Null` record) and overflowed
+    // the stack. The drop walks now use an explicit work stack. Also covers a captured `var` of a
+    // plain sum reassigned in a closure (its release-old used `lin_tagged_release` on a node).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+val spineL = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Add => spineL(e["l"], acc + 1)
+  else => acc
+val spineR = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Add => spineR(e["r"], acc + 1)
+  else => acc
+val buildL = (n: Int32): Ex =>
+  var acc = num(0)
+  range(0, n).for(i =>
+    acc = add(acc, num(i))
+  )
+  acc
+val buildR = (n: Int32): Ex =>
+  var acc = num(0)
+  range(0, n).for(i =>
+    acc = add(num(i), acc)
+  )
+  acc
+print(spineL(buildL(200000), 0))
+print(spineR(buildR(200000), 0))
+type T = { "v": Int32, "c": T | Null }
+val mkT = (v: Int32, c: T | Null): T => { "v": v, "c": c }
+val cnt = (x: T | Null, acc: Int32): Int32 => match x
+  is Null => acc
+  else => cnt(x["c"], acc + 1)
+val buildT = (n: Int32): T =>
+  var acc = mkT(0, null)
+  range(0, n).for(i =>
+    acc = mkT(i, acc)
+  )
+  acc
+print(cnt(buildT(200000), 0))
+"#);
+    assert_eq!(output, vec!["200000", "200000", "200001"]);
+}
+
+#[test]
+fn test_sum_alias_registry_two_modules_same_name() {
+    // PR #198 review: the sum-alias registry was keyed by bare name, so two modules that each
+    // define `Expr` (different variants) could admit each other's unions. Entries now carry the
+    // expanded union and match by layout. Built twice (cold, then from `.lin-cache`).
+    let dir = std::env::temp_dir().join(format!("lin_sum_alias_two_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.lin"), r#"type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
+export type Expr = Num | Add
+val ev = (e: Expr | Null): Int32 => match e
+  is Num => e["v"]
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 0
+export val runA = (): Int32 => ev({ "k": "add", "l": { "k": "num", "v": 2 }, "r": null })
+"#).unwrap();
+    std::fs::write(dir.join("b.lin"), r#"type Lit = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Expr | Null, "w": Int64 }
+type Mul = { "k": "add", "l": Expr | Null, "r": Expr | Null, "f": Int32 }
+export type Expr = Lit | Neg | Mul
+val ev = (e: Expr | Null): Int32 => match e
+  is Lit => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Mul => (ev(e["l"]) + ev(e["r"])) * e["f"]
+  else => 0
+export val runB = (): Int32 => ev({ "k": "add", "l": { "k": "neg", "x": { "k": "num", "v": 3 }, "w": 1 }, "r": null, "f": 5 })
+"#).unwrap();
+    std::fs::write(dir.join("main.lin"), r#"import { print } from "std/io"
+import { runA } from "a"
+import { runB } from "b"
+print(runA())
+print(runB())
+"#).unwrap();
+    let bin = dir.join("mainbin");
+    for round in 0..2 {
+        let out = lin_cmd()
+            .env("LIN_VERIFY_RC", "strict")
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .expect("failed to invoke lin");
+        assert!(out.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&bin).output().expect("run");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).lines().collect::<Vec<_>>(), vec!["2", "-15"], "round {round}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_sum_nullable_child_slots_are_unboxed() {
+    // Issue #87 stage 2 (ADR-100): a sum whose variant children are `Expr | Null` is a SumNode (the
+    // gate admits the nullable self-child because `Expr` is a registered sum alias), and a walk reads
+    // the child by constant offset — no boxed-map lookups. A variant record's OWN nullable alias
+    // (`B | Null` inside `B`) is not the sum and keeps the boxed representation.
+    let ir = build_ir(r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
+type Expr = Num | Add
+val build = (d: Int32): Expr =>
+  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": null }
+val sumN = (e: Expr | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => sumN(e["l"]) + sumN(e["r"])
+  else => 0
+print(sumN(build(3)))
+"#);
+    let start = ir.lines().position(|l| l.starts_with("define") && l.contains("@sumN(")).expect("sumN defined");
+    let start = ir.lines().take(start).map(|l| l.len() + 1).sum::<usize>();
+    let body = &ir[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert!(ir.contains("call ptr @lin_sumnode_alloc("), "nullable-child sum must be a SumNode");
+    assert!(!body.contains("lin_map_get") && !body.contains("lin_object_get") && !body.contains("lin_summat"),
+        "the walk must read children off the node, not a boxed map:\n{body}");
+    let ir2 = build_ir(r#"import { print } from "std/io"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "c": B | Null, "n": Int32 }
+type E = A | B
+val e1: E = { "k": "b", "c": { "k": "b", "c": null, "n": 1 }, "n": 2 }
+print(e1)
+"#);
+    assert!(!ir2.contains("call ptr @lin_sumnode_alloc("), "a variant's own nullable alias is not a sum child");
+}
+
+#[test]
+fn test_sum_nullable_child_slots_cached_import() {
+    // Issue #87 stage 2 (ADR-100): the sum gate consults the sum-alias registry. A module defining the
+    // sum is served from `.lin-cache` on the second build; its recorded aliases must be re-registered
+    // so the importer (which never names `Expr`) still sees an unboxed sum and runs correctly.
+    let dir = std::env::temp_dir().join(format!("lin_sum_alias_cache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("expr.lin"), r#"type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
+export type Expr = Num | Add
+val build = (d: Int32): Expr =>
+  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 1) }
+val sumN = (e: Expr | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => sumN(e["l"]) + sumN(e["r"])
+  else => 0
+export val total = (d: Int32): Int64 => sumN(build(d))
+"#).unwrap();
+    std::fs::write(dir.join("main.lin"), "import { total } from \"expr\"\nimport { print } from \"std/io\"\nprint(total(6))\n").unwrap();
+    let bin = dir.join("mainbin");
+    for round in 0..2 {
+        let b = lin_cmd()
+            .env("LIN_VERIFY_RC", "strict")
+            .env("LIN_EMIT_IR", "1")
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .expect("failed to invoke lin");
+        assert!(b.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&b.stderr));
+        let ll = fs::read_to_string(dir.join("mainbin.ll")).unwrap_or_default();
+        assert!(ll.contains("call ptr @lin_sumnode_alloc("), "round {round}: the imported sum must stay unboxed");
+        let out = std::process::Command::new(&bin).output().expect("run");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "8", "round {round}");
+    }
+    assert!(dir.join(".lin-cache").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_nullable_sumnode_values() {
     // Issue #87 stage 1 (ADR-099): an `S | Null` value (S an eligible sum) is a raw nullable
     // `*SumNode`. Params, returns, `if`/`match` results, `==`, `var`s, arrays, map reads, record
