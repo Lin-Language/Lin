@@ -1919,6 +1919,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // authority (`Own` = fresh +1; `Borrow` = interior pointer into the container) rather
             // than re-deriving it from type shape here. Computed before `obj_ty`/`key_ty` are moved
             // into the `Index` instruction.
+            // A union/`Named` receiver indexed by a STRING key: codegen's tag-dispatch path (TAG_MAP /
+            // TAG_RECORD) hands back a CONCRETE heap result (array/string/object) at +1 on every arm
+            // (it retains the borrowed map interior and the record arm's box-owned field), so the
+            // result is registered owned WITHOUT the usual extra retain.
+            let union_str_key_owned = is_union_ty(&obj_ty)
+                && matches!(key_ty, Type::Str | Type::StrLit(_))
+                && !obj_ty_is_sealed;
             let result_is_fresh_owned = matches!(
                 crate::ownership_verify::index_result_convention(&obj_ty, &key_ty),
                 crate::ir::Convention::Own
@@ -2021,7 +2028,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 return dst;
             }
             if is_rc_type(result_type) {
-                builder.emit(Instruction::Retain { val: dst, ty: result_type.clone() });
+                if !(union_str_key_owned && !is_sealed_scalar_repr(result_type)) {
+                    builder.emit(Instruction::Retain { val: dst, ty: result_type.clone() });
+                }
                 builder.register_owned(dst, result_type.clone());
             }
             dst

@@ -33621,3 +33621,187 @@ match r3
 "#);
     assert_eq!(output, vec!["hello world string", "0", "1"]);
 }
+
+#[test]
+fn test_reduce_heap_seed_does_not_leak() {
+    // Issue #189: `reduce` with a heap seed (`{}` / `[]` / record) leaked the whole accumulator on
+    // every call. Mutating-and-returning-acc, spread-rebuild and array/record accumulators all run
+    // under the 70 MB cap; results must stay correct and owned.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+import { keys } from "std/object"
+import { length, push } from "std/array"
+
+val emptyI = (): Int32[] => []
+val freq = (nums: Int32[]) =>
+  nums.reduce({}, (acc: { Int32: UInt8 }, id) => { ...acc, [id]: if acc[id] != null then acc[id] + 1 else 1 })
+
+var sink = 0
+range(0, 400000).for(i =>
+  val m = [1, 2, 3].reduce({}, (acc: { String: Int32 }, k) =>
+    acc["k${k}"] = k
+    acc
+  )
+  sink = sink + keys(m).length()
+  val f = freq([1, 2, 2, 3, 3, 3])
+  sink = sink + keys(f).length()
+  val arr = [1, 2, 3].reduce(emptyI(), (acc: Int32[], k) =>
+    acc.push(k)
+    acc
+  )
+  sink = sink + arr.length()
+  val r = [1, 2, 3].reduce({ "x": 0, "s": "" }, (acc, k) => { "x": acc["x"] + k, "s": "${acc["s"]}${k}" })
+  sink = sink + r["x"] + r["s"].length()
+)
+print(sink)
+val f = freq([5, 5, 7, 5])
+print(f)
+print([1, 2, 3].reduce({}, (acc: { String: Int32 }, k) =>
+  acc["k${k}"] = k * 2
+  acc
+))
+"#);
+    assert_eq!(output, vec!["7200000", "{\"5\": 3, \"7\": 1}", "{\"k1\": 2, \"k2\": 4, \"k3\": 6}"]);
+}
+
+#[test]
+fn test_recursive_record_array_field_index_does_not_leak() {
+    // Issue #173: indexing an array field of a recursive record (`t["kids"][0]["v"]`, `val ks = ...`,
+    // and a recursive tree walk over `t["kids"]`) leaked the whole tree on each use.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, map, reduce } from "std/iter"
+import { length } from "std/array"
+
+type Tree = { "v": Int32, "kids": Tree[] }
+
+val mkTree = (d: Int32): Tree =>
+  if d == 0 then { "v": 1, "kids": [] } else { "v": d, "kids": [mkTree(d - 1), mkTree(d - 1)] }
+
+val two = (t: Tree): Int32 => t["kids"][0]["v"]
+val total = (t: Tree): Int32 =>
+  t["v"] + t["kids"].map(k => total(k)).reduce(0, (a, b) => a + b)
+val walk = (t: Tree): Int32 =>
+  var n = 1
+  t["kids"].for(k => n = n + walk(k))
+  n
+
+var s = 0
+range(0, 60000).for(i =>
+  val t = mkTree(4)
+  s = s + t["kids"][0]["v"]
+  s = s + two(t)
+  val ks = t["kids"]
+  s = s + ks[1]["kids"][0]["v"]
+  s = s + total(t) + walk(t)
+  val k0 = t["kids"][0]
+  s = s + k0["v"] + k0["kids"].length()
+)
+print(s)
+"#);
+    assert_eq!(output, vec!["5160000"]);
+}
+
+#[test]
+fn test_local_closure_capturing_loop_var_does_not_leak() {
+    // Issue #179: a local closure capturing a loop variable leaked a 16-byte boxed return / arg
+    // shell per call (once the value exceeded the small-int box cache).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toInt32 } from "std/number"
+
+var big = 0
+range(0, 7000000).for(i =>
+  val f = (x: Int32) => x + i
+  big = big + f(1) % 7
+  val d = (x: Float64) => x * 2.5 + i
+  big = big + d(1.5).toInt32() % 7
+)
+print(big)
+"#);
+    assert_eq!(output.len(), 1);
+}
+
+#[test]
+fn test_reduce_boolean_array_accumulator_is_not_over_released() {
+    // Review of #199: a `Boolean[]` reduce result is a BORROWED unbox (not the +1 `lin_array_as_flat`
+    // result), so it must be retained, not registered owned as-is (use-after-free under ASan).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+import { push, length } from "std/array"
+
+val emptyB = (): Boolean[] => []
+var n = 0
+range(0, 50).for(i =>
+  val b = [1, 2, 3].reduce(emptyB(), (acc: Boolean[], k) =>
+    acc.push(k > 1)
+    acc
+  )
+  n = n + b.length()
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["150"]);
+}
+
+#[test]
+fn test_reduce_anyval_param_identity_is_not_double_freed() {
+    // Review of #199: the accumulator param's repr (AnyVal) differs from the Map acc type, so the
+    // coerce back is a +0 unbox of the same pointer; the old accumulator must not be released.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+
+var n = 0
+range(0, 50).for(i =>
+  val m = [1, 2, 3].reduce({}, (acc: AnyVal, k) => acc)
+  n = n + 1
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["50"]);
+}
+
+#[test]
+fn test_recursive_record_next_arg_not_over_released() {
+    // Review of #199: passing a narrowed `L | Null` child to an `L` param must not over-release the
+    // parent's child (Named -> sealed coerce identity on a NullableRecord-repr value).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+
+type L = { "v": Int32, "next": L | Null }
+val get = (l: L) => l["v"]
+val len = (l: L): Int32 =>
+  val n = l["next"]
+  if n == null then get(l) else get(n) + len(n)
+val cnt = (l: L, acc: Int32): Int32 =>
+  val n = l["next"]
+  if n == null then acc + get(l) else cnt(n, acc + get(n))
+
+var t = 0
+range(0, 50).for(i =>
+  val l: L = { "v": i, "next": { "v": 2, "next": { "v": 3, "next": null } } }
+  val m = l["next"]
+  t = t + len(l) + cnt(l, 0)
+  if m != null then t = t + get(m) + len(m) else t = t
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["1200"]);
+}
+
+#[test]
+fn test_indirect_closure_returning_arg_box_is_not_freed() {
+    // Review of #199: a union-returning closure may return one of its arg boxes at +0; the caller's
+    // arg-shell free must be pointer-distinct from the result.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+
+var t = 0
+range(0, 200).for(i =>
+  val pick = (a: Int32 | Null, b: Int32 | Null): Int32 | Null => if i > 100 then b else a
+  val r = pick(1000, 2000)
+  if r != null then t = t + 1 else t = t
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["200"]);
+}

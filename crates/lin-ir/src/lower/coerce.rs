@@ -690,6 +690,13 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // A boxed union arg into a `T | Null` sealed-record param is PROJECTED into a fresh +1
         // struct (#123 family): reclaim it with the call's arg scope.
         register_nr_projection(arg, dst, arg_ty, param_ty, builder);
+        // A `Named` (unexpanded recursive-alias) arg into a SEALED scalar-record param — e.g. an
+        // element read from a `Tree[]` field (`kids.for(k => walk(k))`) — is PROJECTED by the unbox
+        // into a fresh +1 struct that the callee only borrows. Reclaim it with the call's arg scope,
+        // else every such call leaks the node (#173: a plain recursive tree walk leaked the tree).
+        if matches!(arg_ty, Type::Named(_)) && is_sealed_scalar_repr(param_ty) {
+            builder.register_owned(dst, param_ty.clone());
+        }
         return dst;
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array
