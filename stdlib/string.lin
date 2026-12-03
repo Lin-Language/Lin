@@ -146,11 +146,14 @@ export val startsWith = (s: String, prefix: String): Boolean =>
 export val endsWith = (s: String, suffix: String): Boolean =>
   lin_string_ends_with(s, suffix)
 
-// Split `s` into parts on each occurrence of `delimiter`.
+// Split `s` into parts on each occurrence of `delimiter`. An empty `delimiter` splits `s` into
+// its individual Unicode code points, with no leading or trailing empty strings (so
+// `split("", "")` is `[]`).
 // @param s          the string to split.
-// @param delimiter  the separator to split on.
+// @param delimiter  the separator to split on; `""` splits into code points.
 // @returns the array of pieces between delimiters.
 // @example split("a,b,c", ",")   // ["a", "b", "c"]
+// @example split("abc", "")   // ["a", "b", "c"]
 export val split = (s: String, delimiter: String): String[] =>
   lin_string_split(s, delimiter)
 

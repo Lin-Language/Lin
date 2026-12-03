@@ -193,7 +193,7 @@ val isOrderedItem = (line: String): Boolean =>
     head
       .split("")
       .for(ch =>
-        if ch != "" && contains("0123456789", ch) == false then
+        if contains("0123456789", ch) == false then
           allDigits = false
         i = i + 1
       )
@@ -215,7 +215,7 @@ val isTableSeparator = (line: String): Boolean =>
     t
       .split("")
       .for(ch =>
-        if ch != "" && contains("-:| ", ch) == false then ok = false
+        if contains("-:| ", ch) == false then ok = false
       )
     contains(t, "-") && ok
 

@@ -244,15 +244,23 @@ endsWith("hello", "llo")   // true
 val split = (s: String, delimiter: String): String[]
 ```
 
-Split `s` into parts on each occurrence of `delimiter`.
+Split `s` into parts on each occurrence of `delimiter`. An empty `delimiter` splits `s` into
+its individual Unicode code points, with no leading or trailing empty strings (so
+`split("", "")` is `[]`).
 - **`s`** — the string to split.
-- **`delimiter`** — the separator to split on.
+- **`delimiter`** — the separator to split on; `""` splits into code points.
 - **Returns** the array of pieces between delimiters.
 
 **Example:**
 
 ```lin
 split("a,b,c", ",")   // ["a", "b", "c"]
+```
+
+**Example:**
+
+```lin
+split("abc", "")   // ["a", "b", "c"]
 ```
 
 #### `join`

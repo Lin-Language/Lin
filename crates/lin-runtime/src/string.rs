@@ -960,7 +960,15 @@ pub unsafe extern "C" fn lin_string_split(s: *const LinString, delimiter: *const
     let st = (*s).as_str();
     let delim = (*delimiter).as_str();
     let arr = lin_array_alloc(4);
-    for part in st.split(delim) {
+    // Empty delimiter (Go `strings.Split(s, "")` semantics): split into Unicode code points.
+    // Rust's `str::split("")` also matches at both ends and would yield leading/trailing "".
+    // `"".split("")` is `[]`; each piece is a whole UTF-8 sequence, never a broken byte.
+    let parts: Box<dyn Iterator<Item = &str>> = if delim.is_empty() {
+        Box::new(st.char_indices().map(move |(i, c)| &st[i..i + c.len_utf8()]))
+    } else {
+        Box::new(st.split(delim))
+    };
+    for part in parts {
         let part_str = lin_string_from_bytes(part.as_ptr(), part.len() as u32);
         let cell = &part_str as *const *mut LinString as *const u8;
         // Tag each element TAG_STR (not 0/TAG_NULL): the array owns the fresh string.
