@@ -38183,6 +38183,7 @@ range(0, 400000).for(i => t = t + f1() + f2() + f3() + f4() + f5())
 print(t)
 "#);
     assert_eq!(output, vec!["800000"]);
+}
 
 // #269 / #271: `O[]` (O has a nullable-record field) is a packed sealed array, so a stored element
 // ALIASES the record and a chained `arr[i]["f"]["g"]` reads the raw nullable slot.
