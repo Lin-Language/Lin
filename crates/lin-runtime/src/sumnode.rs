@@ -128,6 +128,13 @@ pub extern "C" fn lin_sumnode_alloc(size: usize, desc: *const u8) -> *mut u8 {
     }
 }
 
+/// Maximum direct-recursion depth of a recursive-child drop (sum nodes and sealed records). Drops
+/// recurse (the cheap path: no work-stack) down to this depth; a child at the bound is handed to a
+/// cold iterative loop over a `DropStack` that finishes its whole subtree in constant native stack.
+/// Native stack use is therefore bounded by `MAX_DROP_DEPTH` frames however deep or lopsided the
+/// structure is, and ordinary (shallow) trees never touch the work-stack.
+pub(crate) const MAX_DROP_DEPTH: u32 = 64;
+
 /// Pending child releases of an iterative drop walk: one inline slot plus a heap overflow that is
 /// only allocated when a node has two or more children to defer (a deep tree or chain is then
 /// dropped in constant native stack, whichever side it leans).
@@ -200,11 +207,12 @@ unsafe fn release_field(payload: *mut u8, kind: u32) {
 /// by `lin_sumnode_release` exactly once when the refcount reaches zero, BEFORE freeing the block.
 /// No-op when the descriptor pointer is NULL (no variant has a heap field — every Stage-1 sum type).
 ///
-/// Every non-null recursive child (`KIND_SUMNODE`) is NOT released here but pushed on `pending`:
-/// the caller releases them iteratively, so dropping a deep tree — left- or right-leaning, e.g.
-/// `{ "k": "add", "l": acc, "r": num }` built 20000 deep — never recurses once per level.
+/// Every non-null recursive child (`KIND_SUMNODE`) is NOT released here but handed to `on_child`
+/// (an owned reference): the shallow path recurses (`release_rec`), the deep path pushes it on a
+/// `DropStack` (`release_iter`), so dropping a deep tree — left- or right-leaning, e.g.
+/// `{ "k": "add", "l": acc, "r": num }` built 200000 deep — uses bounded native stack.
 #[inline]
-unsafe fn release_heap_fields(ptr: *mut u8, pending: &mut DropStack) {
+unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(*mut u8)) {
     let desc = desc_of(ptr);
     if desc.is_null() {
         return;
@@ -228,7 +236,7 @@ unsafe fn release_heap_fields(ptr: *mut u8, pending: &mut DropStack) {
     }
     let heap_count = *(cur as *const u32) as usize;
     let entries = cur.add(4);
-    for i in 0..heap_count {
+    for i in (0..heap_count).rev() {
         let ent = entries.add(i * 8);
         let offset = *(ent as *const u32) as usize;
         let kind = *((ent.add(4)) as *const u32);
@@ -236,7 +244,7 @@ unsafe fn release_heap_fields(ptr: *mut u8, pending: &mut DropStack) {
         let slot = ptr.add(offset) as *mut *mut u8;
         let payload = *slot;
         if kind == KIND_SUMNODE && !payload.is_null() {
-            pending.push(payload);
+            on_child(payload);
             continue;
         }
         release_field(payload, kind);
@@ -307,6 +315,41 @@ pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
 /// sum type the descriptor is NULL and this is just a refcount decrement + free.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sumnode_release(ptr: *mut u8, size: usize) {
+    release_rec(ptr, size, 0);
+}
+
+/// Shallow path: release one owned reference, recursing into recursive children up to
+/// `MAX_DROP_DEPTH`, then continuing in `release_iter`.
+unsafe fn release_rec(cur: *mut u8, size: usize, depth: u32) {
+    if cur.is_null() {
+        return;
+    }
+    let rc = cur as *mut u32;
+    // Zero-rc and IMMORTAL_RC (stack/immortal sentinel) nodes are inert to RC.
+    if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
+        return;
+    }
+    *rc -= 1;
+    if *rc == 0 {
+        release_heap_fields(cur, |c| {
+            let csize = *((c as *const u32).add(1)) as usize;
+            if depth < MAX_DROP_DEPTH {
+                release_rec(c, csize, depth + 1);
+            } else {
+                release_iter(c, csize);
+            }
+        });
+        let sz = size.max(SUMNODE_HEADER);
+        let layout = Layout::from_size_align_unchecked(sz, 8);
+        dealloc(cur, layout);
+    }
+}
+
+/// Deep path: iterative over every recursive child (a work-stack), so an arbitrarily deep or
+/// lopsided subtree is dropped in constant native stack.
+#[cold]
+#[inline(never)]
+unsafe fn release_iter(ptr: *mut u8, size: usize) {
     // Iterative over every recursive child (see `release_heap_fields`): a tree is dropped in
     // constant native stack.
     let mut pending = DropStack::new();
@@ -319,7 +362,7 @@ pub unsafe extern "C" fn lin_sumnode_release(ptr: *mut u8, size: usize) {
             if *rc != 0 && *rc < crate::string::IMMORTAL_RC {
                 *rc -= 1;
                 if *rc == 0 {
-                    release_heap_fields(cur, &mut pending);
+                    release_heap_fields(cur, |c| pending.push(c));
                     let sz = size.max(SUMNODE_HEADER);
                     let layout = Layout::from_size_align_unchecked(sz, 8);
                     dealloc(cur, layout);
