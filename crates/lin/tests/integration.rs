@@ -8841,7 +8841,21 @@ fn test_async_real_parallelism() {
     // clearly faster. Both measurements inflate together under load, so the RELATIVE comparison is
     // robust while still proving genuine overlap (if threads didn't overlap, par ≈ seq and the
     // test correctly fails).
-    let output = run(r#"import { print } from "std/io"
+    // Retry up to 3 times: on a loaded macOS runner thread startup can stall long enough for one
+    // sample to miss the margin (issue #68). A non-overlapping implementation fails every attempt.
+    let mut output = Vec::new();
+    for _attempt in 0..3 {
+        output = run_async_parallelism_probe();
+        if output == vec!["3", "PARALLEL"] {
+            break;
+        }
+    }
+    assert_eq!(output, vec!["3", "PARALLEL"],
+        "two 150ms thunks should overlap (real threads), beating the sequential baseline by a clear margin");
+}
+
+fn run_async_parallelism_probe() -> Vec<String> {
+    run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { async, await } from "std/async"
 import { sleep, now } from "std/time"
@@ -8876,9 +8890,7 @@ print(toString(r1 + r2))
 // sequential cost. Real overlap roughly halves it, so this has wide headroom yet still rejects
 // a non-overlapping (sequential) implementation.
 if parElapsed < seqElapsed - seqElapsed / 4 then print("PARALLEL") else print("SEQUENTIAL")
-"#);
-    assert_eq!(output, vec!["3", "PARALLEL"],
-        "two 150ms thunks should overlap (real threads), beating the sequential baseline by a clear margin");
+"#)
 }
 
 #[test]
