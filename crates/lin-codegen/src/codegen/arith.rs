@@ -313,6 +313,29 @@ impl<'ctx> Codegen<'ctx> {
         let box_lhs = |s: &mut Self, v: BasicValueEnum<'ctx>| -> BasicValueEnum<'ctx> {
             if Self::is_union_type(lty) { v } else { s.box_value(v, lty) }
         };
+        // Spec §9: `==` across unrelated runtime kinds is `false` (`!=` is `true`). When both
+        // static types are concrete and fall in different kind classes (Null / Boolean / Number /
+        // String), the answer is a compile-time constant. Without this, `null == 0` compared
+        // representations (true), `String == Int` mis-called `lin_string_eq`, and `null == 0.5`
+        // hit the int/float widening arm. Cross-numeric (Int vs Float) is the same class.
+        if matches!(op, BinOp::Eq | BinOp::NotEq) {
+            let kind = |t: &Type| -> Option<u8> {
+                match t {
+                    Type::Null => Some(0),
+                    Type::Bool => Some(1),
+                    Type::Str | Type::StrLit(_) => Some(3),
+                    Type::IntLit(_) => Some(2),
+                    t if t.is_numeric() => Some(2),
+                    _ => None,
+                }
+            };
+            if let (Some(lk), Some(rk)) = (kind(lty), kind(rty)) {
+                if lk != rk {
+                    let ne = matches!(op, BinOp::NotEq);
+                    return self.context.bool_type().const_int(ne as u64, false).into();
+                }
+            }
+        }
         // Mixed int/float arithmetic (e.g. `5 + 3.0`, or `x % 2` in a `Number`→Float64 specialization
         // where the literal stays Int32): widen the integer operand to float so both sides agree, and
         // dispatch on the float type. The checker permits these numeric combinations without inserting

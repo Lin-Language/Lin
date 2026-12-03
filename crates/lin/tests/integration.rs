@@ -37935,3 +37935,111 @@ fn test_int_literal_union_key_inline_errors() {
 "#);
     assert!(err.contains("index-signature key must be a type name"), "{err}");
 }
+
+// #263: `zip` of two sealed-record arrays returned tuples whose records were released twice
+// (the boxed-fallback result coerce released the element box after the push had already taken
+// its +1), corrupting the source array so repeated calls use-after-freed / segfaulted.
+#[test]
+fn test_zip_sealed_record_arrays_does_not_over_release() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { zip, length } from "std/array"
+type Row = { "name": String, "pay": Int32 }
+val rows: Row[] = [{ "name": "a", "pay": 10 }, { "name": "b", "pay": 20 }]
+val f = (): Int32 =>
+  rows.zip(rows).length()
+print(f())
+print(f())
+print(f())
+print(f())
+print(rows)
+"#);
+    assert_eq!(output, vec![
+        "2", "2", "2", "2",
+        r#"[{"name": "a", "pay": 10}, {"name": "b", "pay": 20}]"#,
+    ]);
+}
+
+// #264: `mapValues` over a `{ String: Record }` map passed a boxed `V | Null` read to the callback
+// where a sealed record pointer was expected (null-pointer deref).
+#[test]
+fn test_map_values_over_record_map() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { mapValues } from "std/object"
+type Row = { "name": String, "pay": Int32 }
+val m: { String: Row } = { "a": { "name": "a", "pay": 10 }, "b": { "name": "b", "pay": 20 } }
+print(m.mapValues(r => r["pay"]))
+print(m.mapValues(r => r))
+print(m.mapValues(r => r["name"]))
+"#);
+    assert_eq!(output, vec![
+        r#"{"a": 10, "b": 20}"#,
+        r#"{"a": {"name": "a", "pay": 10}, "b": {"name": "b", "pay": 20}}"#,
+        r#"{"a": "a", "b": "b"}"#,
+    ]);
+}
+
+// #275: `==` / `!=` across unrelated runtime kinds (Null / Boolean / Number / String) is `false` /
+// `true` (spec section 9) - never a representation-level match, a verifier error, or a panic.
+#[test]
+fn test_equality_across_unrelated_static_types() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val n: Null = null
+val t: Boolean = true
+val s: String = "1"
+val i: Int32 = 0
+val i64: Int64 = 1
+val f: Float64 = 0.5
+print(null == 0)
+print(null == 0.0)
+print(n == 0)
+print(n == 0.5)
+print(i == n)
+print(i != n)
+print(n == null)
+print(n != null)
+print(t == 2)
+print(t == 1)
+print(t == 1.0)
+print(t != 1)
+print(t == true)
+print(s == 1)
+print(s != 1)
+print(s == 0.5)
+print(1 == s)
+print(i64 == s)
+print(f == n)
+print(t == s)
+print(n == s)
+print(1 == 1.0)
+print(i == 0.0)
+print(s == "1")
+val ua: AnyVal = null
+val ub: Int32 | Null = null
+val uc: AnyVal = true
+val ud: AnyVal = "1"
+val ue: Int32 | String = 1
+print(ua == 0)
+print(ub == 0)
+print(uc == 1)
+print(ud == 1)
+print(ue == "1")
+print(ua != 0)
+print(ub != 0)
+print(uc != 1)
+print(ud != 1)
+print(ue != "1")
+print(0 == ua)
+print(1 == uc)
+print(uc == 1.0)
+print(ua == 0.0)
+"#);
+    assert_eq!(output, vec![
+        "false", "false", "false", "false", "false", "true", "true", "false",
+        "false", "false", "false", "true", "true",
+        "false", "true", "false", "false", "false", "false", "false", "false",
+        "true", "true", "true",
+        "false", "false", "false", "false", "false",
+        "true", "true", "true", "true", "true",
+        "false", "false", "false", "false",
+    ]);
+}
