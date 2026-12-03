@@ -527,7 +527,7 @@ impl<'ctx> Codegen<'ctx> {
             // representation produces a FRESH +1, so the stored value is owned regardless of the
             // caller's flag.
             let repr_change = Self::sealed_repr_differs(val_ty, &fld_ty);
-            let stored = if repr_change { self.compile_ir_coerce(*val, val_ty, &fld_ty) } else { *val };
+            let stored =if repr_change { self.compile_ir_coerce(*val, val_ty, &fld_ty) } else { *val };
             let p = unsafe {
                 self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "sealed_set_p")
             };
@@ -792,7 +792,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// The record behind a nullable-record field type: `Named(n) | Null` when `n` is a known sealed
     /// record, or the already-resolved `{..sealed..} | Null` form. Returns a label and its fields.
-    fn named_nullable_record(&self, fty: &Type) -> Option<(String, indexmap::IndexMap<String, Type>)> {
+    pub(crate) fn named_nullable_record(&self, fty: &Type) -> Option<(String, indexmap::IndexMap<String, Type>)> {
         if let Some(f) = Self::nullable_sealed_record_type(fty) {
             return Some(("anon".to_string(), f.clone()));
         }
@@ -1573,8 +1573,34 @@ impl<'ctx> Codegen<'ctx> {
                     // box as TAG_MAP. Child is borrowed — not released; the materialized map is
                     // a fresh +1 that `map_set` retains, so we release our copy after.
                     let child = self.sumnode_recursive_child_get(node, k, sum_ty);
-                    let child_obj = self.builder.call(func, &[child.into()], "sumnode_mat_child").try_as_basic_value().unwrap_basic();
-                    let boxed = self.box_map_of(child_obj);
+                    let nullable = self_name.as_deref().is_some_and(|n| Self::is_sum_nullable_child(fty, n));
+                    let boxed: BasicValueEnum<'ctx> = if nullable {
+                        // Nullable child slot (ADR-100): null → the null box (a null pointer, so
+                        // the release below is a no-op), else materialize as for a plain child.
+                        let i64_ty = self.context.i64_type();
+                        let pi = self.builder.ptr_to_int(child.into_pointer_value(), i64_ty, "sumnode_mat_c2i");
+                        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "sumnode_mat_cnull");
+                        let null_bb = self.context.append_basic_block(func, "sumnode_mat_cnull");
+                        let nn_bb = self.context.append_basic_block(func, "sumnode_mat_cnn");
+                        let join_bb = self.context.append_basic_block(func, "sumnode_mat_cjoin");
+                        self.builder.conditional_branch(is_null, null_bb, nn_bb);
+                        self.builder.position_at_end(null_bb);
+                        let null_box = self.builder.call(self.rt.box_null, &[], "sumnode_mat_nullbox").try_as_basic_value().unwrap_basic();
+                        let null_pred = self.builder.get_insert_block().unwrap();
+                        self.builder.unconditional_branch(join_bb);
+                        self.builder.position_at_end(nn_bb);
+                        let child_obj = self.builder.call(func, &[child.into()], "sumnode_mat_child").try_as_basic_value().unwrap_basic();
+                        let b = self.box_map_of(child_obj);
+                        let nn_pred = self.builder.get_insert_block().unwrap();
+                        self.builder.unconditional_branch(join_bb);
+                        self.builder.position_at_end(join_bb);
+                        let phi = self.builder.phi(ptr_ty, "sumnode_mat_cphi");
+                        phi.add_incoming(&[(&null_box, null_pred), (&b, nn_pred)]);
+                        phi.as_basic_value()
+                    } else {
+                        let child_obj = self.builder.call(func, &[child.into()], "sumnode_mat_child").try_as_basic_value().unwrap_basic();
+                        self.box_map_of(child_obj)
+                    };
                     self.builder.call(self.rt.map_set, &[obj.into(), key_str.into(), boxed.into()], "");
                     if boxed.is_pointer_value() {
                         self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
@@ -1819,7 +1845,12 @@ impl<'ctx> Codegen<'ctx> {
                         // the node as a `LinMap` (heap-buffer-overflow). Tag-dispatch: both arms
                         // yield a +1 node, exactly like the former self-call.
                         let llvm_fn = func;
-                        self.sumnode_project_from_boxed(tagged, &Type::TypeVar(u32::MAX), sum_ty, llvm_fn)
+                        if self_name.as_deref().is_some_and(|n| Self::is_sum_nullable_child(fty, n)) {
+                            // Nullable child slot (ADR-100): a missing key / `TAG_NULL` → null.
+                            self.project_nullable_sumnode(tagged, &Type::TypeVar(u32::MAX), sum_ty, llvm_fn)
+                        } else {
+                            self.sumnode_project_from_boxed(tagged, &Type::TypeVar(u32::MAX), sum_ty, llvm_fn)
+                        }
                     } else {
                         self.unbox_tagged_val_to_type(tagged, fty)
                     };

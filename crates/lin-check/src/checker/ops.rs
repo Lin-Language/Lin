@@ -23,6 +23,7 @@ impl Checker {
         cand: &mut TypedExpr,
         other: &TypedExpr,
         cand_suffixed: bool,
+        other_suffixed: bool,
         op_span: Span,
     ) -> Result<(), Diagnostic> {
         if cand_suffixed {
@@ -35,6 +36,13 @@ impl Checker {
             if let Some((lo, hi)) = integer_range(&target) {
                 let (v, lit_span) = (*v, *lit_span);
                 if (v as i128) < lo || (v as i128) > hi {
+                    // Literal-vs-literal (`5000000000 + 1`): the other side is just a default-typed
+                    // literal, not a genuine width constraint. Keep this literal at its own (wider)
+                    // inferred type; the OTHER literal then adopts it (and ADR-096 widens to the
+                    // expected type). Only a non-literal operand of a too-narrow type is an error.
+                    if !other_suffixed && matches!(other, TypedExpr::IntLit(..)) {
+                        return Ok(());
+                    }
                     let _ = op_span;
                     return Err(Diagnostic::error(
                         lit_span,
@@ -221,13 +229,13 @@ impl Checker {
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
             | BinOp::BAnd | BinOp::BOr | BinOp::BXor => {
-                self.retype_literal_operand(&mut typed_left, &typed_right, left_suffixed, span)?;
-                self.retype_literal_operand(&mut typed_right, &typed_left, right_suffixed, span)?;
+                self.retype_literal_operand(&mut typed_left, &typed_right, left_suffixed, right_suffixed, span)?;
+                self.retype_literal_operand(&mut typed_right, &typed_left, right_suffixed, left_suffixed, span)?;
             }
             BinOp::Shl | BinOp::Shr => {
                 // Only the left operand's type matters for the result; retype a literal LEFT
                 // against a concrete-int RIGHT. A literal RIGHT (shift count) stays Int32.
-                self.retype_literal_operand(&mut typed_left, &typed_right, left_suffixed, span)?;
+                self.retype_literal_operand(&mut typed_left, &typed_right, left_suffixed, right_suffixed, span)?;
             }
             _ => {}
         }

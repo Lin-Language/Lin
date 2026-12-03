@@ -2805,6 +2805,9 @@ else
 - **Numbers** (target-driven): an **integer** target requires an integral, in-range number
   (`3.14` → error; out-of-range → error); a **float** target accepts any number; a
   `AnyVal`/unconstrained target accepts any number as-is.
+  The decoded value is converted to the target representation wherever it sits: record fields,
+  array elements (`Float64[]` decodes to a flat float array), nullable floats, and map values
+  (an integral JSON `3` in a `Float64` target is stored as `3.0`; #174).
 - Recursive types (e.g. `type Tree = { "value": Int32, "children": Tree[] }`) are supported.
 
 - **String-keyed maps** (`type M = { String: T }`, #148): the value must be object-shaped with

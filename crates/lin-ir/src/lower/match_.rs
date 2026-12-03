@@ -215,56 +215,61 @@ pub(crate) fn merge_var_slots(
     else_reassigned: &[(usize, Temp)],
     else_pred: Option<BlockId>,
 ) {
-    // The set of slots needing a join phi = those reassigned in either live branch.
+    merge_var_slots_n(
+        builder,
+        pre_slots,
+        &[(then_reassigned.to_vec(), then_pred), (else_reassigned.to_vec(), else_pred)],
+    );
+}
+
+/// N-ary form of `merge_var_slots`: one `(reassigned slots, live predecessor)` entry per branch
+/// (`if` has two, `match` one per arm). A branch whose predecessor is `None` diverged and
+/// contributes no edge.
+pub(crate) fn merge_var_slots_n(
+    builder: &mut FuncBuilder,
+    pre_slots: &[(usize, Temp, Type)],
+    branches: &[(Vec<(usize, Temp)>, Option<BlockId>)],
+) {
     use std::collections::HashSet;
     let mut changed: HashSet<usize> = HashSet::new();
-    if then_pred.is_some() {
-        for (s, _) in then_reassigned {
-            changed.insert(*s);
-        }
-    }
-    if else_pred.is_some() {
-        for (s, _) in else_reassigned {
-            changed.insert(*s);
+    for (re, pred) in branches {
+        if pred.is_some() {
+            for (s, _) in re {
+                changed.insert(*s);
+            }
         }
     }
     if changed.is_empty() {
         return;
     }
-    let then_map: std::collections::HashMap<usize, Temp> = then_reassigned.iter().copied().collect();
-    let else_map: std::collections::HashMap<usize, Temp> = else_reassigned.iter().copied().collect();
+    let maps: Vec<std::collections::HashMap<usize, Temp>> =
+        branches.iter().map(|(re, _)| re.iter().copied().collect()).collect();
     for (slot, pre_temp, ty) in pre_slots {
         if !changed.contains(slot) {
             continue;
         }
-        // Build the phi incomings: the rebound temp on a branch that reassigned, the pre-if temp
-        // on a branch that left the slot alone. Only include an edge if that branch is live
-        // (didn't diverge); if one branch diverged, control reaches the merge solely via the other
-        // edge and a single-incoming phi is correct.
+        // Build the phi incomings: the rebound temp on a branch that reassigned, the pre-branch
+        // temp on a branch that left the slot alone. Diverged branches contribute no edge.
         let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
-        if let Some(tp) = then_pred {
-            incomings.push((then_map.get(slot).copied().unwrap_or(*pre_temp), tp));
-        }
-        if let Some(ep) = else_pred {
-            incomings.push((else_map.get(slot).copied().unwrap_or(*pre_temp), ep));
+        for (i, (_, pred)) in branches.iter().enumerate() {
+            if let Some(p) = pred {
+                incomings.push((maps[i].get(slot).copied().unwrap_or(*pre_temp), *p));
+            }
         }
         let phi_dst = builder.alloc_temp(ty.clone());
         builder.emit(Instruction::Phi { dst: phi_dst, ty: ty.clone(), incomings });
-        // The pre-if value and each branch-rebound value were registered owned in the enclosing
-        // scope (the pre-if init / read, plus each branch's kept LocalSet value transferred up).
-        // After the join exactly ONE of them is live, reachable only as the phi result — so drop
-        // those individual registrations and register the phi as the slot's single owner.
+        // The pre-branch value and each branch-rebound value were registered owned in the
+        // enclosing scope. After the join exactly ONE is live, reachable only as the phi result,
+        // so drop those registrations and register the phi as the slot's single owner.
         if needs_owning(ty) {
             builder.unregister_owned(*pre_temp);
-            if let Some(&t) = then_map.get(slot) {
-                builder.unregister_owned(t);
-            }
-            if let Some(&t) = else_map.get(slot) {
-                builder.unregister_owned(t);
+            for m in &maps {
+                if let Some(&t) = m.get(slot) {
+                    builder.unregister_owned(t);
+                }
             }
             builder.register_owned(phi_dst, ty.clone());
         }
-        // The slot now reads the merged phi after the if.
         builder.slots.insert(*slot, phi_dst);
     }
 }
@@ -880,10 +885,26 @@ pub(crate) fn lower_match(
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
     let mut sum_mat_arms = 0usize;
     let mut other_arms = 0usize;
+    // Plain SSA `var` slots reassigned inside arms are reconciled at the merge with join phis
+    // (same scheme as `lower_if`); otherwise a read after the match sees an arm-local temp.
+    let pre_slots = builder.plain_var_slot_snapshot(ctx);
+    let mut arm_branches: Vec<(Vec<(usize, Temp)>, Option<BlockId>)> = Vec::new();
     // ADR-099: when the result is `S | Null`, or a boxed union that some arm reaches from a
     // `*SumNode` / `S | Null` (a fresh materialized box), every arm goes through
     // `coerce_if_branch` (as `lower_if` does) so each yields an independent +1 the merge owns.
+    // A plain sum result (`S`) likewise: an arm that builds a fresh node and an arm that
+    // forwards a borrowed one (`is Add => { …swapped… }` / `else => e`) merged unowned and the
+    // return then retained the merge, leaking every freshly built node.
+    // Only when every arm is a same-layout sum value or a literal built straight into the sum:
+    // an arm of a DIFFERENT union type (a generic `err(...)` returning a wider union) keeps the
+    // projecting `coerce_to_slot_type` path.
+    let sum_arms_direct = crate::repr::sum_type_eligible(result_type)
+        && arms.iter().all(|a| {
+            Type::same_sum_tags(&a.body.ty(), result_type)
+                || matches!(&a.body, TypedExpr::MakeObject { spreads, .. } if spreads.is_empty())
+        });
     let branch_owned = is_nullable_sum(result_type)
+        || sum_arms_direct
         || (is_union_ty(result_type)
             && !crate::repr::sum_type_eligible(result_type)
             && arms.iter().any(|a| {
@@ -1010,20 +1031,31 @@ pub(crate) fn lower_match(
             } else if !matches!(arm_ty, Type::Null) {
                 other_arms += 1;
             }
+            // Slots this arm rebound survive the arm scope pop (their +1 transfers up to the
+            // phi that becomes the slot's owner at the merge).
+            let arm_reassigned = builder.collect_reassigned_slots(&pre_slots, ctx);
+            let reassigned_keep: Vec<Temp> = arm_reassigned.iter().map(|(_, t)| *t).collect();
             // Release this arm's owned temps, keeping the result and its raw pre-coercion temp.
             if branch_owned {
                 ns_keep.push(arm_val);
+                ns_keep.extend(reassigned_keep);
                 builder.pop_scope_releasing_keep(&ns_keep);
             } else if sum_materialized {
-                builder.pop_scope_releasing_keep(&[arm_val]);
+                let mut k = vec![arm_val];
+                k.extend(reassigned_keep);
+                builder.pop_scope_releasing_keep(&k);
             } else {
-                builder.pop_scope_releasing_keep(&[arm_val, arm_raw]);
+                let mut k = vec![arm_val, arm_raw];
+                k.extend(reassigned_keep);
+                builder.pop_scope_releasing_keep(&k);
             }
             incomings.push((arm_val, builder.current_block));
+            arm_branches.push((arm_reassigned, Some(builder.current_block)));
             builder.terminate(Terminator::Jump(merge_block));
         } else {
             builder.discard_scope();
         }
+        builder.restore_plain_var_slots(&pre_slots);
 
         builder.switch_to(next_block);
     }
@@ -1034,6 +1066,7 @@ pub(crate) fn lower_match(
     builder.terminate(Terminator::Unreachable);
 
     builder.switch_to(merge_block);
+    merge_var_slots_n(builder, &pre_slots, &arm_branches);
     // Merge the arm results via a Phi (see lower_if). If no arm fell through to the merge
     // (all diverged), the phi has no incomings — still valid as the merge is unreachable.
     builder.emit(Instruction::Phi {

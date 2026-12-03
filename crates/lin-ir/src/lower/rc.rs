@@ -33,7 +33,10 @@ pub(crate) fn is_rc_type(ty: &Type) -> bool {
 pub(crate) fn sum_recursive_child_field_ty(obj_ty: &Type, field: &str) -> Option<Type> {
     let Type::Object { fields, .. } = obj_ty else { return None };
     let fty = fields.get(field)?;
-    if crate::repr::sum_type_eligible(fty) {
+    // ADR-100: a NULLABLE child (`S | Null`, the checker's one-level unrolling of a
+    // `Named(self) | Null` slot) is the same `*SumNode` slot, possibly null — the read is a
+    // borrowed `NullableSumNode` load. (The caller only takes this path for a sum scrutinee.)
+    if crate::repr::sum_type_eligible(fty) || crate::repr::nullable_sum(fty).is_some() {
         Some(fty.clone())
     } else {
         None

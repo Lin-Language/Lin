@@ -3450,6 +3450,13 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 ///
 /// No-op for a flat-scalar element read (no box was allocated — the read produced a raw scalar).
 pub(crate) fn free_combinator_elem_box(elem: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
+    // A sum-typed element (`S`) is not a box: the read PROJECTED a fresh +1 `*SumNode` (and
+    // released the array's box). It is released by `free_combinator_sealed_elem` /
+    // `free_combinator_sum_elem`; a `FreeBoxShell` on it freed the node's memory without its
+    // children and leaked the box.
+    if crate::repr::sum_type_eligible(elem_ty) {
+        return;
+    }
     // Only a union/Json read allocates a standalone box; flat-scalar reads carry no shell.
     if is_union_ty(elem_ty) {
         builder.emit(Instruction::FreeBoxShell { val: elem });
@@ -3463,6 +3470,11 @@ pub(crate) fn free_combinator_elem_box(elem: Temp, elem_ty: &Type, builder: &mut
 /// KEEP path — there the element's inner was moved/retained into the result (see
 /// `free_combinator_elem_box`, the shell-only counterpart).
 pub(crate) fn free_combinator_elem_box_full(elem: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
+    // A sum element is a projected node, released by `free_combinator_sealed_elem` /
+    // `free_combinator_sum_elem` (see `free_combinator_elem_box`).
+    if crate::repr::sum_type_eligible(elem_ty) {
+        return;
+    }
     if is_union_ty(elem_ty) {
         builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
     }
@@ -3495,7 +3507,38 @@ pub(crate) fn free_combinator_sealed_elem(elem: Temp, _iterable_ty: &Type, elem_
     // A `T | Null` sealed-record element read from a TAGGED array is likewise a FRESH +1 `nr_proj`
     // projection of the boxed element (null-safe release), so it is reclaimed the same way.
     // ADR-099: a `S | Null` element is likewise a FRESH +1 projected node (or null).
-    if is_sealed_scalar_repr(elem_ty) || is_nullable_sealed_record(elem_ty) || is_nullable_sum(elem_ty) {
+    // A sum element (`S`) read from a boxed array is likewise a FRESH +1 projected node: every
+    // consumer (a field read, a push / box, a call) copies or retains what it keeps.
+    if is_sealed_scalar_repr(elem_ty)
+        || is_nullable_sealed_record(elem_ty)
+        || is_nullable_sum(elem_ty)
+        || crate::repr::sum_type_eligible(elem_ty)
+    {
+        builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
+    }
+}
+
+/// A `map` result value that is a FRESH (+1) `*SumNode` / `S | Null` (a call or literal in the
+/// callback) is never moved into the output array: `push_output` stores a MATERIALIZED copy, so
+/// the node is released here (it leaked one tree per `map(x => build(x))` element). `fresh` says
+/// the callback result carries its own +1 (a call result, or an inline body that is a fresh
+/// allocation): a BORROWED result (`x => t` returning a captured / local sum, or the element
+/// itself) has no reference to give up. A result still registered in a scope is released there.
+pub(crate) fn release_pushed_sum_result(mapped: Temp, mapped_ty: &Type, elem: Temp, fresh: bool, builder: &mut FuncBuilder) {
+    if fresh
+        && mapped != elem
+        && !builder.is_owned_in_scope(mapped)
+        && (crate::repr::sum_type_eligible(mapped_ty) || is_nullable_sum(mapped_ty))
+    {
+        builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
+    }
+}
+
+/// Release a sum-typed (`S`) combinator element — the fresh +1 node the element read projected —
+/// at a site that does not also call [`free_combinator_sealed_elem`] (the `filter` keep / drop
+/// paths). No-op for any other element type.
+pub(crate) fn free_combinator_sum_elem(elem: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
+    if crate::repr::sum_type_eligible(elem_ty) {
         builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
     }
 }
@@ -3750,6 +3793,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             let mapped = call_body_direct(
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &cb_ret, b);
             push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
+            release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
             free_combinator_elem_box(elem, &elem_ty, b);
             free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         });
@@ -3789,6 +3833,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // `mapped` is the lambda's freshly-owned result (+1) — MOVE it into the result array.
             push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
+            release_pushed_sum_result(mapped, &mapped_ty, elem, expr_is_fresh_alloc(&lam_body), b);
             free_combinator_elem_box(elem, &elem_ty, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; the body read a
             // copy out of it (scalar field / re-boxed object), so release it or it leaks per element.
@@ -3805,6 +3850,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         let mapped = call_body_closure(f, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &cb_ret, b);
         // `mapped` is the callback's freshly-owned result (+1) — MOVE it into the result array.
         push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
+        release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
         free_combinator_elem_box(elem, &elem_ty, b);
         free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
     });
@@ -3923,9 +3969,11 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             b.switch_to(keep_block);
             push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
             free_combinator_elem_box(elem, &elem_ty, b);
+            free_combinator_sum_elem(elem, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(drop_block);
             free_combinator_elem_box_full(elem, &elem_ty, b);
+            free_combinator_sum_elem(elem, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
@@ -3966,12 +4014,14 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             // the per-element box's inner; reclaim only the box SHELL (shell-only — see helper doc).
             push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
             free_combinator_elem_box(elem, &elem_ty, b);
+            free_combinator_sum_elem(elem, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(drop_block);
             // SKIP: the element is dropped, nothing owns it — FULLY release the per-element box
             // (shell + the inner +1 that `lin_array_get_tagged` retained), else every skipped
             // element's inner leaks (the `filter`-over-`split` residual).
             free_combinator_elem_box_full(elem, &elem_ty, b);
+            free_combinator_sum_elem(elem, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
@@ -3991,10 +4041,12 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         // KEEP: retain on the tagged concrete-rc push, then reclaim the box shell.
         push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
         free_combinator_elem_box(elem, &elem_ty, b);
+        free_combinator_sum_elem(elem, &elem_ty, b);
         b.terminate(Terminator::Jump(join_block));
         b.switch_to(drop_block);
         // SKIP: fully release the dropped element's box.
         free_combinator_elem_box_full(elem, &elem_ty, b);
+        free_combinator_sum_elem(elem, &elem_ty, b);
         b.terminate(Terminator::Jump(join_block));
         b.switch_to(join_block);
     });
@@ -4373,9 +4425,11 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     //   - init is lowered raw (no boxing) → phi starts at init (owned +1)
     //   - body is inlined; the accumulator param binds to `acc` (borrowed)
     //   - body result `acc_next` is the new accumulator (same ptr → identity; new ptr → +1)
-    //   - `ReleaseRawIfDistinct { val: acc, other: acc_next, ty: acc_ty }` releases the old
-    //     accumulator ONLY when distinct from the new one (correct for both identity and
-    //     non-identity reducers)
+    //   - the old accumulator is released every iteration: unconditionally when the body result has
+    //     `acc_ty` (an independent +1; an identity body's owning read took a second reference on
+    //     the same pointer), or via `ReleaseRawIfDistinct` when the result needed a coerce back to
+    //     `acc_ty` (borrowed from a box; identity => no release)
+    //   - the final accumulator is registered owned at the exit block
     //
     // Gate: `result_type` is a CONCRETE non-union heap type (Map or non-sealed open Object); a
     // sealed record accumulator would need a projection coerce not covered here; a union/Json
@@ -4453,7 +4507,24 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // Release the OLD accumulator raw ptr only when the body returned a NEW one. For an
             // identity reducer (body returns acc unchanged) this is a no-op. For a non-identity
             // reducer, this frees the old accumulator via the correct type-dispatched release fn.
-            builder.emit(Instruction::ReleaseRawIfDistinct { val: acc, other: acc_next, ty: acc_ty.clone() });
+            // When the body's result already has the accumulator's own type it is an independent +1
+            // reference (a fresh value, or an owning read of `acc` itself), so the phi's reference to
+            // the OLD accumulator is dropped unconditionally — for an identity reducer the owning read
+            // took a second reference on the same pointer, and this release cancels it. When the body
+            // result needed a representation coerce back to `acc_ty` (e.g. an `AnyVal`-typed
+            // accumulator param unboxed again), the coerced pointer is only BORROWED from the body's
+            // box, so keep the pointer-distinct guard (identity => no release, no double free).
+            if acc_next_ty == acc_ty {
+                builder.emit(Instruction::Release { val: acc, ty: acc_ty.clone() });
+            } else {
+                builder.emit(Instruction::ReleaseRawIfDistinct { val: acc, other: acc_next, ty: acc_ty.clone() });
+                // The body result was a boxed (union/AnyVal) value unboxed back to `acc_ty`: only the
+                // 16-byte box SHELL is garbage now (the inner pointer lives on as `acc_next`), so
+                // reclaim it or every iteration leaks a shell.
+                if is_union_ty(&acc_next_ty) && acc_next_raw != acc_next {
+                    builder.emit(Instruction::FreeBoxShell { val: acc_next_raw });
+                }
+            }
             let one = builder.const_temp(Const::Int(1, Type::Int64));
             builder.emit(Instruction::Binary {
                 dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64,
@@ -4465,6 +4536,10 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             builder.patch_phi_incoming_value(header, acc, acc, acc_next, back_block);
 
             builder.switch_to(exit);
+            // The phi's single +1 (init, then each owned body result) becomes the result's owning
+            // reference: register it so the enclosing scope releases it (otherwise the final
+            // accumulator leaks once per reduce call).
+            builder.register_owned(acc, acc_ty.clone());
             return acc;
         }
     }
@@ -4662,8 +4737,26 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     } else {
         let out = builder.alloc_temp(result_type.clone());
         builder.emit(Instruction::Coerce {
-            dst: out, src: acc, from_ty: json, to_ty: result_type.clone(),
+            dst: out, src: acc, from_ty: json.clone(), to_ty: result_type.clone(),
         });
+        // The phi owns the final accumulator BOX. Unboxing a heap result (array / string / map /
+        // object) yields a BORROWED interior pointer, so without this the box's reference is never
+        // released and the whole accumulator leaks once per reduce call. Take an independent owning
+        // reference for the result (retain), register it with the enclosing scope, and drop the
+        // box. A sealed-record result is PROJECTED into a fresh +1 struct by the coerce, so it is
+        // already owned (register only).
+        // Likewise a flat-scalar array result: the AnyVal -> `T[]` coerce (`lin_array_as_flat`) hands
+        // back a +1-owned array (a retained alias or a converted copy).
+        // Must match codegen `is_flat_scalar` (which excludes Bool).
+        let flat_scalar_array = matches!(result_type, Type::Array(e) if is_inline_scalar(e) && !matches!(**e, Type::Bool));
+        if is_sealed_scalar_repr(result_type) || flat_scalar_array {
+            builder.register_owned(out, result_type.clone());
+            builder.emit(Instruction::Release { val: acc, ty: json });
+        } else if is_rc_type(result_type) && !is_sealed_scalar_array(result_type) {
+            builder.emit(Instruction::Retain { val: out, ty: result_type.clone() });
+            builder.register_owned(out, result_type.clone());
+            builder.emit(Instruction::Release { val: acc, ty: json });
+        }
         out
     }
 }

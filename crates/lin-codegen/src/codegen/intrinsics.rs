@@ -1632,7 +1632,7 @@ impl<'a> DescEncoder<'a> {
         // A subtree containing a string-keyed map may need its decoded value rebuilt (numeric
         // conversion, TAG_RECORD materialisation): mark it with a KIND_CONV wrapper so the
         // runtime decoder walks it; subtrees without maps stay on the zero-copy validate path.
-        if self.contains_str_map(ty, &mut Vec::new()) {
+        if self.needs_decode_walk(ty, &mut Vec::new()) {
             self.put_u8(KIND_CONV);
             let slot = self.reserve_u32();
             let inner = self.buf.len() as u32;
@@ -1643,19 +1643,30 @@ impl<'a> DescEncoder<'a> {
         }
     }
 
-    /// Does `ty` contain a string-keyed `{ String: T }` map anywhere (cycle-guarded)?
-    fn contains_str_map(&self, ty: &Type, seen: &mut Vec<String>) -> bool {
+    /// Does decoding `ty` possibly rebuild the value (so it takes the `KIND_CONV` decode walk rather than
+    /// the zero-copy validate path)? True for a string-keyed `{ String: T }` map or any numeric leaf
+    /// (an integral JSON number into a float target, a float into an integer target, a tagged numeric
+    /// array into its flat form), cycle-guarded. Non-numeric subtrees stay zero-copy; at run time the
+    /// decoder still returns `Ok(None)` (keep the original) when no element actually needs converting.
+    fn needs_decode_walk(&self, ty: &Type, seen: &mut Vec<String>) -> bool {
         match ty {
+            // A numeric leaf may need its decoded representation converted (#174: an integral JSON
+            // `3` decoded into a `Float64` record field / array element / nullable must become a
+            // float, a float-tagged `3.0` into an integer target an integer): such subtrees take
+            // the decode (convert) walk, not the zero-copy validate path.
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntLit(_)
+            | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+            | Type::Float32 | Type::Float64 => true,
             Type::Map { key, .. } => !key.is_integer(),
-            Type::Array(i) => self.contains_str_map(i, seen),
-            Type::FixedArray(es) => es.iter().any(|e| self.contains_str_map(e, seen)),
-            Type::Union(vs) => vs.iter().any(|v| self.contains_str_map(v, seen)),
-            Type::Object { fields, .. } => fields.values().any(|f| self.contains_str_map(f, seen)),
+            Type::Array(i) => self.needs_decode_walk(i, seen),
+            Type::FixedArray(es) => es.iter().any(|e| self.needs_decode_walk(e, seen)),
+            Type::Union(vs) => vs.iter().any(|v| self.needs_decode_walk(v, seen)),
+            Type::Object { fields, .. } => fields.values().any(|f| self.needs_decode_walk(f, seen)),
             Type::Named(n) => {
                 if seen.contains(n) { return false; }
                 seen.push(n.clone());
                 match self.named.get(n) {
-                    Some(b) => self.contains_str_map(b, seen),
+                    Some(b) => self.needs_decode_walk(b, seen),
                     None => false,
                 }
             }

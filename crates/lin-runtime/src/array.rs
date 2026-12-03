@@ -1797,6 +1797,17 @@ unsafe fn alloc_like(src: *const LinArray, extra: u64) -> *mut LinArray {
     use crate::tagged::*;
     let et = if src.is_null() { 0xFF } else { (*src).elem_tag };
     let cap = (if src.is_null() { 0 } else { (*src).len }) + extra;
+    // Sealed-record sources (0xFE inline / 0xFD pointer-backed) must yield a result of the SAME
+    // layout: `lin_push_dyn` packs into the destination by its `elem_tag`, and a tagged result
+    // would be read back with the sealed layout (#182).
+    if et == SEALED_ARRAY_TAG {
+        return lin_sealed_array_alloc(cap, (*src).elem_stride, (*src).elem_desc, (*src).elem_named_desc);
+    }
+    if et == SEALED_PTR_ARRAY_TAG {
+        // `lin_sealed_ptr_array_alloc` rejects a huge initial cap (a sanity guard) and the push path
+        // grows by doubling, so start small rather than at `len + extra`.
+        return lin_sealed_ptr_array_alloc(cap.min(1024), (*src).elem_named_desc);
+    }
     match et {
         TAG_INT32   => lin_flat_array_alloc_i32(cap.max(1)),
         TAG_INT64   => lin_flat_array_alloc_i64(cap.max(1)),
@@ -1830,6 +1841,16 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
         TAG_INT16   => lin_flat_array_concat_into_i16(out, src),
         TAG_UINT32  => lin_flat_array_concat_into_u32(out, src),
         TAG_UINT64  => lin_flat_array_concat_into_u64(out, src),
+        SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG => {
+            // Sealed-record source (#182): box each element as an owned TAG_RECORD and push it
+            // into the same-layout `out` (lin_push_dyn retains/packs; we release our box).
+            let len = (*src).len as usize;
+            for i in 0..len {
+                let boxed = lin_array_get_tagged(src, i as i64);
+                lin_push_dyn(out, boxed as *const TaggedVal);
+                lin_tagged_release(boxed as *mut u8);
+            }
+        }
         _ => {
             // Tagged source: push each element via lin_push_dyn (copies + retains payload).
             let len = (*src).len as usize;
@@ -2794,7 +2815,21 @@ pub unsafe extern "C" fn lin_array_unique(arr_box: *const u8) -> *mut u8 {
     let out = if et == 0xFF { lin_array_alloc(len.max(4)) } else { alloc_like(arr, 0) };
     let true_tv = TaggedVal { tag: TAG_BOOL, _pad: [0; 7], payload: 1 };
 
-    if et == 0xFF {
+    if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
+        // Sealed-record array (0xFE/0xFD): box each element (owned TAG_RECORD), key it, push it
+        // (retaining) into the same-layout `out`, release the box. (The flat fallback below would
+        // silently drop every element.)
+        for i in 0..len as usize {
+            let boxed = lin_array_get_tagged(arr, i as i64);
+            let key = lin_value_key(boxed as *const TaggedVal);
+            if crate::map::lin_map_get(seen, key).is_null() {
+                crate::map::lin_map_set(seen, key, &true_tv);
+                lin_push_dyn(out, boxed as *const TaggedVal);
+            }
+            crate::string::lin_string_release(key);
+            lin_tagged_release(boxed as *mut u8);
+        }
+    } else if et == 0xFF {
         // Tagged array: each element is a TaggedVal at data[i].
         for i in 0..len as usize {
             let elem = (*arr).data.add(i) as *const TaggedVal;
@@ -3047,14 +3082,19 @@ pub unsafe extern "C" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: u8) -> 
         let b = lin_array_get_tagged(arr, i);
         let (vtag, payload) = if b.is_null() { (TAG_NULL, 0u64) } else { ((*b).tag, (*b).payload) };
         let (iv, fv, is_f): (i128, f64, bool) = match vtag {
+            TAG_INT8 => ((payload as i8) as i128, 0.0, false),
+            TAG_INT16 => ((payload as i16) as i128, 0.0, false),
             TAG_INT32 => ((payload as i32) as i128, 0.0, false),
             TAG_INT64 => ((payload as i64) as i128, 0.0, false),
+            TAG_UINT8 => ((payload as u8) as i128, 0.0, false),
+            TAG_UINT16 => ((payload as u16) as i128, 0.0, false),
+            TAG_UINT32 => ((payload as u32) as i128, 0.0, false),
             TAG_UINT64 => (payload as i128, 0.0, false),
             TAG_FLOAT32 => (0, f32::from_bits(payload as u32) as f64, true),
             TAG_FLOAT64 => (0, f64::from_bits(payload), true),
             _ => (0, 0.0, false),
         };
-        let is_num = matches!(vtag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64);
+        let is_num = matches!(vtag, TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 | TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64);
         if !b.is_null() {
             lin_tagged_release(b as *mut u8);
         }

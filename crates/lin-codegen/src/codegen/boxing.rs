@@ -538,6 +538,54 @@ impl<'ctx> Codegen<'ctx> {
         self.unbox_tagged_val_to_type(val, result_ty)
     }
 
+    /// True for a concrete scalar arg type that `box_arg_for_closure_abi` boxes into a FRESH (or
+    /// cached-immutable) payload-free 16-byte shell the caller owns and must reclaim after the call.
+    pub(crate) fn is_scalar_boxed_by_abi(ty: &Type) -> bool {
+        matches!(ty,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::IntLit(_)
+            | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 | Type::UInt64
+            | Type::Float32 | Type::Float64 | Type::Bool)
+    }
+
+    /// Free the 16-byte shells of boxed scalar args after an indirect call, but only those that are
+    /// pointer-DISTINCT from the call's boxed result: a union-returning closure may hand back one
+    /// of its arg boxes at +0 (`(a, b) => b`), and that box is then the result the caller owns.
+    /// `lin_tagged_free_box_if_distinct` is null/cached-box safe.
+    pub(crate) fn free_arg_shells_if_distinct(&mut self, shells: &[BasicValueEnum<'ctx>], result: BasicValueEnum<'ctx>) {
+        if shells.is_empty() || !result.is_pointer_value() { return; }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let f = self.get_or_declare_fn("lin_tagged_free_box_if_distinct", self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        for sh in shells {
+            if sh.is_pointer_value() {
+                self.builder.call(f, &[(*sh).into(), result.into()], "");
+            }
+        }
+    }
+
+    /// After an INDIRECT closure call whose concrete (non-union) return was unboxed out of the
+    /// boxed-ABI return `TaggedVal*`: free that box's 16-byte SHELL. The wrapper boxed the callee's
+    /// result into a fresh box (cached small-int/bool boxes are immutable statics, which
+    /// `lin_tagged_free_box` skips); the unboxed scalar / +1-owned inner pointer now lives in the
+    /// caller, so the shell is garbage and leaked once per call otherwise (#179). Only the plain
+    /// payload-unwrap return kinds are handled — a sealed/sum return is PROJECTED from the box (a
+    /// fresh copy) and keeps its existing behaviour.
+    pub(crate) fn free_indirect_ret_shell(&mut self, boxed: BasicValueEnum<'ctx>, ret_ty: &Type) {
+        if !boxed.is_pointer_value() { return; }
+        let plain = match ret_ty {
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::IntLit(_)
+            | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 | Type::UInt64
+            | Type::Float32 | Type::Float64 | Type::Bool
+            | Type::Str | Type::StrLit(_)
+            | Type::Array(_) | Type::FixedArray(_) | Type::Function { .. } | Type::Map { .. } => true,
+            Type::Object { .. } => Self::sealed_scalar_fields(ret_ty).is_none(),
+            _ => false,
+        };
+        if !plain { return; }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let f = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+        self.builder.call(f, &[boxed.into()], "");
+    }
+
     /// Unbox a tagged union value to a concrete type.
     pub(crate) fn unbox_tagged_val_to_type(&mut self, tagged: BasicValueEnum<'ctx>, ty: &Type) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());

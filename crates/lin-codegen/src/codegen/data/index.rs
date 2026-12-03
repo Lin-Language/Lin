@@ -269,6 +269,11 @@ impl<'ctx> Codegen<'ctx> {
                 got
             };
             self.builder.call(self.rt.map_release, &[obj_box.into()], "");
+            if Self::nullable_sum_type(result_ty).is_some() {
+                // A recursive child read through an un-narrowed receiver (`z["c"]`, typed
+                // `S | Null` — ADR-099/100): the owned box → a fresh +1 node, or null.
+                return self.finish_owned_box_result(cloned, result_ty);
+            }
             return cloned;
         }
         // `AnyVal` receiver with a statically-numeric key (`j[1]`): the receiver could be an array, a
@@ -613,7 +618,11 @@ impl<'ctx> Codegen<'ctx> {
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 let tagged = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_sum").try_as_basic_value().unwrap_basic();
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                return self.sumnode_project_from_boxed(tagged, result_ty, result_ty, llvm_fn);
+                let node = self.sumnode_project_from_boxed(tagged, result_ty, result_ty, llvm_fn);
+                // `lin_array_get_tagged` returned a FRESH +1 box; the projection is an independent
+                // +1 node (a retained kept-packed node or a rebuilt one), so drop the box.
+                self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                return node;
             }
             // `(T | Null)[]` element with a sealed-record `T` (ADR-095): the type-determined
             // representation of a `T | Null` value is a RAW struct pointer or null, never a
@@ -841,6 +850,11 @@ impl<'ctx> Codegen<'ctx> {
             inner_phi.add_incoming(&[(&map_result, map_exit), (&null_res, no)]);
             let inner_result_ptr = inner_phi.as_basic_value();
             let inner_unboxed = self.unbox_tagged_val_to_type(inner_result_ptr, result_ty);
+            // Uniform +1: the TAG_RECORD arm below returns an OWNED concrete heap result, so retain the
+            // borrowed map interior here too (null-safe), keeping every arm at +1 (see (B) below).
+            if !Self::is_union_type(result_ty) && Self::index_heap_result_needs_retain(result_ty) && inner_unboxed.is_pointer_value() {
+                self.emit_rc_retain_inline(inner_unboxed.into_pointer_value());
+            }
             // inner_unboxed may be a pointer or a scalar. For the phi we need a uniform type; we use
             // ptr_ty (all LLVM values can be carried as i64 via ptrtoint/inttoptr or just ptr).
             // Actually: we must carry the exact LLVM basic type of the result. Use the LLVM result type.
@@ -861,19 +875,17 @@ impl<'ctx> Codegen<'ctx> {
             //     the box — the caller now owns the +1.  (No retain needed either.)
             //
             // (B) result_ty is a concrete type (Int32, Str, Object, …): unbox the box payload
-            //     to extract the raw value, retain if it's a heap pointer (so the retain
-            //     outlives the box-release below), then release the box shell.
-            //     lin_rc_retain / lin_tagged_release on null are both no-ops.
+            //     to extract the raw value, retain it if it is a (non-projected) heap pointer so the
+            //     retain outlives the box release, then release the box. The result is an OWNED +1
+            //     (the box may be the SOLE owner — `lin_record_get_field` materializes a fresh
+            //     LinMap for a sum-node field — so it must NOT be returned borrowed). The TAG_MAP arm
+            //     retains its borrowed interior the same way, so both arms hand back +1 and the IR
+            //     lowering registers the result owned WITHOUT a second retain (#173).
             let rec_unboxed = self.unbox_tagged_val_to_type(rec_box, result_ty);
             if !Self::is_union_type(result_ty) {
-                // (B) Retain if this is a heap-pointer result type.
-                if Self::result_is_heap_pointer(result_ty) {
-                    if rec_unboxed.is_pointer_value() {
-                        self.emit_rc_retain_inline(rec_unboxed.into_pointer_value());
-                    }
+                if Self::index_heap_result_needs_retain(result_ty) && rec_unboxed.is_pointer_value() {
+                    self.emit_rc_retain_inline(rec_unboxed.into_pointer_value());
                 }
-                // Release the owned box (after the retain, the inner's RC is +2 if non-null; release
-                // drops one via the box's release action → final +1 owned by the caller).
                 self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
             }
             // (A) Union result: rec_box IS rec_unboxed; owned +1 handed to caller as-is.

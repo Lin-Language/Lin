@@ -14745,7 +14745,7 @@ print(if bad is Error then "bad:ERR" else "bad:OK")
             "ERR $.age",           // wrong_type
             "a ERR",               // int_range_reject (non-integral)
             "b ERR",               // int_range_reject (overflow)
-            "OK 5",                // float_accepts_int
+            "OK 5.0",              // float_accepts_int
             "OK NYC",              // nested_object (ok)
             "ERR $.address.city",  // nested_object (bad)
             "ERR $[2]",            // array
@@ -25984,6 +25984,456 @@ print(same)
 }
 
 #[test]
+fn test_sum_nullable_child_slots_functions_closures_async() {
+    // Issue #87 stage 2 (ADR-100): `Ex | Null` variant children are inline nullable `*SumNode` slots.
+    // Children built by functions and literals (null and non-null, depth >= 3), match + child reads,
+    // plain and tail-recursive walks, `==`, toString, closure capture, `async` (deep copy of a tree
+    // with null slots), a match arm rebuilding a node from its own children, `map`, a `{ String: Ex | Null }`
+    // map, and an AnyVal / `fromJson` round trip.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+import { map } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex | Null }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Neg | Add
+val ev = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 0
+val leftDepth = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Add => leftDepth(e["l"], acc + 1)
+  is Neg => leftDepth(e["x"], acc + 1)
+  else => acc
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+val neg = (x: Ex | Null): Ex => { "k": "neg", "x": x }
+val t = add(neg(add(num(1), null)), add(num(2), add(null, num(3))))
+print(t)
+print(ev(t))
+print(leftDepth(t, 0))
+print(toString(neg(null)))
+val lit: Ex = { "k": "neg", "x": { "k": "add", "l": { "k": "neg", "x": null }, "r": { "k": "num", "v": 7 } } }
+print(ev(lit))
+print(lit == neg(add(neg(null), num(7))))
+print(lit == neg(null))
+val kids = (e: Ex): Int32 => match e
+  is Add =>
+    val l = e["l"]
+    val r = e["r"]
+    (if l == null then 0 else 1) + (if r == null then 0 else 1)
+  is Neg => if e["x"] == null then 0 else 1
+  else => 0
+print(kids(t))
+print(kids(add(null, null)))
+print(kids(neg(null)))
+val f = () => ev(t) + ev(lit)
+print(f())
+val p = async(() => ev(t))
+print(await(p))
+val q = async(() => ev(neg(t)))
+print(await(q))
+val swap = (e: Ex): Ex => match e
+  is Add => { "k": "add", "l": e["r"], "r": e["l"] }
+  else => e
+print(swap(add(num(1), null)))
+print([t, lit].map(x => ev(x)))
+var byName: { String: Ex | Null } = {}
+byName["t"] = t
+byName["n"] = null
+print(ev(byName["t"]))
+print(byName["n"])
+val a: AnyVal = lit
+print(a)
+val back = Ex.fromJson(a)
+match back
+  is Error => print("error")
+  else => print(ev(back))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"k": "add", "l": {"k": "neg", "x": {"k": "add", "l": {"k": "num", "v": 1}, "r": null}}, "r": {"k": "add", "l": {"k": "num", "v": 2}, "r": {"k": "add", "l": null, "r": {"k": "num", "v": 3}}}}"#,
+            r#"4"#,
+            r#"3"#,
+            r#"{"k": "neg", "x": null}"#,
+            r#"-7"#,
+            r#"true"#,
+            r#"false"#,
+            r#"2"#,
+            r#"0"#,
+            r#"0"#,
+            r#"-3"#,
+            r#"4"#,
+            r#"-4"#,
+            r#"{"k": "add", "l": null, "r": {"k": "num", "v": 1}}"#,
+            r#"[4, -7]"#,
+            r#"4"#,
+            r#"null"#,
+            r#"{"k": "neg", "x": {"k": "add", "l": {"k": "neg", "x": null}, "r": {"k": "num", "v": 7}}}"#,
+            r#"-7"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_nullable_child_slots_combinators_and_arrays() {
+    // Issue #87 stage 2 (ADR-100): arrays of a sum with nullable children through `map` (identity,
+    // scalar, rebuilding), `filter`, `reduce`, `for` and direct index reads.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { map, filter, for, reduce } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val ev = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 0
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+val xs: Ex[] = [add(num(1), null), num(2), add(add(num(3), num(4)), null)]
+print(xs.map(x => ev(x)))
+print(xs.map(x => x))
+print(xs.filter(x => ev(x) > 1))
+print(xs.map(x => add(x, null)))
+print(xs.reduce(0, (acc, x) => acc + ev(x)))
+xs.for(x => print(ev(x)))
+print(xs[2])
+print(ev(xs[0]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[1, 2, 7]"#,
+            r#"[{"k": "add", "l": {"k": "num", "v": 1}, "r": null}, {"k": "num", "v": 2}, {"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 3}, "r": {"k": "num", "v": 4}}, "r": null}]"#,
+            r#"[{"k": "num", "v": 2}, {"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 3}, "r": {"k": "num", "v": 4}}, "r": null}]"#,
+            r#"[{"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 1}, "r": null}, "r": null}, {"k": "add", "l": {"k": "num", "v": 2}, "r": null}, {"k": "add", "l": {"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 3}, "r": {"k": "num", "v": 4}}, "r": null}, "r": null}]"#,
+            r#"10"#,
+            r#"1"#,
+            r#"2"#,
+            r#"7"#,
+            r#"{"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 3}, "r": {"k": "num", "v": 4}}, "r": null}"#,
+            r#"1"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_nullable_child_slots_loop_mem_capped() {
+    // Issue #87 stage 2 (ADR-100): build / walk / rebuild / compare / stringify / map+reduce trees with
+    // nullable sum children (mixed with a non-null child) in a loop under the memory cap. Each line
+    // leaked on the SumNode path before (match-merge rebuild, `==` boxes, combinator elements).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map, reduce } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Neg | Add
+val ev = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 0
+val walk = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Add => walk(e["r"], acc + 1)
+  is Neg => walk(e["x"], acc + 1)
+  else => acc
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+val build = (d: Int32): Ex =>
+  if d <= 0 then { "k": "num", "v": 1 } else if d % 3 == 0 then { "k": "neg", "x": build(d - 1) } else add(build(d - 1), if d % 2 == 0 then null else build(d - 2))
+val swap = (e: Ex): Ex => match e
+  is Add => { "k": "add", "l": e["r"], "r": e["l"] }
+  else => e
+var total = 0
+var same = 0
+range(0, 20000).for(i =>
+  val t = build(6)
+  val u = swap(add(t, { "k": "num", "v": 2 }))
+  total = total + ev(u) + walk(u, 0)
+  if t == build(6) then same = same + 1
+  if toString(u) == "" then same = same - 1
+  val xs: Ex[] = [t, u]
+  total = total + xs.map(x => ev(add(x, null))).reduce(0, (a, b) => a + b)
+)
+print(total)
+print(same)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"420000"#,
+            r#"20000"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_match_result_arm_of_wider_union_is_projected() {
+    // ADR-100 review: a `match` whose result is a sum owns one reference per arm only when every arm
+    // is a same-layout sum value or a literal. Here the `else` arm is a generic `err(...)` returning a
+    // WIDER union (`error: String | Null`), which must still be projected into the sum (it printed
+    // `{}` / `null` when that arm's boxed value reached the merge as a node).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val ok = <T, E>(v: T): Result<T, E> => { "type": "success", "value": v }
+val err = <T, E>(e: E): Result<T, E> => { "type": "failure", "error": e }
+val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
+  match r
+    has { "type": "success", value } => ok(f(value))
+    else => err(r["error"])
+val dbl = (n: Int32): Int32 => n * 2
+val r: Result<Int32, String> = ok(21)
+print(mapOk(r, dbl))
+print(mapOk(r, dbl)["value"])
+val b: Result<Int32, String> = err("e")
+print(mapOk(b, dbl)["error"])
+"#);
+    assert_eq!(output, vec![r#"{"type": "success", "value": 42}"#, "42", "e"]);
+}
+
+#[test]
+fn test_sum_review_borrowed_arms_conversions_and_map_results() {
+    // PR #198 review (ADR-100): match arms forwarding a borrowed local / `var` / captured sum, a
+    // `swap` of a non-`Add` argument, a nullable child slot filled through a projection
+    // (`mk(1): Num` into `Ex | Null` — the projection was released by the scope while the node held
+    // it), and `map(z => c)` returning a captured sum (it was released per element). The memory cap
+    // catches the leaks; the final `print(t)` read freed memory before the fixes.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { length } from "std/array"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val pickLocal = (n: Int32): Ex =>
+  val a = num(1)
+  val b = num(2)
+  match n
+    is 0 => a
+    else => b
+val pickVar = (n: Int32): Ex =>
+  var a = num(1)
+  a = num(3)
+  match n
+    is 0 => a
+    else => num(4)
+val t = num(9)
+val pickCap = (n: Int32): Ex => match n
+  is 0 => t
+  else => t
+val swap = (e: Ex): Ex => match e
+  is Add => { "k": "add", "l": e["r"], "r": e["l"] }
+  else => e
+val mk = (v: Int32): Num => { "k": "num", "v": v }
+var total = 0
+range(0, 3000).for(i =>
+  val p = pickLocal(i % 2)
+  val q = pickVar(i % 2)
+  val c = pickCap(i % 2)
+  val w = swap(num(i))
+  val u: Ex = { "k": "add", "l": mk(1), "r": null }
+  val xs: Ex[] = [p, q]
+  val ys = xs.map(z => c)
+  total = total + ys.length
+)
+print(total)
+print(t)
+print(pickCap(0))
+"#);
+    assert_eq!(output, vec!["6000", r#"{"k": "num", "v": 9}"#, r#"{"k": "num", "v": 9}"#]);
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val pick = (a: Ex, b: Ex, n: Int32): Ex => match n
+  is 0 => a
+  else => b
+val x = num(1)
+val s = pick(x, x, 0)
+print(s)
+print(x)
+val n: Num = { "k": "num", "v": 1 }
+print(x == n)
+print(n == x)
+"#);
+    assert_eq!(output, vec![r#"{"k": "num", "v": 1}"#, r#"{"k": "num", "v": 1}"#, "true", "true"]);
+}
+
+#[test]
+fn test_sum_and_record_deep_chains_drop_iteratively() {
+    // PR #198 review: dropping a 200000-deep tree recursed once per level whichever child slot the
+    // chain runs through (left- or right-leaning sum, a recursive `T | Null` record) and overflowed
+    // the stack. The drop walks now use an explicit work stack. Also covers a captured `var` of a
+    // plain sum reassigned in a closure (its release-old used `lin_tagged_release` on a node).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+val spineL = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Add => spineL(e["l"], acc + 1)
+  else => acc
+val spineR = (e: Ex | Null, acc: Int32): Int32 => match e
+  is Add => spineR(e["r"], acc + 1)
+  else => acc
+val buildL = (n: Int32): Ex =>
+  var acc = num(0)
+  range(0, n).for(i =>
+    acc = add(acc, num(i))
+  )
+  acc
+val buildR = (n: Int32): Ex =>
+  var acc = num(0)
+  range(0, n).for(i =>
+    acc = add(num(i), acc)
+  )
+  acc
+print(spineL(buildL(200000), 0))
+print(spineR(buildR(200000), 0))
+type T = { "v": Int32, "c": T | Null }
+val mkT = (v: Int32, c: T | Null): T => { "v": v, "c": c }
+val cnt = (x: T | Null, acc: Int32): Int32 => match x
+  is Null => acc
+  else => cnt(x["c"], acc + 1)
+val buildT = (n: Int32): T =>
+  var acc = mkT(0, null)
+  range(0, n).for(i =>
+    acc = mkT(i, acc)
+  )
+  acc
+print(cnt(buildT(200000), 0))
+"#);
+    assert_eq!(output, vec!["200000", "200000", "200001"]);
+}
+
+#[test]
+fn test_sum_alias_registry_two_modules_same_name() {
+    // PR #198 review: the sum-alias registry was keyed by bare name, so two modules that each
+    // define `Expr` (different variants) could admit each other's unions. Entries now carry the
+    // expanded union and match by layout. Built twice (cold, then from `.lin-cache`).
+    let dir = std::env::temp_dir().join(format!("lin_sum_alias_two_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.lin"), r#"type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
+export type Expr = Num | Add
+val ev = (e: Expr | Null): Int32 => match e
+  is Num => e["v"]
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 0
+export val runA = (): Int32 => ev({ "k": "add", "l": { "k": "num", "v": 2 }, "r": null })
+"#).unwrap();
+    std::fs::write(dir.join("b.lin"), r#"type Lit = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Expr | Null, "w": Int64 }
+type Mul = { "k": "add", "l": Expr | Null, "r": Expr | Null, "f": Int32 }
+export type Expr = Lit | Neg | Mul
+val ev = (e: Expr | Null): Int32 => match e
+  is Lit => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Mul => (ev(e["l"]) + ev(e["r"])) * e["f"]
+  else => 0
+export val runB = (): Int32 => ev({ "k": "add", "l": { "k": "neg", "x": { "k": "num", "v": 3 }, "w": 1 }, "r": null, "f": 5 })
+"#).unwrap();
+    std::fs::write(dir.join("main.lin"), r#"import { print } from "std/io"
+import { runA } from "a"
+import { runB } from "b"
+print(runA())
+print(runB())
+"#).unwrap();
+    let bin = dir.join("mainbin");
+    for round in 0..2 {
+        let out = lin_cmd()
+            .env("LIN_VERIFY_RC", "strict")
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .expect("failed to invoke lin");
+        assert!(out.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&bin).output().expect("run");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).lines().collect::<Vec<_>>(), vec!["2", "-15"], "round {round}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_sum_nullable_child_slots_are_unboxed() {
+    // Issue #87 stage 2 (ADR-100): a sum whose variant children are `Expr | Null` is a SumNode (the
+    // gate admits the nullable self-child because `Expr` is a registered sum alias), and a walk reads
+    // the child by constant offset — no boxed-map lookups. A variant record's OWN nullable alias
+    // (`B | Null` inside `B`) is not the sum and keeps the boxed representation.
+    let ir = build_ir(r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
+type Expr = Num | Add
+val build = (d: Int32): Expr =>
+  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": null }
+val sumN = (e: Expr | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => sumN(e["l"]) + sumN(e["r"])
+  else => 0
+print(sumN(build(3)))
+"#);
+    let start = ir.lines().position(|l| l.starts_with("define") && l.contains("@sumN(")).expect("sumN defined");
+    let start = ir.lines().take(start).map(|l| l.len() + 1).sum::<usize>();
+    let body = &ir[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert!(ir.contains("call ptr @lin_sumnode_alloc("), "nullable-child sum must be a SumNode");
+    assert!(!body.contains("lin_map_get") && !body.contains("lin_object_get") && !body.contains("lin_summat"),
+        "the walk must read children off the node, not a boxed map:\n{body}");
+    let ir2 = build_ir(r#"import { print } from "std/io"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "c": B | Null, "n": Int32 }
+type E = A | B
+val e1: E = { "k": "b", "c": { "k": "b", "c": null, "n": 1 }, "n": 2 }
+print(e1)
+"#);
+    assert!(!ir2.contains("call ptr @lin_sumnode_alloc("), "a variant's own nullable alias is not a sum child");
+}
+
+#[test]
+fn test_sum_nullable_child_slots_cached_import() {
+    // Issue #87 stage 2 (ADR-100): the sum gate consults the sum-alias registry. A module defining the
+    // sum is served from `.lin-cache` on the second build; its recorded aliases must be re-registered
+    // so the importer (which never names `Expr`) still sees an unboxed sum and runs correctly.
+    let dir = std::env::temp_dir().join(format!("lin_sum_alias_cache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("expr.lin"), r#"type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
+export type Expr = Num | Add
+val build = (d: Int32): Expr =>
+  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 1) }
+val sumN = (e: Expr | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => sumN(e["l"]) + sumN(e["r"])
+  else => 0
+export val total = (d: Int32): Int64 => sumN(build(d))
+"#).unwrap();
+    std::fs::write(dir.join("main.lin"), "import { total } from \"expr\"\nimport { print } from \"std/io\"\nprint(total(6))\n").unwrap();
+    let bin = dir.join("mainbin");
+    for round in 0..2 {
+        let b = lin_cmd()
+            .env("LIN_VERIFY_RC", "strict")
+            .env("LIN_EMIT_IR", "1")
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .expect("failed to invoke lin");
+        assert!(b.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&b.stderr));
+        let ll = fs::read_to_string(dir.join("mainbin.ll")).unwrap_or_default();
+        assert!(ll.contains("call ptr @lin_sumnode_alloc("), "round {round}: the imported sum must stay unboxed");
+        let out = std::process::Command::new(&bin).output().expect("run");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "8", "round {round}");
+    }
+    assert!(dir.join(".lin-cache").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_nullable_sumnode_values() {
     // Issue #87 stage 1 (ADR-099): an `S | Null` value (S an eligible sum) is a raw nullable
     // `*SumNode`. Params, returns, `if`/`match` results, `==`, `var`s, arrays, map reads, record
@@ -33620,6 +34070,658 @@ match r3
   else => print(r3["v"])
 "#);
     assert_eq!(output, vec!["hello world string", "0", "1"]);
+}
+
+#[test]
+fn test_reduce_heap_seed_does_not_leak() {
+    // Issue #189: `reduce` with a heap seed (`{}` / `[]` / record) leaked the whole accumulator on
+    // every call. Mutating-and-returning-acc, spread-rebuild and array/record accumulators all run
+    // under the 70 MB cap; results must stay correct and owned.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+import { keys } from "std/object"
+import { length, push } from "std/array"
+
+val emptyI = (): Int32[] => []
+val freq = (nums: Int32[]) =>
+  nums.reduce({}, (acc: { Int32: UInt8 }, id) => { ...acc, [id]: if acc[id] != null then acc[id] + 1 else 1 })
+
+var sink = 0
+range(0, 400000).for(i =>
+  val m = [1, 2, 3].reduce({}, (acc: { String: Int32 }, k) =>
+    acc["k${k}"] = k
+    acc
+  )
+  sink = sink + keys(m).length()
+  val f = freq([1, 2, 2, 3, 3, 3])
+  sink = sink + keys(f).length()
+  val arr = [1, 2, 3].reduce(emptyI(), (acc: Int32[], k) =>
+    acc.push(k)
+    acc
+  )
+  sink = sink + arr.length()
+  val r = [1, 2, 3].reduce({ "x": 0, "s": "" }, (acc, k) => { "x": acc["x"] + k, "s": "${acc["s"]}${k}" })
+  sink = sink + r["x"] + r["s"].length()
+)
+print(sink)
+val f = freq([5, 5, 7, 5])
+print(f)
+print([1, 2, 3].reduce({}, (acc: { String: Int32 }, k) =>
+  acc["k${k}"] = k * 2
+  acc
+))
+"#);
+    assert_eq!(output, vec!["7200000", "{\"5\": 3, \"7\": 1}", "{\"k1\": 2, \"k2\": 4, \"k3\": 6}"]);
+}
+
+#[test]
+fn test_recursive_record_array_field_index_does_not_leak() {
+    // Issue #173: indexing an array field of a recursive record (`t["kids"][0]["v"]`, `val ks = ...`,
+    // and a recursive tree walk over `t["kids"]`) leaked the whole tree on each use.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, map, reduce } from "std/iter"
+import { length } from "std/array"
+
+type Tree = { "v": Int32, "kids": Tree[] }
+
+val mkTree = (d: Int32): Tree =>
+  if d == 0 then { "v": 1, "kids": [] } else { "v": d, "kids": [mkTree(d - 1), mkTree(d - 1)] }
+
+val two = (t: Tree): Int32 => t["kids"][0]["v"]
+val total = (t: Tree): Int32 =>
+  t["v"] + t["kids"].map(k => total(k)).reduce(0, (a, b) => a + b)
+val walk = (t: Tree): Int32 =>
+  var n = 1
+  t["kids"].for(k => n = n + walk(k))
+  n
+
+var s = 0
+range(0, 60000).for(i =>
+  val t = mkTree(4)
+  s = s + t["kids"][0]["v"]
+  s = s + two(t)
+  val ks = t["kids"]
+  s = s + ks[1]["kids"][0]["v"]
+  s = s + total(t) + walk(t)
+  val k0 = t["kids"][0]
+  s = s + k0["v"] + k0["kids"].length()
+)
+print(s)
+"#);
+    assert_eq!(output, vec!["5160000"]);
+}
+
+#[test]
+fn test_local_closure_capturing_loop_var_does_not_leak() {
+    // Issue #179: a local closure capturing a loop variable leaked a 16-byte boxed return / arg
+    // shell per call (once the value exceeded the small-int box cache).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toInt32 } from "std/number"
+
+var big = 0
+range(0, 7000000).for(i =>
+  val f = (x: Int32) => x + i
+  big = big + f(1) % 7
+  val d = (x: Float64) => x * 2.5 + i
+  big = big + d(1.5).toInt32() % 7
+)
+print(big)
+"#);
+    assert_eq!(output.len(), 1);
+}
+
+#[test]
+fn test_reduce_boolean_array_accumulator_is_not_over_released() {
+    // Review of #199: a `Boolean[]` reduce result is a BORROWED unbox (not the +1 `lin_array_as_flat`
+    // result), so it must be retained, not registered owned as-is (use-after-free under ASan).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+import { push, length } from "std/array"
+
+val emptyB = (): Boolean[] => []
+var n = 0
+range(0, 50).for(i =>
+  val b = [1, 2, 3].reduce(emptyB(), (acc: Boolean[], k) =>
+    acc.push(k > 1)
+    acc
+  )
+  n = n + b.length()
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["150"]);
+}
+
+#[test]
+fn test_reduce_anyval_param_identity_is_not_double_freed() {
+    // Review of #199: the accumulator param's repr (AnyVal) differs from the Map acc type, so the
+    // coerce back is a +0 unbox of the same pointer; the old accumulator must not be released.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+
+var n = 0
+range(0, 50).for(i =>
+  val m = [1, 2, 3].reduce({}, (acc: AnyVal, k) => acc)
+  n = n + 1
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["50"]);
+}
+
+#[test]
+fn test_recursive_record_next_arg_not_over_released() {
+    // Review of #199: passing a narrowed `L | Null` child to an `L` param must not over-release the
+    // parent's child (Named -> sealed coerce identity on a NullableRecord-repr value).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+
+type L = { "v": Int32, "next": L | Null }
+val get = (l: L) => l["v"]
+val len = (l: L): Int32 =>
+  val n = l["next"]
+  if n == null then get(l) else get(n) + len(n)
+val cnt = (l: L, acc: Int32): Int32 =>
+  val n = l["next"]
+  if n == null then acc + get(l) else cnt(n, acc + get(n))
+
+var t = 0
+range(0, 50).for(i =>
+  val l: L = { "v": i, "next": { "v": 2, "next": { "v": 3, "next": null } } }
+  val m = l["next"]
+  t = t + len(l) + cnt(l, 0)
+  if m != null then t = t + get(m) + len(m) else t = t
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["1200"]);
+}
+
+#[test]
+fn test_indirect_closure_returning_arg_box_is_not_freed() {
+    // Review of #199: a union-returning closure may return one of its arg boxes at +0; the caller's
+    // arg-shell free must be pointer-distinct from the result.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+
+var t = 0
+range(0, 200).for(i =>
+  val pick = (a: Int32 | Null, b: Int32 | Null): Int32 | Null => if i > 100 then b else a
+  val r = pick(1000, 2000)
+  if r != null then t = t + 1 else t = t
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["200"]);
+}
+
+#[test]
+fn test_fromjson_float_targets_convert_integral_json_numbers() {
+    // Issue #174: an integral JSON number decoded into a Float64/Float32 record field, array
+    // element or nullable must be stored as a float, not keep its integer representation.
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type Item = { "id": Int32, "price": Float64 }
+type Box = { "items": Item[] }
+type FA = Float64[]
+type F32 = Float32[]
+type NF = { "x": Float64 | Null, "y": Float32 | Null }
+type NA = (Float64 | Null)[]
+type Wide = { "w": Float32, "xs": Float64[] }
+type I = { "n": Int32 }
+
+val r = Item.fromJson({ "id": 1, "price": 3 })
+match r
+  is Error => print("ERR")
+  is Item =>
+    print(r["price"])
+    print(r["price"] + 0.5)
+    print(r)
+
+val rb = Box.fromJson({ "items": [{ "id": 1, "price": 3 }, { "id": 2, "price": 4 }] })
+match rb
+  is Error => print("ERR")
+  is Box => print(rb["items"][1]["price"] + 0.5)
+
+val ra = FA.fromJson([1, 2])
+match ra
+  is Error => print("ERR")
+  is FA =>
+    print(ra[0] + 0.5)
+    print(ra[1] + 0.5)
+
+val r32 = F32.fromJson([1, 2])
+match r32
+  is Error => print("ERR")
+  is F32 => print(r32[1] + 0.5)
+
+val rn = NF.fromJson({ "x": 4, "y": 5 })
+match rn
+  is Error => print("ERR")
+  is NF =>
+    val xv = rn["x"]
+    match xv
+      is Float64 => print(xv + 0.25)
+      is Null => print("null")
+    val yv = rn["y"]
+    match yv
+      is Float32 => print(yv + 0.5)
+      is Null => print("null")
+
+val rna = NA.fromJson([1, null, 3])
+match rna
+  is Error => print("ERR")
+  is NA =>
+    val e0 = rna[0]
+    match e0
+      is Float64 => print(e0 + 0.5)
+      is Null => print("null")
+    val e2 = rna[2]
+    match e2
+      is Float64 => print(e2 + 0.5)
+      is Null => print("null")
+
+val rw = Wide.fromJson({ "w": 2, "xs": [1, 2] })
+match rw
+  is Error => print("ERR")
+  is Wide =>
+    print(rw["w"] + 0.5)
+    print(rw["xs"][1] + 0.5)
+
+val ri = I.fromJson({ "n": 4.0 })
+match ri
+  is Error => print("ERR")
+  is I => print(ri["n"] + 1)
+"#);
+    assert_eq!(output, vec!["3.0", "3.5", "{\"id\": 1, \"price\": 3.0}", "4.5", "1.5", "2.5", "2.5", "4.25", "5.5", "1.5", "3.5", "2.5", "2.5", "5"]);
+}
+
+#[test]
+fn test_numeric_literals_take_union_member_and_wide_literal_arithmetic() {
+    // Issues #176 (an Int/Float literal bound to `Int64 | String` / `Float64 | String` takes the
+    // numeric member type, so the runtime tag matches and the match is exhaustive) and #190 (a wide
+    // literal in arithmetic under an Int64 context; Float32 | Null accepts a Float64 literal).
+    let output = run(r#"import { print } from "std/io"
+
+val a: Int64 | String = 3
+print(a is Int64)
+print(a is Int32)
+print(a is String)
+val z: Int64 = 3
+val w: Int64 | String = z
+print(w is Int64)
+val fl: Float64 | String = 3
+print(fl is Float64)
+val d = (x: Int64 | String): String =>
+  match x
+    is String => "s"
+    is Int64 => "i"
+print(d(3))
+print(d("q"))
+val b: (Int64 | String)[] = [3, "x"]
+print(d(b[0]))
+type R = { "n": Int64 | Null, "f": Float64 | Null }
+val r: R = { "n": 7, "f": 2 }
+print(r["n"] is Int64)
+print(r["f"] is Float64)
+val g = (x: Float64 | String): String =>
+  match x
+    is String => "s"
+    is Float64 => "f"
+print(g(2))
+val mk = (): Int64 | String => 4
+print(mk() is Int64)
+val big: Int64 | String = 5000000000
+print(big is Int64)
+val f32: Float32 | Null = 2.5
+print(f32 is Float32)
+val n32: Int32 | String = 3
+print(n32 is Int32)
+
+val c: Int64 = 5000000000 + 1
+print(c)
+val e: Int64 = 9223372036854775807 - 1
+print(e)
+val h: Int64 = -5000000000 - 1
+print(h)
+val m: Int64 = -9223372036854775807 - 1
+print(m)
+val d32: Float32 | Null = 2.5
+print(d32)
+val arr: (Float32 | Null)[] = [1.5, null, 2.5]
+print(arr)
+val e32: Float32 | String = 2.5
+print(e32)
+print(e32 is Float32)
+"#);
+    assert_eq!(output, vec!["true", "false", "false", "true", "true", "i", "s", "i", "true", "true", "f", "true", "true", "true", "true", "5000000001", "9223372036854775806", "-5000000001", "-9223372036854775808", "2.5", "[1.5, null, 2.5]", "2.5", "true"]);
+}
+
+/// #194: `arr[i] = <sum-typed value>` into a `Sh[]` stored a raw `*SumNode` where the boxed array
+/// slot needs a materialized box (printed `true` / a pointer-as-integer, later reads crashed).
+#[test]
+fn test_index_store_sum_value_into_sum_array_194() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { length } from "std/array"
+import { filter } from "std/iter"
+type Sh = { "k": "c", "r": Int32 } | { "k": "s", "w": Int32, "h": Int32 }
+val mkSh = (i: Int32): Sh => if i % 2 == 0 then { "k": "c", "r": i } else { "k": "s", "w": i, "h": 2 }
+var arr: Sh[] = [mkSh(1), mkSh(2)]
+arr[0] = mkSh(4)
+print(arr)
+arr[1] = { "k": "c", "r": 9 }
+print(arr)
+val x = mkSh(6)
+arr[0] = x
+print(arr)
+arr[1] = mkSh(3)
+print(arr)
+print(x)
+print(arr.filter(s => s["k"] == "c").length())
+"#);
+    assert_eq!(output, vec![
+        r#"[{"k": "c", "r": 4}, {"k": "c", "r": 2}]"#,
+        r#"[{"k": "c", "r": 4}, {"k": "c", "r": 9}]"#,
+        r#"[{"k": "c", "r": 6}, {"k": "c", "r": 9}]"#,
+        r#"[{"k": "c", "r": 6}, {"k": "s", "w": 3, "h": 2}]"#,
+        r#"{"k": "c", "r": 6}"#,
+        "1",
+    ]);
+}
+
+/// #182: `std/array` `append`/`prepend` on a sealed-record array (0xFE inline layout) built a TAGGED
+/// result and read the packed elements as `TaggedVal`s (null-pointer abort / heap overflow).
+#[test]
+fn test_array_append_prepend_sealed_records_182() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { append, prepend } from "std/array"
+type P = { "n": String, "a": Int32 }
+val ps: P[] = [{ "n": "x", "a": 3 }]
+print(ps.append({ "n": "z", "a": 0 }))
+print(ps.prepend({ "n": "y", "a": 1 }))
+print(ps)
+"#);
+    assert_eq!(output, vec![
+        r#"[{"n": "x", "a": 3}, {"n": "z", "a": 0}]"#,
+        r#"[{"n": "y", "a": 1}, {"n": "x", "a": 3}]"#,
+        r#"[{"n": "x", "a": 3}]"#,
+    ]);
+}
+
+/// #183: a `var` assigned in match arms and read after the match referenced an arm-local SSA temp
+/// (codegen panic "Binary: undefined lhs temp"); the join now merges plain var slots with phis.
+#[test]
+fn test_match_arms_assign_var_read_after_183() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { for } from "std/iter"
+type N = { "v": Int32, "next": N | Null }
+val mkN = (v: Int32): N | Null => { "v": v, "next": null }
+val f = (x: Int32 | Null): Int32 =>
+  var c = 0
+  match x
+    is Null => c = 0
+    is Int32 => c = x
+  c + 1
+print(f(3))
+print(f(null))
+val g = (x: Int32 | Null): String =>
+  var s = "init"
+  match x
+    is Null => s = "null"
+    is Int32 when x > 5 => s = "big${x}"
+    else => print("small")
+  s
+print(g(null))
+print(g(9))
+print(g(2))
+var sink = 0
+[1, 2, 3].for(i =>
+  val cur = mkN(i)
+  var c = 0
+  match cur
+    is Null => c = 0
+    is N => c = cur["v"]
+  sink = sink + c)
+print(sink)
+"#);
+    assert_eq!(output, vec!["4", "1", "null", "big9", "small", "init", "6"]);
+}
+
+/// #177: object-pattern destructuring of a recursive sum's child fields bound an unresolved type
+/// variable, so the child was handed on as a boxed value instead of the `*SumNode` it is.
+#[test]
+fn test_object_pattern_recursive_sum_fields_177() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Expr = { "k": "num", "n": Int32 } | { "k": "add", "l": Expr, "r": Expr } | { "k": "neg", "e": Expr }
+val ev = (e: Expr): Int32 =>
+  match e
+    is { "k": "num", "n": n } => n
+    is { "k": "add", "l": l, "r": r } => ev(l) + ev(r)
+    is { "k": "neg", "e": inner } => 0 - ev(inner)
+val show = (e: Expr): String =>
+  match e
+    is { "k": "num", "n": n } => "${n}"
+    is { "k": "add", "l": l, "r": r } => "(${show(l)} + ${show(r)})"
+    is { "k": "neg", "e": inner } => "-${show(inner)}"
+val t: Expr = { "k": "add", "l": { "k": "num", "n": 10 }, "r": { "k": "neg", "e": { "k": "add", "l": { "k": "num", "n": 3 }, "r": { "k": "num", "n": 4 } } } }
+print(ev(t))
+print(show(t))
+type Num = { "k": "num", "n": Int32 }
+type Add = { "k": "add", "l": E2, "r": E2 }
+type E2 = Num | Add
+val ev3 = (e: E2): Int32 =>
+  match e
+    is { "k": "add", "l": l, "r": r } => ev3(l) + ev3(r)
+    else => 1
+val x: E2 = { "k": "add", "l": { "k": "num", "n": 1 }, "r": { "k": "num", "n": 2 } }
+print(ev3(x))
+"#);
+    assert_eq!(output, vec!["3", "(10 + -(3 + 4))", "2"]);
+}
+
+/// #181: a recursive record with a non-sealable sibling field (`label: String | Null`) was built as
+/// a packed literal with a boxed child where the raw sealed child pointer belongs; reading or
+/// printing the child (incl. via `fromJson`, with an omitted optional field) crashed.
+#[test]
+fn test_recursive_record_nullable_sibling_field_181() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Node = { "v": Int32, "next": Node | Null, "label": String | Null }
+val j: AnyVal = { "v": 1, "label": "a", "next": { "v": 2, "next": null } }
+val n = Node.fromJson(j)
+match n
+  is Error => print("e2")
+  is Node =>
+    print(n["v"])
+    print(n["label"])
+    print(n["next"])
+val lit: Node = { "v": 1, "label": "a", "next": { "v": 2, "label": "b", "next": null } }
+print(lit)
+print(lit["next"])
+type SN = { "v": Int32, "next": SN | Null }
+val sl: SN = { "v": 1, "next": { "v": 2, "next": null } }
+print(sl)
+print(sl["next"])
+"#);
+    assert_eq!(output, vec![
+        "1",
+        "a",
+        r#"{"v": 2, "next": null}"#,
+        r#"{"v": 1, "label": "a", "next": {"v": 2, "label": "b", "next": null}}"#,
+        r#"{"v": 2, "label": "b", "next": null}"#,
+        r#"{"v": 1, "next": {"v": 2, "next": null}}"#,
+        r#"{"v": 2, "next": null}"#,
+    ]);
+}
+
+/// PR #203 review: heap `var`s reassigned in match arms / if branches (cell-backed) must neither
+/// leak the superseded value nor double-own the join result.
+#[test]
+fn test_match_arm_heap_var_reassign_no_double_own_no_leak() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val b0 = 7
+val f1 = (x: Int32 | Null): String =>
+  var s = "init"
+  match x
+    is Null => s = "n${x}"
+    is Int32 => s = "v${x}"
+  s
+print(f1(null))
+print(f1(4))
+val f2 = (x: Int32 | Null): String =>
+  var s = "a${b0}b"
+  match x
+    is Null => s = "z${x}"
+    else => print("k")
+  s
+print(f2(null))
+print(f2(3))
+val f3 = (b: Boolean): String =>
+  var s = "a${b0}b"
+  if b then s = "q${b0}r" else print("e")
+  s
+print(f3(true))
+print(f3(false))
+"#);
+    assert_eq!(output, vec!["nnull", "v4", "znull", "k", "a7b", "q7r", "e", "a7b"]);
+}
+
+/// PR #203 review: append/prepend beyond the pointer-array initial-capacity guard (1M elements).
+#[test]
+fn test_array_append_prepend_large_sealed_arrays() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { append, prepend, length } from "std/array"
+import { map, range } from "std/iter"
+type P = { "n": String, "a": Int32 }
+type Q = { "a": Int32, "tags": Int32[] }
+val big: P[] = range(0, 1200000).map(i => { "n": "x", "a": i })
+print(big.append({ "n": "z", "a": 0 }).length())
+print(big.prepend({ "n": "y", "a": 1 }).length())
+val bq: Q[] = range(0, 1200000).map(i => { "a": i, "tags": [i] })
+print(bq.append({ "a": 1, "tags": [2] }).length())
+"#);
+    assert_eq!(output, vec!["1200001", "1200001", "1200001"]);
+}
+
+/// PR #203 review: a boxed value coerced into a self-recursive `T | Null` slot, tuple / map stores
+/// of sum values, and `unique` over a sealed-record array.
+#[test]
+fn test_recursive_nullable_slot_tuple_map_sum_stores_unique_sealed() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { unique } from "std/array"
+import { for, range } from "std/iter"
+type SN = { "v": Int32, "next": SN | Null }
+val j: AnyVal = { "v": 1, "next": { "v": 2, "next": null } }
+val x: SN | Null = j
+print(x)
+val mk = (b: Boolean): AnyVal => if b then { "v": 3, "next": null } else null
+range(0, 3).for(i =>
+  val y: SN | Null = mk(i % 2 == 0)
+  print(y)
+  val o: SN = { "v": i, "next": mk(true) }
+  print(o)
+)
+type Sh = { "k": "c", "r": Int32 } | { "k": "s", "w": Int32, "h": Int32 }
+val mkSh = (i: Int32): Sh => if i % 2 == 0 then { "k": "c", "r": i } else { "k": "s", "w": i, "h": 2 }
+var m: { String: Sh } = { "a": mkSh(1) }
+m["a"] = mkSh(4)
+m["b"] = mkSh(3)
+print(m["a"])
+print(m["b"])
+var t: [Sh, Int32] = [mkSh(1), 5]
+t[0] = mkSh(2)
+print(t)
+type P = { "n": String, "a": Int32 }
+val ps: P[] = [{ "n": "x", "a": 3 }, { "n": "x", "a": 3 }, { "n": "y", "a": 4 }]
+print(ps.unique())
+"#);
+    assert_eq!(output, vec![
+        r#"{"v": 1, "next": {"v": 2, "next": null}}"#,
+        r#"{"v": 3, "next": null}"#,
+        r#"{"v": 0, "next": {"v": 3, "next": null}}"#,
+        "null",
+        r#"{"v": 1, "next": {"v": 3, "next": null}}"#,
+        r#"{"v": 3, "next": null}"#,
+        r#"{"v": 2, "next": {"v": 3, "next": null}}"#,
+        r#"{"k": "c", "r": 4}"#,
+        r#"{"k": "s", "w": 3, "h": 2}"#,
+        r#"[{"k": "c", "r": 2}, 5]"#,
+        r#"[{"n": "x", "a": 3}, {"n": "y", "a": 4}]"#,
+    ]);
+}
+
+/// PR #203 review: an object pattern whose field has a union type in one variant and another type
+/// in a second variant must bind a FLATTENED union.
+#[test]
+fn test_object_pattern_union_field_type_flattened() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type A = { "k": "a", "v": Int32 | Null }
+type B = { "k": "b", "v": String }
+type AB = A | B
+val f = (e: AB): String =>
+  match e
+    is { "v": v } => "${v}"
+    else => "none"
+print(f({ "k": "a", "v": 5 }))
+print(f({ "k": "b", "v": "s" }))
+print(f({ "k": "a", "v": null }))
+"#);
+    assert_eq!(output, vec!["5", "s", "null"]);
+}
+
+#[test]
+fn test_numeric_repr_review_fixes_205() {
+    // PR #205 review: narrow int arrays decoded from float JSON, underscore/leading-zero/negative
+    // wide literals, a > i64::MAX int literal into a float union, same-width union-member ties.
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type U8 = UInt8[]
+type I16 = Int16[]
+type U32 = UInt32[]
+type I64A = Int64[]
+val u = U8.fromJson([1.0, 2.0])
+match u
+  is Error => print("ERR")
+  is U8 => print(u[1] + 1u8)
+val i = I16.fromJson([3.0, -4.0])
+match i
+  is Error => print("ERR")
+  is I16 => print(i[1])
+val w = U32.fromJson([5.0, 6.0])
+match w
+  is Error => print("ERR")
+  is U32 => print(w[0])
+val l = I64A.fromJson([7, 8])
+match l
+  is Error => print("ERR")
+  is I64A => print(l[1])
+
+val big = 10_000_000_000_000_000_000
+print(big)
+val z: Int64 = 0000005000000000
+print(z)
+val nz: Int64 = -0000005000000000
+print(nz)
+val f: Float64 | Null = 10000000000000000000
+print(f)
+val s: Int64 | UInt64 | String = 3
+print(s is Int64)
+val s2: UInt64 | Int64 | String = 3
+print(s2 is Int64)
+"#);
+    assert_eq!(output, vec!["3", "-4", "5", "8", "10000000000000000000", "5000000000", "-5000000000", "10000000000000000000", "true", "true"]);
+}
+
+#[test]
+fn test_suffixed_literal_keeps_range_error_in_wide_literal_arithmetic() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val sf: Int64 = 5000000000 + 1u8
+print(sf)
+"#);
+    assert!(err.contains("out of range for type UInt8"), "got: {}", err);
 }
 
 // ---------------------------------------------------------------------------
