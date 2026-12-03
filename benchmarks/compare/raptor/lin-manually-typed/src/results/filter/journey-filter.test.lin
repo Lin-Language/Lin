@@ -4,15 +4,29 @@ import { Transfer } from "../../gtfs/gtfs"
 import { Journey } from "../journey"
 import { apply, createMultipleCriteriaFilter } from "./journey-filter"
 
-val leg: Transfer = { "origin": "A", "destination": "B", "duration": 5, "startTime": 0, "endTime": 86400 }
+val leg: Transfer = {
+  "origin": "A",
+  "destination": "B",
+  "duration": 5,
+  "startTime": 0,
+  "endTime": 86400
+}
 
 val f = createMultipleCriteriaFilter()
 
 val s = suite("results/filter/journey-filter", [
   test("drops a journey dominated on every criterion", () =>
     // B arrives earlier (950 <= 1000) with fewer legs (1 <= 2) → B dominates A.
-    val a: Journey = { "legs": [leg, leg], "departureTime": 900, "arrivalTime": 1000 }
-    val b: Journey = { "legs": [leg], "departureTime": 900, "arrivalTime": 950 }
+    val a: Journey = {
+      "legs": [leg, leg],
+      "departureTime": 900,
+      "arrivalTime": 1000
+    }
+    val b: Journey = {
+      "legs": [leg],
+      "departureTime": 900,
+      "arrivalTime": 950
+    }
     val result = apply(f, [a, b])
     [
       expect(result.length()).toBe(1),
@@ -22,8 +36,16 @@ val s = suite("results/filter/journey-filter", [
 
   test("keeps both when neither dominates the other", () =>
     // a arrives earlier but with more legs; b arrives later with fewer legs → incomparable.
-    val a: Journey = { "legs": [leg, leg], "departureTime": 900, "arrivalTime": 950 }
-    val b: Journey = { "legs": [leg], "departureTime": 900, "arrivalTime": 1000 }
+    val a: Journey = {
+      "legs": [leg, leg],
+      "departureTime": 900,
+      "arrivalTime": 950
+    }
+    val b: Journey = {
+      "legs": [leg],
+      "departureTime": 900,
+      "arrivalTime": 1000
+    }
     [
       expect(apply(f, [a, b]).length()).toBe(2)
     ]
@@ -41,10 +63,26 @@ val s = suite("results/filter/journey-filter", [
   // in a transit planner the LATER departure is strictly better (more time at the origin station).
   // The filter removes the earlier-departing journey that has no arrival or leg-count advantage.
   test("removes an earlier-departing journey dominated by a later one with equal arrival", () =>
-    val j900: Journey = { "legs": [leg], "departureTime": 900, "arrivalTime": 1100 }
-    val j1000: Journey = { "legs": [leg], "departureTime": 1000, "arrivalTime": 1100 }
-    val j1100: Journey = { "legs": [leg], "departureTime": 1100, "arrivalTime": 1200 }
-    val j1200: Journey = { "legs": [leg], "departureTime": 1200, "arrivalTime": 1300 }
+    val j900: Journey = {
+      "legs": [leg],
+      "departureTime": 900,
+      "arrivalTime": 1100
+    }
+    val j1000: Journey = {
+      "legs": [leg],
+      "departureTime": 1000,
+      "arrivalTime": 1100
+    }
+    val j1100: Journey = {
+      "legs": [leg],
+      "departureTime": 1100,
+      "arrivalTime": 1200
+    }
+    val j1200: Journey = {
+      "legs": [leg],
+      "departureTime": 1200,
+      "arrivalTime": 1300
+    }
     val result = apply(f, [j900, j1000, j1100, j1200])
     // dep=900 is removed (dominated by dep=1000 which departs later and arrives equally early with same legs)
     [
@@ -57,10 +95,26 @@ val s = suite("results/filter/journey-filter", [
 
   // Journey b has fewer legs even though it arrives at the same time and departs later — both kept.
   test("keeps a slower journey when it has fewer legs", () =>
-    val fast2leg: Journey = { "legs": [leg, leg], "departureTime": 1000, "arrivalTime": 1100 }
-    val slow1leg: Journey = { "legs": [leg], "departureTime": 900, "arrivalTime": 1100 }
-    val c: Journey = { "legs": [leg], "departureTime": 1100, "arrivalTime": 1200 }
-    val d: Journey = { "legs": [leg], "departureTime": 1200, "arrivalTime": 1300 }
+    val fast2leg: Journey = {
+      "legs": [leg, leg],
+      "departureTime": 1000,
+      "arrivalTime": 1100
+    }
+    val slow1leg: Journey = {
+      "legs": [leg],
+      "departureTime": 900,
+      "arrivalTime": 1100
+    }
+    val c: Journey = {
+      "legs": [leg],
+      "departureTime": 1100,
+      "arrivalTime": 1200
+    }
+    val d: Journey = {
+      "legs": [leg],
+      "departureTime": 1200,
+      "arrivalTime": 1300
+    }
     val result = apply(f, [fast2leg, slow1leg, c, d])
     [
       expect(result.length()).toBe(4)
@@ -69,12 +123,38 @@ val s = suite("results/filter/journey-filter", [
 
   // When two journeys depart at the same time but one arrives later, the later one is dominated.
   test("sorts before filtering — removes a later-arriving duplicate departure", () =>
-    val j1: Journey = { "legs": [leg], "departureTime": 1000, "arrivalTime": 1100 }
-    val j2: Journey = { "legs": [leg], "departureTime": 1000, "arrivalTime": 1100 }
-    val j3: Journey = { "legs": [leg], "departureTime": 1100, "arrivalTime": 1200 }
-    val j4: Journey = { "legs": [leg], "departureTime": 1200, "arrivalTime": 1300 }
-    val j5: Journey = { "legs": [leg], "departureTime": 1200, "arrivalTime": 1330 }
-    val result = apply(f, [j1, j2, j3, j4, j5])
+    val j1: Journey = {
+      "legs": [leg],
+      "departureTime": 1000,
+      "arrivalTime": 1100
+    }
+    val j2: Journey = {
+      "legs": [leg],
+      "departureTime": 1000,
+      "arrivalTime": 1100
+    }
+    val j3: Journey = {
+      "legs": [leg],
+      "departureTime": 1100,
+      "arrivalTime": 1200
+    }
+    val j4: Journey = {
+      "legs": [leg],
+      "departureTime": 1200,
+      "arrivalTime": 1300
+    }
+    val j5: Journey = {
+      "legs": [leg],
+      "departureTime": 1200,
+      "arrivalTime": 1330
+    }
+    val result = apply(f, [
+      j1,
+      j2,
+      j3,
+      j4,
+      j5
+    ])
     // j2 is dominated by j1 (identical), j5 is dominated by j4 (same dep, later arr, same legs)
     [
       expect(result.length()).toBe(3),

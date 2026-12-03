@@ -12,7 +12,7 @@ val DATA_DIR = "/home/linus/Work/linusnorton/lin-lang/benchmarks/compare/raptor/
 val main = () =>
   range(0, 8).for(i =>
     val [trips, transfers, interchange, stops] = loadGtfs(DATA_DIR)
-    print("iter ${ toString(i) } trips=${ toString(length(trips)) }")
+    print("iter ${toString(i)} trips=${toString(length(trips))}")
   )
 
 main()

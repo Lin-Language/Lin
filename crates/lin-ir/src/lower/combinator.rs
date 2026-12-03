@@ -5434,7 +5434,7 @@ pub(crate) fn lower_entries_inline(
         let pair = builder.alloc_temp(pair_ty.clone());
         builder.emit(Instruction::MakeArray {
             dst: pair, elements: vec![key_box, val_box], spreads: vec![],
-            elem_ty: json.clone(), inline: false, columnar: false,
+            elem_ty: json.clone(),
         });
         let pair_box = builder.alloc_temp(json.clone());
         builder.emit(Instruction::Coerce {
@@ -5581,8 +5581,6 @@ pub(crate) fn lower_entries_inline(
         elements: vec![key_box, val_box],
         spreads: vec![],
         elem_ty: json.clone(),
-        inline: false,
-        columnar: false,
     });
 
     // Box pair (LinArray*) into a TaggedVal* shell so inline_lambda_body can pass it to the

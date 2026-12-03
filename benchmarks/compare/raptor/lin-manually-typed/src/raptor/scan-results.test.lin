@@ -8,7 +8,7 @@ import { StopTimes } from "./raptor-algorithm"
 // createScanResults(numStops: Int32, origins: StopTimes)
 // Dense arrays of length numStops; stop id IS the array index.
 // MAX_TIME fills every unset slot in round 0 and bestArrivals; later rounds are zero-filled.
-val numStops = 5  // enough for stop indices 0..4
+val numStops = 5 // enough for stop indices 0..4
 
 val freshResults = () =>
   createScanResults(numStops, {})

@@ -764,10 +764,9 @@ impl<'ctx> Codegen<'ctx> {
         (offset + 7) / 8 * 8
     }
 
-    // Note: the sealed-record-array `elem_tag` sentinel (0xFE) is set by the runtime
-    // (`lin_runtime::array::SEALED_ARRAY_TAG`) inside `lin_sealed_array_alloc`; codegen never reads
-    // it (all sealed-array ops dispatch on the STATIC element type via `sealed_array_elem`), so no
-    // codegen-side constant is needed.
+    // Note: the inline sealed-record-array `elem_tag` sentinel (0xFE) is only ever produced by the
+    // runtime (`frozen()` repack, thread transfer, detached projection copies). Compiled code
+    // allocates 0xFD arrays and reads dispatch on the runtime `elem_tag`.
 
     /// Does `box_value(v, ty)` produce a FRESH +1-owned heap value (which the boxing caller must
     /// later `tagged_release` to reclaim), as opposed to wrapping a BORROWED inner pointer in a box

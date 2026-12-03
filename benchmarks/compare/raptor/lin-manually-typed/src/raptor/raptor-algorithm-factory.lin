@@ -28,12 +28,7 @@ val DEFAULT_INTERCHANGE_TIME: Time = 0
 //   trips[routes[r].tripsBase + t]
 // are always valid and correctly indexed.
 //
-export val create = (
-  trips: Trip[],
-  transfers: GtfsTransfersByOrigin,
-  interchange: GtfsInterchange,
-  date: Date | Null = null
-): RaptorAlgorithm =>
+export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchange: GtfsInterchange, date: Date | Null = null): RaptorAlgorithm =>
   // Intern table: string stop → UInt32 id
   val stopIndexOf: { String: StopIntId } = {}
   val stopNames: String[] = []
@@ -53,9 +48,9 @@ export val create = (
   var nextRouteId: UInt32 = 0u32
 
   // Per-route temp structures (pass 1 output)
-  val tripsByRoute: { UInt32: Trip[] } = {}    // int routeId → trips in sorted order
-  val routeStopIndex: RouteStopIndex = []       // dense array: int routeId → stop → position
-  val routePathsTemp: { UInt32: StopIntId[] } = {}   // int routeId → stop sequence
+  val tripsByRoute: { UInt32: Trip[] } = {}        // int routeId → trips in sorted order
+  val routeStopIndex: RouteStopIndex = []          // dense array: int routeId → stop → position
+  val routePathsTemp: { UInt32: StopIntId[] } = {} // int routeId → stop sequence
 
   // Inverse index per stop (for building stopRoutes/stopRoutesBase)
   val routesAtStopTemp: RoutesIndexedByStop = {}
@@ -64,13 +59,12 @@ export val create = (
 
   val usefulTransfers: TransfersByOrigin = {}
 
-  val activeTrips =
-    if date == null then
-      trips
-    else
-      val dateNumber = getDateNumber(date)
-      val dow = date.weekday()
-      trips.filter(trip => runsOn(trip["service"], dateNumber, dow))
+  val activeTrips = if date == null then
+    trips
+  else
+    val dateNumber = getDateNumber(date)
+    val dow = date.weekday()
+    trips.filter(trip => runsOn(trip["service"], dateNumber, dow))
 
   val sortedTrips = activeTrips.sort((a, b) =>
     val da = a["stopTimes"][0]["departureTime"]
@@ -82,7 +76,9 @@ export val create = (
   // A route's string signature: its stop sequence plus each stop's pickUp/dropOff flags.
   val routeSignature = (stopTimes: StopTime[]): String =>
     stopTimes
-      .map(s => "${ s["stop"] }${ if s["pickUp"] then 1 else 0 }${ if s["dropOff"] then 1 else 0 }")
+      .map(
+        s => "${s["stop"]}${if s["pickUp"] then 1 else 0}${if s["dropOff"] then 1 else 0}"
+      )
       .join(",")
 
   // Arrival time at a trip's final stop.
@@ -99,7 +95,7 @@ export val create = (
       val existingTrips = tripsByRoute[existingId] ?? []
       val finalArrival = finalArrivalOf(stopTimes)
       val overtakes = existingTrips.some(t => finalArrival < finalArrivalOf(t["stopTimes"]))
-      if overtakes then "${ routeKey }overtakes" else routeKey
+      if overtakes then "${routeKey}overtakes" else routeKey
 
   // Build a fresh route's auxiliary indexes: stop→position (first position wins if a stop repeats),
   // each stop's transfers/interchange, and the stop→routes inverse index.
@@ -221,12 +217,18 @@ export val create = (
     (transfers[stopStr] ?? []).for(t =>
       val destId = stopIndexOf[t["destination"]]
       if destId != null then
-        ts.push({ "origin": sIdx, "destination": destId, "duration": t["duration"], "startTime": t["startTime"], "endTime": t["endTime"] })
+        ts.push({
+          "origin": sIdx,
+          "destination": destId,
+          "duration": t["duration"],
+          "startTime": t["startTime"],
+          "endTime": t["endTime"]
+        })
     )
     usefulTransfers[sIdx] = ts
     intInterchange[sIdx] = interchange[stopStr] ?? DEFAULT_INTERCHANGE_TIME
   )
-  stopRoutesBase.push(srOffset)  // sentinel
+  stopRoutesBase.push(srOffset) // sentinel
 
   val timetable: Timetable = {
     "routes": {
@@ -249,6 +251,11 @@ export val create = (
 
   createRaptorAlgorithm(
     timetable,
-    createQueueFactory(frozen(stopRoutes), frozen(stopRoutesBase), frozen(stopRoutePos), numRoutes.toInt32()),
+    createQueueFactory(
+      frozen(stopRoutes),
+      frozen(stopRoutesBase),
+      frozen(stopRoutePos),
+      numRoutes.toInt32()
+    ),
     makeRouteScannerFactory(numRoutes.toInt32())
   )

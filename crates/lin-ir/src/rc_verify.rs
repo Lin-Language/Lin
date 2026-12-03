@@ -36,7 +36,7 @@
 //!     marks the value escaped — from then on it is *accounted for* and never leak-flagged. (This is
 //!     intentionally broad: a real leak that also escapes is missed, but a legitimate move is never
 //!     mis-flagged.)
-//!   - Stack-allocated records (`MakeObject { stack: true }` / `MakeArray { inline / columnar }`) are
+//!   - Stack-allocated records (`MakeObject { stack: true }`) are
 //!     NOT owning heap producers — the `escape` pass proved them non-escaping and suppressed their
 //!     RC, so they carry no heap +1 to balance and are skipped.
 //!   - At a CFG **merge**, a value is treated as accounted (escaped) only if it agrees on EVERY
@@ -179,7 +179,7 @@ fn owning_producer_def(instr: &Instruction) -> Option<Temp> {
     use Instruction::*;
     match instr {
         MakeObject { dst, stack: false, .. } => Some(*dst),
-        MakeArray { dst, inline: false, columnar: false, .. } => Some(*dst),
+        MakeArray { dst, .. } => Some(*dst),
         MakeClosure { dst, .. } | CloneBox { dst, .. } | Box { dst, .. } => Some(*dst),
         // A direct/indirect/named call is an unambiguous fresh +1 ONLY when its result is a CONCRETE
         // refcounted heap value (`Str`/`Array`/`Object`/`Map`/`Iterator`/`Function`/nullable-record).
@@ -729,8 +729,6 @@ mod tests {
             elements: vec![],
             spreads: vec![],
             elem_ty: Type::Int32,
-            inline: false,
-            columnar: false,
         }
     }
 

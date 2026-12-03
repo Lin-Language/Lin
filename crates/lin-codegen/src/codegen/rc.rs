@@ -245,14 +245,8 @@ impl<'ctx> Codegen<'ctx> {
                 self.emit_sealed_release(val, &fields);
                 return;
             }
-            // PACKED sealed array → the 0xFE-aware array release.
+            // PACKED sealed array → the array release (which also handles a `frozen()`-repacked 0xFE).
             Repr::Packed(lin_ir::repr::Layout::PackedSealedArray { .. }) => {
-                self.builder.call(self.rt.array_release, &[val.into_pointer_value().into()], "");
-                return;
-            }
-            // COLUMNAR array (0xFC) → the standard array release (lin_array_release dispatches on
-            // elem_tag = 0xFC and calls free_columnar_array_cols + lin_array_free).
-            Repr::Packed(lin_ir::repr::Layout::ColumnarArray { .. }) => {
                 self.builder.call(self.rt.array_release, &[val.into_pointer_value().into()], "");
                 return;
             }

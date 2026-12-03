@@ -17,7 +17,12 @@ val s = suite("raptor/raptor-algorithm", [
     val tripIds: String[] = []
     val transfers: TransfersByOrigin = {}
     val interchange: Interchange = []
-    val queueFactory: QueueFactory = { "stopRoutes": [], "stopRoutesBase": [], "stopRoutePos": [], "numRoutes": 0 }
+    val queueFactory: QueueFactory = {
+      "stopRoutes": [],
+      "stopRoutesBase": [],
+      "stopRoutePos": [],
+      "numRoutes": 0
+    }
     val routeScannerFactory: RouteScannerFactory = createRouteScanner
     val stopIndexOf: { String: UInt32 } = {}
     val stopNames: String[] = []
@@ -41,11 +46,7 @@ val s = suite("raptor/raptor-algorithm", [
       }
     }
 
-    val raptor = createRaptorAlgorithm(
-      timetable,
-      queueFactory,
-      routeScannerFactory
-    )
+    val raptor = createRaptorAlgorithm(timetable, queueFactory, routeScannerFactory)
     [
       expect(raptor["timetable"]["routes"]["routes"]).toBe(routes),
       expect(raptor["timetable"]["stops"]["transfers"]).toBe(transfers),

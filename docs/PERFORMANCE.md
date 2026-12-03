@@ -412,7 +412,7 @@ changing what the program *allocates*.
 | Lever | State | Why ~0 % |
 |---|---|---|
 | **value-unbox** (24 B homogeneous slots / 32 B MIXED; ABI kept via a scratch ring; materializers born MIXED) | merged, neutral | dominant RAPTOR maps are heterogeneous materialized records → can't shrink. *Wins on homogeneous scalar maps* (`{_:UInt32}`/`{_:Boolean}` — the fully-typed port). |
-| **0xFE inline record arrays** | merged, sound | RAPTOR builds arrays **store-then-push** (`g[k]=[]; push(g[k],…)`), incompatible with inline (push corrupts the headerless buffer). Fires only for local read-only arrays. *Unblocks once the port build-then-stores / `freeze`s.* |
+| **0xFE inline record arrays** (compile-time; deleted by ADR-105) | merged, sound | RAPTOR builds arrays **store-then-push** (`g[k]=[]; push(g[k],…)`), incompatible with inline (push corrupts the headerless buffer). Fires only for local read-only arrays. *Unblocks once the port build-then-stores / `freeze`s.* |
 | **RC-elision at Borrow calls** (Option C) | merged, sound | interp is alloc-bound, not RC-bound — 28 elided RC ops are dwarfed by `lin_map_alloc`/node. |
 | **stack-alloc heap-field records** (interp-D) | branch, not merged | the interp's `Cursor`/`Token` are *returned up the parse chain* → escape the frame → 0 stack allocas in interp IR. The lever is **arena/region**, not stack. |
 
@@ -451,13 +451,13 @@ construction. **This is the lever for the typed-port memory gap** — `frozen(..
 `Trip[]`/`StopTime[]` arrays go inline (~48 B/record saved). A `std/arena` bump-allocator (`arena.build(thunk)`
 → thread-local bump-alloc with immortal-RC) was also prototyped but **not merged**. The measurement: a full
 arena would save **~15–18 % / 3.5–4.2 GB** of the 23 GB by removing the 16 B malloc header per object — but
-**representation is the bigger lever, not the arena**: 0xFE/columnar/freeze-repack remove the *objects*, the
+**representation is the bigger lever, not the arena**: 0xFE (now freeze-only)/columnar (deleted, ADR-105)/freeze-repack remove the *objects*, the
 arena only removes their per-object *tax* (Node holds the same data in 2–4 GB, a 6–10× gap that dwarfs the
 arena's 17 %). And `frozen` already delivers the arena's RC-churn-elimination subset for free, with zero new
 machinery. So `frozen` covers the shippable program-lifetime case; the bump-arena spike is parked on
 `explore/arena` as a complementary follow-up *after* representation, not before.
 
-**Columnar (struct-of-arrays) record arrays (MERGED `20876032`).** Beyond 0xFE's array-of-structs: a `0xFC`
+**[DELETED by ADR-105 — historical note] Columnar (struct-of-arrays) record arrays (MERGED `20876032`).** Beyond 0xFE's array-of-structs: a `0xFC`
 columnar array stores each field in its own contiguous buffer (`dep[]`, `arr[]`, `stop[]`) instead of
 interleaved records. The win is **field-at-a-time scans** — RAPTOR's hot loop scans `trip.dep` across all
 trips of a route, and on AoS (0xFE, stride 24 B) each cache line loads ~2–3 elements with the unused `arr`/
@@ -466,7 +466,7 @@ non-aliased), field-get = two-ptr-load + GEP + scalar-load. Verified sound + RAP
 fires on nothing today** (RAPTOR's arrays are store-then-push → 0xFD; no benchmark opts in) — Phase-2
 (push-scatter fusion) + Phase-3 (`@columnar` on the port's `Trip` type) + a field-scan measurement remain.
 
-**Honest scoreboard for the memory work.** value-unbox, 0xFE, freeze-repack, and columnar are all **merged,
+**Honest scoreboard for the memory work.** value-unbox, 0xFE, freeze-repack, and columnar (**since deleted**, as was the compile-time 0xFE inline flag; ADR-105) were all **merged,
 verified, and neutral** — but they **fire on nothing in the current benchmarks** (RAPTOR calls `frozen()` 0
 times; produces 0 columnar arrays). They are *enabling infrastructure*; their measured impact is **0 until the
 typed port uses `frozen()` + build-then-store**. The only *measured* perf wins this session are on interp

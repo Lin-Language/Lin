@@ -1670,7 +1670,7 @@ impl<'ctx> Codegen<'ctx> {
                                     // corrupt the header). Read the proven repr.
                                     if func.repr_of(*val).is_packed_pointer() {
                                         // ANY packed repr (PackedStruct / PackedSealedArray /
-                                        // ColumnarArray / SumNode / NullableRecord) is a RAW heap
+                                        // SumNode / NullableRecord) is a RAW heap
                                         // pointer whose offset-0 u32 is its own refcount — bump it
                                         // inline (null-guarded). This MUST take priority over the
                                         // `is_union_type(ty)` arm below: a packed value (e.g. a
@@ -1747,8 +1747,8 @@ impl<'ctx> Codegen<'ctx> {
                                     temp_map.insert(*dst, phi.as_basic_value());
                                     continue;
                                 }
-                                // ANY OTHER packed repr (PackedStruct / PackedSealedArray /
-                                // ColumnarArray) is a NON-NULL raw heap pointer with an offset-0
+                                // ANY OTHER packed repr (PackedStruct / PackedSealedArray)
+                                // is a NON-NULL raw heap pointer with an offset-0
                                 // refcount: an owning read is a plain lin_rc_retain forwarding the
                                 // SAME pointer. Must precede the `is_union_type(ty)` arm — a packed
                                 // value carrying a union STATIC type (e.g. a `Trip` PackedStruct
@@ -2656,106 +2656,40 @@ impl<'ctx> Codegen<'ctx> {
                             let _ = ty;
                             temp_map.insert(*dst, obj_ptr.into());
                         }
-                        Instruction::MakeArray { dst, elements, spreads, elem_ty, inline, columnar: _ } => {
+                        Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);
-                            // Sealed-record array: three layouts selected by escape analysis.
+                            // Sealed-record array: always 0xFD POINTER-BACKED --
+                            //   lin_sealed_ptr_array_alloc(cap, named_desc); each slot is an 8-byte
+                            //   struct pointer and lin_sealed_ptr_array_push retains the struct (+1).
+                            //   Array and temp are independent owners; mutations to the original temp
+                            //   are visible through arr[i] (reference semantics). (The runtime may
+                            //   later repack such an array to a contiguous 0xFE buffer, but only
+                            //   inside `frozen()`.)
                             //
-                            // 0xFC COLUMNAR (`columnar == true`, `inline == true`, all-scalar fields):
-                            //   lin_columnar_array_alloc(cap, n_fields, col_meta, named_desc) — one
-                            //   contiguous column buffer per field. Elements are scatter-pushed via
-                            //   lin_columnar_push_from_sealed; source struct is released at scope exit.
-                            //   All fields are scalars (Phase-1 gate), so no heap-field retain is needed.
-                            //
-                            // 0xFE INLINE (`inline == true`, escape-proven non-aliasing elements):
-                            //   lin_sealed_array_alloc(cap, stride, desc, named_desc) — contiguous
-                            //   value-copy buffer. Each element is byte-copied via
-                            //   lin_sealed_array_push_struct_retaining; source struct is released at
-                            //   scope exit. Heap fields are retained (+1) by push_struct_retaining;
-                            //   scope-exit release on the source struct drops the header only (RC→0 →
-                            //   free struct, but heap fields were already +1'd by push → they survive
-                            //   at rc=1 owned by the array slot). RC is balanced.
-                            //
-                            // 0xFD POINTER-BACKED (`inline == false`, default):
-                            //   lin_sealed_ptr_array_alloc(cap, named_desc) — each slot is an 8-byte
-                            //   struct pointer. lin_sealed_ptr_array_push retains the struct pointer
-                            //   (+1). Array and temp are independent owners; mutations to the original
-                            //   temp are visible through arr[i] (reference semantics).
-                            //
-                            // STAGE 3: the packed-sealed-array decision comes from `func.repr` (the
-                            // pass's `make_array_repr` already applied the `sealed_array_elem` gate —
-                            // sealed element with all-packable fields). The flat-scalar-vs-boxed split
-                            // below is the ORTHOGONAL pre-existing flat-array path (assume sites dispatch
+                            // The packed-sealed-array decision comes from `func.repr` (the pass's
+                            // `make_array_repr` already applied the `sealed_array_elem` gate: sealed
+                            // element with all-packable fields). The flat-scalar-vs-boxed split below
+                            // is the ORTHOGONAL pre-existing flat-array path (assume sites dispatch
                             // on the array TYPE), which repr does not own, so it stays type-driven.
                             let arr_repr = func.repr_of(*dst);
-                            let arr = if arr_repr.is_columnar_array() {
-                                // 0xFC columnar path: scatter each element's fields into column buffers.
-                                let fields = arr_repr.columnar_array_layout().unwrap().clone();
-                                let n_fields = fields.len() as u64;
-                                let col_meta = self.columnar_col_meta_descriptor(&fields);
+                            let arr = if let Some(fields) = arr_repr.packed_sealed_array_layout() {
+                                let fields = fields.clone();
                                 let named_desc = self.sealed_named_descriptor(&fields);
-                                let n_fields_v = i64_ty.const_int(n_fields, false);
                                 let alloc_fn = self.get_or_declare_fn(
-                                    "lin_columnar_array_alloc",
-                                    ptr_ty.fn_type(&[i64_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+                                    "lin_sealed_ptr_array_alloc",
+                                    ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
                                 let arr_v = self.builder.call(alloc_fn,
-                                    &[cap.into(), n_fields_v.into(), col_meta.into(), named_desc.into()],
-                                    "ir_colarr").try_as_basic_value().unwrap_basic();
-                                // Emit field_offsets static for lin_columnar_push_from_sealed.
-                                // field_offsets[i] = sealed_field_layout(fields, field_i) for each field.
-                                let field_offsets = self.columnar_field_offsets_global(&fields);
+                                    &[cap.into(), named_desc.into()],
+                                    "ir_sptrr").try_as_basic_value().unwrap_basic();
                                 let push_fn = self.get_or_declare_fn(
-                                    "lin_columnar_push_from_sealed",
-                                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+                                    "lin_sealed_ptr_array_push",
+                                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                                 for e_temp in elements {
                                     if let Some(&ev) = temp_map.get(e_temp) {
-                                        self.builder.call(push_fn, &[arr_v.into(), ev.into(), field_offsets.into()], "");
+                                        self.builder.call(push_fn, &[arr_v.into(), ev.into()], "");
                                     }
                                 }
                                 arr_v
-                            } else if let Some(fields) = arr_repr.packed_sealed_array_layout() {
-                                let fields = fields.clone();
-                                let named_desc = self.sealed_named_descriptor(&fields);
-                                if *inline {
-                                    // 0xFE inline path: contiguous value-copy buffer.
-                                    let total = Self::sealed_struct_size(&fields);
-                                    let stride = total - Self::SEALED_HEADER;
-                                    let stride_v = i64_ty.const_int(stride, false);
-                                    // heap_desc: NULL for scalar-only; non-null for heap-field records.
-                                    // `sealed_descriptor` already returns null when there are no heap fields.
-                                    let heap_desc = self.sealed_descriptor(&fields);
-                                    let alloc_fn = self.get_or_declare_fn(
-                                        "lin_sealed_array_alloc",
-                                        ptr_ty.fn_type(&[i64_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
-                                    let arr_v = self.builder.call(alloc_fn,
-                                        &[cap.into(), stride_v.into(), heap_desc.into(), named_desc.into()],
-                                        "ir_sarr").try_as_basic_value().unwrap_basic();
-                                    let push_fn = self.get_or_declare_fn(
-                                        "lin_sealed_array_push_struct_retaining",
-                                        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                    for e_temp in elements {
-                                        if let Some(&ev) = temp_map.get(e_temp) {
-                                            self.builder.call(push_fn, &[arr_v.into(), ev.into()], "");
-                                        }
-                                    }
-                                    arr_v
-                                } else {
-                                    // 0xFD pointer-backed path (default): retain struct pointer on push.
-                                    let alloc_fn = self.get_or_declare_fn(
-                                        "lin_sealed_ptr_array_alloc",
-                                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                                    let arr_v = self.builder.call(alloc_fn,
-                                        &[cap.into(), named_desc.into()],
-                                        "ir_sptrr").try_as_basic_value().unwrap_basic();
-                                    let push_fn = self.get_or_declare_fn(
-                                        "lin_sealed_ptr_array_push",
-                                        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                    for e_temp in elements {
-                                        if let Some(&ev) = temp_map.get(e_temp) {
-                                            self.builder.call(push_fn, &[arr_v.into(), ev.into()], "");
-                                        }
-                                    }
-                                    arr_v
-                                }
                             } else if Self::is_flat_scalar(elem_ty) {
                                 let suffix = Self::flat_suffix(elem_ty);
                                 let alloc_fn = self.get_or_declare_fn(

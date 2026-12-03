@@ -63,7 +63,6 @@ pub struct LinArray {
 | a scalar tag (`TAG_INT32`, `TAG_FLOAT64`, `TAG_UINT8`, …) | **flat scalar** — raw `T` elements, no per-element box | none (no pointers) |
 | `0xFE` (`SEALED_ARRAY_TAG`) | inline contiguous **sealed-record payloads** (header-less, `elem_stride` apart) | descriptor-walk each slot |
 | `0xFD` (`SEALED_PTR_ARRAY_TAG`) | pointer-backed sealed-record elements | release each pointer |
-| `0xFC` (`COLUMNAR_ARRAY_TAG`, `columnar.rs`) | struct-of-arrays columnar layout | release columns |
 
 All variants share `lin_array_release`, which dispatches on `elem_tag` at drop time. Flat scalar arrays skip element recursion entirely.
 
@@ -136,7 +135,7 @@ Some tags name opaque runtime handles, not ordinary RC graphs: `TAG_PROMISE` (16
 | `lin_rc_retain(ptr)` | Increments `*(ptr as *u32)` — generic, works on any RC representation. No-op when the count is `>= IMMORTAL_RC`. |
 | `lin_rc_release(ptr)` | Generic decrement (guarded by `IMMORTAL_RC`). |
 | `lin_string_release(s)` | Decrements; frees the single allocation at zero. |
-| `lin_array_release(arr)` | Decrements; at zero, **recursively releases** heap-typed elements (tags `TAG_STR`, `TAG_ARRAY`, `TAG_MAP`, `TAG_RECORD`, `TAG_SUMNODE`, `TAG_FUNCTION`), or descriptor-walks sealed/columnar layouts, then frees header + data. Flat scalar arrays skip recursion. |
+| `lin_array_release(arr)` | Decrements; at zero, **recursively releases** heap-typed elements (tags `TAG_STR`, `TAG_ARRAY`, `TAG_MAP`, `TAG_RECORD`, `TAG_SUMNODE`, `TAG_FUNCTION`), or descriptor-walks sealed layouts, then frees header + data. Flat scalar arrays skip recursion. |
 | `lin_map_release(map)` | Decrements; at zero, releases string keys and heap-typed values, then frees `ctrl`/`slots`/`order` + header. |
 | `lin_closure_release(ptr)` | Decrements; at zero, releases owning captures via the capture descriptor (offset 40), then frees the env (size at offset 24) and the 48-byte struct. |
 | `lin_sealed_release{,_self}` / `lin_sumnode_release{,_self}` | Decrement; at zero, descriptor-walk the heap fields of the (active variant of the) record, then free. |
@@ -189,7 +188,7 @@ The **tail-call path** is special: scope-exit releases emitted *after* a `TailCa
 
 ### Codegen (`lin-codegen/src/codegen/rc.rs`)
 
-`Retain`/`Release` are lowered to runtime calls dispatched on the value's **physical representation** (`emit_release_repr`), not just its static type — so a sealed packed record, a packed sealed array (`0xFE`), a columnar array (`0xFC`), a `SumNode`, a nullable `SumNode` (`S | Null`, ADR-099: `lin_sumnode_release`, null-safe), a nullable-record, a plain map, and a boxed union each get the correct releaser. Non-packed reprs fall back to the type-based `emit_release` (string → `lin_string_release`, array → `lin_array_release`, sealed-scalar object → sealed releaser, other object/map → `lin_map_release`, closure → `lin_closure_release`, union/TypeVar/stream/promise/opaque → `lin_tagged_release`).
+`Retain`/`Release` are lowered to runtime calls dispatched on the value's **physical representation** (`emit_release_repr`), not just its static type — so a sealed packed record, a packed sealed array (`0xFD`, or a runtime-produced `0xFE`), a `SumNode`, a nullable `SumNode` (`S | Null`, ADR-099: `lin_sumnode_release`, null-safe), a nullable-record, a plain map, and a boxed union each get the correct releaser. Non-packed reprs fall back to the type-based `emit_release` (string → `lin_string_release`, array → `lin_array_release`, sealed-scalar object → sealed releaser, other object/map → `lin_map_release`, closure → `lin_closure_release`, union/TypeVar/stream/promise/opaque → `lin_tagged_release`).
 
 ---
 

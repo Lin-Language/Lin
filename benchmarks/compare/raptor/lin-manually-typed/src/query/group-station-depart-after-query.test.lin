@@ -8,6 +8,7 @@ import { getResults } from "../results/journey-factory"
 import { ResultsFactory } from "../results/results-factory"
 import { createMultipleCriteriaFilter } from "../results/filter/journey-filter"
 import { Trip } from "../gtfs/gtfs"
+import { Date } from "std/datetime"
 import { TransfersByOrigin } from "../gtfs/gtfs-loader"
 import { Journey } from "../results/journey"
 import { length } from "std/array"
@@ -17,7 +18,11 @@ val runPlan = (trips: Trip[], origins: String[], destinations: String[], time: U
   val jf: ResultsFactory = getResults
   val filters = [createMultipleCriteriaFilter()]
   val query = createGroupStationDepartAfterQuery(raptor, jf, 1, filters)
-  val date = { "year": 2019, "month": 4, "day": 18 }
+  val date: Date = {
+    "year": 2019,
+    "month": 4,
+    "day": 18
+  }
   val result = plan(query, origins, destinations, date, time)
   setDefaultTrip(result)
   result
@@ -30,14 +35,34 @@ val runPlanTransfer = (trips: Trip[], transfers: TransfersByOrigin, origins: Str
   val raptor = create(trips, transfers, {}, null)
   val jf: ResultsFactory = getResults
   val query = createGroupStationDepartAfterQuery(raptor, jf, 1, [createMultipleCriteriaFilter()])
-  plan(query, origins, destinations, { "year": 2019, "month": 4, "day": 18 }, time)
+  plan(
+    query,
+    origins,
+    destinations,
+    {
+      "year": 2019,
+      "month": 4,
+      "day": 18
+    },
+    time
+  )
 
 // As runPlan but with a caller-chosen maxSearchDays — exercises the multi-day `searchDay` loop.
 val runPlanDays = (trips: Trip[], origins: String[], destinations: String[], time: UInt32, maxDays: UInt8): Journey[] =>
   val raptor = create(trips, {}, {}, null)
   val jf: ResultsFactory = getResults
   val query = createGroupStationDepartAfterQuery(raptor, jf, maxDays, [createMultipleCriteriaFilter()])
-  plan(query, origins, destinations, { "year": 2019, "month": 4, "day": 18 }, time)
+  plan(
+    query,
+    origins,
+    destinations,
+    {
+      "year": 2019,
+      "month": 4,
+      "day": 18
+    },
+    time
+  )
 
 // A journey that needs TWO service days: board A->B at 20:00 arriving 23:00, then the only B->C trip
 // departs 06:00 the NEXT morning. So day 0's scan reaches B but not C; the journey only completes when
@@ -45,8 +70,14 @@ val runPlanDays = (trips: Trip[], origins: String[], destinations: String[], tim
 // off by one (`maxSearchDays == i` searched maxSearchDays+1 days vs TS's `for i in 0..maxSearchDays`),
 // inflating the cross-language RAPTOR benchmark with extra journeys from a day the reference never scans.
 val twoDayTrips: Trip[] = [
-  t([st("A", null, 72000u32), st("B", 82800u32, null)]),
-  t([st("B", null, 21600u32), st("C", 28800u32, null)])
+  t([
+    st("A", null, 72000u32),
+    st("B", 82800u32, null)
+  ]),
+  t([
+    st("B", null, 21600u32),
+    st("C", 28800u32, null)
+  ])
 ]
 
 val s = suite("GroupStationDepartAfterQuery", [
@@ -69,8 +100,20 @@ val s = suite("GroupStationDepartAfterQuery", [
       900u32
     )).toSatisfy(r =>
       journeysEq(r, [
-        j([[st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1100u32, null)]]),
-        j([[st("A", null, 1200u32), st("B", 1230u32, 1235u32), st("D", 1300u32, null)]])
+        j([
+          [
+            st("A", null, 1000u32),
+            st("B", 1030u32, 1035u32),
+            st("C", 1100u32, null)
+          ]
+        ]),
+        j([
+          [
+            st("A", null, 1200u32),
+            st("B", 1230u32, 1235u32),
+            st("D", 1300u32, null)
+          ]
+        ])
       ])
     )
   ]),
@@ -95,7 +138,13 @@ val s = suite("GroupStationDepartAfterQuery", [
     )).toSatisfy(r =>
       journeysEq(r, [
         j([[st("B", 1030u32, 1035u32), st("C", 1100u32, null)]]),
-        j([[st("A", null, 1200u32), st("_", 1230u32, 1235u32), st("D", 1300u32, null)]])
+        j([
+          [
+            st("A", null, 1200u32),
+            st("_", 1230u32, 1235u32),
+            st("D", 1300u32, null)
+          ]
+        ])
       ])
     )
   ]),
@@ -106,8 +155,14 @@ val s = suite("GroupStationDepartAfterQuery", [
   test("plans a journey across a transfer (multi-round scan, no UAF)", () => [
     expect(runPlanTransfer(
       [
-        t([st("A", null, 1000u32), st("B", 1100u32, null)]),
-        t([st("C", null, 1500u32), st("D", 1600u32, null)])
+        t([
+          st("A", null, 1000u32),
+          st("B", 1100u32, null)
+        ]),
+        t([
+          st("C", null, 1500u32),
+          st("D", 1600u32, null)
+        ])
       ],
       { "B": [tf("B", "C", 300)] },
       ["A"],

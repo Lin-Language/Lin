@@ -30978,7 +30978,7 @@ print(1.5 * 4.0)
 #[test]
 fn bundled_toolchain_examples_match_system_cc_output() {
     let Some(tc) = bundled_toolchain_dir() else { return };
-    for example in ["calc", "columnar-poc", "int-lit-types", "int-map", "overloading", "report"] {
+    for example in ["calc", "int-lit-types", "int-map", "overloading", "report"] {
         let main = workspace_root().join(format!("examples/{}/main.lin", example));
         assert_bundled_matches_system(&tc, &main, &format!("example_{}", example), true);
     }
@@ -38714,4 +38714,30 @@ range(0, 200000).for(i => t = t + f())
 print(t)
 "#);
     assert_eq!(output, vec!["200000"]);
+}
+
+#[test]
+fn test_frozen_record_array_append_then_push_and_set_is_mutable() {
+    // `append` over a frozen (0xFE-repacked) record array must yield a fresh MUTABLE 0xFD array:
+    // sealed `push` / index-set write 8-byte pointer slots, which corrupted a 0xFE stride buffer.
+    // (The array is built in a function so its elements are exclusively owned and freeze repacks it.)
+    let output = run(r#"import { print } from "std/io"
+import { frozen } from "std/async"
+import { append, push, length } from "std/array"
+type P = { "x": Int32, "name": String }
+val mk = (): P[] =>
+  var a: P[] = []
+  a.push({ "x": 1, "name": "a" })
+  a.push({ "x": 2, "name": "b" })
+  a
+val b = frozen(mk()).append({ "x": 3, "name": "c" })
+b.push({ "x": 4, "name": "d" })
+b[0] = { "x": 9, "name": "z" }
+print(b.length())
+print(b[0]["x"])
+print(b[0]["name"])
+print(b[1]["name"])
+print(b[3]["name"])
+"#);
+    assert_eq!(output, vec!["4", "9", "z", "b", "d"]);
 }

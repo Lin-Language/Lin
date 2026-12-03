@@ -442,20 +442,7 @@ pub enum Instruction {
         stack: bool,
     },
     /// result = [ elements... ]  — allocates array on heap.
-    ///
-    /// `inline` (0xFE Phase 1): when `true`, the escape analysis (`escape.rs`) proved that NONE of
-    /// the element temps escape (no aliasing after the copy), so codegen uses `lin_sealed_array_alloc`
-    /// + `lin_sealed_array_push_struct_retaining` (contiguous inline 0xFE buffer) instead of the
-    /// pointer-backed 0xFD path. Only set on sealed-record-array literals whose elements are all
-    /// proven non-escaping. `false` → 0xFD pointer-backed (current default; safe, supports aliasing).
-    ///
-    /// `columnar` (Phase 1 columnar POC): when `true` AND `inline == true`, the escape analysis
-    /// additionally proved ALL element fields are flat scalars (no String/Array/nested-record fields),
-    /// so codegen uses `lin_columnar_array_alloc` (tag `0xFC`) — one contiguous column buffer per
-    /// field. Field reads (`SealedArrayFieldGet`) are two pointer loads + GEP + load (same depth as
-    /// 0xFE, but cache-line-efficient for single-field sequential scans). Always `false` unless
-    /// `inline == true` AND `all_scalar_fields`. `false` → fall back to 0xFE/0xFD (safe default).
-    MakeArray { dst: Temp, elements: Vec<Temp>, spreads: Vec<(usize, Temp)>, elem_ty: Type, inline: bool, columnar: bool },
+    MakeArray { dst: Temp, elements: Vec<Temp>, spreads: Vec<(usize, Temp)>, elem_ty: Type },
     /// result = object[key]  — safe field access (missing key → null temp).
     /// `nonneg`: the key is provably >= 0 (e.g. a fused range-for IV starting at 0),
     /// so the flat-array read path can skip the negative-wrap select and emit the

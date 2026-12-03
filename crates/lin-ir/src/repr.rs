@@ -49,21 +49,12 @@ pub enum Layout {
     /// A sealed scalar/heap-field record laid out as a packed `[u32 rc | u32 size | desc | fields…]`
     /// struct (the `Codegen::sealed_fields` representation).
     PackedStruct { fields: IndexMap<String, Type> },
-    /// A sealed-record-element `LinArray`. Two sub-layouts:
-    ///   - `inline == true`  (0xFE): contiguous, header-less buffer — elements are VALUE copies;
-    ///     `push` does NOT preserve aliases (`push(arr,t); t.x=5` is NOT visible through `arr[i]`).
-    ///   - `inline == false` (0xFD): pointer-backed — each slot is an 8-byte struct pointer;
-    ///     `push` retains the struct, so mutations via the original reference ARE visible.
-    PackedSealedArray { elem_layout: IndexMap<String, Type>, inline: bool },
-    /// A columnar record array (tag `0xFC`). Each field has its own contiguous column buffer;
-    /// `arr[i].field` is a two-pointer-load + GEP + load (col_ptrs[col_idx][i]). Only set when
-    /// `MakeArray.columnar == true` AND `MakeArray.inline == true` AND all fields are flat scalars.
-    /// The physical header reuses `LinArray` with `elem_tag = 0xFC`:
-    ///   `data @ 24` → col_ptrs (*mut *mut u8)
-    ///   `elem_stride @ 32` → n_fields
-    ///   `elem_desc @ 40`   → col_meta (*const ColMeta)
-    ///   `elem_named_desc @ 48` → NamedDesc (same as 0xFE)
-    ColumnarArray { elem_layout: IndexMap<String, Type> },
+    /// A sealed-record-element `LinArray` (0xFD): pointer-backed — each slot is an 8-byte struct
+    /// pointer; `push` retains the struct, so mutations via the original reference ARE visible.
+    /// (The runtime can produce a contiguous 0xFE buffer in `frozen()`, thread transfer and
+    /// detached projection copies; compiled code never knows statically that an array is 0xFE
+    /// and every read dispatches on the runtime `elem_tag`.)
+    PackedSealedArray { elem_layout: IndexMap<String, Type> },
     /// An unboxed tagged sum-type value (`lin_runtime::sumnode` — unboxed-sumtype Stage 1): a pointer
     /// to a heap `SumNode` `[u32 rc | u32 size | u64 desc | u32 tag | u32 pad | max-variant payload]`.
     /// The layout key is the WHOLE sum type's field shape: the discriminant key plus the ordered
@@ -163,9 +154,8 @@ impl Repr {
         }
     }
 
-    /// `Some(elem_layout)` iff this repr is a packed sealed array (either 0xFE inline or 0xFD
-    /// pointer-backed) — codegen's gate for the sealed-array read/write/push path. Use
-    /// `is_inline_sealed_array()` to distinguish 0xFE from 0xFD when the push function matters.
+    /// `Some(elem_layout)` iff this repr is a packed sealed array (0xFD pointer-backed) —
+    /// codegen's gate for the sealed-array read/write/push path.
     pub fn packed_sealed_array_layout(&self) -> Option<&IndexMap<String, Type>> {
         match self {
             Repr::Packed(Layout::PackedSealedArray { elem_layout, .. }) => Some(elem_layout),
@@ -173,33 +163,13 @@ impl Repr {
         }
     }
 
-    /// True iff this repr is a packed sealed array in the INLINE 0xFE representation — contiguous
-    /// value-copy buffer. Codegen uses `lin_sealed_array_alloc` + `push_struct_retaining` for these.
-    pub fn is_inline_sealed_array(&self) -> bool {
-        matches!(self, Repr::Packed(Layout::PackedSealedArray { inline: true, .. }))
-    }
-
     /// True iff this repr is a packed value of EITHER kind (struct or sealed array).
     pub fn is_packed(&self) -> bool {
         matches!(self, Repr::Packed(_))
     }
 
-    /// `Some(elem_layout)` iff this repr is a columnar record array (`Layout::ColumnarArray`) —
-    /// codegen's gate for the `lin_columnar_array_alloc` + two-pointer-load field-read path.
-    pub fn columnar_array_layout(&self) -> Option<&IndexMap<String, Type>> {
-        match self {
-            Repr::Packed(Layout::ColumnarArray { elem_layout }) => Some(elem_layout),
-            _ => None,
-        }
-    }
-
-    /// True iff this repr is a columnar array (`Layout::ColumnarArray`).
-    pub fn is_columnar_array(&self) -> bool {
-        matches!(self, Repr::Packed(Layout::ColumnarArray { .. }))
-    }
-
     /// True iff this repr is ANY packed layout — a raw heap pointer whose offset-0 u32 is its OWN
-    /// refcount (PackedStruct / PackedSealedArray / ColumnarArray / SumNode / NullableRecord), as
+    /// refcount (PackedStruct / PackedSealedArray / SumNode / NullableRecord), as
     /// opposed to a `TaggedVal*` box. The retain/clone of such a value is `lin_rc_retain` (bump
     /// offset 0), NEVER `lin_tagged_retain` (which would read offset 0 as a TAG byte and offset 8 as
     /// an inner payload pointer — type-confusion + UAF). Used by codegen's Retain dispatch so a
@@ -281,19 +251,7 @@ fn join(a: &Repr, b: &Repr) -> Repr {
             if l1 == l2 {
                 Packed(l1.clone())
             } else {
-                // ColumnarArray vs PackedSealedArray with same elem_layout: both are sealed arrays
-                // with the same fields; the columnar variant wins (it is the more specialised repr).
-                // This can fire on TailCall back-edges where the param is ColumnarArray but the arg
-                // at a non-literal-construction call site seeded as PackedSealedArray.
-                match (l1, l2) {
-                    (Layout::ColumnarArray { elem_layout: e1 }, Layout::PackedSealedArray { elem_layout: e2, .. }) if e1 == e2 => {
-                        Packed(Layout::ColumnarArray { elem_layout: e1.clone() })
-                    }
-                    (Layout::PackedSealedArray { elem_layout: e1, .. }, Layout::ColumnarArray { elem_layout: e2 }) if e1 == e2 => {
-                        Packed(Layout::ColumnarArray { elem_layout: e2.clone() })
-                    }
-                    _ => Repr::boxed_opaque()
-                }
+                Repr::boxed_opaque()
             }
         }
         (FlatScalar(s1), FlatScalar(s2)) => {
@@ -449,11 +407,8 @@ fn type_seed(ty: &Type) -> Repr {
         return Repr::Packed(Layout::NullableRecord { fields: IndexMap::new() });
     }
     if let Some(elem_fields) = sealed_array_elem(ty) {
-        // Type-seed: inline flag unknown statically; default to false (0xFD pointer-backed).
-        // The MakeArray DECIDE site overrides this with the correct inline flag from the instruction.
         return Repr::Packed(Layout::PackedSealedArray {
             elem_layout: elem_fields.clone(),
-            inline: false,
         });
     }
     if let Some(fields) = sealed_fields(ty) {
@@ -497,9 +452,6 @@ fn make_object_repr(ty: &Type, fields: &[(String, Temp)], spreads: &[Temp]) -> R
 /// `sealed_array_elem(Array(elem)).is_some()`, otherwise a heap `LinArray` pointer (a flat-scalar
 /// buffer when the element is a flat scalar, a boxed `Object[]` otherwise).
 ///
-/// `inline` mirrors `MakeArray.inline`: `true` = 0xFE contiguous value-copy buffer,
-/// `false` = 0xFD pointer-backed (default; escape.rs promotes to `true` when safe).
-///
 /// NOTE: a flat-scalar ARRAY is NOT `Repr::FlatScalar` — that variant is the single-unboxed-scalar
 /// PRIMITIVE (a loop counter, a field value), not a contiguous buffer. The flat-array path is the
 /// pre-existing `lin_flat_array_*` representation, orthogonal to the sealed packed-vs-boxed decision
@@ -507,22 +459,12 @@ fn make_object_repr(ty: &Type, fields: &[(String, Temp)], spreads: &[Temp]) -> R
 /// (nothing asserts a more specific repr on an array temp — assume sites dispatch on the array TYPE,
 /// not its repr). Conflating it with `FlatScalar` was an analysis bug the Stage-2 oracle surfaced on
 /// `Float64[]` literals in stdlib (`nextPair`/`applyKey`).
-fn make_array_repr(elem_ty: &Type, inline: bool, columnar: bool) -> Repr {
+fn make_array_repr(elem_ty: &Type) -> Repr {
     // Reconstruct the Array(elem) view the codegen predicate gates on.
     let arr_ty = Type::Array(Box::new(elem_ty.clone()));
     if let Some(elem_fields) = sealed_array_elem(&arr_ty) {
-        // Columnar gate: inline=true AND all fields are flat scalars (no heap fields).
-        // `columnar=true` is only set by escape.rs when ALL conditions hold; the guard here
-        // is defence-in-depth (fail safe to PackedSealedArray if somehow columnar=true but
-        // fields have heap fields).
-        if columnar && inline && elem_fields.values().all(|f| f.is_flat_scalar() || matches!(f, Type::Bool)) {
-            return Repr::Packed(Layout::ColumnarArray {
-                elem_layout: elem_fields.clone(),
-            });
-        }
         return Repr::Packed(Layout::PackedSealedArray {
             elem_layout: elem_fields.clone(),
-            inline,
         });
     }
     Repr::boxed_opaque()
@@ -691,8 +633,8 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
         Instruction::MakeObject { dst, ty, fields, spreads, .. } => {
             set(seeds, *dst, make_object_repr(ty, fields, spreads));
         }
-        Instruction::MakeArray { dst, elem_ty, inline, columnar, .. } => {
-            set(seeds, *dst, make_array_repr(elem_ty, *inline, *columnar));
+        Instruction::MakeArray { dst, elem_ty, .. } => {
+            set(seeds, *dst, make_array_repr(elem_ty));
         }
         // A whole sealed-record element read by Index yields a PACKED struct REGARDLESS of whether
         // the array is packed: a packed sealed array goes through `sealed_array_materialize_elem`
@@ -743,7 +685,6 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // the downstream SealedArrayFieldGet oracle check → debug panic, release UAF.
                 set(seeds, *dst, Repr::Packed(Layout::PackedSealedArray {
                     elem_layout: elem_fields.clone(),
-                    inline: false, // arrays read from containers are always pointer-backed (0xFD)
                 }));
             } else if let Some(s) = ScalarTy::from_type(result_ty) {
                 // Flat element read (only when the array is genuinely flat — but the result type
@@ -792,7 +733,6 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // RAPTOR Trip{stopTimes:StopTime[]} shape). Mirrors `type_seed`'s array arm.
                 set(seeds, *dst, Repr::Packed(Layout::PackedSealedArray {
                     elem_layout: elem_fields.clone(),
-                    inline: false, // nested arrays read from struct fields are always pointer-backed (0xFD)
                 }));
             } else if let Some(f) = sealed_fields(result_ty) {
                 set(seeds, *dst, Repr::Packed(Layout::PackedStruct { fields: f.clone() }));
@@ -889,11 +829,6 @@ fn is_packed_sealed_array(repr: &Repr, elem_fields: &IndexMap<String, Type>) -> 
     matches!(repr, Repr::Packed(Layout::PackedSealedArray { elem_layout, .. }) if elem_layout == elem_fields)
 }
 
-/// Is `repr` a Packed columnar array whose element layout is `elem_fields`?
-fn is_packed_columnar_array(repr: &Repr, elem_fields: &IndexMap<String, Type>) -> bool {
-    matches!(repr, Repr::Packed(Layout::ColumnarArray { elem_layout }) if elem_layout == elem_fields)
-}
-
 /// Is `repr` a SumNode for sum type `sum_ty`?
 fn is_sumnode(repr: &Repr, sum_ty: &Type) -> bool {
     matches!(repr, Repr::Packed(Layout::SumNode { sum_ty: s }) if s == sum_ty)
@@ -953,14 +888,13 @@ pub fn oracle_check(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                 // the flat-vs-boxed-Object[] distinction is the orthogonal pre-existing flat-array
                 // path (assume sites dispatch on the array TYPE), so the oracle only asserts the
                 // sealed-array case is Packed and the non-sealed case is NOT Packed.
-                Instruction::MakeArray { dst, elem_ty, inline, columnar, .. } => {
-                    let expected = make_array_repr(elem_ty, *inline, *columnar);
+                Instruction::MakeArray { dst, elem_ty, .. } => {
+                    let expected = make_array_repr(elem_ty);
                     let r = &repr[dst.0 as usize];
                     match &expected {
-                        Repr::Packed(Layout::PackedSealedArray { elem_layout, .. })
-                        | Repr::Packed(Layout::ColumnarArray { elem_layout, .. }) => {
-                            if !is_packed_sealed_array(r, elem_layout) && !is_packed_columnar_array(r, elem_layout) {
-                                report(&mut bad, "MakeArray(packed)", *dst, "Packed(sealed array or columnar)", r);
+                        Repr::Packed(Layout::PackedSealedArray { elem_layout, .. }) => {
+                            if !is_packed_sealed_array(r, elem_layout) {
+                                report(&mut bad, "MakeArray(packed)", *dst, "Packed(sealed array)", r);
                             }
                         }
                         _ => {
@@ -1029,18 +963,17 @@ pub fn oracle_check(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                         }
                     }
                 }
-                // ASSUME: SealedArrayFieldGet — array is read as a packed sealed array (0xFE/0xFD)
-                // OR a columnar array (0xFC). Accept both.
+                // ASSUME: SealedArrayFieldGet — array is read as a packed sealed array.
                 Instruction::SealedArrayFieldGet { array, arr_ty, .. } => {
                     let r = &repr[array.0 as usize];
                     match sealed_array_elem(arr_ty) {
                         Some(ef) => {
-                            if !is_packed_sealed_array(r, ef) && !is_packed_columnar_array(r, ef) {
-                                report(&mut bad, "SealedArrayFieldGet(array packed)", *array, "Packed(sealed array or columnar)", r);
+                            if !is_packed_sealed_array(r, ef) {
+                                report(&mut bad, "SealedArrayFieldGet(array packed)", *array, "Packed(sealed array)", r);
                             }
                         }
                         None => {
-                            if r.packed_sealed_array_layout().is_some() || r.is_columnar_array() {
+                            if r.packed_sealed_array_layout().is_some() {
                                 report(&mut bad, "SealedArrayFieldGet(array NOT predicate-packed)", *array, "non-Packed-array", r);
                             }
                         }
@@ -1234,10 +1167,7 @@ pub fn verify(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                 }
                 Instruction::SealedArrayFieldGet { array, arr_ty, .. } => {
                     if let Some(ef) = sealed_array_elem(arr_ty) {
-                        // Accept both PackedSealedArray (0xFE/0xFD) and ColumnarArray (0xFC).
-                        if !is_packed_sealed_array(&repr[array.0 as usize], ef)
-                            && !is_packed_columnar_array(&repr[array.0 as usize], ef)
-                        {
+                        if !is_packed_sealed_array(&repr[array.0 as usize], ef) {
                             bad.push(format!(
                                 "{fname}: SealedArrayFieldGet(array packed) on t{} — old predicate says Packed(sealed array), repr says {:?}",
                                 array.0, repr[array.0 as usize]
@@ -1924,7 +1854,7 @@ mod tests {
         let instrs = vec![
             Instruction::Const { dst: Temp(0), val: Const::Float(1.0, Type::Float64) },
             Instruction::Const { dst: Temp(1), val: Const::Float(2.0, Type::Float64) },
-            Instruction::MakeArray { dst: Temp(2), elements: vec![Temp(0), Temp(1)], spreads: vec![], elem_ty: Type::Float64, inline: false, columnar: false },
+            Instruction::MakeArray { dst: Temp(2), elements: vec![Temp(0), Temp(1)], spreads: vec![], elem_ty: Type::Float64 },
         ];
         let f = func_of(instrs, Some(Temp(2)), 3, vec![]);
         let repr = analyze(&f);

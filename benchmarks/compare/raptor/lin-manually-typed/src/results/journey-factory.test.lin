@@ -13,20 +13,37 @@ val destB: StopIndex = 1u32
 val service1: Service = {
   "startDate": 20180101,
   "endDate": 20991231,
-  "days": { 0: true, 1: true, 2: true, 3: true, 4: true, 5: true, 6: true },
+  "days": {
+    0: true,
+    1: true,
+    2: true,
+    3: true,
+    4: true,
+    5: true,
+    6: true
+  },
   "dates": {}
 }
 
 // A flat timetable with one route A->B (2 stops) and one trip: A dep 900 (arr 850), B arr 1000.
 // The journey factory reconstructs legs from these flat arrays by the connection's integers.
-val route0: Route = { "stopTimesBase": 0u32, "routeStopsBase": 0u32, "tripsBase": 0u32, "numStops": 2u32, "numTrips": 1u32 }
+val route0: Route = {
+  "stopTimesBase": 0u32,
+  "routeStopsBase": 0u32,
+  "tripsBase": 0u32,
+  "numStops": 2u32,
+  "numTrips": 1u32
+}
 val tt: Timetable = {
   "routes": {
     "routes": [route0],
     "routeStops": [0u32, 1u32]
   },
   "trips": {
-    "stopTimes": [{ "arrival": 850, "departure": 900 }, { "arrival": 1000, "departure": 1010 }],
+    "stopTimes": [
+      { "arrival": 850, "departure": 900 },
+      { "arrival": 1000, "departure": 1010 }
+    ],
     "tripServiceId": [0u32],
     "services": [service1],
     "tripIds": ["t1"]

@@ -15,11 +15,7 @@ export type RouteScanPosition = Int32[]
 // The global timetable is passed to getTrip on each call rather than stored here,
 // keeping the scanner light and avoiding capturing large frozen graphs.
 //
-export type RouteScanner = {
-  "date": DateNumber,
-  "dow": DayOfWeek,
-  "routeScanPosition": RouteScanPosition
-}
+export type RouteScanner = { "date": DateNumber, "dow": DayOfWeek, "routeScanPosition": RouteScanPosition }
 
 //
 // A RouteScannerFactory is just `(date, dow) => RouteScanner`.
@@ -40,10 +36,7 @@ export val makeRouteScannerFactory = (numRoutes: Int32): RouteScannerFactory =>
 
 // Kept for tests that directly call createRouteScanner — they pass their own empty timetable so
 // numRoutes is effectively 0; sentinel read falls back to route["numTrips"]-1 which is still correct.
-export val createRouteScanner = (
-  date: DateNumber,
-  dow: DayOfWeek
-): RouteScanner =>
+export val createRouteScanner = (date: DateNumber, dow: DayOfWeek): RouteScanner =>
   {
     "date": date,
     "dow": dow,
@@ -58,13 +51,7 @@ export val createRouteScanner = (
 //   departure of trip t at stop s on route r = stopTimes[routes[r].stopTimesBase + t*numStops + s].departure
 // The trip record itself is at trips[routes[r].tripsBase + t].
 //
-export val getTrip = (
-  scanner: RouteScanner,
-  timetable: Timetable,
-  routeId: RouteIntId,
-  stopIndex: RoutePosition,
-  time: Time
-): Int32 =>
+export val getTrip = (scanner: RouteScanner, timetable: Timetable, routeId: RouteIntId, stopIndex: RoutePosition, time: Time): Int32 =>
   val routeIdInt = routeId.toInt32()
   val stopTimesBase = timetable["routes"]["routes"][routeId]["stopTimesBase"]
   val numStops = timetable["routes"]["routes"][routeId]["numStops"]

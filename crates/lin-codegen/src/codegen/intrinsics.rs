@@ -241,20 +241,14 @@ impl<'ctx> Codegen<'ctx> {
                     // boxed element shell is a fresh cached/heap box freed after the move). This is
                     // the `[]`+push flat-representation consistency fix (ADR-044).
                     //
-                    // A SEALED-RECORD ARRAY (Stage 3): contiguous, header-less, unboxed element
-                    // payloads (`lin_sealed_array_alloc`, elem_tag 0xFE, packed-scalar stride). The
-                    // element value arrives as a STANDALONE sealed-struct pointer (the monomorphized
-                    // `push$<T>` body constructs it). Copy its payload into a fresh element slot via
-                    // `lin_sealed_array_push_struct_retaining` (verbatim byte copy for a scalar-only
-                    // record — NULL descriptor; per-field retain otherwise). The source struct stays
-                    // owned — `lower.rs` `push_into_sealed_array` skips the ownership transfer — and
-                    // is released at scope exit, balancing the retain. WITHOUT this, a sealed-array
+                    // A SEALED-RECORD ARRAY: pointer-backed (0xFD). The element value arrives as a
+                    // STANDALONE sealed-struct pointer (the monomorphized `push$<T>` body constructs
+                    // it) and `lin_sealed_ptr_array_push` retains it. The source struct stays owned
+                    // (`lower.rs` `push_into_sealed_array` skips the ownership transfer) and is
+                    // released at scope exit, balancing the retain. WITHOUT this, a sealed-array
                     // `push` fell through to `tagged_array_push_value`, which materialized a BOXED
-                    // LinMap and tagged-pushed it (TAG_MAP) into the packed-scalar buffer → a
-                    // pointer-sized tagged element written into a scalar-stride slot → heap-buffer
-                    // overflow (`realloc(): invalid next size`; ASan: heap-buffer-overflow in
-                    // lin_array_push). Stage-3 tests dodged this by using array LITERALS only. Scalar
-                    // sealed arrays ONLY (`sealed_array_elem` gates on all-scalar fields); heap-field
+                    // LinMap and tagged-pushed it into the sealed buffer -> heap-buffer overflow.
+                    // Sealed arrays ONLY (`sealed_array_elem` gates on packable fields); other
                     // record arrays fail safe to the boxed `Object[]` path.
                     // STAGE 3: the packed-sealed-array decision is read from the array operand's
                     // repr (`func.repr`, threaded in as `arg_reprs[0]`) — the pass already applied
@@ -274,23 +268,11 @@ impl<'ctx> Codegen<'ctx> {
                         let elem_is_packed = arg_reprs.get(1)
                             .map_or(false, |r| r.packed_struct_fields().is_some());
                         if arr_repr.packed_sealed_array_layout().is_some() && elem_is_packed {
-                            if arr_repr.is_inline_sealed_array() {
-                                // 0xFE inline array: copy element payload + retain heap fields.
-                                // Source struct is NOT retained by this call (stays owned by the
-                                // caller's scope-exit release). RC is balanced: push retains heap
-                                // fields (+1); scope-exit release frees the source struct header
-                                // and releases heap fields (-1) → net heap fields at rc=1 (array owns).
-                                let push_fn = self.get_or_declare_fn(
-                                    "lin_sealed_array_push_struct_retaining",
-                                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                self.builder.call(push_fn, &[arr.into(), elem.into()], "");
-                            } else {
-                                // 0xFD pointer-backed array: retain the struct pointer (+1).
-                                let push_fn = self.get_or_declare_fn(
-                                    "lin_sealed_ptr_array_push",
-                                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                self.builder.call(push_fn, &[arr.into(), elem.into()], "");
-                            }
+                            // 0xFD pointer-backed array: retain the struct pointer (+1).
+                            let push_fn = self.get_or_declare_fn(
+                                "lin_sealed_ptr_array_push",
+                                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                            self.builder.call(push_fn, &[arr.into(), elem.into()], "");
                             return ptr_ty.const_null().into();
                         }
                     }
