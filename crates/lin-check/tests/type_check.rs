@@ -930,3 +930,29 @@ fn test_tuple_arity_arms() {
     let bad = "val f = (x: [Int32] | [Int32, Int32]): Int32 =>\n  match x\n    is [a] => a\n";
     assert!(parse_and_check(bad).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// `has T` never narrows the scrutinee to the exact (packed) record `T`
+// (docs/design/SIMPLIFICATION.md, decision 9). `has` validates presence only, so the field types
+// are unchecked and the value must not be usable as a typed `T` afterwards.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_has_named_type_does_not_narrow_anyval_in_if() {
+    let result = parse_and_check(
+        "type P = { \"name\": String, \"age\": Int32 }\n\
+         val takesP = (p: P): Int32 => p[\"age\"]\n\
+         val f = (x: AnyVal): Int32 =>\n  if x has P then takesP(x) else 0\n",
+    );
+    assert!(result.is_err(), "`x has P` must not narrow `x` to the exact record P");
+}
+
+#[test]
+fn test_has_named_type_does_not_narrow_anyval_in_match() {
+    let result = parse_and_check(
+        "type P = { \"name\": String, \"age\": Int32 }\n\
+         val takesP = (p: P): Int32 => p[\"age\"]\n\
+         val f = (x: AnyVal): Int32 =>\n  match x\n    has P => takesP(x)\n    else => 0\n",
+    );
+    assert!(result.is_err(), "a `has P` match arm must not narrow `x` to the exact record P");
+}
