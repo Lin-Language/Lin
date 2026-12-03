@@ -4822,7 +4822,11 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         } else if is_rc_type(result_type) && !is_sealed_scalar_array(result_type) {
             builder.emit(Instruction::Retain { val: out, ty: result_type.clone() });
             builder.register_owned(out, result_type.clone());
-            builder.emit(Instruction::Release { val: acc, ty: json });
+            // #251: `out` is an unboxed ALIAS of `acc`'s payload. Release the phi-owned box at
+            // SCOPE EXIT (after every use of the alias), not here: an immediate Release let RC
+            // elision pair `out`'s Retain with its last-use Release and drop both, leaving the
+            // alias dangling once this Release freed the array.
+            builder.register_owned(acc, json);
         }
         out
     }

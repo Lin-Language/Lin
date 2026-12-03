@@ -866,6 +866,7 @@ impl<'ctx> Codegen<'ctx> {
             // boxed-fallback result is `Array(Array(TypeVar))`-shaped, whose inner differs from `Pt[]`.
             if Self::ty_contains_sealed(inner_to)
                 && inner_from.as_ref() != inner_to.as_ref()
+                && !Type::nested_sum_array_passthrough(inner_from, inner_to)
                 && val.is_pointer_value()
             {
                 return self.array_coerce_elementwise(val, from_ty, inner_to);

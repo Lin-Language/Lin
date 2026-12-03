@@ -69,6 +69,12 @@ impl Desc {
         u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
     }
     #[inline]
+    unsafe fn i128_at(&self, off: usize) -> i128 {
+        let mut b = [0u8; 16];
+        std::ptr::copy_nonoverlapping(self.base.add(off), b.as_mut_ptr(), 16);
+        i128::from_le_bytes(b)
+    }
+    #[inline]
     unsafe fn str_at(&self, off: usize, len: usize) -> &str {
         let slice = std::slice::from_raw_parts(self.base.add(off), len);
         std::str::from_utf8_unchecked(slice)
@@ -315,6 +321,9 @@ unsafe fn validate(
             return Err(format!("expected an object at {}", path))
         }
         KIND_CONV => validate(value, desc, desc.u32_at(node + 1) as usize, path, cx),
+        // An integer-keyed `{ Int32: T }` map (#247): `fromJson` rebuilds it via `decode_int_map`;
+        // the pure validate walk (`is`) checks the same shape, keys and values without building.
+        KIND_MAP if desc.u8_at(node + 6) != 0 => validate_int_map(value, desc, node, path, cx),
         KIND_MAP => {
             // `{ String: T }` (#148): object-shaped with string keys; in `is` mode also NOT the
             // decode `Error` object (the discriminant `is Error` uses — a legitimate JSON object of
@@ -540,6 +549,7 @@ unsafe fn decode(
             validate(value, desc, n, path, cx)?;
             Ok(convert_scalar(value, desc, n))
         }
+        KIND_MAP if desc.u8_at(n + 6) != 0 => decode_int_map(value, desc, n, path),
         KIND_MAP => decode_map(value, desc, n, path),
         KIND_ARRAY | KIND_FIXED => decode_array(value, desc, n, path, in_map),
         KIND_OBJECT => decode_object(value, desc, n, path, in_map),
@@ -653,6 +663,223 @@ unsafe fn decode_map(
         }
     }
     finish_map(src, owned, out, Ok(()))
+}
+
+/// Validate-only twin of `decode_int_map` (the `is` check, #247): object-shaped, every key a
+/// canonical integer allowed by the key type, every value conforming to the value type.
+unsafe fn validate_int_map(
+    value: *const u8,
+    desc: &Desc,
+    n: usize,
+    path: &mut String,
+    cx: Cx,
+) -> Result<(), String> {
+    let (tag, payload) = tag_payload(value);
+    let val_off = desc.u32_at(n + 1) as usize;
+    let lo = desc.i128_at(n + 11);
+    let hi = desc.i128_at(n + 27);
+    let vcx = Cx { in_map: true, ..cx };
+    if tag == TAG_MAP {
+        let m = payload as *const LinMap;
+        if !m.is_null() && (*m).len != 0 && (*m).key_kind != KEY_KIND_STRING {
+            let src_unsigned = (*m).key_unsigned != 0;
+            for i in 0..(*m).len as usize {
+                let bits = *(*m).order.add(i);
+                let p = crate::map::lin_map_get_int(m, bits as i64);
+                if p.is_null() {
+                    continue;
+                }
+                let k: i128 = if src_unsigned { bits as i128 } else { (bits as i64) as i128 };
+                let base_len = path.len();
+                let _ = write!(path, ".{}", k);
+                if !int_key_allowed(desc, n, k, lo, hi) {
+                    return Err(format!("key out of range at {}", path));
+                }
+                validate(p as *const u8, desc, val_off, path, vcx)?;
+                path.truncate(base_len);
+            }
+            return Ok(());
+        }
+    }
+    if !string_map_shape(value, cx.is_mode) {
+        return Err(format!("expected a string-keyed object at {}", path));
+    }
+    let (src, owned) = if tag == TAG_MAP {
+        (payload as *const LinMap, false)
+    } else {
+        (crate::map::dynamic_to_map(value as *const TaggedVal) as *const LinMap, true)
+    };
+    let mut result: Result<(), String> = Ok(());
+    let len = if src.is_null() { 0 } else { (*src).len as usize };
+    for i in 0..len {
+        let key = *(*src).order.add(i) as *mut crate::string::LinString;
+        let p = crate::map::lin_map_get(src, key);
+        if p.is_null() {
+            continue;
+        }
+        let ks = (*key).as_str();
+        let base_len = path.len();
+        path.push('.');
+        path.push_str(ks);
+        let ok = ks.parse::<i128>().ok().filter(|k| k.to_string() == ks);
+        match ok {
+            None => { result = Err(format!("expected an integer key at {}", path)); break; }
+            Some(k) if !int_key_allowed(desc, n, k, lo, hi) => {
+                result = Err(format!("key out of range at {}", path));
+                break;
+            }
+            Some(_) => {}
+        }
+        if let Err(e) = validate(p as *const u8, desc, val_off, path, vcx) {
+            result = Err(e);
+            break;
+        }
+        path.truncate(base_len);
+    }
+    if owned && !src.is_null() {
+        crate::map::lin_map_release(src as *mut LinMap);
+    }
+    result
+}
+
+/// Is integer key `k` allowed by the int-keyed map node at `n`? Within `[lo, hi]`, and (for a
+/// union of int literals) a member of the explicit literal set after the range header.
+unsafe fn int_key_allowed(desc: &Desc, n: usize, k: i128, lo: i128, hi: i128) -> bool {
+    if k < lo || k > hi {
+        return false;
+    }
+    let nset = desc.u32_at(n + 43) as usize;
+    nset == 0 || (0..nset).any(|i| desc.i128_at(n + 47 + i * 16) == k)
+}
+
+/// Decode `value` into an integer-keyed `{ K: T }` map (#247). JSON object keys are strings, so
+/// each key is parsed as a canonical decimal integer within `K`'s range (error otherwise) and the
+/// result is a freshly built int-keyed `LinMap` (same key kind the map-literal path allocates)
+/// whose values are validated/converted against `T`. An already int-keyed source map has only its
+/// values validated/converted.
+unsafe fn decode_int_map(
+    value: *const u8,
+    desc: &Desc,
+    n: usize,
+    path: &mut String,
+) -> Result<Option<*mut u8>, String> {
+    let (tag, payload) = tag_payload(value);
+    let val_off = desc.u32_at(n + 1) as usize;
+    let kind_flags = desc.u32_at(n + 7);
+    let lo = desc.i128_at(n + 11);
+    let hi = desc.i128_at(n + 27);
+    let unsigned = kind_flags & crate::map::KEY_FLAG_UNSIGNED != 0;
+
+    // Already an int-keyed map: re-check each key against the target key type (range / literal set,
+    // reading the source's own signedness) in INSERTION order, and validate/convert the values.
+    if tag == TAG_MAP {
+        let m = payload as *const LinMap;
+        if !m.is_null() && (*m).len != 0 && (*m).key_kind != KEY_KIND_STRING {
+            let src_unsigned = (*m).key_unsigned != 0;
+            let out = crate::map::lin_map_alloc((*m).len, kind_flags);
+            let mut result: Result<(), String> = Ok(());
+            for i in 0..(*m).len as usize {
+                let bits = *(*m).order.add(i);
+                let p = crate::map::lin_map_get_int(m, bits as i64);
+                if p.is_null() {
+                    continue;
+                }
+                let v: TaggedVal = *p;
+                let k: i128 = if src_unsigned { bits as i128 } else { (bits as i64) as i128 };
+                let base_len = path.len();
+                let _ = write!(path, ".{}", k);
+                if !int_key_allowed(desc, n, k, lo, hi) {
+                    result = Err(format!("key out of range at {}", path));
+                    break;
+                }
+                let key_i = if unsigned { (k as u64) as i64 } else { k as i64 };
+                match decode(&v as *const TaggedVal as *const u8, desc, val_off, path, true) {
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                    Ok(None) => {
+                        path.truncate(base_len);
+                        crate::map::lin_map_set_int(out, key_i, &v);
+                    }
+                    Ok(Some(b)) => {
+                        path.truncate(base_len);
+                        crate::map::lin_map_set_int(out, key_i, b as *const TaggedVal);
+                        crate::tagged::lin_tagged_release(b);
+                    }
+                }
+            }
+            return match result {
+                Ok(()) => Ok(Some(alloc_tagged(TAG_MAP, out as u64))),
+                Err(e) => {
+                    crate::map::lin_map_release(out);
+                    Err(e)
+                }
+            };
+        }
+    }
+
+    if !string_map_shape(value, false) {
+        return Err(format!("expected a string-keyed object at {}", path));
+    }
+    let (src, owned) = if tag == TAG_MAP {
+        (payload as *const LinMap, false)
+    } else {
+        (crate::map::dynamic_to_map(value as *const TaggedVal) as *const LinMap, true)
+    };
+    let len = if src.is_null() { 0 } else { (*src).len as usize };
+    let out = crate::map::lin_map_alloc(len as u32, kind_flags);
+    let mut result: Result<(), String> = Ok(());
+    for i in 0..len {
+        let key = *(*src).order.add(i) as *mut crate::string::LinString;
+        let p = crate::map::lin_map_get(src, key);
+        if p.is_null() {
+            continue;
+        }
+        let v: TaggedVal = *p;
+        let ks = (*key).as_str();
+        let base_len = path.len();
+        path.push('.');
+        path.push_str(ks);
+        let parsed = ks.parse::<i128>().ok().filter(|k| k.to_string() == ks);
+        let k = match parsed {
+            Some(k) => k,
+            None => {
+                result = Err(format!("expected an integer key at {}", path));
+                break;
+            }
+        };
+        if !int_key_allowed(desc, n, k, lo, hi) {
+            result = Err(format!("key out of range at {}", path));
+            break;
+        }
+        let key_i = if unsigned { (k as u64) as i64 } else { k as i64 };
+        match decode(&v as *const TaggedVal as *const u8, desc, val_off, path, true) {
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+            Ok(None) => {
+                path.truncate(base_len);
+                crate::map::lin_map_set_int(out, key_i, &v);
+            }
+            Ok(Some(b)) => {
+                path.truncate(base_len);
+                crate::map::lin_map_set_int(out, key_i, b as *const TaggedVal);
+                crate::tagged::lin_tagged_release(b);
+            }
+        }
+    }
+    if owned && !src.is_null() {
+        crate::map::lin_map_release(src as *mut LinMap);
+    }
+    match result {
+        Ok(()) => Ok(Some(alloc_tagged(TAG_MAP, out as u64))),
+        Err(e) => {
+            crate::map::lin_map_release(out);
+            Err(e)
+        }
+    }
 }
 
 /// Settle a map decode: release/transfer the materialised source and the partial output.
