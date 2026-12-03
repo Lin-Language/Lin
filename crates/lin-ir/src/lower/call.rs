@@ -23,6 +23,18 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
             return lower_callback_arg(cb_ret, name.as_deref(), params, body, ret_type, captures, builder, ctx);
         }
     }
+    // Sum-variant literal → unboxed-sum param (#206): build the packed `SumNode` DIRECTLY, moving
+    // a recursive child (`"rest": acc`) into the node. Without this the literal is built as a
+    // sealed variant record and then re-materialised into a boxed map (a full copy of the child
+    // subtree) and projected to a `SumNode` at the call boundary: O(n) per call, so building a
+    // list/tree through a self tail call is O(n^2).
+    if let Some(pt) = param_ty {
+        if crate::repr::sum_type_eligible(pt) {
+            if let Some(t) = try_lower_sum_literal(a, pt, builder, ctx) {
+                return t;
+            }
+        }
+    }
     // Sealed record literal → sealed record param: construct the packed struct DIRECTLY (each
     // field stored by offset) without the build-boxed-LinObject-then-project round-trip that the
     // generic `lower_expr` + `lower_coerce_arg` path pays (lin_object_alloc + N sets + N

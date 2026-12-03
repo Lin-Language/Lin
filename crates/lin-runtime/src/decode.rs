@@ -376,6 +376,17 @@ unsafe fn validate_map_values(
     if map.is_null() {
         return Ok(());
     }
+    // Fast pass: walk the slot table directly (no per-entry hash lookup, no path building — the
+    // path is only ever read on error). Slot order is not insertion order, so a failure falls
+    // through to the ordered walk below, which reports the first bad entry exactly as before.
+    let mut scratch = String::new();
+    if crate::map::map_try_for_each_value(map, |v| {
+        validate(v as *const TaggedVal as *const u8, desc, val_off, &mut scratch, cx)
+    })
+    .is_ok()
+    {
+        return Ok(());
+    }
     let len = (*map).len as usize;
     for i in 0..len {
         let key = *(*map).order.add(i) as *const crate::string::LinString;
@@ -581,6 +592,27 @@ unsafe fn decode_map(
     if !needs {
         let r = validate_map_values(src, desc, val_off, path, vcx);
         return finish_map(src, owned, std::ptr::null_mut(), r);
+    }
+    // Fast pass (#188): most maps need no rebuilt value (an `Int64` target over `Int64` values, ...).
+    // Walk the slot table directly with no per-entry hash lookup and no path building (the path is
+    // only read on error). If every value decodes to "keep the original" the map is returned
+    // unchanged; on any error or any value that DOES need conversion, fall through to the ordered
+    // walk below, which reports the first bad entry in insertion order and builds the converted map.
+    let mut scratch = String::new();
+    let mut all_keep = true;
+    let fast = crate::map::map_try_for_each_value(src, |v| {
+        match decode(v as *const TaggedVal as *const u8, desc, val_off, &mut scratch, true) {
+            Ok(None) => Ok(()),
+            Ok(Some(b)) => {
+                crate::tagged::lin_tagged_release(b);
+                all_keep = false;
+                Err(())
+            }
+            Err(_) => Err(()),
+        }
+    });
+    if fast.is_ok() && all_keep {
+        return finish_map(src, owned, std::ptr::null_mut(), Ok(()));
     }
     let len = (*src).len as usize;
     let mut out: *mut LinMap = std::ptr::null_mut();

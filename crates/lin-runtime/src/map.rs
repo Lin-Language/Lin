@@ -283,6 +283,36 @@ unsafe fn slot_value_ptr(vk: u32, s: *mut u8) -> *const TaggedVal {
     }
 }
 
+/// Visit the value of every occupied slot of a hash-table (non-dense) map in SLOT order, borrowed
+/// by value (16 bytes, no retain, no key lookup). Stops at the first `Err`. Slot order is NOT
+/// insertion order; callers that must report the first failure in insertion order re-walk on error.
+pub(crate) unsafe fn map_try_for_each_value<E>(
+    map: *const LinMap,
+    mut f: impl FnMut(&TaggedVal) -> Result<(), E>,
+) -> Result<(), E> {
+    if map.is_null() || (*map).ctrl.is_null() || (*map).key_kind == KEY_KIND_DENSE {
+        return Ok(());
+    }
+    let cap = (*map).cap as usize;
+    let vk = (*map).value_kind;
+    let stride = slot_stride(vk);
+    let ctrl = (*map).ctrl;
+    let base = (*map).slots;
+    for i in 0..cap {
+        if *ctrl.add(i) == CTRL_EMPTY {
+            continue;
+        }
+        let s = slot_at(base, i, stride);
+        let tv = if vk == VKIND_MIXED {
+            std::ptr::read(s.add(SLOT_VAL_OFF) as *const TaggedVal)
+        } else {
+            TaggedVal { tag: vk as u8, _pad: [0; 7], payload: *(s.add(SLOT_VAL_OFF) as *const u64) }
+        };
+        f(&tv)?;
+    }
+    Ok(())
+}
+
 /// Iterate every occupied slot as `(key_bits, owned TaggedVal)`.
 pub(crate) unsafe fn map_for_each_slot(map: *const LinMap, mut f: impl FnMut(u64, TaggedVal)) {
     if map.is_null() { return; }

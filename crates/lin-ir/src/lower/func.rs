@@ -498,6 +498,19 @@ pub(crate) fn lower_function_expr_with_id(
             Some(t) => t,
             None => lower_expr(body, &mut inner_builder, ctx),
         }
+    } else if crate::repr::sum_type_eligible(ret_type)
+        && matches!(effective_ret_pre, Type::TypeVar(u32::MAX))
+        && matches!(body, TypedExpr::MakeObject { .. })
+    {
+        // A closure with the uniform boxed-return ABI (`effective_ret_pre` is `TypeVar(MAX)`) whose
+        // DECLARED return is an unboxed sum: build the literal straight into a `SumNode` (moving a
+        // recursive child such as a `reduce` accumulator into it) and let the return coercion box
+        // the node. Lowering it as a sealed variant record instead boxed a record the boxed->SumNode
+        // projection cannot read, and re-materialised the child subtree per call (#206).
+        match try_lower_sum_literal(body, ret_type, &mut inner_builder, ctx) {
+            Some(t) => t,
+            None => lower_expr(body, &mut inner_builder, ctx),
+        }
     } else if is_sealed_scalar_repr(&effective_ret_pre) {
         match try_lower_sealed_literal(body, &effective_ret_pre, &mut inner_builder, ctx) {
             Some(t) => t,
@@ -566,7 +579,29 @@ pub(crate) fn lower_function_expr_with_id(
     // the signature declares `double`). `type_repr_differs` only covers the union/Json box boundary,
     // so the scalar-numeric case is checked separately — mirroring `coerce_to_slot_type`.
     let ret_coerced;
-    let ret_temp = if !inner_builder.is_current_block_terminated()
+    // #206: an anonymous closure (uniform boxed-return ABI) whose body is an unboxed-sum value
+    // returns it KEEP-PACKED: a `TaggedVal(TAG_SUMNODE)` shell over a retained node (O(1)), instead
+    // of materializing the whole subtree into a boxed map just so the caller can re-project it
+    // (a `reduce` whose accumulator is a sum tree was O(n) per step, O(n^2) overall). Every reader
+    // of a boxed sum tag-dispatches (`sumnode_project_from_boxed`, `lin_union_force_to_map`, ...).
+    // The node's own scope-exit release (`sum_materialized_return` below) balances the retain here.
+    let keep_packed_sum_return = !inner_builder.is_current_block_terminated()
+        && is_anonymous
+        && forced_ret.is_none()
+        && !void_ret
+        && crate::repr::sum_type_eligible(&body_ty);
+    let ret_temp = if keep_packed_sum_return {
+        inner_builder.emit(Instruction::Retain { val: raw_ret, ty: body_ty.clone() });
+        let dst = inner_builder.alloc_temp(effective_ret.clone());
+        inner_builder.emit(Instruction::Call {
+            dst,
+            callee: CallTarget::Named("lin_box_sumnode".to_string()),
+            args: vec![raw_ret],
+            ret_ty: effective_ret.clone(),
+        });
+        ret_coerced = true;
+        dst
+    } else if !inner_builder.is_current_block_terminated()
         && (type_repr_differs(&body_ty, &effective_ret)
             || scalar_numeric_repr_differs(&body_ty, &effective_ret)
             // ADR-094: a literal bound to a function-type annotation returns the ANNOTATED width

@@ -4752,6 +4752,12 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         if is_sealed_scalar_repr(result_type) || flat_scalar_array {
             builder.register_owned(out, result_type.clone());
             builder.emit(Instruction::Release { val: acc, ty: json });
+        } else if crate::repr::sum_type_eligible(result_type) {
+            // A sum result is projected out of the box as a fresh +1 `*SumNode` (a keep-packed box
+            // is unwrapped and retained, a materialized map projected); the phi-owned box is still
+            // live and must be dropped, or its node (and the whole tree) leaks per call.
+            builder.register_owned(out, result_type.clone());
+            builder.emit(Instruction::Release { val: acc, ty: json });
         } else if is_rc_type(result_type) && !is_sealed_scalar_array(result_type) {
             builder.emit(Instruction::Retain { val: out, ty: result_type.clone() });
             builder.register_owned(out, result_type.clone());

@@ -35276,3 +35276,63 @@ print([[], ...e, [3]].flatten())
 "#);
     assert_eq!(output, vec!["[1, 2]", "[2, 3]"]);
 }
+
+/// #206: building a recursive sum list through a self tail call (the literal flows into the
+/// unboxed-sum param directly) and through a `reduce` accumulator (the closure returns a
+/// keep-packed sum box) is O(n), not O(n^2), and keeps the right contents. 20000 nodes took
+/// ~30 s before; the structure is also checked element by element.
+#[test]
+fn test_sum_list_built_by_tail_call_and_reduce_is_linear() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Leaf = { "k": "leaf", "v": Int64 }
+type Cons = { "k": "cons", "v": Int64, "rest": List }
+type List = Leaf | Cons
+val build = (i: Int64, n: Int64, acc: List): List =>
+  if i >= n then
+    acc
+  else
+    build(i + 1, n, { "k": "cons", "v": i, "rest": acc })
+val sumL = (e: List, s: Int64): Int64 =>
+  match e
+    is Leaf => s + e["v"]
+    is Cons => sumL(e["rest"], s + e["v"])
+val head = (e: List): Int64 =>
+  match e
+    is Leaf => -1
+    is Cons => e["v"]
+val viaReduce = (n: Int64): List =>
+  range(0, n).reduce({ "k": "leaf", "v": 0 }, (acc: List, i: Int64): List => { "k": "cons", "v": i, "rest": acc })
+val a = build(0, 20000, { "k": "leaf", "v": 0 })
+val b = viaReduce(20000)
+print(toString(sumL(a, 0)))
+print(toString(sumL(b, 0)))
+print(toString(head(a)))
+print(toString(head(b)))
+"#);
+    assert_eq!(output, vec!["199990000", "199990000", "19999", "19999"]);
+}
+
+/// #188: `fromJson` into `{ String: T }` -- the fast value pass must leave the map unchanged when
+/// nothing needs converting, still convert integral numbers into float targets, and report a bad
+/// entry with its path.
+#[test]
+fn test_fromjson_string_map_values_fast_pass_semantics() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { fromJson } from "std/json"
+type Ints = { String: Int64 }
+type Floats = { String: Float64 }
+val ok: { String: AnyVal } = { "a": 1, "b": 2, "c": 3 }
+val bad: { String: AnyVal } = { "z": 1, "b": "x", "a": "y", "c": 4 }
+val mixed: { String: AnyVal } = { "p": 1, "q": 2.5 }
+print(toString(Ints.fromJson(ok)))
+print(toString(Ints.fromJson(bad)))
+print(toString(Floats.fromJson(mixed)))
+"#);
+    assert_eq!(output.len(), 3, "{output:?}");
+    assert_eq!(output[0], r#"{"a": 1, "b": 2, "c": 3}"#);
+    assert!(output[1].contains(".b"), "{}", output[1]);
+    assert_eq!(output[2], r#"{"p": 1.0, "q": 2.5}"#);
+}
