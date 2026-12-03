@@ -189,13 +189,10 @@ val isOrderedItem = (line: String): Boolean =>
   else
     val head = substring(line, 0, dot)
     var allDigits = true
-    var i = 0
     head
       .split("")
       .for(ch =>
-        if contains("0123456789", ch) == false then
-          allDigits = false
-        i = i + 1
+        if contains("0123456789", ch) == false then allDigits = false
       )
     allDigits
 
