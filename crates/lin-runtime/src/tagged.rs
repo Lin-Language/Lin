@@ -297,6 +297,14 @@ pub unsafe extern "C" fn lin_union_get_field(tv: *const u8, key: *const crate::s
             // lin_record_get_field returns OWNED +1 directly.
             crate::sealed::lin_record_get_field(sealed, key)
         }
+        // A keep-packed sum node escaping into dynamic code: materialize, then read as a map.
+        TAG_SUMNODE => {
+            let m = crate::map::dynamic_to_map(tv as *const TaggedVal);
+            let borrowed = crate::map::lin_map_get(m, key);
+            let r = lin_tagged_clone(borrowed as *const u8);
+            crate::map::lin_map_release(m);
+            r
+        }
         _ => std::ptr::null_mut(),
     }
 }
@@ -598,6 +606,12 @@ pub unsafe extern "C" fn lin_length_dyn(p: *const u8) -> i32 {
             let n = crate::map::lin_map_length(payload as *const crate::map::LinMap);
             n as i32
         }
+        TAG_SUMNODE => {
+            let m = crate::map::dynamic_to_map(tv);
+            let n = crate::map::lin_map_length(m as *const crate::map::LinMap);
+            crate::map::lin_map_release(m);
+            n as i32
+        }
         _ => 0,
     }
 }
@@ -837,6 +851,12 @@ pub unsafe extern "C" fn lin_tagged_keys(tv: *const u8) -> *mut crate::array::Li
             });
             arr
         }
+        TAG_SUMNODE => {
+            let m = crate::map::dynamic_to_map(src as *const TaggedVal);
+            let arr = crate::map::lin_map_keys(m as *const crate::map::LinMap);
+            crate::map::lin_map_release(m);
+            arr
+        }
         _ => crate::array::lin_array_alloc(0),
     }
 }
@@ -866,6 +886,12 @@ pub unsafe extern "C" fn lin_value_has_field(tagged: *const u8, key: *const crat
                 }
             });
             found as u8
+        }
+        TAG_SUMNODE => {
+            let m = crate::map::dynamic_to_map(tv);
+            let r = crate::map::lin_map_has(m as *const crate::map::LinMap, key);
+            crate::map::lin_map_release(m);
+            r
         }
         _ => 0,
     }

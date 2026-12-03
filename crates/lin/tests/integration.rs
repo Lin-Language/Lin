@@ -35336,3 +35336,79 @@ print(toString(Floats.fromJson(mixed)))
     assert!(output[1].contains(".b"), "{}", output[1]);
     assert_eq!(output[2], r#"{"p": 1.0, "q": 2.5}"#);
 }
+
+/// #217 review: a closure DECLARED `: AnyVal` that returns a sum must hand dynamic code a
+/// materialized map (not a keep-packed sum box): field reads, `keys` and JSON output all work.
+#[test]
+fn test_anyval_closure_returning_sum_is_dynamically_readable() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { keys } from "std/object"
+type Leaf = { "k": "leaf", "v": Int64 }
+type Cons = { "k": "cons", "v": Int64, "rest": List }
+type List = Leaf | Cons
+val mk = (n: Int64): List => { "k": "cons", "v": n, "rest": { "k": "leaf", "v": 0 } }
+val r = [1, 2].map((n: Int64): AnyVal => mk(n))
+print(toString(r[0]["v"]))
+print(toString(keys(r[0])))
+print(toString(r))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "1",
+            r#"["k", "v", "rest"]"#,
+            r#"[{"k": "cons", "v": 1, "rest": {"k": "leaf", "v": 0}}, {"k": "cons", "v": 2, "rest": {"k": "leaf", "v": 0}}]"#,
+        ]
+    );
+}
+
+/// #217 review: a sum-variant literal whose discriminant is not a string literal falls back to the
+/// generic path; its field expressions must be evaluated exactly once.
+#[test]
+fn test_sum_literal_fallback_evaluates_fields_once() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Leaf = { "k": "leaf", "v": Int64 }
+type Cons = { "k": "cons", "v": Int64, "rest": List }
+type List = Leaf | Cons
+var calls: Int64 = 0
+val tick = (): Int64 =>
+  calls = calls + 1
+  calls
+val k: "leaf" = "leaf"
+val f = (e: List): Int64 =>
+  match e
+    is Leaf => e["v"]
+    is Cons => e["v"]
+print(toString(f({ "k": k, "v": tick() })))
+print(toString(calls))
+"#);
+    assert_eq!(output, vec!["1", "1"]);
+}
+
+/// #217 review: `reduce` over a sum accumulator with a borrowed-param seed, for an empty iteration
+/// and an identity reducer, neither over- nor under-releases (checked under LIN_VERIFY_RC / ASan).
+#[test]
+fn test_reduce_sum_accumulator_empty_and_identity() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Leaf = { "k": "leaf", "v": Int64 }
+type Cons = { "k": "cons", "v": Int64, "rest": List }
+type List = Leaf | Cons
+val mk = (n: Int64): List => { "k": "cons", "v": n, "rest": { "k": "leaf", "v": 0 } }
+val f = (e: List): Int64 =>
+  match e
+    is Leaf => e["v"]
+    is Cons => e["v"]
+val seedFn = (seed: List): List => range(0, 0).reduce(seed, (acc: List, i: Int64): List => acc)
+val idFn = (seed: List): List => range(0, 3).reduce(seed, (acc: List, i: Int64): List => acc)
+val s = mk(7)
+print(toString(f(seedFn(s))))
+print(toString(f(idFn(s))))
+print(toString(f(s)))
+"#);
+    assert_eq!(output, vec!["7", "7", "7"]);
+}

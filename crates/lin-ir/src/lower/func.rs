@@ -589,7 +589,10 @@ pub(crate) fn lower_function_expr_with_id(
         && is_anonymous
         && forced_ret.is_none()
         && !void_ret
-        && crate::repr::sum_type_eligible(&body_ty);
+        && crate::repr::sum_type_eligible(&body_ty)
+        // Only when the DECLARED return is itself an unboxed sum: a closure declared `: AnyVal`
+        // hands its result to dynamic readers, which expect a materialized map.
+        && crate::repr::sum_type_eligible(ret_type);
     let ret_temp = if keep_packed_sum_return {
         inner_builder.emit(Instruction::Retain { val: raw_ret, ty: body_ty.clone() });
         let dst = inner_builder.alloc_temp(effective_ret.clone());
