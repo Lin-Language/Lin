@@ -4037,6 +4037,37 @@ print(m["a"])
     assert_eq!(out, vec!["6", "2", "1"]);
 }
 
+/// #230 / ADR-104: record fields are invariant in their numeric type.
+#[test]
+fn test_record_fields_invariant_in_numeric_type() {
+    let err = run_expect_err(r#"val f = (w: { "x": Int32 }): Int32 => w["x"]
+val r: { "x": UInt8 } = { "x": 1 }
+f(r)
+"#);
+    assert!(err.contains("record fields are mutable"), "{err}");
+    // nested, and through a union member
+    let err = run_expect_err(r#"val f = (w: { "a": { "x": Int32 } }): Int32 => 1
+val r: { "a": { "x": UInt8 } } = { "a": { "x": 1 } }
+f(r)
+"#);
+    assert!(err.contains("record fields are mutable"), "{err}");
+    let err = run_expect_err(r#"val f = (w: { "x": Int32 | Null }): Int32 => 1
+val r: { "x": UInt8 | Null } = { "x": 1 }
+f(r)
+"#);
+    assert!(err.contains("record fields are mutable"), "{err}");
+    // extra-field width subtyping and fresh literals still work
+    let out = run(r#"import { print } from "std/io"
+val f = (w: { "x": Int64 }): Int64 => w["x"]
+val wide: { "x": Int64, "y": String } = { "x": 4, "y": "s" }
+val lit: { "x": Int64 } = { "x": 5 }
+print(f(wide))
+print(f(lit))
+print(f({ "x": 6 }))
+"#);
+    assert_eq!(out, vec!["4", "5", "6"]);
+}
+
 #[test]
 fn test_scalar_float32_widening_return() {
     // A `Float32` value (`f32FromBe` → LLVM `float`) returned where the function declares `Float64`

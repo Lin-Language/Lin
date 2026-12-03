@@ -689,6 +689,25 @@ impl Checker {
             {
                 self.types_compatible(v1, v2)
             }
+            (Expr::Object(fs, _, _), Type::Object { fields: vf, .. }, Type::Object { fields: tf, .. }) if !fs.is_empty() => {
+                // A fresh record literal is never aliased, so record-field numeric invariance
+                // (ADR-104) does not apply to its own numeric fields (nor to nested fresh literals);
+                // each field is otherwise checked as usual.
+                tf.iter().all(|(k, tt)| match vf.get(k) {
+                    Some(vt) if vt.is_numeric() && tt.is_numeric() => true,
+                    Some(vt) => {
+                        let sub = fs.iter().find_map(|f| match f {
+                            lin_parse::ast::ObjectField::Pair(Expr::StringLit(n, _), v) if n == k => Some(v),
+                            _ => None,
+                        });
+                        match sub {
+                            Some(e) if matches!(e, Expr::Object(..)) => self.fresh_arg_compatible(e, vt, tt),
+                            _ => self.types_compatible(vt, tt),
+                        }
+                    }
+                    None => self.types_compatible(&Type::Null, tt),
+                })
+            }
             (Expr::Array(..) | Expr::Object(..), _, Type::Union(vs)) => {
                 self.arg_compatible(value, target) || vs.iter().any(|v| self.fresh_arg_compatible(expr, value, v))
             }
