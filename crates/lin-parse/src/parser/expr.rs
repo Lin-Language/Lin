@@ -603,6 +603,12 @@ impl Parser {
                 self.advance();
                 Expr::NullLit(span)
             }
+            TokenKind::InvalidString(msg) => {
+                let span = self.current_span();
+                self.diagnostics.push(Diagnostic::error(span, msg));
+                self.advance();
+                Expr::NullLit(span)
+            }
             _ => {
                 let span = self.current_span();
                 let got = self.peek_kind();

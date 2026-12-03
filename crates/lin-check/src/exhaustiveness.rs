@@ -174,6 +174,19 @@ fn check_union_exhaustiveness(
             _ => None,
         }
     }).collect();
+    // An `is <UnionAlias>` arm tests the whole union at runtime, so it covers every member of that
+    // union: flatten union-typed arms into their members (#175).
+    let covered: Vec<&Type> = {
+        fn flat<'a>(t: &'a Type, out: &mut Vec<&'a Type>) {
+            match t {
+                Type::Union(ms) => ms.iter().for_each(|m| flat(m, out)),
+                _ => out.push(t),
+            }
+        }
+        let mut out = Vec::new();
+        covered.into_iter().for_each(|t| flat(t, &mut out));
+        out
+    };
 
     // `is Error` desugars to a value-constrained object pattern `{ "type": "error", .. }`
     // (ADR-031), so it is NOT a `TypeCheck` arm. Recognise it here so it counts as covering the
@@ -453,6 +466,14 @@ fn types_overlap(a: &Type, b: &Type) -> bool {
     // Exact match always overlaps.
     if a == b {
         return true;
+    }
+    // A self-referential alias reference `Named("Node")` (a recursive field's type) and the
+    // resolved record it names (`Object { name: Some("Node"), .. }`, what an `is Node` arm
+    // carries) are the same type — their bodies differ only in expansion depth (#180).
+    match (a, b) {
+        (Type::Named(n), Type::Object { name: Some(m), .. })
+        | (Type::Object { name: Some(m), .. }, Type::Named(n)) => return n == m,
+        _ => {}
     }
     // Int8/Int16/Int32/UInt8/UInt16/UInt32 all have tag 2 — an `is Int32` arm covers Int32 only.
     // We match exactly here: coverage is per-type, not per-tag.

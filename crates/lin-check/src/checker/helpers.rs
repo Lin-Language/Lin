@@ -163,6 +163,20 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
             }
         }
         (Type::Union(pts), actual) => {
+            // `T | Null` against an `X | Null` actual: the shared `Null` arm cancels, so the bare
+            // variable binds `X`, not the whole `X | Null` (#195).
+            let stripped: Option<Type> = match actual {
+                Type::Union(ats)
+                    if pts.iter().any(|p| matches!(p, Type::Null))
+                        && ats.iter().any(|a| matches!(a, Type::Null)) =>
+                {
+                    let rest: Vec<Type> =
+                        ats.iter().filter(|a| !matches!(a, Type::Null)).cloned().collect();
+                    if rest.is_empty() { None } else { Some(Type::flatten_union(rest)) }
+                }
+                _ => None,
+            };
+            let actual = stripped.as_ref().unwrap_or(actual);
             for pt in pts {
                 match (pt, actual) {
                     // A structured (non-bare-variable) pattern arm against a union actual

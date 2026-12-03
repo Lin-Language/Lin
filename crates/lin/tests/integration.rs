@@ -34077,3 +34077,174 @@ print(f({ "k": "a", "v": null }))
 "#);
     assert_eq!(output, vec!["5", "s", "null"]);
 }
+
+// ---- checker cluster: #175 #180 #184 #195 #196 #197 ----
+
+/// #175: an `is <UnionAlias>` arm tests the whole union, so it covers every variant (including the
+/// documented `fromJson` idiom and a literal-discriminated alias beside another variant).
+#[test]
+fn test_is_union_alias_arm_covers_all_variants() {
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type A = { "r": Float64 }
+type B = { "w": Float64 }
+type S1 = A | B
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (x: S1 | Null): String =>
+  match x
+    is Null => "null"
+    is S1 => "shape"
+val g = (x: Shape | Int32): String =>
+  match x
+    is Int32 => "int"
+    is Shape => "shape"
+val h = (j: AnyVal): String =>
+  match Shape.fromJson(j)
+    is Error => "bad"
+    is Shape => "ok"
+print(f(null))
+print(f({ "r": 1.0 }))
+print(g(3))
+print(g({ "kind": "circle", "r": 1 }))
+print(h({ "kind": "square", "s": 2 }))
+print(h({ "kind": "tri" }))
+"#);
+    assert_eq!(output, vec!["null", "shape", "int", "shape", "ok", "bad"]);
+}
+
+/// #175 soundness: an `is <UnionAlias>` arm must NOT paper over a genuinely uncovered variant.
+#[test]
+fn test_is_union_alias_arm_still_requires_other_variants() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+type A = { "r": Float64 }
+type B = { "w": Float64 }
+type S1 = A | B
+val f = (x: S1 | Int32 | Null): String =>
+  match x
+    is Null => "null"
+    is S1 => "shape"
+print(f(null))
+"#);
+    assert!(err.contains("non-exhaustive match: the following types are not covered: Int32"), "{err}");
+}
+
+/// #180: a recursive record with a second nullable field must not report its own `is Node` arm
+/// as non-covering (the exact repro from the issue must type-check).
+#[test]
+fn test_recursive_record_two_nullable_fields_exhaustive() {
+    let (ok, out) = check_source(r#"import { print } from "std/io"
+
+type Node = { "v": Int32, "next": Node | Null, "w": Int32 | Null }
+
+val mk = (): Node => { "v": 1, "next": { "v": 2, "next": null, "w": null }, "w": null }
+val n = mk()
+val nx = n["next"]
+match nx
+  is Null => print("no next")
+  is Node => print(nx["v"])
+"#);
+    assert!(ok, "expected the match to type-check, got:\n{out}");
+    assert!(!out.contains("non-exhaustive"), "{out}");
+}
+
+/// #180: the same record walked through the `else` arm runs and prints the nested value.
+#[test]
+fn test_recursive_record_two_nullable_fields_runs() {
+    let output = run(r#"import { print } from "std/io"
+
+type Node = { "v": Int32, "next": Node | Null, "w": Int32 | Null }
+
+val mk = (): Node => { "v": 1, "next": { "v": 2, "next": null, "w": null }, "w": null }
+val n = mk()
+val nx = n["next"]
+match nx
+  is Null => print("no next")
+  else => print(nx["v"])
+"#);
+    assert_eq!(output, vec!["2"]);
+}
+
+/// #184: bindings from object patterns over a union keep their variant types when the return type
+/// is inferred (fixed on master by #203; regression test).
+#[test]
+fn test_object_pattern_bindings_typed_with_inferred_return() {
+    let output = run(r#"import { print } from "std/io"
+import { map } from "std/iter"
+
+type Sh = { "k": "c", "r": Int32 } | { "k": "s", "w": Int32, "h": Int32 }
+val s: Sh = { "k": "c", "r": 3 }
+val f = (x: Sh) =>
+  match x
+    is { "k": "c", "r": r } => r
+    is { "k": "s", "w": w, "h": h } => w
+print(f(s) + 1)
+val ar = [s].map(x =>
+  match x
+    is { "k": "c", "r": r } => r
+    is { "k": "s", "w": w, "h": h } => w)
+print(ar[0] + 1)
+"#);
+    assert_eq!(output, vec!["4", "4"]);
+}
+
+/// #195: `X | Null` passed to a `T | Null` parameter binds `T = X` (the shared `Null` cancels).
+#[test]
+fn test_generic_nullable_param_binds_inner_type() {
+    let output = run(r#"import { print } from "std/io"
+type P = { "x": Int32 }
+
+val mapOpt = <T, U>(x: T | Null, f: (T) => U): U | Null =>
+  match x
+    is Null => null
+    else => f(x)
+
+print(mapOpt(3, n => n + 1))
+val nn: Int32 | Null = null
+print(mapOpt(nn, n => n + 1))
+val pn: P | Null = { "x": 5 }
+print(mapOpt(pn, p => p["x"] * 2))
+"#);
+    assert_eq!(output, vec!["4", "null", "10"]);
+}
+
+/// #196: an empty `[]` element beside a concrete array element must not stop `T` being inferred.
+#[test]
+fn test_flatten_with_empty_array_element() {
+    let output = run(r#"import { print } from "std/io"
+import { flatten } from "std/iter"
+print([[1], [2, 3]].flatten())
+print([[1], []].flatten())
+print([[], [1]].flatten())
+print([[1], [], [2]].flatten())
+"#);
+    assert_eq!(output, vec!["[1, 2, 3]", "[1]", "[1]", "[1, 2]"]);
+}
+
+/// #197: only the escapes in spec 2.5.1 are accepted; everything else is a diagnostic.
+#[test]
+fn test_invalid_string_escapes_rejected() {
+    for (lit, msg) in [
+        (r#""[\q]""#, "unknown escape sequence `\\q`"),
+        (r#""[\x41]""#, "unknown escape sequence `\\x`"),
+        (r#""C:\path""#, "unknown escape sequence `\\p`"),
+        (r#""[\u0041]""#, "invalid unicode escape: expected `\\u{HHHH}`"),
+        (r#""[\u{110000}]""#, "invalid unicode escape `\\u{110000}`"),
+        (r#""[\u{zz}]""#, "invalid unicode escape `\\u{zz}`"),
+        (r#""[\u{}]""#, "invalid unicode escape `\\u{}`"),
+        (r#""[\u{41]""#, "unterminated unicode escape"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nprint({lit})\n"));
+        assert!(err.contains(msg), "literal {lit}: expected `{msg}`, got:\n{err}");
+    }
+}
+
+#[test]
+fn test_valid_string_escapes_accepted() {
+    let output = run(r#"import { print } from "std/io"
+print("a\tb\\c\"d\u{41}\$x")
+print("${1 + 1}\u{1F600}")
+"#);
+    assert_eq!(output, vec!["a\tb\\c\"dA$x", "2😀"]);
+}

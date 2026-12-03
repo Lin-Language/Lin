@@ -395,7 +395,10 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
                             !pts.iter().any(|other| {
                                 !std::ptr::eq(other, pt)
                                     && !matches!(other, Type::TypeVar(_))
-                                    && union_shape_score(other, at) > 0
+                                    && (union_shape_score(other, at) > 0
+                                        // An identical concrete member (`Null` in `T | Null`
+                                        // vs `X | Null`) cancels, so `T` binds `X` (#195).
+                                        || (matches!(other, Type::Null) && other == *at))
                             })
                         })
                         .cloned()

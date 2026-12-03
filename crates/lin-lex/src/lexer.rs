@@ -290,6 +290,8 @@ impl Lexer {
         let mut current_lit = String::new();
         let mut parts: Vec<crate::token::InterpPart> = Vec::new();
         let mut has_interp = false;
+        // First invalid escape seen in this literal (spec 2.5.1); reported via `InvalidString`.
+        let mut bad_escape: Option<String> = None;
 
         while self.pos < self.source.len() && self.source[self.pos] != '"' {
             if self.source[self.pos] == '\\' {
@@ -308,22 +310,50 @@ impl Lexer {
                             if self.pos < self.source.len() && self.source[self.pos] == '{' {
                                 self.pos += 1;
                                 let mut hex = String::new();
-                                while self.pos < self.source.len() && self.source[self.pos] != '}' {
+                                while self.pos < self.source.len()
+                                    && !matches!(self.source[self.pos], '}' | '"' | '\n')
+                                {
                                     hex.push(self.source[self.pos]);
                                     self.pos += 1;
                                 }
-                                if self.pos < self.source.len() {
+                                if self.pos < self.source.len() && self.source[self.pos] == '}' {
                                     self.pos += 1; // skip }
-                                }
-                                if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                                    if let Some(c) = char::from_u32(code) {
-                                        current_lit.push(c);
+                                    let well_formed = !hex.is_empty()
+                                        && hex.len() <= 6
+                                        && hex.chars().all(|c| c.is_ascii_hexdigit());
+                                    let ch = u32::from_str_radix(&hex, 16)
+                                        .ok()
+                                        .filter(|_| well_formed)
+                                        .and_then(char::from_u32);
+                                    match ch {
+                                        Some(c) => current_lit.push(c),
+                                        None => {
+                                            bad_escape.get_or_insert_with(|| {
+                                                format!(
+                                                    "invalid unicode escape `\\u{{{hex}}}`: expected 1-6 hex digits naming a Unicode scalar value (at most 10FFFF, not a surrogate)"
+                                                )
+                                            });
+                                        }
                                     }
+                                } else {
+                                    bad_escape.get_or_insert_with(|| {
+                                        "unterminated unicode escape: expected `\\u{HHHH}` with a closing `}`".to_string()
+                                    });
                                 }
+                            } else {
+                                bad_escape.get_or_insert_with(|| {
+                                    "invalid unicode escape: expected `\\u{HHHH}` (1-6 hex digits in braces)".to_string()
+                                });
                             }
                             continue;
                         }
-                        c => current_lit.push(c),
+                        c => {
+                            bad_escape.get_or_insert_with(|| {
+                                format!(
+                                    "unknown escape sequence `\\{c}` (valid escapes: `\\\"` `\\\\` `\\n` `\\r` `\\t` `\\0` `\\$` `\\u{{HHHH}}`)"
+                                )
+                            });
+                        }
                     }
                     self.pos += 1;
                 }
@@ -373,7 +403,9 @@ impl Lexer {
             self.pos += 1; // skip closing "
         }
 
-        if has_interp {
+        if let Some(msg) = bad_escape {
+            Token::new(TokenKind::InvalidString(msg), self.span(start, self.pos))
+        } else if has_interp {
             if !current_lit.is_empty() {
                 parts.push(crate::token::InterpPart::Literal(current_lit));
             }
