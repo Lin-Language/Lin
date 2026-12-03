@@ -37368,3 +37368,143 @@ print(await(outer))
 "#);
     assert_eq!(output, vec!["[1, 2, 3]", "[1, 2, 3]", r#"{"k": "v", "n": 7}"#, r#"{"k": "v", "n": 7}"#, "42", "42"]);
 }
+
+// #236: `sort` over an array of a self-recursive nullable record (`L[]` with `next: L | Null`)
+// built its merge buffers with a pointer-backed (0xFD) sealed array while `L[]` is read as a
+// boxed array, so the comparator received null elements and panicked.
+#[test]
+fn test_sort_recursive_nullable_record_array() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { sort } from "std/array"
+type L = { "v": Int32, "next": L | Null }
+val l1: L = { "v": 1, "next": null }
+val l2: L = { "v": 2, "next": l1 }
+val l3: L = { "v": 3, "next": l2 }
+val ls: L[] = [l3, l1, l2]
+val s = sort(ls, (x: L, y: L) => x["v"] - y["v"])
+print(s)
+print(s[0]["v"])
+print(sort([l2, l1], (x: L, y: L) => y["v"] - x["v"]))
+"#);
+    assert_eq!(output, vec![
+        r#"[{"v": 1, "next": null}, {"v": 2, "next": {"v": 1, "next": null}}, {"v": 3, "next": {"v": 2, "next": {"v": 1, "next": null}}}]"#,
+        "1",
+        r#"[{"v": 2, "next": {"v": 1, "next": null}}, {"v": 1, "next": null}]"#,
+    ]);
+}
+
+// #249: `chunk`/`zip`/`partition` on an array of a recursive sum released the nested result twice
+// (the element-wise nested-sealed coerce was applied to an eligible sum, whose arrays are boxed).
+#[test]
+fn test_chunk_zip_partition_recursive_sum_array() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { chunk, zip, partition } from "std/array"
+type S = { "k": "leaf", "v": Int32 } | { "k": "br", "l": S | Null }
+val arr: S[] = [{ "k": "leaf", "v": 1 }, { "k": "leaf", "v": 2 }]
+print(chunk(arr, 1))
+print(zip(arr, arr))
+print(partition(arr, (s: S) => true))
+"#);
+    assert_eq!(output, vec![
+        r#"[[{"k": "leaf", "v": 1}], [{"k": "leaf", "v": 2}]]"#,
+        r#"[[{"k": "leaf", "v": 1}, {"k": "leaf", "v": 1}], [{"k": "leaf", "v": 2}, {"k": "leaf", "v": 2}]]"#,
+        r#"[[{"k": "leaf", "v": 1}, {"k": "leaf", "v": 2}], []]"#,
+    ]);
+}
+
+// #251: `reduce` with a `[]` seed appending into a `(R | Null)[]` accumulator returned an array
+// already freed by the accumulator box's release (RC elision paired a Coerce alias's Retain/Release
+// across the source box's Release).
+#[test]
+fn test_reduce_empty_seed_append_nullable_record_accumulator() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+import { length, append } from "std/array"
+type R = { "v": Int32 }
+val f = (i: Int32): Int32 =>
+  val c: (R | Null)[] = [{ "v": i }, null, { "v": 2 }]
+  length(reduce(c, [], (acc: (R | Null)[], x: R | Null) => append(acc, x)))
+val g = (i: Int32): Int32 =>
+  val c: (Int32 | Null)[] = [i, null, 2]
+  length(reduce(c, [], (acc: (Int32 | Null)[], x: Int32 | Null) => append(acc, x)))
+print(f(1))
+print(g(1))
+"#);
+    assert_eq!(output, vec!["3", "3"]);
+}
+
+// #253: `frozen()` of a packed sealed record froze a materialized COPY and left the original graph
+// unfrozen, so the caller's refcount bookkeeping freed it twice.
+#[test]
+fn test_frozen_self_recursive_nullable_record() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { frozen, async, await } from "std/async"
+type N = { "v": Int32, "next": N | Null }
+val n: N = { "v": 1, "next": { "v": 2, "next": null } }
+val fz = frozen(n)
+print(fz["v"])
+val p = async(() => fz["v"])
+print(await(p))
+print(fz)
+"#);
+    assert_eq!(output, vec!["1", "1", r#"{"v": 1, "next": {"v": 2, "next": null}}"#]);
+}
+
+// #247: `fromJson` into an integer-keyed map parses/validates the JSON string keys against the key
+// type's range and builds a real int-keyed map with converted values.
+#[test]
+fn test_from_json_integer_keyed_map() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { keys } from "std/object"
+type MI = { Int32: Float64 }
+type MD = { "m": { UInt8: String } }
+type Rec = { "name": String, "scores": { Int64: Int32 } }
+val show = (r: AnyVal): Null =>
+  match r
+    is Error => print(r["message"])
+    else => print(r)
+show(MI.fromJson({ "x": 2 }))
+show(MI.fromJson({ "1": "s" }))
+show(MI.fromJson({ "2147483648": 1 }))
+show(MI.fromJson({ "01": 1 }))
+show(MI.fromJson([1]))
+show(MD.fromJson({ "m": { "256": "a" } }))
+val r = MI.fromJson({ "1": 2, "7": 3 })
+match r
+  is Error => print("err")
+  else =>
+    print(keys(r))
+    print(r[1])
+    print((r[7] ?? 0.0) / 4)
+val d = MD.fromJson({ "m": { "7": "a", "200": "b" } })
+match d
+  is Error => print("err")
+  else =>
+    print(keys(d["m"]))
+    print(d["m"][200])
+val rec = Rec.fromJson({ "name": "n", "scores": { "5": 6, "9": 1 } })
+match rec
+  is Error => print(rec["message"])
+  else =>
+    print(keys(rec["scores"]))
+    print(rec["scores"][5])
+show(Rec.fromJson({ "name": "n", "scores": { "5": "x" } }))
+"#);
+    assert_eq!(output, vec![
+        "expected an integer key at $.x",
+        "expected a number at $.1",
+        "key out of range at $.2147483648",
+        "expected an integer key at $.01",
+        "expected a string-keyed object at $",
+        "key out of range at $.m.256",
+        "[1, 7]",
+        "2.0",
+        "0.75",
+        "[7, 200]",
+        "b",
+        "[5, 9]",
+        "6",
+        "expected an integer at $.scores.5",
+    ]);
+}

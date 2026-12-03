@@ -876,7 +876,8 @@ pub unsafe extern "C" fn lin_value_has_field(tagged: *const u8, key: *const crat
     match (*tv).tag {
         TAG_MAP => {
             let map = (*tv).payload as *const crate::map::LinMap;
-            if map.is_null() { 0 } else { crate::map::lin_map_has(map, key) }
+            // An int-keyed map has no string fields (and string-hashing its slots would misread them).
+            if map.is_null() || (*map).key_kind != crate::map::KEY_KIND_STRING { 0 } else { crate::map::lin_map_has(map, key) }
         }
         TAG_RECORD => {
             let sealed = (*tv).payload as *mut u8;

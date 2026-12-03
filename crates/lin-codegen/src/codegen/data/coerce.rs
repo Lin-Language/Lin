@@ -24,6 +24,10 @@ impl<'ctx> Codegen<'ctx> {
             // ADR-099: a `S | Null` value is a raw `*SumNode` / null, stored BOXED in a container —
             // no packed sealed layout (mirrors the lowerer's `to_contains_sealed_array`).
             Type::Union(_) if Type::nullable_sum(ty).is_some() => false,
+            // #249: an eligible SUM `S` held in a container is likewise boxed (an array of sums is
+            // an ordinary tagged array) — its variant records are not packed array elements, so a
+            // nested `S[][]` coerce is a pointer pass-through, not an element-wise rebuild.
+            Type::Union(_) if Type::sum_type_eligible(ty) => false,
             Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(Self::ty_contains_sealed),
             _ => false,
         }

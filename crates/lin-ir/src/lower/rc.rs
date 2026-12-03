@@ -238,6 +238,8 @@ pub(crate) fn to_contains_sealed_array(ty: &Type) -> bool {
             Type::Map { value: t, .. } => contains(t),
             // ADR-099 (mirrors `Codegen::ty_contains_sealed`): a `S | Null` element is boxed.
             Type::Union(_) if is_nullable_sum(ty) => false,
+            // #249 (mirrors codegen): an eligible sum held in a container is boxed.
+            Type::Union(_) if Type::sum_type_eligible(ty) => false,
             Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(contains),
             _ => false,
         }
