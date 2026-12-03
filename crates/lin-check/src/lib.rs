@@ -1,4 +1,5 @@
 pub mod checker;
+pub mod classify;
 pub mod compat;
 pub mod env;
 pub mod exhaustiveness;

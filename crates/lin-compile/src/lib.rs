@@ -368,6 +368,20 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         for w in &warnings {
             w.render(&opts.source_path.to_string_lossy(), &source);
         }
+        // Stage-1 drift gate (docs/COMPILER.md): compare the frozen pre-classify predicates with the
+        // live `classify`-based ones over every type in the lowered module. The type registries are
+        // thread-local, so this has to run here, in-process, right after lowering.
+        if std::env::var_os("LIN_CLASSIFY_DRIFT").is_some() {
+            let (drift, n) = lin_ir::classify_drift::check_module(&ir_module);
+            if !drift.is_empty() {
+                eprintln!("LIN_CLASSIFY_DRIFT: {} disagreement(s) over {} types in {}:", drift.len(), n, opts.source_path.display());
+                for d in &drift {
+                    eprintln!("  {d}");
+                }
+                return Err(CompileError::TypeCheck(Vec::new()));
+            }
+            eprintln!("LIN_CLASSIFY_DRIFT: ok ({} types) {}", n, opts.source_path.display());
+        }
         if !errors.is_empty() {
             return Err(CompileError::TypeCheck(errors));
         }

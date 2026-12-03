@@ -344,21 +344,7 @@ pub fn nullable_sealed_record(ty: &Type) -> Option<&IndexMap<String, Type>> {
 /// By construction, Named("T")|Null in a sealed record field IS a nullable sealed pointer; we
 /// accept it eagerly here (mirrors `is_nullable_record_param` in `lower/rc.rs`).
 pub(crate) fn is_named_nullable_union(ty: &Type) -> bool {
-    let Type::Union(members) = ty else { return false };
-    if Type::sum_type_eligible(ty) { return false; }
-    let mut has_named = false;
-    for m in members {
-        match m {
-            Type::Null => {}
-            // #224: `Named(sum) | Null` names a SUM, not a sealed record — it is never a raw `*sealed`.
-            Type::Named(n) => {
-                if Type::is_sum_alias_name(n) { return false; }
-                has_named = true;
-            }
-            _ => return false,
-        }
-    }
-    has_named
+    lin_check::classify::is_named_nullable_union(ty)
 }
 
 /// THE sealed-record-ARRAY gate. Delegates to `Type::sealed_array_elem`.

@@ -240,8 +240,7 @@ pub fn mangle_module_key(path: &str) -> String {
 /// so it must not flow through any of the `TaggedVal` boxing/cloning/releasing paths. The repr
 /// pass seeds it as `Packed(NullableRecord)` and codegen dispatches on that repr separately.
 pub(crate) fn is_union_ty(ty: &Type) -> bool {
-    if is_nullable_sealed_record(ty) || is_nullable_sum(ty) { return false; }
-    matches!(ty, Type::Union(_) | Type::TypeVar(_) | Type::Named(_) | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_))
+    lin_check::classify::classify(ty).is_boxed_union()
 }
 
 /// True iff `ty` is a `T | Null` union where `T` is a sealed record — the Stage-3 NullableRecord
@@ -274,10 +273,7 @@ pub(crate) fn type_is_streamish_ir(ty: &Type) -> bool {
 /// `TaggedVal*` shell whose inner is the (separately owned) heap pointer. Scalars
 /// (int/bool/float/null) are excluded: their boxes may be cached/immutable.
 pub(crate) fn is_heap_ty(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Iterator(_)
-    )
+    lin_check::classify::classify(ty).is_shell_boxed_heap()
 }
 
 /// Whether `lower_coerce_arg` PROJECTS a fresh UNSEALED object arg into a packed NullableRecord

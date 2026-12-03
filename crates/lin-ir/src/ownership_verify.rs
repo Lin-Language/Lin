@@ -505,12 +505,7 @@ pub fn owning_strategy(ty: &Type) -> OwningStrategy {
 /// `owning_strategy`; mirrors `lower::is_union_ty`. Stage 3: NullableRecord unions are EXCLUDED
 /// (they use Retain, not Clone — a raw nullable ptr, not a TaggedVal shell).
 fn is_union_owning_ty(ty: &Type) -> bool {
-    if crate::repr::nullable_sealed_record(ty).is_some() { return false; }
-    if crate::repr::nullable_sum(ty).is_some() { return false; }
-    matches!(
-        ty,
-        Type::Union(_) | Type::TypeVar(_) | Type::Named(_) | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
-    )
+    lin_check::classify::classify(ty).is_boxed_union()
 }
 
 // Delegates to the shared `ir::is_concrete_rc_ty`; the alias keeps call-site names stable.
@@ -820,18 +815,7 @@ fn infer_fn(func: &mut LinFunction) {
 /// A type that participates in ownership (heap rc or boxed union) — only these have a meaningful
 /// borrow/own distinction. Mirrors the lowerer's `needs_owning` (kept local to avoid coupling).
 fn needs_owning_conv(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Str
-            | Type::StrLit(_)
-            | Type::Array(_)
-            | Type::FixedArray(_)
-            | Type::Object { .. }
-            | Type::Map { .. }
-            | Type::Iterator(_)
-            | Type::Function { .. }
-            | Type::Union(_)
-    ) || matches!(ty, Type::TypeVar(_)) // includes Json = TypeVar(u32::MAX)
+    lin_check::classify::classify(ty).needs_owning_conv()
 }
 
 /// Classify each temp USED by `instr` into a [`UseKind`]. Carry edges (Copy/Bind/Phi/no-op-Coerce)
