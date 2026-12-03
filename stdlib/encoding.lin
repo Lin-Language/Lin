@@ -10,6 +10,7 @@
 // Structural URL parsing (scheme, host, path, fragment) is out of scope — see std/url.
 import { fromCodePoints, byteAt, fromUtf8, toString, lengthBytes, join } from "std/string"
 import { length, push } from "std/array"
+import { toUInt8 } from "std/number"
 import { keys } from "std/object"
 import { for } from "std/iter"
 
@@ -335,11 +336,11 @@ val b64DecGo = (s: String, i: Int32, urlSafe: Boolean, acc: Int32, bits: Int32, 
       // End of input: flush the trailing partial group.
       mkError("base64: invalid length")
     else if bits == 2 then
-      push(out, (acc >> 4) & 255)
+      push(out, toUInt8((acc >> 4) & 255))
       out
     else if bits == 3 then
-      push(out, (acc >> 10) & 255)
-      push(out, (acc >> 2) & 255)
+      push(out, toUInt8((acc >> 10) & 255))
+      push(out, toUInt8((acc >> 2) & 255))
       out
     else
       out
@@ -364,9 +365,9 @@ val b64DecGo = (s: String, i: Int32, urlSafe: Boolean, acc: Int32, bits: Int32, 
       val acc2 = (acc << 6) | sx
       if bits == 3 then
         // Completed a 24-bit group -> 3 bytes; reset accumulator.
-        push(out, (acc2 >> 16) & 255)
-        push(out, (acc2 >> 8) & 255)
-        push(out, acc2 & 255)
+        push(out, toUInt8((acc2 >> 16) & 255))
+        push(out, toUInt8((acc2 >> 8) & 255))
+        push(out, toUInt8(acc2 & 255))
         b64DecGo(s, i + 1, urlSafe, 0, 0, sawPad, out)
       else
         b64DecGo(s, i + 1, urlSafe, acc2, bits + 1, sawPad, out)
@@ -409,7 +410,7 @@ val hexDecGo = (s: String, n: Int32, i: Int32, out: UInt8[]): UInt8[] | Error =>
     if hi == -1 || lo == -1 then
       mkError("hex: invalid character")
     else
-      push(out, (hi << 4) | lo)
+      push(out, toUInt8((hi << 4) | lo))
       hexDecGo(s, n, i + 2, out)
 
 // --- url / percent ---------------------------------------------------------
@@ -472,13 +473,13 @@ val pctDecGo = (s: String, n: Int32, i: Int32, out: UInt8[]): UInt8[] | Error =>
         if hi == -1 || lo == -1 then
           mkError("url: invalid percent-escape")
         else
-          push(out, (hi << 4) | lo)
+          push(out, toUInt8((hi << 4) | lo))
           pctDecGo(s, n, i + 3, out)
     else if c == 43 then
       push(out, 32)
       pctDecGo(s, n, i + 1, out)
     else
-      push(out, c)
+      push(out, toUInt8(c))
       pctDecGo(s, n, i + 1, out)
 
 // --- query string ----------------------------------------------------------
@@ -504,16 +505,16 @@ val queryDecGo = (s: String, n: Int32, i: Int32, out: UInt8[]): UInt8[] =>
       val hi = hexVal(byteAt(s, i + 1))
       val lo = hexVal(byteAt(s, i + 2))
       if hi != -1 && lo != -1 then
-        push(out, (hi << 4) | lo)
+        push(out, toUInt8((hi << 4) | lo))
         queryDecGo(s, n, i + 3, out)
       else
-        push(out, c)
+        push(out, toUInt8(c))
         queryDecGo(s, n, i + 1, out)
     else if c == 43 then
       push(out, 32)
       queryDecGo(s, n, i + 1, out)
     else
-      push(out, c)
+      push(out, toUInt8(c))
       queryDecGo(s, n, i + 1, out)
 
 // Byte-range substring [start, end) as a String. Emits each byte as a codepoint; the slice
