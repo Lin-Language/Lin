@@ -131,6 +131,15 @@ impl<'ctx> Codegen<'ctx> {
     /// (LinString*, LinArray*, sealed-struct*, LinMap*) — as opposed to a scalar (Int, Float, Bool,
     /// Null) whose payload is an integer or zero. Used to decide whether to retain the inner before
     /// releasing an owned box (e.g. a TAG_RECORD field-lookup result from `lin_record_get_field`).
+    /// A concrete heap `Index` result read through the union/`Named` string-key path that is a plain
+    /// unboxed pointer (borrowed from / owned by the container or box) and therefore needs a retain
+    /// to hand back +1. A sealed record (or sum) result is PROJECTED into a fresh +1 struct instead.
+    pub(crate) fn index_heap_result_needs_retain(ty: &Type) -> bool {
+        Self::result_is_heap_pointer(ty)
+            && Self::sealed_scalar_fields(ty).is_none()
+            && !Self::is_sum_type(ty)
+    }
+
     pub(crate) fn result_is_heap_pointer(ty: &Type) -> bool {
         matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_)
             | Type::Object { .. } | Type::Map { .. } | Type::Function { .. }

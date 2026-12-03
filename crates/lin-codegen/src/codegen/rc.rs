@@ -383,6 +383,7 @@ impl<'ctx> Codegen<'ctx> {
             // Opaque handles (e.g. TarEntry) are all boxed TaggedVal*; their release dispatches
             // through `lin_tagged_release` whose tag-specific arm decrements the box RC. Owning model.
             Type::Opaque(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
+            Type::Named(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
             _ => {} // scalars: nothing to release
         }
     }
