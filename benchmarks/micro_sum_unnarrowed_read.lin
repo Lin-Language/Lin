@@ -1,0 +1,43 @@
+// Micro: reading sum fields WITHOUT matching first (issue #87 stage 3, ADR-101): `e["id"]` (a field
+// every variant carries) and `e["l"]` / `e["x"]` (children some variants carry) on an un-narrowed
+// `Ex | Null`. Builds a depth-16 tree and walks it 20 times. Before ADR-101 each read materialized
+// the receiver's whole subtree into a map to look one key up (O(subtree) per read).
+import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "id": Int32, "v": Int64 }
+type Neg = { "k": "neg", "id": Int32, "x": Ex }
+type Add = { "k": "add", "id": Int32, "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Neg | Add
+val build = (d: Int32): Ex =>
+  if d <= 0 then
+    {
+      "k": "num",
+      "id": d,
+      "v": 1
+    }
+  else if d % 5 == 0 then
+    {
+      "k": "neg",
+      "id": d,
+      "x": build(d - 1)
+    }
+  else
+    {
+      "k": "add",
+      "id": d,
+      "l": build(d - 1),
+      "r": build(d - 1)
+    }
+val sumIds = (e: Ex | Null): Int64 =>
+  if e == null then
+    0
+  else
+    val i = e["id"]
+    val here: Int64 = if i == null then 0 else i
+    here + sumIds(e["l"]) + sumIds(e["r"]) + sumIds(e["x"])
+val t = build(16)
+var total: Int64 = 0
+range(0, 20).for(i =>
+  total = total + sumIds(t)
+)
+print(total)

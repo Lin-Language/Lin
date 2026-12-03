@@ -1,0 +1,32 @@
+// Micro: a sum whose variant record refers to its OWN alias (`type B = { "k": "b", "c": B | Null }`
+// inside `E = A | B`, issue #87 stage 3, ADR-101). The child is a nullable record slot. Builds
+// 2M short `E` values (a `B` with a 3-link chain, or an `A`) and walks each. Before ADR-101 the
+// self-referencing variant made `E` a boxed union (every `E` a string-keyed map).
+import { print } from "std/io"
+import { for, range } from "std/iter"
+type A = { "k": "a", "v": Int64 }
+type B = { "k": "b", "x": Int64, "c": B | Null }
+type E = A | B
+val chain = (n: Int64, acc: B | Null): B | Null => if n == 0 then acc else chain(n - 1, { "k": "b", "x": n, "c": acc })
+val mk = (i: Int64): E =>
+  if i % 7 == 0 then
+    { "k": "a", "v": i }
+  else
+    {
+      "k": "b",
+      "x": i,
+      "c": chain(3, null)
+    }
+val walk = (b: B | Null, acc: Int64): Int64 =>
+  match b
+    is B => walk(b["c"], acc + b["x"])
+    else => acc
+val tot = (e: E): Int64 =>
+  match e
+    is A => e["v"]
+    is B => walk(e["c"], e["x"])
+var total: Int64 = 0
+range(0, 2000000).for(i =>
+  total = total + tot(mk(i))
+)
+print(total)

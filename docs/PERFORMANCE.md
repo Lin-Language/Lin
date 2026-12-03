@@ -1218,6 +1218,19 @@ Release builds, `benchmarks/ab.sh`-style min of runs, machine shared (load ~10),
 
 **#186.** Already fixed on master by #200 (nullable-record raw path): the hot loops of `micro_match_nullable` and `micro_tailrec_walk` contain no `lin_matches_schema` or `lin_box_record` (the only remaining box is in the unused closure wrapper). Remaining `lin_matches_schema` uses are for multi-variant `P | Q | Null`, where the schema test is needed to tell `P` from `Q`.
 
+### 5.23 Nullable record fields, variant self-aliases and un-narrowed reads in sums (issue #87 stage 3, ADR-101) — 2026-12-03
+
+Release builds of master (`355853d8`) and this change, `benchmarks/ab.sh` (min of 5 runs, max RSS), machine shared with other builds.
+
+| Benchmark | Shape | Before | After |
+|---|---|---|---|
+| `micro_sum_nullable_record` | depth-20 tree, variants carry `Meta \| Null` | 1354 ms, 789 MB | 264 ms, 181 MB |
+| `micro_sum_variant_self_alias` | 2M `E = A \| B` values, `B` holds its own `B \| Null` | 490 ms, 6.9 MB | 115 ms, 7.1 MB |
+| `micro_sum_unnarrowed_read` | `e["id"]` / `e["l"]` / `e["x"]` without a match, depth 16, 20 walks | 2198 ms, 15.7 MB | 7 ms, 7.0 MB |
+| `sum_nullable_child` / `sum_nullable_param` | (unchanged shapes) | 196 / 115 ms | 216 / 117 ms (noise: 187-217 vs 189-195 interleaved) |
+
+Before, the first two shapes made the whole sum a boxed union (ADR-095 rule 4), and every un-narrowed field read materialized the receiver's subtree into a map to look one key up, so a walk that reads children without matching was O(n · depth). Now a nullable record field (including a variant's own `B | Null`) is an 8-byte pointer slot read as a borrowed load, and an un-narrowed read is a tag test plus a constant-offset load. `micro_sum_nullable_record` still spends part of its time in `meta(d)`: an `if … then { … } else null` returned as `Meta | Null` builds a boxed map and projects it (the literal is not directed at `Meta`), independent of the sum.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

@@ -624,6 +624,17 @@ pub(crate) fn lower_function_expr_with_id(
         ret_coerced = false;
         raw_ret
     };
+    // A BORROWED packed-pointer body value (a nullable-record / sum child read straight off its
+    // parent, `(w: W): Meta | Null => w["meta"]`, ADR-101) returned as is: the caller takes the
+    // result as a +1 it releases, so the return takes its own reference (it over-released the
+    // child before — a use-after-free once the parent was dropped).
+    if !ret_coerced
+        && !inner_builder.is_current_block_terminated()
+        && inner_builder.borrowed_packed.contains(&raw_ret)
+        && !inner_builder.is_owned_in_scope(raw_ret)
+    {
+        inner_builder.emit(Instruction::Retain { val: raw_ret, ty: body_ty.clone() });
+    }
     // `raw_ret` is normally KEPT alongside `ret_temp`: when the return coercion BOXES a concrete
     // heap value into a union/Json (`lin_box_object`/`_array`/`_str`/…), the box borrows
     // `raw_ret`'s pointer WITHOUT bumping its rc, so releasing `raw_ret` would free what the

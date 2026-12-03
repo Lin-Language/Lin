@@ -709,7 +709,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // call above — the predicate it evaluates is exactly the union of these two conditions.]
         // A boxed union arg into a `T | Null` sealed-record param is PROJECTED into a fresh +1
         // struct (#123 family): reclaim it with the call's arg scope.
-        register_nr_projection(arg, dst, arg_ty, param_ty, builder);
+        let _ = register_nr_projection(arg, dst, arg_ty, param_ty, builder);
         // A `Named` (unexpanded recursive-alias) arg into a SEALED scalar-record param — e.g. an
         // element read from a `Tree[]` field (`kids.for(k => walk(k))`) — is PROJECTED by the unbox
         // into a fresh +1 struct that the callee only borrows. Reclaim it with the call's arg scope,
@@ -1125,7 +1125,43 @@ pub(crate) fn try_lower_sum_literal(
             let is_nullable_child = self_name.as_deref().is_some_and(|n| {
                 variant_fields.as_ref().and_then(|vf| vf.get(k)).is_some_and(|ft| Type::is_nullable_named(ft, n))
             });
-            let t = if is_nullable_child {
+            // A NULLABLE RECORD field (`P | Null`, or a variant record's own `Named(B) | Null`,
+            // ADR-101): the slot holds a raw nullable `*sealed P`. Coerce the value to the slot
+            // type here (identity for `P` / `P | Null` / `null`, a fresh registered projection from
+            // a boxed source) so codegen stores the raw pointer and retains it for the node; the
+            // value's own registration (a fresh literal, a projection) is released by this scope.
+            let nullable_record_ty = if is_nullable_child {
+                None
+            } else {
+                variant_fields
+                    .as_ref()
+                    .and_then(|vf| vf.get(k))
+                    .filter(|ft| is_sum_nullable_record_slot(ft, self_name.as_deref()))
+                    .map(|ft| {
+                        // A variant's own `Named(B) | Null` slot holds the variant record itself:
+                        // coerce to that RESOLVED `{..B..} | Null`, so a boxed source is projected
+                        // into a sealed `B` (never left a box) without a name lookup.
+                        if Type::nullable_named_name(ft).is_some() {
+                            let vf = variant_fields.as_ref().unwrap().clone();
+                            Type::Union(vec![Type::sealed_object(vf), Type::Null])
+                        } else {
+                            ft.clone()
+                        }
+                    })
+            };
+            let t = if let Some(nr_ty) = nullable_record_ty {
+                let inner = crate::repr::nullable_sealed_record(&nr_ty)
+                    .map(|_| match &nr_ty {
+                        Type::Union(ms) => ms.iter().find(|m| !matches!(m, Type::Null)).cloned(),
+                        _ => None,
+                    })
+                    .flatten();
+                let (t_raw, raw_ty) = match inner.as_ref().and_then(|p| try_lower_sealed_literal(v, p, builder, ctx).map(|t| (t, p.clone()))) {
+                    Some(x) => x,
+                    None => (lower_expr(v, builder, ctx), v.ty()),
+                };
+                coerce_to_slot_type_owning_bind(t_raw, &raw_ty, &nr_ty, builder)
+            } else if is_nullable_child {
                 let ns_ty = nullable_sum_slot_ty(slot_ty);
                 // A nested literal is built straight into the child sum (`slot_ty`): its temp is
                 // already a `*SumNode`, so the coerce into `S | Null` is the identity (no
@@ -1254,6 +1290,16 @@ pub(crate) fn try_lower_sum_literal(
     Some(dst)
 }
 
+/// True when the variant field type `fty` of an eligible sum is a NULLABLE RECORD slot (ADR-101):
+/// `P | Null` with `P` a sealed record, or `Named(n) | Null` naming a variant record's own alias
+/// (not the sum's recursive self-name, which is a nullable SUM child slot).
+pub(crate) fn is_sum_nullable_record_slot(fty: &Type, self_name: Option<&str>) -> bool {
+    if crate::repr::nullable_sealed_record(fty).is_some() {
+        return true;
+    }
+    Type::nullable_named_name(fty).is_some_and(|n| Some(n.as_str()) != self_name)
+}
+
 /// The `S | Null` type of a nullable child slot of the eligible sum `sum_ty` (ADR-100): the
 /// flattened `Union([V1, …, Vn, Null])` the checker produces for `S | Null`.
 pub(crate) fn nullable_sum_slot_ty(sum_ty: &Type) -> Type {
@@ -1330,14 +1376,29 @@ pub(crate) fn is_fresh_ns_box(value_ty: &Type, slot_ty: &Type) -> bool {
     is_nullable_sum(value_ty) && is_union_ty(slot_ty)
 }
 
-pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) {
+/// Returns true when `coerced` was registered owned: the scope then releases it in full, so a
+/// caller must NOT also `FreeBoxShell` it (a double free of the shell).
+pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> bool {
     if coerced != t && (is_fresh_ns_projection(value_ty, slot_ty) || is_fresh_ns_box(value_ty, slot_ty)) {
         builder.register_owned(coerced, slot_ty.clone());
-        return;
+        return true;
     }
-    if coerced != t && is_fresh_nr_projection(value_ty, slot_ty) {
+    if coerced != t && (is_fresh_nr_projection(value_ty, slot_ty) || is_fresh_nr_box(value_ty, slot_ty)) {
         builder.register_owned(coerced, slot_ty.clone());
+        return true;
     }
+    false
+}
+
+/// A raw nullable record (`P | Null`, resolved) coerced into a BOXED union / Json slot: codegen's
+/// `box_nullable_record` builds a FRESH +1 box (`lin_box_record` retains the struct; null is the
+/// null box), independent of the source. Nothing else reclaims it (a borrowed field read printed
+/// or passed to a Json param leaked one box + struct reference per evaluation).
+pub(crate) fn is_fresh_nr_box(value_ty: &Type, slot_ty: &Type) -> bool {
+    is_nullable_sealed_record(value_ty)
+        && is_union_ty(slot_ty)
+        && !matches!(slot_ty, Type::Named(_))
+        && !crate::repr::is_named_nullable_union(slot_ty)
 }
 
 
@@ -1439,7 +1500,7 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
         // fresh independent boxed map; the source node keeps its own scope. Own the box (#159).
         builder.register_owned(coerced, slot_ty.clone());
     } else {
-        register_nr_projection(t, coerced, value_ty, slot_ty, builder);
+        let _ = register_nr_projection(t, coerced, value_ty, slot_ty, builder);
     }
     coerced
 }

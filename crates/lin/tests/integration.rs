@@ -26366,7 +26366,7 @@ fn test_sum_nullable_child_slots_are_unboxed() {
     // Issue #87 stage 2 (ADR-100): a sum whose variant children are `Expr | Null` is a SumNode (the
     // gate admits the nullable self-child because `Expr` is a registered sum alias), and a walk reads
     // the child by constant offset — no boxed-map lookups. A variant record's OWN nullable alias
-    // (`B | Null` inside `B`) is not the sum and keeps the boxed representation.
+    // (`B | Null` inside `B`) is not the sum: since stage 3 (ADR-101) it is a nullable record slot.
     let ir = build_ir(r#"import { print } from "std/io"
 type Num = { "k": "num", "v": Int64 }
 type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
@@ -26393,7 +26393,8 @@ type E = A | B
 val e1: E = { "k": "b", "c": { "k": "b", "c": null, "n": 1 }, "n": 2 }
 print(e1)
 "#);
-    assert!(!ir2.contains("call ptr @lin_sumnode_alloc("), "a variant's own nullable alias is not a sum child");
+    // Stage 3 (ADR-101): the variant's own `B | Null` is a nullable RECORD slot, so the sum is a SumNode.
+    assert!(ir2.contains("call ptr @lin_sumnode_alloc("), "a variant's own nullable alias is a nullable record slot");
 }
 
 #[test]
@@ -26431,6 +26432,766 @@ export val total = (d: Int32): Int64 => sumN(build(d))
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "8", "round {round}");
     }
     assert!(dir.join(".lin-cache").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_sum_nullable_record_fields_construct_read_eq_containers() {
+    // Issue #87 stage 3 (ADR-101): a sum whose variants carry a NULLABLE RECORD field (`Meta | Null`)
+    // is a SumNode with an inline nullable sealed-record slot (it was a boxed union, ADR-095 rule 4).
+    // Construction with null and non-null records (literals and calls), match + read, a tail-recursive
+    // walk, depth >= 3, `==`, toString / interpolation, arrays, maps, AnyVal and `fromJson` round trips,
+    // closure capture and `async`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { push } from "std/array"
+import { map, reduce } from "std/iter"
+import { fromJson } from "std/json"
+type Meta = { "line": Int32, "file": String }
+type Num = { "k": "num", "v": Int64, "meta": Meta | Null }
+type Add = { "k": "add", "meta": Meta | Null, "l": Expr, "r": Expr }
+type Expr = Num | Add
+val meta = (d: Int32): Meta | Null => if d % 2 == 0 then { "line": d, "file": "f${d}" } else null
+val build = (d: Int32): Expr =>
+  if d == 0 then
+    { "k": "num", "v": 1, "meta": meta(d) }
+  else
+    { "k": "add", "meta": meta(d), "l": build(d - 1), "r": build(d - 1) }
+val lines = (e: Expr): Int64 =>
+  match e
+    is Num =>
+      val m = e["meta"]
+      match m
+        is Meta => e["v"] + m["line"]
+        else => e["v"]
+    is Add =>
+      val m = e["meta"]
+      val here: Int64 = match m
+        is Meta => m["line"]
+        else => 0
+      here + lines(e["l"]) + lines(e["r"])
+// tail-recursive walk down the left spine, reading the nullable record each step
+val spine = (e: Expr, acc: Int64): Int64 =>
+  match e
+    is Add =>
+      val m = e["meta"]
+      spine(e["l"], acc + (if m == null then 100 else 1))
+    is Num => acc
+// construct with literal null and non-null meta
+val a: Expr = { "k": "add", "meta": { "line": 7, "file": "a.lin" }, "l": { "k": "num", "v": 2, "meta": null }, "r": { "k": "num", "v": 3, "meta": { "line": 1, "file": "b" } } }
+val b: Expr = { "k": "add", "meta": null, "l": a, "r": a }
+print(a)
+print(b)
+print(lines(a))
+print(lines(b))
+print(lines(build(4)))
+print(spine(build(5), 0))
+// ==, toString
+print(a == a)
+print(a == b)
+val a2: Expr = { "k": "add", "meta": { "line": 7, "file": "a.lin" }, "l": { "k": "num", "v": 2, "meta": null }, "r": { "k": "num", "v": 3, "meta": { "line": 1, "file": "b" } } }
+print(a == a2)
+print("${build(1)}")
+// arrays and maps
+val xs: Expr[] = [a, b, build(2)]
+print(xs.map(x => lines(x)))
+val ys: Expr[] = []
+push(ys, build(1))
+push(ys, a)
+print(ys)
+val m: { String: Expr } = { "a": a, "b": b }
+val ma = m["a"]
+match ma
+  is Add => print(ma["meta"])
+  else => print("none")
+print(m)
+// AnyVal round trip and fromJson
+val j: AnyVal = a
+print(j)
+val back = Expr.fromJson({ "k": "add", "meta": { "line": 4, "file": "z" }, "l": { "k": "num", "v": 5, "meta": null }, "r": { "k": "num", "v": 6, "meta": null } })
+match back
+  is Error => print("error")
+  else =>
+    print(back)
+    print(lines(back))
+val rt = Expr.fromJson(j)
+match rt
+  is Error => print("error")
+  else => print(rt == a)
+// closures and async
+val f = () => lines(a)
+print(f())
+val p = async(() => lines(a) + lines(b))
+print(await(p))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"k": "add", "meta": {"line": 7, "file": "a.lin"}, "l": {"k": "num", "v": 2, "meta": null}, "r": {"k": "num", "v": 3, "meta": {"line": 1, "file": "b"}}}"#,
+            r#"{"k": "add", "meta": null, "l": {"k": "add", "meta": {"line": 7, "file": "a.lin"}, "l": {"k": "num", "v": 2, "meta": null}, "r": {"k": "num", "v": 3, "meta": {"line": 1, "file": "b"}}}, "r": {"k": "add", "meta": {"line": 7, "file": "a.lin"}, "l": {"k": "num", "v": 2, "meta": null}, "r": {"k": "num", "v": 3, "meta": {"line": 1, "file": "b"}}}}"#,
+            r#"13"#,
+            r#"26"#,
+            r#"28"#,
+            r#"302"#,
+            r#"true"#,
+            r#"false"#,
+            r#"true"#,
+            r#"{"k": "add", "meta": null, "l": {"k": "num", "v": 1, "meta": {"line": 0, "file": "f0"}}, "r": {"k": "num", "v": 1, "meta": {"line": 0, "file": "f0"}}}"#,
+            r#"[13, 26, 6]"#,
+            r#"[{"k": "add", "meta": null, "l": {"k": "num", "v": 1, "meta": {"line": 0, "file": "f0"}}, "r": {"k": "num", "v": 1, "meta": {"line": 0, "file": "f0"}}}, {"k": "add", "meta": {"line": 7, "file": "a.lin"}, "l": {"k": "num", "v": 2, "meta": null}, "r": {"k": "num", "v": 3, "meta": {"line": 1, "file": "b"}}}]"#,
+            r#"{"line": 7, "file": "a.lin"}"#,
+            r#"{"a": {"k": "add", "meta": {"line": 7, "file": "a.lin"}, "l": {"k": "num", "v": 2, "meta": null}, "r": {"k": "num", "v": 3, "meta": {"line": 1, "file": "b"}}}, "b": {"k": "add", "meta": null, "l": {"k": "add", "meta": {"line": 7, "file": "a.lin"}, "l": {"k": "num", "v": 2, "meta": null}, "r": {"k": "num", "v": 3, "meta": {"line": 1, "file": "b"}}}, "r": {"k": "add", "meta": {"line": 7, "file": "a.lin"}, "l": {"k": "num", "v": 2, "meta": null}, "r": {"k": "num", "v": 3, "meta": {"line": 1, "file": "b"}}}}}"#,
+            r#"{"k": "add", "meta": {"line": 7, "file": "a.lin"}, "l": {"k": "num", "v": 2, "meta": null}, "r": {"k": "num", "v": 3, "meta": {"line": 1, "file": "b"}}}"#,
+            r#"{"k": "add", "meta": {"line": 4, "file": "z"}, "l": {"k": "num", "v": 5, "meta": null}, "r": {"k": "num", "v": 6, "meta": null}}"#,
+            r#"15"#,
+            r#"true"#,
+            r#"13"#,
+            r#"39"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_variant_own_nullable_alias_slots() {
+    // Issue #87 stage 3 (ADR-101): a variant record that refers to its OWN alias (`B | Null` inside
+    // `type B`, with `E = A | B`) stores the child as a nullable RECORD slot (a raw `*sealed B`, the
+    // same value a `B | Null` has everywhere else), not as a sum child. Construction, match + child read,
+    // a 20000-deep tail-recursive walk, `==`, interpolation, arrays, maps, AnyVal, `fromJson`, closures,
+    // `async`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { push } from "std/array"
+import { map } from "std/iter"
+import { fromJson } from "std/json"
+type A = { "k": "a", "v": Int64 }
+type B = { "k": "b", "x": Int64, "c": B | Null }
+type E = A | B
+val chain = (n: Int64): B | Null => if n == 0 then null else { "k": "b", "x": n, "c": chain(n - 1) }
+val mk = (n: Int64): E => if n == 0 then { "k": "a", "v": 7 } else { "k": "b", "x": n, "c": chain(n - 1) }
+val sumB = (b: B | Null, acc: Int64): Int64 =>
+  match b
+    is B => sumB(b["c"], acc + b["x"])
+    else => acc
+val tot = (e: E): Int64 =>
+  match e
+    is A => e["v"]
+    is B => sumB(e, 0)
+// reads the child straight off the narrowed variant
+val firstChild = (e: E): Int64 =>
+  match e
+    is B =>
+      val c = e["c"]
+      match c
+        is B => c["x"]
+        else => -1
+    is A => -2
+print(tot(mk(5)))
+print(mk(3))
+print(firstChild(mk(3)))
+print(firstChild(mk(1)))
+print(firstChild(mk(0)))
+val lit: E = { "k": "b", "x": 1, "c": { "k": "b", "x": 2, "c": { "k": "b", "x": 3, "c": null } } }
+print(lit)
+print(tot(lit))
+val nul: E = { "k": "b", "x": 4, "c": null }
+print(nul)
+print(lit == lit)
+print(lit == nul)
+print(mk(3) == mk(3))
+print("${nul}")
+val xs: E[] = [lit, nul, mk(2)]
+print(xs.map(x => tot(x)))
+val ys: E[] = []
+push(ys, mk(2))
+print(ys)
+val m: { String: E } = { "l": lit }
+print(m["l"])
+val j: AnyVal = lit
+print(j)
+val back = E.fromJson(j)
+match back
+  is Error => print("error")
+  else => print(tot(back))
+val parsed = E.fromJson({ "k": "b", "x": 10, "c": { "k": "b", "x": 20, "c": null } })
+match parsed
+  is Error => print("error")
+  else =>
+    print(parsed)
+    print(tot(parsed))
+val f = () => tot(lit)
+print(f())
+val p = async(() => tot(lit) + tot(mk(4)))
+print(await(p))
+// deep chain, tail-recursive walk
+print(tot(mk(20000)))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"15"#,
+            r#"{"k": "b", "x": 3, "c": {"k": "b", "x": 2, "c": {"k": "b", "x": 1, "c": null}}}"#,
+            r#"2"#,
+            r#"-1"#,
+            r#"-2"#,
+            r#"{"k": "b", "x": 1, "c": {"k": "b", "x": 2, "c": {"k": "b", "x": 3, "c": null}}}"#,
+            r#"6"#,
+            r#"{"k": "b", "x": 4, "c": null}"#,
+            r#"true"#,
+            r#"false"#,
+            r#"true"#,
+            r#"{"k": "b", "x": 4, "c": null}"#,
+            r#"[6, 4, 3]"#,
+            r#"[{"k": "b", "x": 2, "c": {"k": "b", "x": 1, "c": null}}]"#,
+            r#"{"k": "b", "x": 1, "c": {"k": "b", "x": 2, "c": {"k": "b", "x": 3, "c": null}}}"#,
+            r#"{"k": "b", "x": 1, "c": {"k": "b", "x": 2, "c": {"k": "b", "x": 3, "c": null}}}"#,
+            r#"6"#,
+            r#"{"k": "b", "x": 10, "c": {"k": "b", "x": 20, "c": null}}"#,
+            r#"30"#,
+            r#"6"#,
+            r#"16"#,
+            r#"200010000"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_unnarrowed_field_reads() {
+    // Issue #87 stage 3 (ADR-101): `e["f"]` on a sum or `S | Null` value WITHOUT matching first reads
+    // the field off the node (a tag switch; a variant without the field reads Null) instead of
+    // materializing the whole subtree. Fields common to every variant, fields of some variants,
+    // children (nullable and not), nullable records, strings, scalars; walks that never match
+    // (plain and tail-recursive), a narrowed top-level `val` read from a closure, a sub-union-narrowed
+    // local, arrays, maps and `async`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+import { push } from "std/array"
+import { map, reduce } from "std/iter"
+type Meta = { "line": Int32, "file": String }
+type Num = { "k": "num", "id": Int32, "v": Int64, "meta": Meta | Null }
+type Add = { "k": "add", "id": Int32, "l": Ex | Null, "r": Ex | Null, "meta": Meta | Null }
+type Neg = { "k": "neg", "id": Int32, "x": Ex, "name": String }
+type Ex = Num | Add | Neg
+val meta = (d: Int32): Meta | Null => if d % 2 == 0 then { "line": d, "file": "m" } else null
+val build = (d: Int32): Ex =>
+  if d <= 0 then { "k": "num", "id": d, "v": 1, "meta": meta(d) }
+  else if d % 3 == 0 then { "k": "neg", "id": d, "x": build(d - 1), "name": "n${d}" }
+  else { "k": "add", "id": d, "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 2), "meta": meta(d) }
+// un-narrowed reads: a field common to every variant, a field of some variants, children
+val idOf = (e: Ex): Int32 | Null => e["id"]
+val leftOf = (e: Ex): Ex | Null => e["l"]
+val xOf = (e: Ex): Ex | Null => e["x"]
+val metaOf = (e: Ex): Meta | Null => e["meta"]
+val nameOf = (e: Ex): String | Null => e["name"]
+val vOf = (e: Ex | Null): Int64 | Null => e["v"]
+// a walk that never matches: follow `l`, else `x`, through `Ex | Null`
+val spine = (e: Ex | Null, acc: Int32): Int32 =>
+  if e == null then acc
+  else
+    val l = e["l"]
+    if l != null then spine(l, acc + 1) else spine(e["x"], acc + 1)
+// tail-recursive walk straight down the left children, reading through the un-narrowed receiver
+val lefts = (e: Ex | Null, acc: Int32): Int32 => if e == null then acc else lefts(e["l"], acc + 1)
+val sumIds = (e: Ex | Null): Int32 =>
+  if e == null then 0
+  else
+    val i = e["id"]
+    val here: Int32 = if i == null then 0 else i
+    here + sumIds(e["l"]) + sumIds(e["r"]) + sumIds(e["x"])
+val t = build(7)
+print(idOf(t))
+print(leftOf(t))
+print(xOf(t))
+print(metaOf(t))
+print(metaOf(build(1)))
+print(nameOf(t))
+print(nameOf(build(3)))
+print(vOf(build(0)))
+print(vOf(t))
+print(vOf(null))
+print(spine(t, 0))
+print(lefts(t, 0))
+print(sumIds(t))
+print(sumIds(build(12)))
+// chained un-narrowed reads, ==, toString
+print(t["l"])
+print(leftOf(t) == t["l"])
+print(toString(metaOf(build(2))))
+print("${t["id"]}")
+// narrowed variant of a top-level val read from a closure
+val f = () =>
+  match t
+    is Add => t["id"]
+    else => 0
+print(f())
+val g = () =>
+  match t
+    is Add => t["l"]
+    else => null
+print(g())
+// sub-union narrowed local
+val h = (e: Ex): Int32 | Null =>
+  match e
+    is Num => 0
+    else => e["id"]
+print(h(t))
+// arrays, maps, closures and async
+val xs: Ex[] = [t, build(3), build(0)]
+print(xs.map(x => idOf(x)))
+val m: { String: Ex } = { "t": t }
+print(m["t"]["id"])
+val p = async(() => sumIds(t))
+print(await(p))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"7"#,
+            r#"{"k": "neg", "id": 6, "x": {"k": "add", "id": 5, "l": {"k": "add", "id": 4, "l": {"k": "neg", "id": 3, "x": {"k": "add", "id": 2, "l": {"k": "add", "id": 1, "l": {"k": "num", "id": 0, "v": 1, "meta": {"line": 0, "file": "m"}}, "r": {"k": "num", "id": -1, "v": 1, "meta": null}, "meta": null}, "r": null, "meta": {"line": 2, "file": "m"}}, "name": "n3"}, "r": null, "meta": {"line": 4, "file": "m"}}, "r": {"k": "neg", "id": 3, "x": {"k": "add", "id": 2, "l": {"k": "add", "id": 1, "l": {"k": "num", "id": 0, "v": 1, "meta": {"line": 0, "file": "m"}}, "r": {"k": "num", "id": -1, "v": 1, "meta": null}, "meta": null}, "r": null, "meta": {"line": 2, "file": "m"}}, "name": "n3"}, "meta": null}, "name": "n6"}"#,
+            r#"null"#,
+            r#"null"#,
+            r#"null"#,
+            r#"null"#,
+            r#"n3"#,
+            r#"1"#,
+            r#"null"#,
+            r#"null"#,
+            r#"8"#,
+            r#"2"#,
+            r#"51"#,
+            r#"169"#,
+            r#"{"k": "neg", "id": 6, "x": {"k": "add", "id": 5, "l": {"k": "add", "id": 4, "l": {"k": "neg", "id": 3, "x": {"k": "add", "id": 2, "l": {"k": "add", "id": 1, "l": {"k": "num", "id": 0, "v": 1, "meta": {"line": 0, "file": "m"}}, "r": {"k": "num", "id": -1, "v": 1, "meta": null}, "meta": null}, "r": null, "meta": {"line": 2, "file": "m"}}, "name": "n3"}, "r": null, "meta": {"line": 4, "file": "m"}}, "r": {"k": "neg", "id": 3, "x": {"k": "add", "id": 2, "l": {"k": "add", "id": 1, "l": {"k": "num", "id": 0, "v": 1, "meta": {"line": 0, "file": "m"}}, "r": {"k": "num", "id": -1, "v": 1, "meta": null}, "meta": null}, "r": null, "meta": {"line": 2, "file": "m"}}, "name": "n3"}, "meta": null}, "name": "n6"}"#,
+            r#"true"#,
+            r#"{"line": 2, "file": "m"}"#,
+            r#"7"#,
+            r#"7"#,
+            r#"{"k": "neg", "id": 6, "x": {"k": "add", "id": 5, "l": {"k": "add", "id": 4, "l": {"k": "neg", "id": 3, "x": {"k": "add", "id": 2, "l": {"k": "add", "id": 1, "l": {"k": "num", "id": 0, "v": 1, "meta": {"line": 0, "file": "m"}}, "r": {"k": "num", "id": -1, "v": 1, "meta": null}, "meta": null}, "r": null, "meta": {"line": 2, "file": "m"}}, "name": "n3"}, "r": null, "meta": {"line": 4, "file": "m"}}, "r": {"k": "neg", "id": 3, "x": {"k": "add", "id": 2, "l": {"k": "add", "id": 1, "l": {"k": "num", "id": 0, "v": 1, "meta": {"line": 0, "file": "m"}}, "r": {"k": "num", "id": -1, "v": 1, "meta": null}, "meta": null}, "r": null, "meta": {"line": 2, "file": "m"}}, "name": "n3"}, "meta": null}, "name": "n6"}"#,
+            r#"7"#,
+            r#"[7, 3, 0]"#,
+            r#"7"#,
+            r#"51"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_stage3_shapes_loop_mem_capped() {
+    // Issue #87 stage 3 (ADR-101): build / walk / compare / stringify trees with nullable record fields,
+    // a variant self-alias chain and un-narrowed reads in a loop under the memory cap.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map, reduce } from "std/iter"
+type Meta = { "line": Int32, "file": String }
+type Num = { "k": "num", "id": Int32, "v": Int32, "meta": Meta | Null }
+type Add = { "k": "add", "id": Int32, "l": Ex | Null, "r": Ex | Null, "meta": Meta | Null }
+type Neg = { "k": "neg", "id": Int32, "x": Ex }
+type Ex = Num | Add | Neg
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "x": Int32, "c": B | Null }
+type E = A | B
+val meta = (d: Int32): Meta | Null => if d % 2 == 0 then { "line": d, "file": "m" } else null
+val build = (d: Int32): Ex =>
+  if d <= 0 then { "k": "num", "id": d, "v": 1, "meta": meta(d) }
+  else if d % 3 == 0 then { "k": "neg", "id": d, "x": build(d - 1) }
+  else { "k": "add", "id": d, "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 2), "meta": meta(d) }
+val lines = (e: Ex | Null): Int32 => match e
+  is Num =>
+    val m = e["meta"]
+    match m
+      is Meta => e["v"] + m["line"]
+      else => e["v"]
+  is Add =>
+    val m = e["meta"]
+    val here: Int32 = match m
+      is Meta => m["line"]
+      else => 0
+    here + lines(e["l"]) + lines(e["r"])
+  is Neg => lines(e["x"])
+  else => 0
+val ids = (e: Ex | Null): Int32 =>
+  if e == null then 0
+  else
+    val i = e["id"]
+    val here: Int32 = if i == null then 0 else i
+    here + ids(e["l"]) + ids(e["r"]) + ids(e["x"])
+val chain = (n: Int32, acc: B | Null): B | Null => if n == 0 then acc else chain(n - 1, { "k": "b", "x": n, "c": acc })
+val mkE = (n: Int32): E => if n == 0 then { "k": "a", "v": 7 } else { "k": "b", "x": n, "c": chain(n - 1, null) }
+val walkB = (b: B | Null, acc: Int32): Int32 => match b
+  is B => walkB(b["c"], acc + b["x"])
+  else => acc
+val tot = (e: E): Int32 => match e
+  is A => e["v"]
+  is B => walkB(e["c"], e["x"])
+val childOf = (e: E): B | Null => e["c"]
+var total = 0
+var same = 0
+range(0, 20000).for(i =>
+  val t = build(6)
+  total = total + lines(t) + ids(t)
+  val mt = t["meta"]
+  if mt == null then total = total + 1
+  if t == build(6) then same = same + 1
+  if toString(t) == "" then same = same - 1
+  val xs: Ex[] = [t, build(2)]
+  total = total + xs.map(x => ids(x)).reduce(0, (a, b) => a + b)
+  val e = mkE(i % 5)
+  total = total + tot(e) + walkB(childOf(e), 0)
+  if e == mkE(i % 5) then same = same + 1
+)
+print(total)
+print(same)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"1448000"#,
+            r#"40000"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_stage3_shapes_are_unboxed() {
+    // Issue #87 stage 3 (ADR-101): a nullable record field and a variant's own nullable alias keep the
+    // sum a SumNode, and the walks read straight off the node: no boxed-map lookups and no subtree
+    // materialization, including an un-narrowed `e["id"]` / `e["l"]` read.
+    let fn_body = |ir: &str, name: &str| -> String {
+        let start = ir.lines().position(|l| l.starts_with("define") && l.contains(&format!("@{name}("))).expect("fn defined");
+        let start = ir.lines().take(start).map(|l| l.len() + 1).sum::<usize>();
+        let body = &ir[start..];
+        body[..body.find("\n}\n").unwrap()].to_string()
+    };
+    let ir = build_ir(r#"import { print } from "std/io"
+type Meta = { "line": Int32, "col": Int32 }
+type Num = { "k": "num", "id": Int32, "v": Int64, "meta": Meta | Null }
+type Add = { "k": "add", "id": Int32, "meta": Meta | Null, "l": Expr | Null, "r": Expr | Null }
+type Expr = Num | Add
+val mk = (d: Int32): Expr =>
+  if d == 0 then { "k": "num", "id": d, "v": 1, "meta": null } else { "k": "add", "id": d, "meta": { "line": d, "col": 1 }, "l": mk(d - 1), "r": null }
+val lines = (e: Expr | Null): Int64 => match e
+  is Num => e["v"]
+  is Add =>
+    val m = e["meta"]
+    val here: Int64 = match m
+      is Meta => m["line"]
+      else => 0
+    here + lines(e["l"]) + lines(e["r"])
+  else => 0
+val ids = (e: Expr | Null): Int64 =>
+  if e == null then 0
+  else
+    val i = e["id"]
+    val here: Int64 = if i == null then 0 else i
+    here + ids(e["l"])
+print(lines(mk(3)) + ids(mk(3)))
+"#);
+    assert!(ir.contains("call ptr @lin_sumnode_alloc("), "a sum with a nullable record field must be a SumNode");
+    for f in ["lines", "ids"] {
+        let body = fn_body(&ir, f);
+        assert!(!body.contains("lin_map_get") && !body.contains("lin_object_get") && !body.contains("lin_summat"),
+            "{f} must read fields off the node, not a boxed map:\n{body}");
+    }
+    let ir2 = build_ir(r#"import { print } from "std/io"
+type A = { "k": "a", "n": Int64 }
+type B = { "k": "b", "c": B | Null, "n": Int64 }
+type E = A | B
+val walk = (b: B | Null, acc: Int64): Int64 => match b
+  is B => walk(b["c"], acc + b["n"])
+  else => acc
+val tot = (e: E): Int64 => match e
+  is A => e["n"]
+  is B => walk(e["c"], e["n"])
+val e1: E = { "k": "b", "c": { "k": "b", "c": null, "n": 1 }, "n": 2 }
+print(tot(e1))
+"#);
+    assert!(ir2.contains("call ptr @lin_sumnode_alloc("), "a variant's own nullable alias keeps the sum a SumNode");
+    let body = fn_body(&ir2, "tot");
+    assert!(!body.contains("lin_map_get") && !body.contains("lin_summat"), "tot must read the child slot:\n{body}");
+}
+
+#[test]
+fn test_sum_variant_self_alias_cached_import() {
+    // Issue #87 stage 3 (ADR-101): the sum gate admits a variant's own `B | Null` only when `B` is a
+    // registered RECORD alias. A module served from `.lin-cache` must re-register its record aliases
+    // (`TypedModule.sum_aliases`), or a warm build would box a sum a cold build unboxed.
+    let dir = std::env::temp_dir().join(format!("lin_sum_record_alias_cache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("chain.lin"), r#"type A = { "k": "a", "v": Int64 }
+type B = { "k": "b", "x": Int64, "c": B | Null }
+export type E = A | B
+val chain = (n: Int64): B | Null => if n == 0 then null else { "k": "b", "x": n, "c": chain(n - 1) }
+val walk = (b: B | Null, acc: Int64): Int64 => match b
+  is B => walk(b["c"], acc + b["x"])
+  else => acc
+val mk = (n: Int64): E => if n == 0 then { "k": "a", "v": 7 } else { "k": "b", "x": n, "c": chain(n - 1) }
+export val total = (n: Int64): Int64 => match mk(n)
+  is A => 7
+  is B => walk(mk(n)["c"], n)
+"#).unwrap();
+    std::fs::write(dir.join("main.lin"), "import { total } from \"chain\"\nimport { print } from \"std/io\"\nprint(total(6))\n").unwrap();
+    let bin = dir.join("mainbin");
+    for round in 0..2 {
+        let b = lin_cmd()
+            .env("LIN_VERIFY_RC", "strict")
+            .env("LIN_EMIT_IR", "1")
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .expect("failed to invoke lin");
+        assert!(b.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&b.stderr));
+        let ll = fs::read_to_string(dir.join("mainbin.ll")).unwrap_or_default();
+        assert!(ll.contains("call ptr @lin_sumnode_alloc("), "round {round}: the imported sum must stay unboxed");
+        let out = std::process::Command::new(&bin).output().expect("run");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "21", "round {round}");
+    }
+    assert!(dir.join(".lin-cache").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_borrowed_nullable_record_field_returned_is_owned() {
+    // ADR-101: a function returning a nullable-record field read straight off its parent (a borrowed
+    // pointer) must hand the caller its own reference; it over-released the child before (the caller
+    // releases the call result), a use-after-free once the parent was dropped. Also: printing such a
+    // read boxes it into a fresh box that is now released (it leaked one box per print).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Meta = { "line": Int32, "file": String }
+type W = { "w": Int32, "meta": Meta | Null }
+val gm = (w: W): Meta | Null => w["meta"]
+val meta = (n: Int32): Meta | Null => if n % 2 == 0 then { "line": n, "file": "f" } else null
+val mk = (n: Int32): W => { "w": n, "meta": meta(n) }
+var total = 0
+range(0, 20000).for(i =>
+  val m = gm(mk(i))
+  match m
+    is Meta => total = total + m["line"]
+    else => total = total + 1
+)
+print(total)
+print(gm(mk(4)))
+"#);
+    assert_eq!(output, vec!["100000000", r#"{"line": 4, "file": "f"}"#]);
+}
+
+#[test]
+fn test_sum_spread_materializes_the_node() {
+    // A sum value (a `*SumNode`) spread into an object literal is materialized first: the spread
+    // walked the raw node as a map and crashed (every SumNode sum, found with #87 stage 3).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Meta = { "line": Int32 }
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null, "meta": Meta | Null }
+type Expr = Num | Add
+val z: Expr = { "k": "add", "l": { "k": "num", "v": 5 }, "r": null, "meta": { "line": 3 } }
+val sp = { ...z }
+print(sp)
+val n: Expr | Null = z
+val sp2 = { ...n, "extra": 1 }
+print(sp2)
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"k": "add", "l": {"k": "num", "v": 5}, "r": null, "meta": {"line": 3}}"#,
+            r#"{"k": "add", "l": {"k": "num", "v": 5}, "r": null, "meta": {"line": 3}, "extra": 1}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_unnarrowed_nullable_record_chains() {
+    // ADR-101: a chained read through a nullable record (or a variant self-alias) field read off an
+    // un-narrowed sum (`e["meta"]["line"]`, `z["c"]["c"]["x"]`) takes the null-guarded offset path;
+    // the raw slot pointer was read as a boxed union and every chain read `null`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Meta = { "line": Int32, "file": String }
+type Num = { "k": "num", "v": Int64, "meta": Meta | Null }
+type Add = { "k": "add", "meta": Meta | Null, "l": Expr, "r": Expr }
+type Expr = Num | Add
+val a: Expr = { "k": "add", "meta": { "line": 7, "file": "a.lin" }, "l": { "k": "num", "v": 2, "meta": null }, "r": { "k": "num", "v": 3, "meta": { "line": 1, "file": "b" } } }
+val lineOf = (e: Expr): Int32 | Null => e["meta"]["line"]
+print(lineOf(a))
+print(lineOf({ "k": "num", "v": 2, "meta": null }))
+match a
+  is Add => print(a["meta"]["file"])
+  else => print("no")
+val narrowed = (e: Expr): String | Null =>
+  match e
+    is Add => e["meta"]["file"]
+    else => null
+print(narrowed(a))
+val f = () =>
+  match a
+    is Add => a["meta"]["line"]
+    else => 0
+print(f())
+type A = { "k": "a", "v": Int64 }
+type B = { "k": "b", "x": Int64, "c": B | Null }
+type E = A | B
+val z: E = { "k": "b", "x": 1, "c": { "k": "b", "x": 2, "c": { "k": "b", "x": 3, "c": null } } }
+print(z["c"]["x"])
+print(z["c"]["c"]["x"])
+val g = (e: E): Int64 | Null => e["c"]["c"]["x"]
+print(g(z))
+"#);
+    assert_eq!(output, vec!["7", "null", "a.lin", "a.lin", "7", "2", "3", "3"]);
+}
+
+#[test]
+fn test_nullable_record_into_anyval_var_cell_global_no_double_free() {
+    // #223 review: a `P | Null` stored into an AnyVal `var` (module global, captured cell, local) is
+    // boxed into a fresh box the scope now releases in full; the store paths also freed its shell,
+    // a double free (heap corruption: the program hung at exit). Looped under the memory cap.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Meta = { "line": Int32, "file": String }
+val mk = (n: Int32): Meta | Null => if n % 2 == 0 then null else { "line": n, "file": "f" }
+var x: AnyVal = null
+x = mk(1)
+print(x)
+var y: AnyVal = mk(1)
+print(y)
+var g: AnyVal = null
+val setG = (n: Int32) =>
+  g = mk(n)
+setG(3)
+print(g)
+var c: AnyVal = null
+range(0, 100000).for(i =>
+  c = mk(i)
+  setG(i)
+)
+print(c)
+print(g)
+val f = (n: Int32) =>
+  var z: AnyVal = mk(n)
+  val h = () =>
+    z = mk(n + 2)
+  h()
+  z
+print(f(5))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"line": 1, "file": "f"}"#,
+            r#"{"line": 1, "file": "f"}"#,
+            r#"{"line": 3, "file": "f"}"#,
+            r#"{"line": 99999, "file": "f"}"#,
+            r#"{"line": 99999, "file": "f"}"#,
+            r#"{"line": 7, "file": "f"}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_child_named_like_an_imported_record_stays_a_sum_child() {
+    // #223 review: the record-alias registry is keyed by name AND layout, and a `Named(n) | Null`
+    // is a record slot only when `n` is the enclosing variant's own record. A user sum named like a
+    // stdlib record (`std/datetime` exports `Duration = { "millis": Int64 }`) has `Duration | Null`
+    // SUM children; they were stored as sealed-record slots (crash).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { millis } from "std/datetime"
+type Num = { "k": "num", "v": Int64 }
+type Add = { "k": "add", "l": Duration | Null, "r": Duration | Null }
+type Duration = Num | Add
+val build = (d: Int32): Duration =>
+  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 1) }
+val sumN = (e: Duration | Null): Int64 => match e
+  is Num => e["v"]
+  is Add => sumN(e["l"]) + sumN(e["r"])
+  else => 0
+print(sumN(build(5)))
+print(build(2))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"8"#,
+            r#"{"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 1}, "r": {"k": "num", "v": 1}}, "r": null}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_field_read_on_narrowed_sub_union() {
+    // #223 review: an un-narrowed read through a local narrowed to a sub-union (the `else` of
+    // `is Num`) only considers the sub-union's variants; a non-nullable result never gets a Null arm.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "w": Int32, "x": Ex }
+type Add = { "k": "add", "w": Int32, "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val wOf = (e: Ex) =>
+  match e
+    is Num => 0
+    else => e["w"]
+val n: Ex = { "k": "num", "v": 1 }
+print(wOf({ "k": "add", "w": 5, "l": n, "r": n }))
+print(wOf({ "k": "neg", "w": 3, "x": n }))
+print(wOf(n))
+"#);
+    assert_eq!(output, vec!["5", "3", "0"]);
+}
+
+#[test]
+fn test_sum_of_imported_self_alias_variant_records() {
+    // #223 review: `type E = A | B` built from records imported from another module (`B` holds its
+    // own `B | Null`), and through a re-alias (`type B2 = B`). The slot's record is resolved as the
+    // enclosing variant (no name lookup that may miss an imported alias), so `fromJson`, literals and
+    // walks never put a box in the sealed slot. Built twice (cold, then from `.lin-cache`).
+    let dir = std::env::temp_dir().join(format!("lin_sum_imported_self_alias_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("lib.lin"), "export type A = { \"k\": \"a\", \"v\": Int64 }\nexport type B = { \"k\": \"b\", \"x\": Int64, \"c\": B | Null }\n").unwrap();
+    std::fs::write(dir.join("main.lin"), r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { A, B } from "lib"
+type E = A | B
+val walk = (b: B | Null, acc: Int64): Int64 => match b
+  is B => walk(b["c"], acc + b["x"])
+  else => acc
+val tot = (e: E): Int64 => match e
+  is A => e["v"]
+  is B => walk(e["c"], e["x"])
+val p = E.fromJson({ "k": "b", "x": 1, "c": { "k": "b", "x": 2, "c": { "k": "b", "x": 3, "c": null } } })
+match p
+  is Error => print("error")
+  else =>
+    print(p)
+    print(tot(p))
+val q: E = { "k": "b", "x": 4, "c": { "k": "b", "x": 5, "c": null } }
+print(q)
+print(tot(q))
+type B2 = B
+type E2 = A | B2
+val r = E2.fromJson({ "k": "b", "x": 1, "c": { "k": "b", "x": 2, "c": null } })
+print(r)
+"#).unwrap();
+    let bin = dir.join("mainbin");
+    for round in 0..2 {
+        let b = lin_cmd()
+            .env("LIN_VERIFY_RC", "strict")
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .expect("failed to invoke lin");
+        assert!(b.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&b.stderr));
+        let out = std::process::Command::new(&bin).output().expect("run");
+        assert!(out.status.success(), "round {round}: {}", String::from_utf8_lossy(&out.stderr));
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+        assert_eq!(
+            lines,
+            vec![
+                r#"{"k": "b", "x": 1, "c": {"k": "b", "x": 2, "c": {"k": "b", "x": 3, "c": null}}}"#,
+                "6",
+                r#"{"k": "b", "x": 4, "c": {"k": "b", "x": 5, "c": null}}"#,
+                "9",
+                r#"{"k": "b", "x": 1, "c": {"k": "b", "x": 2, "c": null}}"#,
+            ],
+            "round {round}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

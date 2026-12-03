@@ -401,7 +401,7 @@ pub(crate) fn inline_lambda_body_tracking_elem_boxes(
             let bound = coerce_arg_to_param_repr(*t, arg_ty, &param.ty, builder);
             // A boxed element bound to a `T | Null` sealed-record param is a FRESH +1 `nr_proj` projection
             // that the inline body scope must release (no other owner).
-            register_nr_projection(*t, bound, arg_ty, &param.ty, builder);
+            let _ = register_nr_projection(*t, bound, arg_ty, &param.ty, builder);
             // An unsealed object / boxed value bound to a SEALED-record param (`(acc: Rec, k) => …`)
             // is PROJECTED into a fresh +1 packed struct that nothing else owns: the inline body
             // scope releases it (kept if the body returns the param itself) — #201.
@@ -5889,7 +5889,7 @@ pub(crate) fn lower_map_join(
                 };
                 if let Some((t, arg_ty)) = arg_pair {
                     let bound = coerce_arg_to_param_repr(t, &arg_ty, &param.ty, b);
-                    register_nr_projection(t, bound, &arg_ty, &param.ty, b);
+                    let _ = register_nr_projection(t, bound, &arg_ty, &param.ty, b);
                     b.slots.insert(param.slot, bound);
                 }
             }
