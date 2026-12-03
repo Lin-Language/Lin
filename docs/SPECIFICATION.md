@@ -1112,6 +1112,15 @@ Function, iterator, and module equality are not defined.
 
 Numeric equality across families: numbers compare by mathematical value after coercion to the wider type (see §21). `1 == 1.0` is true; `"1" == 1` is false because they are different runtime kinds.
 
+Equality across unrelated kinds. Values of different runtime kinds are never equal, and comparing them is **not** a compile-time error: `==` is `false` and `!=` is `true`. The kinds are `Null`, `Boolean`, number (every `Int*`/`UInt*`/`Float*`, compared by value across widths), `String`, array and object. In particular `null` equals only `null` (`null == 0` and `null == 0.0` are false), and a `Boolean` never equals a number (`true == 1` is false). This holds whether the operands' static types are known (`Null`, `Boolean`, `String`, `Int32`, ...) or hidden behind a union or `AnyVal`.
+
+```txt
+val a = null == 0        // false
+val b = true == 1        // false
+val c = "1" == 1         // false
+val d = null != 0        // true
+```
+
 ## 10. If Expressions
 
 `if` is an expression and must produce a value. The `else` branch is optional: when it is omitted, an implicit `else null` is supplied, and the expression's type widens to `T | Null` (where `T` is the then-branch type). This makes side-effect-only forms such as `if cond then push(arr, item)` idiomatic without writing `else null` (ADR-023). Supply an explicit `else` whenever the result is consumed as a non-nullable value.
