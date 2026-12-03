@@ -261,6 +261,12 @@ pub unsafe extern "C" fn lin_array_release(arr: *mut LinArray) {
                     crate::tagged::TAG_PROMISE => {
                         crate::async_rt::lin_promise_release(payload as *const u8);
                     }
+                    crate::tagged::TAG_SHARED => {
+                        crate::shared::lin_shared_release_box(payload as *const u8);
+                    }
+                    crate::tagged::TAG_STREAM => {
+                        crate::stream::lin_stream_release_box(payload as *const u8);
+                    }
                     _ => {} // scalars and other non-heap tags: no payload to release
                 }
             }
@@ -1160,6 +1166,8 @@ pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *co
             TAG_MAP => crate::map::lin_map_release(old.payload as *mut crate::map::LinMap),
             TAG_FUNCTION => crate::memory::lin_closure_release(old.payload as *mut u8),
             crate::tagged::TAG_PROMISE => crate::async_rt::lin_promise_release(old.payload as *const u8),
+            TAG_SHARED => crate::shared::lin_shared_release_box(old.payload as *const u8),
+            TAG_STREAM => crate::stream::lin_stream_release_box(old.payload as *const u8),
             TAG_RECORD => crate::sealed::lin_sealed_release_self(old.payload as *mut u8),
             TAG_SUMNODE => crate::sumnode::lin_sumnode_release_self(old.payload as *mut u8),
             _ => {}

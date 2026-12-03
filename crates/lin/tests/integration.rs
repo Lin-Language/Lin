@@ -32369,6 +32369,43 @@ fn run_rc_strict_mem_capped(source: &str) -> Vec<String> {
 }
 
 #[test]
+fn test_array_of_shared_does_not_leak() {
+    // Issue #232: array release ignored TAG_SHARED/TAG_STREAM elements, leaking each element's box
+    // (and the SharedBox). Build/drop arrays of `Shared` in a loop under a memory cap.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { shared } from "std/async"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+var total = 0
+range(0, 2000000).for(i =>
+  val xs = [shared(i), shared(2)]
+  total = total + xs.length()
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["4000000"]);
+}
+
+#[test]
+fn test_match_is_error_on_closure_call_does_not_leak() {
+    // Issue #232: `match f() is Error` on the result of a closure call leaked the 16-byte result box
+    // (an indirect call's union result was not registered as owned).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+val mk = (n: Int32) => (): String | Error => if n < 0 then { "type": "error", "message": "x" } else "s"
+var total = 0
+range(0, 4000000).for(i =>
+  val g = mk(i)
+  total = total + (match g()
+    is Error => 1
+    else => 2)
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["8000000"]);
+}
+
+#[test]
 fn test_nullable_record_push_does_not_leak() {
     // Issue #103 review: pushing a `T | Null` record must be a consuming insert (no surplus ref).
     let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"

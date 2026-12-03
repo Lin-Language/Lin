@@ -3513,9 +3513,10 @@ option: the documented model lets the same promise be awaited twice.
 **Cost.** The first `await` of a large result now copies it rather than moving it. A move-on-last-reference
 fast path is possible later (it needs the awaiting reference to be provably the last).
 
-**Not done.** Array element release still ignores `TAG_SHARED`/`TAG_STREAM` elements (pre-existing; arrays of
-`Shared` leak their boxes). A closure-call result scrutinised with `match f() is Error` leaks its box
-(pre-existing, unrelated to promises).
+**Follow-up (#232).** Array element release/overwrite now also releases `TAG_SHARED`/`TAG_STREAM` elements
+(they leaked each element's box). A union result of an INDIRECT (closure) call is now registered as owned
+like direct calls: closure bodies already clone a borrowed union result at the return boundary (da9ec08), so
+the result is always a fresh +1 box; previously `match f() is Error` on a closure call leaked it.
 
 ## ADR-102: Mutable containers are invariant in their numeric element type (#110)
 
