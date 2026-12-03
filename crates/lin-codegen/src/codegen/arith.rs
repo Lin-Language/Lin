@@ -80,7 +80,16 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             self.emit_int_zero_check(rv, "division by zero");
             if ty.is_signed() {
-                self.builder.int_signed_div(lv.into_int_value(), rv.into_int_value(), "sdiv").into()
+                // `MIN / -1` is LLVM UB (#112): wrap to `0 - x` (= MIN for x == MIN) when the
+                // divisor is -1, via select so no branch is emitted. The `sdiv` is fed a safe
+                // divisor (1) in that case so LLVM never sees the overflowing operands.
+                let (l, r) = (lv.into_int_value(), rv.into_int_value());
+                let ity = r.get_type();
+                let is_m1 = self.builder.int_compare(IntPredicate::EQ, r, ity.const_all_ones(), "sdiv_m1");
+                let safe_r = self.builder.select(is_m1, ity.const_int(1, false), r, "sdiv_r").into_int_value();
+                let q = self.builder.int_signed_div(l, safe_r, "sdiv");
+                let neg = self.builder.int_neg(l, "sdiv_neg");
+                self.builder.select(is_m1, neg, q, "sdiv_w").into()
             } else {
                 self.builder.int_unsigned_div(lv.into_int_value(), rv.into_int_value(), "udiv").into()
             }
@@ -98,7 +107,13 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             self.emit_int_zero_check(rv, "modulo by zero");
             if ty.is_signed() {
-                self.builder.int_signed_rem(lv.into_int_value(), rv.into_int_value(), "srem").into()
+                // `MIN % -1` is LLVM UB (#112): the result is 0 whenever the divisor is -1.
+                let (l, r) = (lv.into_int_value(), rv.into_int_value());
+                let ity = r.get_type();
+                let is_m1 = self.builder.int_compare(IntPredicate::EQ, r, ity.const_all_ones(), "srem_m1");
+                let safe_r = self.builder.select(is_m1, ity.const_int(1, false), r, "srem_r").into_int_value();
+                let m = self.builder.int_signed_rem(l, safe_r, "srem");
+                self.builder.select(is_m1, ity.const_zero(), m, "srem_w").into()
             } else {
                 self.builder.int_unsigned_rem(lv.into_int_value(), rv.into_int_value(), "urem").into()
             }
@@ -355,7 +370,9 @@ impl<'ctx> Codegen<'ctx> {
         // so deriving the target LLVM type from a `Type` could disagree with `target_w` and make
         // the recursive call fail to converge. Building it from `target_w` guarantees both extended
         // operands are exactly `target_w` bits, so the recursion always terminates.
-        if lv.is_int_value() && rv.is_int_value() {
+        // Shifts are exempt: the result has the LEFT operand's width and the amount is
+        // resized (and masked) separately in `masked_shift_operands`.
+        if lv.is_int_value() && rv.is_int_value() && !matches!(op, BinOp::Shl | BinOp::Shr) {
             let lw = lv.into_int_value().get_type().get_bit_width();
             let rw = rv.into_int_value().get_type().get_bit_width();
             let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod);
@@ -647,13 +664,38 @@ impl<'ctx> Codegen<'ctx> {
             BinOp::BAnd => self.builder.and(lv.into_int_value(), rv.into_int_value(), "ir_band").into(),
             BinOp::BOr => self.builder.or(lv.into_int_value(), rv.into_int_value(), "ir_bor").into(),
             BinOp::BXor => self.builder.xor(lv.into_int_value(), rv.into_int_value(), "ir_bxor").into(),
-            BinOp::Shl => self.builder.left_shift(lv.into_int_value(), rv.into_int_value(), "ir_shl").into(),
+            BinOp::Shl => {
+                let (l, r) = self.masked_shift_operands(lv, rv);
+                self.builder.left_shift(l, r, "ir_shl").into()
+            }
             // `>>` is arithmetic for signed types and logical for unsigned types.
             BinOp::Shr => {
                 let sign_extend = lty.is_signed();
-                self.builder.right_shift(lv.into_int_value(), rv.into_int_value(), sign_extend, "ir_shr").into()
+                let (l, r) = self.masked_shift_operands(lv, rv);
+                self.builder.right_shift(l, r, sign_extend, "ir_shr").into()
             }
         }
+    }
+
+    /// Shift amounts wrap like Rust's `wrapping_shl`/`wrapping_shr` (#178): the amount is
+    /// brought to the value's width (low bits preserved, so a negative amount is its unsigned
+    /// reinterpretation) and masked with `bits - 1`, so LLVM never sees an oversized shift.
+    fn masked_shift_operands(
+        &mut self,
+        lv: BasicValueEnum<'ctx>,
+        rv: BasicValueEnum<'ctx>,
+    ) -> (inkwell::values::IntValue<'ctx>, inkwell::values::IntValue<'ctx>) {
+        let l = lv.into_int_value();
+        let mut r = rv.into_int_value();
+        let lt = l.get_type();
+        let (lb, rb) = (lt.get_bit_width(), r.get_type().get_bit_width());
+        if rb > lb {
+            r = self.builder.int_truncate(r, lt, "sh_amt_t");
+        } else if rb < lb {
+            r = self.builder.int_z_extend_or_bit_cast(r, lt, "sh_amt_z");
+        }
+        let mask = lt.const_int((lb - 1) as u64, false);
+        (l, self.builder.and(r, mask, "sh_amt"))
     }
 
 }

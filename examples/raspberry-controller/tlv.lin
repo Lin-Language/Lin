@@ -18,7 +18,7 @@
 // arrays (UInt8[]), in-place push with runtime element coercion, big-endian byte
 // packing via std/bytes, and a `while` scan over a buffer with an index cursor.
 import { u16FromBe } from "std/bytes"
-import { toInt32, toFloat64 } from "std/number"
+import { toInt32, toUInt8, toFloat64 } from "std/number"
 import { push, length, slice } from "std/array"
 import { for, map, while } from "std/iter"
 
@@ -27,14 +27,14 @@ import { for, map, while } from "std/iter"
 export type Field = { "tag": Int32, "bytes": Int32[] }
 
 // Append one field's TLV encoding onto the UInt8[] accumulator `buf`:
-// [tag] ++ u16be(len) ++ value-bytes. `push` coerces each Int32 down to a byte;
+// [tag] ++ u16be(len) ++ value-bytes. each Int32 is narrowed to a byte explicitly with `toUInt8`;
 // the big-endian length prefix is written as two masked bytes.
 val encodeField = (buf: UInt8[], field: Field): Null =>
   val len = field["bytes"].length()
-  buf.push(field["tag"])
-  buf.push((len >> 8) & 0xFF)
-  buf.push(len & 0xFF)
-  field["bytes"].for(b => buf.push(b))
+  buf.push(toUInt8(field["tag"]))
+  buf.push(toUInt8((len >> 8) & 0xFF))
+  buf.push(toUInt8(len & 0xFF))
+  field["bytes"].for(b => buf.push(toUInt8(b)))
 
 // Public: list of { tag, bytes } -> packed UInt8[].
 export val encode = (fields: Field[]): UInt8[] =>

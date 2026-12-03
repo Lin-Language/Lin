@@ -1376,7 +1376,7 @@ impl Checker {
                             "a record / AnyVal value is not a map; only a direct call of std/object's keys/values/entries accepts one — pass a typed `{ String: T }` map instead".to_string(),
                         ));
                     }
-                    if !self.arg_compatible(&arg_ty, param_ty) {
+                    if !self.fresh_arg_compatible(&args[i], &arg_ty, param_ty) {
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
                         // `Array(Never)`, the real issue is that the type cannot be inferred —

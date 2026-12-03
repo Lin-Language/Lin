@@ -3516,3 +3516,18 @@ fast path is possible later (it needs the awaiting reference to be provably the 
 **Not done.** Array element release still ignores `TAG_SHARED`/`TAG_STREAM` elements (pre-existing; arrays of
 `Shared` leak their boxes). A closure-call result scrutinised with `match f() is Error` leaks its box
 (pre-existing, unrelated to promises).
+
+## ADR-102: Mutable containers are invariant in their numeric element type (#110)
+
+**Context.** `is_compatible_env` treated `Array<T>` and `Map<K, V>` as covariant in the element/value type, including numeric widening. A `{ String: UInt8 }` could be passed where `{ String: Int32 }` was expected and, if the callee wrote `1000`, the narrow container ended up holding an out-of-range value (and, for flat scalar arrays, a mismatched representation).
+
+**Decision.** `Array<A> -> Array<B>` and `Map<K, A> -> Map<K, B>` (including the `{ String: AnyVal }` any-map sink arm) are rejected when `A` and `B` are distinct numeric types, at any nesting depth (the check recurses through the same arm). Widening requires an explicit copy (`.map(...)`, `fromEntries`) or a changed declaration. The error says so: "`{ String: UInt8 }` is not assignable to `{ String: Int32 }` because maps are mutable ...; copy with `.map(...)`/`fromEntries` or change the declared type".
+
+**Scope.**
+- Fresh, non-empty array/map literals passed as call arguments are exempt at their top level (`fresh_arg_compatible`); literals checked against an annotation or pushed into `if`/`match` branches adopt the expected type, so `val xs: Int32[] = [1, 2]` and `val m: { String: Int64 } = { "a": 1 }` are unchanged.
+- `AnyVal` / union boundaries are unchanged: `Int32[] -> AnyVal` stays allowed (the runtime's flat-array write faults from #152/#155 guard it), as is object width subtyping and non-numeric covariance.
+- `FixedArray` (tuple literal types) and read-only `Iterator<T>`/`Stream<T>` stay covariant.
+- Generic calls such as `push(bytes: UInt8[], x: Int32)` previously inferred `T = Int32` through the covariant array, silently truncating `x`. They now fail and the caller narrows explicitly (`toUInt8(x)`).
+- **Residual hazard, not closed here:** record fields are observably mutable, so `{ "x": UInt8 }` flowing into `{ "x": Int32 }` and then `r["x"] = 1000` has the same shape of problem. Making field widening invariant is a much larger change (record fields widen implicitly all over user code) and is left as follow-up work.
+
+**Fallout.** `stdlib/encoding.lin` (base64/hex/percent decoders pushed Int32 values into `UInt8[]`) and `examples/raspberry-controller/tlv.lin` now narrow with `toUInt8`.

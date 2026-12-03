@@ -676,6 +676,26 @@ impl Checker {
     /// so `f(x, y)` and `x.f(y)` agree (the lowering handles either iterable identically). The
     /// leniency is confined to call arguments — plain assignment (`val a: T[] = someIterator`)
     /// still rejects, since an iterator is not indexable.
+    /// `arg_compatible` for an argument EXPRESSION: a fresh, non-empty array / map literal is
+    /// never aliased, so the invariance of mutable containers (ADR-102) does not apply to its
+    /// top-level element type (`[1, 2].map((x: Int64) => ...)` binds `T = Int64`).
+    pub(crate) fn fresh_arg_compatible(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
+        match (expr, value, target) {
+            (Expr::Array(els, _, _), Type::Array(a), Type::Array(b)) if !els.is_empty() => {
+                self.types_compatible(a, b)
+            }
+            (Expr::Object(fs, _, _), Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. })
+                if !fs.is_empty() && k1 == k2 =>
+            {
+                self.types_compatible(v1, v2)
+            }
+            (Expr::Array(..) | Expr::Object(..), _, Type::Union(vs)) => {
+                self.arg_compatible(value, target) || vs.iter().any(|v| self.fresh_arg_compatible(expr, value, v))
+            }
+            _ => self.arg_compatible(value, target),
+        }
+    }
+
     pub(crate) fn arg_compatible(&self, value: &Type, target: &Type) -> bool {
         if let (Type::Iterator(v_elem), Type::Array(t_elem)) = (value, target) {
             if self.types_compatible(v_elem, t_elem) {

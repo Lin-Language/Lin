@@ -3993,15 +3993,16 @@ fn test_flat_array_widening_bind() {
     // (zext/sext/sitofp/fpext) at the coercion site — so indexed reads and the whole-array view AGREE.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
+import { map } from "std/iter"
 val bytes: UInt8[] = [10, 20, 30, 40]
-val asInt: Int32[] = bytes
+val asInt: Int32[] = bytes.map((b: UInt8): Int32 => b)
 print("whole: ${asInt.toString()}")   // [10, 20, 30, 40]
 print("idx0: ${asInt[0].toString()}") // 10 (was 673059850 — 4 bytes read as one i32)
 print("idx3: ${asInt[3].toString()}") // 40
 
 // Int32[] -> Float64[]: each element converted via sitofp at the bind, both views agree.
 val ints: Int32[] = [1, 2, 3]
-val flts: Float64[] = ints
+val flts: Float64[] = ints.map((i: Int32): Float64 => i)
 print("fidx: ${flts[1].toString()}")   // 2.0
 print("fwhole: ${flts.toString()}")    // [1.0, 2.0, 3.0]
 "#);
@@ -4009,6 +4010,31 @@ print("fwhole: ${flts.toString()}")    // [1.0, 2.0, 3.0]
         output,
         vec!["whole: [10, 20, 30, 40]", "idx0: 10", "idx3: 40", "fidx: 2.0", "fwhole: [1.0, 2.0, 3.0]"]
     );
+}
+
+/// #110 / ADR-102: mutable containers are invariant in their numeric element type.
+#[test]
+fn test_mutable_containers_invariant_in_numeric_element() {
+    let err = run_expect_err(r#"val f = (m: { String: Int32 }): Int32 => 1
+val u: { String: UInt8 } = { "a": 1 }
+f(u)
+"#);
+    assert!(err.contains("maps are mutable"), "{err}");
+    let err = run_expect_err(r#"val g = (a: Int32[]): Int32 => 1
+val b: UInt8[] = [1, 2]
+g(b)
+"#);
+    assert!(err.contains("arrays are mutable"), "{err}");
+    // fresh literals are never aliased
+    let out = run(r#"import { print } from "std/io"
+val g = (a: Int32[]): Int32 => a[1]
+val xs: Int64[] = [1, 2]
+val m: { String: Int64 } = { "a": 1 }
+print(g([5, 6]))
+print(xs[1])
+print(m["a"])
+"#);
+    assert_eq!(out, vec!["6", "2", "1"]);
 }
 
 #[test]
@@ -13271,11 +13297,12 @@ fn test_generic_push_concrete_object_element_reads_back() {
     let out = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push } from "std/array"
+import { map } from "std/iter"
 type Field = { "tag": Int32, "bytes": Int32[] }
 val out: Field[] = []
 push(out, { "tag": 5, "bytes": [1, 2, 3] })
 val b: UInt8[] = [7, 8]
-push(out, { "tag": b[0], "bytes": b })
+push(out, { "tag": b[0], "bytes": b.map((x: UInt8): Int32 => x) })
 print(toString(out[0]["tag"]))
 print(toString(out[1]["tag"]))
 print(toString(out[1]["bytes"]))
@@ -13372,13 +13399,21 @@ print(sayHello(o))
 // item must clobber `T` to `Int32` (the runtime coerces it down to a byte). The narrow
 // record-omission guard must NOT fire here (numeric, not a deficient-record conflict).
 #[test]
-fn test_generic_push_int32_into_uint8_array_still_coerces() {
+fn test_generic_push_int32_into_uint8_array_needs_explicit_narrowing() {
+    let err = run_expect_err(r#"import { push } from "std/array"
+val encodeField = (buf: UInt8[], tag: Int32): Null =>
+  push(buf, tag)
+val buf: UInt8[] = []
+encodeField(buf, 5)
+"#);
+    assert!(err.contains("not assignable"), "{err}");
     let out = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push } from "std/array"
+import { toUInt8 } from "std/number"
 type Field = { "tag": Int32, "bytes": Int32[] }
 val encodeField = (buf: UInt8[], field: Field): Null =>
-  push(buf, field["tag"])
+  push(buf, toUInt8(field["tag"]))
 val buf: UInt8[] = []
 val f: Field = { "tag": 5, "bytes": [1, 2] }
 encodeField(buf, f)
@@ -24569,7 +24604,7 @@ fn test_empty_array_arg_into_multi_array_union_param() {
     let output = run(r#"import { print } from "std/io"
 import { length } from "std/array"
 val h = <T>(a: T[] | String[], b: T[], g: (T) => Boolean): Int32 => length(a) + length(b)
-val u: UInt8[] = [1, 2]
+val u: Int64[] = [1, 2]
 print(h([], u, (x: Int64) => x > 1))
 "#);
     assert_eq!(output, vec!["2"]);
@@ -32859,15 +32894,16 @@ fn test_array_literal_expected_type_rejects_mismatched_spread() {
 #[test]
 fn test_array_branch_value_widens_to_expected_array() {
     let out = run(r#"import { print } from "std/io"
-val xs: Int32[] = [1, 2, 3]
+val xs: Int64[] = [1, 2, 3]
+val ys: Int64[] = [3]
 val c = true
-val f = (): Int64[] => if c then xs else [3]
-val v: Int64[] = if c then xs else [3]
+val f = (): Int64[] => if c then xs else ys
+val v: Int64[] = if c then xs else ys
 val w: Int64[] = if c then [1, 2] else [3]
 val m = (): Int64[] =>
   match c
     is true => xs
-    else => [3]
+    else => ys
 print(f()[2] * 4000000000)
 print(v[2] * 4000000000)
 print(w[1] * 4000000000)
@@ -37092,6 +37128,96 @@ print(s)
         r#"{"k": "num", "v": 9, "meta": {"file": "f.lin", "parent": {"k": "num", "v": 7, "meta": null}}}"#,
         r#"{"millis": 5}"#,
     ]);
+}
+
+/// Like `run`, but builds with extra environment variables (e.g. `LIN_NO_OPT=1`).
+fn run_env(source: &str, envs: &[(&str, &str)]) -> Vec<String> {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_env_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_env_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let mut cmd = lin_cmd();
+    cmd.args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let compile = cmd.output().expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(
+        compile.status.success(),
+        "compilation failed:\n{}\nsource:\n{}",
+        String::from_utf8_lossy(&compile.stderr),
+        source
+    );
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(run_out.status.success(), "runtime error: {}", String::from_utf8_lossy(&run_out.stderr));
+    String::from_utf8_lossy(&run_out.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect()
+}
+
+#[test]
+fn test_wrapping_div_mod_shift_all_widths() {
+    // (type name, bits, signed, min literal expr, base value for shifts)
+    let types: [(&str, u32, bool, &str, i128); 7] = [
+        ("Int8", 8, true, "-128", -128),
+        ("Int16", 16, true, "-32768", -32768),
+        ("Int32", 32, true, "-2147483648", -2147483648),
+        ("Int64", 64, true, "-9223372036854775808", i64::MIN as i128),
+        ("UInt8", 8, false, "200", 200),
+        ("UInt16", 16, false, "60000", 60000),
+        ("UInt32", 32, false, "4000000000", 4000000000),
+    ];
+    let norm = |x: i128, bits: u32, signed: bool| -> i128 {
+        let m = x & ((1i128 << bits) - 1);
+        if signed && m >= (1i128 << (bits - 1)) { m - (1i128 << bits) } else { m }
+    };
+    let mut src = String::from("import { print } from \"std/io\"\nimport { toString } from \"std/string\"\n");
+    let mut expected: Vec<String> = Vec::new();
+    for (t, bits, signed, min_expr, base) in types.iter() {
+        let (t, bits, signed, base) = (*t, *bits, *signed, *base);
+        src += &format!("val div_{t} = (a: {t}, b: {t}): {t} => a / b\n");
+        src += &format!("val mod_{t} = (a: {t}, b: {t}): {t} => a % b\n");
+        src += &format!("val shl_{t} = (a: {t}, n: Int32): {t} => a << n\n");
+        src += &format!("val shr_{t} = (a: {t}, n: Int32): {t} => a >> n\n");
+        src += &format!("val m_{t}: {t} = {min_expr}\n");
+        src += &format!("val one_{t}: {t} = 1\n");
+        src += &format!("val base_{t}: {t} = {min_expr}\n");
+        let amounts: Vec<i32> = vec![
+            0, 1, bits as i32 - 1, bits as i32, bits as i32 + 1, bits as i32 + 8, -1, -(bits as i32),
+        ];
+        if signed {
+            // runtime operands
+            src += &format!("print(toString(div_{t}(m_{t}, -1)))\nprint(toString(mod_{t}(m_{t}, -1)))\n");
+            // const-folded operands
+            src += &format!("print(toString(m_{t} / -1))\nprint(toString(m_{t} % -1))\n");
+            for k in ["div", "mod", "div", "mod"] {
+                expected.push(if k == "div" { norm(base, bits, true).to_string() } else { "0".to_string() });
+            }
+        }
+        let shl_base: i128 = if signed { 1 } else { base };
+        for n in &amounts {
+            let m = ((*n as u32) as u64 & (bits as u64 - 1)) as u32;
+            let l = norm(shl_base << m, bits, signed).to_string();
+            let r = norm(base >> m, bits, signed).to_string();
+            let lb = if signed { format!("one_{t}") } else { format!("base_{t}") };
+            let amt = if *n < 0 { format!("0 - {}", -*n) } else { n.to_string() };
+            // runtime
+            src += &format!("print(toString(shl_{t}({lb}, {amt})))\nprint(toString(shr_{t}(base_{t}, {amt})))\n");
+            // const-folded
+            src += &format!("print(toString({lb} << ({amt})))\nprint(toString(base_{t} >> ({amt})))\n");
+            expected.extend([l.clone(), r.clone(), l, r]);
+        }
+    }
+    let opt = run_env(&src, &[]);
+    let noopt = run_env(&src, &[("LIN_NO_OPT", "1")]);
+    assert_eq!(opt, noopt, "optimised and LIN_NO_OPT builds disagree");
+    assert_eq!(opt, expected);
 }
 
 // ADR-103 (#170): promises are refcounted. Each loop iteration returns a ~16 KB result through the
