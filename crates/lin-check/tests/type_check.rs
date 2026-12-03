@@ -933,7 +933,7 @@ fn test_tuple_arity_arms() {
 
 // ---------------------------------------------------------------------------
 // `has T` never narrows the scrutinee to the exact (packed) record `T`
-// (docs/design/SIMPLIFICATION.md, decision 9). `has` validates presence only, so the field types
+// (simplification programme). `has` validates presence only, so the field types
 // are unchecked and the value must not be usable as a typed `T` afterwards.
 // ---------------------------------------------------------------------------
 

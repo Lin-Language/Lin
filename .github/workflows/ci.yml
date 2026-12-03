@@ -126,7 +126,7 @@ jobs:
 
       - name: Type-check the RAPTOR port (every module and entry point)
         # The typed RAPTOR port is the reference workload for the simplification programme
-        # (docs/design/SIMPLIFICATION.md). CI only compiles it and runs its unit tests; the full
+        # of the simplification programme. CI only compiles it and runs its unit tests; the full
         # workload (bench.sh) is far too slow for CI.
         run: |
           for f in $(find benchmarks/compare/raptor/lin-manually-typed -name '*.lin' ! -name '*.test.lin'); do

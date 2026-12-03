@@ -3543,7 +3543,7 @@ the result is always a fresh +1 box; previously `match f() is Error` on a closur
 
 ## ADR-105: Delete columnar (0xFC) and compile-time inline (0xFE) record arrays (simplification stage 0)
 
-**Context.** `docs/design/SIMPLIFICATION.md` (D1, decision 5). Neither layout fired on any of the 40 benchmark programs (`PERFORMANCE.md` §5.7 already called them "neutral, fire on nothing"). The compile-time `inline` flag also gave arrays value-copy semantics that contradict the reference semantics in the spec, and every array consumer carried an arm for each layout.
+**Context.** The simplification programme (stage 0, maintainer decision to delete both layouts). Neither layout fired on any of the 40 benchmark programs (`PERFORMANCE.md` §5.7 already called them "neutral, fire on nothing"). The compile-time `inline` flag also gave arrays value-copy semantics that contradict the reference semantics in the spec, and every array consumer carried an arm for each layout.
 
 **Decision.** Removed: the 0xFC columnar array (runtime `columnar.rs`, `Layout::ColumnarArray`, `MakeArray.columnar`, the `lin_columnar_*` codegen paths, the `examples/columnar-poc` example) and the compile-time 0xFE decision (`MakeArray.inline`, `Layout::PackedSealedArray.inline`, `escape::analyze_array_inline`, the statically-inline arms of `compile_ir_sealed_array_field_get` and sealed `push`). Compiled code now always builds sealed-record arrays as 0xFD pointer-backed arrays.
 
