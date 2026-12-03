@@ -635,21 +635,24 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
         args: call_args,
         ret_ty: ret_ty.clone(),
     });
-    // Only when the result cannot alias an arg box (a plain scalar such as a predicate's Bool).
-    if matches!(ret_ty, Type::Bool) {
-        for (bx, orig_ty) in fresh_boxes {
-            // A box that OWNS its payload (sealed record / sum node: `lin_box_record` retains,
-            // sum boxing materializes a fresh map) needs a full release; a borrowing shell
-            // (String/Array/Map/scalar: `lin_box_str` etc. take no reference) only its shell freed.
-            if is_sealed_scalar_repr(&orig_ty)
-                || is_nullable_sealed_record(&orig_ty)
-                || is_nullable_sum(&orig_ty)
-                || crate::repr::sum_type_eligible(&orig_ty)
-            {
-                builder.emit(Instruction::Release { val: bx, ty: Type::TypeVar(u32::MAX) });
-            } else {
-                builder.emit(Instruction::FreeBoxShell { val: bx });
-            }
+    // A plain scalar result (a predicate's Bool) cannot alias an arg box: free unconditionally.
+    // Any other result may BE the arg box (`x => x` over a union param returns it), so the free is
+    // guarded against `dst` (#214: a non-inline `map` with a union-param callback leaked one box,
+    // and for a sealed element the retained struct, per element).
+    let unconditional = matches!(ret_ty, Type::Bool);
+    for (bx, orig_ty) in fresh_boxes {
+        // A box that OWNS its payload (sealed record / sum node: `lin_box_record` retains,
+        // sum boxing materializes a fresh map) needs a full release; a borrowing shell
+        // (String/Array/Map/scalar: `lin_box_str` etc. take no reference) only its shell freed.
+        let owns = is_sealed_scalar_repr(&orig_ty)
+            || is_nullable_sealed_record(&orig_ty)
+            || is_nullable_sum(&orig_ty)
+            || crate::repr::sum_type_eligible(&orig_ty);
+        match (owns, unconditional) {
+            (true, true) => builder.emit(Instruction::Release { val: bx, ty: Type::TypeVar(u32::MAX) }),
+            (true, false) => builder.emit(Instruction::ReleaseIfDistinct { val: bx, other: dst }),
+            (false, true) => builder.emit(Instruction::FreeBoxShell { val: bx }),
+            (false, false) => builder.emit(Instruction::FreeBoxShellIfDistinct { val: bx, other: dst }),
         }
     }
     dst

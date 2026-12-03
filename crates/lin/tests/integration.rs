@@ -35399,3 +35399,98 @@ print(toString(t))
 "#);
     assert_eq!(output, vec!["2000000"]);
 }
+
+#[test]
+fn test_nested_sum_literal_with_call_child_does_not_crash() {
+    // Issue #216: a nested variant literal of a recursive sum whose child is a CALL
+    // (`"r": { "k": "neg", "x": build(d - 1) }`) emitted an identity Coerce (variant record -> sum)
+    // that aliased the freshly built node without moving or retaining it, so the scope released the
+    // child the parent still referenced (use-after-free, segfault from depth 5).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val build = (d: Int32): Ex => if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": { "k": "num", "v": d }, "r": { "k": "neg", "x": build(d - 1) } }
+val ev = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+print(ev(build(3)))
+print(ev(build(5)))
+print(ev(build(8)))
+var t = 0
+range(0, 20000).for(i => t = t + ev(build(6)))
+print(t)
+"#);
+    assert_eq!(output, vec!["1", "2", "5", "80000"]);
+}
+
+#[test]
+fn test_match_returning_narrowed_sum_scrutinee_does_not_leak() {
+    // Issue #213: `match e | is Num => e | else => e` (e: a sum) lowered the narrowing Coerce and
+    // re-projected it back into the sum, leaking fresh nodes on every call.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+val ident = (e: Ex): Ex => match e
+  is Num => e
+  else => e
+val mk = (n: Int32): Ex => if n == 0 then { "k": "num", "v": 1 } else { "k": "neg", "x": mk(n - 1) }
+val depth = (e: Ex): Int32 => match e
+  is Num => 0
+  is Neg => 1 + depth(e["x"])
+var t = 0
+range(0, 100000).for(i =>
+  t = t + depth(ident(mk(3))) + depth(ident(mk(0)))
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["300000"]);
+}
+
+#[test]
+fn test_partial_application_sealed_param_and_return_do_not_leak() {
+    // Issue #214: the `__papp_*` wrapper projected a sealed-record remaining param into a fresh +1
+    // struct and never released it, nor the original sealed return after boxing it.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, reduce } from "std/iter"
+type Rec = { "a": Int32, "b": Int32 }
+val step = (n: Int32, acc: Rec, k: Int32): Rec => { "a": acc["a"] + n, "b": acc["b"] + k }
+var t = 0
+range(0, 100000).for(i =>
+  val xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  val seed: Rec = { "a": 0, "b": 0 }
+  val r = xs.reduce(seed, step(1,))
+  t = t + r["a"] + r["b"]
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["6500000"]);
+}
+
+#[test]
+fn test_non_inline_map_union_param_callback_does_not_leak() {
+    // Issue #214: `call_body_closure` freed its per-element arg boxes only for a Bool result, so a
+    // non-inline `map` whose callback takes a union param leaked a box per element (and, for a sealed
+    // element, the struct the box retained).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+type P = { "a": Int32, "b": Int32 }
+val h = (p: P | String): Int32 => match p
+  is String => 0
+  else => 1
+val runP = (f: (P | String) => Int32, ps: P[]): Int32[] => ps.map(f)
+var t = 0
+range(0, 1000000).for(i =>
+  val ps: P[] = [{ "a": 1, "b": 2 }, { "a": 3, "b": 4 }, { "a": 5, "b": 6 }, { "a": 7, "b": 8 }]
+  val zs = runP(h, ps)
+  t = t + zs[0]
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["1000000"]);
+}

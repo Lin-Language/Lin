@@ -361,7 +361,22 @@ impl<'ctx> Codegen<'ctx> {
                     bv.is_pointer_value().then_some((bv, sum_ty))
                 })
                 .collect();
+            // A sealed-record remaining param is likewise projected (`unbox_value` ->
+            // `sealed_project_from_hint`) into a FRESH +1 packed struct the body only borrows (#214).
+            let projected_sealed: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = remaining_params
+                .iter()
+                .enumerate()
+                .filter_map(|(i, rp)| {
+                    let f = Self::sealed_scalar_fields(rp)?;
+                    let v = call_args.get(env_field_types.len() + i)?;
+                    let bv: BasicValueEnum<'ctx> = (*v).try_into().ok()?;
+                    bv.is_pointer_value().then(|| (bv, f.clone()))
+                })
+                .collect();
             let call = self.builder.call(llvm_fn, &call_args, "papp_call");
+            for (node, fields) in projected_sealed {
+                self.emit_sealed_release(node, &fields);
+            }
             for (node, sum_ty) in projected {
                 let total = Self::sumnode_total_size(&sum_ty);
                 let size = self.context.i64_type().const_int(total, false);
@@ -371,6 +386,14 @@ impl<'ctx> Codegen<'ctx> {
             match call.try_as_basic_value().basic() {
                 Some(v) => {
                     let boxed = self.box_value(v, final_ret);
+                    // A SEALED-record return is an owned +1 packed struct that `box_value`
+                    // MATERIALIZES into a fresh boxed map (a copy): release the original (#214).
+                    if v.is_pointer_value() {
+                        if let Some(f) = Self::sealed_scalar_fields(final_ret) {
+                            let f = f.clone();
+                            self.emit_sealed_release(v, &f);
+                        }
+                    }
                     self.builder.r#return(Some(&boxed));
                 }
                 None => { self.builder.r#return(Some(&ptr_ty.const_null())); }
