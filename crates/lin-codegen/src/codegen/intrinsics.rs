@@ -160,7 +160,7 @@ impl<'ctx> Codegen<'ctx> {
                     // the AST `lin_print` handler. Without this, a boxed TaggedVal* would be
                     // dereferenced as a LinString and print garbage.
                     let in_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                    let str_val = self.compile_to_string_value(arg, &in_ty);
+                    let str_val = self.to_string_repr_aware(arg, &in_ty, arg_reprs.first());
                     self.builder.call(self.rt.print, &[str_val.into()], "");
                     // `compile_to_string_value`/`ToString` now returns an OWNED (+1) string for
                     // EVERY input type (the Str arm retains; numeric/bool/json arms allocate fresh).
@@ -176,7 +176,7 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::ToString => {
                 let arg = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let in_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                self.compile_to_string_value(arg, &in_ty)
+                self.to_string_repr_aware(arg, &in_ty, arg_reprs.first())
             }
             Intrinsic::Length => {
                 let Some(&arg) = args.first() else {
@@ -1497,6 +1497,24 @@ impl<'ctx> Codegen<'ctx> {
     /// `value_to_string_simple` so that Str returns as-is, numerics use the right
     /// width, and tagged/Array/Object values use the correct runtime dispatch.
     /// `ty` MUST be the input value's type, not the (always-Str) result type.
+    /// `compile_to_string_value`, but a RAW nullable sealed record (repr `Packed(NullableRecord)`:
+    /// a struct pointer or null, ADR-095) is boxed (TAG_RECORD / TAG_NULL) first — the type alone
+    /// (`P | Null`) cannot tell it from an already-boxed `TaggedVal*`, so the repr decides (#172).
+    pub(crate) fn to_string_repr_aware(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, repr: Option<&lin_ir::repr::Repr>) -> BasicValueEnum<'ctx> {
+        let raw_nr = val.is_pointer_value()
+            && repr.map_or(false, |r| r.nullable_record_fields().is_some())
+            && (Self::nullable_sealed_record_type(ty).is_some() || Self::is_named_nullable_union(ty));
+        if raw_nr {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let boxed = self.box_nullable_record(val.into_pointer_value(), llvm_fn);
+            let s = self.builder.call(self.rt.tagged_to_string, &[boxed.into()], "nr_ttos")
+                .try_as_basic_value().unwrap_basic();
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return s;
+        }
+        self.compile_to_string_value(val, ty)
+    }
+
     pub(crate) fn compile_to_string_value(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> BasicValueEnum<'ctx> {
         self.value_to_string_simple(val, ty)
     }

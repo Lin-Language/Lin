@@ -43,6 +43,66 @@ fn sealed_seq_int_key_layout(fields: &indexmap::IndexMap<String, Type>) -> Optio
 
 impl<'ctx> Codegen<'ctx> {
 
+    /// The sealed-field map of a `T | Null` value's raw representation: the resolved fields for a
+    /// resolved nullable sealed record, EMPTY for the self-recursive `Named | Null` form (whose
+    /// layout is only known to the struct's own descriptor). `None` for any other type.
+    pub(crate) fn nr_like_fields(ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
+        if let Some(f) = Self::nullable_sealed_record_type(ty) {
+            Some(f.clone())
+        } else if Self::is_named_nullable_union(ty) {
+            Some(indexmap::IndexMap::new())
+        } else {
+            None
+        }
+    }
+
+    /// Project a BORROWED boxed `T | Null` (`TaggedVal*`, or null) into the raw nullable struct
+    /// pointer (a fresh +1, or null). A resolved record is re-projected field by field; the
+    /// self-recursive `Named` form (empty `fields`) was boxed as TAG_RECORD (`box_nullable_record`),
+    /// so its payload IS the struct: unwrap it and retain.
+    pub(crate) fn project_nr_from_box(
+        &mut self,
+        tagged: BasicValueEnum<'ctx>,
+        fields: &indexmap::IndexMap<String, Type>,
+    ) -> BasicValueEnum<'ctx> {
+        if !fields.is_empty() {
+            return self.nullable_record_from_borrowed_tagged(tagged, fields);
+        }
+        let ptr_ty_local = self.context.ptr_type(AddressSpace::default());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let is_null = self.emit_tagged_is_null(tagged.into_pointer_value());
+        let hit_bb = self.context.append_basic_block(llvm_fn, "nrn_hit");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "nrn_merge");
+        self.builder.conditional_branch(is_null, merge_bb, hit_bb);
+        let miss_pred = self.builder.get_insert_block().unwrap();
+        self.builder.position_at_end(hit_bb);
+        // Only a TAG_RECORD box wraps the struct itself. Anything else (a materialized TAG_MAP, a
+        // Json value) cannot be re-projected without the record's field layout — trap rather than
+        // misread the payload as a sealed struct.
+        let tag = self.builder.call(self.rt.get_tag, &[tagged.into()], "nrn_tag")
+            .try_as_basic_value().unwrap_basic().into_int_value();
+        let is_rec = self.builder.int_compare(inkwell::IntPredicate::EQ, tag,
+            self.context.i8_type().const_int(lin_common::tags::TAG_RECORD as u64, false), "nrn_isrec");
+        let rec_bb = self.context.append_basic_block(llvm_fn, "nrn_rec");
+        let bad_bb = self.context.append_basic_block(llvm_fn, "nrn_bad");
+        self.builder.conditional_branch(is_rec, rec_bb, bad_bb);
+        self.builder.position_at_end(bad_bb);
+        let msg = self.compile_string_lit("internal error: recursive nullable record held a non-record box");
+        let zero_i32 = self.context.i32_type().const_zero();
+        self.builder.call(self.rt.panic, &[msg.into(), zero_i32.into(), zero_i32.into()], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(rec_bb);
+        let payload = self.builder.call(self.rt.unbox_ptr, &[tagged.into()], "nrn_payload")
+            .try_as_basic_value().unwrap_basic();
+        self.emit_rc_retain_inline(payload.into_pointer_value());
+        let hit_pred = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty_local, "nrn_phi");
+        phi.add_incoming(&[(&ptr_ty_local.const_null(), miss_pred), (&payload, hit_pred)]);
+        phi.as_basic_value()
+    }
+
     /// Convert a BORROWED `TaggedVal*` read out of a map slot into the raw `T | Null` representation
     /// (ADR-095): a null pointer (missing key) OR a stored `TAG_NULL` becomes a null raw pointer
     /// without being dereferenced; any other value is projected into a fresh +1 sealed struct.
@@ -563,6 +623,17 @@ impl<'ctx> Codegen<'ctx> {
                 // +1 node (a retained kept-packed node or a rebuilt one), so drop the box.
                 self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
                 return node;
+            }
+            // `(T | Null)[]` element with a sealed-record `T` (ADR-095): the type-determined
+            // representation of a `T | Null` value is a RAW struct pointer or null, never a
+            // `TaggedVal*`. Read the owned element box and project it (fresh +1 struct / null).
+            if let (Some(fields), true) = (Self::nr_like_fields(result_ty), matches!(obj_ty, Type::Array(_) | Type::FixedArray(_))) {
+                let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
+                    ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
+                let res = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_nr").try_as_basic_value().unwrap_basic();
+                let projected = self.project_nr_from_box(res, &fields);
+                self.builder.call(self.rt.tagged_release, &[res.into()], "");
+                return projected;
             }
             // For TypeVar/Union result, use lin_array_get_tagged so the result is always
             // a valid TaggedVal* regardless of whether the array is flat or tagged.
@@ -1179,14 +1250,11 @@ impl<'ctx> Codegen<'ctx> {
         // `Retain`/`Transfer` for this (concrete-rc) type put an extra +1 on the struct; consume it with
         // a release (the box now carries the slot's struct reference). A static array MOVES the box into
         // its slot (`lin_array_set` raw copy); map/object sets retain it, so release our box after.
-        // ONLY when the destination SLOT is dynamic (AnyVal / non-nullable-record union). A typed
-        // `(T | Null)[]` / `{ K: T | Null }` slot stores the raw struct pointer and must be left alone
-        // (also the combinators' own copy-in/merge IndexSets over such arrays).
+        // Applies to EVERY boxed slot, including a typed `(T | Null)[]` / `{ K: T | Null }` one: those
+        // containers store `TaggedVal`s too (a read projects the box back to the raw struct), so a
+        // raw pointer stored verbatim would be read as a box (#192).
         fn dyn_slot(t: &Type) -> bool {
-            matches!(t, Type::TypeVar(_))
-                || (matches!(t, Type::Union(_))
-                    && Codegen::nullable_sealed_record_type(t).is_none()
-                    && !Codegen::is_named_nullable_union(t))
+            matches!(t, Type::TypeVar(_)) || matches!(t, Type::Union(_))
         }
         // Is the CONTAINER one whose slots are dynamic (boxed)? A union container is dynamic only
         // when one of its non-Null variants is (a typed `(Z | Null)[] | Null` map read is NOT).
@@ -1202,13 +1270,26 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         let dyn_dest = dyn_container(obj_ty);
-        if val_repr.nullable_record_fields().is_some()
+        // A `T | Null`-typed value whose repr is BOXED (a union-object index result, ...) is already
+        // a `TaggedVal*`: the IR took no container-insert reference for a dynamic slot, so CLONE it
+        // (fresh +1 box, retaining the inner) instead of re-boxing it as a raw struct (#3 review).
+        let boxed_nr_value = matches!(val_repr, lin_ir::repr::Repr::Boxed(_))
             && value.is_pointer_value()
-            && Self::nullable_sealed_record_type(val_ty).is_some()
-            && dyn_dest
+            && Self::nr_like_fields(val_ty).is_some()
+            && dyn_dest;
+        if ((val_repr.nullable_record_fields().is_some() || matches!(val_repr, lin_ir::repr::Repr::Packed(_)))
+            && value.is_pointer_value()
+            && Self::nr_like_fields(val_ty).is_some()
+            && dyn_dest)
+            || boxed_nr_value
         {
             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-            let boxed = self.box_nullable_record(value.into_pointer_value(), llvm_fn);
+            let boxed = if boxed_nr_value {
+                let clone_fn = self.get_or_declare_fn("lin_tagged_clone", self.context.ptr_type(AddressSpace::default()).fn_type(&[self.context.ptr_type(AddressSpace::default()).into()], false));
+                self.builder.call(clone_fn, &[value.into()], "nr_iset_clone").try_as_basic_value().unwrap_basic()
+            } else {
+                self.box_nullable_record(value.into_pointer_value(), llvm_fn)
+            };
             let ptr_ty = self.context.ptr_type(AddressSpace::default());
             let i64_ty = self.context.i64_type();
             let owned_set = self.get_or_declare_fn("lin_array_set_owned",
@@ -1542,6 +1623,21 @@ impl<'ctx> Codegen<'ctx> {
                 let sum_ty = sum_ty.clone();
                 let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
                 let boxed = self.box_map_of(obj);
+                return (boxed.into_pointer_value(), true);
+            }
+            // A packed sealed record (statically narrowed to the non-null `T`) stored into a
+            // `{ K: T | Null }` slot: materialize it to a boxed value, as a keyed store does.
+            if matches!(val_repr, lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::PackedStruct { .. }))
+                && Self::sealed_fields(val_ty).is_some()
+                && Self::nr_like_fields(elem_ty).is_some()
+            {
+                let boxed = self.box_value(val, val_ty);
+                return (boxed.into_pointer_value(), Self::box_value_yields_fresh_owned(val_ty));
+            }
+            // A raw `T | Null` (sealed record `T`) value: box it (TAG_RECORD retaining the struct /
+            // TAG_NULL) — the slot is a `TaggedVal` and `lin_map_set` retains the inner (#192).
+            if (val_repr.nullable_record_fields().is_some() || matches!(val_repr, lin_ir::repr::Repr::Packed(_))) && Self::nr_like_fields(val_ty).is_some() {
+                let boxed = self.box_nullable_record(val.into_pointer_value(), llvm_fn);
                 return (boxed.into_pointer_value(), true);
             }
         }
