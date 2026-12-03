@@ -138,6 +138,10 @@ pub struct Checker {
     replacements: Vec<crate::typed_ir::Replacement>,
     /// Sum aliases this module's own type decls registered (persisted as `TypedModule.sum_aliases`).
     own_sum_aliases: Vec<(String, Type)>,
+    /// Names of this module's own `type` decls that ALSO name a type reachable through an import
+    /// (#211). Type names carry no module scope, so exhaustiveness must not equate a `Named(n)` with
+    /// a same-named record for these (see `exhaustiveness::types_overlap`).
+    ambiguous_type_names: std::collections::HashSet<String>,
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
@@ -242,6 +246,7 @@ impl Checker {
             object_map_reader_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
+            ambiguous_type_names: std::collections::HashSet::new(),
             stream_only_calls: Vec::new(),
             param_def_span_types: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -307,6 +312,44 @@ impl Checker {
         }
     }
 
+    /// #211: record which of this module's own `type` names collide with a type name reachable
+    /// through an import (an imported binding's type, or an imported `type` decl).
+    fn compute_ambiguous_type_names(&mut self, module: &Module) {
+        fn collect(t: &Type, out: &mut std::collections::HashSet<String>) {
+            match t {
+                Type::Named(n) => { out.insert(n.clone()); }
+                Type::Object { fields, name, .. } => {
+                    if let Some(n) = name { out.insert(n.clone()); }
+                    fields.values().for_each(|f| collect(f, out));
+                }
+                Type::Map { key, value, name } => {
+                    if let Some(n) = name { out.insert(n.clone()); }
+                    collect(key, out);
+                    collect(value, out);
+                }
+                Type::Union(ms) | Type::FixedArray(ms) => ms.iter().for_each(|m| collect(m, out)),
+                Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => collect(e, out),
+                Type::Function { params, ret, .. } => {
+                    params.iter().for_each(|p| collect(p, out));
+                    collect(ret, out);
+                }
+                _ => {}
+            }
+        }
+        let mut foreign = std::collections::HashSet::new();
+        for t in self.import_types.values() {
+            collect(t, &mut foreign);
+        }
+        for ((_, n), (_, body)) in &self.import_type_decls {
+            foreign.insert(n.clone());
+            collect(body, &mut foreign);
+        }
+        self.ambiguous_type_names = module.statements.iter().filter_map(|s| match s {
+            Stmt::TypeDecl { name, .. } if foreign.contains(name) => Some(name.clone()),
+            _ => None,
+        }).collect();
+    }
+
     /// Mint a fresh syntactic-lambda identity (Path-11 lambda sets). Ids start at 1; 0 is reserved
     /// for "unassigned" (cache-default / synthesized functions), which `ty()` maps to `Top`.
     pub(crate) fn next_lambda_id(&mut self) -> u32 {
@@ -322,6 +365,7 @@ impl Checker {
         // brought in by `import { Foo } from "m"` resolves in type annotations below. Must
         // run before forward_declare_* (whose signatures may annotate with imported types).
         self.register_imported_types(module);
+        self.compute_ambiguous_type_names(module);
 
         // Pre-scan: forward-declare all top-level type aliases as Named placeholders
         // so that recursive types (type Tree = { ..., children: Tree[] }) can be resolved.
