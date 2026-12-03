@@ -579,7 +579,14 @@ pub(crate) fn lower_call(
             // nullable one) arg must therefore be boxed here, like the named-call boundary does.
             let aty = builder.temp_types.get(&arg).cloned();
             if let Some(aty) = aty {
-                if crate::repr::sum_type_eligible(&aty) || is_nullable_sum(&aty) {
+                // #267: a RAW nullable record arg (`Tree | Null` param/local/call result, or a plain
+                // record just coerced into the nullable slot) is the same hazard: the wrapper reads a
+                // `TaggedVal*`, so the raw `*sealed` pointer was misread (null-deref abort for a
+                // non-null arg). Box it (null -> TAG_NULL, else TAG_RECORD over a retained struct).
+                // A value that is ALREADY a boxed `R | Null` (a union-index result) is passed through.
+                let raw_nr_arg = is_nullable_sealed_record(&aty)
+                    && (!is_nullable_sealed_record(&a.ty()) || is_raw_nullable_ptr_expr(a));
+                if !is_tail && (crate::repr::sum_type_eligible(&aty) || is_nullable_sum(&aty) || raw_nr_arg) {
                     let json_ty = Type::TypeVar(u32::MAX);
                     let boxed = builder.alloc_temp(json_ty.clone());
                     builder.emit(Instruction::Coerce {
