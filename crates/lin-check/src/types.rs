@@ -1049,6 +1049,18 @@ impl Type {
         }
     }
 
+    /// The module-qualified identity of a `type` declaration (`Name@<module-tag>`): what a
+    /// `Type::Named` cycle reference carries so two same-named types from different modules can
+    /// never be confused. An empty `tag` (tag-less checkers: unit tests, the LSP) yields the bare name.
+    pub fn decl_id(name: &str, tag: &str) -> String {
+        if tag.is_empty() { name.to_string() } else { format!("{name}@{tag}") }
+    }
+
+    /// The source-level name of a declaration id (`Node@1a2b` -> `Node`), for diagnostics.
+    pub fn decl_display_name(id: &str) -> &str {
+        id.split_once('@').map_or(id, |(n, _)| n)
+    }
+
     /// True iff a `Named(name) | Null` slot names a UNION (a sum or other multi-variant union), not a
     /// raw sealed-record pointer (#224). `Named(n)` only ever arises as the cycle-breaking reference
     /// INSIDE alias `n`'s own expansion, so the check is structural, never a bare-name lookup: some
@@ -1058,6 +1070,7 @@ impl Type {
     /// reading stands). A non-recursive same-named record (`std/datetime`'s `Duration`) can never
     /// produce `Named("Duration")`, so it neither matches nor conflicts.
     pub fn is_sum_alias_name(name: &str) -> bool {
+        // (`name` is a declaration id; see `decl_id`.)
         let union_hit = UNION_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))
             || SUM_ALIASES.with(|m| {
                 m.borrow().get(name).is_some_and(|v| v.iter().any(|(_, u)| Type::mentions_named(u, name)))
@@ -1327,7 +1340,7 @@ impl fmt::Display for Type {
             }
             Type::Object { fields, name, .. } => {
                 if let Some(n) = name {
-                    return write!(f, "{}", n);
+                    return write!(f, "{}", Type::decl_display_name(n));
                 }
                 if fields.is_empty() {
                     // An empty object type (e.g. the `{}` arm of an index-map param union
@@ -1370,7 +1383,7 @@ impl fmt::Display for Type {
             }
             Type::Map { key, value, name, .. } => {
                 if let Some(n) = name {
-                    return write!(f, "{}", n);
+                    return write!(f, "{}", Type::decl_display_name(n));
                 }
                 write!(f, "{{ {}: {} }}", key, value)
             }
@@ -1386,7 +1399,7 @@ impl fmt::Display for Type {
             Type::TypeVar(id) if *id == u32::MAX => write!(f, "AnyVal"),
             Type::TypeVar(id) => write!(f, "?T{}", id),
             Type::Never => write!(f, "Never"),
-            Type::Named(name) => write!(f, "{}", name),
+            Type::Named(name) => write!(f, "{}", Type::decl_display_name(name)),
         }
     }
 }

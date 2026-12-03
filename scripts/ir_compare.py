@@ -17,6 +17,7 @@ binaries, and reports each benchmark whose canonical IR differs. Exit 1 if any d
 """
 import concurrent.futures
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,28 @@ def benchmarks():
     return out
 
 
+# Declaration identity (stage 3) changes the TEXT of some symbol names: a type's module tag
+# (`Tree@f65b9df113bf`) and the content hashes of descriptors/projectors derived from types that
+# mention such a declaration. Both are names, not code. They are normalised so the comparison is
+# about instructions, types and structure; pass --strict-names to compare them verbatim.
+STRICT_NAMES = "--strict-names" in sys.argv
+if STRICT_NAMES:
+    sys.argv.remove("--strict-names")
+TAG = re.compile(r"@[0-9a-f]{12}")
+HASH = re.compile(r"_[0-9a-f]{14,16}(?![0-9a-z])")
+QUOTED = re.compile(r'@"([A-Za-z0-9_.$]+)"')
+
+
+def normalise_names(text):
+    if STRICT_NAMES:
+        return text
+    text = re.sub(r"([A-Za-z0-9_])@[0-9a-f]{12}", r"\1", text)
+    text = HASH.sub("_H", text)
+    return QUOTED.sub(r"@\1", text)
+
+
 def canonical(ll_text):
+    ll_text = normalise_names(ll_text)
     entities = []
     cur = None
     for line in ll_text.splitlines():

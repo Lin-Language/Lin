@@ -29,6 +29,10 @@ pub struct ModuleSignature {
     /// for names with ≥2 exported function definitions; absent (empty) for ordinary single exports.
     #[serde(default)]
     pub overloads: HashMap<String, Vec<OverloadExport>>,
+    /// The module's identity tag (see `TypedModule::module_tag`): importers rebuild the declaration
+    /// id of an imported type as `Name@<tag>`.
+    #[serde(default)]
+    pub module_tag: String,
 }
 
 impl ModuleSignature {
@@ -60,7 +64,7 @@ impl ModuleSignature {
         for (name, members) in &overloads {
             exports.insert(name.clone(), members[0].ty.clone());
         }
-        Self { exports, type_exports: module.exported_types.clone(), overloads }
+        Self { exports, type_exports: module.exported_types.clone(), overloads, module_tag: module.module_tag.clone() }
     }
 
     /// Serialize to bytes (for caching).

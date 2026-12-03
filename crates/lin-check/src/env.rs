@@ -48,6 +48,49 @@ pub struct OverloadAlt {
 pub struct TypeDecl {
     pub params: Vec<String>,
     pub body: Type,
+    /// The declaration's module-qualified identity (`Name@<module-tag>`), the payload every
+    /// `Type::Named` cycle reference to this declaration carries. `None` for declarations that are
+    /// not module-scoped (generic-parameter placeholders, tag-less checkers such as unit tests and
+    /// the LSP), whose identity is just their bare name.
+    pub id: Option<String>,
+}
+
+thread_local! {
+    /// Every module-scoped declaration seen in this compilation, keyed by its unique id. A
+    /// `Named(id)` reference can reach a module that never imported the declaring one directly
+    /// (a re-export, a type mentioned by an imported function's signature), so unfolding must not
+    /// depend on which names the current module imported. Entries are leaked on purpose: the
+    /// compiler is a short-lived process and `lookup_type` hands out `&TypeDecl`.
+    static DECLS_BY_ID: std::cell::RefCell<std::collections::HashMap<String, &'static TypeDecl>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Record (or replace) a module-scoped declaration in the compilation-wide table.
+pub fn register_decl(id: &str, params: Vec<String>, body: Type) {
+    let decl: &'static TypeDecl = Box::leak(Box::new(TypeDecl { params, body, id: Some(id.to_string()) }));
+    DECLS_BY_ID.with(|m| {
+        m.borrow_mut().insert(id.to_string(), decl);
+    });
+}
+
+/// Re-register the declarations a cached module recorded (`TypedModule.decls`), exactly as a fresh
+/// check of that module would have.
+pub fn restore_decls(entries: &[(String, Vec<String>, Type)]) {
+    for (id, params, body) in entries {
+        register_decl(id, params.clone(), body.clone());
+    }
+}
+
+/// Forget every registered declaration (a new compilation starts).
+pub fn clear_decls() {
+    DECLS_BY_ID.with(|m| m.borrow_mut().clear());
+}
+
+fn lookup_decl_by_id(id: &str) -> Option<&'static TypeDecl> {
+    if !id.contains('@') {
+        return None;
+    }
+    DECLS_BY_ID.with(|m| m.borrow().get(id).copied())
 }
 
 impl Default for TypeEnv {
@@ -266,11 +309,33 @@ impl TypeEnv {
     }
 
     pub fn define_type(&mut self, name: String, params: Vec<String>, body: Type) {
-        self.type_decls.insert(name, TypeDecl { params, body });
+        self.type_decls.insert(name, TypeDecl { params, body, id: None });
+    }
+
+    /// Define a module-scoped declaration: visible under its local name AND under its unique id
+    /// (the payload of `Named` references to it), and recorded in the compilation-wide table.
+    /// `local_name` may be an import alias (`import { Node as LNode }`); the id is the declaring
+    /// module's.
+    pub fn define_type_with_id(&mut self, local_name: String, id: String, params: Vec<String>, body: Type) {
+        register_decl(&id, params.clone(), body.clone());
+        let decl = TypeDecl { params, body, id: Some(id.clone()) };
+        if local_name != id {
+            self.type_decls.insert(local_name, decl.clone());
+        }
+        self.type_decls.insert(id, decl);
     }
 
     pub fn lookup_type(&self, name: &str) -> Option<&TypeDecl> {
-        self.type_decls.get(name)
+        self.type_decls.get(name).or_else(|| lookup_decl_by_id(name))
+    }
+
+    /// The identity a `Named` reference to `name` must carry: the declaration's id, or the bare
+    /// name for declarations without one (generic params, tag-less checkers).
+    pub fn canonical_type_key(&self, name: &str) -> String {
+        match self.lookup_type(name) {
+            Some(TypeDecl { id: Some(id), .. }) => id.clone(),
+            _ => name.to_string(),
+        }
     }
 
     pub fn fresh_type_var(&mut self) -> Type {

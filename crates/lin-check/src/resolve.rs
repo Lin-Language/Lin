@@ -641,22 +641,27 @@ fn resolve_named_cycle(
         //                 as TAG_INT64); freely shareable across threads; RC is a no-op.
         "TarEntry" | "BigInt" | "Decimal" | "Regex" => Ok(Type::Opaque(name.to_string())),
         _ => {
-            // Cycle detected: return Named(name) as an opaque reference instead of expanding.
-            if visiting.contains(name) {
-                return Ok(Type::Named(name.to_string()));
+            // The identity a `Named` reference to this declaration carries: its module-qualified
+            // id (`Node@<tag>`), or the bare name for declarations without one.
+            let key = env.canonical_type_key(name);
+            // Cycle detected: return Named(key) as an opaque reference instead of expanding.
+            if visiting.contains(name) || visiting.contains(&key) {
+                return Ok(Type::Named(key));
             }
             if let Some(decl) = env.lookup_type(name) {
                 if decl.params.is_empty() {
                     visiting.insert(name.to_string());
+                    visiting.insert(key.clone());
                     let expanded = expand_named_body(&decl.body.clone(), env, visiting)?;
                     visiting.remove(name);
-                    // ADR-099 / #163: remember which discriminants the alias `name` really has, so
-                    // a sub-union that still carries `Named(name)` children is not taken for it.
+                    visiting.remove(&key);
+                    // ADR-099 / #163: remember which discriminants the alias really has, so
+                    // a sub-union that still carries `Named(key)` children is not taken for it.
                     if visiting.is_empty() {
-                        let _ = Type::register_record_alias(name, &expanded);
-                        let _ = Type::register_sum_alias(name, &expanded);
+                        let _ = Type::register_record_alias(&key, &expanded);
+                        let _ = Type::register_sum_alias(&key, &expanded);
                     }
-                    Ok(expanded.with_type_name(name))
+                    Ok(expanded.with_type_name(&key))
                 } else {
                     Err(format!(
                         "Type '{}' requires {} type argument(s)",

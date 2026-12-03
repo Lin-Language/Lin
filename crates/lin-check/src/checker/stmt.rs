@@ -458,8 +458,9 @@ impl Checker {
                 // same cycle guard used for the alias's own self-references. Without this, a bare
                 // `T` in the body resolves as `Unknown type 'T'` and the body is never stored.
                 let resolved = self.resolve_type_decl_body(params, body)?;
+                let id = Type::decl_id(name, &self.module_tag);
                 self.env
-                    .define_type(name.clone(), params.clone(), resolved);
+                    .define_type_with_id(name.clone(), id, params.clone(), resolved);
                 // Type declarations produce no runtime code
                 Ok(TypedStmt::Expr(TypedExpr::NullLit(Span::dummy())))
             }
