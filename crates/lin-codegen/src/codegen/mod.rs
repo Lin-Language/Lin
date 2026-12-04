@@ -1094,6 +1094,12 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Compile a `LinModule` (produced by `lin_ir::lower_module` + `elide_rc`) to LLVM IR.
     /// This is the sole compilation backend (the legacy TypedAST path has been removed).
+    /// The reserved global slots of once-init "done" flags (`usize::MAX - 1 - id` for an entry-module
+    /// definition, `usize::MAX` for an import's var-init guard). Real slots are small indices.
+    fn is_init_flag_slot(slot: usize) -> bool {
+        slot > usize::MAX - (1 << 24)
+    }
+
     pub fn compile_module_from_ir(&mut self, module: &lir::LinModule) {
         use lir::{Instruction, Const, CallTarget, Terminator};
         for f in &module.functions {
@@ -3079,6 +3085,35 @@ impl<'ctx> Codegen<'ctx> {
                                 };
                                 temp_map.insert(*dst, result);
                             }
+                        }
+                        Instruction::GlobalValSet { slot, value, ty: _, immutable: _ }
+                            if Self::is_init_flag_slot(*slot) && temp_map.contains_key(value) =>
+                        {
+                            // A once-init "done" flag (entry module / lazy import init, #298): a release
+                            // store, so a thread that observes it set also observes the definition's
+                            // stores (arm64 does not order them otherwise). Stored as an i8.
+                            let v = temp_map[value].into_int_value();
+                            let i8t = self.context.i8_type();
+                            let glob = *ir_global_vals.entry(*slot).or_insert_with(|| {
+                                Self::add_module_global(&self.module, i8t.into(), *slot, false, self.debug)
+                            });
+                            let ext = self.builder.build_int_z_extend(v, i8t, "flag_ext").unwrap();
+                            let st = self.builder.build_store(glob.as_pointer_value(), ext).unwrap();
+                            st.set_atomic_ordering(inkwell::AtomicOrdering::Release).unwrap();
+                            st.set_alignment(1).unwrap();
+                        }
+                        Instruction::GlobalValGet { dst, slot, ty: _, immutable: _ } if Self::is_init_flag_slot(*slot) => {
+                            // Acquire load of the once-init "done" flag (pairs with the release store).
+                            let i8t = self.context.i8_type();
+                            let glob = *ir_global_vals.entry(*slot).or_insert_with(|| {
+                                Self::add_module_global(&self.module, i8t.into(), *slot, false, self.debug)
+                            });
+                            let ld = self.builder.build_load(i8t, glob.as_pointer_value(), "flag_ld").unwrap();
+                            let ldi = ld.as_instruction_value().expect("load is an instruction");
+                            ldi.set_atomic_ordering(inkwell::AtomicOrdering::Acquire).unwrap();
+                            ldi.set_alignment(1).unwrap();
+                            let b = self.builder.build_int_truncate(ld.into_int_value(), self.context.bool_type(), "flag_b").unwrap();
+                            temp_map.insert(*dst, b.into());
                         }
                         Instruction::GlobalValSet { slot, value, ty, immutable } => {
                             if let Some(&v) = temp_map.get(value) {
