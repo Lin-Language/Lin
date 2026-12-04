@@ -39486,3 +39486,243 @@ print(acc)
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["0"]);
 }
+
+/// Stage 6, decision 6: the per-parameter callback convention is INFERRED from the callee body.
+/// The callback-keeping stdlib sites (stored, captured by a surviving closure, moved to another
+/// thread, or captured by a lazy stream) must be `own`; the call-scoped ones `borrow`. `map` and
+/// `filter` stay `own` because one intrinsic serves both Array and Stream receivers.
+#[test]
+fn test_callback_param_conventions_for_stdlib_sites() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, r#"import { print } from "std/io"
+import { on, once, bus, emitter } from "std/event"
+import { async, retry, poolAsync, worker } from "std/async"
+import { iter, map, filter, for, reduce, find, some, every } from "std/iter"
+import { sort, findIndex } from "std/array"
+print("ok")
+"#).unwrap();
+    let out = lin_cmd()
+        .env("LIN_DUMP_CALLBACK_CONV", "1")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "build failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let conv = |key: &str| -> String {
+        let line = stderr
+            .lines()
+            .find(|l| l.starts_with(&format!("CALLBACK_CONV {key} =")))
+            .unwrap_or_else(|| panic!("no CALLBACK_CONV line for {key}:\n{stderr}"));
+        line.rsplit(' ').next().unwrap().to_string()
+    };
+    // The 12 callback-keeping sites.
+    for key in [
+        "std/event.on(handler)", "std/event.once(handler)", "std/event.bus(first)", "std/event.emitter(reduce)",
+        "std/async.async(f)", "std/async.retry(f)", "std/async.poolAsync(f)",
+        "std/async.worker(handler)", "std/async.worker(onClose)",
+        "std/iter.iter(init)", "std/iter.iter(hasNext)", "std/iter.iter(next)", "std/iter.iter(value)",
+        "std/iter.map(f)", "std/iter.filter(f)",
+    ] {
+        assert_eq!(conv(key), "own", "{key} keeps its callback");
+    }
+    // Call-scoped callbacks.
+    for key in [
+        "std/iter.for(f)", "std/iter.reduce(f)", "std/iter.find(f)", "std/iter.some(f)", "std/iter.every(f)",
+        "std/array.sort(cmp)", "std/array.findIndex(f)", "std/async.withLock(f)",
+    ] {
+        assert_eq!(conv(key), "borrow", "{key} only calls its callback");
+    }
+}
+
+/// #292: `[xs].filter(..)` over an array of sum-typed arrays routes through the boxed fallback and
+/// re-projects the result element-wise. The element unbox of `E[]` (E a sum) is a bare alias, but the
+/// loop released the element box as if it had been projected, freeing the inner array twice; the
+/// second call of the function corrupted the heap.
+#[test]
+fn test_filter_over_array_of_sum_arrays_does_not_double_free() {
+    let out = run(r##"import { print } from "std/io"
+import { for, range, filter } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": E, "r": E }
+type E = Num | Add
+val once = (i: Int32): Int32 =>
+  val v0: E[] = [{ "k": "num", "v": 1 }, { "k": "add", "l": { "k": "num", "v": 1 }, "r": { "k": "num", "v": 2 } }]
+  val m1: (E[])[] = [v0].filter(x => true)
+  val v1: E[] = m1[0]
+  1
+var total = 0
+range(0, 50).for(i => total = total + once(i))
+print(total)
+"##);
+    assert_eq!(out, vec!["50"]);
+}
+
+/// A sealed-record array result of the boxed-accumulator `reduce` is projected out of the phi's box
+/// as a fresh +1; neither it nor the box was released (one array per call leaked).
+#[cfg(target_os = "linux")]
+#[test]
+fn test_reduce_sealed_array_result_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+type P = { "x": Int32, "name": String }
+val once = (i: Int32): Int32 =>
+  val v0: P[] = [{ "x": i, "name": "a" }, { "x": 2, "name": "b" }]
+  val v1: P[] = [v0].reduce(v0, (acc, x) => x)
+  1
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
+/// `R | Null` result of the boxed-accumulator `reduce` (and its boxed init) leaked a struct per call.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_reduce_nullable_record_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+type P = { "x": Int32, "name": String }
+val once = (i: Int32): Int32 =>
+  val v0: P | Null = if i % 2 == 0 then { "x": i, "name": "q" } else null
+  val v1: P | Null = [v0].reduce(v0, (acc, x) => x)
+  if v1 == null then 0 else 1
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["1500000"]);
+}
+
+/// A sealed record pushed into a map's result array is boxed with `lin_box_record`, which RETAINS: the
+/// pushed element's own reference was never given up (one record per element leaked).
+#[cfg(target_os = "linux")]
+#[test]
+fn test_map_over_sealed_records_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { length } from "std/array"
+type P = { "x": Int32, "name": String }
+val once = (i: Int32): Int32 =>
+  val v0: P = { "x": i, "name": "q" }
+  val m1: P[] = [v0, v0].map(x => x)
+  length(m1) - 1
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
+/// `m[k] ?? v` over a map of maps: the null-narrowing `{..} | Null -> {..}` goes through
+/// `lin_to_map`, which retains, while the narrowed read already retains; both maps leaked.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_map_of_maps_null_narrowing_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+val once = (i: Int32): Int32 =>
+  val v0: { String: Int32 } = { "a": i, "b": 2 }
+  val m1: { String: { String: Int32 } } = { "k": v0 }
+  val v1: { String: Int32 } = m1["k"] ?? v0
+  1
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
+/// A union narrowed to a sealed-record ARRAY (`m[k] ?? v` over `{ String: P[] }`) is a fresh +1
+/// projection; the narrowed read also retained it, leaking one array per read.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_sealed_array_null_narrowing_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type P = { "x": Int32, "name": String }
+val once = (i: Int32): Int32 =>
+  val v0: P[] = [{ "x": i, "name": "a" }, { "x": 2, "name": "b" }]
+  val m1: { String: P[] } = { "k": v0 }
+  val v1: P[] = m1["k"] ?? v0
+  1
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
+/// The element-wise re-projection of a boxed `filter` result into an array of MAPS: `lin_to_map`
+/// retains, so the element box must be released in full (it was treated as an alias).
+#[cfg(target_os = "linux")]
+#[test]
+fn test_filter_over_array_of_maps_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for, filter } from "std/iter"
+type P = { "x": Int32, "name": String }
+val once = (i: Int32): Int32 =>
+  val v0: { String: P } = { "a": { "x": i, "name": "m" } }
+  val m1: ({ String: P })[] = [v0].filter(x => true)
+  val v1: { String: P } = m1[0]
+  1
+var total = 0
+range(0, 1000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["1000000"]);
+}
+
+/// A nullable SUM (`E | Null`) pushed by `map` and reduced: the box takes its own copy, so the
+/// element's reference (and the reduce init's) had to be released too.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_map_and_reduce_over_nullable_sum_do_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for, map, reduce } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": E, "r": E }
+type E = Num | Add
+val once = (i: Int32): Int32 =>
+  val v0: E | Null = { "k": "num", "v": i }
+  val m1: (E | Null)[] = [v0].map(x => x)
+  val v1: E | Null = [v0].reduce(v0, (acc, x) => x)
+  if m1[0] == null then 0 else 1
+var total = 0
+range(0, 1000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["1000000"]);
+}
+
+/// `M | Null -> M` narrowing must not treat a box holding a SEALED RECORD (`TAG_RECORD`, an `AnyVal`
+/// that was a packed struct) as a `LinMap`: only a `TAG_MAP` box is a bare unbox, anything else is
+/// materialised by `lin_to_map`. Runs under ASan in CI (a mis-read is a misaligned/garbage map).
+#[test]
+fn test_map_null_narrowing_of_boxed_record_materialises_a_map() {
+    let out = run(r##"import { print } from "std/io"
+import { keys } from "std/object"
+type Q = { "a": Int32, "b": Int32 }
+val q: Q = { "a": 1, "b": 2 }
+val j: AnyVal = q
+val f = (mm: { String: Int32 } | Null): Int32 =>
+  val m = mm ?? {}
+  print(keys(m))
+  m["a"] ?? 0
+print(f(j))
+val g = (o: { "x": { String: Int32 } | Null }): Int32 =>
+  val m = o["x"] ?? {}
+  m["b"] ?? 0
+val w: AnyVal = { "x": q }
+print(g(w))
+val real: { String: Int32 } = { "a": 7 }
+print(f(real))
+"##);
+    assert_eq!(out, vec![r#"["a", "b"]"#, "1", "2", r#"["a"]"#, "7"]);
+}

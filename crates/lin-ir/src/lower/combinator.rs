@@ -3446,6 +3446,19 @@ pub(crate) fn free_combinator_sealed_elem(elem: Temp, _iterable_ty: &Type, elem_
     }
 }
 
+/// A moved `map` result whose box RETAINS (`lin_box_record`: a sealed record, `R | Null`, the independent
+/// copy of an `S | Null`) leaves the result's own reference with the loop after the push (the push released
+/// only the box's). An identity-ish body (`x => x`) returns the element's owning read, which is such a +1;
+/// a body returning a BORROWED child (a packed field read) has none to give up.
+pub(crate) fn release_pushed_retaining_result(mapped: Temp, mapped_ty: &Type, fresh: bool, builder: &mut FuncBuilder) {
+    // A fresh nullable-sum result is already released by `release_pushed_sum_result`.
+    if (is_sealed_scalar_repr(mapped_ty) || is_nullable_sealed_record(mapped_ty) || (is_nullable_sum(mapped_ty) && !fresh))
+        && !builder.borrowed_packed.contains(&mapped)
+    {
+        builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
+    }
+}
+
 /// A `map` result value that is a FRESH (+1) `*SumNode` / `S | Null` (a call or literal in the
 /// callback) is never moved into the output array: `push_output` stores a MATERIALIZED copy, so
 /// the node is released here (it leaked one tree per `map(x => build(x))` element). `fresh` says
@@ -3752,6 +3765,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // `mapped` is the lambda's freshly-owned result (+1) — MOVE it into the result array.
             push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
+            release_pushed_retaining_result(mapped, &mapped_ty, expr_is_fresh_alloc(&lam_body), b);
             release_pushed_sum_result(mapped, &mapped_ty, elem, expr_is_fresh_alloc(&lam_body), b);
             free_combinator_elem_box_full(elem, &elem_ty, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; the body read a
@@ -4563,7 +4577,8 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // a union init may alias a borrowed local, and a freshly boxed concrete init shares its
         // inner payload with the raw value that its own scope still releases.
         let boxed = box_to_json(init_raw, &init_ty, builder);
-        if is_sealed_scalar_repr(&init_ty) {
+        if is_sealed_scalar_repr(&init_ty) || is_nullable_sealed_record(&init_ty) || is_nullable_sum(&init_ty) {
+            // (A nullable record is boxed the same way, `lin_box_record` on the non-null arm.)
             // Boxing a sealed record (`lin_box_record`) RETAINS the struct, so the fresh box already
             // owns an independent +1 on it: take the box as the phi's owned accumulator. Cloning it
             // and freeing only the shell (below) would strand the box's retain — one leaked sealed
@@ -4690,7 +4705,16 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // back a +1-owned array (a retained alias or a converted copy).
         // Must match codegen `is_flat_scalar` (which excludes Bool).
         let flat_scalar_array = matches!(result_type, Type::Array(e) if is_inline_scalar(e) && !matches!(**e, Type::Bool));
-        if is_sealed_scalar_repr(result_type) || flat_scalar_array {
+        // A sealed-record ARRAY result is likewise projected (`sealed_array_project_owned`: a
+        // retained keep-packed buffer or a rebuilt array, always a fresh +1) out of the box; it fell
+        // through every branch below, so neither the projection nor the phi's box was released
+        // (#290, `P[]` via `reduce`).
+        if is_sealed_scalar_repr(result_type) || flat_scalar_array || is_sealed_scalar_array(result_type) {
+            builder.register_owned(out, result_type.clone());
+            builder.emit(Instruction::Release { val: acc, ty: json });
+        } else if is_nullable_sealed_record(result_type) || is_nullable_sum(result_type) {
+            // `R | Null` / `S | Null`: the coerce projects the box into a raw nullable pointer (a
+            // fresh +1 struct/node, or null); the phi-owned box is still live. Neither was released.
             builder.register_owned(out, result_type.clone());
             builder.emit(Instruction::Release { val: acc, ty: json });
         } else if crate::repr::sum_type_eligible(result_type) {

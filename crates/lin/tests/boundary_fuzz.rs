@@ -247,10 +247,10 @@ fn emit_chain(idx: usize, ch: &Chain, with_chain: bool, out: &mut String) {
 
 fn emit_program(chains: &[Chain], with_chain: bool) -> String {
     let mut s = String::new();
-    s.push_str("import { print } from \"std/io\"\n");
+    s.push_str("import { print, args } from \"std/io\"\n");
     s.push_str("import { toString } from \"std/string\"\n");
     s.push_str("import { push, length } from \"std/array\"\n");
-    s.push_str("import { map, filter, reduce } from \"std/iter\"\n");
+    s.push_str("import { map, filter, reduce, range, for } from \"std/iter\"\n");
     s.push_str("type P = { \"x\": Int32, \"name\": String }\n");
     s.push_str("type N = { \"x\": Int32, \"tag\": String | Null }\n");
     s.push_str("type Num = { \"k\": \"num\", \"v\": Int32 }\n");
@@ -260,8 +260,12 @@ fn emit_program(chains: &[Chain], with_chain: bool) -> String {
     for (i, ch) in chains.iter().enumerate() {
         emit_chain(i, ch, with_chain, &mut s);
     }
+    // Every chain runs `reps` times, `reps` = number of program arguments (1 when none). The leak
+    // oracle runs the same binary with 1 and with 4 arguments: a one-time lazy initialisation
+    // (descriptors, interned literals) is a constant offset, a real leak grows with `reps`.
+    s.push_str("val reps = if length(args()) == 0 then 1 else length(args())\n");
     for i in 0..chains.len() {
-        s.push_str(&format!("c{i}()\n"));
+        s.push_str(&format!("range(0, reps).for(i => c{i}())\n"));
     }
     s
 }
@@ -285,6 +289,17 @@ fn leak_runtime() -> Option<PathBuf> {
 
 /// Build `source` and run it. `envs` are extra environment variables for the build.
 fn build_and_run(source: &str, envs: &[(&str, &str)], runtime: Option<&Path>) -> Result<Ran, String> {
+    Ok(build_and_run_multi(source, envs, runtime, &[&[]])?.remove(0))
+}
+
+/// Build once, run once per argument set (see `emit_program`: the number of arguments is the
+/// repetition count).
+fn build_and_run_multi(
+    source: &str,
+    envs: &[(&str, &str)],
+    runtime: Option<&Path>,
+    arg_sets: &[&[&str]],
+) -> Result<Vec<Ran>, String> {
     let ws = workspace_root();
     let id = FILE_COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = ws.join("target/fuzz");
@@ -306,18 +321,37 @@ fn build_and_run(source: &str, envs: &[(&str, &str)], runtime: Option<&Path>) ->
     if !compile.status.success() {
         return Err(format!("build failed: {}", String::from_utf8_lossy(&compile.stderr)));
     }
-    let run = Command::new(&bin).output().map_err(|e| format!("cannot run binary: {e}"))?;
-    let _ = fs::remove_file(&bin);
-    let stderr = String::from_utf8_lossy(&run.stderr).to_string();
-    if !run.status.success() {
-        return Err(format!("run failed ({:?}): {}", run.status.code(), stderr));
+    let mut out = Vec::new();
+    for args in arg_sets {
+        let run = Command::new(&bin).args(*args).output().map_err(|e| format!("cannot run binary: {e}"))?;
+        let stderr = String::from_utf8_lossy(&run.stderr).to_string();
+        if !run.status.success() {
+            let _ = fs::remove_file(&bin);
+            return Err(format!("run failed ({:?}): {}", run.status.code(), stderr));
+        }
+        let live_allocs = stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("LEAK_COUNT: live_allocs="))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<i64>().ok());
+        out.push(Ran { stdout: String::from_utf8_lossy(&run.stdout).to_string(), live_allocs });
     }
-    let live_allocs = stderr
-        .lines()
-        .find_map(|l| l.strip_prefix("LEAK_COUNT: live_allocs="))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|n| n.parse::<i64>().ok());
-    Ok(Ran { stdout: String::from_utf8_lossy(&run.stdout).to_string(), live_allocs })
+    let _ = fs::remove_file(&bin);
+    Ok(out)
+}
+
+/// Run arguments for the leak oracle: 1 repetition and 4 repetitions.
+const REPS_1: &[&str] = &[];
+const REPS_4: &[&str] = &["a", "b", "c", "d"];
+
+/// Per-repetition leak of `src` relative to its own single-repetition run: the difference of live
+/// allocations between 4 repetitions and 1, so one-time initialisation cancels.
+fn growth(src: &str, rt: &Path) -> Result<i64, String> {
+    let r = build_and_run_multi(src, &[], Some(rt), &[REPS_1, REPS_4])?;
+    match (r[0].live_allocs, r[1].live_allocs) {
+        (Some(a), Some(b)) => Ok(b - a),
+        _ => Err("LEAK_COUNT line missing (is LIN_FUZZ_LEAK_RUNTIME the leak-count runtime?)".to_string()),
+    }
 }
 
 /// (type, crossing) pairs where the leak oracle (5) currently reports a real, linear leak on master
@@ -326,12 +360,6 @@ fn build_and_run(source: &str, envs: &[(&str, &str)], runtime: Option<&Path>) ->
 /// to include them. Regenerate the table with the ignored `boundary_fuzz_leak_matrix` test.
 const KNOWN_LEAKS: &[(&str, &[&str])] = &[
     // LEAK_MATRIX_BEGIN
-    ("E | Null", &["mapiter", "reduce"]),
-    ("P", &["arr"]),
-    ("P | Null", &["mapiter", "reduce"]),
-    ("P[]", &["map", "reduce"]),
-    ("{ String: Int32 }", &["map"]),
-    ("{ String: P }", &["filter", "map"]),
     // LEAK_MATRIX_END
 ];
 
@@ -369,16 +397,16 @@ fn check(chains: &[Chain]) -> Result<(), String> {
         return Err(format!("oracle 3 (opt levels): outputs differ\n--- default ---\n{}\n--- no-opt ---\n{}", chain.stdout, noopt.stdout));
     }
 
-    // Oracle 5: live allocations at exit, chain vs chain-free, on the counting runtime.
+    // Oracle 5: per-repetition leak. A chain must not leave MORE live allocations per repetition
+    // than the chain-free program does (one-time lazy initialisation cancels in `growth`).
     if let (Some(rt), false) = (leak_rt.as_deref(), chains.iter().any(is_known_leak)) {
-        let leaky = build_and_run(&chain_src, &[], Some(rt))
-            .map_err(|e| format!("oracle 5 (leak-count build/run): {e}"))?;
-        match (leaky.live_allocs, base.live_allocs) {
-            (Some(a), Some(b)) if a == b => {}
-            (Some(a), Some(b)) => {
-                return Err(format!("oracle 5 (leak count): chain leaves {a} live allocations, chain-free leaves {b} (delta {})", a - b));
-            }
-            _ => return Err("oracle 5: LEAK_COUNT line missing (is LIN_FUZZ_LEAK_RUNTIME the leak-count runtime?)".to_string()),
+        let g_chain = growth(&chain_src, rt).map_err(|e| format!("oracle 5 (leak-count build/run): {e}"))?;
+        let g_base = growth(&base_src, rt).map_err(|e| format!("GENERATOR: baseline leak-count run: {e}"))?;
+        if g_chain != g_base {
+            return Err(format!(
+                "oracle 5 (leak count): chain leaks {} live allocations per 3 extra repetitions, chain-free {}",
+                g_chain, g_base
+            ));
         }
     }
     Ok(())
@@ -503,11 +531,12 @@ fn boundary_fuzz_leak_matrix() {
                 }
                 let (k, b, c) = jobs[i];
                 let ch = Chain { kind: k, build: b, crossings: vec![c] };
-                let base = build_and_run(&emit_program(std::slice::from_ref(&ch), false), &[], Some(&rt));
-                let chain = build_and_run(&emit_program(std::slice::from_ref(&ch), true), &[], Some(&rt));
+                let base = build_and_run_multi(&emit_program(std::slice::from_ref(&ch), false), &[], Some(&rt), &[REPS_1, REPS_4]);
+                let chain = build_and_run_multi(&emit_program(std::slice::from_ref(&ch), true), &[], Some(&rt), &[REPS_1, REPS_4]);
+                let grow = |r: &[Ran]| r[1].live_allocs.zip(r[0].live_allocs).map(|(b, a)| b - a);
                 match (base, chain) {
-                    (Ok(a), Ok(b2)) if a.stdout != b2.stdout => mismatches.lock().unwrap().push((k, c)),
-                    (Ok(a), Ok(b2)) if a.live_allocs != b2.live_allocs => hits.lock().unwrap().push((k, c)),
+                    (Ok(a), Ok(b2)) if a[0].stdout != b2[0].stdout => mismatches.lock().unwrap().push((k, c)),
+                    (Ok(a), Ok(b2)) if grow(&a) != grow(&b2) => hits.lock().unwrap().push((k, c)),
                     (Ok(_), Ok(_)) => {}
                     (a, b2) => crashes.lock().unwrap().push(format!(
                         "{} [{}] via {}: base {:?} / chain {:?}",
