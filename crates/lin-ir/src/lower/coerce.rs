@@ -1693,6 +1693,20 @@ pub(crate) fn coerce_if_branch(
         let converted = coerce_to_slot_type(raw, value_ty, result_type, builder);
         return (converted, vec![converted], true);
     }
+    // A BOXED union (a generic call result, `Result<Int32, ?E>`) merging into an eligible SUM result
+    // (`Result<Int32, String>`): the sum merge is physically a `*SumNode`, so the branch value must be
+    // re-projected (`ConvKind::SumReproject`, result `Fresh`). Forwarding the box (the union rule
+    // below, `is_union_ty(sum)` is true) put a boxed value and a `*SumNode` in one phi carry class,
+    // which resolved `Boxed` while consumers read it as a SumNode (#302). The projection is an
+    // independent +1 the merge owns; the source box stays with its branch scope.
+    if crate::repr::sum_type_eligible(result_type)
+        && !crate::repr::sum_type_eligible(value_ty)
+        && !matches!(value_ty, Type::Null)
+        && type_repr_differs(value_ty, result_type)
+    {
+        let converted = coerce_to_slot_type(raw, value_ty, result_type, builder);
+        return (converted, vec![converted], true);
+    }
     // (2) Union merge value. Ensure it is an independently-owned +1 box.
     if is_union_ty(result_type) {
         if is_union_ty(value_ty) {
