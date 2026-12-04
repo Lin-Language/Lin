@@ -451,7 +451,7 @@ impl<'ctx> Codegen<'ctx> {
                 // which is correct for String/Array/nested-sealed fields.
                 let all_scalar = |t: &Type| Self::sealed_scalar_fields(t)
                     .map(|f| f.values().all(Self::is_sealed_scalar_field)).unwrap_or(false);
-                if l_sealed && r_sealed && lty == rty && all_scalar(lty) && lv.is_pointer_value() && rv.is_pointer_value() {
+                if l_sealed && r_sealed && lty.layout_eq(rty) && all_scalar(lty) && lv.is_pointer_value() && rv.is_pointer_value() {
                     let fields = Self::sealed_scalar_fields(lty).unwrap().clone();
                     let eq = self.sealed_eq(lv, rv, &fields);
                     return if matches!(op, BinOp::NotEq) { self.builder.not(eq, "sealed_ne").into() } else { eq.into() };

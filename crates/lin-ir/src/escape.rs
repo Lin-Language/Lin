@@ -415,6 +415,10 @@ fn classify_instr(
         Instruction::Coerce { dst, src, from_ty, to_ty } => {
             if carry::coerce_is_carry(from_ty, to_ty) {
                 // Carry edge — unified above, no escape mark.
+            } else if is_stack_eligible_type(from_ty) && Type::nullable_sealed_record(to_ty).is_some() {
+                // A packed record into its own `R | Null` merge is an IDENTITY pointer cast (the same
+                // struct pointer flows on): the source escapes with the result.
+                mark(escaping, *src);
             } else if is_stack_eligible_type(from_ty)
                 && !matches!(to_ty, Type::TypeVar(_))
             {

@@ -22,6 +22,9 @@ pub struct Checker {
     current_function: Option<String>,
     /// True when compiling an expression that is in tail position of current_function.
     in_tail_position: bool,
+    /// Set while checking an object/array literal against the dynamic top type (`AnyVal`): such a
+    /// literal is wire-shaped data, so it stays a string-keyed map (decision 2 packs typed records only).
+    pub(crate) dynamic_literal: bool,
     intrinsic_slots: std::collections::HashMap<usize, String>,
     /// Set of slots that were forward-declared and should reuse their slot on binding.
     forward_declared: std::collections::HashSet<usize>,
@@ -221,6 +224,7 @@ impl Checker {
             diagnostics: Vec::new(),
             current_function: None,
             in_tail_position: false,
+            dynamic_literal: false,
             intrinsic_slots: std::collections::HashMap::new(),
             forward_declared: std::collections::HashSet::new(),
             trailing_stmts: Vec::new(),
@@ -921,6 +925,7 @@ impl Checker {
                             let ty = match &p.type_ann {
                                 Some(t) => self
                                     .resolve_type_with_number_in(t, &env_for_resolve)
+                                    .map(Type::open_param)
                                     .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
                                 None => Type::TypeVar(self.env.next_slot() as u32),
                             };

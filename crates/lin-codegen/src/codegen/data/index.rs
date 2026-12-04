@@ -1370,7 +1370,31 @@ impl<'ctx> Codegen<'ctx> {
             // the lowerer redirects all compile-time-literal keys to FieldSet before this.
             // All dynamic objects are TAG_MAP (LinMap*); route dynamic-key writes through lin_map_set.
             Type::Object { .. } | Type::Named(_) => {
-                if obj.is_pointer_value() && key.is_pointer_value() {
+                if obj.is_pointer_value() && key.is_pointer_value() && Self::sealed_scalar_fields(obj_ty).is_some() {
+                    // A PACKED record written through a runtime key: store by name (the packed bytes
+                    // are not a map). The value is boxed for the call; the box keeps its own reference.
+                    let key_str = resolve_obj_key(self, key);
+                    let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                    let val_is_fresh_box = !Self::is_union_type(val_ty);
+                    let val_tagged = if val_is_fresh_box { self.box_value(value, val_ty) } else { value };
+                    let f = self.get_or_declare_fn("lin_record_set_field",
+                        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+                    self.builder.call(f, &[obj.into(), key_str.into(), val_tagged.into()], "");
+                    if val_is_fresh_box && val_tagged.is_pointer_value() {
+                        // `box_value` of a HEAP value wraps the borrowed pointer (free only the shell);
+                        // a packed record / sum is MATERIALISED into a fresh map the box owns (release all).
+                        let materialised = Self::sealed_fields(val_ty).is_some()
+                            || Self::sealed_array_elem(val_ty).is_some()
+                            || Self::is_sum_type(val_ty);
+                        if materialised {
+                            self.builder.call(self.rt.tagged_release, &[val_tagged.into()], "");
+                        } else {
+                            let free_shell = self.get_or_declare_fn("lin_tagged_free_box",
+                                self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                            self.builder.call(free_shell, &[val_tagged.into()], "");
+                        }
+                    }
+                } else if obj.is_pointer_value() && key.is_pointer_value() {
                     let key_str = resolve_obj_key(self, key);
                     self.emit_map_set(obj, key_str, value, val_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque());
                 }

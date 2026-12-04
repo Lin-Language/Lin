@@ -259,6 +259,33 @@ impl Type {
 
     /// Construct a SEALED object type — used ONLY when unfolding a named record-type declaration
     /// in `resolve.rs`. Inert in Stage 0.5 (codegen ignores it).
+    /// An anonymous record type (an inline `{ "f": T }` annotation or an inferred literal type):
+    /// SEALED (a packed struct) whenever every field has a slot kind (stage 7 / D2, decision 2),
+    /// otherwise the legacy unsealed map form.
+    pub fn object_sealing(fields: IndexMap<String, Type>) -> Type {
+        // A field that mentions a generic parameter or a `Named` cycle-breaker keeps the legacy form: a
+        // generic body is sealed by `substitute` once its parameters are concrete, and a `Named` child's
+        // physical form is decided from the resolved record, which this literal cannot know.
+        if !fields.is_empty()
+            && fields.values().all(|f| f.is_sealed_field() && !f.mentions_generic_or_named())
+        {
+            Type::sealed_object(fields)
+        } else {
+            Type::object(fields)
+        }
+    }
+
+    /// A parameter annotation spelled as an anonymous record `(o: { "x": Int32 })` is a STRUCTURAL
+    /// (open) type, specialised per concrete argument layout so a wider record is shared, not copied
+    /// (D3a, `monomorphize::is_anon_struct_param`). It therefore stays UNSEALED at the top level even
+    /// though every other anonymous record type is packed. Named records are untouched.
+    pub fn open_param(self) -> Type {
+        match self {
+            Type::Object { fields, sealed: true, name: None } => Type::Object { fields, sealed: false, name: None },
+            other => other,
+        }
+    }
+
     pub fn sealed_object(fields: IndexMap<String, Type>) -> Type {
         Type::Object { fields, sealed: true, name: None }
     }

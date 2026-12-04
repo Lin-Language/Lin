@@ -28608,7 +28608,9 @@ val k = "x"
 val m = { ...p, [k]: 1 }
 val s: Boolean = m
 "#);
-    assert!(err.contains("{ String: AnyVal }"), "got: {err}");
+    // An un-annotated record union is a union of two packed records (not an open object), so the
+    // merged value type is the precise union of every member's field types.
+    assert!(err.contains("{ String: String | Boolean | Int32 }"), "got: {err}");
     let output = run(r#"import { print } from "std/io"
 val c = true
 val p = if c then { "kind": "a", "n": "str" } else { "kind": "b", "z": false }
@@ -40769,4 +40771,230 @@ val docs: Int32[] = [1, 2]
 print(stringifyAll(docs))
 "#);
     assert!(output.join("\n").contains("1"), "{output:?}");
+}
+
+// ── Stage 7 step 2 (decision 2): anonymous and un-annotated record types are packed ────────────
+
+#[test]
+fn test_s7b_unannotated_record_literal_keeps_identity_through_crossings_issue_291() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val orig = { "x": 1, "name": "p" }
+val f = () => orig
+val c = f()
+c["x"] = 99
+print(orig["x"])
+val w: { "f": { "x": Int32, "name": String } } = { "f": orig }
+val back = w["f"]
+back["x"] = 7
+print(orig["x"])
+val m: { String: { "x": Int32, "name": String } } = { "k": orig }
+val got = m["k"] ?? orig
+got["x"] = 8
+print(orig["x"])
+"#);
+    assert_eq!(output, vec!["99", "7", "8"]);
+}
+
+#[test]
+fn test_s7b_nullable_record_in_anonymous_record_field_round_trips_issue_289() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "x": Int32, "name": String }
+val c0 = (): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val w1: { "f": P | Null } = { "f": v0 }
+  val v1: P | Null = w1["f"]
+  print("c0 ${toString(v1)}")
+  val n0: P | Null = null
+  val w2: { "f": P | Null } = { "f": n0 }
+  print("c1 ${toString(w2["f"])}")
+  null
+c0()
+"#);
+    assert_eq!(output, vec![r#"c0 {"x": 2, "name": "q"}"#, "c1 null"]);
+}
+
+#[test]
+fn test_s7b_if_join_of_records_with_different_layouts_keeps_every_field() {
+    // Collapsing `{ a, b }` into the structurally compatible `{ a }` narrowed it by copy and dropped
+    // `b` for any later dynamic use.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val mk = (c: Boolean): AnyVal =>
+  if c then
+    { "type": "no-path" }
+  else
+    { "type": "ok", "path": ["A"], "distance": 42 }
+print(toString(mk(false)))
+print(toString(mk(true)))
+"#);
+    assert_eq!(output, vec![r#"{"type": "ok", "path": ["A"], "distance": 42}"#, r#"{"type": "no-path"}"#]);
+}
+
+#[test]
+fn test_s7b_record_write_through_a_runtime_key() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val seen = { "Linus": false }
+val name = "Linus"
+seen[name] = true
+print(toString(seen[name]))
+val rec = { "a": "x", "n": 1 }
+val k = "a"
+rec[k] = "y"
+print(toString(rec["a"]))
+"#);
+    assert_eq!(output, vec!["true", "y"]);
+}
+
+#[test]
+fn test_s7b_anyval_expected_literal_stays_a_dynamic_map() {
+    // A literal handed to an `AnyVal` slot is wire-shaped data: decoding it converts integral numbers.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Item = { "id": Int32, "price": Float64 }
+val q = Item.fromJson({ "id": 1, "price": 3 })
+match q
+  is Error => print("ERR")
+  is Item => print(q["price"])
+val raw: AnyVal = { "id": 2, "price": 5 }
+val q2 = Item.fromJson(raw)
+match q2
+  is Error => print("ERR2")
+  is Item => print(q2["price"])
+"#);
+    assert_eq!(output, vec!["3.0", "5.0"]);
+}
+
+#[test]
+fn test_s7b_boxed_record_narrows_to_an_open_object_and_a_sum() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type RF = { "type": "ok", "path": String[], "distance": Int32 }
+type RN = { "type": "no-path" }
+type SR = RF | RN
+val mk = (to: String): AnyVal =>
+  if to == "Z" then
+    { "type": "no-path" }
+  else
+    { "type": "ok", "path": [to], "distance": 42 }
+val solve = (to: String): SR => mk(to)
+match solve("A")
+  is RF => print("found")
+  is RN => print("none")
+val err = (c: Boolean): AnyVal =>
+  if c then { "type": "error", "message": "template missing" } else "plain"
+val h: String | Error = err(true)
+match h
+  is Error => print("template error: ${h["message"]}")
+  else => print("ok")
+"#);
+    assert_eq!(output, vec!["found", "template error: template missing"]);
+}
+
+#[test]
+fn test_s7b_length_and_spread_of_a_boxed_record() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { length } from "std/array"
+type P = { "x": Int32 }
+type Q = { "y": Int32 }
+val k = "a"
+val f = (b: Boolean): P | Q => if b then { "x": 1 } else { "y": 2 }
+val j: AnyVal = { "a": 1 }
+val r = { "u": 1, "v": 2 }
+val boxed: AnyVal = r
+print(length(boxed))
+print({ ...f(true), [k]: 1 })
+print({ ...f(false), [k]: 1 })
+"#);
+    assert_eq!(output, vec!["2", r#"{"x": 1, "a": 1}"#, r#"{"y": 2, "a": 1}"#]);
+}
+
+#[test]
+fn test_s7b_unannotated_record_or_null_merge_is_a_nullable_record() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+val f = (i: Int32): Int32 =>
+  val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
+  match r
+    is P => 1
+    else => 0
+print(f(2))
+print(f(3))
+"#);
+    assert_eq!(output, vec!["1", "0"]);
+}
+
+#[test]
+fn test_s7b_records_of_different_field_order_compare_equal() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+print(toString({ "a": 1, "b": 2 } == { "b": 2, "a": 1 }))
+print(toString({ "a": 1, "b": 2 } == { "b": 3, "a": 1 }))
+"#);
+    assert_eq!(output, vec!["true", "false"]);
+}
+
+#[test]
+fn test_s7b_push_a_record_literal_into_an_array_held_as_anyval() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { length, push } from "std/array"
+val main = () =>
+  var results: AnyVal = {}
+  results["A"] = []
+  val bA = results["A"]
+  push(bA, { "label": "A" })
+  print("A=${length(bA)}")
+main()
+"#);
+    assert_eq!(output, vec!["A=1"]);
+}
+
+#[test]
+fn test_s7b_anonymous_param_still_shares_a_wider_record() {
+    // D3a: an anonymous PARAMETER type stays structural (specialised per layout), so a wider
+    // un-annotated record is shared with the callee, not copied.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val setX = (r: { "x": Int32 }) =>
+  r["x"] = 99
+val w = { "x": 1, "y": 2 }
+setX(w)
+print("x=${w["x"]} y=${w["y"]}")
+"#);
+    assert_eq!(output, vec!["x=99 y=2"]);
+}
+
+#[test]
+fn test_s7b_set_and_sort_of_packed_record_arrays_do_not_leak() {
+    // `set` discarded its materialised result (a map per call) and the inline merge sort never released
+    // its element reads: ~1 KB per `set`, ~130 B per sort (also on master, for named records).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { set, sort } from "std/array"
+type V = { "v": Int32 }
+val cp = (src: V[], dst: V[], k: Int32, n: Int32): Null =>
+  if k >= n then
+    null
+  else
+    set(dst, k, src[k])
+    cp(src, dst, k + 1, n)
+var t = 0
+range(0, 1500000).for(i =>
+  val a: { "v": Int32 }[] = [{ "v": 7 }, { "v": 5 }, { "v": 5 }, { "v": 5 }]
+  val b: V[] = [{ "v": 1 }, { "v": 1 }, { "v": 1 }, { "v": 1 }]
+  cp(a, b, 0, 4)
+  val c = sort(a, (x, y) => x["v"] - y["v"])
+  t = t + b[0]["v"] + c[3]["v"]
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["21000000"]);
+}
+
+#[test]
+fn test_s7b_yaml_stringify_all_accepts_an_array_of_unannotated_records() {
+    let output = run(r#"import { print } from "std/io"
+import { stringifyAll } from "std/yaml"
+print(stringifyAll([{ "a": 1 }, { "b": 2 }]))
+"#);
+    assert!(output.join("\n").contains("a: 1"), "{output:?}");
 }

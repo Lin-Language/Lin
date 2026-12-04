@@ -696,7 +696,12 @@ impl<'ctx> Codegen<'ctx> {
             // nested store (`m[a][b] = v`) and a chained read both operate on the SHARED inner
             // container, not on the TaggedVal box (which a missing arm here would leak through,
             // making nested-map mutation a no-op).
-            Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Function { .. } | Type::Map { .. } => {
+            // An UNSEALED object target: the box holds a packed `TAG_RECORD` or a `TAG_MAP`; hand back
+            // a fresh +1 `LinMap` either way (conv table: `Unbox` to an unsealed object is Fresh).
+            Type::Object { .. } => {
+                self.builder.call(self.rt.map_force, &[ptr.into()], "ir_uobj").try_as_basic_value().unwrap_basic()
+            }
+            Type::Array(_) | Type::FixedArray(_) | Type::Function { .. } | Type::Map { .. } => {
                 self.builder.call(self.rt.unbox_ptr, &[ptr.into()], "ir_uptr").try_as_basic_value().unwrap_basic()
             }
             // ADR-099: a (borrowed) box read at `S | Null` is PROJECTED into a raw nullable

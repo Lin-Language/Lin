@@ -1080,7 +1080,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // borrowed-unbox of a heap payload aliases the box's inner and must be
                         // retained. A scalar (non-rc) narrowing needs neither. (Same distinctions
                         // as the local-slot branch below.)
-                        if narrowed && (is_sealed_scalar_repr(ty) || is_sealed_scalar_array(ty)) {
+                        if narrowed && (is_sealed_scalar_repr(ty) || is_sealed_scalar_array(ty) || matches!(ty, Type::Object { .. })) {
                             builder.register_owned(d, ty.clone());
                         } else if narrowed_from_nullable {
                             builder.emit(Instruction::Retain { val: d, ty: ty.clone() });
@@ -1124,7 +1124,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // recursive and non-recursive).
                 // A union narrowed to a sealed-record ARRAY is likewise a fresh +1 projection
                 // (`sealed_array_project_owned`: a retained keep-packed buffer or a rebuilt array).
-                let narrowed_to_sealed = narrowed && (is_sealed_scalar_repr(ty) || is_sealed_scalar_array(ty));
+                // An unsealed `Object` target is `lin_to_map`ped (a fresh +1 map; conv table: Unbox -> Fresh).
+                let narrowed_to_sealed = narrowed
+                    && (is_sealed_scalar_repr(ty) || is_sealed_scalar_array(ty) || matches!(ty, Type::Object { .. }));
                 // ADR-099: a `S | Null` slot read at a narrower type (`S`, a variant record, `Null`),
                 // or a `*SumNode` slot read at `S | Null`.
                 if (is_nullable_sum(&stored_ty) || is_nullable_sum(ty)) && &stored_ty != ty {
@@ -2926,7 +2928,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // exit), and codegen's box fully accounts for the slot (#130).
             let nr_into_dynamic_slot = (is_nullable_sealed_record(&val_ty) || crate::repr::is_named_nullable_union(&val_ty))
                 && index_set_dynamic_container(&obj_ty);
-            if !is_sealed_scalar_array(&obj_ty) && !set_sealed_elem_into_tagged && !nr_into_dynamic_slot && !sum_slot_store {
+            // A PACKED RECORD written through a runtime key (`lin_record_set_field`, which retains the new
+            // value itself) or through an absent literal key (a no-op: a record cannot gain a field)
+            // takes no container-insert reference: the source stays owned by its scope.
+            let packed_record_receiver = is_sealed_scalar_repr(&obj_ty);
+            if !is_sealed_scalar_array(&obj_ty) && !set_sealed_elem_into_tagged && !nr_into_dynamic_slot && !sum_slot_store
+                && !packed_record_receiver
+            {
                 builder.transfer_into_container(val_temp, value, op_consumes_union);
             }
             let free_shell = sum_slot_store

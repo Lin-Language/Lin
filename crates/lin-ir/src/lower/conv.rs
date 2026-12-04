@@ -110,6 +110,12 @@ impl ConvKind {
                     // exact ownership verifier found the table calling this narrowing an alias while the
                     // runtime allocates.)
                     Ownership::Fresh
+                } else if matches!(to, Type::Object { .. }) {
+                    // An UNSEALED object target (an open `{}`, the structural `Error`, a spread result):
+                    // the box may hold a packed `TAG_RECORD` (every anonymous record literal is packed,
+                    // stage 7 / D2) or a `TAG_MAP`; `lin_to_map` hands back a +1 `LinMap` either way
+                    // (a retain for the map, a materialisation for the record), never an alias.
+                    Ownership::Fresh
                 } else if is_nullable_narrowing(from, to) {
                     // `X | Null -> X`: the box already holds an `X`; the result is that payload.
                     Ownership::Borrowed

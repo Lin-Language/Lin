@@ -1073,6 +1073,17 @@ unsafe fn decode_object(
 /// (ADR-031). The input is borrowed (never consumed).
 #[no_mangle]
 pub unsafe extern "C" fn lin_from_json(value: *const u8, desc: *const u8) -> *mut u8 {
+    // A PACKED record (`TAG_RECORD`: a typed or un-annotated record literal boxed to `AnyVal`) is
+    // decoded through its map view, so the numeric conversions (`3` -> `3.0`) and the structural
+    // checks run exactly as for wire data. (A record cannot be cloned verbatim into a differently
+    // laid-out target.)
+    if !value.is_null() && *value == TAG_RECORD {
+        let m = crate::map::dynamic_to_map(value as *const TaggedVal);
+        let boxed = alloc_tagged(TAG_MAP, m as u64);
+        let r = lin_from_json(boxed as *const u8, desc);
+        crate::tagged::lin_tagged_release(boxed);
+        return r;
+    }
     let d = Desc { base: desc };
     let mut path = String::from("$");
     match decode(value, &d, 0, &mut path, false) {

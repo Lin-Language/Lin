@@ -1119,6 +1119,58 @@ pub unsafe extern "C" fn lin_record_read_i64(
     result
 }
 
+/// Dynamic-key WRITE into a packed record: `rec[k] = v` where `k` is not a compile-time literal.
+/// Finds the field named `key` and stores `val` (a borrowed `TaggedVal*`) converted to the field's
+/// slot kind: the old heap value is released, the new one retained (the box keeps its own
+/// reference). An unknown key is a no-op (a record can never gain a field).
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_set_field(sealed: *mut u8, key: *const crate::string::LinString, val: *const u8) {
+    if sealed.is_null() || key.is_null() {
+        return;
+    }
+    let named_desc = *((sealed.add(16)) as *const *const u8);
+    if named_desc.is_null() {
+        return;
+    }
+    let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
+    let total = struct_size_from_named_desc(named_desc);
+    // The kind of the target row (and its slot offset) decides how to store.
+    let mut target: Option<(u32, u32)> = None;
+    record_walk_fields(named_desc, |name, offset, nkind, _nested| {
+        if target.is_none() && name == key_bytes {
+            target = Some((offset, nkind));
+        }
+    });
+    let Some((offset, nkind)) = target else { return };
+    let slot = sealed.add(offset as usize);
+    if nkind == NKIND_TAGGED {
+        lin_tagged_slot_set(slot, val);
+        return;
+    }
+    // Pack ONLY this field into a zeroed scratch payload (every other row reads as Null / 0 and
+    // takes no reference), then swap its bytes in after releasing the old value.
+    let mut scratch = vec![0u8; total];
+    let tv = val as *const crate::tagged::TaggedVal;
+    pack_named_payload_impl(scratch.as_mut_ptr().add(0), named_desc, |k| {
+        let kb = std::slice::from_raw_parts((*k).data.as_ptr(), (*k).len as usize);
+        if kb == key_bytes { tv } else { std::ptr::null() }
+    });
+    // `pack_named_payload_impl` addresses a row at `slot + offset - SEALED_HEADER`.
+    let new_row = scratch.as_ptr().add(offset as usize - SEALED_HEADER);
+    let (size, _align) = lin_common::tags::nkind_size_align(nkind);
+    match nkind {
+        NKIND_STRING => crate::string::lin_string_release(*(slot as *const *mut crate::string::LinString)),
+        NKIND_ARRAY => crate::array::lin_array_release(*(slot as *const *mut crate::array::LinArray)),
+        NKIND_MAP => crate::map::lin_map_release(*(slot as *const *mut crate::map::LinMap)),
+        NKIND_SEALED => {
+            let p = *(slot as *const *mut u8);
+            if !p.is_null() { lin_sealed_release_self(p) }
+        }
+        _ => {}
+    }
+    std::ptr::copy_nonoverlapping(new_row, slot, size as usize);
+}
+
 /// Unboxed pointer read: look up one heap-pointer field by name in a TAG_RECORD sealed struct,
 /// RETAIN the inner pointer (+1 rc), and return the raw pointer. Returns null for missing/null
 /// fields. No TaggedVal box is allocated — faster than `lin_record_get_field` + `lin_unbox_ptr`

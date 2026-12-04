@@ -613,6 +613,17 @@ pub unsafe extern "C" fn lin_length_dyn(p: *const u8) -> i32 {
             crate::map::lin_map_release(m);
             n as i32
         }
+        // A packed record: its length is its field count (the named descriptor's first u32).
+        TAG_RECORD => {
+            if payload.is_null() {
+                return 0;
+            }
+            let named_desc = *((payload.add(16)) as *const *const u8);
+            if named_desc.is_null() {
+                return 0;
+            }
+            u32::from_le_bytes([*named_desc, *named_desc.add(1), *named_desc.add(2), *named_desc.add(3)]) as i32
+        }
         _ => 0,
     }
 }

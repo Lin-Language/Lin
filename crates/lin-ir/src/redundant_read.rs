@@ -250,6 +250,33 @@ fn run_fn(func: &mut LinFunction) {
                     let _ = incomings;
                 }
 
+                // A value stored into a freshly built record / array is reachable through that container
+                // from now on (`{ "f": orig }` then `w["f"]` is `orig` itself, since packed records are
+                // stored by pointer): it ESCAPES, so a later write through any other alias evicts its
+                // cached reads.
+                Instruction::MakeObject { dst, fields, spreads, computed_fields, .. } => {
+                    for (_, v) in fields {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    for v in spreads {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    for (k, v) in computed_fields {
+                        escaped.insert(alias_root(*k, &alias_map));
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    alias_map.insert(*dst, *dst);
+                }
+                Instruction::MakeArray { dst, elements, spreads, .. } => {
+                    for v in elements {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    for (_, v) in spreads {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    alias_map.insert(*dst, *dst);
+                }
+
                 // FieldSet: invalidate available reads on the object (and its aliases).
                 Instruction::FieldSet { object, .. } => {
                     let obj_root = alias_root(*object, &alias_map);

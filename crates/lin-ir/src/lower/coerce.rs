@@ -800,6 +800,11 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         {
             builder.register_owned(dst, param_ty.clone());
         }
+        // The same for a packed record handed to a generic keyed-map parameter (`keys`/`values`/
+        // `entries({ "a": 1 })`): the record is materialised into a fresh map the callee only borrows.
+        if is_sealed_scalar_repr(arg_ty) && matches!(param_ty, Type::Map { .. }) && !builder.is_owned_in_current_scope(dst) {
+            builder.register_owned(dst, param_ty.clone());
+        }
         // A `*SumNode` arg flowing into a NON-sum union param (`S | Null`, Json): codegen MATERIALIZES
         // it into a fresh boxed map (`TaggedVal*` + `LinObject`) the callee only borrows. Register
         // it owned so the call scope releases it, else every call leaks the whole subtree (#159).
@@ -1735,11 +1740,21 @@ pub(crate) fn coerce_if_branch(
             return (v, vec![v, raw], true);
         }
         if !type_repr_differs(value_ty, result_type) {
+            // A PACKED record flowing into the `R | Null` merge is the same pointer, but it must go
+            // through an explicit identity Coerce: the producer's repr (PackedStruct) and the merge's
+            // (NullableRecord) are different carry classes (an un-annotated `if c then { .. } else null`).
+            let src = if is_sealed_scalar_repr(value_ty) {
+                let d = builder.alloc_temp(result_type.clone());
+                builder.emit(Instruction::Coerce { dst: d, src: raw, from_ty: value_ty.clone(), to_ty: result_type.clone() });
+                d
+            } else {
+                raw
+            };
             if builder.is_owned_in_current_scope(raw) {
-                return (raw, vec![raw], true);
+                return (src, vec![raw, src], true);
             }
-            builder.emit(Instruction::Retain { val: raw, ty: result_type.clone() });
-            return (raw, vec![raw], true);
+            builder.emit(Instruction::Retain { val: src, ty: result_type.clone() });
+            return (src, vec![src], true);
         }
     }
     // ADR-099: a `S | Null` value merging into a wider BOXED union (`if f then e else "none"`) is

@@ -719,10 +719,15 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.position_at_end(done_bb);
             return;
         }
-        let src = if Self::is_union_type(s_ty) {
-            self.builder.call(self.rt.unbox_ptr, &[sv.into()], "ir_spread_unbox").try_as_basic_value().unwrap_basic()
-        } else { sv };
-        self.builder.call(merge_fn, &[dst.into(), src.into()], "");
+        if Self::is_union_type(s_ty) {
+            // A boxed source may hold a packed `TAG_RECORD` as well as a `TAG_MAP` (stage 7 / D2):
+            // `lin_union_force_to_map` gives a +1 map either way (null / non-object -> empty).
+            let m = self.builder.call(self.rt.map_force, &[sv.into()], "ir_spread_force").try_as_basic_value().unwrap_basic();
+            self.builder.call(merge_fn, &[dst.into(), m.into()], "");
+            self.builder.call(self.rt.map_release, &[m.into()], "");
+            return;
+        }
+        self.builder.call(merge_fn, &[dst.into(), sv.into()], "");
     }
 
     /// Materialize a sealed record into a fresh `LinMap` (TAG_MAP): the universal Json
@@ -1917,9 +1922,13 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.unconditional_branch(merge_bb);
             // MATERIALIZED (TAG_MAP) box: unbox to the LinMap and run the projector.
             self.builder.position_at_end(proj_bb);
-            let container = self.builder.call(self.rt.unbox_ptr, &[src.into()], "sumnode_pfb_unbox").try_as_basic_value().unwrap_basic();
+            // The box holds a TAG_MAP, or (stage 7 / D2: every anonymous record literal is a packed
+            // struct now) a TAG_RECORD. `map_force` yields the `LinMap` either way (+1, retained for a
+            // map, materialised for a record); the projector reads it by key, then we drop it.
+            let container = self.builder.call(self.rt.map_force, &[src.into()], "sumnode_pfb_unbox").try_as_basic_value().unwrap_basic();
             let func = self.get_or_build_sumnode_projector(sum_ty);
             let proj = self.builder.call(func, &[container.into()], "sumnode_pfb").try_as_basic_value().unwrap_basic();
+            self.builder.call(self.rt.map_release, &[container.into()], "");
             let proj_pred = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(merge_bb);
             self.builder.position_at_end(merge_bb);

@@ -202,6 +202,12 @@ impl Checker {
     }
 
     pub(crate) fn check_expr(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        if expected.is_any_val() && matches!(expr, Expr::Object(..) | Expr::Array(..)) && !self.dynamic_literal {
+            self.dynamic_literal = true;
+            let r = self.check_expr(expr, expected);
+            self.dynamic_literal = false;
+            return r;
+        }
         if self.in_tail_position && !Self::inherits_tail_position(expr) {
             self.in_tail_position = false;
             let r = self.check_expr_node(expr, expected);
@@ -1927,6 +1933,19 @@ impl Checker {
             _ => {}
         }
 
+        // Arm 4.6 — two records of DIFFERENT physical layout (stage 7 / D2: every record is a packed
+        // struct). Collapsing `{ a, b }` into the structurally-wider-compatible `{ a }` would narrow
+        // the value BY COPY at the phi, silently dropping `b` for any later dynamic use (`AnyVal`,
+        // `toString`, `==`). Keep the honest union; a same-layout pair still collapses below.
+        let holds_record = |t: &Type| match t {
+            Type::Object { .. } => true,
+            Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Object { .. })),
+            _ => false,
+        };
+        if holds_record(&then_ty) && holds_record(&else_ty) && !then_ty.layout_eq(&else_ty) && then_ty != else_ty {
+            return Type::flatten_union(vec![then_ty, else_ty]);
+        }
+
         // Arm 5 — structural subtype collapse: standard path.
         if self.types_compatible(&then_ty, &else_ty) {
             return else_ty;
@@ -2396,8 +2415,10 @@ impl Checker {
                 MapLitEntry::Int(..) | MapLitEntry::Computed(..) => unreachable!("record path has only string keys and spreads"),
             }
         }
-        // Object literal → anonymous structural type → UNSEALED.
-        Ok(TypedExpr::MakeObject { fields: typed_fields, spreads, computed_fields: Vec::new(), order, ty: Type::object(obj_type), span })
+        // Object literal → anonymous structural type. Stage 7 / D2 (decision 2): a literal with no
+        // spread is a packed struct of its inferred field list.
+        let ty = if spreads.is_empty() && !self.dynamic_literal { Type::object_sealing(obj_type) } else { Type::object(obj_type) };
+        Ok(TypedExpr::MakeObject { fields: typed_fields, spreads, computed_fields: Vec::new(), order, ty, span })
     }
 
     /// Infer an integer-keyed map literal `{ 1: v, -1: w, 42: x }`.
