@@ -1,0 +1,330 @@
+//! The lowerer's conversion table (simplification stage 5, step 1).
+//!
+//! "Does crossing from static type A to static type B change the runtime representation, and if so
+//! what kind of conversion is it?" used to be five separate bool predicates (`type_repr_differs`,
+//! `scalar_numeric_repr_differs`, `int_width_repr_differs`, `flat_scalar_array_repr_differs`,
+//! `anon_object_slot_repr_differs`) whose rows were only visible as `return true` sites in a 150-line
+//! cascade. Here every row has a NAME ([`ConvKind`]), the whole matrix is one function ([`plan`])
+//! and the old predicates are one-line queries on it. Behaviour is unchanged: `LIN_CONV_DRIFT=1`
+//! answers every query with both the frozen pre-stage-5 bodies (`conv_legacy.rs`) and this table and
+//! panics on any disagreement; the benchmark LLVM IR is byte-identical.
+//!
+//! What this is NOT yet: the table does not drive codegen. Codegen's `compile_ir_coerce` still
+//! re-derives what to do from `(from_ty, to_ty)`; the later steps make lowering emit one explicit
+//! instruction per [`ConvKind`] so codegen only executes it.
+
+use super::*;
+
+/// What a representation-changing crossing is. Every `Some(kind)` is a row the old cascade answered
+/// `true` for; `None` is "same physical representation, the value carries unchanged".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ConvKind {
+    // ---- scalar numerics (unboxed machine values) ----
+    /// int <-> float, or Float32 <-> Float64.
+    NumCast,
+    /// integer of a different bit width (sext/zext/trunc).
+    IntResize,
+    // ---- flat scalar arrays ----
+    /// A fresh dest-strided buffer with each element converted (flat array of another element type,
+    /// a fixed array, or an `AnyVal` array materialised as flat).
+    FlatArrayRestride,
+    // ---- records ----
+    /// Unsealed object -> unsealed object of a different field set: project-copy.
+    AnonObjectProject,
+    /// Sealed scalar record <-> boxed object / union (materialise or project).
+    SealedRecordBox,
+    /// Sealed record to a sealed record of a different layout: re-project.
+    SealedRecordReproject,
+    /// Sealed-record array <-> boxed-element array.
+    SealedArrayBox,
+    // ---- nullable records (`T | Null` as a raw nullable pointer) ----
+    /// Nullable record -> boxed union / Json (null-guarded box).
+    NullableRecordBox,
+    /// Boxed union / Json -> nullable record (project, null-guarded).
+    NullableRecordProject,
+    /// Nullable record of one layout -> nullable record of another.
+    NullableRecordReproject,
+    /// `Named("T") | Null` (self-recursive alias) <-> boxed union.
+    NamedNullableBox,
+    // ---- sums (`*SumNode`) ----
+    /// Sum <-> non-sum slot, or two sums with different node layouts: re-project.
+    SumReproject,
+    /// `S | Null` (raw nullable `*SumNode`) <-> anything with different tags / a boxed form.
+    NullableSumConv,
+    // ---- boxed unions ----
+    /// A flat `Scalar | Null` ({ i1, i64 }) <-> a boxed union / Json.
+    FlatUnionBox,
+    /// The union/Json box boundary: concrete <-> `TaggedVal*`.
+    UnionBox,
+}
+
+/// The `type_repr_differs` half: the box / project / re-layout boundary between pointer-ish
+/// representations. `None` = identity.
+pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
+    use ConvKind::*;
+    // ADR-099 NullableSumNode: `S | Null` is a raw nullable `*SumNode`. Between it and `S` (or
+    // another `S | Null`) with the SAME tag assignment, `Null`, or the recursive `Named` alias, the
+    // pointer carries unchanged. Anything else (a boxed union / Json, a variant record, a sum with a
+    // different tag layout) is a real conversion (box / project).
+    if is_nullable_sum(from) || is_nullable_sum(to) {
+        if matches!(from, Type::Null | Type::Named(_)) || matches!(to, Type::Null | Type::Named(_)) {
+            return None;
+        }
+        return if Type::same_sum_tags(from, to) { None } else { Some(NullableSumConv) };
+    }
+    // A sealed scalar record flowing into (or out of) a `Named` type reference: same physical
+    // representation (an opaque struct ptr), no conversion.
+    if (is_sealed_scalar_repr(from) && matches!(to, Type::Named(_)))
+        || (is_sealed_scalar_repr(to) && matches!(from, Type::Named(_)))
+    {
+        return None;
+    }
+    // A sum value flowing into (or out of) a `Named` type reference is the self-recursive-call case:
+    // same physical representation (a SumNode pointer), no conversion.
+    if (crate::repr::sum_type_eligible(from) && matches!(to, Type::Named(_)))
+        || (crate::repr::sum_type_eligible(to) && matches!(from, Type::Named(_)))
+    {
+        return None;
+    }
+    if crate::repr::sum_type_eligible(from) != crate::repr::sum_type_eligible(to) {
+        return Some(SumReproject);
+    }
+    // Two sums with DIFFERENT node layouts (a sub-union `B | C` of `A | B | C`: variant tags are
+    // positional): re-project (#163).
+    if crate::repr::sum_type_eligible(from) && !Type::same_sum_tags(from, to) {
+        return Some(SumReproject);
+    }
+    // Stage 3 NullableRecord boundary. sealed -> NullableRecord and Null -> NullableRecord are
+    // IDENTITY; NullableRecord -> union/Json boxes; union/Json -> NullableRecord projects.
+    if is_nullable_sealed_record(from) || is_nullable_sealed_record(to) {
+        if is_nullable_sealed_record(from) && !is_nullable_sealed_record(to) {
+            if is_sealed_scalar_repr(to) || matches!(to, Type::Null) {
+                return None;
+            }
+            return Some(NullableRecordBox);
+        }
+        if !is_nullable_sealed_record(from) && is_nullable_sealed_record(to) {
+            if is_sealed_scalar_repr(from) || matches!(from, Type::Null) {
+                return None;
+            }
+            return Some(NullableRecordProject);
+        }
+        // Both NullableRecord. Same layout: same repr. DIFFERENT record layouts (width subtyping):
+        // the raw pointer cannot be reinterpreted (field offsets differ) -- re-project.
+        return if crate::repr::nullable_sealed_record(from) != crate::repr::nullable_sealed_record(to) {
+            Some(NullableRecordReproject)
+        } else {
+            None
+        };
+    }
+    // Named-alias NullableRecord boundary: `Union([Named("T"), Null])` for a self-recursive sealed
+    // record is physically a raw nullable sealed-struct pointer; identity against sealed / Null /
+    // nullable records / itself, a box/project against anything boxed.
+    if crate::repr::is_named_nullable_union(from) || crate::repr::is_named_nullable_union(to) {
+        let from_nan = crate::repr::is_named_nullable_union(from);
+        let to_nan = crate::repr::is_named_nullable_union(to);
+        if from_nan && !to_nan {
+            if is_sealed_scalar_repr(to) || matches!(to, Type::Null) {
+                return None;
+            }
+            if is_nullable_sealed_record(to) {
+                return None;
+            }
+            return Some(NamedNullableBox);
+        }
+        if !from_nan && to_nan {
+            if is_sealed_scalar_repr(from) || matches!(from, Type::Null) {
+                return None;
+            }
+            if is_nullable_sealed_record(from) {
+                return None;
+            }
+            return Some(NamedNullableBox);
+        }
+        return None;
+    }
+    // FLAT-UNION scalar-nullable boundary (VA.1 CPR): a `Scalar | Null` is passed/returned BY VALUE
+    // as a flat `{ i1, i64 }`, not a boxed `TaggedVal*`; the union arm below misses flat-vs-boxed
+    // because both are `is_union_ty`.
+    if is_flat_union_scalar_nullable(from) != is_flat_union_scalar_nullable(to) {
+        return Some(FlatUnionBox);
+    }
+    // The union/Json box boundary.
+    if is_union_ty(from) != is_union_ty(to) {
+        return Some(UnionBox);
+    }
+    // The sealed scalar-record boundary: exactly one side sealed => materialise / project.
+    if is_sealed_scalar_repr(from) != is_sealed_scalar_repr(to) {
+        return Some(SealedRecordBox);
+    }
+    // Both sealed scalar records but a DIFFERENT field layout: re-project.
+    if is_sealed_scalar_repr(from) && is_sealed_scalar_repr(to) && from != to {
+        return Some(SealedRecordReproject);
+    }
+    // The sealed-record ARRAY boundary: a packed sealed-scalar array vs a boxed-element array.
+    if is_sealed_scalar_array(from) && param_elem_is_boxed_repr(to) {
+        return Some(SealedArrayBox);
+    }
+    if param_elem_is_boxed_repr(from) && is_sealed_scalar_array(to) {
+        return Some(SealedArrayBox);
+    }
+    None
+}
+
+/// int <-> float, or a float width change. (Integer width changes are [`int_width`].)
+pub(crate) fn numeric(from: &Type, to: &Type) -> Option<ConvKind> {
+    if !from.is_numeric() || !to.is_numeric() {
+        return None;
+    }
+    if from.is_float() != to.is_float() || (from.is_float() && to.is_float() && from != to) {
+        Some(ConvKind::NumCast)
+    } else {
+        None
+    }
+}
+
+/// Both integers of a different bit width.
+pub(crate) fn int_width(from: &Type, to: &Type) -> Option<ConvKind> {
+    if from.is_integer() && to.is_integer() && from.bit_width() != to.bit_width() {
+        Some(ConvKind::IntResize)
+    } else {
+        None
+    }
+}
+
+/// Flat scalar arrays of different element types (and fixed / `AnyVal` arrays into a flat array).
+pub(crate) fn flat_array(from: &Type, to: &Type) -> Option<ConvKind> {
+    let differs = if let (Type::FixedArray(_), Type::Array(te)) = (from, to) {
+        te.is_flat_scalar()
+    } else if let (true, Type::Array(te)) = (from.is_any_val(), to) {
+        te.is_flat_scalar()
+    } else if let (Type::Array(fe), Type::Array(te)) = (from, to) {
+        fe.is_flat_scalar() && te.is_flat_scalar() && fe != te
+    } else {
+        false
+    };
+    if differs { Some(ConvKind::FlatArrayRestride) } else { None }
+}
+
+/// Both unsealed objects with different field sets (D3b anon-slot widen). An EMPTY target `{}` is
+/// the open/top object type: a widen, never a projection.
+pub(crate) fn anon_object(from: &Type, to: &Type) -> Option<ConvKind> {
+    if matches!((from, to),
+        (Type::Object { sealed: false, fields: ff, .. }, Type::Object { sealed: false, fields: tf, .. })
+        if ff != tf && !tf.is_empty())
+    {
+        Some(ConvKind::AnonObjectProject)
+    } else {
+        None
+    }
+}
+
+/// The whole matrix: the first family that says the crossing changes representation. The families
+/// are mutually exclusive in practice (numeric vs pointer-ish), the order only matters for naming.
+pub fn plan(from: &Type, to: &Type) -> Option<ConvKind> {
+    boundary(from, to)
+        .or_else(|| numeric(from, to))
+        .or_else(|| int_width(from, to))
+        .or_else(|| flat_array(from, to))
+        .or_else(|| anon_object(from, to))
+}
+
+/// `Scalar | Null` held as the flat `{ i1, i64 }` aggregate.
+fn is_flat_union_scalar_nullable(ty: &Type) -> bool {
+    crate::repr::flat_nullable_scalar(ty).is_some()
+}
+
+// ---- the drift gate -------------------------------------------------------------------------
+
+fn drift_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIN_CONV_DRIFT").is_some())
+}
+
+fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIN_CONV_TRACE").is_some())
+}
+
+/// With `LIN_CONV_DRIFT=1`: compare the table's answer with the frozen pre-stage-5 predicate and
+/// panic on a disagreement. With `LIN_CONV_TRACE=1` also print one `LIN_CONV <family> <kind>` line
+/// per query (aggregate with `sort | uniq -c` to get the matrix a corpus actually exercises).
+pub(crate) fn drift_check(family: &str, from: &Type, to: &Type, got: Option<ConvKind>, legacy: bool) {
+    if drift_enabled() {
+        assert_eq!(
+            got.is_some(),
+            legacy,
+            "LIN_CONV_DRIFT: {family}({from:?}, {to:?}): table says {got:?}, frozen predicate says {legacy}"
+        );
+    }
+    if trace_enabled() {
+        if let Some(k) = got {
+            eprintln!("LIN_CONV {family} {k:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use indexmap::IndexMap;
+
+    fn rec(fields: &[(&str, Type)], sealed: bool) -> Type {
+        let mut m = IndexMap::new();
+        for (k, t) in fields {
+            m.insert(k.to_string(), t.clone());
+        }
+        Type::Object { fields: m, sealed, name: None }
+    }
+
+    #[test]
+    fn scalar_rows() {
+        assert_eq!(plan(&Type::Int32, &Type::Int32), None);
+        assert_eq!(plan(&Type::Int32, &Type::Float64), Some(ConvKind::NumCast));
+        assert_eq!(plan(&Type::Float32, &Type::Float64), Some(ConvKind::NumCast));
+        assert_eq!(plan(&Type::Int8, &Type::Int32), Some(ConvKind::IntResize));
+        assert_eq!(plan(&Type::Int32, &Type::UInt32), None, "same width, signedness only");
+    }
+
+    #[test]
+    fn array_and_object_rows() {
+        let u8a = Type::Array(Box::new(Type::UInt8));
+        let i32a = Type::Array(Box::new(Type::Int32));
+        assert_eq!(plan(&u8a, &i32a), Some(ConvKind::FlatArrayRestride));
+        assert_eq!(plan(&i32a, &i32a), None);
+        let a = rec(&[("x", Type::Int32)], false);
+        let b = rec(&[("y", Type::Int32)], false);
+        assert_eq!(plan(&a, &b), Some(ConvKind::AnonObjectProject));
+        assert_eq!(plan(&a, &rec(&[], false)), None, "an empty target is the open object type: a widen");
+    }
+
+    #[test]
+    fn union_box_row() {
+        let u = Type::Union(vec![Type::Str, Type::Bool]);
+        assert_eq!(plan(&Type::Str, &u), Some(ConvKind::UnionBox));
+        assert_eq!(plan(&u, &Type::Str), Some(ConvKind::UnionBox));
+        assert_eq!(plan(&u, &u), None);
+    }
+}
+
+/// One `LIN_CONV_COERCE <kind|identity>` line per `Coerce` in the lowered module: which named
+/// conversion each emitted `Coerce` is according to the table (`identity` = the lowerer emitted a
+/// `Coerce` the table calls a no-op: a carry coerce, e.g. a record widened to `T | Null`). The
+/// aggregate over a corpus is the matrix of conversions codegen actually has to implement.
+pub fn coerce_report(module: &crate::ir::LinModule) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in &module.functions {
+        for b in &f.blocks {
+            for i in &b.instructions {
+                if let crate::ir::Instruction::Coerce { from_ty, to_ty, .. } = i {
+                    let k = match plan(from_ty, to_ty) {
+                        Some(k) => format!("{k:?}"),
+                        None => "identity".to_string(),
+                    };
+                    out.push(format!("LIN_CONV_COERCE {k}"));
+                }
+            }
+        }
+    }
+    out
+}
