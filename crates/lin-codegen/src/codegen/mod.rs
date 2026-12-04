@@ -597,12 +597,15 @@ impl<'ctx> Codegen<'ctx> {
                 let argv0 = CString::new("lin").unwrap();
                 let flag = CString::new(format!("--pgo-test-profile-file={}", path)).unwrap();
                 let argv: [*const std::os::raw::c_char; 2] = [argv0.as_ptr(), flag.as_ptr()];
-                unsafe {
-                    llvm_sys::support::LLVMParseCommandLineOptions(
-                        2,
-                        argv.as_ptr(),
-                        std::ptr::null(),
-                    );
+                {
+                    let _guard = LLVM_OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    unsafe {
+                        llvm_sys::support::LLVMParseCommandLineOptions(
+                            2,
+                            argv.as_ptr(),
+                            std::ptr::null(),
+                        );
+                    }
                 }
                 format!("pgo-instr-use,default<O2>{IRCE_SUFFIX}")
             }
@@ -3858,13 +3861,24 @@ fn set_layout_options() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let argv0 = CString::new("lin").unwrap();
-        let args: Vec<CString> = std::env::var("LIN_LAYOUT_FLAGS")
-            .unwrap_or_else(|_| "--align-all-functions=6".to_string())
-            .split_whitespace()
-            .map(|s| CString::new(s).unwrap())
-            .collect();
+        let default = "--align-all-functions=6";
+        let raw = std::env::var("LIN_LAYOUT_FLAGS").unwrap_or_else(|_| default.to_string());
+        // Only codegen options are supported. `-help`/`-version`/`-print-*` make LLVM's option
+        // parser call exit(0), so refuse them (and fall back to the default).
+        let bad = |t: &str| {
+            let n = t.trim_start_matches('-');
+            n.starts_with("help") || n.starts_with("version") || n.starts_with("print-")
+        };
+        let raw = if raw.split_whitespace().any(bad) {
+            eprintln!("warning: LIN_LAYOUT_FLAGS ignored: help/version/print-* options are not supported");
+            default.to_string()
+        } else {
+            raw
+        };
+        let args: Vec<CString> = raw.split_whitespace().map(|s| CString::new(s).unwrap()).collect();
         let mut argv: Vec<*const std::os::raw::c_char> = vec![argv0.as_ptr()];
         argv.extend(args.iter().map(|a| a.as_ptr()));
+        let _guard = LLVM_OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             llvm_sys::support::LLVMParseCommandLineOptions(
                 argv.len() as i32,
@@ -3874,3 +3888,7 @@ fn set_layout_options() {
         }
     });
 }
+
+/// LLVM's `cl::ParseCommandLineOptions` mutates process-global state and is not thread-safe;
+/// every caller (PGO-use, layout options) takes this lock.
+static LLVM_OPTIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
