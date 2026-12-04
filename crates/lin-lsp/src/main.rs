@@ -1846,7 +1846,10 @@ fn pre_resolve_imports_in(
                 let file_path = base_dir.join(format!("{}.lin", spelling));
                 match std::fs::read_to_string(&file_path) {
                     Ok(src) => {
-                        let child = file_path.parent().unwrap_or(base_dir).to_path_buf();
+                        // Real location (symlinks resolved), so the module's own imports resolve
+                        // from its true directory.
+                        let real = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
+                        let child = real.parent().unwrap_or(base_dir).to_path_buf();
                         (src, child)
                     }
                     Err(_) => continue,

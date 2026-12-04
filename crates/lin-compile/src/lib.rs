@@ -153,7 +153,12 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    let base_dir = source_path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    // A bare filename (`lin build main.lin`) has an empty parent; use `.` so module keys stay
+    // root-relative (and so deterministic) instead of absolute.
+    let base_dir = match source_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
 
     // 2. Lex + Parse
     let mut ast_module = parse_source(&source).map_err(CompileError::TypeCheck)?;
@@ -1118,8 +1123,10 @@ fn build_import_graph(
                     let abs = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
                     CompileError::TypeCheck(tag_diagnostics(diags, Some(&abs.to_string_lossy())))
                 })?;
-                let imported_base = file_path.parent().unwrap_or(base_dir).to_path_buf();
+                // Resolve the module's own imports from where the file REALLY lives, so a module
+                // reached through a symlink sees its real neighbours, whichever path found it first.
                 let abs = file_path.canonicalize().unwrap_or(file_path);
+                let imported_base = abs.parent().unwrap_or(base_dir).to_path_buf();
                 (ast, src, imported_base, Some(abs.to_string_lossy().to_string()), false)
             };
 

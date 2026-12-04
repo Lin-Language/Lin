@@ -38895,6 +38895,77 @@ fn test_same_spelled_imports_from_different_directories_keep_distinct_values() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// #296 review: sanitising `/` and `-` to `_` made `./a_b/leaf`, `./a/b_leaf` and `./a-b/leaf` share
+/// one symbol prefix; their exports must stay distinct.
+#[test]
+fn test_lossy_module_key_mangling_does_not_collide_symbols() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_mangle_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    for (d, f, n) in [("a_b", "leaf", 1), ("a", "b_leaf", 2), ("a-b", "leaf", 3)] {
+        fs::create_dir_all(dir.join(d)).unwrap();
+        fs::write(dir.join(d).join(format!("{f}.lin")), format!("export val v = (): Int32 => {n}\n")).unwrap();
+    }
+    let main = dir.join("main.lin");
+    fs::write(&main, "import { print } from \"std/io\"\nimport { v as v1 } from \"./a_b/leaf\"\nimport { v as v2 } from \"./a/b_leaf\"\nimport { v as v3 } from \"./a-b/leaf\"\nprint(v1())\nprint(v2())\nprint(v3())\n").unwrap();
+    let bin = dir.join("main_bin");
+    let out = lin_cmd().args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run_out = Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).lines().collect::<Vec<_>>(), vec!["1", "2", "3"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// #296 review: a module reached through a symlink resolves its own imports from its REAL directory.
+#[cfg(unix)]
+#[test]
+fn test_symlinked_module_resolves_its_imports_from_its_real_directory() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_symlink_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("real")).unwrap();
+    fs::create_dir_all(dir.join("link")).unwrap();
+    fs::write(dir.join("real/dep.lin"), "export val d = (): Int32 => 7\n").unwrap();
+    fs::write(dir.join("real/mod.lin"), "import { d } from \"./dep\"\nexport val m = (): Int32 => d()\n").unwrap();
+    std::os::unix::fs::symlink(dir.join("real/mod.lin"), dir.join("link/mod.lin")).unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, "import { print } from \"std/io\"\nimport { m } from \"./link/mod\"\nprint(m())\n").unwrap();
+    let bin = dir.join("main_bin");
+    let out = lin_cmd().args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    let run_out = Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "7");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// #296 review: `lin build main.lin` (bare filename, empty parent) must give root-relative module
+/// keys, so symbol names do not depend on the checkout path.
+#[test]
+fn test_bare_entry_filename_gives_checkout_independent_symbols() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_bare_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("leaf.lin"), "export val v = (): Int32 => 5\n").unwrap();
+    fs::write(dir.join("main.lin"), "import { print } from \"std/io\"\nimport { v } from \"./leaf\"\nprint(v())\n").unwrap();
+    let out = lin_cmd()
+        .args(["build", "main.lin", "-o", "main_bin"])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(dir.join("main_bin.ll")).expect("IR not emitted");
+    let dir_name = dir.file_name().unwrap().to_string_lossy().replace(['-', '.'], "_");
+    assert!(!ll.contains(&dir_name), "absolute checkout path leaked into symbol names");
+    assert!(ll.contains("_leaf_h"), "expected the root-relative key in the leaf symbols");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// #295 review (1): two modules with IDENTICAL source but different resolved imports must not share
 /// declaration ids. `a/types.lin` and `b/types.lin` are byte-identical; each `./leaf` differs. The
 /// recursive `Wrap` of one must never be resolved through the other (cold and warm build).

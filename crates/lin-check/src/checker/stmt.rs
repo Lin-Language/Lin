@@ -680,7 +680,7 @@ impl Checker {
                 let ty = expected.unwrap_or_else(|| typed_value.ty());
                 let is_function = matches!(ty, Type::Function { .. });
 
-                let module_key: String = module_path.replace(['/', '-'], "_");
+                let module_key: String = lin_common::mangle_module_key(&module_path);
                 let sym = format!("{}_{}", module_key, export_name);
 
                 self.replacements.push(crate::typed_ir::Replacement {

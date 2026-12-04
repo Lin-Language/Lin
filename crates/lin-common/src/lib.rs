@@ -1,4 +1,26 @@
 pub mod inline_lowered;
+
+/// Mangle a module key (the canonical import path, see `lin-compile`'s `module_key`) into the
+/// symbol prefix of that module's exports. Stdlib keys (`std/...`) keep the historical readable
+/// form (`std_iter`), which other passes match by name. A user key is sanitised AND suffixed with
+/// a 64-bit FNV-1a hash of the exact key, because the sanitising alone is lossy (`./a_b/leaf`,
+/// `./a/b_leaf` and `./a-b/leaf` would otherwise share one prefix and so one symbol namespace).
+pub fn mangle_module_key(key: &str) -> String {
+    let readable: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if key.starts_with("std/") {
+        return readable;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{}_h{:016x}", readable, h)
+}
+
 pub mod tags;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
