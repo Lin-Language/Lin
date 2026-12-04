@@ -4,6 +4,7 @@ use inkwell::AddressSpace;
 use lin_check::types::Type;
 use super::super::Codegen;
 
+use super::super::types::{FieldSlot, PtrSlot};
 impl<'ctx> Codegen<'ctx> {
     // ───────────────────────── Sealed records (Stages 1–2) ─────────────────────────
     //
@@ -26,7 +27,7 @@ impl<'ctx> Codegen<'ctx> {
         // Collect (offset, kind) for each heap field, in layout order.
         let mut heap: Vec<(u64, u32)> = Vec::new();
         for (k, fty) in fields.iter() {
-            if let Some(kind) = Self::sealed_field_kind(fty) {
+            if let Some(kind) = Self::field_slot(fty).heap_kind() {
                 let (offset, _) = Self::sealed_field_layout(fields, k);
                 heap.push((offset, kind));
             }
@@ -93,7 +94,7 @@ impl<'ctx> Codegen<'ctx> {
                 // nested layout (field ORDER included) is part of the key too: `{ "in": { "y", "x" } }`
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
                 // silently inherit the first's nested layout).
-                let ty_key = if Self::is_tagged_field(fty) {
+                let ty_key = if (Self::field_slot(fty) == FieldSlot::Tagged) {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     format!("{}", fty).hash(&mut h);
@@ -239,12 +240,12 @@ impl<'ctx> Codegen<'ctx> {
                         let offset = Self::sumnode_field_offset(&payload, k);
                         heap.push((offset, Self::KIND_SUMNODE));
                         any_heap = true;
-                    } else if let Some(kind) = Self::sealed_field_kind(fty) {
+                    } else if let Some(kind) = Self::field_slot(fty).heap_kind() {
                         // Heap-field SumNode Stage 3: String/Array/nested-sealed fields need a
                         // descriptor entry so the runtime drop walk releases them. Uses the same
                         // KIND_STRING/KIND_ARRAY/KIND_SEALED constants as sealed records.
                         //
-                        // CRITICAL: `sealed_field_kind` returns KIND_SUMNODE_FIELD (5) for a
+                        // CRITICAL: `field_slot(..).heap_kind()` returns KIND_SUMNODE_FIELD (5) for a
                         // non-recursive sum-type field — that code is valid ONLY in sealed record
                         // descriptors (walked by `sealed::release_field`). In a SumDesc, the drop
                         // walk is `sumnode::release_field`, which only understands kinds 1–4.
@@ -446,7 +447,7 @@ impl<'ctx> Codegen<'ctx> {
             // Stage 7 / D2: a TAGGED field is a 16-byte inline `TaggedVal` slot. The slot takes its own
             // reference (`lin_tagged_slot_set` copies + retains), so an OWNED incoming value is then
             // released in full.
-            if Self::is_tagged_field(&fld_ty) {
+            if (Self::field_slot(&fld_ty) == FieldSlot::Tagged) {
                 let slot = unsafe {
                     self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "sealed_tag_slot")
                 };
@@ -509,7 +510,7 @@ impl<'ctx> Codegen<'ctx> {
                 && Self::sealed_array_elem(&fld_ty).is_none()
                 && !matches!(fld_ty, Type::Map { .. });
             let owned = (*already_owned || repr_change) && !coerce_borrowed;
-            if Self::sealed_field_kind(&fld_ty).is_some() && !owned && stored.is_pointer_value() {
+            if Self::field_slot(&fld_ty).is_heap() && !owned && stored.is_pointer_value() {
                 self.emit_rc_retain_inline(stored.into_pointer_value());
             }
         }
@@ -530,7 +531,7 @@ impl<'ctx> Codegen<'ctx> {
         shells: &mut Vec<(BasicValueEnum<'ctx>, u8, Type)>,
     ) {
         let Some(sfty) = src_fields.get(k) else { return };
-        if Self::is_tagged_field(fty) && !Self::is_tagged_field(sfty) && v.is_pointer_value() {
+        if (Self::field_slot(fty) == FieldSlot::Tagged) && !(Self::field_slot(sfty) == FieldSlot::Tagged) && v.is_pointer_value() {
             if Self::is_union_type(fty) {
                 shells.push((v, Self::box_value_yields_fresh_owned(sfty) as u8, fty.clone()));
             } else if Self::box_value_yields_fresh_owned(sfty) {
@@ -771,7 +772,7 @@ impl<'ctx> Codegen<'ctx> {
             let fld_ty = fields.get(k).cloned().unwrap_or(Type::Null);
             // Stage 7 / D2: a tagged slot IS a `TaggedVal` — `lin_map_set` copies it and retains the
             // payload, exactly what a materialized map slot needs. Nothing to box or free.
-            if Self::is_tagged_field(&fld_ty) {
+            if (Self::field_slot(&fld_ty) == FieldSlot::Tagged) {
                 let (off, _) = Self::sealed_field_layout(fields, k);
                 let slot = unsafe {
                     self.builder.gep(self.context.i8_type(), obj.into_pointer_value(), &[self.context.i64_type().const_int(off, false)], "mat_tag_slot")
@@ -780,7 +781,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), slot.into()], "");
                 continue;
             }
-            let is_heap = Self::sealed_field_kind(&fld_ty).is_some();
+            let is_heap = Self::field_slot(&fld_ty).is_heap();
             let v = self.sealed_field_get(obj, k, fields, &fld_ty);
             // box_value(heap) wraps the BORROWED pointer (no retain); box_value(scalar) wraps the
             // scalar (cached/heap box). For a nested sealed field, box_value materializes it to its
@@ -1198,7 +1199,7 @@ impl<'ctx> Codegen<'ctx> {
                         let packed = self.sealed_array_project_owned(rec_box, &Type::TypeVar(u32::MAX), &fty);
                         self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
                         rec_vals.push((k.clone(), packed, fty, true));
-                    } else if Self::sealed_field_kind(&fty) == Some(Self::KIND_SUMNODE_FIELD) {
+                    } else if Self::field_slot(&fty) == FieldSlot::Ptr(PtrSlot::SumNode) {
                         // SumNode: materialise via record_get_field (rare; complex runtime path).
                         let rec_box = self.builder.call(
                             self.rt.record_get_field,
@@ -1218,7 +1219,7 @@ impl<'ctx> Codegen<'ctx> {
                         ).try_as_basic_value().unwrap_basic().into_int_value();
                         let i32_val = self.builder.int_truncate_or_bit_cast(raw_i64, self.context.i32_type(), "sproj_ilu_i32").into();
                         rec_vals.push((k.clone(), i32_val, fty, false));
-                    } else if Self::is_tagged_field(&fty) {
+                    } else if (Self::field_slot(&fty) == FieldSlot::Tagged) {
                         // Tagged field: `lin_record_get_field` boxes it as an OWNED +1 `TaggedVal*`; the
                         // new struct's slot takes its own reference, then the box is released in full.
                         let rec_box = self.builder.call(
@@ -1241,7 +1242,7 @@ impl<'ctx> Codegen<'ctx> {
                         let v = self.sealed_project_from_hint(rec_box, &Type::TypeVar(u32::MAX), &nested_fields, Some(&nested_fields));
                         self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
                         rec_vals.push((k.clone(), v, fty, true));
-                    } else if Self::sealed_field_kind(&fty).is_none() {
+                    } else if !Self::field_slot(&fty).is_heap() {
                         // Scalar field (Int*/UInt*/Float*/Bool): use lin_record_read_i64 — no alloc.
                         let raw_i64 = self.builder.call(
                             self.rt.record_read_i64,
@@ -1485,7 +1486,7 @@ impl<'ctx> Codegen<'ctx> {
                 // `transfer_into_container` discipline — so codegen must NOT add another retain here
                 // (that would double-count the child, never balanced by the single drop-walk release).
                 self.builder.store(p, *val);
-            } else if Self::sealed_field_kind(&fld_ty).is_some() && !Self::is_sum_scalar_field(&fld_ty) {
+            } else if Self::field_slot(&fld_ty).is_heap() && !Self::is_sum_scalar_field(&fld_ty) {
                 // Heap field (String/Array/nested-sealed) Stage 3: store the heap pointer and RETAIN
                 // so the node owns an independent +1. The caller's temp (the field expression's result)
                 // retains its own +1 which scope-exit releases; the node takes a second +1 here that
@@ -1859,7 +1860,7 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
                     continue;
                 }
-                if Self::sealed_field_kind(fty).is_some() && !Self::is_sum_scalar_field(fty) {
+                if Self::field_slot(fty).is_heap() && !Self::is_sum_scalar_field(fty) {
                     let v = self.sumnode_field_get(node, k, payload, fty);
                     let boxed = self.box_value(v, fty);
                     self.builder.call(self.rt.map_set, &[obj.into(), key_str.into(), boxed.into()], "");
