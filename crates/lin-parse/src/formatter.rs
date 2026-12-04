@@ -33,6 +33,21 @@ struct CommentCtx {
     trailing: HashMap<u32, Comment>,
     /// Own-line comments dangling after the last anchor (EOF), emitted at the end.
     dangling: Vec<Comment>,
+    /// Comments inside a multi-line `type X = { ... }` object body, claimed per field (#288),
+    /// keyed by the body's opening-`{` offset. Type fields carry no spans of their own, so these
+    /// are placed by scanning the source rather than via anchors.
+    type_fields: HashMap<u32, TypeFieldComments>,
+}
+
+/// Comments of a `type` object body, indexed by field.
+#[derive(Default)]
+struct TypeFieldComments {
+    /// Own-line comments above each field.
+    leading: Vec<Vec<Comment>>,
+    /// Same-line comment after each field.
+    trailing: Vec<Option<Comment>>,
+    /// Own-line comments after the last field, before the closing `}`.
+    tail: Vec<Comment>,
 }
 
 thread_local! {
@@ -495,10 +510,12 @@ impl Formatter {
         // Build the comment attachment for this module and install it on the thread-local
         // for the duration of the format, then clear it (so a comment-free Formatter::new()
         // call doesn't see stale state from a previous run).
-        let ctx = build_comment_ctx(&self.comments, &self.line_starts, module);
-        CTX.with(|c| *c.borrow_mut() = ctx);
+        // The source is installed first: anchor collection asks whether an object literal spans
+        // several source lines.
         LINE_STARTS.with(|c| *c.borrow_mut() = self.line_starts.clone());
         SOURCE_CHARS.with(|c| *c.borrow_mut() = self.source_chars.clone());
+        let ctx = build_comment_ctx(&self.comments, &self.line_starts, &self.source_chars, module);
+        CTX.with(|c| *c.borrow_mut() = ctx);
         // Hoist targets: last-arg lambda array/object bodies of statement-level calls. For
         // these the Rule 5a `=> [` collapse wins over the author-newline rule (Rule B).
         let hoist_bodies = build_hoist_redirects(module).collapse_bodies;
@@ -734,8 +751,21 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
                 collect_anchors_expr(it, out);
             }
         }
-        Expr::Object(fields, _, _) => {
+        Expr::Object(fields, span, _) => {
+            // Each field of an AUTHOR-MULTILINE object is a comment anchor (like an array element)
+            // so a comment inside it stays next to the field it describes (#288). An object the
+            // author wrote on one line may render inline, which has no place for a field comment
+            // (it would be dropped), so its fields stay un-anchored (comments hoist to the
+            // enclosing anchor as before).
+            let multiline = fields
+                .last()
+                .map(|l| source_span_multiline(span.start, object_field_extent(l).1))
+                .unwrap_or(false);
             for f in fields {
+                if multiline {
+                    let (start, end, single) = object_field_extent(f);
+                    out.push(Anchor { start, end, trailing_ok: single });
+                }
                 match f {
                     ObjectField::Pair(k, v) => {
                         collect_anchors_expr(k, out);
@@ -754,6 +784,18 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Source extent of an object-literal field (key start .. value end) and whether it renders on a
+/// single line (so a trailing comment can sit after it stably).
+fn object_field_extent(f: &ObjectField) -> (u32, u32, bool) {
+    match f {
+        ObjectField::Pair(k, v) => (expr_extent(k).0, expr_extent(v).1, renders_single_line(v)),
+        ObjectField::Spread(e) => {
+            let (s, en) = expr_extent(e);
+            (s, en, renders_single_line(e))
+        }
     }
 }
 
@@ -835,11 +877,14 @@ fn collect_hoist_redirects(expr: &Expr, anchor_start: u32, collapse: bool, res: 
 }
 
 /// Compute leading/trailing/dangling attachment for `comments` against the module's anchors.
-fn build_comment_ctx(comments: &[Comment], line_starts: &[usize], module: &Module) -> CommentCtx {
+fn build_comment_ctx(comments: &[Comment], line_starts: &[usize], source: &[char], module: &Module) -> CommentCtx {
     let mut ctx = CommentCtx::default();
     if comments.is_empty() {
         return ctx;
     }
+    let claimed = claim_type_object_comments(&mut ctx, comments, source, module);
+    let comments: Vec<Comment> = comments.iter().filter(|c| !claimed.contains(&c.span.start)).cloned().collect();
+    let comments = &comments[..];
     let anchors = collect_anchors(module);
     let redirects = build_hoist_redirects(module).redirects;
 
@@ -899,6 +944,123 @@ fn build_comment_ctx(comments: &[Comment], line_starts: &[usize], module: &Modul
         }
     }
     ctx
+}
+
+/// Scan a `{ ... }` type body at `open` (a `{` char offset). Returns the offset of each field's
+/// first char (depth 1), the offset of the closing `}`, and the offsets of the `//` comments seen
+/// at depth 1 (comments nested deeper are not supported by the per-field placement).
+fn scan_type_object(source: &[char], open: usize) -> Option<(Vec<usize>, usize, Vec<usize>)> {
+    if source.get(open) != Some(&'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut starts = Vec::new();
+    let mut comments = Vec::new();
+    let mut want_field = false;
+    let mut i = open;
+    while i < source.len() {
+        let c = source[i];
+        if c == '/' && source.get(i + 1) == Some(&'/') {
+            if depth == 1 {
+                comments.push(i);
+            }
+            while i < source.len() && source[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if want_field && depth == 1 && c != '}' {
+            starts.push(i);
+            want_field = false;
+        }
+        match c {
+            '"' => {
+                i += 1;
+                while i < source.len() && source[i] != '"' {
+                    if source[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            '{' | '[' | '(' => {
+                depth += 1;
+                if depth == 1 {
+                    want_field = true;
+                }
+            }
+            '}' | ']' | ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some((starts, i, comments));
+                }
+            }
+            ',' if depth == 1 => want_field = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Claim the comments that sit inside a top-level `type X = { "a": T, ... }` body and assign each
+/// to the field it belongs to (#288). Returns the claimed comments' span starts so the generic
+/// anchor pass skips them. A body is left to the generic pass (old behaviour) when its comments
+/// can't be placed unambiguously (nested braces/brackets carrying a comment, field count mismatch).
+fn claim_type_object_comments(
+    ctx: &mut CommentCtx,
+    comments: &[Comment],
+    source: &[char],
+    module: &Module,
+) -> std::collections::HashSet<u32> {
+    let mut claimed = std::collections::HashSet::new();
+    for stmt in &module.statements {
+        let Stmt::TypeDecl { body: TypeExpr::Object(fields, span), .. } = stmt else { continue };
+        if fields.is_empty() {
+            continue;
+        }
+        let open = span.start as usize;
+        let Some((starts, close, depth1)) = scan_type_object(source, open) else { continue };
+        if starts.len() != fields.len() {
+            continue;
+        }
+        let inside: Vec<&Comment> = comments
+            .iter()
+            .filter(|c| (c.span.start as usize) > open && (c.span.start as usize) < close)
+            .collect();
+        if inside.is_empty() || inside.iter().any(|c| !depth1.contains(&(c.span.start as usize))) {
+            continue;
+        }
+        let mut tf = TypeFieldComments {
+            leading: vec![Vec::new(); fields.len()],
+            trailing: vec![None; fields.len()],
+            tail: Vec::new(),
+        };
+        for c in inside {
+            let pos = c.span.start as usize;
+            let next = starts.iter().position(|&s| s > pos);
+            if c.own_line {
+                match next {
+                    Some(i) => tf.leading[i].push(c.clone()),
+                    None => tf.tail.push(c.clone()),
+                }
+            } else {
+                // Same-line comment: belongs to the field whose code precedes it.
+                match starts.iter().rposition(|&s| s < pos) {
+                    Some(i) if tf.trailing[i].is_none() => tf.trailing[i] = Some(c.clone()),
+                    Some(i) => tf.leading[(i + 1).min(fields.len() - 1)].push(c.clone()),
+                    None => tf.leading[0].push(c.clone()),
+                }
+            }
+            claimed.insert(c.span.start);
+        }
+        ctx.type_fields.insert(span.start, tf);
+    }
+    claimed
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -1987,29 +2149,52 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
                 .map(|end| source_span_multiline(span.start, end))
                 .unwrap_or(false);
             let hard_break = take_hard_break_literal();
-            if all_atomic && fields.len() <= 2 && !author_ml && !hard_break && (!force_ml() || source_available()) {
+            // A field carrying a comment forces the multi-line layout (the inline form has no
+            // place for it) — #288.
+            let any_field_comment = fields.iter().any(|f| anchor_has_comment(object_field_extent(f).0));
+            if all_atomic && fields.len() <= 2 && !author_ml && !hard_break && !any_field_comment
+                && (!force_ml() || source_available())
+            {
                 let inline = fmt_inline(expr);
                 if inline.len() + ind.len() <= 80 {
                     return inline;
                 }
             }
             // No trailing comma (Rule 3); contents forced multiline (Rule 4).
+            let last = fields.len() - 1;
             let field_strs: Vec<String> = with_force_ml(true, || {
                 fields
                     .iter()
-                    .map(|f| match f {
-                        ObjectField::Pair(k, v) => {
-                            let ks = fmt_expr(k, false, &child_ind);
-                            let vs = fmt_expr(v, false, &child_ind);
-                            format!("{}{}: {}", child_ind, ks, vs)
+                    .enumerate()
+                    .map(|(idx, f)| {
+                        let start = object_field_extent(f).0;
+                        let body = match f {
+                            ObjectField::Pair(k, v) => {
+                                let ks = fmt_expr(k, false, &child_ind);
+                                let vs = fmt_expr(v, false, &child_ind);
+                                format!("{}{}: {}", child_ind, ks, vs)
+                            }
+                            ObjectField::Spread(e) => {
+                                format!("{}...{}", child_ind, fmt_expr(e, false, &child_ind))
+                            }
+                        };
+                        // Leading own-line comments sit above the field; a trailing comment
+                        // follows the field's comma on the same line.
+                        let mut out = take_leading(start, &child_ind);
+                        out.push_str(&body);
+                        if idx != last {
+                            out.push(',');
                         }
-                        ObjectField::Spread(e) => {
-                            format!("{}...{}", child_ind, fmt_expr(e, false, &child_ind))
+                        let trailing = trailing_text(start);
+                        if !trailing.is_empty() {
+                            out.push(' ');
+                            out.push_str(&trailing);
                         }
+                        out
                     })
                     .collect()
             });
-            format!("{{\n{}\n{}}}", field_strs.join(",\n"), ind)
+            format!("{{\n{}\n{}}}", field_strs.join("\n"), ind)
         }
 
         // ── Function ──────────────────────────────────────────────────────────
@@ -2596,7 +2781,7 @@ fn fmt_stmt(stmt: &Stmt, ind: &str) -> String {
 
         Stmt::TypeDecl { name, params, body, exported, .. } => {
             let pfx = if *exported { "export " } else { "" };
-            let ty = fmt_type(body);
+            let ty = fmt_type_decl_body(body, ind);
             if params.is_empty() {
                 format!("{}{}type {} = {}", ind, pfx, name, ty)
             } else {
@@ -2614,6 +2799,38 @@ fn fmt_stmt(stmt: &Stmt, ind: &str) -> String {
             fmt_binding_rhs(&header, value, ind)
         }
     }
+}
+
+/// A `type` body. An object body whose fields carry comments renders one field per line with each
+/// comment next to its field (#288); everything else is the plain single-line `fmt_type`.
+fn fmt_type_decl_body(body: &TypeExpr, ind: &str) -> String {
+    let TypeExpr::Object(fields, span) = body else { return fmt_type(body) };
+    CTX.with(|c| {
+        let c = c.borrow();
+        let Some(tf) = c.type_fields.get(&span.start) else { return fmt_type(body) };
+        let child = format!("{}  ", ind);
+        let mut out = String::from("{\n");
+        for (i, (k, v)) in fields.iter().enumerate() {
+            for cm in &tf.leading[i] {
+                out.push_str(&format!("{}{}\n", child, cm.text));
+            }
+            out.push_str(&format!("{}\"{}\": {}", child, k, fmt_type(v)));
+            if i + 1 != fields.len() {
+                out.push(',');
+            }
+            if let Some(cm) = &tf.trailing[i] {
+                out.push(' ');
+                out.push_str(&cm.text);
+            }
+            out.push('\n');
+        }
+        for cm in &tf.tail {
+            out.push_str(&format!("{}{}\n", child, cm.text));
+        }
+        out.push_str(ind);
+        out.push('}');
+        out
+    })
 }
 
 // ── call argument lists ─────────────────────────────────────────────────────────

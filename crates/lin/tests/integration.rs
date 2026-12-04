@@ -11355,6 +11355,17 @@ fn test_fmt_array_element_trailing_comment() {
 }
 
 #[test]
+fn test_fmt_comments_inside_type_and_object_literals_stay_with_fields() {
+    // #288: comments inside a multi-line type body / object literal used to be moved after the
+    // closing brace (and the type collapsed to one line). They now stay next to their field.
+    let src = "export type Route = {\n  // where it starts\n  \"base\": Int32,   // offset into the global array\n  \"count\": Int32   // number of items\n}\n\nexport val mk = (id: Int32) =>\n  {\n    \"id\": id, // the id\n    // explain why the name is derived\n    \"name\": \"n${id}\"\n  }\n";
+    let out = fmt(src);
+    let want = "export type Route = {\n  // where it starts\n  \"base\": Int32, // offset into the global array\n  \"count\": Int32 // number of items\n}\n\nexport val mk = (id: Int32) =>\n  {\n    \"id\": id, // the id\n    // explain why the name is derived\n    \"name\": \"n${id}\"\n  }\n";
+    assert_eq!(out, want, "comments detached or moved:\n{}", out);
+    assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
+}
+
+#[test]
 fn test_fmt_preserves_author_multiline_literals() {
     // A literal the author broke across lines stays multi-line (never rolled up); an author-
     // inline literal stays inline (never rolled out).
