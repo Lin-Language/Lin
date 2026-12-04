@@ -861,7 +861,8 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     }
                 }
                 // `freeze` seals the graph in place (an immortal refcount) and hands back the same
-                // pointer: its result is not a count the function holds.
+                // pointer for a concrete value, or (#281) a fresh clone of the box for a boxed union
+                // whose payload is immortal: either way no count the function must balance is tracked.
                 if is_tracked_ty(ret_ty) && is_tracked_temp(func, *dst) && !matches!(intrinsic, Intrinsic::Freeze) {
                     match conv_.map(|c| c.ret) {
                         Some(Convention::Own) => define(cx, &mut st, *dst, Acct::Held(1), block, sink),

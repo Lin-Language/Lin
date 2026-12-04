@@ -40081,3 +40081,78 @@ print(total)
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["4000000"]);
 }
+
+#[test]
+fn test_frozen_boxed_union_result_has_its_own_box() {
+    // Issue #281: `frozen(x)` over a boxed union value (`T | Error`, e.g. a `fromJson` result) returned
+    // the SAME box, so the argument binding and the result were two owners of one non-refcounted shell
+    // and both were released at exit (ASan: use-after-free in `lin_tagged_release`; the process hung).
+    let output = run(r#"import { print } from "std/io"
+import { frozen } from "std/async"
+import { fromJson } from "std/json"
+type Opt = { "name": String, "nick": String | Null }
+type Tree = { "value": Int32, "children": Tree[] }
+type Bag = { "o": Opt, "t": Tree }
+val raw: AnyVal = { "o": { "name": "a", "nick": null }, "t": { "value": 1, "children": [{ "value": 2, "children": [] }] } }
+val r = Bag.fromJson(raw)
+val f = frozen(r)
+print(f["o"]["name"])
+print(f["t"]["children"][0]["value"])
+"#);
+    assert_eq!(output, vec!["a", "2"]);
+}
+
+#[test]
+fn test_map_closure_returning_nullable_record_literal_does_not_leak() {
+    // Issue #281: a `map` callback `(i): R | Null => if .. then { record literal } else null` pushed
+    // the merged `Coerce`d box into the result array but never released the callback's own +1 box
+    // (the phi of two fresh boxes was not recognised as an owned box). ~25 allocations per call.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { length } from "std/array"
+type R = { "a": Int32, "b": String }
+var n = 0
+val run = (k: Int32): Int32 =>
+  val rs = range(0, 10).map((i: Int32): R | Null => if i % 2 == 0 then { "a": i, "b": "hi there, a long enough string" } else null)
+  rs.length()
+range(0, 300000).for(i => n = n + run(i % 3))
+print(n)
+"#);
+    assert_eq!(output, vec!["3000000"]);
+}
+
+#[test]
+fn test_map_callback_returning_borrowed_record_as_nullable_does_not_over_release() {
+    // #311 review: a map callback returning a BORROWED record (a captured val, a parameter, an array
+    // element) as `R | Null` must not release it; only a fresh coerced box (or Null) is given up.
+    let output = run_rc_strict(r##"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { length } from "std/array"
+
+type R = { "a": Int32, "n": String | Null, "f": AnyVal }
+
+val base: R = { "a": 7, "n": "hello", "f": [1, 2] }
+val keep = (i: Int32): R | Null => if i % 2 == 0 then base else null
+val viaMap = (k: Int32): Int32 =>
+  val rs = range(0, 3).map((i: Int32): R | Null => if i % 2 == 0 then base else null)
+  rs.length() + k
+val viaParam = (r: R, k: Int32): Int32 =>
+  val rs = range(0, 3).map((i: Int32): R | Null => if i % 2 == 0 then r else null)
+  rs.length() + k
+val arr: R[] = [base, base]
+var total = 0
+range(0, 50).for(i =>
+  total = total + viaMap(i) + viaParam(base, i)
+  val ys = arr.map((x: R): R | Null => x)
+  total = total + ys.length()
+  val zs = range(0, 2).map((j: Int32): R | Null => keep(j))
+  total = total + zs.length()
+)
+print(total)
+print(base["a"])
+print(base["n"])
+print(arr[0]["n"])
+print(arr[1]["f"])
+"##);
+    assert_eq!(output, vec!["2950", "7", "hello", "hello", "[1, 2]"]);
+}

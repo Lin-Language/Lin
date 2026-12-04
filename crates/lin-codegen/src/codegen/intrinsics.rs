@@ -661,7 +661,8 @@ impl<'ctx> Codegen<'ctx> {
             // (readers use the plain type transparently). For a concrete heap value (raw
             // LinArray*/LinObject*/LinString*) we box it just to hand a TaggedVal* to lin_freeze,
             // which seals the graph in place; we then return the ORIGINAL value `v` unchanged.
-            // For a boxed/union value we freeze it directly and return the same box.
+            // For a boxed/union value we freeze it in place and return a CLONE of the box (a box is
+            // not refcounted, so returning the same one would give two owners of one shell; #281).
             Intrinsic::Freeze => {
                 let v = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let v_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
@@ -686,8 +687,13 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
                     v
                 } else if Self::is_union_type(&v_ty) {
-                    // Already a boxed TaggedVal* — freeze it and return the same box.
-                    self.builder.call(freeze_fn, &[v.into()], "ir_freeze").try_as_basic_value().unwrap_basic()
+                    // Already a boxed TaggedVal* — freeze it in place, then return an INDEPENDENT box over
+                    // the (now immortal) payload. A box is not refcounted (`lin_tagged_release` frees the
+                    // shell), so handing back the SAME box made the caller's binding and the result
+                    // two owners of one shell: both were released at exit — a use-after-free / hang (#281).
+                    self.builder.call(freeze_fn, &[v.into()], "ir_freeze");
+                    let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                    self.builder.call(clone_fn, &[v.into()], "ir_freeze_box").try_as_basic_value().unwrap_basic()
                 } else if v.is_pointer_value()
                     && matches!(v_ty, Type::Object { .. })
                     && Self::sealed_scalar_fields(&v_ty).is_some()
