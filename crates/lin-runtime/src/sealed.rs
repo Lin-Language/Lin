@@ -1011,6 +1011,12 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
         if oa != ob || ka != kb || name_a != name_b {
             return false;
         }
+        // Every tagged field shares one NKIND, whatever its static type (`Int32 | Null`, `AnyVal`,
+        // `String | Null`, a function): the descriptor cannot tell them apart, so two records with a
+        // tagged field are never proven the same type here (they are copied, not aliased).
+        if ka == NKIND_TAGGED {
+            return false;
+        }
         // A nested descriptor may point back at its own (recursive) descriptor: equal pointers or
         // equal-by-content recursion on non-recursive rows only; otherwise be conservative.
         if na != nb && !(na.is_null() && nb.is_null()) && (na.is_null() || nb.is_null() || na == a || nb == b) {
@@ -1081,6 +1087,20 @@ pub unsafe extern "C" fn lin_record_read_i64(
         }
         found = true;
         let slot = sealed.add(offset as usize);
+        if nkind == NKIND_TAGGED {
+            // A tagged source field read into a scalar target: decode by tag, in the same
+            // conventions as the fixed-width arms (floats as f64 bits, Float32 widened).
+            use crate::tagged::{TaggedVal, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32};
+            let tv = &*(slot as *const TaggedVal);
+            result = match tv.tag {
+                TAG_INT32 => tv.payload as i32 as i64,
+                TAG_BOOL => (tv.payload != 0) as i64,
+                TAG_FLOAT64 => tv.payload as i64,
+                TAG_FLOAT32 => (f32::from_bits(tv.payload as u32) as f64).to_bits() as i64,
+                _ => tv.payload as i64,
+            };
+            return;
+        }
         result = match nkind {
             NKIND_INT32  => *(slot as *const i32) as i64,
             NKIND_INT64  => *(slot as *const i64),
@@ -1124,6 +1144,16 @@ pub unsafe extern "C" fn lin_record_read_ptr_retain(
         }
         found = true;
         let slot = sealed.add(offset as usize);
+        if nkind == NKIND_TAGGED {
+            // A tagged source field read into a pointer target: the payload pointer, retained by tag.
+            use crate::tagged::{TaggedVal, TAG_ARRAY, TAG_FUNCTION, TAG_MAP, TAG_RECORD, TAG_STR};
+            let tv = &*(slot as *const TaggedVal);
+            if matches!(tv.tag, TAG_STR | TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_FUNCTION) && tv.payload != 0 {
+                crate::tagged::retain_tagged_payload_pub(tv);
+                result = tv.payload as *mut u8;
+            }
+            return;
+        }
         let p = *(slot as *const *mut u8);
         if p.is_null() {
             return;

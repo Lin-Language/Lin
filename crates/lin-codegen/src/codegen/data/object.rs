@@ -85,7 +85,19 @@ impl<'ctx> Codegen<'ctx> {
             fields.iter().map(|(k, fty)| {
                 let (off, _) = Self::sealed_field_layout(fields, k);
                 let nk = Self::sealed_named_field_kind(fty).unwrap_or(0);
-                format!("{}@{}#{}", k, off, nk)
+                // Every tagged field shares one NKIND whatever its static type (`AnyVal`, `Int32 | Null`,
+                // a function), so the type is part of the key: two records that differ only in a tagged
+                // field's type must NOT share a descriptor (a shared descriptor is what the alias check
+                // takes as "same type").
+                let ty_key = if Self::is_tagged_field(fty) {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    format!("{}", fty).hash(&mut h);
+                    format!("~{:x}", h.finish())
+                } else {
+                    String::new()
+                };
+                format!("{}@{}#{}{}", k, off, nk, ty_key)
             }).collect::<Vec<_>>().join("__")
         );
         if let Some(g) = self.module.get_global(&key) {
@@ -429,7 +441,16 @@ impl<'ctx> Codegen<'ctx> {
                 let slot = unsafe {
                     self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "sealed_tag_slot")
                 };
-                self.emit_tagged_slot_store(slot, *val, val_ty, false);
+                // An anonymous (unsealed) object slot is READ BACK as a `LinMap`, so a boxed record
+                // (`TAG_RECORD`, e.g. from a by-name projection) must be normalised to a map first.
+                if matches!(fld_ty, Type::Object { .. }) && Self::is_union_type(val_ty) && val.is_pointer_value() {
+                    let as_map = self.builder.call(self.rt.map_force, &[(*val).into()], "ts_force_map")
+                        .try_as_basic_value().unwrap_basic();
+                    self.emit_tagged_slot_store(slot, as_map, &fld_ty, false);
+                    self.builder.call(self.rt.map_release, &[as_map.into()], "");
+                } else {
+                    self.emit_tagged_slot_store(slot, *val, val_ty, false);
+                }
                 if *already_owned {
                     self.emit_release(*val, val_ty);
                 }

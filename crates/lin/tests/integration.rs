@@ -40634,3 +40634,139 @@ print(a)
 "#);
     assert_eq!(output, vec!["6", "6", "3", "[1, 2, 3]"]);
 }
+
+// ── #314 second review ──────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_s7_by_name_projection_reads_tagged_source_fields() {
+    // A tagged source field (`String | Null`, `Int32 | Null`) narrowed (`is B`) to a record whose
+    // fields are a plain pointer / scalar: the by-name readers must decode the tagged slot (they
+    // returned null / 0, so `length(name)` crashed).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { length } from "std/array"
+type A = { "name": String | Null, "x": Int32 | Null }
+type B = { "name": String, "x": Int32 }
+val a: A = { "name": "hello", "x": 7 }
+val j: AnyVal = a
+match j
+  is B =>
+    print(length(j["name"]))
+    print(j["x"] + 1)
+  else => print("no")
+"#);
+    assert_eq!(output, vec!["5", "8"]);
+}
+
+#[test]
+fn test_s7_records_differing_only_in_a_tagged_field_type_are_not_aliased() {
+    // `AnyVal` and `Int32 | Null` fields share one descriptor kind; the descriptor is keyed by the
+    // static type so the two records are different layouts and `is VB` copies instead of aliasing.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type VA = { "v": AnyVal }
+type VB = { "v": Int32 | Null }
+val va: VA = { "v": 5 }
+val jv: AnyVal = va
+match jv
+  is VB => print(toString(jv["v"]))
+  else => print("no")
+va["v"] = "str"
+print(toString(va["v"]))
+"#);
+    assert_eq!(output, vec!["5", "str"]);
+}
+
+#[test]
+fn test_s7_record_with_a_var_capturing_function_cannot_cross_a_thread() {
+    // A captured `var` cell is a CAP_CELL capture: a function field that captures one is refused with
+    // a clear fault instead of sharing the cell across threads.
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src, r#"import { print } from "std/io"
+import { async, await } from "std/async"
+type W = { "n": Int32, "f": () => Int32 }
+val run = (): Int32 =>
+  var cnt = 0
+  val bump = (): Int32 =>
+    cnt = cnt + 1
+    cnt
+  val w: W = { "n": 1, "f": bump }
+  val p = async(() => w)
+  val r = await(p)
+  match r
+    is W => r["f"]()
+    else => -1
+print(run())
+"#).unwrap();
+    let c = lin_cmd().args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&src);
+    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let out = std::process::Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot cross a thread boundary"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn test_s7_record_with_a_stream_capturing_function_cannot_cross_a_thread() {
+    // A nested closure that captures a MOVED resource (a Stream) is deep-copied next to its original, so
+    // it would be released twice: it faults instead.
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src, r#"import { print, stdinStream } from "std/io"
+import { async, await } from "std/async"
+import { toString } from "std/string"
+import { length } from "std/array"
+type W = { "n": Int32, "f": () => Int32 }
+val run = (): Int32 =>
+  val st = stdinStream()
+  val g = (): Int32 => 5 + length(toString(st))
+  val w: W = { "n": 1, "f": g }
+  val p = async(() => w)
+  val r = await(p)
+  match r
+    is W => r["n"]
+    else => -1
+print(run())
+"#).unwrap();
+    let c = lin_cmd().args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&src);
+    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let out = std::process::Command::new(&bin).stdin(std::process::Stdio::null()).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot cross a thread boundary"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn test_s7_nested_record_narrowed_through_anyval_into_an_anonymous_object_slot() {
+    // `j is T` where `T`'s field is an anonymous object and the boxed source holds a `TAG_RECORD`: the
+    // slot must hold a map (it is read back as one).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type In = { "a": Int32 }
+type S = { "extra": Int32, "o": In, "k": Int32 }
+type T = { "o": { "a": Int32 }, "k": Int32 }
+val s: S = { "extra": 1, "o": { "a": 9 }, "k": 2 }
+val j: AnyVal = s
+match j
+  is T =>
+    print(j["o"]["a"])
+    print(j["k"])
+  else => print("no")
+"#);
+    assert_eq!(output, vec!["9", "2"]);
+}
+
+#[test]
+fn test_s7_yaml_stringify_all_accepts_a_typed_array() {
+    let output = run(r#"import { print } from "std/io"
+import { stringifyAll } from "std/yaml"
+val docs: Int32[] = [1, 2]
+print(stringifyAll(docs))
+"#);
+    assert!(output.join("\n").contains("1"), "{output:?}");
+}

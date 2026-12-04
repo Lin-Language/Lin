@@ -58,7 +58,7 @@ Serialize a AnyVal value to a single YAML document.
 #### `stringifyAll`
 
 ```lin
-val stringifyAll = (values: AnyVal[]): String
+val stringifyAll = <T>(values: T[]): String
 ```
 
 Serialize an array of values to a multi-document (`---`-separated) YAML stream.

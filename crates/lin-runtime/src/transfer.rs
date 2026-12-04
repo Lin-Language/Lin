@@ -421,7 +421,7 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
         crate::tagged::TAG_FUNCTION => {
             if !closure_is_transferable(payload as *const u8) {
                 crate::fault::runtime_fault(
-                    "Runtime error: a function value captures a value that cannot cross a thread boundary",
+                    "Runtime error: a function value inside a transferred value captures a mutable variable or a moved resource (a Stream) and cannot cross a thread boundary",
                 );
             }
             clone_closure(payload as *const u8) as u64
@@ -526,7 +526,11 @@ unsafe fn closure_is_transferable(closure: *const u8) -> bool {
     }
     let env_ptr = *(closure.add(16) as *const *const u8);
     let desc = *(closure.add(40) as *const *const u8);
-    env_is_transferable(env_ptr, desc)
+    // A NESTED closure (a function value inside a transferred value, or captured by the thunk) is
+    // deep-copied and stays alive next to its original, so every capture must be a plain deep copy:
+    // a MOVED resource (`CAP_MOVE`, a `Stream`) is handed off verbatim, which is only sound for the
+    // thunk's OWN env (the source gives it up). Such a closure faults instead of being aliased.
+    env_is_transferable_with(env_ptr, desc, false)
 }
 
 /// Deep-copy a closure env allocation given its capture descriptor `desc` (a static read-only
@@ -619,6 +623,12 @@ pub unsafe fn release_env_copy(env_ptr: *mut u8, desc: *const u8, env_size: u64)
 /// transferable as long as it is itself recursively transferable (its own env is deep-copyable) —
 /// `clone_closure` handles the deep copy. When false, the spawn path must run the thunk inline.
 pub unsafe fn env_is_transferable(env_ptr: *const u8, desc: *const u8) -> bool {
+    env_is_transferable_with(env_ptr, desc, true)
+}
+
+/// `env_is_transferable`, with `allow_move` saying whether a `CAP_MOVE` capture is acceptable (true
+/// only for the spawned thunk's own env).
+unsafe fn env_is_transferable_with(env_ptr: *const u8, desc: *const u8, allow_move: bool) -> bool {
     if env_ptr.is_null() {
         return true;
     }
@@ -628,7 +638,7 @@ pub unsafe fn env_is_transferable(env_ptr: *const u8, desc: *const u8) -> bool {
     let count = *(desc as *const u32) as usize;
     let kinds = desc.add(std::mem::size_of::<u32>());
     for i in 0..count {
-        if *kinds.add(i) == CAP_CELL {
+        if *kinds.add(i) == CAP_CELL || (!allow_move && *kinds.add(i) == CAP_MOVE) {
             return false;
         }
         if *kinds.add(i) == CAP_CLOSURE {
