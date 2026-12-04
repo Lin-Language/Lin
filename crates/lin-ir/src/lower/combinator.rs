@@ -2168,11 +2168,11 @@ pub(crate) fn lower_range_for(
     // Bounds (and optional step) drive a native i32 counter; coerce to Int32 (mirrors `lower_range`).
     let start_raw = lower_expr(start_e, builder, ctx);
     let end_raw = lower_expr(end_e, builder, ctx);
-    let start = coerce_to_slot_type(start_raw, &start_e.ty(), &Type::Int32, builder);
-    let end = coerce_to_slot_type(end_raw, &end_e.ty(), &Type::Int32, builder);
+    let start = coerce_scalar_exact(start_raw, &start_e.ty(), &Type::Int32, builder);
+    let end = coerce_scalar_exact(end_raw, &end_e.ty(), &Type::Int32, builder);
     let step = step_e.map(|se| {
         let step_raw = lower_expr(se, builder, ctx);
-        coerce_to_slot_type(step_raw, &se.ty(), &Type::Int32, builder)
+        coerce_scalar_exact(step_raw, &se.ty(), &Type::Int32, builder)
     });
 
     let elem_ty = Type::Int32;

@@ -2341,24 +2341,14 @@ pub fn drift_report(func: &LinFunction, a: &Analysis) -> Vec<String> {
 /// (`Analysis::declared`: an instruction's result, a param's type) or, for a pure carry def, inherited
 /// from its carry class. The carry-class join may only FILL IN inherited temps; it must never change
 /// what a producer declared. Every temp whose resolved repr differs from its (non-`Unknown`) declared
-/// repr is returned, except the one documented exemption: a class that mixes unboxed scalars of
-/// different widths (a phi over e.g. `UInt32` and `Int32` values, which the lowerer leaves to codegen's
-/// numeric widening); the join demotes such a class to `Boxed(Opaque)`, which no scalar consumer reads.
+/// repr is returned. (A class mixing unboxed scalars of different widths used to be exempt; the
+/// lowerer now emits an explicit numeric `Coerce` where such values merge, #299.)
 pub fn declared_violations(func: &LinFunction, a: &Analysis) -> Vec<String> {
     let mut out = Vec::new();
     for t in 0..func.temp_count as usize {
         let (dec, res) = (&a.declared[t], &a.result[t]);
         if matches!(dec, Repr::Unknown) || dec == res {
             continue;
-        }
-        if matches!((dec, res), (Repr::FlatScalar(_), Repr::Boxed(_))) {
-            let mixed_widths = (0..func.temp_count as usize).any(|m| {
-                a.class_root[m] == a.class_root[t]
-                    && matches!((&a.declared[m], dec), (Repr::FlatScalar(x), Repr::FlatScalar(y)) if x != y)
-            });
-            if mixed_widths {
-                continue;
-            }
         }
         out.push(format!(
             "fn {}: t{} declared {} but resolved {}",
