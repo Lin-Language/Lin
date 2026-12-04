@@ -40194,3 +40194,38 @@ print(length(get(box)))
 "#);
     assert_eq!(output, vec!["1", "3"]);
 }
+
+#[test]
+fn test_anyval_to_map_param_does_not_leak() {
+    // #309 follow-up: an `AnyVal` argument unboxed to a `{ String: AnyVal }` map parameter goes
+    // through `lin_to_map`, which returns an independent +1 the callee only borrows. It was never
+    // released, leaking one map per call.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { keys } from "std/object"
+import { length } from "std/array"
+val mk = (): AnyVal => { "a": 1, "b": "some padding text to make the map non-trivial" }
+var acc = 0
+range(0, 300000).for(i =>
+  val v: AnyVal = mk()
+  acc = acc + v.keys().length()
+)
+print(acc)
+"#);
+    assert_eq!(output, vec!["600000"]);
+}
+
+#[test]
+fn test_self_tail_call_anyval_to_flat_array_does_not_leak() {
+    // #309 follow-up: a self-tail-call passing a fresh `AnyVal` to a flat-array parameter recorded
+    // an escape alias between the converted array and the source box, so the box was kept across the
+    // back-edge and leaked every iteration.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { map, range } from "std/iter"
+val mkAny = (): AnyVal => range(0, 2000).map(i => i % 200)
+val go = (b: UInt8[], n: Int32): Int32 =>
+  if n == 0 then b[0] else go(mkAny(), n - 1)
+print(go(mkAny(), 100000))
+"#);
+    assert_eq!(output, vec!["0"]);
+}
