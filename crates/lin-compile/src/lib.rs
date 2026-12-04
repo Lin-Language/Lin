@@ -153,10 +153,15 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    let base_dir = source_path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    // A bare filename (`lin build main.lin`) has an empty parent; use `.` so module keys stay
+    // root-relative (and so deterministic) instead of absolute.
+    let base_dir = match source_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
 
     // 2. Lex + Parse
-    let ast_module = parse_source(&source).map_err(CompileError::TypeCheck)?;
+    let mut ast_module = parse_source(&source).map_err(CompileError::TypeCheck)?;
 
     // 3a. Pre-resolve imports so we know real export types before checking the main module.
     // `import_order` preserves DFS insertion order so codegen registers dependencies first.
@@ -164,7 +169,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     let mut import_order: Vec<String> = Vec::new();
     // import_sources holds (abs_source_path, source_text) for user-defined (non-stdlib) imports only.
     let mut import_sources: HashMap<String, (String, String)> = HashMap::new();
-    pre_resolve_imports_from_ast(&ast_module, &base_dir, source_path, &mut imported_modules, &mut import_order, &mut import_sources)?;
+    pre_resolve_imports_from_ast(&mut ast_module, &base_dir, source_path, &mut imported_modules, &mut import_order, &mut import_sources)?;
 
     // The entry module's tag: its canonical path relative to its own directory (the project root).
     let main_tag = tag_of(
@@ -1009,12 +1014,25 @@ fn module_identity(path: &str, base_dir: &Path) -> String {
         .to_string()
 }
 
+/// The canonical, importer-independent key of a module: `std/...` as is; a user module as its path
+/// relative to the project root (the entry module's directory), `.lin` stripped and `./`-prefixed
+/// (`./a/leaf`, `../shared/x`). Deterministic across checkouts, unique per file.
+fn module_key(path: &str, identity: &str, root: &Path) -> String {
+    if stdlib_source(path).is_some() {
+        return path.to_string();
+    }
+    let rel = Type::rel_module_path(identity, root);
+    let rel = rel.strip_suffix(".lin").unwrap_or(&rel);
+    if rel.starts_with("..") { rel.to_string() } else { format!("./{}", rel) }
+}
+
 /// A loaded-but-not-yet-checked import module, keyed in `ImportGraph` by its stable identity.
 struct LoadedModule {
-    /// Every import-path string this module was reached by, in first-seen order. Codegen mangles
-    /// an imported symbol from the importer's path string, so each distinct spelling needs its own
-    /// compiled copy (the registration loop emits one `cache`/`order` entry per path string).
-    paths: Vec<String>,
+    /// The module's canonical key (`module_key`): what every importer's `Stmt::Import::path` is
+    /// rewritten to, so the type/`cache`/`order` tables, codegen symbol names and `replace`
+    /// bookkeeping all key on module identity, never on the importer's spelling (#296). One compiled
+    /// copy per module regardless of how many spellings reach it.
+    key: String,
     ast: Module,
     src_text: String,
     /// Directory imports inside this module resolve relative to.
@@ -1045,28 +1063,29 @@ struct ImportGraph {
 /// module once keyed by identity. Records adjacency (and every path string each module is reached
 /// by) without type-checking anything yet.
 fn build_import_graph(
-    ast_module: &Module,
+    ast_module: &mut Module,
     base_dir: &Path,
     current_file: &str,
     graph: &mut ImportGraph,
 ) -> Result<Vec<String>, CompileError> {
     let mut deps = Vec::new();
-    for stmt in &ast_module.statements {
+    for stmt in &mut ast_module.statements {
         let Stmt::Import { path, span, .. } = stmt else { continue };
         let identity = module_identity(path, base_dir);
         deps.push(identity.clone());
+        // Rewrite the importer's spelling to the module's canonical key (#296): from here on the
+        // path string IS the module identity, so `./leaf` reached from two directories can never
+        // be conflated by the checker, the cache or codegen.
+        let key = module_key(path, &identity, &graph.root);
+        let spelling = std::mem::replace(path, key.clone());
+        let path = &spelling;
+        let span = &*span;
 
-        if let Some(existing) = graph.modules.get_mut(&identity) {
-            // Already loaded — just record this additional path spelling (so it gets its own
-            // compiled copy + mangled symbols, matching the per-path-string registration the
-            // non-cyclic resolver has always produced for absolute-vs-relative spellings).
-            if !existing.paths.contains(path) {
-                existing.paths.push(path.clone());
-            }
+        if graph.modules.contains_key(&identity) {
             continue;
         }
 
-        let (ast, src_text, imported_base, abs_path, is_stdlib) =
+        let (mut ast, src_text, imported_base, abs_path, is_stdlib) =
             if let Some(src) = stdlib_source(path.as_str()) {
                 // Stdlib sources are embedded strings (not on disk), so we leave parse-error
                 // diagnostics untagged (file: None). The renderer will fall back to the entry
@@ -1104,16 +1123,18 @@ fn build_import_graph(
                     let abs = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
                     CompileError::TypeCheck(tag_diagnostics(diags, Some(&abs.to_string_lossy())))
                 })?;
-                let imported_base = file_path.parent().unwrap_or(base_dir).to_path_buf();
+                // Resolve the module's own imports from where the file REALLY lives, so a module
+                // reached through a symlink sees its real neighbours, whichever path found it first.
                 let abs = file_path.canonicalize().unwrap_or(file_path);
+                let imported_base = abs.parent().unwrap_or(base_dir).to_path_buf();
                 (ast, src, imported_base, Some(abs.to_string_lossy().to_string()), false)
             };
 
         // Insert a placeholder before recursing so a cycle back to this identity finds it
         // (and does not reload it). `deps` is filled in after the recursive load returns.
         graph.modules.insert(identity.clone(), LoadedModule {
-            paths: vec![path.clone()],
-            ast: ast.clone(),
+            key: key.clone(),
+            ast: Module { statements: Vec::new(), span: ast.span },
             src_text,
             base_dir: imported_base.clone(),
             abs_path: abs_path.clone(),
@@ -1124,9 +1145,10 @@ fn build_import_graph(
         graph.order.push(identity.clone());
 
         let child_file = abs_path.as_deref().unwrap_or("<stdlib>");
-        let child_deps = build_import_graph(&ast, &imported_base, child_file, graph)?;
+        let child_deps = build_import_graph(&mut ast, &imported_base, child_file, graph)?;
         if let Some(m) = graph.modules.get_mut(&identity) {
             m.deps = child_deps;
+            m.ast = ast;
         }
     }
     Ok(deps)
@@ -1283,7 +1305,7 @@ fn walk_stmt_exprs(stmt: &Stmt, f: &mut impl FnMut(&lin_parse::ast::Expr)) {
 /// no userland annotations required (function-reference cycles). Genuine value-init cycles are
 /// still rejected with a clean diagnostic.
 fn pre_resolve_imports_from_ast(
-    ast_module: &Module,
+    ast_module: &mut Module,
     base_dir: &Path,
     _entry_path: &Path,
     cache: &mut HashMap<String, TypedModule>,
@@ -1381,16 +1403,15 @@ fn register_resolved(
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
 ) {
-    for path in &m.paths {
-        if cache.contains_key(path) {
-            continue;
-        }
-        if let Some(ap) = &m.abs_path {
-            import_sources.entry(path.clone()).or_insert((ap.clone(), m.src_text.clone()));
-        }
-        order.push(path.clone());
-        cache.insert(path.clone(), typed.clone());
+    let path = &m.key;
+    if cache.contains_key(path) {
+        return;
     }
+    if let Some(ap) = &m.abs_path {
+        import_sources.entry(path.clone()).or_insert((ap.clone(), m.src_text.clone()));
+    }
+    order.push(path.clone());
+    cache.insert(path.clone(), typed);
 }
 
 /// Emit the SHADOW-MODE ownership report (Path-10/11 Leg 1) to stderr. Report-only: it never
@@ -1498,9 +1519,7 @@ fn check_scc(
     // type keeps the declaring module's identity.
     let mut peer_tags: HashMap<String, String> = HashMap::new();
     for m in &members {
-        for p in &m.paths {
-            peer_tags.insert(p.clone(), m.tag.clone());
-        }
+        peer_tags.insert(m.key.clone(), m.tag.clone());
     }
     let mut acyclic_tags: HashMap<String, String> = HashMap::new();
     for (path, imp_module) in cache.iter() {
@@ -1522,9 +1541,7 @@ fn check_scc(
             checker.allow_intrinsics =
                 m.is_stdlib || std::env::var_os("LIN_ALLOW_INTRINSICS").is_some();
             for (name, decl) in checker.collect_exported_type_decls(&m.ast) {
-                for p in &m.paths {
-                    provisional_types.insert((p.clone(), name.clone()), decl.clone());
-                }
+                provisional_types.insert((m.key.clone(), name.clone()), decl.clone());
             }
         }
         // Settle once a pass neither adds a binding nor refines an existing one (an alias that
@@ -1549,9 +1566,7 @@ fn check_scc(
         for (name, ty) in sig.exports {
             // Seed under every path string this member is reached by, so a peer importing it by
             // any spelling finds the provisional type.
-            for p in &m.paths {
-                provisional.insert((p.clone(), name.clone()), ty.clone());
-            }
+            provisional.insert((m.key.clone(), name), ty);
         }
     }
 
@@ -1563,8 +1578,8 @@ fn check_scc(
         let mut peer_value_imports: std::collections::HashSet<String> = std::collections::HashSet::new();
         for stmt in &m.ast.statements {
             if let Stmt::Import { bindings, path, .. } = stmt {
-                let dep_identity = module_identity(path, &m.base_dir);
-                if !scc.iter().any(|s| s == &dep_identity) {
+                // `path` is the canonical key; an SCC peer is a member carrying that key.
+                if !members.iter().any(|mm| &mm.key == path) {
                     continue;
                 }
                 for b in bindings {
