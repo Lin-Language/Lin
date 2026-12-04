@@ -377,6 +377,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     // those importers call; compiling it again here as an ordinary import would duplicate its
     // init and give it a second set of globals.
     let entry_imported_back = import_order.contains(&entry_key);
+    lin_ir::set_entry_module_key(if entry_imported_back { Some(entry_key.as_str()) } else { None });
     for path in &import_order {
         if entry_imported_back && *path == entry_key {
             continue;

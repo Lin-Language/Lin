@@ -847,7 +847,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                         }
                     }
                 }
-                if is_tracked_ty(ret_ty) && is_tracked_temp(func, *dst) {
+                // `{key}_{name}__valref` returns a BORROWED reference to an entry-module global (#298).
+                let borrowed_ret = matches!(callee, CallTarget::Named(n) if n.ends_with("__valref"));
+                if !borrowed_ret && is_tracked_ty(ret_ty) && is_tracked_temp(func, *dst) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                 }
             }

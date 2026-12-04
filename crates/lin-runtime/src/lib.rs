@@ -15,6 +15,7 @@ static GLOBAL: leak_count::CountingAlloc = leak_count::CountingAlloc;
 pub mod array;
 pub mod async_rt;
 pub mod decode;
+pub mod entry_once;
 pub mod env;
 pub mod fault;
 pub mod ffi;

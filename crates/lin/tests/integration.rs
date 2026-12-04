@@ -40903,29 +40903,103 @@ fn test_entry_imported_back_definition_side_effect_runs_once_when_read_early() {
 }
 
 #[test]
-fn test_entry_imported_back_val_read_from_dependency_async_thunks_is_thread_safe() {
-    // #298 review: a dependency's async thunks reading an entry `val` must not share its
-    // non-atomic refcount (the wrapper hands each reader a private copy).
+fn test_entry_imported_back_async_first_read_before_definition_inits_once() {
+    // #298 review: the entry's `words` is defined AFTER the call that makes four dependency async
+    // thunks read it at once. They race to trigger the definition: it must run exactly once
+    // (one "defining" line) and no thread may see the uninitialised global.
     let main_src = "import { print } from \"std/io\"\n\
         import { runAll } from \"./b\"\n\
-        export val words: String[] = [\"a\", \"bb\", \"ccc\"]\n\
-        export val label = \"tag\"\n\
-        print(runAll())\n";
+        print(runAll())\n\
+        val mk = (): String[] =>\n\
+        \x20 print(\"defining\")\n\
+        \x20 [\"a\", \"bb\", \"ccc\"]\n\
+        export val words: String[] = mk()\n";
     let b_src = "import { async, await } from \"std/async\"\n\
         import { map, range, for } from \"std/iter\"\n\
         import { length } from \"std/array\"\n\
-        import { words, label } from \"./main\"\n\
+        import { words } from \"./main\"\n\
         export val runAll = () =>\n\
         \x20 val ps = [0, 1, 2, 3].map(k => async(() =>\n\
         \x20   var t = 0\n\
-        \x20   range(0, 50000).for(i =>\n\
-        \x20     t = t + length(words[i % 3]) + length(label)\n\
+        \x20   range(0, 20000).for(i =>\n\
+        \x20     t = t + length(words[i % 3])\n\
         \x20   )\n\
         \x20   t\n\
         \x20 ))\n\
         \x20 ps.map(p => await(p))\n";
-    for _ in 0..5 {
-        let out = run_entry_cycle("thr", main_src, b_src);
-        assert_eq!(out.trim(), "[249999, 249999, 249999, 249999]", "{out}");
+    for n in 0..5 {
+        let out = run_entry_cycle(&format!("once{n}"), main_src, b_src);
+        assert_eq!(out.lines().collect::<Vec<_>>(), vec!["defining", "[39999, 39999, 39999, 39999]"], "{out}");
     }
+}
+
+#[test]
+fn test_entry_imported_back_destructure_is_lazily_initialised() {
+    // #298 review: a top-level destructuring in the entry is initialised lazily too: a lazy `val`
+    // read early by the dependency reads `s` and `a`, which must already be bound.
+    let main_src = "import { print } from \"std/io\"\n\
+        import { early } from \"./b\"\n\
+        print(early())\n\
+        val src = (): { \"s\": String, \"n\": Int32 } =>\n\
+        \x20 print(\"destructuring\")\n\
+        \x20 { \"s\": \"hello\", \"n\": 4 }\n\
+        val { \"s\": s, \"n\": n } = src()\n\
+        val [a, b] = [10, 20]\n\
+        export val msg = \"${s}-${n}-${a + b}\"\n\
+        print(msg)\n";
+    let b_src = "import { msg } from \"./main\"\n\
+        export val early = (): String => msg\n";
+    let out = run_entry_cycle("destr", main_src, b_src);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["destructuring", "hello-4-30", "hello-4-30"], "{out}");
+}
+
+#[test]
+fn test_entry_imported_back_record_read_from_async_thunks() {
+    // #298 review: a record `val` of the entry read by four dependency async thunks (borrowed, no
+    // per-read copy or refcount write on the shared global).
+    let main_src = "import { print } from \"std/io\"\n\
+        import { runAll } from \"./b\"\n\
+        export type P = { \"a\": Int32, \"s\": String }\n\
+        export val p: P = { \"a\": 3, \"s\": \"xyz\" }\n\
+        print(runAll())\n";
+    let b_src = "import { async, await } from \"std/async\"\n\
+        import { map, range, for } from \"std/iter\"\n\
+        import { length } from \"std/array\"\n\
+        import { p } from \"./main\"\n\
+        export val runAll = () =>\n\
+        \x20 val ps = [0, 1, 2, 3].map(k => async(() =>\n\
+        \x20   var t = 0\n\
+        \x20   range(0, 20000).for(i =>\n\
+        \x20     t = t + p[\"a\"] + length(p[\"s\"])\n\
+        \x20   )\n\
+        \x20   t\n\
+        \x20 ))\n\
+        \x20 ps.map(f => await(f))\n";
+    for n in 0..5 {
+        let out = run_entry_cycle(&format!("rec{n}"), main_src, b_src);
+        assert_eq!(out.trim(), "[120000, 120000, 120000, 120000]", "{out}");
+    }
+}
+
+#[test]
+fn test_entry_imported_back_array_read_in_loop_is_linear_not_copied() {
+    // #298 review: reading a big entry array element-by-element from the dependency in a 100k loop
+    // must not copy the array per read (that is ~1e9 element copies and takes far longer).
+    let main_src = "import { print } from \"std/io\"\n\
+        import { sumAt } from \"./b\"\n\
+        import { range, map } from \"std/iter\"\n\
+        export val big: Int32[] = range(0, 10000).map(i => i)\n\
+        print(sumAt())\n";
+    let b_src = "import { range, for } from \"std/iter\"\n\
+        import { big } from \"./main\"\n\
+        export val sumAt = (): Int64 =>\n\
+        \x20 var t: Int64 = 0\n\
+        \x20 range(0, 100000).for(i =>\n\
+        \x20   t = t + big[i % 10000]\n\
+        \x20 )\n\
+        \x20 t\n";
+    let start = std::time::Instant::now();
+    let out = run_entry_cycle("lin", main_src, b_src);
+    assert_eq!(out.trim(), "499950000", "{out}");
+    assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
 }

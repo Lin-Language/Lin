@@ -414,6 +414,17 @@ pub(crate) fn lower_container_base_borrowed(
         builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty, immutable: false });
         return Some(dst);
     }
+    // An entry-module `val` read by a dependency (#298): borrowed through its `__valref` wrapper.
+    if ctx.import_val_borrowed.contains(slot) {
+        if let Some((wrapper, vty)) = ctx.import_val_slots.get(slot).cloned() {
+            if is_union_ty(&vty) {
+                return None;
+            }
+            let dst = builder.alloc_temp(vty.clone());
+            builder.emit(Instruction::Call { dst, callee: CallTarget::Named(wrapper), args: vec![], ret_ty: vty });
+            return Some(dst);
+        }
+    }
     // Module-level immutable `val` (global): program-lifetime heap value written once at module
     // init and never reassigned. Borrowing it is always safe — the global holds a permanent
     // reference that outlives any element read. No retain needed; LLVM can hoist the global load
