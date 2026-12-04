@@ -56,6 +56,22 @@ pub fn lower_module_with_imports(
     imports: &HashMap<String, TypedModule>,
     replaced: &crate::monomorphize::ReplacedExports,
 ) -> (LinModule, Vec<lin_common::Diagnostic>) {
+    lower_entry_module_with_imports(module, imports, replaced, None)
+}
+
+/// Like `lower_module_with_imports`, for an ENTRY module that a dependency imports back (#298).
+/// `entry_key` is the entry's canonical module key (`mangle_module_key` is applied here). The
+/// entry is then the ONLY compiled copy of itself: its top-level functions are emitted under their
+/// import-style symbols `{module_key}_{name}` (the symbols the cycle members' `Named` calls already
+/// target), and each top-level non-function `val` also gets a `{module_key}_{name}__val` wrapper that
+/// reads the entry's own module global. Importers therefore share the entry's globals/`var`s and its
+/// init runs exactly once, in `main`. `None` is the ordinary program lowering.
+pub fn lower_entry_module_with_imports(
+    module: &TypedModule,
+    imports: &HashMap<String, TypedModule>,
+    replaced: &crate::monomorphize::ReplacedExports,
+    entry_key: Option<&str>,
+) -> (LinModule, Vec<lin_common::Diagnostic>) {
     // Monomorphization: materialize concrete copies of generic functions (single-module
     // `identity$Int32` AND cross-module `std_array_map$…`) and route calls to them BEFORE lowering,
     // so the backend emits native unboxed scalars. The clone is taken only when the module actually
@@ -66,11 +82,30 @@ pub fn lower_module_with_imports(
     // or a fresh clone (for the sinking pass below). We always need a mutable copy.
     let mut owned: TypedModule = if crate::monomorphize::module_uses_generic(module, imports) {
         let mut m = module.clone();
-        diagnostics = crate::monomorphize::monomorphize_with_imports(&mut m, imports, replaced);
+        // An entry that importers call back keeps every generic original: an importer that does not
+        // specialise a call issues a boxed `Named` call to `{module_key}_{name}`.
+        diagnostics = if entry_key.is_some() {
+            crate::monomorphize::monomorphize_entry_with_imports(&mut m, imports, replaced)
+        } else {
+            crate::monomorphize::monomorphize_with_imports(&mut m, imports, replaced)
+        };
         m
     } else {
         module.clone()
     };
+    // #298: give the entry's top-level functions their import-style symbols (a cross-module
+    // specialisation keeps its own name: it is local to this module).
+    let entry_module_key = entry_key.map(mangle_module_key);
+    if let Some(mk) = &entry_module_key {
+        let spec_slots: std::collections::HashSet<usize> = owned.spec_origins.keys().copied().collect();
+        for stmt in owned.statements.iter_mut() {
+            if let TypedStmt::Val { slot, value: TypedExpr::Function { name: Some(n), .. }, .. } = stmt {
+                if !spec_slots.contains(slot) {
+                    *n = format!("{}_{}", mk, n);
+                }
+            }
+        }
+    }
     // Val-sinking pass (R3-C): move pure `val` bindings that are only used in one branch of an
     // immediately-following `if` into that branch, so they are not computed on the other path.
     // Runs after monomorphization (slot numbering is stable) and before lowering, so the lowerer
@@ -238,6 +273,34 @@ pub fn lower_module_with_imports(
     // however the import path is spelled, resolves to it. Lowered AFTER `main` so any sibling
     // top-level fns the body references are already in `global_fn_slots`.
     lower_replacements(&module.replacements, &mut ctx);
+
+    // #298: the `{module_key}_{name}__val` wrappers the entry's importers call for its exported
+    // non-function vals. Each reads the entry's own module global (set by `main`'s init), so there
+    // is one value, computed once, shared with every importer.
+    if let Some(mk) = &entry_module_key {
+        for stmt in &module.statements {
+            if let TypedStmt::Val { slot, value, ty, name: Some(name), .. } = stmt {
+                if matches!(value, TypedExpr::Function { .. }) || !ctx.global_val_slots.contains_key(slot) {
+                    continue;
+                }
+                let fid = ctx.alloc_func_id();
+                let mut wb = FuncBuilder::new(
+                    fid, Some(format!("{}_{}__val", mk, name)), vec![], false, ty.clone(), ctx.intrinsics.clone(),
+                );
+                wb.push_scope();
+                let read = TypedExpr::LocalGet { slot: *slot, ty: ty.clone(), span: Span::dummy() };
+                let t = lower_expr(&read, &mut wb, &mut ctx);
+                wb.pop_scope_releasing_keep(&[t]);
+                if matches!(ty, Type::Null | Type::Never) {
+                    wb.terminate(Terminator::Return(None));
+                } else {
+                    wb.terminate(Terminator::Return(Some(t)));
+                }
+                wb.seal();
+                ctx.functions.push(wb.finish());
+            }
+        }
+    }
 
     // Synthesize default-argument adapters queued during the main pass. Each lowers into
     // ctx.pending_functions (drained below).

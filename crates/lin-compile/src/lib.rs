@@ -129,6 +129,9 @@ struct CheckedFrontEnd {
     imported_modules: HashMap<String, TypedModule>,
     import_order: Vec<String>,
     import_sources: HashMap<String, (String, String)>,
+    /// The entry module's own canonical key (`./main`): the key a dependency's `import ".../main"`
+    /// resolves to when it imports the entry back (#298).
+    entry_key: String,
     /// Non-error diagnostics (warnings) produced while checking the main module.
     warnings: Vec<lin_common::Diagnostic>,
 }
@@ -176,6 +179,10 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         &source_path.canonicalize().unwrap_or_else(|_| source_path.to_path_buf()).to_string_lossy(),
         &base_dir,
     );
+    let entry_key = {
+        let identity = module_identity_of_file(source_path);
+        module_key("<entry>", &identity, &base_dir)
+    };
     // 3b. Type check main module with pre-resolved import types.
     // `check_warnings` carries non-error diagnostics (e.g. the streams must-use WARNING); the
     // callers (`check()` / `compile()`) render them — `check_front_end` only collects.
@@ -196,6 +203,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         imported_modules,
         import_order,
         import_sources,
+        entry_key,
         warnings: check_warnings,
     })
 }
@@ -260,6 +268,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         imported_modules,
         import_order,
         import_sources,
+        entry_key,
         warnings,
     } = check_front_end(&opts.source_path)?;
 
@@ -363,7 +372,15 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     // resolution works correctly (dependencies must be registered before dependents). Each
     // imported module is lowered and compiled through the same LinIR pipeline as the main
     // module (compile_import_from_ir).
+    // #298: a dependency that imports the ENTRY module back (a supported cycle) resolves it to
+    // `entry_key`. The entry is compiled once, as the main module, under the import-style symbols
+    // those importers call; compiling it again here as an ordinary import would duplicate its
+    // init and give it a second set of globals.
+    let entry_imported_back = import_order.contains(&entry_key);
     for path in &import_order {
+        if entry_imported_back && *path == entry_key {
+            continue;
+        }
         let imp_module = imported_modules.get(path).unwrap();
         let src = if opts.coverage { import_sources.get(path) } else { None };
         let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
@@ -381,7 +398,12 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
                 }
             }
         }
-        let (mut ir_module, mono_diags) = lower_module_with_imports(&typed_module, &imported_modules, &replaced_by_path);
+        let (mut ir_module, mono_diags) = lin_ir::lower_entry_module_with_imports(
+            &typed_module,
+            &imported_modules,
+            &replaced_by_path,
+            if entry_imported_back { Some(entry_key.as_str()) } else { None },
+        );
         // Monomorphization diagnostics: errors (e.g. an uninferrable type parameter) abort the
         // build; warnings (e.g. specialization-budget overflow → boxed fallback) are rendered but
         // do not stop compilation, since the fallback still produces a correct program.
@@ -1020,6 +1042,10 @@ fn closest_stdlib_module(import_path: &str, max_dist: usize) -> Option<String> {
 /// A module's stable identity for cycle detection. Stdlib paths (`std/...`) are already
 /// canonical; user modules are keyed by their canonicalised absolute file path so that two
 /// different spellings of the same file (`../a` vs `a`) map to one identity.
+fn module_identity_of_file(file: &Path) -> String {
+    file.canonicalize().unwrap_or_else(|_| file.to_path_buf()).to_string_lossy().to_string()
+}
+
 fn module_identity(path: &str, base_dir: &Path) -> String {
     if stdlib_source(path).is_some() {
         return path.to_string();
