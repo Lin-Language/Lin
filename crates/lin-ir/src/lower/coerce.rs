@@ -726,6 +726,15 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         if matches!(arg_ty, Type::TypeVar(_)) && is_sealed_scalar_repr(param_ty) {
             builder.register_owned(dst, param_ty.clone());
         }
+        // A boxed/`AnyVal`/generic arg unboxed to a flat scalar array param: `lin_array_as_flat`
+        // returns a +1 (an extra reference on a matching array, or a fresh converted copy) the
+        // callee only borrows. Own it (#309).
+        if matches!(param_ty, Type::Array(e) if e.is_flat_scalar())
+            && crate::lower::conv::convert(arg_ty, param_ty)
+                .is_some_and(|p| p.result == crate::lower::conv::Ownership::Fresh)
+        {
+            builder.register_owned(dst, param_ty.clone());
+        }
         return dst;
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array
