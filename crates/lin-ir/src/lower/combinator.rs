@@ -874,14 +874,6 @@ pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type,
             // the orphaned shell. `Release` on a Json temp lowers to `lin_tagged_release`.
             if boxed != val {
                 builder.emit(Instruction::Release { val: boxed, ty: Type::TypeVar(u32::MAX) });
-                // A sealed record (`lin_box_record`) is boxed with a RETAIN: the box owns its own
-                // reference, unlike a string/array/map box which takes over `val`'s +1. Releasing
-                // the box therefore drops only the box's reference; `val`'s own +1 (the moved
-                // result, or the retain taken just above for a borrowed element) is still ours.
-                // It leaked one record per pushed element (#290, `P` via `map`).
-                if is_sealed_scalar_repr(val_ty) || is_nullable_sealed_record(val_ty) || is_nullable_sum(val_ty) {
-                    builder.emit(Instruction::Release { val, ty: val_ty.clone() });
-                }
             }
         }
     }
@@ -3454,6 +3446,19 @@ pub(crate) fn free_combinator_sealed_elem(elem: Temp, _iterable_ty: &Type, elem_
     }
 }
 
+/// A moved `map` result whose box RETAINS (`lin_box_record`: a sealed record, `R | Null`, the independent
+/// copy of an `S | Null`) leaves the result's own reference with the loop after the push (the push released
+/// only the box's). An identity-ish body (`x => x`) returns the element's owning read, which is such a +1;
+/// a body returning a BORROWED child (a packed field read) has none to give up.
+pub(crate) fn release_pushed_retaining_result(mapped: Temp, mapped_ty: &Type, fresh: bool, builder: &mut FuncBuilder) {
+    // A fresh nullable-sum result is already released by `release_pushed_sum_result`.
+    if (is_sealed_scalar_repr(mapped_ty) || is_nullable_sealed_record(mapped_ty) || (is_nullable_sum(mapped_ty) && !fresh))
+        && !builder.borrowed_packed.contains(&mapped)
+    {
+        builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
+    }
+}
+
 /// A `map` result value that is a FRESH (+1) `*SumNode` / `S | Null` (a call or literal in the
 /// callback) is never moved into the output array: `push_output` stores a MATERIALIZED copy, so
 /// the node is released here (it leaked one tree per `map(x => build(x))` element). `fresh` says
@@ -3760,6 +3765,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // `mapped` is the lambda's freshly-owned result (+1) — MOVE it into the result array.
             push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
+            release_pushed_retaining_result(mapped, &mapped_ty, expr_is_fresh_alloc(&lam_body), b);
             release_pushed_sum_result(mapped, &mapped_ty, elem, expr_is_fresh_alloc(&lam_body), b);
             free_combinator_elem_box_full(elem, &elem_ty, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; the body read a
