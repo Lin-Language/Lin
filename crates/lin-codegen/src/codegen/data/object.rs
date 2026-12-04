@@ -1356,6 +1356,32 @@ impl<'ctx> Codegen<'ctx> {
         acc
     }
 
+    /// Field-wise equality of two all-scalar packed records with the SAME field set and field types
+    /// but DIFFERENT layouts (field order): each field is read by name from its own layout, so no
+    /// map is materialised (`{ "a": 1, "b": 2 } == { "b": 2, "a": 1 }`).
+    pub(crate) fn sealed_eq_cross(
+        &mut self,
+        a: BasicValueEnum<'ctx>,
+        b: BasicValueEnum<'ctx>,
+        a_fields: &indexmap::IndexMap<String, Type>,
+        b_fields: &indexmap::IndexMap<String, Type>,
+    ) -> inkwell::values::IntValue<'ctx> {
+        let bool_ty = self.context.bool_type();
+        let mut acc = bool_ty.const_int(1, false);
+        for (k, fty) in a_fields.iter() {
+            let bty = b_fields.get(k).cloned().unwrap_or_else(|| fty.clone());
+            let av = self.sealed_field_get(a, k, a_fields, fty);
+            let bv = self.sealed_field_get(b, k, b_fields, &bty);
+            let eq = if fty.is_float() {
+                self.builder.float_compare(inkwell::FloatPredicate::OEQ, av.into_float_value(), bv.into_float_value(), "sealed_cfeq")
+            } else {
+                self.builder.int_compare(inkwell::IntPredicate::EQ, av.into_int_value(), bv.into_int_value(), "sealed_cieq")
+            };
+            acc = self.builder.and(acc, eq, "sealed_ceq_acc");
+        }
+        acc
+    }
+
     /// Release a sealed scalar record. Emits the inline RC dec + cold-path call on zero.
     pub(crate) fn emit_sealed_release(&mut self, val: BasicValueEnum<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
         if !val.is_pointer_value() { return; }

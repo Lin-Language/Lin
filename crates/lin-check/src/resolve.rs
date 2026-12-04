@@ -892,14 +892,16 @@ mod sealed_marker_tests {
     }
 
     #[test]
-    fn anonymous_object_literal_is_unsealed() {
-        // An inline `{ "x": Int32 }` annotation is an anonymous structural type → UNSEALED.
+    fn anonymous_object_literal_is_sealed() {
+        // An inline `{ "x": Int32 }` annotation is a packed record (ADR-119); only a function parameter
+        // position stays structural (`Type::open_param`).
         let mut obj_fields = Vec::new();
         obj_fields.push(("x".to_string(), TypeExpr::Named("Int32".to_string(), Span::dummy())));
         let te = TypeExpr::Object(obj_fields, Span::dummy());
         let env = TypeEnv::new();
         let resolved = resolve_type(&te, &env).expect("anon object resolves");
-        assert_eq!(sealed_of(&resolved), Some(false), "anonymous literal must be UNSEALED");
+        assert_eq!(sealed_of(&resolved), Some(true), "anonymous record type must be SEALED");
+        assert_eq!(sealed_of(&resolved.clone().open_param()), Some(false), "a parameter position stays structural");
     }
 
     #[test]
@@ -922,9 +924,8 @@ mod sealed_marker_tests {
     }
 
     #[test]
-    fn intersection_merges_record_fields_unsealed() {
-        // `{ "a": Int32 } & { "b": Int32 }` resolves to a Type::Object with BOTH fields, UNSEALED
-        // (sealing happens only on the named-annotation path via expand_named_body).
+    fn intersection_merges_record_fields_sealed() {
+        // `{ "a": Int32 } & { "b": Int32 }` resolves to a Type::Object with BOTH fields, SEALED (ADR-119).
         let te = TypeExpr::Intersection(
             vec![obj_te(&[("a", "Int32")]), obj_te(&[("b", "Int32")])],
             Span::dummy(),
@@ -934,7 +935,7 @@ mod sealed_marker_tests {
         match &resolved {
             Type::Object { fields, sealed, .. } => {
                 assert!(fields.contains_key("a") && fields.contains_key("b"));
-                assert_eq!(*sealed, false, "inline intersection must be UNSEALED");
+                assert_eq!(*sealed, true, "inline intersection is a packed record");
             }
             other => panic!("expected Object, got {:?}", other),
         }

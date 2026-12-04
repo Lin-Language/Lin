@@ -780,6 +780,17 @@ are pointer-backed (each element a shared sealed pointer), so `push` shares rath
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
 
+**Anonymous and un-annotated records are packed too (ADR-119).** The inferred type of a
+record literal (`val r = { "id": 1, "name": "x" }`) and an anonymous record annotation
+(`{ "x": Int32 }`, `{ "f": P }`, `{ "x": Int32 }[]`) are packed structs of their field list, with
+the same reference semantics as a named record (so a record stored into an anonymous
+record field is the same record when read back). Three forms keep the old behaviour: an
+anonymous **function parameter** type is *structural* (a wider record is shared with the
+callee, not copied), a literal written where `AnyVal` is expected is wire-shaped data (a
+string-keyed map), and a literal with a spread. Like a named record, a packed record
+has a fixed set of fields: `o["new"] = v` for a field the type does not have does nothing
+(use a `{ String: T }` map for a growing dictionary).
+
 When a record value flows into a slot whose static type is the dynamic top type
 `AnyVal` or a union, it is not materialized into a string-keyed object — it is
 carried as a runtime-tagged sealed pointer (`TAG_RECORD`; `T | Null` over a record

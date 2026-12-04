@@ -456,6 +456,15 @@ impl<'ctx> Codegen<'ctx> {
                     let eq = self.sealed_eq(lv, rv, &fields);
                     return if matches!(op, BinOp::NotEq) { self.builder.not(eq, "sealed_ne").into() } else { eq.into() };
                 }
+                // Same field set and types in a DIFFERENT layout (field order), all scalar: compare by name.
+                if l_sealed && r_sealed && lty == rty && all_scalar(lty) && all_scalar(rty)
+                    && lv.is_pointer_value() && rv.is_pointer_value()
+                {
+                    let lf = Self::sealed_scalar_fields(lty).unwrap().clone();
+                    let rf = Self::sealed_scalar_fields(rty).unwrap().clone();
+                    let eq = self.sealed_eq_cross(lv, rv, &lf, &rf);
+                    return if matches!(op, BinOp::NotEq) { self.builder.not(eq, "sealed_cne").into() } else { eq.into() };
+                }
                 // Mixed (sealed vs Json/unsealed, or two different sealed shapes): box BOTH sides
                 // to a TaggedVal* and use the order-independent tagged equality. A MATERIALIZED
                 // (sealed) side wraps a FRESH +1 LinMap owned by the box — reclaim it fully
