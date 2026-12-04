@@ -116,6 +116,11 @@ pub fn verify_if_enabled(module: &LinModule, where_: &str) {
         Ok(v) if v != "0" => v,
         _ => return,
     };
+    // `exact` / `exact-report`: the exact ownership verifier (`rc_exact`), in addition to this one.
+    if mode == "exact" || mode == "exact-report" {
+        crate::rc_exact::report(module, where_, mode == "exact");
+    }
+    let mode = if mode.starts_with("exact") { "1".to_string() } else { mode };
     let violations = verify_module(module);
     if violations.is_empty() {
         // Quiet on success: a clean module prints nothing, so a CI log only ever shows real

@@ -1,0 +1,1246 @@
+//! The exact ownership verifier (simplification stage 6, layer 2; ADR-116).
+//!
+//! `rc_verify` (the older verifier) is deliberately under-approximate: any pass of an owned value to a
+//! call, container or closure "escapes" it and stops it being checked, and only owning producers are
+//! tracked. This pass is its exact counterpart. It models, per temp, how many references the
+//! function itself holds, as an integer, along every control-flow path:
+//!
+//! * a producer states what it gives the function: an owned result is `Held(1)`, a borrowed read
+//!   (a field/element/capture/global/cell read, a parameter, a borrowing conversion result) is
+//!   `View(0)`; the conversion table (`lower::conv`) supplies `Fresh`/`Borrowed`/`Value` for
+//!   `Coerce`/`Unbox`, and the intrinsic table (`ownership_verify::intrinsic_conventions`) the
+//!   result convention of every runtime call;
+//! * `Retain` adds one, `Release` removes one; a **consuming use** (a `Return`, a container or
+//!   closure store, a function-typed call argument, an `Own` intrinsic parameter, a cell/global set,
+//!   a move-style `Box`) removes one;
+//! * the function must end every normal path with nothing held (otherwise a **leak**), must never
+//!   release or consume a reference it does not hold (**release/consume of a borrowed value**: the
+//!   under-retain / double-free class), and must never touch a value it has fully released
+//!   (**use after release**). Because a callee returns an owned reference and a caller treats a call
+//!   result as owned, checking `Return` against the held count checks the convention across
+//!   function boundaries as well.
+//!
+//! What it does not know it does not track (a temp is simply absent from the state), so a gap in the
+//! model lowers coverage, never produces a false report; [`Coverage`] says how much is tracked.
+//!
+//! Rename edges (`Copy`/`Bind`/identity `Coerce`) put both temps in one alias class (they are the same
+//! pointer and share one count). A `Phi` moves the incoming reference into the phi's result when the
+//! incoming temp is dead afterwards, and otherwise gives the result a borrowed view.
+//!
+//! Gate: `LIN_VERIFY_RC=exact` reports and fails the build; `exact-report` only reports.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use lin_check::types::Type;
+
+use crate::ir::*;
+use crate::liveness::{instr_use_def, Liveness};
+use crate::lower as conv;
+use crate::ownership_verify::{index_result_convention, intrinsic_conventions};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExactKind {
+    /// A value this function holds a reference to reaches a normal exit never having been released or
+    /// handed on.
+    Leak,
+    /// A `Release` of a value the function holds no reference to (a borrowed read never retained, or
+    /// already fully released): an over-release.
+    ReleaseUnowned,
+    /// A consuming use (store, return, `Own` argument, ...) of a value the function holds no
+    /// reference to: it hands on a reference it does not have (an under-retain).
+    ConsumeUnowned,
+    /// A value is read, retained, released or consumed after being fully released on this path.
+    UseAfterRelease,
+    /// The held count differs between the paths that reach a merge and the value is used afterwards.
+    PathDependent,
+}
+
+impl ExactKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExactKind::Leak => "exact-leak",
+            ExactKind::ReleaseUnowned => "exact-release-unowned",
+            ExactKind::ConsumeUnowned => "exact-consume-unowned",
+            ExactKind::UseAfterRelease => "exact-use-after-release",
+            ExactKind::PathDependent => "exact-path-dependent",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExactViolation {
+    pub func: String,
+    pub block: u32,
+    pub temp: Temp,
+    pub kind: ExactKind,
+    pub detail: String,
+}
+
+/// How much of the module's reference-carrying temps the model tracks.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Coverage {
+    /// Distinct alias classes of concrete-refcounted temps.
+    pub heap_classes: usize,
+    /// Of those, classes that received a defined initial count.
+    pub tracked_classes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Acct {
+    /// The function owns the value and holds `n >= 1` references to it.
+    Held(i32),
+    /// The function does not own the value (a borrowed read, a parameter, a value it handed on) but
+    /// holds `n >= 0` references it took itself with `Retain`.
+    View(i32),
+    /// A borrowed alias of the payload of the box `.0` (an unbox that took no reference), plus `.1`
+    /// references the function retained itself. If the box's shell is freed without releasing its
+    /// payload, the payload's reference moves to the alias (`Held(.1 + 1)`); if the box is released
+    /// in full or handed on, the alias becomes an ordinary view.
+    Alias(Temp, i32),
+    /// A boxed union whose payload was moved out (copied into an array slot) while the 16-byte shell
+    /// is still the function's to free (`FreeBoxShell`).
+    Shell,
+    /// Fully released on this path.
+    Dead,
+    /// Paths disagree.
+    Conflict,
+}
+
+type State = HashMap<Temp, Acct>;
+
+fn join_acct(a: Acct, b: Acct) -> Acct {
+    use Acct::*;
+    match (a, b) {
+        _ if a == b => a,
+        (Dead, View(0)) | (View(0), Dead) => View(0),
+        // Both hold `n` references; they differ only in whether the value was originally the function's own.
+        (Held(x), View(y)) | (View(x), Held(y)) if x == y && x >= 1 => View(x),
+        _ => Conflict,
+    }
+}
+
+fn join_into(acc: &mut State, other: &State) {
+    for (t, b) in other {
+        match acc.get(t).copied() {
+            None => {
+                acc.insert(*t, *b);
+            }
+            Some(a) => {
+                acc.insert(*t, join_acct(a, *b));
+            }
+        }
+    }
+}
+
+fn fname(func: &LinFunction) -> String {
+    func.name.clone().unwrap_or_else(|| format!("fn#{}", func.id.0))
+}
+
+pub fn verify_module(module: &LinModule) -> Vec<ExactViolation> {
+    verify_module_with_coverage(module).0
+}
+
+pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, Coverage) {
+    let mut out = Vec::new();
+    let mut cov = Coverage::default();
+    for func in &module.functions {
+        verify_fn(func, &mut out, &mut cov);
+    }
+    (out, cov)
+}
+
+/// A temp the model gives a count: a concrete refcounted value or a boxed union / `AnyVal` box.
+fn is_tracked_ty(ty: &Type) -> bool {
+    is_concrete_rc_ty(ty) || (lin_check::classify::classify(ty).is_boxed_union() && !crate::repr::sum_type_eligible(ty) && !crate::repr::is_named_nullable_union(ty))
+}
+
+/// A temp the model gives a count: its type is tracked and, for a union-shaped type, the temp really is
+/// a boxed `TaggedVal*` (a union of literals or a flat `Scalar | Null` is a plain scalar in the IR, and
+/// a sum is a `*SumNode`, neither of which is a count the lowerer manages as a box).
+fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
+    let ty = ty_of(func, t);
+    if is_concrete_rc_ty(&ty) {
+        return true;
+    }
+    is_tracked_ty(&ty)
+        && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)
+        && union_has_heap_payload(&ty)
+}
+
+/// A union of only scalars, literals and `Null` boxes a payload that is cached/immortal: nothing for
+/// the lowerer to release, so such a temp is not tracked.
+fn union_has_heap_payload(ty: &Type) -> bool {
+    match ty {
+        Type::Union(vs) => vs.iter().any(|v| {
+            !(v.is_numeric() || matches!(v, Type::Bool | Type::Null | Type::IntLit(_)))
+        }),
+        _ => true,
+    }
+}
+
+fn is_heap(func: &LinFunction, t: Temp) -> bool {
+    func.temp_types.get(&t).map(|ty| is_concrete_rc_ty(ty)).unwrap_or(false)
+}
+
+// ---- alias classes ----------------------------------------------------------------------------
+
+struct Classes {
+    parent: HashMap<Temp, Temp>,
+}
+
+impl Classes {
+    fn find(&mut self, t: Temp) -> Temp {
+        let p = *self.parent.get(&t).unwrap_or(&t);
+        if p == t {
+            return t;
+        }
+        let r = self.find(p);
+        self.parent.insert(t, r);
+        r
+    }
+    fn union(&mut self, a: Temp, b: Temp) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent.insert(rb, ra);
+        }
+    }
+}
+
+fn build_classes(func: &LinFunction) -> Classes {
+    let mut c = Classes { parent: HashMap::new() };
+    for b in &func.blocks {
+        for i in &b.instructions {
+            match i {
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => c.union(*dst, *src),
+                Instruction::Coerce { dst, src, from_ty, to_ty }
+                    if conv::plan(from_ty, to_ty).is_none() && is_tracked_ty(from_ty) && is_tracked_ty(to_ty) =>
+                {
+                    c.union(*dst, *src)
+                }
+                _ => {}
+            }
+        }
+    }
+    c
+}
+
+// ---- the per-function analysis ----------------------------------------------------------------
+
+struct Cx<'a> {
+    func: &'a LinFunction,
+    cls: std::cell::RefCell<Classes>,
+    live: Liveness,
+    phis_of: HashMap<BlockId, usize>,
+    /// Boxes made by a `Box` conversion of an existing value: they alias that value's payload, so
+    /// freeing the shell moves nothing to an unbox of it.
+    shell_boxes: HashSet<Temp>,
+    /// Boxed unions the function `Retain`s directly: a retain on a box retains its payload, which an
+    /// unbox alias of that box may then consume, so such an alias is not followed.
+    retained_boxes: HashSet<Temp>,
+}
+
+impl<'a> Cx<'a> {
+    fn rep(&self, t: Temp) -> Temp {
+        self.cls.borrow_mut().find(t)
+    }
+}
+
+struct Sink<'a> {
+    out: &'a mut Vec<ExactViolation>,
+    collect: bool,
+}
+
+/// A short description of the instruction that defines `t` (for the report).
+fn def_desc(func: &LinFunction, t: Temp) -> String {
+    for b in &func.blocks {
+        for i in &b.instructions {
+            if instr_use_def(i).1.contains(&t) {
+                let d = format!("{i:?}");
+                let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
+                let extra = match i {
+                    Instruction::Call { callee: CallTarget::Named(n), .. } => format!(" {n}"),
+                    Instruction::Call { callee: CallTarget::Direct(f), .. } => format!(" #{}", f.0),
+                    Instruction::CallIntrinsic { intrinsic, .. } => format!(" {}", format!("{intrinsic:?}").chars().take_while(|c| c.is_alphanumeric()).collect::<String>()),
+                    Instruction::Coerce { from_ty, to_ty, .. } => format!(" {:?}", conv::plan(from_ty, to_ty)),
+                    _ => String::new(),
+                };
+                return format!("{head}{extra}");
+            }
+        }
+    }
+    if func.params.iter().any(|(p, _)| *p == t) {
+        return "param".into();
+    }
+    "?".into()
+}
+
+impl Sink<'_> {
+    fn push(&mut self, func: &LinFunction, block: BlockId, temp: Temp, kind: ExactKind, detail: String) {
+        if self.collect {
+            let detail = format!("{detail} [def: {}]", def_desc(func, temp));
+            self.out.push(ExactViolation { func: fname(func), block: block.0, temp, kind, detail });
+        }
+    }
+}
+
+fn successors(term: &Terminator) -> Vec<BlockId> {
+    match term {
+        Terminator::Jump(b) => vec![*b],
+        Terminator::CondJump { then_block, else_block, .. } => vec![*then_block, *else_block],
+        Terminator::Switch { cases, default, .. } => {
+            let mut v: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
+            v.push(*default);
+            v
+        }
+        Terminator::Return(_) | Terminator::TailCall { .. } | Terminator::Unreachable => vec![],
+    }
+}
+
+fn verify_fn(func: &LinFunction, out: &mut Vec<ExactViolation>, cov: &mut Coverage) {
+    if func.blocks.is_empty() {
+        return;
+    }
+    let cx = Cx {
+        func,
+        cls: std::cell::RefCell::new(build_classes(func)),
+        // Liveness with the phis removed: a phi operand is a use on its own edge, not in the merge
+        // block, so counting it there makes every loop-carried incoming look live around the loop.
+        live: {
+            let mut f2 = func.clone();
+            for b in &mut f2.blocks {
+                b.instructions.retain(|i| !matches!(i, Instruction::Phi { .. }));
+                b.instr_spans.clear();
+            }
+            Liveness::compute(&f2)
+        },
+        phis_of: func
+            .blocks
+            .iter()
+            .map(|b| (b.id, b.instructions.iter().take_while(|i| matches!(i, Instruction::Phi { .. })).count()))
+            .collect(),
+        retained_boxes: func
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter_map(|i| match i {
+                Instruction::Retain { val, ty } if lin_check::classify::classify(ty).is_boxed_union() => Some(*val),
+                _ => None,
+            })
+            .collect(),
+        shell_boxes: func
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter_map(|i| match i {
+                Instruction::Coerce { dst, from_ty, to_ty, .. }
+                    if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) =>
+                {
+                    Some(*dst)
+                }
+                _ => None,
+            })
+            .collect(),
+    };
+
+    let entry = func.blocks[0].id;
+    let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    let mut reachable: HashSet<BlockId> = HashSet::new();
+    let mut q = VecDeque::new();
+    reachable.insert(entry);
+    q.push_back(entry);
+    while let Some(bid) = q.pop_front() {
+        if let Some(b) = func.block(bid) {
+            for s in successors(&b.terminator) {
+                preds.entry(s).or_default().push(bid);
+                if reachable.insert(s) {
+                    q.push_back(s);
+                }
+            }
+        }
+    }
+    let order: Vec<BlockId> = func.blocks.iter().map(|b| b.id).filter(|id| reachable.contains(id)).collect();
+
+    // Function-entry state: parameters. A function-typed parameter is owned by the callee (the
+    // caller retains a borrowed closure, or moves a fresh one, and the callee releases it at exit);
+    // every other parameter is a borrow.
+    let mut init = State::new();
+    for (t, ty) in &func.params {
+        if is_tracked_ty(ty) && (is_concrete_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
+            let own = matches!(ty, Type::Function { .. });
+            init.insert(cx.rep(*t), if own { Acct::Held(1) } else { Acct::View(0) });
+        }
+    }
+
+    let mut entry_state: HashMap<BlockId, State> = HashMap::new();
+    entry_state.insert(entry, init);
+    let mut work: VecDeque<BlockId> = VecDeque::new();
+    work.push_back(entry);
+    let mut guard = 0usize;
+    let cap = order.len().saturating_mul(64).max(256);
+    while let Some(bid) = work.pop_front() {
+        guard += 1;
+        if guard > cap {
+            break;
+        }
+        let st = entry_state.get(&bid).cloned().unwrap_or_default();
+        let mut sink = Sink { out: &mut Vec::new(), collect: false };
+        let exit = run_block(&cx, func.block(bid).unwrap(), st, &mut sink);
+        for s in successors(&func.block(bid).unwrap().terminator) {
+            let edge = apply_phis(&cx, s, bid, &exit);
+            let mut new = entry_state.get(&s).cloned();
+            let changed = match &mut new {
+                None => {
+                    entry_state.insert(s, edge);
+                    true
+                }
+                Some(cur) => {
+                    let before = cur.clone();
+                    join_into(cur, &edge);
+                    if *cur != before {
+                        entry_state.insert(s, cur.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if changed && !work.contains(&s) {
+                work.push_back(s);
+            }
+        }
+    }
+
+    let trace_fn = std::env::var("LIN_RC_EXACT_TRACE").ok();
+    let mut classes_seen: HashSet<Temp> = HashSet::new();
+    let mut tracked: HashSet<Temp> = HashSet::new();
+    for &bid in &order {
+        let st = entry_state.get(&bid).cloned().unwrap_or_default();
+        if trace_fn.as_deref().is_some_and(|w| fname(func) == w) {
+            let mut v: Vec<_> = st.iter().map(|(t, a)| format!("t{}={a:?}", t.0)).collect();
+            v.sort();
+            eprintln!("[rc-exact-trace] {} block {} entry: {}", fname(func), bid.0, v.join(" "));
+        }
+        let mut sink = Sink { out, collect: true };
+        let _ = run_block(&cx, func.block(bid).unwrap(), st, &mut sink);
+    }
+    for (t, ty) in &func.temp_types {
+        if is_concrete_rc_ty(ty) {
+            classes_seen.insert(cx.rep(*t));
+        }
+    }
+    for st in entry_state.values() {
+        for t in st.keys() {
+            tracked.insert(*t);
+        }
+    }
+    cov.heap_classes += classes_seen.len();
+    cov.tracked_classes += classes_seen.intersection(&tracked).count();
+}
+
+/// The state entering `succ` along the edge from `pred`: the `Phi`s at the top of `succ` take their
+/// incoming value for this edge.
+fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
+    let nphi = cx.phis_of.get(&succ).copied().unwrap_or(0);
+    if nphi == 0 {
+        return exit.clone();
+    }
+    let mut st = exit.clone();
+    let block = cx.func.block(succ).unwrap();
+    let live_after = cx.live.instr_live_before.get(&(succ, 0)).cloned().unwrap_or_default();
+    // Read every incoming before writing any phi result (parallel-copy semantics).
+    let mut results: Vec<(Temp, Option<Acct>, Option<Temp>)> = Vec::new();
+    for i in &block.instructions[..nphi] {
+        if let Instruction::Phi { dst, incomings, .. } = i {
+            let inc = incomings.iter().find(|(_, b)| *b == pred).map(|(t, _)| *t);
+            match inc {
+                Some(t) => {
+                    let r = cx.rep(t);
+                    let a = exit.get(&r).copied();
+                    // The incoming value stays live after the merge (its own scope still releases it):
+                    // the result is a borrowed view, unless the incoming holds a spare reference (an
+                    // owning read retained for the merged value), which is handed to the result.
+                    let moved = !live_after.contains(&t) && a.is_some();
+                    let given = if moved {
+                        // A merged value no longer aliases a particular box: its retained references stand alone.
+                        match a {
+                            Some(Acct::Alias(_, n)) => Some(Acct::View(n)),
+                            other => other,
+                        }
+                    } else {
+                        match a {
+                            Some(Acct::View(n)) if n >= 1 => {
+                                st.insert(r, Acct::View(n - 1));
+                                Some(Acct::Held(1))
+                            }
+                            Some(Acct::Held(n)) if n >= 2 => {
+                                st.insert(r, Acct::Held(n - 1));
+                                Some(Acct::Held(1))
+                            }
+                            Some(_) => Some(Acct::View(0)),
+                            None => None,
+                        }
+                    };
+                    // A merged boxed union is not followed through the merge: codegen forwards or clones
+                    // the box per path (the lowerer then clones before returning), so the count of the
+                    // merge box is not an IR fact. The incoming that was moved in is simply dropped.
+                    let merge_box = !is_concrete_rc_ty(&ty_of(cx.func, *dst));
+                    results.push((*dst, if merge_box { None } else { given }, if moved { Some(r) } else { None }));
+                }
+                None => results.push((*dst, None, None)),
+            }
+        }
+    }
+    for (dst, a, moved_from) in results {
+        let d = cx.rep(dst);
+        if let Some(r) = moved_from {
+            if r != d {
+                if a.is_none() {
+                    st.remove(&r);
+                } else {
+                    st.insert(r, Acct::View(0));
+                }
+            }
+        }
+        match a {
+            Some(a) => {
+                st.insert(d, a);
+            }
+            None => {
+                st.remove(&d);
+            }
+        }
+    }
+    st
+}
+
+// ---- transfer ---------------------------------------------------------------------------------
+
+fn define(cx: &Cx, st: &mut State, dst: Temp, acct: Acct, block: &BasicBlock, sink: &mut Sink) {
+    let d = cx.rep(dst);
+    if let Some(Acct::Held(n) | Acct::View(n) | Acct::Alias(_, n)) = st.get(&d).copied() {
+        if n > 0 {
+            sink.push(
+                cx.func,
+                block.id,
+                dst,
+                ExactKind::Leak,
+                format!("t{} is redefined while still holding {n} reference(s): the previous value is never released (a per-iteration leak)", dst.0),
+            );
+        }
+    }
+    st.insert(d, acct);
+}
+
+fn read(cx: &Cx, st: &State, t: Temp, block: &BasicBlock, sink: &mut Sink, what: &str) {
+    if matches!(st.get(&cx.rep(t)), Some(Acct::Dead)) {
+        sink.push(cx.func, block.id, t, ExactKind::UseAfterRelease, format!("t{} is read by {what} after it was fully released on this path", t.0));
+    }
+}
+
+/// Take one reference from `t` (a release, or a consuming use).
+fn take(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &mut Sink, what: &str, release: bool) {
+    let r = cx.rep(t);
+    match st.get(&r).copied() {
+        Some(Acct::Held(n)) => {
+            let nn = n - 1;
+            st.insert(r, if nn > 0 { Acct::Held(nn) } else if release { Acct::Dead } else { Acct::View(0) });
+            if nn == 0 {
+                box_gone(st, r);
+            }
+        }
+        Some(Acct::View(n)) if n >= 1 => {
+            st.insert(r, Acct::View(n - 1));
+        }
+        Some(Acct::Alias(b, n)) if n >= 1 => {
+            st.insert(r, Acct::Alias(b, n - 1));
+        }
+        Some(Acct::View(_)) | Some(Acct::Alias(_, _)) | Some(Acct::Shell) => {
+            let kind = if release { ExactKind::ReleaseUnowned } else { ExactKind::ConsumeUnowned };
+            sink.push(
+                cx.func,
+                block.id,
+                t,
+                kind,
+                format!("t{} is {} by {what} but the function holds no reference to it (a borrowed value that was never retained)", t.0, if release { "released" } else { "consumed" }),
+            );
+        }
+        Some(Acct::Dead) => {
+            let kind = if release { ExactKind::ReleaseUnowned } else { ExactKind::UseAfterRelease };
+            sink.push(cx.func, block.id, t, kind, format!("t{} is {} by {what} after it was already fully released", t.0, if release { "released again" } else { "consumed" }));
+        }
+        Some(Acct::Conflict) => {
+            sink.push(cx.func, block.id, t, ExactKind::PathDependent, format!("t{} is {} by {what} but its held count differs between the paths reaching here", t.0, if release { "released" } else { "consumed" }));
+            st.insert(r, Acct::View(0));
+        }
+        None => {}
+    }
+}
+
+/// The box `b` no longer owns its payload reference (released in full or handed on): aliases of its
+/// payload become ordinary views.
+fn box_gone(st: &mut State, b: Temp) {
+    for a in st.values_mut() {
+        if let Acct::Alias(x, n) = *a {
+            if x == b {
+                *a = Acct::View(n);
+            }
+        }
+    }
+}
+
+/// The box `b`'s 16-byte shell is freed without releasing its payload: the payload reference moves
+/// to the aliases of that payload.
+fn shell_free(cx: &Cx, st: &mut State, b: Temp, block: &BasicBlock, sink: &mut Sink) {
+    let r = cx.rep(b);
+    match st.get(&r).copied() {
+        Some(Acct::Held(_)) => {
+            st.insert(r, Acct::Dead);
+            for a in st.values_mut() {
+                if let Acct::Alias(x, n) = *a {
+                    if x == r {
+                        *a = Acct::Held(n + 1);
+                    }
+                }
+            }
+        }
+        Some(Acct::Shell) => {
+            st.insert(r, Acct::Dead);
+        }
+        Some(Acct::View(_)) | Some(Acct::Alias(_, _)) => {
+            sink.push(cx.func, block.id, b, ExactKind::ReleaseUnowned, format!("the shell of t{} is freed but the function does not own that box", b.0));
+        }
+        _ => {}
+    }
+}
+
+/// Hand a reference on without judging the balance (guarded frees, tail-call transfers).
+fn lenient_drop(st: &mut State, r: Temp) {
+    match st.get(&r).copied() {
+        Some(Acct::Held(n)) => {
+            st.insert(r, if n > 1 { Acct::Held(n - 1) } else { Acct::View(0) });
+            if n <= 1 {
+                box_gone(st, r);
+            }
+        }
+        Some(Acct::Alias(b, n)) => {
+            st.insert(r, Acct::Alias(b, (n - 1).max(0)));
+        }
+        Some(Acct::View(n)) => {
+            st.insert(r, Acct::View((n - 1).max(0)));
+        }
+        _ => {}
+    }
+}
+
+fn consume_if_heap(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &mut Sink, what: &str) {
+    if is_heap(cx.func, t) {
+        take(cx, st, t, block, sink, what, false);
+    }
+}
+
+/// Whether an `Index` result is a fresh +1 (rather than an interior borrow). A boxed-union result
+/// follows the intrinsic table's `index_result_convention`; a CONCRETE refcounted result is borrowed
+/// (the lowerer retains and registers it itself) except where codegen projects/materialises it into a
+/// new value: a packed record or record array, a sum node, a nullable record, or a union-receiver
+/// string-key read (`lower::expr`, the `Index` arm: `union_str_key_owned`, `result_is_fresh_owned`).
+fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
+    use crate::lower::{is_nullable_sealed_record, is_nullable_sum, is_sealed_scalar_array, is_sealed_scalar_repr};
+    if lin_check::classify::classify(result_ty).is_boxed_union() {
+        return index_result_convention(obj_ty, key_ty) == Convention::Own;
+    }
+    (is_sealed_scalar_repr(result_ty) && index_result_convention(obj_ty, key_ty) == Convention::Own)
+        || is_sealed_scalar_array(result_ty)
+        || is_nullable_sealed_record(result_ty)
+        || is_nullable_sum(result_ty)
+        || crate::repr::sum_type_eligible(result_ty)
+        || (lin_check::classify::classify(obj_ty).is_boxed_union()
+            && matches!(key_ty, Type::Str | Type::StrLit(_)))
+}
+
+/// Like [`consume_if_heap`] but also for boxed-union values: an array slot takes the box's payload by a
+/// raw copy and leaves the 16-byte shell with the caller (`Acct::Shell` once nothing else is held).
+fn consume_if_tracked(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &mut Sink, what: &str) {
+    let ty = ty_of(cx.func, t);
+    if !is_tracked_ty(&ty) {
+        return;
+    }
+    let r = cx.rep(t);
+    let last = matches!(st.get(&r), Some(Acct::Held(1)));
+    take(cx, st, t, block, sink, what, false);
+    if last && !is_concrete_rc_ty(&ty) {
+        st.insert(r, Acct::Shell);
+    }
+}
+
+fn ty_of(func: &LinFunction, t: Temp) -> Type {
+    func.temp_types.get(&t).cloned().unwrap_or(Type::Null)
+}
+
+/// What a conversion result gives the function.
+fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option<Acct> {
+    // `*SumNode` values (a sum, a nullable sum) have their own ownership convention that this model does
+    // not follow yet: a conversion out of or into one is not tracked.
+    if !is_tracked_ty(to) || crate::repr::sum_type_eligible(from) || crate::lower::is_nullable_sum(from) || crate::lower::is_nullable_sum(to) {
+        return None;
+    }
+    match conv::convert(from, to) {
+        None => None, // identity: handled as an alias class
+        Some(p) => match p.result {
+            // The box of a flat `Scalar | Null` carries no heap payload (a cached/immortal scalar box,
+            // or null): nothing for the lowerer to release, so it is not tracked.
+            conv::Ownership::Fresh if p.kind == conv::ConvKind::FlatUnionBox => None,
+            // A packed-record array to/from its boxed-element form copies or forwards depending on
+            // the element layout (a heap-field record array is already boxed), so the table's `Fresh`
+            // is not an IR fact; the copy is not followed.
+            conv::Ownership::Fresh if p.kind == conv::ConvKind::SealedArrayBox => None,
+            conv::Ownership::Fresh => Some(Acct::Held(1)),
+            // An unbox that aliases the payload of a box this function owns: if the box's shell is
+            // later freed alone, the payload reference moves here (see `Acct::Alias`).
+            conv::Ownership::Borrowed => match st.get(&cx.rep(src)) {
+                Some(_) if cx.retained_boxes.contains(&src) => None,
+                Some(Acct::Held(_)) if !cx.shell_boxes.contains(&src) => Some(Acct::Alias(cx.rep(src), 0)),
+                Some(Acct::Held(_)) => Some(Acct::View(0)),
+                Some(_) => Some(Acct::View(0)),
+                None => None,
+            },
+            conv::Ownership::Value => None,
+        },
+    }
+}
+
+fn move_style_box(ty: &Type) -> bool {
+    matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. })
+}
+
+fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> State {
+    let func = cx.func;
+    let mut st = entry;
+    let nphi = cx.phis_of.get(&block.id).copied().unwrap_or(0);
+    for instr in &block.instructions[nphi..] {
+        // Reads of fully released values.
+        match instr {
+            Instruction::Release { .. }
+            | Instruction::ReleaseIfDistinct { .. }
+            | Instruction::ReleaseRawIfDistinct { .. }
+            | Instruction::FreeBoxShell { .. }
+            | Instruction::FreeBoxShellIfDistinct { .. }
+            | Instruction::FreeCell { .. }
+            | Instruction::Retain { .. } => {}
+            // A conversion to `Null` never looks inside its source (the value is the constant null).
+            Instruction::Coerce { to_ty: Type::Null, .. } => {}
+            other => {
+                let (uses, _) = instr_use_def(other);
+                for u in uses {
+                    if is_tracked_temp(func, u) {
+                        read(cx, &st, u, block, sink, &format!("{other:?}"));
+                    }
+                }
+            }
+        }
+
+        match instr {
+            Instruction::Retain { val, .. } => {
+                let r = cx.rep(*val);
+                match st.get(&r).copied() {
+                    Some(Acct::Held(n)) => {
+                        st.insert(r, Acct::Held(n + 1));
+                    }
+                    Some(Acct::View(n)) => {
+                        st.insert(r, Acct::View(n + 1));
+                    }
+                    Some(Acct::Alias(b, n)) => {
+                        st.insert(r, Acct::Alias(b, n + 1));
+                    }
+                    Some(Acct::Dead) => sink.push(func, block.id, *val, ExactKind::UseAfterRelease, format!("t{} is retained after it was fully released", val.0)),
+                    _ => {}
+                }
+            }
+            Instruction::Release { val, .. } => take(cx, &mut st, *val, block, sink, "Release", true),
+            // Conditional / shell-only frees are the machinery stage 9 removes; treat the guarded
+            // value as handed on without judging it.
+            Instruction::ReleaseIfDistinct { val, .. } | Instruction::ReleaseRawIfDistinct { val, .. } => {
+                let r = cx.rep(*val);
+                lenient_drop(&mut st, r);
+            }
+            Instruction::FreeBoxShell { val } | Instruction::FreeBoxShellIfDistinct { val, .. } => {
+                shell_free(cx, &mut st, *val, block, sink)
+            }
+            Instruction::FreeCell { .. } => {}
+
+            // ---- producers ----
+            // String literals are immortal (a `Release` of one is a no-op and the lowerer releases some
+            // and not others), so they are deliberately not tracked.
+            Instruction::MakeObject { dst, fields, spreads, computed_fields, stack: false, .. } => {
+                // A record/map literal retains each field value it stores; the creator releases its own.
+                let _ = (fields, spreads, computed_fields);
+                if is_tracked_temp(func, *dst) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                }
+            }
+            Instruction::MakeArray { dst, elements, .. } => {
+                for t in elements {
+                    // A packed record element is stored by a retaining copy (the record keeps the
+                    // caller's reference); every other refcounted element is moved in.
+                    if !crate::lower::is_sealed_scalar_repr(&ty_of(func, *t)) {
+                        consume_if_tracked(cx, &mut st, *t, block, sink, "an array element store");
+                    }
+                }
+                if is_tracked_temp(func, *dst) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                }
+            }
+            Instruction::MakeClosure { dst, captures, capture_kinds, .. } => {
+                for (i, t) in captures.iter().enumerate() {
+                    if capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None) != CaptureRelease::None {
+                        consume_if_heap(cx, &mut st, *t, block, sink, "a closure capture");
+                    }
+                }
+                define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+            }
+            Instruction::MakeCell { init, .. } => consume_if_heap(cx, &mut st, *init, block, sink, "a cell init"),
+            Instruction::CellSet { value, .. } => consume_if_heap(cx, &mut st, *value, block, sink, "a cell store"),
+            Instruction::FieldSet { value, .. } => consume_if_heap(cx, &mut st, *value, block, sink, "a field store"),
+            Instruction::IndexSet { value, key, obj_ty, .. } => {
+                let _ = key;
+                // `lin_array_set` moves a union element in; the map/object setters retain it instead.
+                if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+                    consume_if_tracked(cx, &mut st, *value, block, sink, "an element store");
+                } else {
+                    consume_if_heap(cx, &mut st, *value, block, sink, "an element store");
+                }
+            }
+            // A mutable module slot takes over the value it is given; an immutable `val` slot retains its own.
+            Instruction::GlobalValSet { value, immutable, .. } => {
+                if !*immutable {
+                    consume_if_heap(cx, &mut st, *value, block, sink, "a global store");
+                }
+            }
+
+            Instruction::Call { dst, callee, args, ret_ty } => {
+                // A Lin function (direct or through a closure) releases its function-typed
+                // parameters at exit; a runtime symbol called by name (`lin_stream_for`, ...) only
+                // borrows them.
+                // Whether a runtime symbol keeps or only borrows a callback is per symbol (`lin_iter`
+                // and the stream builders keep it, `lin_stream_for` does not; see `param_conv`), so a
+                // function argument to one is not judged either way.
+                let runtime_symbol = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_"));
+                // The runtime symbols the lowerer emits by name that take over a reference.
+                if let CallTarget::Named(n) = callee {
+                    let consumed: &[usize] = match n.as_str() {
+                        "lin_strbuf_push_owned" => &[1],
+                        "lin_strbuf_finish" => &[0],
+                        _ => &[],
+                    };
+                    for &i in consumed {
+                        if let Some(a) = args.get(i) {
+                            consume_if_heap(cx, &mut st, *a, block, sink, &format!("an owned argument of {n}"));
+                        }
+                    }
+                }
+                for a in args {
+                    if matches!(ty_of(func, *a), Type::Function { .. }) {
+                        if runtime_symbol {
+                            st.remove(&cx.rep(*a));
+                        } else {
+                            take(cx, &mut st, *a, block, sink, "a function-typed call argument", false);
+                        }
+                    }
+                }
+                if is_tracked_ty(ret_ty) && is_tracked_temp(func, *dst) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                }
+            }
+            Instruction::CallIntrinsic { dst, intrinsic, args, ret_ty } => {
+                let conv_ = intrinsic_conventions(intrinsic);
+                if let Some(c) = &conv_ {
+                    for (i, a) in args.iter().enumerate() {
+                        if !matches!(intrinsic, Intrinsic::Worker) && !crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
+                            consume_if_heap(cx, &mut st, *a, block, sink, &format!("an owned intrinsic argument ({intrinsic:?})"));
+                        }
+                    }
+                }
+                // `freeze` seals the graph in place (an immortal refcount) and hands back the same
+                // pointer: its result is not a count the function holds.
+                if is_tracked_ty(ret_ty) && is_tracked_temp(func, *dst) && !matches!(intrinsic, Intrinsic::Freeze) {
+                    match conv_.map(|c| c.ret) {
+                        Some(Convention::Own) => define(cx, &mut st, *dst, Acct::Held(1), block, sink),
+                        Some(Convention::Borrow) => define(cx, &mut st, *dst, Acct::View(0), block, sink),
+                        _ => {}
+                    }
+                }
+            }
+
+            // ---- borrowed reads ----
+            Instruction::FieldGet { dst, .. }
+            | Instruction::SealedArrayFieldGet { dst, .. }
+            | Instruction::BoxedArrayFieldGet { dst, .. }
+            | Instruction::EnvCapture { dst, .. }
+            | Instruction::CellGet { dst, .. }
+            | Instruction::GlobalValGet { dst, .. } => {
+                if is_tracked_temp(func, *dst) {
+                    define(cx, &mut st, *dst, Acct::View(0), block, sink);
+                }
+            }
+            Instruction::Index { dst, obj_ty, key_ty, result_ty, .. } => {
+                if is_tracked_temp(func, *dst) {
+                    let a = if index_result_fresh(obj_ty, key_ty, result_ty) { Acct::Held(1) } else { Acct::View(0) };
+                    define(cx, &mut st, *dst, a, block, sink);
+                }
+            }
+
+            // ---- conversions ----
+            Instruction::Coerce { dst, src, from_ty, to_ty } => {
+                // A plain `Box` of a refcounted payload either takes over the reference the caller holds
+                // (box released in full later) or aliases it (box freed as a shell later): which one
+                // is only decided by what the lowerer does with the box afterwards, so the payload is
+                // not tracked past the box (the box removal of stage 9 makes this a fact).
+                if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box | conv::ConvKind::SealedArrayBox)) && is_concrete_rc_ty(from_ty) {
+                    st.remove(&cx.rep(*src));
+                }
+                // Unboxing a union to a scalar reads the value out; a scalar box is cached/immortal, so
+                // the box the producer handed over is not something the lowerer releases.
+                if lin_check::classify::classify(from_ty).is_boxed_union()
+                    && matches!(conv::convert(from_ty, to_ty), Some(p) if p.result == conv::Ownership::Value)
+                {
+                    st.remove(&cx.rep(*src));
+                }
+                if let Some(a) = conv_result(cx, &st, *src, from_ty, to_ty) {
+                    define(cx, &mut st, *dst, a, block, sink);
+                }
+            }
+            Instruction::Unbox { dst, val, result_ty } => {
+                let from = ty_of(func, *val);
+                if lin_check::classify::classify(&from).is_boxed_union()
+                    && matches!(conv::convert(&from, result_ty), Some(p) if p.result == conv::Ownership::Value)
+                {
+                    st.remove(&cx.rep(*val));
+                }
+                if let Some(a) = conv_result(cx, &st, *val, &from, result_ty) {
+                    define(cx, &mut st, *dst, a, block, sink);
+                }
+            }
+            Instruction::Box { val, .. } => {
+                if move_style_box(&ty_of(func, *val)) {
+                    st.remove(&cx.rep(*val));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- terminator ----
+    match &block.terminator {
+        Terminator::Return(Some(t)) => {
+            if is_tracked_temp(func, *t) {
+                take(cx, &mut st, *t, block, sink, "Return (a callee returns an owned reference)", false);
+            }
+        }
+        Terminator::TailCall { args, .. } => {
+            for a in args {
+                if is_tracked_temp(func, *a) {
+                    let r = cx.rep(*a);
+                    lenient_drop(&mut st, r);
+                }
+            }
+        }
+        _ => {}
+    }
+    let is_exit = matches!(block.terminator, Terminator::Return(_) | Terminator::TailCall { .. });
+    if is_exit && sink.collect {
+        let mut reported: HashSet<Temp> = HashSet::new();
+        let mut leaks: Vec<(Temp, i32)> = Vec::new();
+        for (t, a) in &st {
+            if matches!(a, Acct::Shell) { leaks.push((*t, 1)); } else if let Acct::Held(n) | Acct::View(n) | Acct::Alias(_, n) = a {
+                if *n > 0 {
+                    leaks.push((*t, *n));
+                }
+            }
+        }
+        leaks.sort_by_key(|(t, _)| t.0);
+        for (t, n) in leaks {
+            if reported.insert(t) {
+                sink.push(func, block.id, t, ExactKind::Leak, format!("t{} reaches a normal exit still holding {n} reference(s): never released or handed on", t.0));
+            }
+        }
+    }
+    st
+}
+
+/// Entry point wired into `rc_verify::verify_if_enabled` for `LIN_VERIFY_RC=exact[-report]`.
+pub fn report(module: &LinModule, where_: &str, fail: bool) {
+    let (violations, cov) = verify_module_with_coverage(module);
+    if std::env::var("LIN_VERIFY_RC_COVERAGE").is_ok() {
+        eprintln!("[rc-exact] {where_}: tracked {}/{} refcounted temp classes", cov.tracked_classes, cov.heap_classes);
+    }
+    if violations.is_empty() {
+        return;
+    }
+    eprintln!("[rc-exact] {where_}: {} violation(s) over {} functions:", violations.len(), module.functions.len());
+    let mut unknown = 0usize;
+    for v in &violations {
+        let known = is_known_finding(where_, &v.func);
+        if !known {
+            unknown += 1;
+        }
+        eprintln!(
+            "[rc-exact]   {}{} fn={} block={} t{}: {}",
+            if known { "known:" } else { "" },
+            v.kind.label(),
+            v.func,
+            v.block,
+            v.temp.0,
+            v.detail
+        );
+    }
+    if let Ok(want) = std::env::var("LIN_VERIFY_RC_DUMP") {
+        for f in &module.functions {
+            let n = fname(f);
+            if n == want {
+                eprintln!("--- IR dump fn={n} params={:?} ---", f.params);
+                for b in &f.blocks {
+                    eprintln!("  block {}:", b.id.0);
+                    for i in &b.instructions {
+                        eprintln!("    {i:?}");
+                    }
+                    eprintln!("    term: {:?}", b.terminator);
+                }
+            }
+        }
+    }
+    if fail && unknown > 0 {
+        eprintln!("[rc-exact] FAILED (LIN_VERIFY_RC=exact): {unknown} ownership imbalance(s) in {where_}");
+        std::process::exit(1);
+    }
+}
+
+/// Findings the verifier makes that are triaged but not fixed (each is a real leak or a model gap
+/// recorded in ADR-116): `(module path substring, function name substring)`. A finding here is printed
+/// as `known:` and does not fail `LIN_VERIFY_RC=exact`; anything else does. Remove an entry when its
+/// cause is fixed.
+const KNOWN_FINDINGS: &[(&str, &str)] = &[
+    // A generic `Result` combinator: the boxed generic call result re-projected into a `*SumNode` merge
+    // (`ConvKind::SumReproject`) is never released (5 allocations per `mapOk`/`andThen` evaluation on
+    // the leak-count runtime).
+    ("outcome.test.lin", "mapOk$"),
+    ("outcome.test.lin", "andThen$"),
+    // `match parsed is Failure => parsed` over a nested-union `Result`: the narrowed projection is not
+    // released (3 allocations per call; examples/calc).
+    ("", "__eval_h30662cb0ef198544_evalAst"),
+    // examples/dijkstra-style routing code (examples/web-server): a loop-carried merge and a count that
+    // differs between paths; not yet reduced to a reproducer.
+    ("", "__routing_h58b7bec9b2eed2dc_solve"),
+    ("", "__routing_h58b7bec9b2eed2dc_reconstructPath"),
+    // null-test closure: a released call result whose count differs between two paths.
+    ("null-test.test.lin", "fn#18"),
+    // An `AnyVal` argument converted to a flat-array parameter (`UInt8[]`, `Int32[]`): the table calls
+    // the unbox `Fresh` (`lin_array_as_flat` takes a reference, or builds a copy of a tagged array) and
+    // no one releases it, one array per call. Registering it for release (the obvious fix, tried in
+    // this PR) makes `withLock(box, a => push(a, 1))` (stdlib/async.test.lin "shared withLock mutates
+    // in place") lose updates: some other path relies on the extra reference. Needs its own
+    // investigation; the leak oracle measures 1 array per call.
+    ("", "bytesStr"),
+    ("", "__config_hfc52f22c6c90f974_"),
+    ("async.test.lin", "fn#8"),
+    ("object.test.lin", "fn#52"),
+];
+
+fn is_known_finding(where_: &str, func: &str) -> bool {
+    KNOWN_FINDINGS.iter().any(|(w, f)| where_.contains(w) && func.contains(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arr_ty() -> Type {
+        Type::Array(Box::new(Type::Str))
+    }
+
+    fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Type)>, ret: Type) -> LinFunction {
+        let mut temp_types = HashMap::new();
+        for (t, ty) in params.iter().chain(temps.iter()) {
+            temp_types.insert(*t, ty.clone());
+        }
+        let n = temp_types.len() as u32 + 8;
+        LinFunction {
+            id: FuncId(0),
+            name: Some("t".into()),
+            params,
+            is_closure: false,
+            ret_ty: ret,
+            param_conventions: Vec::new(),
+            ret_convention: Convention::Own,
+            blocks,
+            temp_types,
+            temp_count: n,
+            intrinsic_slots: HashMap::new(),
+            repr: Vec::new(),
+            coverage_origin: None,
+            substr_fuse: HashMap::new(),
+            getset_fuse: HashSet::new(),
+        }
+    }
+
+    fn blk(id: u32, instrs: Vec<Instruction>, term: Terminator) -> BasicBlock {
+        BasicBlock { id: BlockId(id), label: None, instructions: instrs, terminator: term, span: None, instr_spans: Vec::new() }
+    }
+
+    fn run(f: &LinFunction) -> Vec<ExactViolation> {
+        let mut out = Vec::new();
+        let mut cov = Coverage::default();
+        verify_fn(f, &mut out, &mut cov);
+        out
+    }
+
+    fn make(dst: u32) -> Instruction {
+        Instruction::MakeArray { dst: Temp(dst), elements: vec![], spreads: vec![], elem_ty: Type::Str }
+    }
+
+    fn release(t: u32) -> Instruction {
+        Instruction::Release { val: Temp(t), ty: arr_ty() }
+    }
+
+    fn retain(t: u32) -> Instruction {
+        Instruction::Retain { val: Temp(t), ty: arr_ty() }
+    }
+
+    fn kinds(v: &[ExactViolation]) -> Vec<ExactKind> {
+        v.iter().map(|x| x.kind).collect()
+    }
+
+    #[test]
+    fn balanced_make_release_is_clean() {
+        let f = func(vec![blk(0, vec![make(0), release(0)], Terminator::Return(None))], vec![], vec![(Temp(0), arr_ty())], Type::Null);
+        assert!(run(&f).is_empty());
+    }
+
+    #[test]
+    fn unreleased_value_leaks() {
+        let f = func(vec![blk(0, vec![make(0)], Terminator::Return(None))], vec![], vec![(Temp(0), arr_ty())], Type::Null);
+        assert_eq!(kinds(&run(&f)), vec![ExactKind::Leak]);
+    }
+
+    #[test]
+    fn returning_a_borrowed_parameter_without_a_retain_is_flagged() {
+        let f = func(vec![blk(0, vec![], Terminator::Return(Some(Temp(0))))], vec![(Temp(0), arr_ty())], vec![], arr_ty());
+        assert_eq!(kinds(&run(&f)), vec![ExactKind::ConsumeUnowned]);
+    }
+
+    #[test]
+    fn returning_a_retained_parameter_is_clean() {
+        let f = func(vec![blk(0, vec![retain(0)], Terminator::Return(Some(Temp(0))))], vec![(Temp(0), arr_ty())], vec![], arr_ty());
+        assert!(run(&f).is_empty());
+    }
+
+    #[test]
+    fn releasing_a_borrowed_parameter_is_flagged() {
+        let f = func(vec![blk(0, vec![release(0)], Terminator::Return(None))], vec![(Temp(0), arr_ty())], vec![], Type::Null);
+        assert_eq!(kinds(&run(&f)), vec![ExactKind::ReleaseUnowned]);
+    }
+
+    #[test]
+    fn retain_then_release_of_a_borrowed_parameter_is_clean() {
+        let f = func(vec![blk(0, vec![retain(0), release(0)], Terminator::Return(None))], vec![(Temp(0), arr_ty())], vec![], Type::Null);
+        assert!(run(&f).is_empty());
+    }
+
+    #[test]
+    fn double_release_is_flagged() {
+        let f = func(
+            vec![blk(0, vec![make(0), release(0), release(0)], Terminator::Return(None))],
+            vec![],
+            vec![(Temp(0), arr_ty())],
+            Type::Null,
+        );
+        assert_eq!(kinds(&run(&f)), vec![ExactKind::ReleaseUnowned]);
+    }
+
+    #[test]
+    fn use_after_release_is_flagged() {
+        let f = func(
+            vec![blk(
+                0,
+                vec![
+                    make(0),
+                    release(0),
+                    Instruction::CallIntrinsic { dst: Temp(1), intrinsic: Intrinsic::Length, args: vec![Temp(0)], ret_ty: Type::Int64 },
+                ],
+                Terminator::Return(None),
+            )],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Int64)],
+            Type::Null,
+        );
+        assert!(kinds(&run(&f)).contains(&ExactKind::UseAfterRelease));
+    }
+
+    #[test]
+    fn released_on_one_arm_only_leaks_on_the_other() {
+        let cond = Instruction::Const { dst: Temp(1), val: Const::Bool(true) };
+        let f = func(
+            vec![
+                blk(0, vec![make(0), cond], Terminator::CondJump { cond: Temp(1), then_block: BlockId(1), else_block: BlockId(2) }),
+                blk(1, vec![release(0)], Terminator::Return(None)),
+                blk(2, vec![], Terminator::Return(None)),
+            ],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Bool)],
+            Type::Null,
+        );
+        let v = run(&f);
+        assert_eq!(kinds(&v), vec![ExactKind::Leak]);
+        assert_eq!(v[0].block, 2);
+    }
+
+    #[test]
+    fn a_value_handed_to_a_returned_phi_is_moved_not_leaked() {
+        let cond = Instruction::Const { dst: Temp(1), val: Const::Bool(true) };
+        let f = func(
+            vec![
+                blk(0, vec![cond], Terminator::CondJump { cond: Temp(1), then_block: BlockId(1), else_block: BlockId(2) }),
+                blk(1, vec![make(2)], Terminator::Jump(BlockId(3))),
+                blk(2, vec![make(3)], Terminator::Jump(BlockId(3))),
+                blk(
+                    3,
+                    vec![Instruction::Phi { dst: Temp(4), ty: arr_ty(), incomings: vec![(Temp(2), BlockId(1)), (Temp(3), BlockId(2))] }],
+                    Terminator::Return(Some(Temp(4))),
+                ),
+            ],
+            vec![],
+            vec![(Temp(1), Type::Bool), (Temp(2), arr_ty()), (Temp(3), arr_ty()), (Temp(4), arr_ty())],
+            arr_ty(),
+        );
+        assert!(run(&f).is_empty(), "{:?}", run(&f));
+    }
+
+    #[test]
+    fn a_function_typed_parameter_must_be_released_by_the_callee() {
+        let fty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top };
+        let leaky = func(vec![blk(0, vec![], Terminator::Return(None))], vec![(Temp(0), fty.clone())], vec![], Type::Null);
+        assert_eq!(kinds(&run(&leaky)), vec![ExactKind::Leak]);
+        let clean = func(
+            vec![blk(0, vec![Instruction::Release { val: Temp(0), ty: fty.clone() }], Terminator::Return(None))],
+            vec![(Temp(0), fty)],
+            vec![],
+            Type::Null,
+        );
+        assert!(run(&clean).is_empty());
+    }
+
+    #[test]
+    fn a_stored_element_is_consumed() {
+        // `[x]` takes the reference: no release of `x` afterwards.
+        let ok = func(
+            vec![blk(
+                0,
+                vec![make(0), Instruction::MakeArray { dst: Temp(1), elements: vec![Temp(0)], spreads: vec![], elem_ty: arr_ty() }, release(1)],
+                Terminator::Return(None),
+            )],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Array(Box::new(arr_ty())))],
+            Type::Null,
+        );
+        assert!(run(&ok).is_empty(), "{:?}", run(&ok));
+    }
+}

@@ -39726,3 +39726,222 @@ print(f(real))
 "##);
     assert_eq!(out, vec![r#"["a", "b"]"#, "1", "2", r#"["a"]"#, "7"]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Exact ownership verifier (ADR-116): leaks it found, each pinned under the 60 MB memory cap.
+// ---------------------------------------------------------------------------------------------
+
+/// Build `source` under `LIN_VERIFY_RC=exact` (the exact ownership verifier fails the build on any
+/// finding not in its triaged list), run the binary, and return its stdout lines.
+fn run_rc_exact(source: &str) -> Vec<String> {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_RC", "exact")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(
+        compile.status.success(),
+        "exact-ownership build failed:\nstderr: {}",
+        String::from_utf8_lossy(&compile.stderr),
+    );
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect()
+}
+
+/// The exact verifier accepts the ownership shapes the lowerer produces for a mixed program.
+#[test]
+fn test_exact_ownership_verifier_accepts_a_mixed_program() {
+    let out = run_rc_exact(r##"import { print } from "std/io"
+import { map, reduce, for } from "std/iter"
+import { length, push } from "std/array"
+import { toString } from "std/string"
+
+type P = { "name": String, "n": Int32 }
+val mk = (s: String, k: Int32): P => { "name": s, "n": k }
+
+val total = (xs: P[]): Int32 => xs.reduce(0, (acc, p) => acc + p["n"])
+val names = (xs: P[]): String[] => xs.map(p => p["name"])
+
+val ps = [mk("a", 1), mk("b", 2), mk("c", 3)]
+val out: String[] = []
+names(ps).for(s => push(out, s))
+print(total(ps).toString())
+print(length(out).toString())
+"##);
+    assert_eq!(out, vec!["6", "3"]);
+}
+
+/// `xs.map(f => f["message"])` over `AnyVal` elements returns a fresh +1 box per element that the loop
+/// kept pushing and never released (one box per element per call).
+#[cfg(target_os = "linux")]
+#[test]
+fn test_map_returning_anyval_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { map, range, for } from "std/iter"
+import { length } from "std/array"
+
+val data: AnyVal = [{ "message": "alpha" }, { "message": "beta" }, { "message": "gamma" }]
+val once = (i: Int32): Int32 =>
+  val ms = data.map(f => f["message"])
+  length(ms)
+
+var total = 0
+range(0, 4000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["12000000"]);
+}
+
+/// `max`/`min` over a generic `T[]` reduce through a boxed element read and a boxed accumulator
+/// result; both boxes leaked every iteration.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_generic_max_min_do_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { max, min } from "std/array"
+
+val once = (i: Int32): Int32 =>
+  val xs: Int32[] = [100000, 2000000, 30000000, 400000000, i]
+  max(xs) - min(xs)
+
+var total = 0
+range(0, 2000000).for(i => total = total + once(i) % 7)
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out.len(), 1);
+}
+
+/// `iterOf` / `iter` build their array through boxed state; the per-element result box and every
+/// intermediate state box leaked.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_iter_of_strings_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for, iterOf } from "std/iter"
+import { length } from "std/array"
+
+val once = (i: Int32): Int32 =>
+  val xs: String[] = ["alpha", "beta", "gamma", "delta"]
+  length(iterOf(xs))
+
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["12000000"]);
+}
+
+/// An `AnyVal[]` literal of call results copies each box into the array and left the source shell
+/// behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_anyval_array_literal_of_call_results_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { length } from "std/array"
+
+val mk = (s: String): AnyVal => { "name": s, "n": 1 }
+val once = (i: Int32): Int32 =>
+  val a: AnyVal[] = [mk("a"), mk("b"), mk("c")]
+  length(a)
+
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["9000000"]);
+}
+
+/// `val [k, v] = pair` with a union `v` read a fresh +1 box out of the tuple that nothing owned.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_array_destructure_union_element_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { length } from "std/array"
+
+val firstOf = (pair: [String, AnyVal]): Int32 =>
+  val [k, v] = pair
+  length(k)
+
+val once = (i: Int32): Int32 =>
+  val p: [String, AnyVal] = ["alpha", ["x", "y", "z"]]
+  firstOf(p)
+
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["15000000"]);
+}
+
+/// `x is Error` over a concrete value boxes it for the test; the transient box leaked.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_is_test_over_concrete_value_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { error } from "std/object"
+
+val once = (i: Int32): Int32 =>
+  val e = error("boom")
+  if e is Error then 1 else 0
+
+var total = 0
+range(0, 4000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["4000000"]);
+}
+
+/// Decoding a literal with `fromJson` boxes it as the runtime's input; the box leaked per call.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_from_json_of_a_literal_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { fromJson } from "std/json"
+
+type Person = { "name": String, "age": Int32 }
+val once = (i: Int32): Int32 =>
+  val p = Person.fromJson({ "name": "Bob", "age": i })
+  1
+
+var total = 0
+range(0, 4000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["4000000"]);
+}
+
+/// A literal-pattern `match` over a boxed scrutinee boxes the literal for the comparison; that box
+/// leaked per evaluation.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_match_literal_over_boxed_scrutinee_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+val classify = (m: AnyVal): Int32 =>
+  match m["kind"]
+    is "drain" => 1
+    is "fill" => 2
+    else => 0
+
+val msg: AnyVal = { "kind": "fill" }
+var total = 0
+range(0, 4000000).for(i => total = total + classify(msg))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["8000000"]);
+}
