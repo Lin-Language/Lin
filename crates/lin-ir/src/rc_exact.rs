@@ -1034,11 +1034,6 @@ const KNOWN_FINDINGS: &[(&str, &str)] = &[
     ("", "__routing_h58b7bec9b2eed2dc_reconstructPath"),
     // null-test closure: a released call result whose count differs between two paths.
     ("null-test.test.lin", "fn#18"),
-    // An `AnyVal` argument unboxed to a `{ String: AnyVal }` map parameter (`keys(sch)` on an AnyVal):
-    // the table calls the `Unbox` to a `Map` `Fresh` but codegen takes a borrowed `lin_unbox_ptr`; an
-    // ownership-table/codegen disagreement, NOT the flat-array case fixed in #309. Not yet reduced.
-    ("", "__config_hfc52f22c6c90f974_"),
-    ("object.test.lin", "fn#52"),
 ];
 
 fn is_known_finding(where_: &str, func: &str) -> bool {

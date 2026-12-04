@@ -670,7 +670,13 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // (both the UNBOX heap/scalar split below and the WIDEN sealed-record exception further down
         // are now decided by the single ownership authority `escape_alias_convention`, which encodes
         // exactly this `is_union_ty`/`is_rc_type`/`is_sealed_scalar_repr` predicate — see its doc.)
-        if crate::ownership_verify::escape_alias_convention(arg_ty, param_ty, is_sealed_scalar_repr(arg_ty)) {
+        // A `Fresh` conversion result is an independent +1 (it owns its own reference, or is a copy), so
+        // it does not alias `arg`'s inner: the source box must still be released across a self-tail-call
+        // back-edge, not kept as an alias of it.
+        let unbox_fresh = crate::lower::conv::convert(arg_ty, param_ty).is_some_and(|p| {
+            p.kind == crate::lower::conv::ConvKind::Unbox && p.result == crate::lower::conv::Ownership::Fresh
+        });
+        if !unbox_fresh && crate::ownership_verify::escape_alias_convention(arg_ty, param_ty, is_sealed_scalar_repr(arg_ty)) {
             builder.record_escape_alias(dst, arg);
         }
         // WIDEN (concrete heap arg → union param): the Coerce `box_object`/`box_array`/… wraps the
@@ -726,13 +732,12 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         if matches!(arg_ty, Type::TypeVar(_)) && is_sealed_scalar_repr(param_ty) {
             builder.register_owned(dst, param_ty.clone());
         }
-        // A boxed/`AnyVal`/generic arg unboxed to a flat scalar array param: `lin_array_as_flat`
-        // returns a +1 (an extra reference on a matching array, or a fresh converted copy) the
-        // callee only borrows. Own it (#309).
-        if matches!(param_ty, Type::Array(e) if e.is_flat_scalar())
-            && crate::lower::conv::convert(arg_ty, param_ty)
-                .is_some_and(|p| p.result == crate::lower::conv::Ownership::Fresh)
-        {
+        // The conversion table is the authority for what the result owns: any conversion it calls
+        // `Fresh` that no branch above registered (an `AnyVal` unboxed to a flat scalar array via
+        // `lin_array_as_flat`, or to a `{ K: V }` map via `lin_to_map`: each returns an independent
+        // +1 the callee only borrows) leaks one allocation per call unless the call scope owns it
+        // (#309).
+        if unbox_fresh && !builder.is_owned_in_current_scope(dst) {
             builder.register_owned(dst, param_ty.clone());
         }
         return dst;
