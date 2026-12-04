@@ -57,6 +57,11 @@ thread_local! {
     /// nested literal is also multiline (Rule 4, fully-recursive JSON). A top-level
     /// literal decides inline-vs-multiline by its own fit; once it goes multiline its
     /// descendants inherit the force flag.
+    /// Start offsets of object-literal field anchors of the current module (#288). A path that
+    /// renders an expression via `fmt_inline` must skip inlining when such a field carries a
+    /// comment, since the inline form has nowhere to put it.
+    static FIELD_ANCHORS: RefCell<std::collections::HashSet<u32>> =
+        RefCell::new(std::collections::HashSet::new());
     static FORCE_ML: RefCell<bool> = const { RefCell::new(false) };
     /// The current module's source line starts (char offsets), installed for the duration
     /// of a `format_module` call so the free-function formatters can compute the source
@@ -514,6 +519,7 @@ impl Formatter {
         // several source lines.
         LINE_STARTS.with(|c| *c.borrow_mut() = self.line_starts.clone());
         SOURCE_CHARS.with(|c| *c.borrow_mut() = self.source_chars.clone());
+        FIELD_ANCHORS.with(|a| a.borrow_mut().clear());
         let ctx = build_comment_ctx(&self.comments, &self.line_starts, &self.source_chars, module);
         CTX.with(|c| *c.borrow_mut() = ctx);
         // Hoist targets: last-arg lambda array/object bodies of statement-level calls. For
@@ -764,6 +770,7 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
             for f in fields {
                 if multiline {
                     let (start, end, single) = object_field_extent(f);
+                    FIELD_ANCHORS.with(|a| a.borrow_mut().insert(start));
                     out.push(Anchor { start, end, trailing_ok: single });
                 }
                 match f {
@@ -785,6 +792,53 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
         }
         _ => {}
     }
+}
+
+/// True when some multi-line object literal inside `expr` has a field carrying a comment. Such an
+/// expression cannot render via `fmt_inline` (the comment would be dropped).
+fn expr_has_field_comment(expr: &Expr) -> bool {
+    // `expr_extent`'s right edge is unreliable for calls/lambdas, so take the deepest child end.
+    fn deep_end(e: &Expr) -> u32 {
+        let own = expr_extent(e).1;
+        let kids: Vec<u32> = match e {
+            Expr::Call { func, args, .. } => std::iter::once(&**func).chain(args.iter()).map(deep_end).collect(),
+            Expr::DotCall { receiver, args, .. } => std::iter::once(&**receiver)
+                .chain(args.iter().flatten())
+                .map(deep_end)
+                .collect(),
+            Expr::Function { body, .. } => vec![deep_end(body)],
+            Expr::Block(stmts, tail, _, _) => {
+                let mut v = vec![deep_end(tail)];
+                for st in stmts {
+                    if let Stmt::Val { value, .. } | Stmt::Var { value, .. } = st {
+                        v.push(deep_end(value));
+                    }
+                }
+                v
+            }
+            Expr::If { condition, then_branch, else_branch, .. } => {
+                vec![deep_end(condition), deep_end(then_branch), deep_end(else_branch)]
+            }
+            Expr::Array(items, _, _) => items.iter().map(|i| deep_end(i.inner_expr())).collect(),
+            Expr::Object(fields, _, _) => fields
+                .iter()
+                .map(|f| match f {
+                    ObjectField::Pair(_, v) => deep_end(v),
+                    ObjectField::Spread(x) => deep_end(x),
+                })
+                .collect(),
+            Expr::BinaryOp { left, right, .. } | Expr::Coalesce { left, right, .. } => {
+                vec![deep_end(left), deep_end(right)]
+            }
+            _ => Vec::new(),
+        };
+        kids.into_iter().fold(own, u32::max)
+    }
+    let start = expr_extent(expr).0;
+    let end = deep_end(expr);
+    FIELD_ANCHORS.with(|a| {
+        a.borrow().iter().any(|&p| p >= start && p < end && anchor_has_comment(p))
+    })
 }
 
 /// Source extent of an object-literal field (key start .. value end) and whether it renders on a
@@ -957,6 +1011,9 @@ fn scan_type_object(source: &[char], open: usize) -> Option<(Vec<usize>, usize, 
     let mut starts = Vec::new();
     let mut comments = Vec::new();
     let mut want_field = false;
+    // `<`/`>` depth of generic arguments at field level: the comma in `Map<A, B>` is not a field
+    // separator. The `>` of `=>` is not a closer.
+    let mut angle = 0usize;
     let mut i = open;
     while i < source.len() {
         let c = source[i];
@@ -999,7 +1056,9 @@ fn scan_type_object(source: &[char], open: usize) -> Option<(Vec<usize>, usize, 
                     return Some((starts, i, comments));
                 }
             }
-            ',' if depth == 1 => want_field = true,
+            '<' if depth == 1 => angle += 1,
+            '>' if depth == 1 && i > 0 && source[i - 1] != '=' => angle = angle.saturating_sub(1),
+            ',' if depth == 1 && angle == 0 => want_field = true,
             _ => {}
         }
         i += 1;
@@ -1052,7 +1111,10 @@ fn claim_type_object_comments(
                 // Same-line comment: belongs to the field whose code precedes it.
                 match starts.iter().rposition(|&s| s < pos) {
                     Some(i) if tf.trailing[i].is_none() => tf.trailing[i] = Some(c.clone()),
-                    Some(i) => tf.leading[(i + 1).min(fields.len() - 1)].push(c.clone()),
+                    // A second same-line comment: above the next field, or (last field) in the
+                    // tail, never above its own field.
+                    Some(i) if i + 1 < fields.len() => tf.leading[i + 1].push(c.clone()),
+                    Some(_) => tf.tail.push(c.clone()),
                     None => tf.leading[0].push(c.clone()),
                 }
             }
@@ -2232,6 +2294,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
                 && is_atomic(then_branch)
                 && is_atomic(else_branch)
                 && !if_has_branch_comment(expr)
+                && !expr_has_field_comment(expr)
             {
                 let t = fmt_inline(then_branch);
                 let inline = if omit_else {
@@ -2431,7 +2494,9 @@ fn fmt_param(p: &Param) -> String {
         pat
     };
     if let Some(d) = &p.default {
-        s = format!("{} = {}", s, fmt_inline(d));
+        // A default holding a commented object field renders block-style so the comment survives.
+        let d = if expr_has_field_comment(d) { fmt_expr(d, false, "") } else { fmt_inline(d) };
+        s = format!("{} = {}", s, d);
     }
     s
 }
@@ -2998,7 +3063,9 @@ fn fmt_chain(expr: &Expr, ind: &str) -> String {
 
     // Don't take the inline path if a lambda arg has an author-newline body (Rule B): the
     // inline form would collapse it. Route through the per-link rendering instead.
-    if chain.len() <= CHAIN_INLINE_MAX && !author_multiline && !has_author_newline_lambda(expr) {
+    if chain.len() <= CHAIN_INLINE_MAX && !author_multiline && !has_author_newline_lambda(expr)
+        && !expr_has_field_comment(expr)
+    {
         let inline = fmt_inline(expr);
         // Only use inline if it truly fits on one line (no newlines and fits in budget).
         if !inline.contains('\n') && inline.len() + ind.len() <= 120 {

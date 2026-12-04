@@ -11366,6 +11366,50 @@ fn test_fmt_comments_inside_type_and_object_literals_stay_with_fields() {
 }
 
 #[test]
+fn test_fmt_object_field_comment_survives_inline_candidate_paths() {
+    // #310 review: a comment on a field of a multi-line object literal was DELETED when the
+    // enclosing expression took an inline path (method chain, `if c then {..}`).
+    let chain = "val a = xs.map(x => {\n  \"a\": x, // keep me\n  \"b\": 1\n})\n";
+    let out = fmt(chain);
+    assert!(out.contains("// keep me"), "chain: comment dropped:\n{}", out);
+    assert_eq!(out, fmt(&out), "chain: not idempotent:\n{}", out);
+    let cond = "val b = if c then {\n  \"a\": 1, // keep me too\n  \"b\": 2\n} else null\n";
+    let out = fmt(cond);
+    assert!(out.contains("// keep me too"), "if: comment dropped:\n{}", out);
+    assert_eq!(out, fmt(&out), "if: not idempotent:\n{}", out);
+    let dflt = "val f = (p: Int32 = {\n  \"a\": 1, // dflt\n  \"b\": 2\n}) => p\n";
+    let out = fmt(dflt);
+    assert!(out.contains("// dflt"), "default: comment dropped:\n{}", out);
+}
+
+#[test]
+fn test_fmt_type_body_second_trailing_comment_on_last_field_stays_below() {
+    // #310 review: a second same-line comment on the LAST field used to land ABOVE that field.
+    let src = "export type R = {\n  \"a\": Int, // about a\n  \"b\": Int // first\n    | String // second\n}\n";
+    let out = fmt(src);
+    assert_eq!(
+        out,
+        "export type R = {\n  \"a\": Int, // about a\n  \"b\": Int | String // first\n  // second\n}\n",
+        "second comment misplaced:\n{}",
+        out
+    );
+    assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
+}
+
+#[test]
+fn test_fmt_type_body_generic_comma_does_not_shift_field_comments() {
+    // #310 review: the comma inside `Map<String, Int32>` is not a field separator. With a field
+    // comma missing, the field count used to match by accident and the comment moved to the
+    // wrong field; now such a body falls back to the generic (hoisted, never mis-placed) path.
+    let ok = "export type R = {\n  \"a\": Map<String, Int32>, // about a\n  \"b\": Int // about b\n}\n";
+    let out = fmt(ok);
+    assert_eq!(out, ok, "generic comma shifted comments:\n{}", out);
+    let missing = fmt("export type R = {\n  \"a\": Map<String, Int32>\n  \"b\": Int // about b\n}\n");
+    assert!(missing.contains("// about b"), "comment lost:\n{}", missing);
+    assert!(!missing.contains("Int32> // about b"), "comment shifted onto field a:\n{}", missing);
+}
+
+#[test]
 fn test_fmt_preserves_author_multiline_literals() {
     // A literal the author broke across lines stays multi-line (never rolled up); an author-
     // inline literal stays inline (never rolled out).
