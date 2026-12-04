@@ -975,7 +975,10 @@ pub(crate) fn lower_from_json(
     // what it made, so the box is released in full.
     if boxed != value_temp {
         match crate::lower::plan(&value.ty(), &Type::TypeVar(u32::MAX)) {
-            Some(crate::lower::ConvKind::Box) => builder.emit(Instruction::FreeBoxShell { val: boxed }),
+            // `lin_box_record` RETAINS the packed record it boxes: release that box in full.
+            Some(crate::lower::ConvKind::Box) if !is_sealed_scalar_repr(&value.ty()) => {
+                builder.emit(Instruction::FreeBoxShell { val: boxed })
+            }
             Some(_) => builder.emit(Instruction::Release { val: boxed, ty: Type::TypeVar(u32::MAX) }),
             None => {}
         }
@@ -3483,7 +3486,8 @@ pub(crate) fn release_pushed_retaining_result(mapped: Temp, mapped_ty: &Type, fr
 /// callback returned is still owned by the loop and must be released in full (payload reference and
 /// shell), else every element leaks one box. Found by the exact ownership verifier (`rc_exact`: an
 /// owned `Index` result pushed and never released). Not for the element itself (released by the
-/// element-box reclaim), a value some scope still owns, or a flat output (the push unboxed it).
+/// element-box reclaim), a value some scope still owns, a value that is not provably a fresh +1 box (a
+/// borrowed parameter, a capture, a merge: releasing those is an over-release), or a flat output.
 pub(crate) fn release_pushed_union_result(mapped: Temp, mapped_ty: &Type, elem: Temp, flat_out: bool, builder: &mut FuncBuilder) {
     if !flat_out
         && mapped != elem
@@ -3492,6 +3496,7 @@ pub(crate) fn release_pushed_union_result(mapped: Temp, mapped_ty: &Type, elem: 
         && !is_nullable_sum(mapped_ty)
         && !is_nullable_sealed_record(mapped_ty)
         && !builder.is_owned_in_scope(mapped)
+        && builder.defines_owned_union_box(mapped)
     {
         builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
     }
@@ -4345,6 +4350,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             let elem_param_only_fields = lam_params.get(1)
                 .map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false);
             let idx = narrow_loop_index(i, builder);
+            let mut elem_box_to_free: Option<Temp> = None;
             let (acc_next_raw, acc_next_ty) = if is_sealed_scalar_array(&iterable_ty) && elem_param_only_fields {
                 let static_elem = iter_elem_type(&iterable_ty);
                 builder.push_scope();
@@ -4380,16 +4386,28 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 // a copy out of it into the scalar accumulator, so release it or it leaks per iteration.
                 free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, builder);
                 // A union/Json element read (`lin_array_get_tagged`) is a fresh +1 box the body only
-                // borrowed (an owning read of it clones): release it, or every element leaks a box
-                // (`max`/`min` over a generic `T[]`; found by the exact ownership verifier).
-                free_combinator_elem_box_full(elem, &elem_ty, builder);
+                // borrowed (an owning read of it clones): it is released AFTER the body result has
+                // been unboxed (a body that returns the element itself hands that very box on), or
+                // every element leaks a box (`max`/`min` over a generic `T[]`; found by the exact
+                // ownership verifier).
+                elem_box_to_free = Some(elem);
                 r
             };
             let acc_next = coerce_arg_to_param_repr(acc_next_raw, &acc_next_ty, &acc_ty, builder);
-            // The body result arrived boxed and was unboxed to the scalar accumulator: the box it came
-            // in is garbage now (the scalar lives on in `acc_next`), so reclaim it every iteration.
-            if is_union_ty(&acc_next_ty) && acc_next_raw != acc_next && is_inline_scalar(&acc_ty) {
+            // The body result arrived boxed and was unboxed to the scalar accumulator: when it is a
+            // fresh box distinct from the element, the box it came in is garbage now (the scalar lives
+            // on in `acc_next`), so reclaim its shell every iteration. The element box (which a body
+            // that returns the element verbatim aliases) is released once, here, after the unbox.
+            if is_union_ty(&acc_next_ty)
+                && acc_next_raw != acc_next
+                && is_inline_scalar(&acc_ty)
+                && Some(acc_next_raw) != elem_box_to_free
+                && builder.defines_owned_union_box(acc_next_raw)
+            {
                 builder.emit(Instruction::FreeBoxShell { val: acc_next_raw });
+            }
+            if let Some(elem) = elem_box_to_free {
+                free_combinator_elem_box_full(elem, &elem_ty, builder);
             }
             let one = builder.const_temp(Const::Int(1, Type::Int64));
             builder.emit(Instruction::Binary {

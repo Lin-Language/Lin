@@ -39945,3 +39945,84 @@ print(total)
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["8000000"]);
 }
+
+// ---- #308 review: over-releases in the first cut of the leak fixes ----
+
+/// `map` whose callback returns a BORROWED union box (a parameter, a typed-null param) must not
+/// release it: it belongs to the caller.
+#[test]
+fn test_map_returning_borrowed_union_does_not_over_release() {
+    let out = run(r##"import { print } from "std/io"
+import { map } from "std/iter"
+import { length } from "std/array"
+
+val f = (d: Int32 | String, xs: Int32[]): Int32 =>
+  val r = xs.map(x => d)
+  length(r)
+
+val g = (xs: String[]): Int32 =>
+  val r = xs.map((x: String | Null) => x)
+  length(r)
+
+val s = "heap${length([1, 2, 3])}string"
+print(f(s, [1, 2, 3]))
+print(f(s, [1, 2, 3]))
+print(g([s, s]))
+print(g([s, s]))
+print(s)
+"##);
+    assert_eq!(out, vec!["3", "3", "2", "2", "heap3string"]);
+}
+
+/// A scalar-accumulator `reduce` whose body returns the (boxed) element: the element box is released
+/// once, after the body result is unboxed.
+#[test]
+fn test_scalar_reduce_returning_the_element_box() {
+    let out = run(r##"import { print } from "std/io"
+import { reduce } from "std/iter"
+
+val xs: AnyVal[] = [1000000, 2000000]
+val r: Int32 = xs.reduce(0, (acc: Int32, x) => x)
+print(r)
+val r2: Int32 = xs.reduce(0, (acc: Int32, x) => x)
+print(r2)
+"##);
+    assert_eq!(out, vec!["2000000", "2000000"]);
+}
+
+/// An `AnyVal[]` literal of calls that return a self-referential (`Named`) record: that is a raw
+/// pointer, not a box, so the literal must not free it as a shell.
+#[test]
+fn test_anyval_array_literal_of_named_record_calls() {
+    let out = run(r##"import { print } from "std/io"
+import { length } from "std/array"
+import { toString } from "std/string"
+
+type N = { "v": Int32, "next": N | Null }
+val mk = (i: Int32): N => { "v": i, "next": null }
+val a: AnyVal[] = [mk(1), mk(2), mk(3)]
+print(length(a).toString())
+print(a[1]["v"].toString())
+"##);
+    assert_eq!(out, vec!["3", "2"]);
+}
+
+/// `has`/`is`/`fromJson` over a concrete packed record box it with a retaining `lin_box_record`; the
+/// box must be released in full.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_has_test_over_sealed_record_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+type P = { "name": String, "n": Int32 }
+val once = (i: Int32): Int32 =>
+  val p: P = { "name": "x${i}", "n": i }
+  if p has { "name" } then 1 else 0
+
+var total = 0
+range(0, 4000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["4000000"]);
+}

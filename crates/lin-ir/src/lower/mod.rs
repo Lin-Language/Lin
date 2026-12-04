@@ -1292,6 +1292,37 @@ impl FuncBuilder {
     /// `if`/match branch to decide whether a union value flowing into the merge can TRANSFER
     /// its branch-scope +1 (current-frame owned) or must be CLONED (owned elsewhere / borrowed),
     /// so the merge ends up with an independently-owned box that an enclosing release can't free.
+    /// True when `t` is defined, in the function built so far, by an instruction that hands back a
+    /// fresh +1 boxed union (a call, a clone, an owned `Index` read). A parameter, capture, merge or
+    /// borrowed read has no such definition, so a caller that wants to give up "the callback's +1"
+    /// must not assume one.
+    fn defines_owned_union_box(&self, t: Temp) -> bool {
+        self.owned_union_box_def(t, 0)
+    }
+
+    fn owned_union_box_def(&self, t: Temp, depth: u32) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        for b in &self.blocks {
+            for i in &b.instructions {
+                match i {
+                    Instruction::Call { dst, .. } | Instruction::CloneBox { dst, .. } | Instruction::CallIntrinsic { dst, .. }
+                        if *dst == t => return true,
+                    Instruction::Index { dst, obj_ty, key_ty, .. } if *dst == t => {
+                        return crate::ownership_verify::index_result_convention(obj_ty, key_ty) == Convention::Own;
+                    }
+                    // A merge of boxes is a fresh +1 when every incoming one is.
+                    Instruction::Phi { dst, incomings, .. } if *dst == t => {
+                        return !incomings.is_empty() && incomings.iter().all(|(x, _)| self.owned_union_box_def(*x, depth + 1));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
     fn is_owned_in_current_scope(&self, t: Temp) -> bool {
         self.scope_owned
             .last()

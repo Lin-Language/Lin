@@ -1981,8 +1981,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     if boxed == t
                         && !fresh_handle_shell
                         && expr_is_fresh_alloc(e)
-                        && lin_check::classify::classify(&ety).is_boxed_union()
-                        && lin_check::classify::classify(&elem_ty).is_boxed_union()
+                        && is_tagged_box_ty(&ety)
+                        && is_tagged_box_ty(&elem_ty)
                     {
                         fresh_box_shells.push(t);
                     }
@@ -2965,8 +2965,23 @@ pub(crate) fn free_transient_test_box(raw: Temp, val_temp: Temp, val_ty: &Type, 
         return;
     }
     match crate::lower::plan(val_ty, &Type::TypeVar(u32::MAX)) {
-        Some(crate::lower::ConvKind::Box) => builder.emit(Instruction::FreeBoxShell { val: val_temp }),
+        // `lin_box_record` RETAINS the packed record it boxes, so that box owns a reference of its own
+        // and is released in full even though the conversion is classed `Box`.
+        Some(crate::lower::ConvKind::Box) if !is_sealed_scalar_repr(val_ty) => {
+            builder.emit(Instruction::FreeBoxShell { val: val_temp })
+        }
         Some(_) => builder.emit(Instruction::Release { val: val_temp, ty: Type::TypeVar(u32::MAX) }),
         None => {}
     }
+}
+
+/// A type whose value really is a heap `TaggedVal*` box: a `Union` or a `TypeVar` that is not a
+/// `*SumNode` (sum), a raw nullable record/sum or a named-nullable. A `Named` alias is NOT one: it
+/// is a raw pointer (a sealed record or a sum node) and freeing it as a box frees the live value.
+fn is_tagged_box_ty(ty: &Type) -> bool {
+    matches!(ty, Type::Union(_) | Type::TypeVar(_))
+        && !crate::repr::sum_type_eligible(ty)
+        && !is_nullable_sum(ty)
+        && !is_nullable_sealed_record(ty)
+        && !crate::repr::is_named_nullable_union(ty)
 }
