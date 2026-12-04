@@ -278,6 +278,15 @@ impl<'ctx> Codegen<'ctx> {
         src_repr: &lin_ir::repr::Repr,
         llvm_fn: inkwell::values::FunctionValue<'ctx>,
     ) -> BasicValueEnum<'ctx> {
+        // A packed value coerced to `Null` is DISCARDED (a function whose body ends in an assignment
+        // expression but is declared `: Null`, e.g. `set`): produce the null constant, never the
+        // materialisation (a fresh map the discard would leak).
+        if matches!(to_ty, Type::Null)
+            && !matches!(from_ty, Type::Null)
+            && (Self::sealed_fields(from_ty).is_some() || Self::sealed_array_elem(from_ty).is_some())
+        {
+            return self.context.ptr_type(AddressSpace::default()).const_null().into();
+        }
         // The conversion table (`lin_ir::conv::repr_conversions`) lists, in order, the repr-dependent
         // conversions whose static guard holds for this (source repr, from, to); an executor may still
         // decline on the LLVM value's shape, and the type-driven cascade is the final fallback.

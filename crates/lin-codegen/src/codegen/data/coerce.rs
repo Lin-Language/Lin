@@ -91,7 +91,8 @@ impl<'ctx> Codegen<'ctx> {
                 // A map target goes through `lin_to_map`, which RETAINS a TAG_MAP payload (or
                 // materialises a fresh map): not an alias, the box must be released in full.
                 Type::Map { .. } => false,
-                Type::Object { .. } => Self::sealed_scalar_fields(inner_to).is_none(),
+                // A sealed record is projected, an unsealed object forced to a fresh map: neither aliases.
+                Type::Object { .. } => false,
                 // Only a sealed-RECORD array target is projected (a fresh packed array,
                 // `sealed_array_project_owned`); an array of sums / unions / nested arrays is a bare
                 // `unbox_ptr` alias. Using `ty_contains_sealed` here treated `E[]` (E a sum, whose

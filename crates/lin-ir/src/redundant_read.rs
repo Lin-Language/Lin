@@ -239,10 +239,13 @@ fn run_fn(func: &mut LinFunction) {
                     }
                 }
                 Instruction::Coerce { dst, src, .. } => {
-                    // A coerce may change representation; conservatively NOT an alias.
-                    // The dst is a new distinct value (no carry for CSE purposes).
+                    // A coerce may change representation; conservatively NOT an alias for CSE.
+                    // But a packed record boxed into `AnyVal` / a keep-packed union, or cast through the
+                    // identity Coerce into `R | Null`, IS the same struct as `src`: a write through `dst`
+                    // is a write to `src`. So `src` ESCAPES here and a later write through any other
+                    // alias evicts its cached reads.
+                    escaped.insert(alias_root(*src, &alias_map));
                     alias_map.insert(*dst, *dst);
-                    let _ = src;
                 }
                 Instruction::Phi { dst, incomings, .. } => {
                     // Cross-block merges: treat as opaque (not an alias within the block).
@@ -250,8 +253,37 @@ fn run_fn(func: &mut LinFunction) {
                     let _ = incomings;
                 }
 
+                // A value stored into a freshly built record / array is reachable through that container
+                // from now on (`{ "f": orig }` then `w["f"]` is `orig` itself, since packed records are
+                // stored by pointer): it ESCAPES, so a later write through any other alias evicts its
+                // cached reads.
+                Instruction::MakeObject { dst, fields, spreads, computed_fields, .. } => {
+                    for (_, v) in fields {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    for v in spreads {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    for (k, v) in computed_fields {
+                        escaped.insert(alias_root(*k, &alias_map));
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    alias_map.insert(*dst, *dst);
+                }
+                Instruction::MakeArray { dst, elements, spreads, .. } => {
+                    for v in elements {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    for (_, v) in spreads {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    alias_map.insert(*dst, *dst);
+                }
+
                 // FieldSet: invalidate available reads on the object (and its aliases).
-                Instruction::FieldSet { object, .. } => {
+                Instruction::FieldSet { object, value, .. } => {
+                    // The stored value is reachable through `object` from now on.
+                    escaped.insert(alias_root(*value, &alias_map));
                     let obj_root = alias_root(*object, &alias_map);
                     // Also invalidate reads on any temp that was loaded from the SAME container slot
                     // as `object` — they are aliases of `object` through the container path.
@@ -259,7 +291,9 @@ fn run_fn(func: &mut LinFunction) {
                 }
 
                 // IndexSet: invalidate available reads on the object (and its aliases).
-                Instruction::IndexSet { object, .. } => {
+                Instruction::IndexSet { object, value, .. } => {
+                    // The stored value is reachable through `object` from now on.
+                    escaped.insert(alias_root(*value, &alias_map));
                     let obj_root = alias_root(*object, &alias_map);
                     // Also invalidate reads on any temp that was loaded from the SAME container slot
                     // as `object` — they are aliases of `object` through the container path.

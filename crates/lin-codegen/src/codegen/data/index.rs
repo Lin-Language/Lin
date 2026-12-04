@@ -1370,7 +1370,11 @@ impl<'ctx> Codegen<'ctx> {
             // the lowerer redirects all compile-time-literal keys to FieldSet before this.
             // All dynamic objects are TAG_MAP (LinMap*); route dynamic-key writes through lin_map_set.
             Type::Object { .. } | Type::Named(_) => {
-                if obj.is_pointer_value() && key.is_pointer_value() {
+                if obj.is_pointer_value() && key.is_pointer_value() && Self::sealed_scalar_fields(obj_ty).is_some() {
+                    // A PACKED record written through a runtime key: store by name.
+                    let key_str = resolve_obj_key(self, key);
+                    self.emit_record_set_by_name(obj, key_str, value, val_ty, val_repr);
+                } else if obj.is_pointer_value() && key.is_pointer_value() {
                     let key_str = resolve_obj_key(self, key);
                     self.emit_map_set(obj, key_str, value, val_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque());
                 }
@@ -1562,6 +1566,58 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(owned_set, &[arr.into(), idx.into(), boxed.into()], "");
     }
 
+    /// Store `value` into the packed record `obj` through a RUNTIME key (`lin_record_set_field`): the
+    /// value is boxed BY REPR for the call (the runtime retains what it keeps; the box is reclaimed
+    /// here): a raw nullable record / `S | Null` / sum node is boxed from its raw pointer, a packed
+    /// record by pointer (`TAG_RECORD`, so a same-layout record is aliased), a packed array
+    /// keep-packed, a boxed union as is.
+    pub(crate) fn emit_record_set_by_name(
+        &mut self,
+        obj: BasicValueEnum<'ctx>,
+        key_str: BasicValueEnum<'ctx>,
+        value: BasicValueEnum<'ctx>,
+        val_ty: &Type,
+        val_repr: &lin_ir::repr::Repr,
+    ) {
+    let ptr_ty = self.context.ptr_type(AddressSpace::default());
+    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+    enum Rel { None, All, Shell }
+    let (val_tagged, rel) = if value.is_pointer_value() && val_repr.nullable_sumnode_sum_ty().is_some() {
+        let sum_ty = val_repr.nullable_sumnode_sum_ty().unwrap().clone();
+        (self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn), Rel::All)
+    } else if value.is_pointer_value() && val_repr.sumnode_sum_ty().is_some() {
+        let sum_ty = val_repr.sumnode_sum_ty().unwrap().clone();
+        let o = self.sumnode_materialize_to_object(value, &sum_ty, llvm_fn);
+        (self.box_map_of(o), Rel::All)
+    } else if value.is_pointer_value() && val_repr.nullable_record_fields().is_some() {
+        (self.box_nullable_record(value.into_pointer_value(), llvm_fn), Rel::All)
+    } else if value.is_pointer_value() && Self::sealed_fields(val_ty).is_some() {
+        (self.builder.call(self.rt.box_record, &[value.into()], "rk_boxrec").try_as_basic_value().unwrap_basic(), Rel::All)
+    } else if value.is_pointer_value() && val_repr.packed_sealed_array_layout().is_some() {
+        (self.compile_ir_box_keep_packed(value, true), Rel::Shell)
+    } else if Self::is_union_type(val_ty) {
+        (value, Rel::None)
+    } else {
+        let b = self.box_value(value, val_ty);
+        let materialised = Self::sealed_array_elem(val_ty).is_some() || Self::is_sum_type(val_ty);
+        (b, if materialised { Rel::All } else { Rel::Shell })
+    };
+    let f = self.get_or_declare_fn("lin_record_set_field",
+        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+    self.builder.call(f, &[obj.into(), key_str.into(), val_tagged.into()], "");
+    if val_tagged.is_pointer_value() {
+        match rel {
+            Rel::None => {}
+            Rel::All => { self.builder.call(self.rt.tagged_release, &[val_tagged.into()], ""); }
+            Rel::Shell => {
+                let free_shell = self.get_or_declare_fn("lin_tagged_free_box",
+                    self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                self.builder.call(free_shell, &[val_tagged.into()], "");
+            }
+        }
+    }
+    }
+
     /// String-keyed store into a union/`T|Null` container that may hold a Json object/map (TAG_MAP)
     /// or sealed record (TAG_RECORD). This is the write analogue of the tag-dispatched read in
     /// `compile_ir_index`: a NESTED typed map's inner write (`outer[a][b] = v`, where `outer[a]`
@@ -1613,9 +1669,17 @@ impl<'ctx> Codegen<'ctx> {
         // there is no packed buffer to keep-pack — pass the fail-safe boxed repr.
         self.emit_map_set(container, key_str, value, val_ty, &elem, &lin_ir::repr::Repr::boxed_opaque());
         self.builder.unconditional_branch(mrg);
-        // Non-TAG_MAP fallback (e.g. TAG_RECORD): route through map_set for uniformity.
+        // A boxed PACKED record (TAG_RECORD): its payload is a sealed struct, NOT a map, so the write
+        // goes by name (`lin_record_set_field`); any other non-map payload is a null/scalar and ignored.
         self.builder.position_at_end(obj_b);
-        self.emit_map_set(container, key_str, value, val_ty, &elem, &lin_ir::repr::Repr::boxed_opaque());
+        let is_rec = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(lin_common::tags::TAG_RECORD as u64, false), "set_is_rec");
+        let rec_b = self.context.append_basic_block(llvm_fn, "set_rec");
+        let skip_b = self.context.append_basic_block(llvm_fn, "set_skip");
+        self.builder.conditional_branch(is_rec, rec_b, skip_b);
+        self.builder.position_at_end(rec_b);
+        self.emit_record_set_by_name(container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(skip_b);
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(mrg);
     }

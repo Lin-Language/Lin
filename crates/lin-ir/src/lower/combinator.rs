@@ -4822,6 +4822,14 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
 /// For sealed-record elements: sealed-ptr buffers (`ArrayAllocateFilled` seeded from `arr[0]`,
 /// then overwritten element-by-element via `IndexSet`; merge and copy-back use `Index`/`IndexSet`
 /// which call `lin_sealed_ptr_array_set` — retain-before-release, RC-safe even when src == dst).
+/// Release the fresh +1 a packed-record-array `Index` read hands back (the sealed-record sort path
+/// reads elements with raw `Index` instructions, so nothing registered them for scope-exit release).
+fn release_sealed_elem_read(t: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
+    if is_sealed_scalar_repr(elem_ty) {
+        builder.emit(Instruction::Release { val: t, ty: elem_ty.clone() });
+    }
+}
+
 pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let arr_ty = args[0].ty();
     // Element type — from the array's static element type.
@@ -4948,6 +4956,9 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
             args: vec![n_i32, fill], ret_ty: result_type.clone(),
         });
         builder.register_owned(work, result_type.clone());
+        // The seed read (`arr[0]`, a fresh +1; or the null placeholder, a no-op release) was retained
+        // into every slot by the allocation: drop its own reference.
+        release_sealed_elem_read(fill, &elem_ty, builder);
 
         // COPY-IN: out[i] = arr[i] and work[i] = arr[i] for i in 0..n.
         // IndexSet retains arr[i] and releases the fill value previously at that slot.
@@ -4974,6 +4985,8 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
             });
             builder.emit(Instruction::IndexSet { object: out, key: i, value: elem, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
             builder.emit(Instruction::IndexSet { object: work, key: i, value: elem, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+            // The packed-array `Index` read is a fresh +1 (both slots took their own reference).
+            release_sealed_elem_read(elem, &elem_ty, builder);
             builder.emit(Instruction::Binary { dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
             builder.terminate(Terminator::Jump(header));
             builder.switch_to(exit);
@@ -5068,6 +5081,9 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let (cmp_raw, cmp_ty) = inline_lambda_body(&lam_params, &lam_body, &[(a_val, elem_ty.clone()), (b_val, elem_ty.clone())], builder, ctx);
     // The comparator returns an Int32 cmp value; coerce a boxed/widened result to a concrete Int32.
     let cmp_i32 = coerce_arg_to_param_repr(cmp_raw, &cmp_ty, &Type::Int32, builder);
+    // The two element reads are fresh +1 (the comparator only borrowed them).
+    release_sealed_elem_read(a_val, &elem_ty, builder);
+    release_sealed_elem_read(b_val, &elem_ty, builder);
     let zero32 = builder.const_temp(Const::Int(0, Type::Int32));
     let take_left = builder.alloc_temp(Type::Bool);
     builder.emit(Instruction::Binary { dst: take_left, op: BinOp::LtEq, lhs: cmp_i32, rhs: zero32, operand_ty: Type::Int32, ty: Type::Bool });
@@ -5078,6 +5094,7 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let lv = builder.alloc_temp(elem_ty.clone());
     builder.emit(Instruction::Index { dst: lv, object: out, key: mi, obj_ty: result_type.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
     builder.emit(Instruction::IndexSet { object: work, key: mk, value: lv, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+    release_sealed_elem_read(lv, &elem_ty, builder);
     let mi_inc = builder.alloc_temp(Type::Int64);
     builder.emit(Instruction::Binary { dst: mi_inc, op: BinOp::Add, lhs: mi, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
     builder.terminate(Terminator::Jump(m_advance));
@@ -5088,6 +5105,7 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let rv = builder.alloc_temp(elem_ty.clone());
     builder.emit(Instruction::Index { dst: rv, object: out, key: mj, obj_ty: result_type.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
     builder.emit(Instruction::IndexSet { object: work, key: mk, value: rv, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+    release_sealed_elem_read(rv, &elem_ty, builder);
     let mj_inc = builder.alloc_temp(Type::Int64);
     builder.emit(Instruction::Binary { dst: mj_inc, op: BinOp::Add, lhs: mj, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
     builder.terminate(Terminator::Jump(m_advance));
@@ -5128,6 +5146,7 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let wv = builder.alloc_temp(elem_ty.clone());
         builder.emit(Instruction::Index { dst: wv, object: work, key: i, obj_ty: result_type.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
         builder.emit(Instruction::IndexSet { object: out, key: i, value: wv, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+        release_sealed_elem_read(wv, &elem_ty, builder);
         builder.emit(Instruction::Binary { dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
         builder.terminate(Terminator::Jump(header));
         builder.switch_to(exit);

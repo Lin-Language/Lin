@@ -8252,7 +8252,7 @@ fn test_index_assign() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 
-val hasBeenSeen = { "Linus": false }
+val hasBeenSeen: { String: Boolean } = { "Linus": false }
 val name = "Linus"
 hasBeenSeen[name] = true
 print(toString(hasBeenSeen[name]))
@@ -20700,13 +20700,13 @@ val main = () =>
   push(x, 99)
   print("proj=${length(o2["a"])}")
 
-  var o3 = { "a": [1, 2] }
-  val y = o3["a"]
+  var o3: { String: Int32[] } = { "a": [1, 2] }
+  val y = o3["a"] ?? []
   o3["b"] = [0]
   o3["c"] = [0]
   o3["d"] = [0]
   push(y, 99)
-  print("grow=${length(y)}/${length(o3["a"])}")
+  print("grow=${length(y)}/${length(o3["a"] ?? [])}")
 
 main()
 "#;
@@ -28608,7 +28608,9 @@ val k = "x"
 val m = { ...p, [k]: 1 }
 val s: Boolean = m
 "#);
-    assert!(err.contains("{ String: AnyVal }"), "got: {err}");
+    // An un-annotated record union is a union of two packed records (not an open object), so the
+    // merged value type is the precise union of every member's field types.
+    assert!(err.contains("{ String: String | Boolean | Int32 }"), "got: {err}");
     let output = run(r#"import { print } from "std/io"
 val c = true
 val p = if c then { "kind": "a", "n": "str" } else { "kind": "b", "z": false }
@@ -41002,4 +41004,516 @@ fn test_entry_imported_back_array_read_in_loop_is_linear_not_copied() {
     let out = run_entry_cycle("lin", main_src, b_src);
     assert_eq!(out.trim(), "499950000", "{out}");
     assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
+}
+
+// ── Stage 7 step 2 (decision 2): anonymous and un-annotated record types are packed ────────────
+
+#[test]
+fn test_s7b_unannotated_record_literal_keeps_identity_through_crossings_issue_291() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val orig = { "x": 1, "name": "p" }
+val f = () => orig
+val c = f()
+c["x"] = 99
+print(orig["x"])
+val w: { "f": { "x": Int32, "name": String } } = { "f": orig }
+val back = w["f"]
+back["x"] = 7
+print(orig["x"])
+val m: { String: { "x": Int32, "name": String } } = { "k": orig }
+val got = m["k"] ?? orig
+got["x"] = 8
+print(orig["x"])
+"#);
+    assert_eq!(output, vec!["99", "7", "8"]);
+}
+
+#[test]
+fn test_s7b_nullable_record_in_anonymous_record_field_round_trips_issue_289() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "x": Int32, "name": String }
+val c0 = (): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val w1: { "f": P | Null } = { "f": v0 }
+  val v1: P | Null = w1["f"]
+  print("c0 ${toString(v1)}")
+  val n0: P | Null = null
+  val w2: { "f": P | Null } = { "f": n0 }
+  print("c1 ${toString(w2["f"])}")
+  null
+c0()
+"#);
+    assert_eq!(output, vec![r#"c0 {"x": 2, "name": "q"}"#, "c1 null"]);
+}
+
+#[test]
+fn test_s7b_if_join_of_records_with_different_layouts_keeps_every_field() {
+    // Collapsing `{ a, b }` into the structurally compatible `{ a }` narrowed it by copy and dropped
+    // `b` for any later dynamic use.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val mk = (c: Boolean): AnyVal =>
+  if c then
+    { "type": "no-path" }
+  else
+    { "type": "ok", "path": ["A"], "distance": 42 }
+print(toString(mk(false)))
+print(toString(mk(true)))
+"#);
+    assert_eq!(output, vec![r#"{"type": "ok", "path": ["A"], "distance": 42}"#, r#"{"type": "no-path"}"#]);
+}
+
+#[test]
+fn test_s7b_anyval_expected_literal_stays_a_dynamic_map() {
+    // A literal handed to an `AnyVal` slot is wire-shaped data: decoding it converts integral numbers.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Item = { "id": Int32, "price": Float64 }
+val q = Item.fromJson({ "id": 1, "price": 3 })
+match q
+  is Error => print("ERR")
+  is Item => print(q["price"])
+val raw: AnyVal = { "id": 2, "price": 5 }
+val q2 = Item.fromJson(raw)
+match q2
+  is Error => print("ERR2")
+  is Item => print(q2["price"])
+"#);
+    assert_eq!(output, vec!["3.0", "5.0"]);
+}
+
+#[test]
+fn test_s7b_boxed_record_narrows_to_an_open_object_and_a_sum() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type RF = { "type": "ok", "path": String[], "distance": Int32 }
+type RN = { "type": "no-path" }
+type SR = RF | RN
+val mk = (to: String): AnyVal =>
+  if to == "Z" then
+    { "type": "no-path" }
+  else
+    { "type": "ok", "path": [to], "distance": 42 }
+val solve = (to: String): SR => mk(to)
+match solve("A")
+  is RF => print("found")
+  is RN => print("none")
+val err = (c: Boolean): AnyVal =>
+  if c then { "type": "error", "message": "template missing" } else "plain"
+val h: String | Error = err(true)
+match h
+  is Error => print("template error: ${h["message"]}")
+  else => print("ok")
+"#);
+    assert_eq!(output, vec!["found", "template error: template missing"]);
+}
+
+#[test]
+fn test_s7b_length_and_spread_of_a_boxed_record() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { length } from "std/array"
+type P = { "x": Int32 }
+type Q = { "y": Int32 }
+val k = "a"
+val f = (b: Boolean): P | Q => if b then { "x": 1 } else { "y": 2 }
+val j: AnyVal = { "a": 1 }
+val r = { "u": 1, "v": 2 }
+val boxed: AnyVal = r
+print(length(boxed))
+print({ ...f(true), [k]: 1 })
+print({ ...f(false), [k]: 1 })
+"#);
+    assert_eq!(output, vec!["2", r#"{"x": 1, "a": 1}"#, r#"{"y": 2, "a": 1}"#]);
+}
+
+#[test]
+fn test_s7b_unannotated_record_or_null_merge_is_a_nullable_record() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+val f = (i: Int32): Int32 =>
+  val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
+  match r
+    is P => 1
+    else => 0
+print(f(2))
+print(f(3))
+"#);
+    assert_eq!(output, vec!["1", "0"]);
+}
+
+#[test]
+fn test_s7b_records_of_different_field_order_compare_equal() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+print(toString({ "a": 1, "b": 2 } == { "b": 2, "a": 1 }))
+print(toString({ "a": 1, "b": 2 } == { "b": 3, "a": 1 }))
+"#);
+    assert_eq!(output, vec!["true", "false"]);
+}
+
+#[test]
+fn test_s7b_push_a_record_literal_into_an_array_held_as_anyval() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { length, push } from "std/array"
+val main = () =>
+  var results: AnyVal = {}
+  results["A"] = []
+  val bA = results["A"]
+  push(bA, { "label": "A" })
+  print("A=${length(bA)}")
+main()
+"#);
+    assert_eq!(output, vec!["A=1"]);
+}
+
+#[test]
+fn test_s7b_anonymous_param_still_shares_a_wider_record() {
+    // D3a: an anonymous PARAMETER type stays structural (specialised per layout), so a wider
+    // un-annotated record is shared with the callee, not copied.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val setX = (r: { "x": Int32 }) =>
+  r["x"] = 99
+val w = { "x": 1, "y": 2 }
+setX(w)
+print("x=${w["x"]} y=${w["y"]}")
+"#);
+    assert_eq!(output, vec!["x=99 y=2"]);
+}
+
+#[test]
+fn test_s7b_set_and_sort_of_packed_record_arrays_do_not_leak() {
+    // `set` discarded its materialised result (a map per call) and the inline merge sort never released
+    // its element reads: ~1 KB per `set`, ~130 B per sort (also on master, for named records).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { set, sort } from "std/array"
+type V = { "v": Int32 }
+val cp = (src: V[], dst: V[], k: Int32, n: Int32): Null =>
+  if k >= n then
+    null
+  else
+    set(dst, k, src[k])
+    cp(src, dst, k + 1, n)
+var t = 0
+range(0, 1500000).for(i =>
+  val a: { "v": Int32 }[] = [{ "v": 7 }, { "v": 5 }, { "v": 5 }, { "v": 5 }]
+  val b: V[] = [{ "v": 1 }, { "v": 1 }, { "v": 1 }, { "v": 1 }]
+  cp(a, b, 0, 4)
+  val c = sort(a, (x, y) => x["v"] - y["v"])
+  t = t + b[0]["v"] + c[3]["v"]
+)
+print(t)
+"#);
+    assert_eq!(output, vec!["21000000"]);
+}
+
+#[test]
+fn test_s7b_yaml_stringify_all_accepts_an_array_of_unannotated_records() {
+    let output = run(r#"import { print } from "std/io"
+import { stringifyAll } from "std/yaml"
+print(stringifyAll([{ "a": 1 }, { "b": 2 }]))
+"#);
+    assert!(output.join("\n").contains("a: 1"), "{output:?}");
+}
+
+// ── #320 review ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_s7b_same_field_set_in_a_different_order_is_repacked_not_reused() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (c: Boolean): Int32 =>
+  val r = if c then { "a": 1, "b": 10 } else { "b": 20, "a": 2 }
+  r["a"] * 100 + r["b"]
+print(f(true))
+print(f(false))
+type T = { "a": Int32, "b": Int32 }
+val one = { "b": 3, "a": 4 }
+val two: T = one
+print(two["a"] * 100 + two["b"])
+val arr: T[] = [{ "a": 1, "b": 11 }, { "b": 22, "a": 2 }]
+print(arr[1]["a"] * 100 + arr[1]["b"])
+val xs = [{ "a": 1, "b": 11 }, { "b": 22, "a": 2 }]
+print(xs[1]["a"] * 100 + xs[1]["b"])
+val g = (): T =>
+  val x = { "b": 7, "a": 5 }
+  x
+print(g()["a"] * 100 + g()["b"])
+"#);
+    assert_eq!(output, vec!["110", "220", "403", "222", "222", "507"]);
+}
+
+#[test]
+fn test_s7b_record_join_with_a_numeric_field_of_a_different_width_widens() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (c: Boolean) =>
+  val p = if c then { "x": 1 } else { "x": 1.5 }
+  p["x"] * 2
+print(f(true))
+print(f(false))
+val g = (c: Boolean) =>
+  val p = if c then { "x": 1, "y": "s" } else { "y": "t", "x": 2.5 }
+  p["x"] * 2
+print(g(true))
+print(g(false))
+val h = (c: Boolean) =>
+  val p = if c then { "x": 1 } else { "x": 5i64 }
+  p["x"] * 2
+print(h(false))
+"#);
+    assert_eq!(output, vec!["2.0", "3.0", "2.0", "5.0", "10"]);
+}
+
+#[test]
+fn test_s7b_adding_a_field_or_writing_through_a_runtime_key_is_a_compile_error() {
+    let err = run_expect_err(r#"val counts = { "a": 0 }
+val w = "b"
+counts[w] = 1
+"#);
+    assert!(err.contains("runtime key") && err.contains("{ String: Int32 }"), "got: {err}");
+    let err = run_expect_err(r#"val p = { "a": 0 }
+p["zzz"] = 1
+"#);
+    assert!(err.contains("cannot add the field `zzz`") && err.contains("{ String:"), "got: {err}");
+    // The dictionary pattern works when annotated as a map.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val counts: { String: Int32 } = { "a": 0 }
+val w = "b"
+counts[w] = 1
+print(counts["b"])
+"#);
+    assert_eq!(output, vec!["1"]);
+}
+
+#[test]
+fn test_s7b_runtime_key_write_boxes_by_repr_and_aliases_a_packed_record() {
+    // Reached through a generic body (the checker rejects a direct runtime-key write to a record).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "x": Int32, "name": String }
+type H = { "n": Int32, "p": P, "q": P | Null, "s": String }
+val setk = <T, V>(o: T, k: String, v: V): Null =>
+  o[k] = v
+val h: H = { "n": 1, "p": { "x": 1, "name": "a" }, "q": null, "s": "s" }
+val np: P = { "x": 9, "name": "z" }
+setk(h, "p", np)
+np["x"] = 10
+print(h["p"]["x"])
+val other: P | Null = { "x": 5, "name": "o" }
+setk(h, "q", other)
+print(toString(h["q"]))
+setk(h, "n", 42)
+print(h["n"])
+setk(h, "s", "t")
+print(h["s"])
+"#);
+    assert_eq!(output, vec!["10", r#"{"x": 5, "name": "o"}"#, "42", "t"]);
+}
+
+fn run_failing_binary(src: &str) -> String {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&path, src).unwrap();
+    let c = lin_cmd().args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let out = std::process::Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(!out.status.success(), "expected a runtime fault");
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+#[test]
+fn test_s7b_runtime_key_write_of_the_wrong_kind_or_an_absent_key_faults() {
+    let prelude = "import { print } from \"std/io\"\nval setk = <T, V>(o: T, k: String, v: V): Null =>\n  o[k] = v\nval rec = { \"a\": \"x\", \"n\": 1 }\n";
+    let e = run_failing_binary(&format!("{prelude}setk(rec, \"a\", 5)\nprint(rec[\"a\"])\n"));
+    assert!(e.contains("not of the field's type"), "{e}");
+    let e = run_failing_binary(&format!("{prelude}setk(rec, \"zzz\", 5)\nprint(rec[\"a\"])\n"));
+    assert!(e.contains("cannot add the field `zzz`"), "{e}");
+}
+
+#[test]
+fn test_s7b_from_json_decodes_packed_records_at_every_level() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Item = { "id": Int32, "price": Float64 }
+type Box = { "items": Item[], "best": Item }
+val raw = { "items": [{ "id": 1, "price": 3 }, { "id": 2, "price": 4 }], "best": { "id": 3, "price": 5 } }
+val r = Box.fromJson(raw)
+match r
+  is Error => print("ERR")
+  is Box =>
+    print(r["items"][1]["price"])
+    print(r["best"]["price"] + 0.5)
+"#);
+    assert_eq!(output, vec!["4.0", "5.5"]);
+}
+
+#[test]
+fn test_s7b_cse_does_not_cache_a_read_across_a_stored_alias() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val orig = { "x": 1, "name": "p" }
+print(orig["x"])
+val w: { "f": { "x": Int32, "name": String } } = { "f": orig }
+val back = w["f"]
+back["x"] = 7
+print(orig["x"])
+val arr: { "x": Int32, "name": String }[] = [{ "x": 0, "name": "z" }]
+val o2 = { "x": 1, "name": "q" }
+print(o2["x"])
+arr[0] = o2
+val b2 = arr[0]
+b2["x"] = 8
+print(o2["x"])
+"#);
+    assert_eq!(output, vec!["1", "7", "1", "8"]);
+}
+
+#[test]
+fn test_s7b_record_store_into_a_record_field_keeps_the_source_owned() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "x": Int32 }
+type H = { "p": P }
+val h: H = { "p": { "x": 1 } }
+val q: P = { "x": 2 }
+h["p"] = q
+q["x"] = 3
+print(h["p"]["x"])
+"#);
+    assert_eq!(output, vec!["3"]);
+}
+
+#[test]
+fn test_s7b_record_returned_as_anyval_through_an_if_merge_is_not_stack_allocated() {
+    // An un-annotated `{ "k": i }` boxed into the `AnyVal` merge of an `if` chain escapes the frame: it
+    // must be heap allocated (ASan: stack-use-after-return on `is-type.test.lin`).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val any = (i: Int32): AnyVal =>
+  if i == 0 then
+    null
+  else if i == 1 then
+    [1, 2]
+  else
+    { "k": i }
+val m = any(7)
+print(m is Int32)
+print(m["k"])
+"#);
+    assert_eq!(output, vec!["false", "7"]);
+}
+
+// ── #320 second review ──────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_s7b_record_boxed_into_a_union_of_another_layout_is_heap_allocated() {
+    // Codegen boxes a packed record BY POINTER into any union that passes `union_keep_packed_record_safe`,
+    // whatever the source's layout; the escape analysis shares that gate, so `{a, b}` returned as
+    // `{a} | String` must not be stack allocated.
+    let src = r#"import { print } from "std/io"
+val f = (n: Int32): { "a": Int32 } | String =>
+  val r = { "a": n, "b": n }
+  r
+val x = f(3)
+match x
+  is String => print("s")
+  else => print(x["a"])
+"#;
+    let ir = build_ir(src);
+    let f = ir_function(&ir, "f");
+    assert!(!f.contains("sealed_stack"), "the escaping record must not live on the stack:\n{f}");
+    assert_eq!(run_rc_strict(src), vec!["3"]);
+}
+
+#[test]
+fn test_s7b_nested_record_of_a_different_field_order_is_projected_not_aliased() {
+    // `{ "in": { "y", "x" } }` and `{ "in": { "x", "y" } }` used to share one named descriptor (the nested
+    // layout was not part of its key), so a push through `AnyVal` kept the source's nested layout.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+type T = { "in": { "x": Int32, "y": String } }
+val src = { "in": { "y": "s", "x": 2 } }
+val a: AnyVal = src
+val ts: T[] = [{ "in": { "x": 1, "y": "q" } }]
+val d: AnyVal = ts
+push(d, a)
+print(ts[1]["in"]["x"])
+print(ts[1]["in"]["y"])
+"#);
+    assert_eq!(output, vec!["2", "s"]);
+}
+
+#[test]
+fn test_s7b_closed_key_sets_may_be_written_through_a_variable_key() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type K = "a" | "b"
+type I = { K: Int32 }
+val o: I = { "a": 1, "b": 2 }
+val k: K = "b"
+o[k] = 5
+print(o["a"])
+print(o["b"])
+type N = 1 | 2
+type M = { N: String }
+val m: M = { "1": "p", "2": "q" }
+m[2] = "x"
+print(m["1"])
+print(m["2"])
+"#);
+    assert_eq!(output, vec!["1", "5", "p", "x"]);
+    // A key set that names an absent field is still an error.
+    let err = run_expect_err(r#"type K = "a" | "z"
+type I = { "a": Int32, "b": Int32 }
+val o: I = { "a": 1, "b": 2 }
+val k: K = "a"
+o[k] = 5
+"#);
+    assert!(err.contains("cannot add the field `z`"), "got: {err}");
+}
+
+#[test]
+fn test_s7b_an_anonymous_record_parameter_cannot_gain_a_field_either() {
+    let err = run_expect_err(r#"val f = (o: { "x": Int32 }) =>
+  o["y"] = 1
+val w = { "x": 1, "y": 0 }
+f(w)
+"#);
+    assert!(err.contains("cannot add the field `y`") && err.contains("{ String:"), "got: {err}");
+    let err = run_expect_err(r#"val f = (o: { "x": Int32 }, k: String) =>
+  o[k] = 1
+"#);
+    assert!(err.contains("runtime key"), "got: {err}");
+}
+
+#[test]
+fn test_s7b_cse_does_not_cache_a_read_across_a_record_boxed_to_anyval() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val main = () =>
+  var r = { "x": 1 }
+  val a: AnyVal = r
+  val before = r["x"]
+  a["x"] = 5
+  print(before)
+  print(r["x"])
+main()
+"#);
+    assert_eq!(output, vec!["1", "5"]);
+}
+
+#[test]
+fn test_s7b_runtime_key_write_accepts_null_for_a_nullable_record_field() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "x": Int32 }
+type H = { "n": Int32, "q": P | Null }
+val setk = <T, V>(o: T, k: String, v: V): Null =>
+  o[k] = v
+val h: H = { "n": 1, "q": { "x": 4 } }
+setk(h, "q", null)
+print(toString(h["q"]))
+val p: P = { "x": 6 }
+setk(h, "q", p)
+print(toString(h["q"]))
+"#);
+    assert_eq!(output, vec!["null", r#"{"x": 6}"#]);
 }

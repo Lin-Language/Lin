@@ -780,6 +780,26 @@ are pointer-backed (each element a shared sealed pointer), so `push` shares rath
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
 
+**Anonymous and un-annotated records are packed too (ADR-121).** The inferred type of a
+record literal (`val r = { "id": 1, "name": "x" }`) and an anonymous record annotation
+(`{ "x": Int32 }`, `{ "f": P }`, `{ "x": Int32 }[]`) are packed structs of their field list, with
+the same reference semantics as a named record (so a record stored into an anonymous
+record field is the same record when read back). Three forms keep the old behaviour: an
+anonymous **function parameter** type is *structural* (a wider record is shared with the
+callee, not copied), a literal written where `AnyVal` is expected is wire-shaped data (a
+string-keyed map), and a literal with a spread. Like a named record, a packed record
+has a **fixed set of fields**, and the compiler enforces it:
+
+- writing a field the record does not have is a compile error (`p["zzz"] = 1`);
+- writing through a runtime key (`r[k] = v` with a non-literal `k`) is a compile error, unless the key's type is a closed set of string literals that are all fields (`type K = "a" | "b"`);
+- both apply equally to an anonymous record parameter (`(o: { "x": Int32 }) => o["y"] = 1` is an error);
+- both messages suggest annotating the value as a map, which is the dictionary type:
+  `val counts: { String: Int32 } = { "a": 0 }`, after which `counts[w] = 1` works.
+
+Nothing is ever dropped silently: if a runtime-key write reaches a packed record anyway (a
+generic body specialised to a record), it stores into the named field, and faults at run time
+if the field does not exist or the value is not of the field's type.
+
 When a record value flows into a slot whose static type is the dynamic top type
 `AnyVal` or a union, it is not materialized into a string-keyed object — it is
 carried as a runtime-tagged sealed pointer (`TAG_RECORD`; `T | Null` over a record

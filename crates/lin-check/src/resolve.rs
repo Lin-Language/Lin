@@ -99,11 +99,11 @@ fn resolve_type_inner(
                     }
                 }
             }
-            Ok(Type::object(merged))
+            Ok(Type::object_sealing(merged))
         }
         TypeExpr::Function(params, ret, _span) => {
             let param_types: Result<Vec<Type>, (Span, String, Option<String>)> =
-                params.iter().map(|p| resolve_type_inner(p, env, visiting)).collect();
+                params.iter().map(|p| resolve_type_inner(p, env, visiting).map(Type::open_param)).collect();
             let ret_type = resolve_type_inner(ret, env, visiting)?;
             // Type annotations cannot express default arguments, so every declared
             // parameter is required.
@@ -118,7 +118,7 @@ fn resolve_type_inner(
                 let ty = resolve_type_inner(type_expr, env, visiting)?;
                 resolved.insert(key.clone(), ty);
             }
-            Ok(Type::object(resolved))
+            Ok(Type::object_sealing(resolved))
         }
         TypeExpr::IndexSig(key, value, span) => {
             // `{ K: V }` — index-signature form. The key type-expr (which may be a type alias) is
@@ -185,13 +185,13 @@ fn resolve_type_inner(
                 for k in int_keys {
                     fields.insert(k.to_string(), val_ty.clone());
                 }
-                Ok(Type::object(fields))
+                Ok(Type::object_sealing(fields))
             } else if let Some(literals) = closed_string_literal_set(&key_ty) {
                 let mut fields = IndexMap::new();
                 for k in literals {
                     fields.insert(k, val_ty.clone());
                 }
-                Ok(Type::object(fields))
+                Ok(Type::object_sealing(fields))
             } else if matches!(&key_ty, Type::TypeVar(id) if (9001..u32::MAX).contains(id)) {
                 // A QUANTIFIED GENERIC key type-parameter `<K>` in `{ K: V }`. This is NOT spellable
                 // as a free inference var — only a function's own type parameter resolves into this
@@ -311,7 +311,7 @@ fn resolve_utility_operator(
                     Type::flatten_union(vec![v.clone(), Type::Null]),
                 );
             }
-            Ok(Type::object(out))
+            Ok(Type::object_sealing(out))
         }
         "Required" => {
             expect_arity(1)?;
@@ -320,7 +320,7 @@ fn resolve_utility_operator(
             for (k, v) in fields {
                 out.insert(k.clone(), strip_null(v));
             }
-            Ok(Type::object(out))
+            Ok(Type::object_sealing(out))
         }
         "Pick" => {
             expect_arity(2)?;
@@ -338,7 +338,7 @@ fn resolve_utility_operator(
                     out.insert(k.clone(), v.clone());
                 }
             }
-            Ok(Type::object(out))
+            Ok(Type::object_sealing(out))
         }
         "Omit" => {
             expect_arity(2)?;
@@ -351,7 +351,7 @@ fn resolve_utility_operator(
                     out.insert(k.clone(), v.clone());
                 }
             }
-            Ok(Type::object(out))
+            Ok(Type::object_sealing(out))
         }
         "NonNullable" => {
             expect_arity(1)?;
@@ -399,7 +399,7 @@ fn resolve_utility_operator(
                 for k in literals {
                     fields.insert(k, val_ty.clone());
                 }
-                Ok(Type::object(fields))
+                Ok(Type::object_sealing(fields))
             } else {
                 Err((
                     span,
@@ -892,14 +892,16 @@ mod sealed_marker_tests {
     }
 
     #[test]
-    fn anonymous_object_literal_is_unsealed() {
-        // An inline `{ "x": Int32 }` annotation is an anonymous structural type → UNSEALED.
+    fn anonymous_object_literal_is_sealed() {
+        // An inline `{ "x": Int32 }` annotation is a packed record (ADR-121); only a function parameter
+        // position stays structural (`Type::open_param`).
         let mut obj_fields = Vec::new();
         obj_fields.push(("x".to_string(), TypeExpr::Named("Int32".to_string(), Span::dummy())));
         let te = TypeExpr::Object(obj_fields, Span::dummy());
         let env = TypeEnv::new();
         let resolved = resolve_type(&te, &env).expect("anon object resolves");
-        assert_eq!(sealed_of(&resolved), Some(false), "anonymous literal must be UNSEALED");
+        assert_eq!(sealed_of(&resolved), Some(true), "anonymous record type must be SEALED");
+        assert_eq!(sealed_of(&resolved.clone().open_param()), Some(false), "a parameter position stays structural");
     }
 
     #[test]
@@ -922,9 +924,8 @@ mod sealed_marker_tests {
     }
 
     #[test]
-    fn intersection_merges_record_fields_unsealed() {
-        // `{ "a": Int32 } & { "b": Int32 }` resolves to a Type::Object with BOTH fields, UNSEALED
-        // (sealing happens only on the named-annotation path via expand_named_body).
+    fn intersection_merges_record_fields_sealed() {
+        // `{ "a": Int32 } & { "b": Int32 }` resolves to a Type::Object with BOTH fields, SEALED (ADR-121).
         let te = TypeExpr::Intersection(
             vec![obj_te(&[("a", "Int32")]), obj_te(&[("b", "Int32")])],
             Span::dummy(),
@@ -934,7 +935,7 @@ mod sealed_marker_tests {
         match &resolved {
             Type::Object { fields, sealed, .. } => {
                 assert!(fields.contains_key("a") && fields.contains_key("b"));
-                assert_eq!(*sealed, false, "inline intersection must be UNSEALED");
+                assert_eq!(*sealed, true, "inline intersection is a packed record");
             }
             other => panic!("expected Object, got {:?}", other),
         }

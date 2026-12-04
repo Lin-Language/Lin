@@ -495,6 +495,23 @@ pub unsafe fn sealed_elem_payload_to_record_box(
 ///   a self-recursive row points back at its own descriptor).
 /// Shared implementation: pack one field per descriptor entry using a caller-supplied lookup
 /// function `get_tv(key) -> *const TaggedVal` (borrowed interior pointer or null).
+/// A nested record row filled from a `TAG_RECORD` source: SAME layout aliases it (retain, the slot owns a
+/// +1); a different layout (a reordered or wider record) is projected by name into a fresh struct.
+#[inline(never)]
+unsafe fn pack_nested_record(p: *mut u8, tv: *const crate::tagged::TaggedVal, nested: *const u8) -> *mut u8 {
+    let src_desc = *((p.add(16)) as *const *const u8);
+    if !nested.is_null() && !src_desc.is_null() && !named_desc_same(src_desc, nested) {
+        let m = crate::map::dynamic_to_map(tv);
+        let heap_desc = build_heap_desc_from_named_desc(nested);
+        let q = alloc_sealed_struct_from_map(m, nested, heap_desc);
+        crate::map::lin_map_release(m);
+        q
+    } else {
+        crate::memory::lin_rc_retain(p as *mut u32);
+        p
+    }
+}
+
 unsafe fn pack_named_payload_impl(
     slot: *mut u8,
     named_desc: *const u8,
@@ -648,10 +665,9 @@ unsafe fn pack_named_payload_impl(
                     let heap_desc = build_heap_desc_from_named_desc(nested);
                     alloc_sealed_struct_from_map(src_map, nested, heap_desc)
                 } else if tag == TAG_RECORD {
-                    // Source is already a sealed struct; retain it so the slot owns a +1.
-                    let p = payload as *mut u8;
-                    crate::memory::lin_rc_retain(p as *mut u32);
-                    p
+                    // Source is already a sealed struct. SAME layout: alias it (retain, the slot owns a
+                    // +1); a different layout is projected by name into a fresh struct.
+                    pack_nested_record(payload as *mut u8, tv, nested)
                 } else {
                     std::ptr::null_mut()
                 };
@@ -1197,6 +1213,100 @@ pub unsafe extern "C" fn lin_record_get_field(sealed: *const u8, key: *const cra
     });
     result
 }
+
+/// Panic when the value written through a runtime key is not of the target field's kind (it would be
+/// packed into a row of the wrong shape). A `Null`/missing value is only accepted by a tagged slot.
+unsafe fn check_set_field_kind(nkind: u32, val: *const u8, key: &[u8]) {
+    use crate::tagged::{
+        TAG_ARRAY, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64,
+    };
+    let tag = if val.is_null() { crate::tagged::TAG_NULL } else { *val };
+    let numeric = matches!(tag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64);
+    let ok = match nkind {
+        NKIND_TAGGED => true,
+        NKIND_STRING => tag == TAG_STR,
+        NKIND_ARRAY => tag == TAG_ARRAY,
+        NKIND_MAP => tag == TAG_MAP,
+        // A nullable record field (`R | Null`) is a raw nullable pointer: `null` clears it.
+        NKIND_SEALED => tag == TAG_RECORD || tag == TAG_MAP || tag == crate::tagged::TAG_NULL,
+        NKIND_BOOL => tag == TAG_BOOL,
+        // A sum-typed field is a `*SumNode` projected by a per-type generated function the runtime
+        // cannot reach: it cannot be written through a runtime key. Refuse it explicitly.
+        NKIND_SUMNODE => {
+            let mut m = String::from("Runtime error: the sum-typed record field `");
+            m.push_str(&String::from_utf8_lossy(key));
+            m.push_str("` cannot be written through a runtime key; assign it with a literal key");
+            crate::fault::runtime_fault(&m);
+        }
+        _ => numeric,
+    };
+    if !ok {
+        let mut m = String::from("Runtime error: the value written to the record field `");
+        m.push_str(&String::from_utf8_lossy(key));
+        m.push_str("` is not of the field's type");
+        crate::fault::runtime_fault(&m);
+    }
+}
+
+/// Dynamic-key WRITE into a packed record: `rec[k] = v` where `k` is not a compile-time literal.
+/// Finds the field named `key` and stores `val` (a borrowed `TaggedVal*`) converted to the field's
+/// slot kind: the old heap value is released, the new one retained (the box keeps its own
+/// reference). An unknown key is a no-op (a record can never gain a field).
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_set_field(sealed: *mut u8, key: *const crate::string::LinString, val: *const u8) {
+    if sealed.is_null() || key.is_null() {
+        return;
+    }
+    let named_desc = *((sealed.add(16)) as *const *const u8);
+    if named_desc.is_null() {
+        return;
+    }
+    let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
+    let total = struct_size_from_named_desc(named_desc);
+    // The kind of the target row (and its slot offset) decides how to store.
+    let mut target: Option<(u32, u32)> = None;
+    record_walk_fields(named_desc, |name, offset, nkind, _nested| {
+        if target.is_none() && name == key_bytes {
+            target = Some((offset, nkind));
+        }
+    });
+    let Some((offset, nkind)) = target else {
+        let mut m = String::from("Runtime error: cannot add the field `");
+        m.push_str(&String::from_utf8_lossy(key_bytes));
+        m.push_str("` to a record (a record has a fixed set of fields; use a `{ String: T }` map)");
+        crate::fault::runtime_fault(&m);
+    };
+    let slot = sealed.add(offset as usize);
+    check_set_field_kind(nkind, val, key_bytes);
+    if nkind == NKIND_TAGGED {
+        lin_tagged_slot_set(slot, val);
+        return;
+    }
+    // Pack ONLY this field into a zeroed scratch payload (every other row reads as Null / 0 and
+    // takes no reference), then swap its bytes in after releasing the old value.
+    let mut scratch = vec![0u8; total];
+    let tv = val as *const crate::tagged::TaggedVal;
+    pack_named_payload_impl(scratch.as_mut_ptr().add(0), named_desc, |k| {
+        let kb = std::slice::from_raw_parts((*k).data.as_ptr(), (*k).len as usize);
+        if kb == key_bytes { tv } else { std::ptr::null() }
+    });
+    // `pack_named_payload_impl` addresses a row at `slot + offset - SEALED_HEADER`.
+    let new_row = scratch.as_ptr().add(offset as usize - SEALED_HEADER);
+    let (size, _align) = lin_common::tags::nkind_size_align(nkind);
+    match nkind {
+        NKIND_STRING => crate::string::lin_string_release(*(slot as *const *mut crate::string::LinString)),
+        NKIND_ARRAY => crate::array::lin_array_release(*(slot as *const *mut crate::array::LinArray)),
+        NKIND_MAP => crate::map::lin_map_release(*(slot as *const *mut crate::map::LinMap)),
+        NKIND_SEALED => {
+            let p = *(slot as *const *mut u8);
+            if !p.is_null() { lin_sealed_release_self(p) }
+        }
+        _ => {}
+    }
+    std::ptr::copy_nonoverlapping(new_row, slot, size as usize);
+}
+
+
 
 #[cfg(test)]
 mod named_desc_tests {

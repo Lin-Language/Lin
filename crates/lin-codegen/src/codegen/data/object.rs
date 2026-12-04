@@ -89,10 +89,19 @@ impl<'ctx> Codegen<'ctx> {
                 // a function), so the type is part of the key: two records that differ only in a tagged
                 // field's type must NOT share a descriptor (a shared descriptor is what the alias check
                 // takes as "same type").
+                // A NESTED record (or an array of records) row points at a nested descriptor, so the
+                // nested layout (field ORDER included) is part of the key too: `{ "in": { "y", "x" } }`
+                // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
+                // silently inherit the first's nested layout).
                 let ty_key = if Self::is_tagged_field(fty) {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     format!("{}", fty).hash(&mut h);
+                    format!("~{:x}", h.finish())
+                } else if matches!(fty, Type::Object { .. } | Type::Array(_)) {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    format!("{:?}", fty).hash(&mut h);
                     format!("~{:x}", h.finish())
                 } else {
                     String::new()
@@ -719,10 +728,15 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.position_at_end(done_bb);
             return;
         }
-        let src = if Self::is_union_type(s_ty) {
-            self.builder.call(self.rt.unbox_ptr, &[sv.into()], "ir_spread_unbox").try_as_basic_value().unwrap_basic()
-        } else { sv };
-        self.builder.call(merge_fn, &[dst.into(), src.into()], "");
+        if Self::is_union_type(s_ty) {
+            // A boxed source may hold a packed `TAG_RECORD` as well as a `TAG_MAP` (stage 7 / D2):
+            // `lin_union_force_to_map` gives a +1 map either way (null / non-object -> empty).
+            let m = self.builder.call(self.rt.map_force, &[sv.into()], "ir_spread_force").try_as_basic_value().unwrap_basic();
+            self.builder.call(merge_fn, &[dst.into(), m.into()], "");
+            self.builder.call(self.rt.map_release, &[m.into()], "");
+            return;
+        }
+        self.builder.call(merge_fn, &[dst.into(), sv.into()], "");
     }
 
     /// Materialize a sealed record into a fresh `LinMap` (TAG_MAP): the universal Json
@@ -1061,6 +1075,15 @@ impl<'ctx> Codegen<'ctx> {
                     vals.push((k.clone(), null.into(), Type::Null, false));
                     continue;
                 }
+                // A numeric field that differs in WIDTH/KIND between the two layouts (`{ "x": Int32 }`
+                // joined with `{ "x": Float64 }`) is read at the SOURCE type, then converted.
+                let src_fty = src_fields.get(k).cloned().unwrap_or_else(|| fty.clone());
+                if src_fty.is_numeric() && fty.is_numeric() && src_fty != fty {
+                    let raw = self.sealed_field_get(src, k, &src_fields, &src_fty);
+                    let v = self.compile_numeric_convert(raw, &src_fty, &fty);
+                    vals.push((k.clone(), v, fty, false));
+                    continue;
+                }
                 let v = self.sealed_field_get(src, k, &src_fields, &fty);
                 self.note_tagged_target_shell(&src_fields, k, &fty, v, &mut shells);
                 vals.push((k.clone(), v, fty, false));
@@ -1206,6 +1229,18 @@ impl<'ctx> Codegen<'ctx> {
                         // The box is an AnyVal box whatever the field type (a closure, a map, ...): type it as
                         // such so the slot copies it as is instead of re-boxing its pointer.
                         rec_vals.push((k.clone(), rec_box, Type::TypeVar(u32::MAX), true));
+                    } else if let Some(nested_fields) = Self::sealed_fields(&fty).cloned() {
+                        // A NESTED packed record: the source's nested struct may have a different layout
+                        // (a reordered or wider record), so it is read as a box and projected (aliased only
+                        // when its layout is the target's) instead of its pointer being copied as is.
+                        let rec_box = self.builder.call(
+                            self.rt.record_get_field,
+                            &[sealed_ptr.into(), key_str.into()],
+                            "sproj_rgf_n",
+                        ).try_as_basic_value().unwrap_basic();
+                        let v = self.sealed_project_from_hint(rec_box, &Type::TypeVar(u32::MAX), &nested_fields, Some(&nested_fields));
+                        self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+                        rec_vals.push((k.clone(), v, fty, true));
                     } else if Self::sealed_field_kind(&fty).is_none() {
                         // Scalar field (Int*/UInt*/Float*/Bool): use lin_record_read_i64 — no alloc.
                         let raw_i64 = self.builder.call(
@@ -1347,6 +1382,32 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.int_compare(inkwell::IntPredicate::EQ, av.into_int_value(), bv.into_int_value(), "sealed_ieq")
             };
             acc = self.builder.and(acc, eq, "sealed_eq_acc");
+        }
+        acc
+    }
+
+    /// Field-wise equality of two all-scalar packed records with the SAME field set and field types
+    /// but DIFFERENT layouts (field order): each field is read by name from its own layout, so no
+    /// map is materialised (`{ "a": 1, "b": 2 } == { "b": 2, "a": 1 }`).
+    pub(crate) fn sealed_eq_cross(
+        &mut self,
+        a: BasicValueEnum<'ctx>,
+        b: BasicValueEnum<'ctx>,
+        a_fields: &indexmap::IndexMap<String, Type>,
+        b_fields: &indexmap::IndexMap<String, Type>,
+    ) -> inkwell::values::IntValue<'ctx> {
+        let bool_ty = self.context.bool_type();
+        let mut acc = bool_ty.const_int(1, false);
+        for (k, fty) in a_fields.iter() {
+            let bty = b_fields.get(k).cloned().unwrap_or_else(|| fty.clone());
+            let av = self.sealed_field_get(a, k, a_fields, fty);
+            let bv = self.sealed_field_get(b, k, b_fields, &bty);
+            let eq = if fty.is_float() {
+                self.builder.float_compare(inkwell::FloatPredicate::OEQ, av.into_float_value(), bv.into_float_value(), "sealed_cfeq")
+            } else {
+                self.builder.int_compare(inkwell::IntPredicate::EQ, av.into_int_value(), bv.into_int_value(), "sealed_cieq")
+            };
+            acc = self.builder.and(acc, eq, "sealed_ceq_acc");
         }
         acc
     }
@@ -1917,9 +1978,13 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.unconditional_branch(merge_bb);
             // MATERIALIZED (TAG_MAP) box: unbox to the LinMap and run the projector.
             self.builder.position_at_end(proj_bb);
-            let container = self.builder.call(self.rt.unbox_ptr, &[src.into()], "sumnode_pfb_unbox").try_as_basic_value().unwrap_basic();
+            // The box holds a TAG_MAP, or (stage 7 / D2: every anonymous record literal is a packed
+            // struct now) a TAG_RECORD. `map_force` yields the `LinMap` either way (+1, retained for a
+            // map, materialised for a record); the projector reads it by key, then we drop it.
+            let container = self.builder.call(self.rt.map_force, &[src.into()], "sumnode_pfb_unbox").try_as_basic_value().unwrap_basic();
             let func = self.get_or_build_sumnode_projector(sum_ty);
             let proj = self.builder.call(func, &[container.into()], "sumnode_pfb").try_as_basic_value().unwrap_basic();
+            self.builder.call(self.rt.map_release, &[container.into()], "");
             let proj_pred = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(merge_bb);
             self.builder.position_at_end(merge_bb);

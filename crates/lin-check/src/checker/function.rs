@@ -232,7 +232,7 @@ impl Checker {
             }
             TypeExpr::Function(params, ret, _) => {
                 let param_types: Result<Vec<Type>, String> =
-                    params.iter().map(|p| self.resolve_type_with_number_in(p, env)).collect();
+                    params.iter().map(|p| self.resolve_type_with_number_in(p, env).map(Type::open_param)).collect();
                 let ret_type = self.resolve_type_with_number_in(ret, env)?;
                 Ok(Type::func(param_types?, ret_type))
             }
@@ -241,8 +241,8 @@ impl Checker {
                 for (key, te) in fields {
                     resolved.insert(key.clone(), self.resolve_type_with_number_in(te, env)?);
                 }
-                // Inline (anonymous) object annotation → UNSEALED.
-                Ok(Type::object(resolved))
+                // Inline (anonymous) object annotation → packed (stage 7 / D2, decision 2).
+                Ok(Type::object_sealing(resolved))
             }
             // Generic constructors (`Iterator<Number>`, alias applications, …) and all other leaves
             // resolve through the standard path. A `Number` nested inside a generic type ARGUMENT is
@@ -471,7 +471,7 @@ impl Checker {
                 let lit_ty = match sig_param {
                     // A bare `Number` param under a numeric annotated param simply takes it.
                     Some(p) if Self::is_bare_number(type_ann) && p.is_numeric() => p.clone(),
-                    _ => self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?,
+                    _ => self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param(),
                 };
                 if let Some(p) = sig_param {
                     if &lit_ty != p {
@@ -982,7 +982,7 @@ impl Checker {
                 {
                     expected_params[i].clone()
                 } else {
-                    self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?
+                    self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param()
                 }
             } else if i < expected_params.len() && !matches!(expected_params[i], Type::TypeVar(_)) {
                 expected_params[i].clone()

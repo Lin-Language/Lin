@@ -415,6 +415,16 @@ fn classify_instr(
         Instruction::Coerce { dst, src, from_ty, to_ty } => {
             if carry::coerce_is_carry(from_ty, to_ty) {
                 // Carry edge — unified above, no escape mark.
+            } else if is_stack_eligible_type(from_ty) && Type::nullable_sealed_record(to_ty).is_some() {
+                // A packed record into its own `R | Null` merge is an IDENTITY pointer cast (the same
+                // struct pointer flows on): the source escapes with the result.
+                mark(escaping, *src);
+            } else if is_stack_eligible_type(from_ty) && to_ty.union_keep_packed_record_safe() {
+                // Codegen boxes a packed record BY POINTER into any union that passes
+                // `union_keep_packed_record_safe` (whatever the source's layout: `{a,b}` into
+                // `{a} | String`), so the source escapes with the box. The gate is shared with
+                // codegen so the two cannot disagree.
+                mark(escaping, *src);
             } else if is_stack_eligible_type(from_ty)
                 && !matches!(to_ty, Type::TypeVar(_))
             {
@@ -431,9 +441,11 @@ fn classify_instr(
                 // Mark the source as escaping ONLY for TypeVar targets to prevent stack-allocation
                 // of a sealed struct whose pointer will be stored in a persistent TAG_RECORD box.
                 //
-                // Union and Named targets still use `sealed_materialize_to_object` in codegen
-                // (they are if-merge/function-boundary cases, not persistent dynamic slots) —
-                // the source sealed struct is read-only (content copied, pointer not stored).
+                // A UNION target boxes a packed record BY POINTER since ADR-118 (`lin_box_record`, so a
+                // record read back out of the union is the same record): the source escapes there too
+                // (an un-annotated `{ "k": i }` returned as `AnyVal` through an `if` merge was
+                // stack-allocated and released after return). Only an unsealed-object / map target
+                // still materialises (content copied, pointer not stored).
                 let _ = (dst, src);
             } else {
                 // The source is NOT a stack-eligible sealed record (e.g. a Json/union value coerced

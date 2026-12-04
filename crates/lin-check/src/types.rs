@@ -257,8 +257,35 @@ impl Type {
         Type::Object { fields, sealed: false, name: None }
     }
 
-    /// Construct a SEALED object type — used ONLY when unfolding a named record-type declaration
-    /// in `resolve.rs`. Inert in Stage 0.5 (codegen ignores it).
+    /// An anonymous record type (an inline `{ "f": T }` annotation or an inferred literal type):
+    /// SEALED (a packed struct) whenever every field has a slot kind (stage 7 / D2, decision 2),
+    /// otherwise the legacy unsealed map form.
+    pub fn object_sealing(fields: IndexMap<String, Type>) -> Type {
+        // A field that mentions a generic parameter or a `Named` cycle-breaker keeps the legacy form: a
+        // generic body is sealed by `substitute` once its parameters are concrete, and a `Named` child's
+        // physical form is decided from the resolved record, which this literal cannot know.
+        if !fields.is_empty()
+            && fields.values().all(|f| f.is_sealed_field() && !f.mentions_generic_or_named())
+        {
+            Type::sealed_object(fields)
+        } else {
+            Type::object(fields)
+        }
+    }
+
+    /// A parameter annotation spelled as an anonymous record `(o: { "x": Int32 })` is a STRUCTURAL
+    /// (open) type, specialised per concrete argument layout so a wider record is shared, not copied
+    /// (D3a, `monomorphize::is_anon_struct_param`). It therefore stays UNSEALED at the top level even
+    /// though every other anonymous record type is packed. Named records are untouched.
+    pub fn open_param(self) -> Type {
+        match self {
+            Type::Object { fields, sealed: true, name: None } => Type::Object { fields, sealed: false, name: None },
+            other => other,
+        }
+    }
+
+    /// Construct a SEALED (packed) object type: the unfolding of a named record-type declaration in
+    /// `resolve.rs`, and (via `object_sealing`) an anonymous record type.
     pub fn sealed_object(fields: IndexMap<String, Type>) -> Type {
         Type::Object { fields, sealed: true, name: None }
     }
@@ -787,6 +814,33 @@ impl Type {
             (Type::FixedArray(a), Type::FixedArray(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.layout_eq(y)),
             _ => self == other,
         }
+    }
+
+    /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record stored into a slot of this union is
+    /// boxed BY POINTER (`lin_box_record`, TAG_RECORD) instead of being materialised to a map. Every
+    /// object-shaped member must be a sealed record and nothing else may need a raw-`LinMap` read-back.
+    /// Shared by codegen (the boxing decision) and the escape analysis (a record boxed by pointer
+    /// escapes with the box), so the two can never disagree.
+    pub fn union_keep_packed_record_safe(&self) -> bool {
+        let variants = match self {
+            Type::Union(vs) => vs,
+            _ => return false,
+        };
+        if Type::sum_type_eligible(self) {
+            return false;
+        }
+        for v in variants {
+            match v {
+                Type::Object { .. } if Type::sealed_fields(v).is_some() => {}
+                Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+                | Type::Float32 | Type::Float64 | Type::IntLit(_)
+                | Type::Str | Type::StrLit(_) | Type::Null
+                | Type::Array(_) | Type::FixedArray(_) => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// THE sealed-record gate. `Some(fields)` iff `ty` is a `Type::Object { sealed: true }` whose

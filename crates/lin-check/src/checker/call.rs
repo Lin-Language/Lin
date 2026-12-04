@@ -211,7 +211,7 @@ impl Checker {
         // Infer the value argument as a value; it must be Json-compatible.
         // The value is wrapped by the conversion, so a call inside it is never a tail call.
         let outer_tail = std::mem::replace(&mut self.in_tail_position, false);
-        let typed_value = self.infer_expr(value_arg);
+        let typed_value = self.check_expr(value_arg, &Type::TypeVar(u32::MAX));
         self.in_tail_position = outer_tail;
         let typed_value = match typed_value {
             Ok(t) => t,
@@ -871,6 +871,9 @@ impl Checker {
                         } else if call_arg_against_determined_param
                             || object_lit_against_determined_union_or_record
                             || empty_array_lit_against_determined_array
+                            // A record literal handed to a dynamic (`AnyVal`) parameter is wire-shaped
+                            // data: check it AGAINST `AnyVal` so it stays a string-keyed map.
+                            || (matches!(arg, Expr::Object(..)) && substituted_param.is_any_val())
                         {
                             let snap = self.checker_state_snapshot();
                             match self.check_expr(arg, &substituted_param) {

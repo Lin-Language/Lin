@@ -202,6 +202,12 @@ impl Checker {
     }
 
     pub(crate) fn check_expr(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        if expected.is_any_val() && matches!(expr, Expr::Object(..) | Expr::Array(..)) && !self.dynamic_literal {
+            self.dynamic_literal = true;
+            let r = self.check_expr(expr, expected);
+            self.dynamic_literal = false;
+            return r;
+        }
         if self.in_tail_position && !Self::inherits_tail_position(expr) {
             self.in_tail_position = false;
             let r = self.check_expr_node(expr, expected);
@@ -1927,6 +1933,55 @@ impl Checker {
             _ => {}
         }
 
+        // Arm 4.6 — two records of DIFFERENT physical layout (stage 7 / D2: every record is a packed
+        // struct). Collapsing `{ a, b }` into the structurally-wider-compatible `{ a }` would narrow
+        // the value BY COPY at the phi, silently dropping `b` for any later dynamic use (`AnyVal`,
+        // `toString`, `==`). Keep the honest union; a same-layout pair still collapses below.
+        let holds_record = |t: &Type| match t {
+            Type::Object { .. } => true,
+            Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Object { .. })),
+            _ => false,
+        };
+        // Two bare records over the SAME field set (a different order, or a numeric field of a different
+        // width) are the same shape: they join through Arm 5, and the branch whose layout differs is
+        // re-packed (with the numeric conversion) at the phi. Only a genuinely different field set keeps
+        // the union.
+        // Same field set: join field-wise (a numeric field widens: `{ "x": Int32 }` / `{ "x": Float64 }`
+        // is `{ "x": Float64 }`), keeping the then-branch's field order; the branch whose layout
+        // differs is re-packed at the phi. A field pair that is neither equal nor numeric falls through.
+        if let (Type::Object { fields: tf, sealed: ts, name: _ }, Type::Object { fields: ef, sealed: es, name: _ }) = (&then_ty, &else_ty) {
+            if tf.len() == ef.len() && tf.keys().all(|k| ef.contains_key(k)) && (*ts || *es) {
+                let mut joined = indexmap::IndexMap::new();
+                let mut ok = true;
+                for (k, a) in tf.iter() {
+                    let b = &ef[k];
+                    if a == b {
+                        joined.insert(k.clone(), a.clone());
+                    } else if a.is_numeric() && b.is_numeric() {
+                        match crate::widen::widen_numeric(a, b) {
+                            Some(w) => { joined.insert(k.clone(), w); }
+                            None => { ok = false; break; }
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && !then_ty.layout_eq(&else_ty) || (ok && joined.values().zip(tf.values()).any(|(j, t)| j != t)) {
+                    return Type::object_sealing(joined);
+                }
+            }
+        }
+        let same_field_set = match (&then_ty, &else_ty) {
+            (Type::Object { fields: a, .. }, Type::Object { fields: b, .. }) => {
+                a.len() == b.len() && a.keys().all(|k| b.contains_key(k))
+            }
+            _ => false,
+        };
+        if holds_record(&then_ty) && holds_record(&else_ty) && !same_field_set && !then_ty.layout_eq(&else_ty) && then_ty != else_ty {
+            return Type::flatten_union(vec![then_ty, else_ty]);
+        }
+
         // Arm 5 — structural subtype collapse: standard path.
         if self.types_compatible(&then_ty, &else_ty) {
             return else_ty;
@@ -2396,8 +2451,10 @@ impl Checker {
                 MapLitEntry::Int(..) | MapLitEntry::Computed(..) => unreachable!("record path has only string keys and spreads"),
             }
         }
-        // Object literal → anonymous structural type → UNSEALED.
-        Ok(TypedExpr::MakeObject { fields: typed_fields, spreads, computed_fields: Vec::new(), order, ty: Type::object(obj_type), span })
+        // Object literal → anonymous structural type. Stage 7 / D2 (decision 2): a literal with no
+        // spread is a packed struct of its inferred field list.
+        let ty = if spreads.is_empty() && !self.dynamic_literal { Type::object_sealing(obj_type) } else { Type::object(obj_type) };
+        Ok(TypedExpr::MakeObject { fields: typed_fields, spreads, computed_fields: Vec::new(), order, ty, span })
     }
 
     /// Infer an integer-keyed map literal `{ 1: v, -1: w, 42: x }`.
@@ -3249,7 +3306,15 @@ impl Checker {
 
     pub(crate) fn infer_index_assign(&mut self, object: &Expr, key: &Expr, value: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
         let typed_obj = self.infer_expr(object)?;
-        let typed_key = self.infer_expr(key)?;
+        let mut typed_key = self.infer_expr(key)?;
+        // An integer-LITERAL key into a record whose fields are the closed integer-literal key set
+        // (`type M = { 1 | 2: String }`, fields "1" and "2") names the field by its decimal string.
+        if let (Type::Object { fields, .. }, TypedExpr::IntLit(n, _, kspan)) = (&typed_obj.ty(), &typed_key) {
+            let name = n.to_string();
+            if fields.contains_key(&name) {
+                typed_key = TypedExpr::StringLit(name.clone(), Type::StrLit(name), *kspan);
+            }
+        }
         // A write `obj[..] = ..` (where `obj` may itself be a compound place like `rec["a"]`)
         // invalidates any active index-narrowing rooted at the same identifier — the value at any
         // path under that root may have changed (e.g. `if m[k] == null then m[k] = []` followed by
@@ -3298,6 +3363,61 @@ impl Checker {
         }
         let typed_value = match &obj_ty {
             Type::Object { fields, .. } => {
+                // A record (packed, or an open anonymous parameter specialised to a packed layout) has a
+                // FIXED set of fields (no hash table to grow): a write to an absent field, or through a
+                // runtime key that is not provably one of its fields, cannot be honoured, and silently
+                // dropping it is worse than refusing it. (ADR-121; the dictionary pattern needs
+                // `{ String: T }`.) An empty `{}` is the map-like open object and is exempt.
+                if !fields.is_empty() {
+                    let hint = "a record has a fixed set of fields; to use it as a growing dictionary annotate it as a map, e.g. `val counts: { String: Int32 } = { \"a\": 0 }`";
+                    // The statically known key set of a runtime key whose type is a closed union of string
+                    // literals (`type K = "a" | "b"`): every member must name a field.
+                    fn closed_string_keys(t: &Type) -> Option<Vec<String>> {
+                        match t {
+                            Type::StrLit(s) => Some(vec![s.clone()]),
+                            Type::Union(ms) if !ms.is_empty() => {
+                                let mut out = Vec::new();
+                                for m in ms { out.extend(closed_string_keys(m)?); }
+                                Some(out)
+                            }
+                            _ => None,
+                        }
+                    }
+                    match &typed_key {
+                        TypedExpr::StringLit(ref key_str, _, _) if !fields.contains_key(key_str) => {
+                            return Err(Diagnostic::error(
+                                span,
+                                format!("cannot add the field `{key_str}` to a record of type `{obj_ty}`: {hint}"),
+                            ));
+                        }
+                        TypedExpr::StringLit(..) => {}
+                        other => match closed_string_keys(&other.ty()) {
+                            Some(keys) if keys.iter().all(|k| fields.contains_key(k)) => {
+                                // A sum-typed field is a `*SumNode`, projected by generated code that a
+                                // runtime-key write cannot reach: write it with a literal key.
+                                if let Some(k) = keys.iter().find(|k| Type::sum_type_eligible(&fields[*k])) {
+                                    return Err(Diagnostic::error(
+                                        span,
+                                        format!("cannot write the sum-typed field `{k}` through a runtime key; assign it with a literal key (`r[\"{k}\"] = ..`)"),
+                                    ));
+                                }
+                            }
+                            Some(keys) => {
+                                let bad = keys.iter().find(|k| !fields.contains_key(*k)).cloned().unwrap_or_default();
+                                return Err(Diagnostic::error(
+                                    span,
+                                    format!("cannot add the field `{bad}` to a record of type `{obj_ty}`: {hint}"),
+                                ));
+                            }
+                            None => {
+                                return Err(Diagnostic::error(
+                                    span,
+                                    format!("cannot write to a record of type `{obj_ty}` through a runtime key: {hint}"),
+                                ));
+                            }
+                        },
+                    }
+                }
                 if let TypedExpr::StringLit(ref key_str, _, _) = typed_key {
                     if let Some(field_ty) = fields.get(key_str) {
                         self.check_expr(value, field_ty)?

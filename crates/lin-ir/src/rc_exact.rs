@@ -650,7 +650,9 @@ fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
         return index_result_convention(obj_ty, key_ty) == Convention::Own;
     }
     (is_sealed_scalar_repr(result_ty) && index_result_convention(obj_ty, key_ty) == Convention::Own)
-        || is_sealed_scalar_array(result_ty)
+        // An inner packed array read out of an OUTER ARRAY (`runs[i]` over `T[][]`) is the element
+        // pointer itself, borrowed (the lowerer retains it); only a map/object receiver projects one.
+        || (is_sealed_scalar_array(result_ty) && !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)))
         || is_nullable_sealed_record(result_ty)
         || is_nullable_sum(result_ty)
         || crate::repr::sum_type_eligible(result_ty)
@@ -800,11 +802,23 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
             Instruction::MakeCell { init, .. } => consume_if_heap(cx, &mut st, *init, block, sink, "a cell init"),
             Instruction::CellSet { value, .. } => consume_if_heap(cx, &mut st, *value, block, sink, "a cell store"),
-            Instruction::FieldSet { value, .. } => consume_if_heap(cx, &mut st, *value, block, sink, "a field store"),
+            // A write into a PACKED record retains the new field value and releases the old one
+            // (codegen `FieldSet`), so the source stays owned and is released at scope exit; only the
+            // map-backed setter takes the reference over.
+            Instruction::FieldSet { value, obj_ty, .. } => {
+                if !crate::lower::is_sealed_scalar_repr(obj_ty) {
+                    consume_if_heap(cx, &mut st, *value, block, sink, "a field store")
+                }
+            }
             Instruction::IndexSet { value, key, obj_ty, .. } => {
                 let _ = key;
                 // `lin_array_set` moves a union element in; the map/object setters retain it instead.
-                if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+                if crate::lower::is_sealed_scalar_repr(obj_ty)
+                    || (matches!(obj_ty, Type::Array(_)) && crate::lower::is_sealed_scalar_array(obj_ty))
+                {
+                    // A packed record array copies the element and retains it (`lin_sealed_ptr_array_set`):
+                    // the source record stays owned by the caller.
+                } else if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
                     consume_if_tracked(cx, &mut st, *value, block, sink, "an element store");
                 } else {
                     consume_if_heap(cx, &mut st, *value, block, sink, "an element store");

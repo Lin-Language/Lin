@@ -110,6 +110,17 @@ A packed record prints, serialises and compares its fields in **declaration
 order**, and a nullable field you left out of a literal reads as `null` (and
 prints as `null`).
 
+**Anonymous records are packed too.** A literal you never annotated
+(`val r = { "id": 1, "name": "x" }`) and an inline record type (`{ "x": Int32 }`,
+`{ "f": Point }`, `{ "x": Int32 }[]`) are packed structs of their fields, with the same
+reference semantics as a named record. Three forms are unchanged: an anonymous
+**parameter** type (`(o: { "x": Int32 }) => ...`) is structural, so a wider record is
+shared with the callee rather than copied; a literal written where `AnyVal` is expected
+(wire data) stays a string-keyed map; and a literal with a spread is a map. Like a named
+record, a packed record has a **fixed set of fields**: `o["new"] = v` for a field it does
+not have, or a write through a runtime key (`o[k] = v`), is a compile error. For a dictionary
+that grows, annotate it as a map: `val counts: { String: Int32 } = { "a": 0 }`.
+
 ### Records have reference semantics
 
 Although the layout is a packed struct, records are **observably-mutable

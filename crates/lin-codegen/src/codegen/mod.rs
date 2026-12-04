@@ -3036,10 +3036,12 @@ impl<'ctx> Codegen<'ctx> {
                                     (Some(f), true) => Some(self.sealed_materialize_to_map(src_v, f)),
                                     _ => None,
                                 };
+                                // A boxed source may hold a packed `TAG_RECORD` (stage 7 / D2): force a +1 map.
+                                let forced_src = Self::is_union_type(src_ty) && src_v.is_pointer_value() && mat_src.is_none();
                                 let src_obj = if let Some(m) = mat_src {
                                     m
-                                } else if Self::is_union_type(src_ty) && src_v.is_pointer_value() {
-                                    self.builder.call(self.rt.unbox_ptr, &[src_v.into()], "orest_unbox").try_as_basic_value().unwrap_basic()
+                                } else if forced_src {
+                                    self.builder.call(self.rt.map_force, &[src_v.into()], "orest_force").try_as_basic_value().unwrap_basic()
                                 } else { src_v };
                                 // Phase 2: open objects are LinMap* now.
                                 let i32_zero_rest = i32_ty.const_int(0, false);
@@ -3061,7 +3063,7 @@ impl<'ctx> Codegen<'ctx> {
                                 let keys_ptr = self.builder.pointer_cast(keys_arr, ptr_ty, "orest_kps");
                                 self.builder.call(exclude_fn,
                                     &[rest_obj.into(), src_obj.into(), keys_ptr.into(), i32_ty.const_int(n_exc as u64, false).into()], "");
-                                if mat_src.is_some() {
+                                if mat_src.is_some() || forced_src {
                                     self.builder.call(self.rt.map_release, &[src_obj.into()], "");
                                 }
                                 let boxed = self.builder.call(self.rt.box_map, &[rest_obj.into()], "orest_boxed_map").try_as_basic_value().unwrap_basic();

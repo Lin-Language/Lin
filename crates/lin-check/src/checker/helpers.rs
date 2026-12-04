@@ -150,6 +150,13 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         (Type::Array(pt), Type::TypeVar(id)) if *id == u32::MAX => {
             collect_type_subs(pt, &Type::TypeVar(u32::MAX), subs)
         }
+        // An UNSOLVED inference variable (id below the generic range, e.g. the result of indexing an
+        // `AnyVal` container) holds a boxed dynamic value at runtime exactly like `AnyVal`: bind the
+        // element hole to the wildcard too, so a sibling record argument does not pin `T` to a packed
+        // record layout and force a copying `AnyVal -> Rec[]` view of the array.
+        (Type::Array(pt), Type::TypeVar(id)) if *id < 9000 && matches!(**pt, Type::TypeVar(p) if p >= 9000 && p != u32::MAX) => {
+            collect_type_subs(pt, &Type::TypeVar(u32::MAX), subs)
+        }
         (Type::Iterator(pt), Type::TypeVar(id)) if *id == u32::MAX => {
             collect_type_subs(pt, &Type::TypeVar(u32::MAX), subs)
         }

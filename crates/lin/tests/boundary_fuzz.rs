@@ -90,6 +90,26 @@ const KINDS: &[Kind] = &[
         writable_x: true,
     },
     Kind { ty: "W | Null", builds: &["{ \"x\": 8, \"f\": inc, \"a\": null, \"n\": 1 }", "null"], nullable: true, writable_x: false },
+    // Stage 7 step 2 (decision 2): ANONYMOUS record types (no `type` alias) and un-annotated literals.
+    Kind { ty: "{ \"x\": Int32, \"name\": String }", builds: &["{ \"x\": 11, \"name\": \"anon\" }"], nullable: false, writable_x: true },
+    Kind {
+        ty: "{ \"x\": Int32, \"name\": String } | Null",
+        builds: &["{ \"x\": 12, \"name\": \"anon2\" }", "null"],
+        nullable: true,
+        writable_x: false,
+    },
+    Kind {
+        ty: "{ \"x\": Int32, \"in\": { \"y\": Int32, \"s\": String | Null } }",
+        builds: &["{ \"x\": 13, \"in\": { \"y\": 1, \"s\": \"n\" } }", "{ \"x\": 14, \"in\": { \"y\": 2, \"s\": null } }"],
+        nullable: false,
+        writable_x: true,
+    },
+    Kind {
+        ty: "{ \"x\": Int32, \"name\": String }[]",
+        builds: &["[{ \"x\": 1, \"name\": \"a\" }, { \"x\": 2, \"name\": \"b\" }]", "[]"],
+        nullable: false,
+        writable_x: false,
+    },
     Kind { ty: "N[]", builds: &["[{ \"x\": 1, \"tag\": \"a\" }, { \"x\": 2, \"tag\": null }]", "[]"], nullable: false, writable_x: false },
     Kind {
         ty: "E",
@@ -114,17 +134,9 @@ const KINDS: &[Kind] = &[
     Kind { ty: "{ String: Int32 }", builds: &["{ \"a\": 1, \"b\": 2 }"], nullable: false, writable_x: false },
 ];
 
-/// (type, crossing) pairs that break and are therefore not generated unless
-/// `LIN_FUZZ_KNOWN_CRASHES=1`. Stage 7 removed the closure / combinator / map entries (#291: a packed
-/// record read back out of a boxed slot with the SAME layout is now aliased, not copied). What is left
-/// is the anonymous-record field crossing, which needs un-annotated records to be packed too.
-const KNOWN_CRASHES: &[(&str, &str)] = &[
-    ("P | Null", "rec"),
-    ("P", "rec"),
-    ("N", "rec"),
-    ("W", "rec"),
-    ("W | Null", "rec"),
-];
+/// (type, crossing) pairs that break and are therefore not generated unless `LIN_FUZZ_KNOWN_CRASHES=1`.
+/// Empty: stage 7 step 2 (decision 2) closed #289 and #291 (the anonymous-record `rec` crossing).
+const KNOWN_CRASHES: &[(&str, &str)] = &[];
 
 const CROSSINGS: &[&str] = &[
     "id", "gid", "closure", "arr", "map", "rec", "var", "capvar", "if", "tail", "mapiter", "filter", "reduce",

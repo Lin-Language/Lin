@@ -97,31 +97,7 @@ impl<'ctx> Codegen<'ctx> {
     /// EXCLUDES sum-type unions (handled by the dedicated `*SumNode` projection path) and any union
     /// containing a TypeVar/Named/opaque variant (those flow through other boxed paths).
     pub(crate) fn union_keep_packed_record_safe(ty: &Type) -> bool {
-        let variants = match ty {
-            Type::Union(vs) => vs,
-            _ => return false,
-        };
-        if Self::is_sum_type(ty) {
-            return false;
-        }
-        for v in variants {
-            match v {
-                // A sealed record variant — the keep-packed target, fully TAG_RECORD-aware.
-                Type::Object { .. } if Self::sealed_fields(v).is_some() => {}
-                // Scalars / strings / arrays / fixed-arrays: their read-backs unbox by their own
-                // concrete tag, never as a LinMap; harmless alongside a TAG_RECORD sibling.
-                Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
-                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
-                | Type::Float32 | Type::Float64 | Type::IntLit(_)
-                | Type::Str | Type::StrLit(_) | Type::Null
-                | Type::Array(_) | Type::FixedArray(_) => {}
-                // Anything else (UNSEALED object, Map, TypeVar, Named, opaque, nested union, sum,
-                // function) could be read back via a raw-LinMap unbox or a non-TAG_RECORD path —
-                // fail safe to the materialize path.
-                _ => return false,
-            }
-        }
-        true
+        ty.union_keep_packed_record_safe()
     }
 
     /// Stage 6a: Returns true if `ty` represents a value whose tagged-box payload is a HEAP POINTER
