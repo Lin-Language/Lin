@@ -3321,8 +3321,35 @@ impl<'ctx> Codegen<'ctx> {
                                 // a SumNode source materializes/projects via the `sumnode_*` helpers,
                                 // not the boxed `sealed_project_from`/`box` path (which would read a
                                 // SumNode pointer as a TaggedVal → UAF). Threaded for the call ABI.
+                                // The conversion table (lin_ir::conv) decides WHAT this crossing is. The
+                                // pure scalar kinds are executed straight from it; every other kind still
+                                // runs the repr-aware cascade below (migrated kind by kind).
+                                let conv = lin_ir::conv_convert(from_ty, to_ty);
+                                if let Some(p) = conv {
+                                    if matches!(p.kind, lin_ir::ConvKind::NumCast | lin_ir::ConvKind::IntResize) {
+                                        let result = self.compile_numeric_convert(sv, from_ty, to_ty);
+                                        temp_map.insert(*dst, result);
+                                        continue;
+                                    }
+                                }
                                 let src_repr = func.repr_of(*src);
                                 let result = self.compile_ir_coerce_with_repr(sv, from_ty, to_ty, &src_repr, llvm_fn);
+                                // Checker: a crossing the table calls the identity must not change the
+                                // value. `LIN_CONV_TRACE=1` lists the cases where the cascade does more
+                                // than the table says (hidden conversions the table does not name yet).
+                                // (`Named -> sealed record` is exempt: whether codegen projects a fresh struct
+                                // or forwards the raw pointer depends on the source temp's repr, which a
+                                // type-only table cannot state.)
+                                let repr_dependent = matches!(from_ty, lin_check::types::Type::Named(_))
+                                    && Self::sealed_scalar_fields(to_ty).is_some();
+                                if conv.is_none() && result != sv && !repr_dependent {
+                                    if std::env::var_os("LIN_CONV_DRIFT").is_some() {
+                                        panic!("LIN_CONV_DRIFT: codegen converted {from_ty:?} -> {to_ty:?}, which the conversion table calls an identity");
+                                    }
+                                    if std::env::var_os("LIN_CONV_TRACE").is_some() {
+                                        eprintln!("LIN_CONV_CG identity-but-changed {:?} -> {:?}", from_ty, to_ty);
+                                    }
+                                }
                                 // `Named` -> sealed record: the lowerer registers `dst` OWNED (a boxed
                                 // source is PROJECTED into a fresh +1 struct). When the source was
                                 // already the raw sealed pointer (a `T | Null` slot's NullableRecord

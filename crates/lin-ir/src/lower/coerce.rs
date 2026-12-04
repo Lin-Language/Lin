@@ -1509,29 +1509,37 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
     // Do NOT unregister_owned(t) — the source's registrations still balance its references.
     let keep_packed_rec_owned = made_fresh_box && (is_sealed_scalar_repr(value_ty) || is_nullable_sum(value_ty));
     let coerced = coerce_to_slot_type(t, value_ty, slot_ty, builder);
+    // Did this site register `coerced` as a fresh owned result (or box shell)? Cross-checked against
+    // the conversion table's ownership under `LIN_CONV_DRIFT` (`conv::ownership_drift_check`).
+    let mut registered_fresh = false;
     if sealed_array_reprojected {
         // The reproject builds a new packed buffer that does NOT consume the source: the source
         // array (`t`) keeps its own +1 (released by its own scope), so register only the fresh
         // result for scope-exit release.
         if coerced != t {
             builder.register_owned(coerced, slot_ty.clone());
+            registered_fresh = true;
         }
     } else if keep_packed_arr_shell {
         // Shell-only box: the source (`t`) remains registered; only free the box shell at scope exit.
         if coerced != t {
             builder.register_box_shell(coerced);
+            registered_fresh = true;
         }
     } else if keep_packed_rec_owned {
         // Owned box (lin_box_record retains): register for full lin_tagged_release; source stays registered.
         if coerced != t {
             builder.register_owned(coerced, slot_ty.clone());
+            registered_fresh = true;
         }
     } else if made_fresh_box {
         // The box now owns the inner's +1; the scope releases the box (freeing shell + inner).
         builder.unregister_owned(t);
         builder.register_owned(coerced, slot_ty.clone());
+        registered_fresh = true;
     } else if made_fresh_array && coerced != t {
         builder.register_owned(coerced, slot_ty.clone());
+        registered_fresh = true;
     } else if coerced != t
         && crate::repr::sum_type_eligible(value_ty)
         && !crate::repr::sum_type_eligible(slot_ty)
@@ -1540,6 +1548,7 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
         // `*SumNode` bound into a non-sum union slot (`val o: Ex | Null = e`): codegen MATERIALIZES a
         // fresh independent boxed map; the source node keeps its own scope. Own the box (#159).
         builder.register_owned(coerced, slot_ty.clone());
+        registered_fresh = true;
     } else if coerced != t
         && is_sealed_scalar_repr(value_ty)
         && matches!(slot_ty, Type::Object { .. })
@@ -1549,9 +1558,21 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
         // field, e.g. `{ v: Int32, n: Int32 | Null }`): codegen MATERIALIZES a fresh independent
         // `LinMap` (+1); the source keeps its own scope. Own the map or it leaks (#250).
         builder.register_owned(coerced, slot_ty.clone());
+        registered_fresh = true;
+    } else if coerced != t
+        && crate::repr::sum_type_eligible(slot_ty)
+    {
+        // A value bound into a sum slot through a re-projection: a `*SumNode` of a DIFFERENT node
+        // layout, or a boxed union whose payload is not yet packable (e.g. a generic
+        // `Result<Int32, ?E>` call result bound as `Result<Int32, String>`). Codegen builds a fresh
+        // independent `*SumNode` (+1); the source keeps its own scope. Own the projection or it leaks one node per evaluation (found by the conversion
+        // table's ownership cross-check: `SumReproject` is `Fresh`).
+        builder.register_owned(coerced, slot_ty.clone());
+        registered_fresh = true;
     } else {
-        let _ = register_nr_projection(t, coerced, value_ty, slot_ty, builder);
+        registered_fresh = register_nr_projection(t, coerced, value_ty, slot_ty, builder);
     }
+    super::conv::ownership_drift_check(value_ty, slot_ty, coerced != t, registered_fresh);
     coerced
 }
 

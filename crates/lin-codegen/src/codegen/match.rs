@@ -587,6 +587,57 @@ impl<'ctx> Codegen<'ctx> {
         None
     }
 
+    /// Numeric conversion between two machine scalars (`lin_ir::ConvKind::NumCast` / `IntResize`, and
+    /// the same-width identity pairs the table calls `None`). Driven by the conversion table: the
+    /// `Coerce` handler dispatches here directly for those kinds instead of walking the cascade.
+    pub(crate) fn compile_numeric_convert(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type) -> BasicValueEnum<'ctx> {
+        if val.is_int_value() && to_ty.is_float() {
+            let iv = val.into_int_value();
+            let ft = if matches!(to_ty, Type::Float32) { self.context.f32_type().into() } else { self.context.f64_type() };
+            return self.builder.signed_int_to_float(iv, ft, "ir_i2f").into();
+        }
+        if val.is_float_value() && to_ty.is_integer() {
+            let fv = val.into_float_value();
+            let it = self.llvm_type(to_ty).into_int_type();
+            return self.builder.float_to_signed_int(fv, it, "ir_f2i").into();
+        }
+        if val.is_float_value() && to_ty.is_float() {
+            // Float ↔ float width change: fpext (Float32→Float64) or fptrunc
+            // (Float64→Float32). Without this arm the value stayed at its source
+            // width and the downstream call/store saw the wrong float type.
+            let fv = val.into_float_value();
+            let ft = self.llvm_type(to_ty).into_float_type();
+            let from_bits = fv.get_type().get_bit_width();
+            let to_bits = ft.get_bit_width();
+            return if to_bits > from_bits {
+                self.builder.float_ext(fv, ft, "ir_fpext").into()
+            } else if to_bits < from_bits {
+                self.builder.float_trunc(fv, ft, "ir_fptrunc").into()
+            } else {
+                val
+            };
+        }
+        if val.is_int_value() && to_ty.is_integer() {
+            let iv = val.into_int_value();
+            let it = self.llvm_type(to_ty).into_int_type();
+            let from_bits = iv.get_type().get_bit_width();
+            let to_bits = it.get_bit_width();
+            return if to_bits > from_bits {
+                // Widen by the SOURCE type's signedness: a signed Int32 -1 (0xFFFFFFFF)
+                // must sign-extend to Int64 -1, not zero-extend to 4294967295. Using
+                // zero-extend unconditionally corrupted `val x: Int64 = 0 - 1`.
+                if from_ty.is_signed() {
+                    self.builder.int_s_extend_or_bit_cast(iv, it, "ir_sext").into()
+                } else {
+                    self.builder.int_z_extend_or_bit_cast(iv, it, "ir_zext").into()
+                }
+            } else {
+                self.builder.int_truncate_or_bit_cast(iv, it, "ir_trunc").into()
+            };
+        }
+        val
+    }
+
     pub(crate) fn compile_ir_coerce(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         // A raw unsealed object / Json value stored into a NullableRecord slot (a nested object literal
@@ -610,51 +661,7 @@ impl<'ctx> Codegen<'ctx> {
         // handles a Packed(SumNode) source's sum→Json materialize before delegating here.
         // Numeric widening.
         if from_ty.is_numeric() && to_ty.is_numeric() {
-            if val.is_int_value() && to_ty.is_float() {
-                let iv = val.into_int_value();
-                let ft = if matches!(to_ty, Type::Float32) { self.context.f32_type().into() } else { self.context.f64_type() };
-                return self.builder.signed_int_to_float(iv, ft, "ir_i2f").into();
-            }
-            if val.is_float_value() && to_ty.is_integer() {
-                let fv = val.into_float_value();
-                let it = self.llvm_type(to_ty).into_int_type();
-                return self.builder.float_to_signed_int(fv, it, "ir_f2i").into();
-            }
-            if val.is_float_value() && to_ty.is_float() {
-                // Float ↔ float width change: fpext (Float32→Float64) or fptrunc
-                // (Float64→Float32). Without this arm the value stayed at its source
-                // width and the downstream call/store saw the wrong float type.
-                let fv = val.into_float_value();
-                let ft = self.llvm_type(to_ty).into_float_type();
-                let from_bits = fv.get_type().get_bit_width();
-                let to_bits = ft.get_bit_width();
-                return if to_bits > from_bits {
-                    self.builder.float_ext(fv, ft, "ir_fpext").into()
-                } else if to_bits < from_bits {
-                    self.builder.float_trunc(fv, ft, "ir_fptrunc").into()
-                } else {
-                    val
-                };
-            }
-            if val.is_int_value() && to_ty.is_integer() {
-                let iv = val.into_int_value();
-                let it = self.llvm_type(to_ty).into_int_type();
-                let from_bits = iv.get_type().get_bit_width();
-                let to_bits = it.get_bit_width();
-                return if to_bits > from_bits {
-                    // Widen by the SOURCE type's signedness: a signed Int32 -1 (0xFFFFFFFF)
-                    // must sign-extend to Int64 -1, not zero-extend to 4294967295. Using
-                    // zero-extend unconditionally corrupted `val x: Int64 = 0 - 1`.
-                    if from_ty.is_signed() {
-                        self.builder.int_s_extend_or_bit_cast(iv, it, "ir_sext").into()
-                    } else {
-                        self.builder.int_z_extend_or_bit_cast(iv, it, "ir_zext").into()
-                    }
-                } else {
-                    self.builder.int_truncate_or_bit_cast(iv, it, "ir_trunc").into()
-                };
-            }
-            return val;
+            return self.compile_numeric_convert(val, from_ty, to_ty);
         }
         // NOTE (unboxed-sumtype Stage 1): the sum-type Coerce boundaries (sum→variant projection,
         // sum→Json materialize, Json→sum reconstruction) are implemented as codegen helpers
@@ -870,13 +877,20 @@ impl<'ctx> Codegen<'ctx> {
             // same-representation array (a `Neighbor[]` literal: `inner_from == inner_to`) is a pointer
             // pass-through and must NOT be rebuilt (would corrupt counts — dijkstra `buildAdj`). The
             // boxed-fallback result is `Array(Array(TypeVar))`-shaped, whose inner differs from `Pt[]`.
-            if Self::ty_contains_sealed(inner_to)
-                && inner_from.as_ref() != inner_to.as_ref()
-                && !Type::nested_sum_array_passthrough(inner_from, inner_to)
+            // Table-driven: the gate is `conv::nested_array` (the same condition, now named).
+            if lin_ir::conv_plan(from_ty, to_ty) == Some(lin_ir::ConvKind::NestedArrayReproject)
                 && val.is_pointer_value()
             {
                 return self.array_coerce_elementwise(val, from_ty, inner_to);
             }
+            debug_assert!(
+                !(Self::ty_contains_sealed(inner_to)
+                    && inner_from.as_ref() != inner_to.as_ref()
+                    && !Type::nested_sum_array_passthrough(inner_from, inner_to)
+                    && val.is_pointer_value())
+                    || lin_ir::conv_plan(from_ty, to_ty) == Some(lin_ir::ConvKind::NestedArrayReproject),
+                "conversion table disagrees with the legacy nested-array gate: {from_ty:?} -> {to_ty:?}"
+            );
         }
         // Json/Object → typed map `{ String: T }` (ADR-055). A value reaching a map-typed context
         // through the Json supertype — an empty object literal `{}`, a `Json` field read, a `Json`
