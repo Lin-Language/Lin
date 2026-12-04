@@ -236,6 +236,13 @@ pub fn is_compatible_env(
         // concrete element type would be misread (boxed value as flat scalar). Reject
         // `AnyVal[] -> T[]` (ADR-093); decode via `fromJson`/narrowing instead.
         (Type::Array(a), Type::Array(b)) if anyval_into_concrete(a, b, env) => false,
+        // Containers are INVARIANT in their element type for a non-fresh value (simplification
+        // stage 7, decision 4): a concrete `T[]` is no longer assignable to `AnyVal[]` (the reverse
+        // direction is already rejected above), so a typed array is never viewed in place at another
+        // element type. The WHOLE array may still be passed where `AnyVal` is expected, and a fresh
+        // literal adopts the expected element type before it is compared. Use `<T>` for code that
+        // accepts any array.
+        (Type::Array(a), Type::Array(b)) if concrete_into_anyval(a, b) => false,
         // Mutable containers are INVARIANT in their numeric element type (ADR-102): a widening
         // `UInt8[] -> Int32[]` would let the receiver write an out-of-range value into the narrow array.
         (Type::Array(a), Type::Array(b)) if numeric_widened(a, b) => false,
@@ -349,7 +356,8 @@ pub fn is_compatible_env(
         // could mask a genuine key-type mismatch in user code; a non-map argument still rejects (it
         // never reaches this Map↔Map arm). This arm must sit ahead of the strict `k1 == k2` covariance.
         (Type::Map { value: v1, .. }, Type::Map { key: k2, value: v2, .. })
-            if matches!(**k2, Type::Str) && matches!(**v2, Type::TypeVar(n) if n == u32::MAX) =>
+            if matches!(**k2, Type::Str) && matches!(**v2, Type::TypeVar(n) if n == u32::MAX)
+                && !concrete_into_anyval(v1, v2) =>
         {
             !numeric_widened(v1, v2) && is_compatible_env(v1, v2, env, lenient_json, depth)
         }
@@ -377,6 +385,8 @@ pub fn is_compatible_env(
         // `{ K: AnyVal } -> { K: Concrete }` is rejected (ADR-093): no value conversion happens.
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if anyval_into_concrete(v1, v2, env) => false,
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if numeric_widened(v1, v2) => false,
+        // Map values are invariant too (stage 7, decision 4): `{ K: T } -> { K: AnyVal }` is rejected.
+        (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if concrete_into_anyval(v1, v2) => false,
         (Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. }) => k1 == k2 && is_compatible_env(v1, v2, env, lenient_json, depth),
 
         _ => false,
@@ -421,6 +431,14 @@ fn field_numeric_widened(from: &Type, to: &Type) -> bool {
         }
         _ => numeric_widened(from, to),
     }
+}
+
+/// Stage 7 / decision 4: a concrete (type-variable-free) element or value type flowing into the dynamic
+/// `AnyVal` element or value type of a container. Unresolved inference variables and generic
+/// parameters are NOT rejected (`from.contains_type_var()`), so a generic body and an element type
+/// still being inferred keep working.
+fn concrete_into_anyval(from: &Type, to: &Type) -> bool {
+    to.is_any_val() && !from.contains_type_var() && !matches!(from, Type::Never)
 }
 
 fn anyval_into_concrete(from: &Type, to: &Type, env: Option<&TypeEnv>) -> bool {
@@ -752,9 +770,10 @@ mod tests {
 
     #[test]
     fn test_explain_union_with_null_into_map_union() {
-        // { String: UInt32 } | Null into { String: AnyVal } | {}
+        // { String: AnyVal } | Null into { String: AnyVal } | {} (a concrete `{ String: UInt32 }`
+        // member would itself be rejected now: map values are invariant, stage 7).
         let value = union(vec![
-            map_type(Type::Str, Type::UInt32),
+            map_type(Type::Str, Type::TypeVar(u32::MAX)),
             Type::Null,
         ]);
         let target = union(vec![

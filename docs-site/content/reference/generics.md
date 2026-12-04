@@ -71,7 +71,8 @@ Covariance (producer):
 type Person = { "name": String }
 
 val people: Person[] = [{ "name": "A" }, { "name": "B" }]
-val anything: AnyVal[] = people        // Person[] assignable to AnyVal[]
+val anything: AnyVal = people          // the whole array is assignable to AnyVal
+// val elements: AnyVal[] = people     // error: arrays are invariant in their element type
 ```
 
 Contravariance (consumer) — a function that consumes the *wider* `AnyVal` can stand in where a `Person` consumer is required, because it safely handles every `Person`:
@@ -85,7 +86,7 @@ val ok = takesPersonConsumer(anyConsumer)   // (AnyVal) => Int32 accepted for (P
 
 The reverse is rejected: a `(Person) => Int32` is **not** assignable where `(AnyVal) => Int32` is expected, because a `Person`-consumer cannot safely handle an arbitrary `AnyVal` argument.
 
-In summary: `Person[]` → `AnyVal[]` (covariant element), `Iterator<Person>` → `Iterator<AnyVal>`, a function *returning* `Person` → one returning `AnyVal`, but `(AnyVal) => U` → `(Person) => U` (contravariant argument).
+In summary: `Person[]` → `AnyVal` (the whole array; the element type is invariant, so not `AnyVal[]`), `Iterator<Person>` → `Iterator<AnyVal>`, a function *returning* `Person` → one returning `AnyVal`, but `(AnyVal) => U` → `(Person) => U` (contravariant argument).
 
 ## Monomorphization
 

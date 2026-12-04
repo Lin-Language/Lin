@@ -3798,6 +3798,9 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 let (mapped, mapped_ty) = inline_lambda_body_packed_view(
                     &lam_params, &lam_body, array, i, &static_elem, idx, b, c);
                 push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
+                // A tagged field read (`x => x["named"]`, a union) is a fresh +1 box the retaining push
+                // left with the loop: give it up (stage 7).
+                release_pushed_union_result(mapped, &mapped_ty, array, flat.is_some(), b);
             });
             return out;
         }

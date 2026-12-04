@@ -2561,6 +2561,18 @@ impl<'ctx> Codegen<'ctx> {
                                     let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = fields.iter().filter_map(|(k, t)| {
                                         temp_map.get(t).map(|v| {
                                             let vty = func.temp_types.get(t).cloned().unwrap_or(Type::Null);
+                                            // Stage 7 / D2: a RAW nullable sealed record bound for a tagged slot
+                                            // is boxed fresh here (its repr is only known at this site); the
+                                            // owned box is then released after the slot copied it.
+                                            let tagged_slot = sf.get(k).is_some_and(Self::is_tagged_field);
+                                            if tagged_slot
+                                                && v.is_pointer_value()
+                                                && Self::nullable_sealed_record_type(&vty).is_some()
+                                                && func.repr_of(*t).nullable_record_fields().is_some()
+                                            {
+                                                let boxed = self.box_value_repr(*v, &vty, true);
+                                                return (k.clone(), boxed, sf.get(k).cloned().unwrap_or(Type::TypeVar(u32::MAX)), true);
+                                            }
                                             (k.clone(), *v, vty, false)
                                         })
                                     }).collect();
@@ -2980,7 +2992,8 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::FieldSet { object, field, value, obj_ty, val_ty } => {
                             if let (Some(&obj_v), Some(&val_v)) = (temp_map.get(object), temp_map.get(value)) {
                                 let obj_repr = func.repr_of(*object);
-                                self.compile_ir_field_set(obj_v, field, val_v, obj_ty, val_ty, &obj_repr);
+                                let val_repr = func.repr_of(*value);
+                                self.compile_ir_field_set(obj_v, field, val_v, obj_ty, val_ty, &obj_repr, &val_repr);
                             }
                         }
                         Instruction::SealedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
@@ -3009,7 +3022,17 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::ObjectRest { dst, src, src_ty, exclude } => {
                             if let Some(&src_v) = temp_map.get(src) {
                                 // Unbox a boxed Json/union object to the raw LinMap*.
-                                let src_obj = if Self::is_union_type(src_ty) && src_v.is_pointer_value() {
+                                // A PACKED record source is a sealed struct, not a LinMap: materialize it to a
+                                // transient map first (released after the copy) — `lin_map_copy_except` would
+                                // otherwise read the struct as a map header.
+                                let packed_fields = Self::sealed_fields(src_ty).cloned();
+                                let mat_src = match (&packed_fields, src_v.is_pointer_value()) {
+                                    (Some(f), true) => Some(self.sealed_materialize_to_map(src_v, f)),
+                                    _ => None,
+                                };
+                                let src_obj = if let Some(m) = mat_src {
+                                    m
+                                } else if Self::is_union_type(src_ty) && src_v.is_pointer_value() {
                                     self.builder.call(self.rt.unbox_ptr, &[src_v.into()], "orest_unbox").try_as_basic_value().unwrap_basic()
                                 } else { src_v };
                                 // Phase 2: open objects are LinMap* now.
@@ -3032,6 +3055,9 @@ impl<'ctx> Codegen<'ctx> {
                                 let keys_ptr = self.builder.pointer_cast(keys_arr, ptr_ty, "orest_kps");
                                 self.builder.call(exclude_fn,
                                     &[rest_obj.into(), src_obj.into(), keys_ptr.into(), i32_ty.const_int(n_exc as u64, false).into()], "");
+                                if mat_src.is_some() {
+                                    self.builder.call(self.rt.map_release, &[src_obj.into()], "");
+                                }
                                 let boxed = self.builder.call(self.rt.box_map, &[rest_obj.into()], "orest_boxed_map").try_as_basic_value().unwrap_basic();
                                 temp_map.insert(*dst, boxed);
                             }

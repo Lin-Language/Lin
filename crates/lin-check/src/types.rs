@@ -452,6 +452,10 @@ impl Type {
             || self.is_string_ish()
             || matches!(self, Type::Array(_) | Type::FixedArray(_))
             || matches!(self, Type::Map { .. })
+            // Stage 7 / D2: a TAGGED field (16-byte inline `TaggedVal` slot) packs into an array
+            // row like any other slot: the row descriptor records it as `KIND_TAGGED`, and every
+            // descriptor walk (release, retain, freeze, transfer, boxed read) handles it by tag.
+            || self.is_sealed_tagged_field()
             || matches!(self, Type::Object { fields, sealed: true, .. }
                 if !fields.is_empty() && fields.values().all(|f| f.is_sealed_array_field_packable()))
             // ADR-095: a nullable-record field (`R | Null`, resolved or a self-recursive `Named`) is an
@@ -689,9 +693,100 @@ impl Type {
         result
     }
 
-    /// True when `ty` is a permissible field of a sealed record: scalar or eligible heap field.
+    /// True when `ty` is a permissible field of a sealed record: a scalar, an eligible pointer
+    /// field, or (stage 7 / D2, total sealing) a TAGGED field (see `is_sealed_tagged_field`).
     pub fn is_sealed_field(&self) -> bool {
+        self.is_sealed_field_legacy() || self.is_sealed_tagged_field()
+    }
+
+    /// The pre-D2 sealed-field gate: scalar or pointer-class field only. The sum-node variant gate
+    /// and the sealed-ARRAY gate keep using this one: a `SumNode` payload and a packed-array row
+    /// have no tagged-slot support (they are not part of stage 7's scope).
+    pub fn is_sealed_field_legacy(&self) -> bool {
         self.is_sealed_scalar_field() || self.is_sealed_heap_field()
+    }
+
+    /// True when a field of type `self` that is NOT a scalar / pointer-class field is stored in a
+    /// sealed record as a 16-byte INLINE `TaggedVal` slot (stage 7 / D2). Covers every type that is a
+    /// boxed `TaggedVal*` or a refcounted handle when it is a local: `Scalar | Null`, `String | Null`,
+    /// `T[] | Null`, heterogeneous unions, `AnyVal`, function types, `Shared`/`Stream`/
+    /// `Promise`/`Opaque` handles, `Null`, and an anonymous (unsealed) nested record, which stays a
+    /// `LinMap` held in the slot as `TAG_MAP`. Excluded: anything that mentions a generic type
+    /// variable (an erased generic body must read the same layout the specialised caller wrote, and
+    /// the monomorphizer sees concrete field types only after specialisation) and anything that
+    /// mentions a `Named` cycle-breaker (its physical form is decided from the resolved record, which
+    /// the slot cannot know).
+    pub fn is_sealed_tagged_field(&self) -> bool {
+        if self.is_sealed_field_legacy() {
+            return false;
+        }
+        if self.mentions_generic_or_named() {
+            return false;
+        }
+        matches!(
+            self,
+            Type::Union(_)
+                | Type::TypeVar(u32::MAX)
+                | Type::Function { .. }
+                | Type::Shared(_)
+                | Type::Stream(_)
+                | Type::Promise(_)
+                | Type::Opaque(_)
+                | Type::Null
+                | Type::Object { .. }
+        )
+    }
+
+    /// True when `self` mentions a generic `TypeVar` (any index except the `AnyVal` marker
+    /// `u32::MAX`) or a `Named` cycle-breaker, anywhere in its structure.
+    pub fn mentions_generic_or_named(&self) -> bool {
+        match self {
+            Type::TypeVar(n) => *n != u32::MAX,
+            Type::Named(_) => true,
+            Type::Array(inner)
+            | Type::Iterator(inner)
+            | Type::Stream(inner)
+            | Type::Shared(inner)
+            | Type::Promise(inner) => inner.mentions_generic_or_named(),
+            Type::FixedArray(elems) | Type::Union(elems) => elems.iter().any(|t| t.mentions_generic_or_named()),
+            Type::Object { fields, .. } => fields.values().any(|t| t.mentions_generic_or_named()),
+            Type::Map { key, value, .. } => key.mentions_generic_or_named() || value.mentions_generic_or_named(),
+            Type::Function { params, ret, .. } => {
+                params.iter().any(|t| t.mentions_generic_or_named()) || ret.mentions_generic_or_named()
+            }
+            _ => false,
+        }
+    }
+
+    /// True when two record field lists have the SAME PHYSICAL LAYOUT: same names in the same order,
+    /// and per field the same slot representation (`layout_eq`). `Type ==` is not enough: it ignores
+    /// the `sealed` flag (a sealed nested record is an 8-byte pointer slot, an unsealed one a 16-byte
+    /// tagged slot) and `IndexMap ==` ignores field order.
+    pub fn same_layout(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
+        a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, ta), (kb, tb))| ka == kb && ta.layout_eq(tb))
+    }
+
+    /// Structural equality that also respects physical layout: a nested object that is packed on one
+    /// side and not on the other, or whose packed fields differ in order, is NOT equal.
+    pub fn layout_eq(&self, other: &Type) -> bool {
+        match (self, other) {
+            (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. }) => {
+                let (pa, pb) = (Type::sealed_fields(self).is_some(), Type::sealed_fields(other).is_some());
+                if pa != pb {
+                    return false;
+                }
+                if pa { Type::same_layout(fa, fb) } else { self == other }
+            }
+            (Type::Array(a), Type::Array(b))
+            | (Type::Iterator(a), Type::Iterator(b))
+            | (Type::Shared(a), Type::Shared(b))
+            | (Type::Stream(a), Type::Stream(b))
+            | (Type::Promise(a), Type::Promise(b)) => a.layout_eq(b),
+            (Type::Map { key: ka, value: va, .. }, Type::Map { key: kb, value: vb, .. }) => ka == kb && va.layout_eq(vb),
+            (Type::Union(a), Type::Union(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.layout_eq(y)),
+            (Type::FixedArray(a), Type::FixedArray(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.layout_eq(y)),
+            _ => self == other,
+        }
     }
 
     /// THE sealed-record gate. `Some(fields)` iff `ty` is a `Type::Object { sealed: true }` whose
@@ -871,7 +966,7 @@ impl Type {
                         }
                         continue;
                     }
-                    if !fty.is_sealed_field() && !is_recursive_child {
+                    if !fty.is_sealed_field_legacy() && !is_recursive_child {
                         return None;
                     }
                 }
@@ -1431,6 +1526,53 @@ impl fmt::Display for Type {
             Type::Never => write!(f, "Never"),
             Type::Named(name) => write!(f, "{}", Type::decl_display_name(name)),
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::Type;
+    use indexmap::IndexMap;
+
+    fn rec(fields: &[(&str, Type)], sealed: bool) -> Type {
+        let mut m = IndexMap::new();
+        for (k, t) in fields {
+            m.insert(k.to_string(), t.clone());
+        }
+        Type::Object { fields: m, sealed, name: None }
+    }
+
+    fn fields(t: &Type) -> &IndexMap<String, Type> {
+        match t {
+            Type::Object { fields, .. } => fields,
+            _ => unreachable!(),
+        }
+    }
+
+    /// #314 review: `Type ==` ignores the `sealed` flag and `IndexMap ==` ignores order, but a packed
+    /// nested record is an 8-byte pointer slot and an unsealed one a 16-byte tagged slot, and field
+    /// order is the layout.
+    #[test]
+    fn layout_equality_respects_sealedness_and_order() {
+        let inner_sealed = rec(&[("a", Type::Int32)], true);
+        let inner_open = rec(&[("a", Type::Int32)], false);
+        assert_eq!(inner_sealed, inner_open, "Type == ignores the sealed flag");
+        assert!(!inner_sealed.layout_eq(&inner_open));
+        let outer_a = rec(&[("n", inner_sealed.clone()), ("t", Type::Str)], true);
+        let outer_b = rec(&[("n", inner_open), ("t", Type::Str)], true);
+        assert!(!Type::same_layout(fields(&outer_a), fields(&outer_b)));
+        assert!(Type::same_layout(fields(&outer_a), fields(&outer_a.clone())));
+        let xy = rec(&[("x", Type::Int32), ("y", Type::Str)], true);
+        let yx = rec(&[("y", Type::Str), ("x", Type::Int32)], true);
+        assert!(!Type::same_layout(fields(&xy), fields(&yx)), "field order is part of the layout");
+    }
+
+    /// ADR-118: an `Iterator` is a raw array pointer, not a boxed value, so it is not a tagged field.
+    #[test]
+    fn iterator_is_not_a_tagged_field() {
+        assert!(!Type::Iterator(Box::new(Type::Int32)).is_sealed_tagged_field());
+        assert!(Type::Union(vec![Type::Int32, Type::Null]).is_sealed_tagged_field());
+        assert!(Type::TypeVar(u32::MAX).is_sealed_tagged_field());
     }
 }
 

@@ -226,7 +226,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`parse`](#parse-yaml) | `(String) -> AnyVal \| Error` | Parse one YAML document |
 | [`parseAll`](#parseAll) | `(String) -> AnyVal[] \| Error` | Parse a `---`-separated multi-document stream |
 | [`stringify`](#stringify-yaml) | `(AnyVal) -> String` | Serialise a value to block-style YAML |
-| [`stringifyAll`](#stringifyAll) | `(AnyVal[]) -> String` | Serialise values to a `---`-separated YAML stream |
+| [`stringifyAll`](#stringifyAll) | `(T[]) -> String` | Serialise values to a `---`-separated YAML stream |
 
 **std/jq**
 
@@ -3126,7 +3126,7 @@ print(stringify({ "name": "web", "ports": [80, 443] }))
 ### stringifyAll
 
 ```txt
-val stringifyAll: (values: AnyVal[]) -> String
+val stringifyAll: <T>(values: T[]) -> String
 ```
 
 Serialises an array of AnyVal values to a multi-document YAML stream, each document preceded by a `---` separator. The result round-trips through `parseAll`.

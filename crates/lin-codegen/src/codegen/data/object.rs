@@ -85,7 +85,19 @@ impl<'ctx> Codegen<'ctx> {
             fields.iter().map(|(k, fty)| {
                 let (off, _) = Self::sealed_field_layout(fields, k);
                 let nk = Self::sealed_named_field_kind(fty).unwrap_or(0);
-                format!("{}@{}#{}", k, off, nk)
+                // Every tagged field shares one NKIND whatever its static type (`AnyVal`, `Int32 | Null`,
+                // a function), so the type is part of the key: two records that differ only in a tagged
+                // field's type must NOT share a descriptor (a shared descriptor is what the alias check
+                // takes as "same type").
+                let ty_key = if Self::is_tagged_field(fty) {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    format!("{}", fty).hash(&mut h);
+                    format!("~{:x}", h.finish())
+                } else {
+                    String::new()
+                };
+                format!("{}@{}#{}{}", k, off, nk, ty_key)
             }).collect::<Vec<_>>().join("__")
         );
         if let Some(g) = self.module.get_global(&key) {
@@ -422,6 +434,28 @@ impl<'ctx> Codegen<'ctx> {
             }
             let (offset, _) = Self::sealed_field_layout(fields, name);
             let fld_ty = fields.get(name).cloned().unwrap_or(Type::Null);
+            // Stage 7 / D2: a TAGGED field is a 16-byte inline `TaggedVal` slot. The slot takes its own
+            // reference (`lin_tagged_slot_set` copies + retains), so an OWNED incoming value is then
+            // released in full.
+            if Self::is_tagged_field(&fld_ty) {
+                let slot = unsafe {
+                    self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "sealed_tag_slot")
+                };
+                // An anonymous (unsealed) object slot is READ BACK as a `LinMap`, so a boxed record
+                // (`TAG_RECORD`, e.g. from a by-name projection) must be normalised to a map first.
+                if matches!(fld_ty, Type::Object { .. }) && Self::is_union_type(val_ty) && val.is_pointer_value() {
+                    let as_map = self.builder.call(self.rt.map_force, &[(*val).into()], "ts_force_map")
+                        .try_as_basic_value().unwrap_basic();
+                    self.emit_tagged_slot_store(slot, as_map, &fld_ty, false);
+                    self.builder.call(self.rt.map_release, &[as_map.into()], "");
+                } else {
+                    self.emit_tagged_slot_store(slot, *val, val_ty, false);
+                }
+                if *already_owned {
+                    self.emit_release(*val, val_ty);
+                }
+                continue;
+            }
             // Convert the supplied value to the field's stored representation if needed. NOTE:
             // `Type`'s PartialEq IGNORES the `sealed` flag, so an unsealed `{x,y}` literal value
             // compares EQUAL to a sealed `Pt` field type — but their runtime representations DIFFER
@@ -473,6 +507,127 @@ impl<'ctx> Codegen<'ctx> {
         obj.into()
     }
 
+    /// A sealed -> sealed projection reads field `k` of the source at the TARGET field type. When the
+    /// target slot is TAGGED but the source field is not (`Boolean -> Boolean | Null`, a width/shape
+    /// change), the coerce yields a fresh `TaggedVal` box: the slot copies and retains out of it, so
+    /// the box must be reclaimed afterwards. Records such a box (`full` = the payload is a fresh +1 as
+    /// well, a materialized nested record, so release it fully; otherwise free only the shell).
+    fn note_tagged_target_shell(
+        &self,
+        src_fields: &indexmap::IndexMap<String, Type>,
+        k: &str,
+        fty: &Type,
+        v: BasicValueEnum<'ctx>,
+        shells: &mut Vec<(BasicValueEnum<'ctx>, u8, Type)>,
+    ) {
+        let Some(sfty) = src_fields.get(k) else { return };
+        if Self::is_tagged_field(fty) && !Self::is_tagged_field(sfty) && v.is_pointer_value() {
+            if Self::is_union_type(fty) {
+                shells.push((v, Self::box_value_yields_fresh_owned(sfty) as u8, fty.clone()));
+            } else if Self::box_value_yields_fresh_owned(sfty) {
+                // A nested sealed record read into an UNSEALED tagged slot (an anonymous object) was
+                // materialized into a fresh +1 map; the slot retained its own, so drop this one (kind 2).
+                shells.push((v, 2, fty.clone()));
+            }
+        }
+    }
+
+    /// Reclaim the boxes recorded by `note_tagged_target_shell` once the new struct holds its own copy.
+    fn free_tagged_target_shells(&mut self, shells: &[(BasicValueEnum<'ctx>, u8, Type)]) {
+        if shells.is_empty() {
+            return;
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let free_shell = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+        for (b, kind, ty) in shells {
+            if *kind == 2 {
+                self.emit_release(*b, ty);
+            } else if *kind == 1 {
+                self.builder.call(self.rt.tagged_release, &[(*b).into()], "");
+            } else {
+                self.builder.call(free_shell, &[(*b).into()], "");
+            }
+        }
+    }
+
+    /// Store `val` (statically `val_ty`) into the inline 16-byte tagged slot at `slot` (stage 7 / D2).
+    /// Mirrors the field store of the boxed (`LinMap`) literal path: a boxed union value is passed as
+    /// is, a concrete value is wrapped in a scratch `TaggedVal`, a keep-packed `*SumNode` is boxed by
+    /// pointer and a raw nullable record is boxed fresh. `lin_tagged_slot_set` then copies the 16 bytes,
+    /// RETAINS the payload for the slot and releases what the slot held before. `val` itself stays
+    /// BORROWED (the caller releases it as it would for any other store).
+    pub(crate) fn emit_tagged_slot_store(
+        &mut self,
+        slot: inkwell::values::PointerValue<'ctx>,
+        val: BasicValueEnum<'ctx>,
+        val_ty: &Type,
+        raw_nullable_record: bool,
+    ) {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let set_fn = self.get_or_declare_fn("lin_tagged_slot_set", self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        if Self::is_sum_type(val_ty) || Self::nullable_sum_type(val_ty).is_some() {
+            let keep_packed = val.is_pointer_value();
+            let stored = if keep_packed { self.compile_ir_box_keep_sumnode(val) } else { self.box_value(val, val_ty) };
+            let set_val: BasicValueEnum<'ctx> = if keep_packed && Self::nullable_sum_type(val_ty).is_some() {
+                let pi = self.builder.ptr_to_int(val.into_pointer_value(), i64_ty, "ts_ns_p2i");
+                let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "ts_ns_isnull");
+                self.builder.select(is_null, ptr_ty.const_null(), stored.into_pointer_value(), "ts_ns_val").into()
+            } else {
+                stored
+            };
+            self.builder.call(set_fn, &[slot.into(), set_val.into()], "");
+            if stored.is_pointer_value() {
+                if keep_packed {
+                    let free_shell = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                    self.builder.call(free_shell, &[stored.into()], "");
+                } else {
+                    self.builder.call(self.rt.tagged_release, &[stored.into()], "");
+                }
+            }
+            return;
+        }
+        if raw_nullable_record && val.is_pointer_value() && Self::nullable_sealed_record_type(val_ty).is_some() {
+            let boxed = self.box_value_repr(val, val_ty, true);
+            self.builder.call(set_fn, &[slot.into(), boxed.into()], "");
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return;
+        }
+        // A PACKED record is boxed O(1) by pointer as `TAG_RECORD` (`lin_box_record`: the box retains the
+        // struct, so it is released in full after the slot took its own reference). This keeps the
+        // record's identity (reference semantics) instead of materializing a map copy.
+        if Self::sealed_fields(val_ty).is_some() && val.is_pointer_value() {
+            let boxed = self.builder.call(self.rt.box_record, &[val.into()], "ts_boxrec").try_as_basic_value().unwrap_basic();
+            self.builder.call(set_fn, &[slot.into(), boxed.into()], "");
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return;
+        }
+        // An already-boxed (union / AnyVal) value is stored as is.
+        if Self::is_union_type(val_ty) && val.is_pointer_value() {
+            self.builder.call(set_fn, &[slot.into(), val.into()], "");
+            return;
+        }
+        // A scalar: wrap it in a scratch `TaggedVal` (copied into the slot; nothing to free).
+        if !val.is_pointer_value() {
+            let tagged = self.build_tagged_val_alloca(&val, val_ty);
+            self.builder.call(set_fn, &[slot.into(), tagged.into()], "");
+            return;
+        }
+        // Any other pointer value (string, array, map, closure, unsealed object): box it (a fresh shell
+        // over the BORROWED payload), let the slot retain the payload, then drop the shell. A box that
+        // owns a fresh +1 payload (`box_value_yields_fresh_owned`) is released in full instead.
+        let boxed = self.box_value(val, val_ty);
+        self.builder.call(set_fn, &[slot.into(), boxed.into()], "");
+        if boxed.is_pointer_value() {
+            if Self::box_value_yields_fresh_owned(val_ty) {
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            } else {
+                let free_shell = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                self.builder.call(free_shell, &[boxed.into()], "");
+            }
+        }
+    }
+
     /// True when storing a value of type `from` into a sealed field of type `to` requires a
     /// representation-changing coerce (project/materialize → a FRESH +1), as opposed to a verbatim
     /// pointer store (the value stays BORROWED). REPRESENTATION-AWARE: unlike `Type`'s PartialEq it
@@ -485,7 +640,7 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(to_fields) = Self::sealed_fields(to) {
             // Verbatim only when `from` is the identical sealed record (same fields, sealed:true).
             return match Self::sealed_fields(from) {
-                Some(from_fields) => from_fields != to_fields,
+                Some(from_fields) => !Type::same_layout(from_fields, to_fields),
                 None => true, // unsealed/boxed/Json source → project
             };
         }
@@ -495,7 +650,14 @@ impl<'ctx> Codegen<'ctx> {
         // requires a coerce (project to the inner sealed struct or null-guard).
         if Self::nullable_sealed_record_type(to).is_some() || Self::is_named_nullable_union(to) {
             if matches!(from, Type::Null) { return false; }
-            if Self::sealed_fields(from).is_some() { return false; }
+            // A sealed record of EXACTLY the destination record's layout is the same pointer; a different
+            // layout (width subtyping, a literal that omitted nullable fields) is projected (stage 7).
+            if let Some(ff) = Self::sealed_fields(from) {
+                return match Self::nullable_sealed_record_type(to) {
+                    Some(tf) => !(Type::same_layout(ff, tf)),
+                    None => false,
+                };
+            }
             if Self::is_named_nullable_union(from) { return false; }
             if Self::nullable_sealed_record_type(from).is_some() { return false; }
             return true; // boxed/union source needs coerce
@@ -593,6 +755,17 @@ impl<'ctx> Codegen<'ctx> {
         let free_box_shell = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
         for k in &keys {
             let fld_ty = fields.get(k).cloned().unwrap_or(Type::Null);
+            // Stage 7 / D2: a tagged slot IS a `TaggedVal` — `lin_map_set` copies it and retains the
+            // payload, exactly what a materialized map slot needs. Nothing to box or free.
+            if Self::is_tagged_field(&fld_ty) {
+                let (off, _) = Self::sealed_field_layout(fields, k);
+                let slot = unsafe {
+                    self.builder.gep(self.context.i8_type(), obj.into_pointer_value(), &[self.context.i64_type().const_int(off, false)], "mat_tag_slot")
+                };
+                let key_str = self.compile_string_lit(k).into_pointer_value();
+                self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), slot.into()], "");
+                continue;
+            }
             let is_heap = Self::sealed_field_kind(&fld_ty).is_some();
             let v = self.sealed_field_get(obj, k, fields, &fld_ty);
             // box_value(heap) wraps the BORROWED pointer (no retain); box_value(scalar) wraps the
@@ -877,12 +1050,24 @@ impl<'ctx> Codegen<'ctx> {
         // so the fresh struct must RETAIN each heap field (`already_owned = false`).
         if let Some(src_fields) = Self::sealed_scalar_fields(src_ty) {
             let src_fields = src_fields.clone();
-            let vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = target_fields.keys().map(|k| {
+            let mut vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = Vec::with_capacity(target_fields.len());
+            let mut shells: Vec<(BasicValueEnum<'ctx>, u8, Type)> = Vec::new();
+            for k in target_fields.keys() {
                 let fty = target_fields.get(k).cloned().unwrap_or(Type::Null);
+                // A source literal that OMITTED a nullable field (`{ "delimiter": ";" }` for a record whose
+                // other fields are `T | Null`) has no slot for it: it reads `null`.
+                if !src_fields.contains_key(k) {
+                    let null = self.context.ptr_type(AddressSpace::default()).const_null();
+                    vals.push((k.clone(), null.into(), Type::Null, false));
+                    continue;
+                }
                 let v = self.sealed_field_get(src, k, &src_fields, &fty);
-                (k.clone(), v, fty, false)
-            }).collect();
-            return self.sealed_construct(target_fields, &vals);
+                self.note_tagged_target_shell(&src_fields, k, &fty, v, &mut shells);
+                vals.push((k.clone(), v, fty, false));
+            }
+            let built = self.sealed_construct(target_fields, &vals);
+            self.free_tagged_target_shells(&shells);
+            return built;
         }
         // Source is a boxed object / Json.
         let target_keys: Vec<String> = target_fields.keys().cloned().collect();
@@ -919,11 +1104,48 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.position_at_end(rec_bb);
             let sealed_ptr = self.builder.call(self.rt.unbox_ptr, &[src.into()], "sproj_rec_sptr")
                 .try_as_basic_value().unwrap_basic();
+            // #291: a TAG_RECORD whose named descriptor IS the target's is already a value of the
+            // target type — records have reference semantics, so it is ALIASED (retained), not
+            // copied. Only a different layout (width subtyping, a reordered shape, a descriptor
+            // built at run time) is projected into a fresh struct.
+            let i64t = self.context.i64_type();
+            let tgt_named = self.sealed_named_descriptor(target_fields);
+            let src_named_p = unsafe { self.builder.gep(self.context.i8_type(), sealed_ptr.into_pointer_value(), &[i64t.const_int(16, false)], "sproj_nd_p") };
+            let src_named = self.builder.load(ptr_ty, src_named_p, "sproj_nd");
+            let same_layout = self.builder.int_compare(
+                inkwell::IntPredicate::EQ,
+                self.builder.ptr_to_int(src_named.into_pointer_value(), i64t, "sproj_nd_i"),
+                self.builder.ptr_to_int(tgt_named, i64t, "sproj_tnd_i"),
+                "sproj_same");
+            let alias_bb = self.context.append_basic_block(llvm_fn, "sproj_alias");
+            let proj_bb = self.context.append_basic_block(llvm_fn, "sproj_proj");
+            let recm_bb = self.context.append_basic_block(llvm_fn, "sproj_recm");
+            // Different descriptor pointers can still describe the same layout (a record built by another
+            // module or at run time): compare the CONTENTS before projecting, exactly as the runtime's
+            // `named_desc_same` does, so one record is never aliased in one place and copied in another.
+            let cmp_bb = self.context.append_basic_block(llvm_fn, "sproj_cmp");
+            self.builder.conditional_branch(same_layout, alias_bb, cmp_bb);
+            self.builder.position_at_end(cmp_bb);
+            let same_fn = self.get_or_declare_fn("lin_named_desc_same", self.context.i8_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            let same_c = self.builder.call(same_fn, &[src_named.into(), tgt_named.into()], "sproj_cmp_r")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            let same_c = self.builder.int_compare(inkwell::IntPredicate::NE, same_c, self.context.i8_type().const_zero(), "sproj_cmp_b");
+            self.builder.conditional_branch(same_c, alias_bb, proj_bb);
+            self.builder.position_at_end(alias_bb);
+            self.emit_rc_retain_inline(sealed_ptr.into_pointer_value());
+            let alias_exit = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(recm_bb);
+            self.builder.position_at_end(proj_bb);
             let mut rec_vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> =
                 Vec::with_capacity(target_fields.len());
+            let mut rec_shells: Vec<(BasicValueEnum<'ctx>, u8, Type)> = Vec::new();
 
             // Check whether the hint covers every target field (all names present in src_fields).
-            let use_offset_path = src_fields_hint
+            // The caller's hint says what layout the source is EXPECTED to have, but a TAG_RECORD can hold
+            // any record that passed the structural test (`is R` on a wider record): reaching this arm
+            // means the descriptors differ, so the const-offset reads would be at the wrong offsets. Read
+            // by name instead.
+            let use_offset_path = false && src_fields_hint
                 .map(|sf| target_fields.keys().all(|k| sf.contains_key(k.as_str())))
                 .unwrap_or(false);
 
@@ -935,6 +1157,7 @@ impl<'ctx> Codegen<'ctx> {
                 for (k, fty0) in target_fields.iter() {
                     let fty = fty0.clone();
                     let v = self.sealed_field_get(sealed_ptr, k, sf, &fty);
+                    self.note_tagged_target_shell(sf, k, &fty, v, &mut rec_shells);
                     rec_vals.push((k.clone(), v, fty, false));
                 }
             } else {
@@ -972,6 +1195,17 @@ impl<'ctx> Codegen<'ctx> {
                         ).try_as_basic_value().unwrap_basic().into_int_value();
                         let i32_val = self.builder.int_truncate_or_bit_cast(raw_i64, self.context.i32_type(), "sproj_ilu_i32").into();
                         rec_vals.push((k.clone(), i32_val, fty, false));
+                    } else if Self::is_tagged_field(&fty) {
+                        // Tagged field: `lin_record_get_field` boxes it as an OWNED +1 `TaggedVal*`; the
+                        // new struct's slot takes its own reference, then the box is released in full.
+                        let rec_box = self.builder.call(
+                            self.rt.record_get_field,
+                            &[sealed_ptr.into(), key_str.into()],
+                            "sproj_rgf",
+                        ).try_as_basic_value().unwrap_basic();
+                        // The box is an AnyVal box whatever the field type (a closure, a map, ...): type it as
+                        // such so the slot copies it as is instead of re-boxing its pointer.
+                        rec_vals.push((k.clone(), rec_box, Type::TypeVar(u32::MAX), true));
                     } else if Self::sealed_field_kind(&fty).is_none() {
                         // Scalar field (Int*/UInt*/Float*/Bool): use lin_record_read_i64 — no alloc.
                         let raw_i64 = self.builder.call(
@@ -993,7 +1227,14 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
             }
-            let rec_result = self.sealed_construct(target_fields, &rec_vals);
+            let proj_result = self.sealed_construct(target_fields, &rec_vals);
+            self.free_tagged_target_shells(&rec_shells);
+            let proj_exit = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(recm_bb);
+            self.builder.position_at_end(recm_bb);
+            let rec_phi = self.builder.phi(ptr_ty, "sproj_recphi");
+            rec_phi.add_incoming(&[(&sealed_ptr, alias_exit), (&proj_result, proj_exit)]);
+            let rec_result = rec_phi.as_basic_value();
             let rec_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(merge_bb);
 

@@ -107,6 +107,12 @@ pub const NKIND_UINT8:  u32 = 14; // UInt8 → 1 byte
 /// Distinct from NKIND_INT32 so `nkind_size_align` returns (2,2)/(1,1) and offsets are correct.
 pub const NKIND_INT16: u32 = 15; // Int16 → 2-byte slot, sign-extended → TAG_INT32 on dynamic read
 pub const NKIND_INT8:  u32 = 16; // Int8  → 1-byte slot, sign-extended → TAG_INT32 on dynamic read
+/// A TAGGED field (stage 7 / D2, total sealing): a 16-byte INLINE `TaggedVal { tag, pad, payload }`
+/// slot (8-aligned) holding any value that is not a scalar or a plain pointer field — `Scalar | Null`,
+/// `String | Null`, `T[] | Null`, heterogeneous unions, `AnyVal`, function types, iterators, handles,
+/// an anonymous nested record (`TAG_MAP`). A zeroed slot is `TAG_NULL` (a valid Null). Dynamic reads
+/// hand out a fresh box (`lin_tagged_slot_read`); the heap payload is released/retained by tag.
+pub const NKIND_TAGGED: u32 = 17;
 
 /// Returns `(byte_size, alignment)` for a named-descriptor field kind code.
 /// This is the SINGLE SOURCE OF TRUTH for the nkind → layout mapping shared by the
@@ -130,6 +136,7 @@ pub const fn nkind_size_align(nkind: u32) -> (u32, u32) {
         // Narrow signed ints — native width, sign-extended to i32 on dynamic read.
         NKIND_INT16   => (2, 2),
         NKIND_INT8    => (1, 1),
+        NKIND_TAGGED  => (16, 8),
         // All heap-pointer kinds: String, Array, Sealed, Map — and any future additions.
         _ => (8, 8),
     }

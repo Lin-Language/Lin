@@ -1290,6 +1290,30 @@ Reproduce with `benchmarks/ab.sh <lin-binary> <out.tsv>` once per compiler (`SRC
 
 Two non-obvious details. (1) Fewer instructions was not faster: a first version with a depth-threaded `release_node` and a `DropStack` argument ran fewer instructions than master yet 10-20% slower on `binarytrees`/`sum_nullable_child`; recursive `drop_rec` must be `#[inline(never)]` (inlined, the recursive closure body bloated and `binarytrees` lost 8%). (2) Child free order matters on a balanced tree: the sum-node walk releases heap fields in reverse descriptor order (right child first), which matches the old stack's pop order and is what keeps `sum_nullable_child` fast; the sealed walk keeps forward order (`interp`).
 
+### 5.26 Total sealing: records with nullable, function and `AnyVal` fields are packed (simplification stage 7, ADR-118) — 2026-12-04
+
+**Mechanism.** A named record with a `String | Null`, `Int32 | Null`, `T[] | Null`, function or `AnyVal` field used to fall back to a `LinMap` (a hash lookup per field read, `lin_map_get` + `lin_string_eq` + an unbox + a release). It is now a packed struct whose such fields are 16-byte inline tagged slots; reading one is `gep` + the owning read the type implies. The micro benchmark `benchmarks/record_nullable_fields.lin` (a `Row` with seven fields of those kinds, 1000 rows x 4000 passes, seven reads per row) went from `lin_map_get` x 7 per row to none in the emitted IR (`benchmarks/ir-snapshots/record_nullable_fields.txt`).
+
+**Measured** (release `lin` and runtime from `origin/master` 9afa0929 vs this branch, interleaved A/B, `benchmarks/ab.sh`, min over 2 rounds of RUNS=5; the eight rows that looked slower were re-run with RUNS=15 and are within noise):
+
+| benchmark | master (ms) | stage 7 (ms) | change |
+|---|---:|---:|---:|
+| `record_nullable_fields` (new) | 187 | 111 | -41 % |
+| `compare/dijkstra` | 197 | 164 | -17 % |
+| `compare/pipeline` | 28 | 23 | -18 % |
+| `object_access` | 84 | 85 | +1 % (noise) |
+| `cse_field_reads` | 31 | 32 | +3 % (noise) |
+| `record_array_scan` | 43 | 44 | +2 % (noise) |
+| `compare/records` | 188 | 190 | +1 % |
+| `compare/interp` | 84 (87) | 87 (89) | +2 to +4 % (noise: IR differs only by the alias branch below) |
+| `compare/binarytrees` | 171 (190) | 184 (178) | +8 % at RUNS=5, -6 % at RUNS=15 |
+| `map_index_signature` | 33 (45) | 49 (42) | +48 % at RUNS=5 (IR identical), -7 % at RUNS=15 |
+| `micro_match_nullable` | 106 (112) | 122 (106) | +15 % at RUNS=5, -5 % at RUNS=15 |
+
+(Parentheses: the RUNS=15 re-run.) The full-IR comparison (`scripts/ir_compare.py`, 82 builds) differs on 18: the new benchmark, and every program that projects a boxed record into a typed record — `sealed_project_from_hint` now compares the record's named descriptor with the target's and RETAINS the record when they are the same layout (the #291 aliasing), which adds one load, a compare and a branch to a path that used to copy the whole record. `RSS` is unchanged everywhere (+-2 %). Compile time is unchanged within noise.
+
+**What did not get faster, and why.** A tagged read of a union-typed field returns a fresh +1 box (`lin_tagged_clone` of the slot: small ints and booleans come from the cached boxes, a string/array field allocates one 16-byte shell), exactly the allocation the `lin_map_get` path already paid for its `CloneBox`; the win is the hash lookup, not the box. A borrowed read of a union field (no clone when the consumer only inspects it) is the follow-up that would remove the remaining allocation; the exact verifier (`LIN_VERIFY_RC=exact`) models `FieldGet` as a borrowed view, so it is a table change, not a new instruction.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

@@ -225,9 +225,9 @@ val pair = <A, B>(a: A, b: B): { "first": A, "second": B } =>
 
 ## Variance
 
-Generic types are **covariant** in producer positions (return type, array element, container content) and **contravariant** in consumer positions (function arguments):
+Generic types are **covariant** in producer positions (return type, iterators) and **contravariant** in consumer positions (function arguments); arrays and maps are **invariant** in their element type:
 
-- `Person[]` is assignable to `AnyVal[]`.
+- Arrays and maps are invariant in their element type: `Person[]` is NOT assignable to `AnyVal[]` (use `<T>(xs: T[])`, or pass the whole array as `AnyVal`).
 - `Iterator<Person>` is assignable to `Iterator<AnyVal>`.
 - A function returning `Person` is assignable to one returning `AnyVal`.
 - `(AnyVal) => Int32` is assignable to `(Person) => Int32` (a consumer of `AnyVal` accepts a `Person`).

@@ -1034,6 +1034,13 @@ const KNOWN_FINDINGS: &[(&str, &str)] = &[
     ("", "__routing_h58b7bec9b2eed2dc_reconstructPath"),
     // null-test closure: a released call result whose count differs between two paths.
     ("null-test.test.lin", "fn#18"),
+    // examples/processes `scheduler`: an `await(...)` result narrowed by `match r is TaskResult`. Once
+    // `TaskResult` (an `Outcome` string-literal-union field) became a packed record in stage 7 the
+    // verifier tracks the awaited box; the leak itself is the async runtime's (`async` + `await` of
+    // ANY value leaks a few allocations per call on the leak-count runtime, on master as well).
+    ("", "_runWithRetry"),
+    ("", "_runWithTimeout"),
+    ("", "_andThen$SObj_name_String_outcome"),
 ];
 
 fn is_known_finding(where_: &str, func: &str) -> bool {

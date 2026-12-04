@@ -100,7 +100,15 @@ key-lookup per access.
 Representation is **type-determined**, not inferred: a value statically typed as
 a sealed record is *always* the packed form. Scalars (numeric / `Boolean`) inline
 at their natural offset; heap fields (`String`, an array, a map, or a nested
-sealed record) are 8-byte owned pointer slots.
+sealed record) are 8-byte owned pointer slots; every other field type
+(`String | Null`, `Int32 | Null`, `T[] | Null`, a function, `AnyVal`, ...) is a
+16-byte tagged slot stored inline. There is no field type that makes a named
+record fall back to a hash map: reading `person["nickname"]` of a
+`String | Null` field is a constant-offset load like any other.
+
+A packed record prints, serialises and compares its fields in **declaration
+order**, and a nullable field you left out of a literal reads as `null` (and
+prints as `null`).
 
 ### Records have reference semantics
 

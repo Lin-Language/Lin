@@ -3029,8 +3029,12 @@ impl Checker {
                         {
                             ft.clone()
                         }
+                        // Stage 7 / D2: a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...) is a
+                        // 16-byte `TaggedVal` in the expected layout, so the literal records the
+                        // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
+                        // the literal a `{ Boolean }` struct, whose layout differs from the declared one.
                         Some(ft) if sealed
-                            && ft.is_sealed_heap_field()
+                            && (ft.is_sealed_heap_field() || ft.is_sealed_tagged_field())
                             && self.types_compatible(&typed_val.ty(), ft) =>
                         {
                             ft.clone()
@@ -3418,6 +3422,9 @@ pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
         // An array pushes only when its element type would (sized scalar, record, map, nested
         // array, ...), so literals in it adopt the element type; `Int32[]` / `Json[]` keep the
         // old infer-then-check path (no behaviour change without a non-default expected element).
+        // `AnyVal[]` pushes too (stage 7, decision 4): a fresh literal in any branch must adopt the `AnyVal`
+        // element type, since a concrete `T[]` no longer widens to `AnyVal[]` after the fact.
+        Type::Array(elem) if elem.is_any_val() => true,
         Type::Array(elem) => expected_pushes_into_branches(elem),
         _ => expected_pushes_scalar_width(ty) || type_mentions_strlit(ty),
     }

@@ -204,14 +204,20 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
             return Some(NullableRecordBox);
         }
         if !is_nullable_sealed_record(from) && is_nullable_sealed_record(to) {
-            if is_sealed_scalar_repr(from) || matches!(from, Type::Null) {
+            if matches!(from, Type::Null) {
                 return None;
+            }
+            // A sealed record with EXACTLY the destination's layout is the same pointer. One with a
+            // different layout (width subtyping, or a literal that omitted nullable fields) cannot be
+            // reinterpreted — its field offsets differ — so it is re-projected (stage 7).
+            if is_sealed_scalar_repr(from) {
+                return if same_record_layout(from, to) { None } else { Some(NullableRecordProject) };
             }
             return Some(NullableRecordProject);
         }
         // Both NullableRecord. Same layout: same repr. DIFFERENT record layouts (width subtyping):
         // the raw pointer cannot be reinterpreted (field offsets differ) -- re-project.
-        return if crate::repr::nullable_sealed_record(from) != crate::repr::nullable_sealed_record(to) {
+        return if !matches!((crate::repr::nullable_sealed_record(from), crate::repr::nullable_sealed_record(to)), (Some(a), Some(b)) if Type::same_layout(a, b)) {
             Some(NullableRecordReproject)
         } else {
             None
@@ -258,7 +264,7 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
         return Some(SealedRecordBox);
     }
     // Both sealed scalar records but a DIFFERENT field layout: re-project.
-    if is_sealed_scalar_repr(from) && is_sealed_scalar_repr(to) && from != to {
+    if is_sealed_scalar_repr(from) && is_sealed_scalar_repr(to) && !from.layout_eq(to) {
         return Some(SealedRecordReproject);
     }
     // The sealed-record ARRAY boundary: a packed sealed-scalar array vs a boxed-element array.
@@ -269,6 +275,15 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
         return Some(SealedArrayBox);
     }
     None
+}
+
+/// `from` (a sealed record) has exactly the field names, order and types of the record behind the
+/// nullable-record `to`.
+fn same_record_layout(from: &Type, to: &Type) -> bool {
+    match (crate::repr::sealed_fields(from), crate::repr::nullable_sealed_record(to)) {
+        (Some(a), Some(b)) => Type::same_layout(a, b),
+        _ => false,
+    }
 }
 
 /// int <-> float, or a float width change. (Integer width changes are [`int_width`].)
