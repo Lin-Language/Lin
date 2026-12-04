@@ -217,6 +217,12 @@ unsafe fn clone_sealed(src: *const u8) -> *mut u8 {
             let ent = entries.add(i * 8);
             let offset = *(ent as *const u32) as usize;
             let kind = *((ent.add(4)) as *const u32);
+            if kind == crate::sealed::KIND_TAGGED {
+                // Inline tagged slot: deep-clone the value by tag (the verbatim byte copy aliased it).
+                let tslot = fresh.add(offset) as *mut TaggedVal;
+                *tslot = transfer_clone_value(&*tslot);
+                continue;
+            }
             let slot = fresh.add(offset) as *mut *mut u8;
             let payload = *slot;
             if payload.is_null() {
@@ -276,6 +282,11 @@ unsafe fn clone_sealed_array(src: *const LinArray) -> *mut LinArray {
                 let offset = *(ent as *const u32) as usize;
                 let kind = *((ent.add(4)) as *const u32);
                 // Element offsets are payload-relative; the descriptor stores struct-relative ones.
+                if kind == crate::sealed::KIND_TAGGED {
+                    let tslot = payload.add(offset - crate::sealed::SEALED_HEADER) as *mut TaggedVal;
+                    *tslot = transfer_clone_value(&*tslot);
+                    continue;
+                }
                 let slot = payload.add(offset - crate::sealed::SEALED_HEADER) as *mut *mut u8;
                 let p = *slot;
                 if p.is_null() {
@@ -402,6 +413,18 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
         TAG_DECIMAL => {
             crate::decimal::lin_decimal_retain_box(payload as *const u8);
             payload
+        }
+        // A closure inside a transferred value (a record's function field, a `Function` element) is
+        // DEEP-COPIED like a captured closure, so each thread owns its own: passing the pointer through
+        // aliased one closure across threads under non-atomic RC (a double free). A closure whose env
+        // captures something that cannot be copied faults instead of aliasing it.
+        crate::tagged::TAG_FUNCTION => {
+            if !closure_is_transferable(payload as *const u8) {
+                crate::fault::runtime_fault(
+                    "Runtime error: a function value captures a value that cannot cross a thread boundary",
+                );
+            }
+            clone_closure(payload as *const u8) as u64
         }
         // Scalars: copy verbatim. (TAG_FUNCTION is not transferable data — the checker
         // prevents it appearing here; pass through as a last resort.)

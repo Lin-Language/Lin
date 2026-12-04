@@ -603,6 +603,25 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
                 return dst;
             }
         }
+        // A SEALED record arg whose layout differs from the param's record (width subtyping, or a
+        // literal that omitted nullable fields): the same raw-pointer problem — re-project it (stage 7).
+        if let (Some(af), Some(pf)) = (
+            crate::repr::sealed_fields(arg_ty),
+            crate::repr::nullable_sealed_record(param_ty),
+        ) {
+            let same = Type::same_layout(af, pf);
+            if !same {
+                let dst = builder.alloc_temp(param_ty.clone());
+                builder.emit(Instruction::Coerce {
+                    dst,
+                    src: arg,
+                    from_ty: arg_ty.clone(),
+                    to_ty: param_ty.clone(),
+                });
+                builder.register_owned(dst, param_ty.clone());
+                return dst;
+            }
+        }
         if arg_is_nullable_record_eligible || arg_is_null || arg_is_nullable {
             return arg;
         }
@@ -756,6 +775,8 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         if is_sealed_scalar_repr(param_ty) {
             builder.register_owned(dst, param_ty.clone());
         }
+        // An unsealed object / boxed value projected into a `T | Null` record param is a fresh +1 too.
+        let _ = register_nr_projection(arg, dst, arg_ty, param_ty, builder);
         // A packed sealed record flowing into a BOXED-object param (a record type with a
         // non-packable field, e.g. `String | Null`): codegen materializes a fresh `LinMap` the
         // callee only borrows. Own it so the call scope releases it (#250).
@@ -1379,6 +1400,19 @@ pub(crate) fn is_fresh_nr_projection(value_ty: &Type, slot_ty: &Type) -> bool {
         && !crate::repr::sum_type_eligible(value_ty)
         && !is_nullable_sum(value_ty)
     {
+        return true;
+    }
+    // Stage 7: a sealed record whose layout differs from the destination record's (width subtyping, a
+    // literal that omitted nullable fields) is re-projected into a fresh struct.
+    if is_nullable_sealed_record(slot_ty)
+        && is_sealed_scalar_repr(value_ty)
+        && matches!(super::conv::boundary(value_ty, slot_ty), Some(super::conv::ConvKind::NullableRecordProject))
+    {
+        return true;
+    }
+    // Stage 7: an UNSEALED object (a map: `{}`, or a literal that did not adopt the expected sealed
+    // type) into a `T | Null` record slot is projected into a fresh packed struct as well.
+    if is_nullable_sealed_record(slot_ty) && matches!(value_ty, Type::Object { sealed: false, .. }) {
         return true;
     }
     is_nullable_sealed_record(slot_ty)

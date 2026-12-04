@@ -49,8 +49,13 @@ import { startTimer, elapsed } from "std/time"
 // fixed-layout record that DROPS extra fields on assignment), a concrete `Assertion = {type}`
 // return type would lossily project away those extra keys — so the helpers/matchers return `AnyVal`.
 // The "every test returns an ARRAY of assertions" guard is preserved at the array level: test
-// bodies are typed `() => AnyVal[]` (an array is still required), and `docs/STDLIB.md` documents the
-// `[ expect(...).toBe(...), … ]` form.
+// bodies are typed `() => Assertion[]` (an array is still required; `Assertion` names the `AnyVal`
+// element type so the signature reads as the contract — containers are invariant in their element
+// type, so the body must produce an `Assertion[]` literal or value, not a differently-typed array),
+// and `docs/STDLIB.md` documents the `[ expect(...).toBe(...), … ]` form.
+// The element type of a test body's result array: one matcher result (see the note above).
+export type Assertion = AnyVal
+
 val _pass = (): AnyVal =>
   { "type": "pass" }
 
@@ -207,7 +212,7 @@ val _traceStart = (name: String): Null =>
 // @returns a result record. When `--filter-test` (via LIN_TEST_ONLY) did not select this test, the
 //   body is not evaluated (no side effects, no fixture setup/teardown) and a `{ "type": "skip" }`
 //   sentinel is produced, which `report` counts as neither pass nor fail.
-export val test = (name: String, body: () => AnyVal[]): AnyVal =>
+export val test = (name: String, body: () => Assertion[]): AnyVal =>
   if _isSelected(name) then
     _traceStart(name)
     val timer = startTimer()
@@ -226,7 +231,7 @@ export val test = (name: String, body: () => AnyVal[]): AnyVal =>
 // @param name      the test name.
 // @param body      receives the fixture and returns an `Assertion[]`.
 // @returns the test result record (same as `test`).
-export val withFixture = (setup: () => AnyVal, teardown: (AnyVal) => Null, name: String, body: (AnyVal) => AnyVal[]): AnyVal =>
+export val withFixture = (setup: () => AnyVal, teardown: (AnyVal) => Null, name: String, body: (AnyVal) => Assertion[]): AnyVal =>
   test(name, () =>
     val fixture = setup()
     val results = body(fixture)

@@ -674,7 +674,14 @@ pub(crate) fn lower_call(
     // returns are a fresh +1) so scope-exit releases it after the Coerce consumes it.
     // ADR-099: an `S | Null` result takes the same bridge — the boxed return is projected into a
     // raw nullable `*SumNode` (TAG_NULL → null, else a fresh +1 node).
-    if crate::repr::nullable_sealed_record(result_type).is_some() || is_nullable_sum(result_type) {
+    // Stage 7 (#291): a PACKED RECORD result takes the same bridge. The closure returns a boxed
+    // `TAG_RECORD`; the Coerce re-types it as the record (the same struct, retained, when the layout
+    // is identical), and the intermediate box is owned and released at scope exit. Without it the box
+    // had no owner and leaked one shell and one reference per call.
+    if crate::repr::nullable_sealed_record(result_type).is_some()
+        || is_nullable_sum(result_type)
+        || is_sealed_scalar_repr(result_type)
+    {
         let json_ty = Type::TypeVar(u32::MAX);
         let call_dst = builder.alloc_temp(json_ty.clone());
         builder.emit(Instruction::Call {

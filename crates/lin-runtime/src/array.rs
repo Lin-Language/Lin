@@ -841,6 +841,13 @@ pub unsafe extern "C" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::
             lin_sealed_ptr_array_push(arr, sptr); // retains: sptr rc goes 1→2
             crate::sealed::lin_sealed_release_self(sptr); // release our alloc ref: rc goes 2→1
             // map is not released — caller keeps its box (retaining semantics).
+        } else if (*tagged).tag == crate::tagged::TAG_RECORD
+            && (*tagged).payload != 0
+            && crate::sealed::named_desc_same(*(((*tagged).payload as *const u8).add(16) as *const *const u8), named)
+        {
+            // Same layout: the boxed record IS an element of this array. Share it (reference
+            // semantics, #291) instead of copying it through a map; the push retains it.
+            lin_sealed_ptr_array_push(arr, (*tagged).payload as *mut u8);
         } else if (*tagged).tag == crate::tagged::TAG_RECORD {
             let sealed = (*tagged).payload as *mut u8;
             if sealed.is_null() { crate::fault::runtime_fault("Runtime error: cannot push null record into sealed-ptr array"); }
@@ -1225,6 +1232,14 @@ pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *co
             let map = (*tagged).payload as *const crate::map::LinMap;
             if map.is_null() { return; }
             crate::sealed::alloc_sealed_struct_from_map(map, named, heap_desc)
+        } else if (*tagged).tag == crate::tagged::TAG_RECORD
+            && (*tagged).payload != 0
+            && crate::sealed::named_desc_same(*(((*tagged).payload as *const u8).add(16) as *const *const u8), named)
+        {
+            // Same layout: store the record itself (retained), not a copy (#291).
+            let sealed = (*tagged).payload as *mut u8;
+            crate::memory::lin_rc_retain(sealed as *mut u32);
+            sealed
         } else if (*tagged).tag == crate::tagged::TAG_RECORD {
             let sealed = (*tagged).payload as *mut u8;
             if sealed.is_null() { return; }

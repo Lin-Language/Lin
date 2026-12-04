@@ -208,6 +208,21 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Read the inline tagged slot at `slot` (a BORROWED `TaggedVal*`) as a value of static type
+    /// `result_ty` (stage 7 / D2). A genuinely boxed result (`Union`, `AnyVal`, handles) is the slot
+    /// pointer itself: BORROWED, the lowerer takes the owning copy (`CloneBox`). A raw nullable record,
+    /// a sum, a nullable sum, a packed record or a packed array is PROJECTED into the packed form its
+    /// type implies — a fresh +1 the lowerer registers owned (`tagged_read_is_fresh`). Anything else
+    /// (string, array, closure, scalar) is unboxed out of the slot, borrowed.
+    pub(crate) fn tagged_slot_read_as(&mut self, slot: BasicValueEnum<'ctx>, result_ty: &Type) -> BasicValueEnum<'ctx> {
+        use lin_check::classify::{classify, TypeClass};
+        match classify(result_ty) {
+            TypeClass::Boxed(_) | TypeClass::NamedNullable => slot,
+            TypeClass::Sum | TypeClass::NullableSum => self.unbox_tagged_val_to_type(slot, result_ty),
+            _ => self.map_slot_to_result(slot, result_ty),
+        }
+    }
+
     pub(crate) fn compile_ir_index(&mut self, obj: BasicValueEnum<'ctx>, key: BasicValueEnum<'ctx>, obj_ty: &Type, key_ty: &Type, result_ty: &Type, obj_repr: &lin_ir::repr::Repr, nonneg: bool, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         if !obj.is_pointer_value() {
@@ -1021,7 +1036,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         let val_is_fresh_box = !Self::is_union_type(val_ty);
         let val_tagged = if val_is_fresh_box {
-            self.box_value(value, val_ty)
+            self.box_for_slot(value, val_ty, elem_ty)
         } else { value };
         self.builder.call(self.rt.map_set,
             &[map_ptr.into(), key_ptr.into(), val_tagged.into()], "");
@@ -1049,7 +1064,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         let val_is_fresh_box = !Self::is_union_type(val_ty);
         let val_tagged = if val_is_fresh_box {
-            self.box_value(value, val_ty)
+            self.box_for_slot(value, val_ty, elem_ty)
         } else { value };
         self.builder.call(self.rt.map_set_int,
             &[map_ptr.into(), int_key.into(), val_tagged.into()], "");
@@ -1731,6 +1746,16 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let base = obj.into_pointer_value();
         let fld_ty = fields.get(field).cloned().unwrap_or(Type::Null);
+        // Stage 7 / D2: a TAGGED slot is a 16-byte inline `TaggedVal`, so its address IS a borrowed
+        // `TaggedVal*` — exactly what a `lin_map_get` of the same field used to return. A boxed
+        // (union) result is that pointer; any other result is read out of it the way the map path did
+        // (`map_slot_to_result`: unbox, or project into the packed form the type implies).
+        if Self::is_tagged_field(&fld_ty) {
+            let p = unsafe {
+                self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_tag_slot")
+            };
+            return self.tagged_slot_read_as(p.into(), result_ty);
+        }
         // Pure-IntLit-union: physical slot is i32 (4 bytes); do NOT call llvm_type which would
         // return ptr (8 bytes). Load as i32; callers that need a TaggedVal* must box explicitly.
         let llvm_fld = if fld_ty.is_pure_int_lit_union() {
@@ -1774,6 +1799,7 @@ impl<'ctx> Codegen<'ctx> {
         obj_ty: &Type,
         val_ty: &Type,
         obj_repr: &lin_ir::repr::Repr,
+        val_repr: &lin_ir::repr::Repr,
     ) {
         // The fields come from the repr (the proven packed layout); fall back to the static type's
         // sealed fields if the repr did not carry them (should not happen — verifier asserts packed).
@@ -1792,6 +1818,13 @@ impl<'ctx> Codegen<'ctx> {
         let p = unsafe {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_set_fld_p")
         };
+        // Stage 7 / D2: a tagged slot is rewritten in place (`lin_tagged_slot_set` retains the new
+        // payload, then releases the old one); the value stays borrowed.
+        if Self::is_tagged_field(&fld_ty) {
+            let raw_nr = val_repr.nullable_record_fields().is_some();
+            self.emit_tagged_slot_store(p, value, val_ty, raw_nr);
+            return;
+        }
         let is_heap = Self::sealed_field_kind(&fld_ty).is_some();
         // Pure IntLit-union: physical slot is i32, but the incoming value is a TaggedVal* (pointer).
         // Unbox to i32 before the scalar store path.

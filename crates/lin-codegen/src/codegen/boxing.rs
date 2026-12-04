@@ -40,6 +40,33 @@ impl<'ctx> Codegen<'ctx> {
         self.box_value(basic, arg_ty)
     }
 
+    /// Box `val` for a DYNAMIC container slot whose declared element/value type is `slot_ty` (a typed
+    /// map value). A packed record headed for a slot of the SAME record type (or its nullable form) is
+    /// boxed BY POINTER as `TAG_RECORD` (`lin_box_record`: a fresh +1, like the materialized map it
+    /// replaces), so the container holds the very record (reference semantics, #291) and reads it back
+    /// through the same-layout alias. Any other value (a record headed for a sum or an anonymous object
+    /// slot, which read it back as a map) keeps `box_value`.
+    /// `val_ty` (a packed record) has EXACTLY the physical layout of the record behind `slot_ty` (the
+    /// record itself or its nullable form). Anything else (a wider record, a reordered one) must be
+    /// materialized: the slot is read back at the slot record's offsets.
+    pub(crate) fn same_slot_record_layout(val_ty: &Type, slot_ty: &Type) -> bool {
+        let Some(vf) = Self::sealed_fields(val_ty) else { return false };
+        match Self::sealed_fields(slot_ty).cloned().or_else(|| Self::nr_like_fields(slot_ty).filter(|f| !f.is_empty())) {
+            Some(sf) => Type::same_layout(vf, &sf),
+            None => false,
+        }
+    }
+
+    pub(crate) fn box_for_slot(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type, slot_ty: &Type) -> BasicValueEnum<'ctx> {
+        if val.is_pointer_value()
+            && Self::sealed_fields(val_ty).is_some()
+            && Self::same_slot_record_layout(val_ty, slot_ty)
+        {
+            return self.builder.call(self.rt.box_record, &[val.into()], "box_slot_rec").try_as_basic_value().unwrap_basic();
+        }
+        self.box_value(val, val_ty)
+    }
+
     /// Repr-aware `box_value`. A `{ …sealed… } | Null` value has TWO physical forms that share one
     /// static type: a RAW nullable sealed-struct pointer (repr `Packed(NullableRecord)`: a sealed
     /// field read, a record literal, a param) or an already-boxed `TaggedVal*` (e.g. a union-index

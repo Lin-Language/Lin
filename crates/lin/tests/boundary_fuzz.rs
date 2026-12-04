@@ -81,6 +81,16 @@ const KINDS: &[Kind] = &[
     Kind { ty: "P", builds: &["{ \"x\": 1, \"name\": \"p\" }"], nullable: false, writable_x: true },
     Kind { ty: "P | Null", builds: &["{ \"x\": 2, \"name\": \"q\" }", "null"], nullable: true, writable_x: false },
     Kind { ty: "N", builds: &["{ \"x\": 3, \"tag\": \"t\" }", "{ \"x\": 4, \"tag\": null }"], nullable: false, writable_x: true },
+    // Stage 7 (D2): a record whose fields are all TAGGED slots (a closure, `AnyVal`, `Int32 | Null`)
+    // next to a scalar; and arrays of the tagged-field records.
+    Kind {
+        ty: "W",
+        builds: &["{ \"x\": 5, \"f\": inc, \"a\": \"s\", \"n\": null }", "{ \"x\": 6, \"f\": inc, \"a\": [1, 2], \"n\": 7 }"],
+        nullable: false,
+        writable_x: true,
+    },
+    Kind { ty: "W | Null", builds: &["{ \"x\": 8, \"f\": inc, \"a\": null, \"n\": 1 }", "null"], nullable: true, writable_x: false },
+    Kind { ty: "N[]", builds: &["[{ \"x\": 1, \"tag\": \"a\" }, { \"x\": 2, \"tag\": null }]", "[]"], nullable: false, writable_x: false },
     Kind {
         ty: "E",
         builds: &[
@@ -104,20 +114,16 @@ const KINDS: &[Kind] = &[
     Kind { ty: "{ String: Int32 }", builds: &["{ \"a\": 1, \"b\": 2 }"], nullable: false, writable_x: false },
 ];
 
-/// (type, crossing) pairs that break on master and are therefore not generated unless
-/// `LIN_FUZZ_KNOWN_CRASHES=1`:
-///   * `P | Null` via `rec` crashes the compiled program (tracking issue #289);
-///   * `P` via these crossings returns a COPY of the record, so a write through the result is not
-///     visible through the original (oracle 6, reference semantics; tracking issue #291).
+/// (type, crossing) pairs that break and are therefore not generated unless
+/// `LIN_FUZZ_KNOWN_CRASHES=1`. Stage 7 removed the closure / combinator / map entries (#291: a packed
+/// record read back out of a boxed slot with the SAME layout is now aliased, not copied). What is left
+/// is the anonymous-record field crossing, which needs un-annotated records to be packed too.
 const KNOWN_CRASHES: &[(&str, &str)] = &[
     ("P | Null", "rec"),
-    ("P", "capvar"),
-    ("P", "closure"),
-    ("P", "filter"),
-    ("P", "map"),
-    ("P", "mapiter"),
     ("P", "rec"),
-    ("P", "reduce"),
+    ("N", "rec"),
+    ("W", "rec"),
+    ("W | Null", "rec"),
 ];
 
 const CROSSINGS: &[&str] = &[
@@ -253,6 +259,8 @@ fn emit_program(chains: &[Chain], with_chain: bool) -> String {
     s.push_str("import { map, filter, reduce, range, for } from \"std/iter\"\n");
     s.push_str("type P = { \"x\": Int32, \"name\": String }\n");
     s.push_str("type N = { \"x\": Int32, \"tag\": String | Null }\n");
+    s.push_str("type W = { \"x\": Int32, \"f\": (Int32) => Int32, \"a\": AnyVal, \"n\": Int32 | Null }\n");
+    s.push_str("val inc = (v: Int32): Int32 => v + 1\n");
     s.push_str("type Num = { \"k\": \"num\", \"v\": Int32 }\n");
     s.push_str("type Add = { \"k\": \"add\", \"l\": E, \"r\": E }\n");
     s.push_str("type E = Num | Add\n");

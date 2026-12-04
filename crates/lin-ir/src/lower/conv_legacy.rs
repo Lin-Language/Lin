@@ -80,9 +80,16 @@ pub(crate) fn legacy_type_repr_differs(from: &Type, to: &Type) -> bool {
             return true;
         }
         if !is_nullable_sealed_record(from) && is_nullable_sealed_record(to) {
-            // sealed T → NullableRecord (identity) or Null → NullableRecord (identity): no coerce.
-            if is_sealed_scalar_repr(from) || matches!(from, Type::Null) {
+            // sealed T → NullableRecord (identity) or Null → NullableRecord (identity): no coerce. Stage 7:
+            // a sealed record with a DIFFERENT layout than the destination's record is re-projected.
+            if matches!(from, Type::Null) {
                 return false;
+            }
+            if is_sealed_scalar_repr(from) {
+                return match (crate::repr::sealed_fields(from), crate::repr::nullable_sealed_record(to)) {
+                    (Some(a), Some(b)) => !(Type::same_layout(a, b)),
+                    _ => true,
+                };
             }
             // Json/union/boxed → NullableRecord: project.
             return true;
@@ -90,7 +97,7 @@ pub(crate) fn legacy_type_repr_differs(from: &Type, to: &Type) -> bool {
         // Both NullableRecord. Same layout: same repr, no coerce. DIFFERENT record layouts
         // (`{v,s} | Null` -> `{s} | Null`, width subtyping): the raw pointer cannot be reinterpreted
         // (field offsets differ) — re-project into the destination layout.
-        return crate::repr::nullable_sealed_record(from) != crate::repr::nullable_sealed_record(to);
+        return !matches!((crate::repr::nullable_sealed_record(from), crate::repr::nullable_sealed_record(to)), (Some(a), Some(b)) if Type::same_layout(a, b));
     }
     // Named-alias NullableRecord boundary: `Union([Named("T"), Null])` where `Named("T")` is the
     // cycle-breaking opaque ref for a self-recursive sealed record type. Physically this IS a raw
@@ -155,7 +162,7 @@ pub(crate) fn legacy_type_repr_differs(from: &Type, to: &Type) -> bool {
     // Both sealed scalar records but a DIFFERENT field layout (e.g. a wider sealed type projected
     // to a narrower one): their physical layouts differ, so re-project. `Type` PartialEq compares
     // the field maps, so `from != to` here means a different shape.
-    if is_sealed_scalar_repr(from) && is_sealed_scalar_repr(to) && from != to {
+    if is_sealed_scalar_repr(from) && is_sealed_scalar_repr(to) && !from.layout_eq(to) {
         return true;
     }
     // The sealed-record ARRAY boundary (sealed-records Stage 3). A packed sealed-scalar array

@@ -95,6 +95,10 @@ pub const KIND_MAP: u32 = 4;
 /// pointer. Drop → `lin_sumnode_release_self`. Transfer → `clone_sumnode`. Freeze → `lin_sumnode_freeze`.
 /// Materialize (NKIND_SUMNODE path) → `lin_sumnode_materialize` → TAG_MAP.
 pub const KIND_SUMNODE_FIELD: u32 = 5;
+/// A TAGGED field (stage 7 / D2): a 16-byte INLINE `TaggedVal { tag, pad, payload }` slot, NOT a
+/// pointer. The descriptor offset is the slot's start; the heap payload (if the tag has one) is
+/// released / retained / frozen / transferred BY TAG. A zeroed slot is `TAG_NULL` (a valid Null).
+pub const KIND_TAGGED: u32 = 6;
 
 /// Read the HEAP descriptor pointer from a sealed struct's header (offset 8). Null = no heap fields.
 #[inline]
@@ -171,6 +175,10 @@ unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(*mut u8)) {
         let ent = entries.add(i * 8);
         let offset = *(ent as *const u32) as usize;
         let kind = *((ent.add(4)) as *const u32);
+        if kind == KIND_TAGGED {
+            crate::tagged::release_tagged_payload_pub(&*(ptr.add(offset) as *const crate::tagged::TaggedVal));
+            continue;
+        }
         // The field slot holds an owned heap-payload pointer (8 bytes).
         let slot = ptr.add(offset) as *mut *mut u8;
         let payload = *slot;
@@ -292,6 +300,10 @@ unsafe fn release_payload_fields(payload: *mut u8, desc: *const u8) {
         let offset = *(ent as *const u32) as usize;
         let kind = *((ent.add(4)) as *const u32);
         // Element offsets are payload-relative; the descriptor stores struct-relative offsets.
+        if kind == KIND_TAGGED {
+            crate::tagged::release_tagged_payload_pub(&*(payload.add(offset - SEALED_HEADER) as *const crate::tagged::TaggedVal));
+            continue;
+        }
         let slot = payload.add(offset - SEALED_HEADER) as *mut *mut u8;
         release_field(*slot, kind);
     }
@@ -332,6 +344,10 @@ pub unsafe extern "C" fn retain_sealed_payload_fields(payload: *mut u8, desc: *c
     for i in 0..count as usize {
         let ent = entries.add(i * 8);
         let offset = *(ent as *const u32) as usize;
+        if *((ent.add(4)) as *const u32) == KIND_TAGGED {
+            crate::tagged::retain_tagged_payload_pub(&*(payload.add(offset - SEALED_HEADER) as *const crate::tagged::TaggedVal));
+            continue;
+        }
         let slot = payload.add(offset - SEALED_HEADER) as *const *mut u8;
         let p = *slot;
         if !p.is_null() {
@@ -395,7 +411,7 @@ pub unsafe extern "C" fn lin_sealed_release_self(ptr: *mut u8) {
 pub use lin_common::tags::{
     NKIND_INT32, NKIND_INT64, NKIND_UINT64, NKIND_FLOAT64, NKIND_FLOAT32, NKIND_BOOL,
     NKIND_STRING, NKIND_ARRAY, NKIND_SEALED, NKIND_MAP, NKIND_SUMNODE,
-    NKIND_UINT32, NKIND_UINT16, NKIND_UINT8, NKIND_INT16, NKIND_INT8,
+    NKIND_UINT32, NKIND_UINT16, NKIND_UINT8, NKIND_INT16, NKIND_INT8, NKIND_TAGGED,
 };
 
 /// Read a NamedField row at byte offset `cur` in the blob. Returns the parsed fields and the offset
@@ -641,6 +657,14 @@ unsafe fn pack_named_payload_impl(
                 };
                 *(dst as *mut *mut u8) = nested_ptr;
             }
+            NKIND_TAGGED => {
+                // Inline tagged slot: copy the source box's tag+payload and retain the payload
+                // (`obj` keeps its own reference). A missing field / null source is Null.
+                // INITIALISE the slot: it holds no live value here (a fresh, possibly uninitialised
+                // 0xFE push slot, or one whose old payload `lin_array_set` already released), so it
+                // must not be released again.
+                lin_tagged_slot_init(dst, tv as *const u8);
+            }
             NKIND_SUMNODE => {
                 crate::fault::runtime_fault(
                     "Runtime error: internal — packing a sum-type field from a boxed element is not supported (extend pack_named_payload_impl with NKIND_SUMNODE when the array gate admits sum fields)",
@@ -714,6 +738,7 @@ pub unsafe fn build_heap_desc_from_named_desc(named_desc: *const u8) -> *const u
             NKIND_ARRAY  => KIND_ARRAY,
             NKIND_MAP    => KIND_MAP,
             NKIND_SEALED => KIND_SEALED,
+            NKIND_TAGGED => KIND_TAGGED,
             // scalars and Bool need no heap descriptor entry
             _ => continue,
         };
@@ -896,8 +921,112 @@ pub(crate) unsafe fn box_field_value(
             if sum_map.is_null() { return std::ptr::null_mut(); }
             alloc_tagged(TAG_MAP, sum_map as u64)
         }
+        NKIND_TAGGED => lin_tagged_slot_read(slot),
         _ => std::ptr::null_mut(),
     }
+}
+
+/// Read an inline TAGGED slot (`KIND_TAGGED` / `NKIND_TAGGED`, a 16-byte `TaggedVal` stored in a
+/// sealed record) as a FRESH +1-owned `TaggedVal*` box (null for Null). The heap payload is
+/// retained for the new owner; the slot keeps its own reference. Hot path of every typed read of a
+/// nullable / function / `AnyVal` record field.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_slot_read(slot: *const u8) -> *mut u8 {
+    use crate::tagged::{
+        alloc_tagged, lin_box_bool, lin_box_int32, lin_box_int64, retain_tagged_payload_pub, TaggedVal,
+        TAG_BOOL, TAG_INT32, TAG_INT64, TAG_NULL,
+    };
+    let tv = &*(slot as *const TaggedVal);
+    match tv.tag {
+        TAG_NULL => std::ptr::null_mut(),
+        // Scalars carry no heap payload and the small-int / bool boxes are cached statics: no alloc.
+        TAG_INT32 => lin_box_int32(tv.payload as i32),
+        TAG_INT64 => lin_box_int64(tv.payload as i64),
+        TAG_BOOL => lin_box_bool((tv.payload != 0) as u8),
+        tag => {
+            retain_tagged_payload_pub(tv);
+            alloc_tagged(tag, tv.payload)
+        }
+    }
+}
+
+/// Write `src` (a BORROWED `TaggedVal*`, null = Null) into a tagged slot that holds NO live value (an
+/// uninitialised or already-released slot): copy the 16 bytes and retain the payload, release nothing.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_slot_init(slot: *mut u8, src: *const u8) {
+    use crate::tagged::{retain_tagged_payload_pub, TaggedVal, TAG_NULL};
+    let dst = slot as *mut TaggedVal;
+    if src.is_null() || (*(src as *const TaggedVal)).tag == TAG_NULL {
+        std::ptr::write(dst, TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 });
+    } else {
+        let new = *(src as *const TaggedVal);
+        retain_tagged_payload_pub(&new);
+        std::ptr::write(dst, TaggedVal { tag: new.tag, _pad: [0; 7], payload: new.payload });
+    }
+}
+
+/// Store `src` (a BORROWED `TaggedVal*`, null = Null) into the inline tagged slot `slot`: the slot
+/// takes its own reference to the payload (retain) and releases whatever it held before. Used for
+/// both initialisation (the slot is zeroed = Null, so the release is a no-op) and later writes.
+/// `src` may alias the slot's own current value: the new payload is retained BEFORE the old one is
+/// released.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_slot_set(slot: *mut u8, src: *const u8) {
+    use crate::tagged::{release_tagged_payload_pub, retain_tagged_payload_pub, TaggedVal, TAG_NULL};
+    let dst = slot as *mut TaggedVal;
+    let old = *dst;
+    if src.is_null() || (*(src as *const TaggedVal)).tag == TAG_NULL {
+        *dst = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+    } else {
+        let new = *(src as *const TaggedVal);
+        retain_tagged_payload_pub(&new);
+        *dst = TaggedVal { tag: new.tag, _pad: [0; 7], payload: new.payload };
+    }
+    release_tagged_payload_pub(&old);
+}
+
+/// True when two NAMED descriptors describe the SAME layout: same field count and, per row, the same
+/// struct-relative offset, kind and name, with nested descriptors the same in turn. Pointer equality
+/// is the fast path (a compiler-emitted descriptor is one global per layout); the content walk covers
+/// a descriptor built at run time or emitted by another module. Used to decide that a boxed record
+/// IS already a value of the target type, so it is aliased (retained), not projected into a copy.
+pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    let count = |d: *const u8| u32::from_le_bytes([*d, *d.add(1), *d.add(2), *d.add(3)]) as usize;
+    let n = count(a);
+    if n != count(b) {
+        return false;
+    }
+    let (mut ca, mut cb) = (8usize, 8usize);
+    for _ in 0..n {
+        let (oa, ka, na, name_a, next_a) = read_named_field(a, ca);
+        let (ob, kb, nb, name_b, next_b) = read_named_field(b, cb);
+        ca = next_a;
+        cb = next_b;
+        if oa != ob || ka != kb || name_a != name_b {
+            return false;
+        }
+        // A nested descriptor may point back at its own (recursive) descriptor: equal pointers or
+        // equal-by-content recursion on non-recursive rows only; otherwise be conservative.
+        if na != nb && !(na.is_null() && nb.is_null()) && (na.is_null() || nb.is_null() || na == a || nb == b) {
+            return false;
+        }
+        if na != nb && !na.is_null() && !nb.is_null() && na != a && nb != b && !named_desc_same(na, nb) {
+            return false;
+        }
+    }
+    true
+}
+
+/// C entry point of `named_desc_same` for generated code (non-zero = same layout).
+#[no_mangle]
+pub unsafe extern "C" fn lin_named_desc_same(a: *const u8, b: *const u8) -> u8 {
+    named_desc_same(a, b) as u8
 }
 
 /// Walk every field in a named descriptor, invoking `f(name_bytes, offset, nkind, nested_desc)`
@@ -1586,6 +1715,44 @@ mod repr_invariant_tests {
             // Release outer_tv box: lin_sealed_release_self(outer_st) → outer_st rc=0, freed.
             // outer_st drop walks heap desc → lin_sealed_release_self(inner_st) → inner_st rc=0, freed.
             crate::tagged::lin_tagged_release(outer_tv as *mut u8);
+        }
+    }
+
+    /// #314 review: packing a boxed field into a TAGGED slot INITIALISES it. The slot of a fresh 0xFE
+    /// push is uninitialised memory (filled with garbage here): the pack must not release what it
+    /// "held" (a wild free), and a pack over a slot that was already released must not release twice.
+    #[test]
+    fn pack_into_a_tagged_slot_does_not_release_the_previous_garbage() {
+        unsafe {
+            let named = build_named_desc(&[("v", 24, NKIND_TAGGED, std::ptr::null())]);
+            let map = crate::map::lin_map_alloc(1, crate::map::KEY_KIND_STRING);
+            let key = crate::string::lin_string_literal(b"v".as_ptr(), 1);
+            let val = crate::string::lin_string_literal(b"hello".as_ptr(), 5);
+            let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_STR, _pad: [0; 7], payload: val as u64 };
+            crate::map::lin_map_set(map, key, &tv);
+            // Garbage that LOOKS like a live string reference: releasing it would crash.
+            let mut slot = [0xABu8; 16];
+            slot[0] = crate::tagged::TAG_STR;
+            slot[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+            pack_named_payload_from_map(slot.as_mut_ptr(), map, named.as_ptr());
+            let packed = &*(slot.as_ptr() as *const crate::tagged::TaggedVal);
+            assert_eq!(packed.tag, crate::tagged::TAG_STR);
+            assert_eq!(packed.payload, val as u64);
+            crate::tagged::release_tagged_payload_pub(packed);
+            crate::map::lin_map_release(map);
+        }
+    }
+
+    /// #314 review (nit): two descriptors with the same CONTENT at different addresses are the same
+    /// layout; a different field name is not.
+    #[test]
+    fn named_desc_same_compares_contents() {
+        let a = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_TAGGED, std::ptr::null())]);
+        let b = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_TAGGED, std::ptr::null())]);
+        let c = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("m", 32, NKIND_TAGGED, std::ptr::null())]);
+        unsafe {
+            assert!(named_desc_same(a.as_ptr(), b.as_ptr()));
+            assert!(!named_desc_same(a.as_ptr(), c.as_ptr()));
         }
     }
 }

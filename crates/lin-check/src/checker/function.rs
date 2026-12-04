@@ -758,6 +758,13 @@ impl Checker {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
+            // A declared `AnyVal[]` return with an array-literal body: the literal is FRESH, so it adopts the
+            // `AnyVal` element type instead of being inferred (`Int32[]`) and compared (containers are
+            // invariant in their element type, simplification stage 7 / decision 4).
+            Some(declared @ Type::Array(elem)) if elem.is_any_val() && Self::body_tail_is_array_literal(body) => {
+                checked_against_declared = true;
+                self.check_expr(body, declared)?
+            }
             // Tuple (FixedArray) declared return with an array-literal body: check bidirectionally
             // so the positional element types are validated against the declared tuple. Only fires
             // when the body (or block's final expression) is itself an array literal — `if`/`match`/

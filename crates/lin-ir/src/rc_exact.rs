@@ -1044,6 +1044,13 @@ const KNOWN_FINDINGS: &[(&str, &str)] = &[
     ("", "__config_hfc52f22c6c90f974_"),
     ("async.test.lin", "fn#8"),
     ("object.test.lin", "fn#52"),
+    // examples/processes `scheduler`: an `await(...)` result narrowed by `match r is TaskResult`. Once
+    // `TaskResult` (an `Outcome` string-literal-union field) became a packed record in stage 7 the
+    // verifier tracks the awaited box; the leak itself is the async runtime's (`async` + `await` of
+    // ANY value leaks a few allocations per call on the leak-count runtime, on master as well).
+    ("", "_runWithRetry"),
+    ("", "_runWithTimeout"),
+    ("", "_andThen$SObj_name_String_outcome"),
 ];
 
 fn is_known_finding(where_: &str, func: &str) -> bool {

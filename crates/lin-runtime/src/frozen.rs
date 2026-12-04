@@ -292,6 +292,11 @@ unsafe fn freeze_sealed_payload(payload: *mut u8, desc: *const u8) {
         let ent = entries.add(i * 8);
         let offset = *(ent as *const u32) as usize;
         let kind = *((ent.add(4)) as *const u32);
+        if kind == crate::sealed::KIND_TAGGED {
+            let tv = &*(payload.add(offset - SEALED_HEADER) as *const TaggedVal);
+            freeze_payload(tv.tag, tv.payload);
+            continue;
+        }
         // Payload-relative: descriptor stores struct-relative offsets, subtract SEALED_HEADER.
         let field_ptr = *(payload.add(offset - SEALED_HEADER) as *const *mut u8);
         if field_ptr.is_null() {
@@ -370,6 +375,11 @@ pub(crate) unsafe fn freeze_sealed(ptr: *mut u8) {
         let ent = entries.add(i * 8);
         let offset = *(ent as *const u32) as usize;
         let kind = *((ent.add(4)) as *const u32);
+        if kind == crate::sealed::KIND_TAGGED {
+            let tv = &*(ptr.add(offset) as *const TaggedVal);
+            freeze_payload(tv.tag, tv.payload);
+            continue;
+        }
         let payload = *(ptr.add(offset) as *const *mut u8);
         if payload.is_null() {
             continue;

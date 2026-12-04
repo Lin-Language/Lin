@@ -39,6 +39,26 @@ Three environment variables (all set by `lin test`, none meant to be set by hand
 
 ## Reference
 
+#### `Assertion`
+
+```lin
+type Assertion = AnyVal
+```
+
+An Assertion is the result of a single matcher: a pass, or a fail carrying a message (and,
+for comparison matchers, the raw expected/actual pair). Assertion VALUES flow as `AnyVal`: a
+failing assertion carries OPEN extra keys (`message`/`expected`/`actual`) that downstream
+consumers (the reporter, the VSCode Test Explorer) read by name, so the value must NOT be
+projected to a fixed field set. Under sealed-records (a named `type T = {…}` is a sealed,
+fixed-layout record that DROPS extra fields on assignment), a concrete `Assertion = {type}`
+return type would lossily project away those extra keys — so the helpers/matchers return `AnyVal`.
+The "every test returns an ARRAY of assertions" guard is preserved at the array level: test
+bodies are typed `() => Assertion[]` (an array is still required; `Assertion` names the `AnyVal`
+element type so the signature reads as the contract — containers are invariant in their element
+type, so the body must produce an `Assertion[]` literal or value, not a differently-typed array),
+and `docs/STDLIB.md` documents the `[ expect(...).toBe(...), … ]` form.
+The element type of a test body's result array: one matcher result (see the note above).
+
 #### `expect`
 
 ```lin
@@ -129,7 +149,7 @@ Assert the asserter's value is a failure result whose `error` equals `message`.
 #### `test`
 
 ```lin
-val test = (name: String, body: () => AnyVal[]): AnyVal
+val test = (name: String, body: () => Assertion[]): AnyVal
 ```
 
 Define a test: eagerly run its body and store the result alongside the name.
@@ -143,7 +163,7 @@ Define a test: eagerly run its body and store the result alongside the name.
 #### `withFixture`
 
 ```lin
-val withFixture = (setup: () => AnyVal, teardown: (AnyVal) => Null, name: String, body: (AnyVal) => AnyVal[]): AnyVal
+val withFixture = (setup: () => AnyVal, teardown: (AnyVal) => Null, name: String, body: (AnyVal) => Assertion[]): AnyVal
 ```
 
 Run a test with per-test setup/teardown and dependency injection: build a fixture, inject it into

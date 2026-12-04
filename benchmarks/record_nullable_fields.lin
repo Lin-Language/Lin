@@ -1,0 +1,39 @@
+// Stage 7 (D2, total sealing): a typed record with nullable, function and AnyVal fields, read in a
+// hot loop. Before total sealing such a record was a hashed LinMap and every field read below was
+// a `lin_map_get`; packed, each read is a constant-offset load.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+
+type Row = { "id": Int64, "name": String, "nick": String | Null, "age": Int32 | Null, "tags": String[] | Null, "bump": (Int64) => Int64, "extra": AnyVal }
+
+val N_ROWS = 1000
+val N_ITERS = 4000
+
+val bump = (x: Int64): Int64 => x + 1
+var rows: Row[] = []
+range(0, N_ROWS).for(i =>
+  val r: Row = {
+    "id": i,
+    "name": "row",
+    "nick": if i % 2 == 0 then "n" else null,
+    "age": if i % 3 == 0 then null else i,
+    "tags": if i % 5 == 0 then ["a", "b"] else null,
+    "bump": bump,
+    "extra": i
+  }
+  push(rows, r)
+)
+
+var sum: Int64 = 0
+range(0, N_ITERS).for(it =>
+  range(0, N_ROWS).for(i =>
+    val r = rows[i]
+    val a: Int32 = r["age"] ?? 0
+    val n: String = r["nick"] ?? "-"
+    val t: String[] = r["tags"] ?? []
+    sum = sum + r["id"] + a + n.length() + t.length() + r["bump"](r["id"])
+  )
+)
+print("sum ${toString(sum)}")

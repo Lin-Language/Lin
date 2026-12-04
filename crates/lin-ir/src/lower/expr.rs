@@ -103,6 +103,24 @@ pub(crate) fn own_ns_narrowed(d: Temp, stored: &Type, want: &Type, builder: &mut
     d
 }
 
+/// Ownership of the result of reading a TAGGED record slot (stage 7 / D2), mirroring what codegen's
+/// `tagged_slot_read_as` hands back: a projection into a packed form (record, record array, sum,
+/// nullable sum, nullable record) is a FRESH +1 registered as is; anything else is a borrowed read
+/// (a boxed union interior, an unboxed string/array/closure) that takes the owning read its type
+/// implies (`CloneBox` / `Retain` / nothing).
+pub(crate) fn own_tagged_field_read(dst: Temp, result_type: &Type, builder: &mut FuncBuilder) -> Temp {
+    let fresh = crate::repr::sum_type_eligible(result_type)
+        || is_nullable_sum(result_type)
+        || is_nullable_sealed_record(result_type)
+        || is_sealed_scalar_repr(result_type)
+        || is_sealed_scalar_array(result_type);
+    if fresh {
+        builder.register_owned(dst, result_type.clone());
+        return dst;
+    }
+    own_for_read(dst, result_type, builder)
+}
+
 /// The receiver expression and its physical sum type for an un-narrowed sum field read
 /// (`try_lower_sum_field_read`), or `None` when the receiver is not physically a `*SumNode`.
 /// A local narrowed to a sub-union, or a top-level `val` narrowed to a variant inside a closure,
@@ -1700,10 +1718,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         };
                         let t = coerce_tuple_field_to_flat(t, &vty, target, builder);
                         if is_sealed_scalar_repr(&vty) {
-                            let to = Type::object(match &vty {
-                                Type::Object { fields, .. } => fields.clone(),
-                                _ => unreachable!(),
-                            });
+                            // A typed MAP value slot is a dynamic `TaggedVal`: box the record by pointer
+                            // (`TAG_RECORD`, a fresh +1) so the map holds the SAME record (#291). Any other
+                            // boxed object keeps the materialized-map form (an anonymous record field is
+                            // read back as an unsealed object, which needs a `LinMap`).
+                            let to = if matches!(ty, Type::Map { value, .. } if matches!((crate::repr::sealed_fields(value), crate::repr::sealed_fields(&vty)), (Some(a), Some(b)) if Type::same_layout(a, b))) {
+                                Type::TypeVar(u32::MAX)
+                            } else {
+                                Type::object(match &vty {
+                                    Type::Object { fields, .. } => fields.clone(),
+                                    _ => unreachable!(),
+                                })
+                            };
                             let dst = builder.alloc_temp(to.clone());
                             builder.emit(Instruction::Coerce {
                                 dst, src: t, from_ty: vty.clone(), to_ty: to.clone(),
@@ -2261,6 +2287,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     }
                     let obj_temp = lower_expr(object, builder, ctx);
                     let dst = builder.alloc_temp(result_type.clone());
+                    let field_is_tagged = matches!(&obj_ty, Type::Object { fields, .. }
+                        if fields.get(name).is_some_and(|t| t.is_sealed_tagged_field()));
                     builder.emit(Instruction::FieldGet {
                         dst,
                         object: obj_temp,
@@ -2268,6 +2296,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         obj_ty,
                         result_ty: result_type.clone(),
                     });
+                    // Stage 7 / D2: a TAGGED slot read is a BORROWED interior `TaggedVal*` (or a value
+                    // unboxed out of it), exactly like a `lin_map_get` of the same field was: take
+                    // the owning read the type implies (CloneBox / Retain / nothing).
+                    if field_is_tagged {
+                        return own_tagged_field_read(dst, result_type, builder);
+                    }
                     if is_rc_type(result_type) {
                         builder.emit(Instruction::Retain { val: dst, ty: result_type.clone() });
                         builder.register_owned(dst, result_type.clone());
@@ -2488,6 +2522,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 return t;
             }
             let obj_ty = object.ty();
+            let obj_ty_for_tagged = obj_ty.clone();
             let boxed_sarr_read = matches!(&obj_ty, Type::Object { .. })
                 && Type::sealed_fields(&obj_ty).is_none()
                 && Type::sealed_array_elem(result_type).is_some();
@@ -2504,6 +2539,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // Same +1 contract as the Index read (#265): codegen returns an owned packed array.
                 builder.register_owned(dst, result_type.clone());
                 return dst;
+            }
+            // Stage 7 / D2: a read of a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...).
+            if matches!(&obj_ty_for_tagged, Type::Object { fields, .. }
+                if fields.get(field.as_str()).is_some_and(|t| t.is_sealed_tagged_field()))
+            {
+                return own_tagged_field_read(dst, result_type, builder);
             }
             // Projection has VALUE (snapshot) semantics — materialize an owned value. See the
             // Index case above for the full rationale. A union/Json field is an INTERIOR

@@ -703,12 +703,12 @@ So `Int32 | String[]` parses as `Int32 | (String[])`, `(Int32) => String[]` pars
 
 ### 5.8 Variance
 
-Generic types are **covariant** in their parameters where they appear in producer position (return type, array element, container content), and **contravariant** in consumer position (function arguments).
+Generic types are **covariant** in their parameters where they appear in producer position (return type, iterators), and **contravariant** in consumer position (function arguments). Mutable containers (arrays and maps) are the exception: they are invariant in their element type.
 
 Concretely:
 
-- `Person[]` is assignable to `AnyVal[]`.
-- **Arrays and maps are invariant in their numeric element/value type** (ADR-102). They are mutable, so `UInt8[]` is NOT assignable to `Int32[]`, and `{ String: UInt8 }` is NOT assignable to `{ String: Int32 }`: the receiver could write `1000` through the wider view and leave the narrow container holding an out-of-range value. Widen with an explicit copy (`.map(...)`, `fromEntries`) or change the declared type. Fresh literals are unaffected (`val xs: Int32[] = [1, 2]` checks the literal against the expected type; nothing is aliased). Passing an `Int32[]` to `AnyVal` is still allowed. - **Record fields are likewise invariant in their numeric type** (ADR-104), at any depth (nested records, records inside arrays/maps, union members). `{ "x": UInt8 }` is NOT assignable to `{ "x": Int32 }`, since writing `1000` through the wider alias would leave the narrow field out of range. Width subtyping on extra fields is unchanged (`{ "x": Int32, "y": String }` is assignable to `{ "x": Int32 }`), as are fresh literals checked against an expected type. Convert explicitly (build a new record with `toInt32(...)`) or change the declared type.
+- **Arrays and maps are invariant in their element/value type** (simplification stage 7). `Person[]` is NOT assignable to `AnyVal[]`, and `{ String: Person }` is NOT assignable to `{ String: AnyVal }`: a typed container is never viewed in place at another element type. The WHOLE container may still be passed where `AnyVal` is expected (`val x: AnyVal = people`), a fresh literal adopts the expected element type (`val xs: AnyVal[] = [1, "a"]`), and code that accepts any array is written generically (`<T>(xs: T[])`).
+- **Arrays and maps are invariant in their numeric element/value type** (ADR-102). They are mutable, so `UInt8[]` is NOT assignable to `Int32[]`, and `{ String: UInt8 }` is NOT assignable to `{ String: Int32 }`: the receiver could write `1000` through the wider view and leave the narrow container holding an out-of-range value. Widen with an explicit copy (`.map(...)`, `fromEntries`) or change the declared type. Fresh literals are unaffected (`val xs: Int32[] = [1, 2]` checks the literal against the expected type; nothing is aliased). Passing an `Int32[]` to `AnyVal` (the whole value) is still allowed. - **Record fields are likewise invariant in their numeric type** (ADR-104), at any depth (nested records, records inside arrays/maps, union members). `{ "x": UInt8 }` is NOT assignable to `{ "x": Int32 }`, since writing `1000` through the wider alias would leave the narrow field out of range. Width subtyping on extra fields is unchanged (`{ "x": Int32, "y": String }` is assignable to `{ "x": Int32 }`), as are fresh literals checked against an expected type. Convert explicitly (build a new record with `toInt32(...)`) or change the declared type.
 - `Iterator<Person>` is assignable to `Iterator<AnyVal>`.
 - `(Person) => Int32` is assignable to `(Bob) => Int32` for any `Bob` compatible with `Person`.
 - A function returning `Person` is assignable to one returning `AnyVal`.
@@ -764,9 +764,17 @@ is a sealed record `T` is **always** a flat packed struct — there is no boxed
 shadow and no per-occurrence packed-vs-boxed choice. Every field is at a constant
 offset: scalars (numeric/`Boolean`) inline at their natural offset, and heap fields
 — `String`, an array, a `{ String: T }` map, or a nested sealed record — each as an
-8-byte owned pointer slot with per-field retain/release. Field access is always a
-constant-offset load, never an association-list lookup; the only overhead over an
-all-scalar record is the owned-pointer refcounting. Arrays *of* records (`Person[]`)
+8-byte owned pointer slot with per-field retain/release. Every other field type —
+`Scalar | Null`, `String | Null`, `T[] | Null`, any other union, `AnyVal`, a function
+type, an opaque handle — is a **tagged slot**: a 16-byte inline `{ tag, payload }` value
+(zero is `Null`) that is retained and released by its tag. So **every** named record is a
+packed struct: there is no map fallback for a record with a nullable, function or
+`AnyVal` field, and field access is always a constant-offset load, never an
+association-list or hash lookup; the only overhead over an all-scalar record is the
+reference counting of its heap fields. (A field typed with a generic type parameter keeps
+the generic record boxed until the function is specialised.) A packed record always
+prints, serialises and compares its declared fields in declaration order, and an omitted
+nullable field reads as `null`. Arrays *of* records (`Person[]`)
 are pointer-backed (each element a shared sealed pointer), so `push` shares rather
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
@@ -782,7 +790,8 @@ The two are reconciled by a **non-mutating projection** at the boundary: when a
 wider value (one with extra fields, or an `AnyVal` value) flows into a slot of named
 type `T` — a parameter, a `val`/`var` with a `T` annotation, a return typed `T`,
 or an element of a `T[]` — it is **copied** into a fresh sealed value containing
-only `T`'s fields. Extra fields are dropped **from the copy**; the original value
+only `T`'s fields. (A value that already has exactly `T`'s layout is not copied: it is
+the same record, so a write through the result is visible through the original.) Extra fields are dropped **from the copy**; the original value
 is unchanged and keeps its extra fields in its own scope.
 
 ```txt

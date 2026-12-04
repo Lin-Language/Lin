@@ -597,8 +597,18 @@ impl<'ctx> Codegen<'ctx> {
                 for m in members { match m { Type::Null => {} Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; } _ => { ok = false; break; } } }
                 has_named && ok
             } => Some(Self::KIND_SEALED),
+            // Stage 7 / D2: a TAGGED field is a 16-byte inline `TaggedVal` slot (see
+            // `Type::is_sealed_tagged_field`), released / retained by tag.
+            _ if ty.is_sealed_tagged_field() => Some(Self::KIND_TAGGED),
             _ => None,
         }
+    }
+
+    /// True when a field of type `ty` is stored in a sealed record as a 16-byte inline `TaggedVal`
+    /// slot (stage 7 / D2). A tagged slot is NOT a pointer: reads hand out a fresh box
+    /// (`lin_tagged_slot_read`), writes go through `lin_tagged_slot_set`.
+    pub(crate) fn is_tagged_field(ty: &Type) -> bool {
+        ty.is_sealed_tagged_field()
     }
 
     /// Descriptor heap-field kind codes. MUST stay in lockstep with `lin_runtime::sealed::KIND_*`.
@@ -613,6 +623,9 @@ impl<'ctx> Codegen<'ctx> {
     /// Transfer → `clone_sumnode`. Freeze → `lin_sumnode_freeze`. MUST stay in lockstep with
     /// `lin_runtime::sealed::KIND_SUMNODE_FIELD`.
     pub(crate) const KIND_SUMNODE_FIELD: u32 = 5;
+    /// Inline 16-byte `TaggedVal` field slot. MUST stay in lockstep with
+    /// `lin_runtime::sealed::KIND_TAGGED`.
+    pub(crate) const KIND_TAGGED: u32 = 6;
 
     /// NAMED full-field descriptor kind codes — canonical definitions live in `lin_common::tags`.
     /// Re-exported here as associated constants for call-site clarity. The boxing each code implies
@@ -637,6 +650,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Narrow signed ints — native physical width; sign-extended to i32 on dynamic read (TAG_INT32).
     pub(crate) const NKIND_INT16:  u32 = lin_common::tags::NKIND_INT16;
     pub(crate) const NKIND_INT8:   u32 = lin_common::tags::NKIND_INT8;
+    pub(crate) const NKIND_TAGGED: u32 = lin_common::tags::NKIND_TAGGED;
 
     /// The NAMED-descriptor kind for `ty` (a sealed-record field). Covers every permissible sealed
     /// field — scalar OR heap. Returns `None` only for a type that is not a valid sealed field (which
@@ -688,6 +702,7 @@ impl<'ctx> Codegen<'ctx> {
                 for m in members { match m { Type::Null => {} Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; } _ => { ok = false; break; } } }
                 has_named && ok
             } => Some(Self::NKIND_SEALED),
+            _ if ty.is_sealed_tagged_field() => Some(Self::NKIND_TAGGED),
             _ => None,
         }
     }
@@ -709,11 +724,18 @@ impl<'ctx> Codegen<'ctx> {
         // Pure IntLit-union: stored as i32 (4 bytes). bit_width() returns None for Union, so
         // we must special-case it before the fallback to avoid a wrong 1-byte slot.
         if fty.is_pure_int_lit_union() { return 4; }
+        // A tagged field is a 16-byte inline `TaggedVal` slot (8-aligned: see `sealed_slot_align`).
+        if Self::is_tagged_field(fty) { return 16; }
         if Self::sealed_field_kind(fty).is_some() {
             8 // heap field: pointer slot
         } else {
             fty.bit_width().map(|b| (b as u64) / 8).unwrap_or(1).max(1)
         }
+    }
+
+    /// Alignment of a field slot: its natural width, except a 16-byte tagged slot which is 8-aligned.
+    fn sealed_slot_align(fty: &Type) -> u64 {
+        Self::sealed_slot_size(fty).min(8)
     }
 
     /// Byte offset (from the struct base, including the header) of `field` within a sealed record,
@@ -726,7 +748,7 @@ impl<'ctx> Codegen<'ctx> {
         let mut found: Option<u64> = None;
         for (k, fty) in fields.iter() {
             let sz = Self::sealed_slot_size(fty);
-            let align = sz; // natural alignment = slot size (1/2/4/8)
+            let align = Self::sealed_slot_align(fty); // natural alignment (1/2/4/8; a tagged slot is 8)
             offset = (offset + align - 1) / align * align;
             if k == field {
                 found = Some(offset);
@@ -742,7 +764,8 @@ impl<'ctx> Codegen<'ctx> {
         let mut offset = Self::SEALED_HEADER;
         for fty in fields.values() {
             let sz = Self::sealed_slot_size(fty);
-            offset = (offset + sz - 1) / sz * sz;
+            let align = Self::sealed_slot_align(fty);
+            offset = (offset + align - 1) / align * align;
             offset += sz;
         }
         (offset + 7) / 8 * 8
