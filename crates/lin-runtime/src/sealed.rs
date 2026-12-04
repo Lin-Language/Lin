@@ -1777,12 +1777,16 @@ mod repr_invariant_tests {
     /// layout; a different field name is not.
     #[test]
     fn named_desc_same_compares_contents() {
-        let a = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_TAGGED, std::ptr::null())]);
-        let b = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_TAGGED, std::ptr::null())]);
-        let c = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("m", 32, NKIND_TAGGED, std::ptr::null())]);
+        let a = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_INT64, std::ptr::null())]);
+        let b = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_INT64, std::ptr::null())]);
+        let c = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("m", 32, NKIND_INT64, std::ptr::null())]);
+        // Tagged rows share one NKIND whatever their static type, so they are never proven the same.
+        let t1 = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_TAGGED, std::ptr::null())]);
+        let t2 = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_TAGGED, std::ptr::null())]);
         unsafe {
             assert!(named_desc_same(a.as_ptr(), b.as_ptr()));
             assert!(!named_desc_same(a.as_ptr(), c.as_ptr()));
+            assert!(!named_desc_same(t1.as_ptr(), t2.as_ptr()));
         }
     }
 }
