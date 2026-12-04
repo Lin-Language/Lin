@@ -1598,6 +1598,59 @@ mod tests {
         }
     }
 
+    /// A self-tail-call in a CLOSURE: params are `[env, n]` but the call's args are `[n']`. The arg
+    /// must be unified with `n` (user param 0), not with the env pointer (stage 4 finding: the carry
+    /// edges were off by one for closures, so a scalar counter was joined with the boxed env).
+    fn closure_tail_loop(is_closure: bool) -> LinFunction {
+        let mut f = func_of(
+            vec![Instruction::Const { dst: Temp(2), val: Const::Int(1, Type::Int32) }],
+            None,
+            3,
+            if is_closure {
+                vec![(Temp(0), Type::Null), (Temp(1), Type::Int32)]
+            } else {
+                vec![(Temp(1), Type::Int32)]
+            },
+        );
+        f.is_closure = is_closure;
+        f.temp_types.insert(Temp(2), Type::Int32);
+        f.blocks[0].terminator = Terminator::TailCall { args: vec![Temp(2)], fresh: vec![] };
+        f
+    }
+
+    #[test]
+    fn closure_tail_call_args_map_to_user_params_not_the_env() {
+        for is_closure in [false, true] {
+            let f = closure_tail_loop(is_closure);
+            let a = analyze_detailed(&f);
+            assert_eq!(a.result[1], Repr::FlatScalar(ScalarTy::I32), "counter param, closure={is_closure}");
+            assert_eq!(a.result[2], Repr::FlatScalar(ScalarTy::I32), "tail arg, closure={is_closure}");
+            if is_closure {
+                assert_ne!(a.class_root[0], a.class_root[2], "env pointer must not join the counter's class");
+            }
+            assert!(declared_violations(&f, &a).is_empty());
+        }
+    }
+
+    #[test]
+    fn declared_violation_is_reported_when_the_join_overrides_a_producer() {
+        // Two producers declaring different reprs in one carry class (a phi over a scalar and a
+        // boxed value): the join demotes the scalar, which the checker must report.
+        let mut f = func_of(
+            vec![
+                Instruction::Const { dst: Temp(0), val: Const::Int(1, Type::Int32) },
+                Instruction::Phi { dst: Temp(2), incomings: vec![(Temp(0), BlockId(0)), (Temp(1), BlockId(0))], ty: Type::Int32 },
+            ],
+            Some(Temp(2)),
+            3,
+            vec![(Temp(1), Type::Union(vec![Type::Int32, Type::Null]))],
+        );
+        f.temp_types.insert(Temp(0), Type::Int32);
+        f.temp_types.insert(Temp(2), Type::Int32);
+        let a = analyze_detailed(&f);
+        assert!(!declared_violations(&f, &a).is_empty(), "{:?}", a.result);
+    }
+
     #[test]
     fn make_object_sealed_all_present_is_packed() {
         let pt = sealed(pt_fields());
