@@ -74,6 +74,52 @@ pub unsafe extern "C" fn lin_cell_free(ptr: *mut u8, size: usize) {
     std::alloc::dealloc(ptr, layout);
 }
 
+/// Refcounted captured-`var` heap cells (#290 `capvar`, simplification stage 6).
+///
+/// A heap cell is `[u32 rc | u32 size | drop_fn ptr | value...]`; the pointer handed to compiled
+/// code points at the VALUE, 16 bytes into the allocation, so `CellGet`/`CellSet` are unchanged.
+/// The creating function owns one reference (released by `FreeCell` at its scope exit) and every
+/// closure env that captures the cell owns another (`CaptureRelease::Cell`, taken when the
+/// closure is built, dropped by `lin_closure_release`). Whoever drops the last reference runs the
+/// type-specific `drop_fn(value_word)` (null for scalars) and frees the allocation, so a cell
+/// captured by a closure that outlives its creator is neither leaked nor freed early.
+#[no_mangle]
+pub unsafe extern "C" fn lin_cell_alloc(size: usize, drop_fn: *const u8) -> *mut u8 {
+    let total = 16 + size;
+    let base = lin_alloc(total);
+    *(base as *mut u32) = 1;
+    *(base.add(4) as *mut u32) = total as u32;
+    *(base.add(8) as *mut *const u8) = drop_fn;
+    base.add(16)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_cell_retain(cell: *mut u8) {
+    if !cell.is_null() {
+        *(cell.sub(16) as *mut u32) += 1;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_cell_release(cell: *mut u8) {
+    if cell.is_null() {
+        return;
+    }
+    let base = cell.sub(16);
+    let rc = base as *mut u32;
+    *rc -= 1;
+    if *rc == 0 {
+        let drop_fn = *(base.add(8) as *const *const u8);
+        if !drop_fn.is_null() {
+            let f: extern "C" fn(*mut u8) = std::mem::transmute(drop_fn);
+            f(*(cell as *const *mut u8));
+        }
+        let total = *(base.add(4) as *const u32) as usize;
+        let layout = std::alloc::Layout::from_size_align_unchecked(total, 8);
+        std::alloc::dealloc(base, layout);
+    }
+}
+
 /// Release a closure struct.
 ///
 /// Closure layout (48 bytes, all fields written by codegen `make_closure_struct_desc_caps`):
@@ -145,6 +191,8 @@ unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
             7 => crate::sealed::lin_sealed_release_self(word),
             // 8 SumNode: a captured `S | Null` (raw nullable `*SumNode`, ADR-099) — null-safe.
             8 => crate::sumnode::lin_sumnode_release_self(word),
+            // 9 Cell: the env's reference on a shared captured-`var` cell.
+            9 => lin_cell_release(word),
             // 6 Move: a MOVED resource (Stream) was HANDED OFF to a worker — the LOCAL closure
             // must NOT release it (the worker's `release_env_copy` owns + releases it). Falls to
             // the no-op arm deliberately. (If a moved-capture closure is ever torn down WITHOUT a

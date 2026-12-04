@@ -39256,3 +39256,142 @@ fn test_diagnostics_never_show_declaration_ids() {
     assert!(text.contains("Node"), "{text}");
     assert!(!text.contains('@'), "{text}");
 }
+
+// --- Stage 6 (ADR-114): captured-var cells are refcounted; closure env / branch / reduce leaks ---
+
+/// A `var` captured by a closure that escapes (bound to a `val`, called later) used to leak its heap
+/// cell on every call of the creating function; the cell is now refcounted. Capped memory: 3M calls
+/// abort on a leak.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_captured_var_cell_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+val once = (i: Int32): Int32 =>
+  var t = i
+  val g = () => t
+  g() % 2
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["1500000"]);
+}
+
+/// The refcounted cell outlives its creating function when a closure escapes, and the shared value
+/// is released by the last owner (a heap-typed `var`, a returned counter closure).
+#[test]
+fn test_escaping_closure_keeps_captured_var_cell_alive() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+val mk = (): (() => String) =>
+  var s = "a"
+  var n = 0
+  val f = (): String =>
+    n = n + 1
+    s = "${s}x"
+    "${s}${toString(n)}"
+  f
+val f = mk()
+val g = mk()
+print(f())
+print(f())
+print(g())
+"##);
+    assert_eq!(out, vec!["ax1", "axx2", "ax1"]);
+}
+
+/// A `Map` captured by a closure was retained into the env but never released
+/// (`CaptureRelease::None`).
+#[cfg(target_os = "linux")]
+#[test]
+fn test_map_captured_by_closure_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+val once = (i: Int32): Int32 =>
+  val m: { String: Int32 } = { "a": i, "b": 2 }
+  val f = () => m
+  (f()["a"] ?? 0) % 2
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["1500000"]);
+}
+
+/// `val v: P | Null = if c then x else x` merged an owned nullable record without registering it.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_if_merge_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type P = { "x": Int32, "name": String }
+val once = (i: Int32): Int32 =>
+  val v0: P | Null = { "x": i, "name": "q" }
+  val v1: P | Null = if i >= 0 then v0 else v0
+  1
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
+/// A record `reduce` initial value read from a `val` slot dropped the binding's own reference.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_reduce_record_init_from_val_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+type N = { "x": Int32, "tag": String | Null }
+val once = (i: Int32): Int32 =>
+  val v0: N = { "x": i, "tag": "t" }
+  val v1: N = [v0].reduce(v0, (acc, x) => x)
+  1
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
+/// A nullable record (`R | Null`) captured by a closure was retained into the env and never released.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_captured_by_closure_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type P = { "x": Int32, "name": String }
+val once = (i: Int32): Int32 =>
+  val v0: P | Null = { "x": i, "name": "q" }
+  val f = () => v0
+  val v1: P | Null = f()
+  1
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
+/// A sum value returned through a closure's boxed ABI is re-projected into a fresh node the call
+/// site must own.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_sum_closure_result_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": E, "r": E }
+type E = Num | Add
+val once = (i: Int32): Int32 =>
+  val v0: E = { "k": "num", "v": i }
+  val f = () => v0
+  val v1: E = f()
+  1
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}

@@ -922,9 +922,6 @@ pub(crate) struct FuncBuilder {
     /// conditional/loop branch (e.g. `_qsort`'s `var i` inside `if lo < hi`) are NOT in the
     /// entry block, would fail dominance at the merge exit, and are left leaking (sound).
     created_cells: Vec<(Temp, Type, BlockId)>,
-    /// The subset of `created_cells` proven to ESCAPE (a capturing closure was lowered outside
-    /// safe-combinator-callback context). Escaping cells are NEVER freed (leak, but sound).
-    escaping_cells: std::collections::HashSet<Temp>,
     /// Transfer-on-escape aliasing: a call-result `dst` → the RAW fresh-alloc heap-literal
     /// temps whose payload that result aliases (because the literal was boxed into a
     /// Json/union parameter and the callee borrows + returns it, e.g. `(acc) => acc`).
@@ -997,7 +994,6 @@ impl FuncBuilder {
             null_consts: std::collections::HashSet::new(),
             cell_slots: HashMap::new(),
             created_cells: Vec::new(),
-            escaping_cells: std::collections::HashSet::new(),
             escape_alias: HashMap::new(),
             nonneg_range_ivs: std::collections::HashSet::new(),
             local_fn_exprs: HashMap::new(),

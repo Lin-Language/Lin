@@ -326,20 +326,12 @@ fn build_and_run(source: &str, envs: &[(&str, &str)], runtime: Option<&Path>) ->
 /// to include them. Regenerate the table with the ignored `boundary_fuzz_leak_matrix` test.
 const KNOWN_LEAKS: &[(&str, &[&str])] = &[
     // LEAK_MATRIX_BEGIN
-    ("E", &["capvar", "closure"]),
-    ("E | Null", &["capvar", "mapiter", "reduce"]),
-    ("E[]", &["capvar"]),
-    ("Int32 | Null", &["capvar"]),
-    ("Int32[]", &["capvar"]),
-    ("N", &["capvar", "reduce"]),
+    ("E | Null", &["mapiter", "reduce"]),
     ("P", &["arr"]),
-    ("P | Null", &["capvar", "closure", "if", "mapiter", "reduce"]),
-    ("P[]", &["capvar", "map", "reduce"]),
-    ("String", &["capvar"]),
-    ("String | Null", &["capvar"]),
-    ("String[]", &["capvar"]),
-    ("{ String: Int32 }", &["capvar", "closure", "map", "reduce"]),
-    ("{ String: P }", &["capvar", "closure", "filter", "map", "reduce"]),
+    ("P | Null", &["mapiter", "reduce"]),
+    ("P[]", &["map", "reduce"]),
+    ("{ String: Int32 }", &["map"]),
+    ("{ String: P }", &["filter", "map"]),
     // LEAK_MATRIX_END
 ];
 

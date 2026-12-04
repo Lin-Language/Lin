@@ -1674,6 +1674,26 @@ pub(crate) fn coerce_if_branch(
         let converted = coerce_to_slot_type(raw, value_ty, result_type, builder);
         return (converted, vec![converted], true);
     }
+    // `R | Null` merge result (R a sealed record; a raw nullable struct pointer, ADR-095). Same
+    // convention as the nullable-sum arm above: the merge owns exactly one independent reference.
+    // A branch value that is a +1 owned by this branch scope transfers it; a borrowed one is
+    // retained; `null` carries nothing (release is null-safe); a value needing a re-layout is a
+    // fresh projection. Falling through to the concrete-merge arm reported `owned = false`
+    // (`is_rc_type` excludes nullable records), orphaning the branch's +1: one record leaked per
+    // evaluation (#290, `val v: P | Null = if c then x else x`).
+    if is_nullable_sealed_record(result_type) {
+        if matches!(value_ty, Type::Null) {
+            let v = coerce_to_slot_type(raw, value_ty, result_type, builder);
+            return (v, vec![v, raw], true);
+        }
+        if !type_repr_differs(value_ty, result_type) {
+            if builder.is_owned_in_current_scope(raw) {
+                return (raw, vec![raw], true);
+            }
+            builder.emit(Instruction::Retain { val: raw, ty: result_type.clone() });
+            return (raw, vec![raw], true);
+        }
+    }
     // ADR-099: a `S | Null` value merging into a wider BOXED union (`if f then e else "none"`) is
     // boxed into an INDEPENDENT fresh +1 copy (`box_nullable_sumnode`): the merge owns the box,
     // the raw node stays with (and is released by) its own scope.

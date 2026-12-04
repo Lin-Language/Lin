@@ -113,9 +113,9 @@ pub fn analyze(module: &mut LinModule) {
 ///
 ///   1. **FreeCell signal (the lowerer's own proof).** `lower/func.rs` emits a scope-exit
 ///      `FreeCell` for a cell ONLY when every closure capturing it was lowered as a synchronous,
-///      non-retained combinator callback (`escaping_cells` is otherwise set and no FreeCell is
-///      emitted). So a cell WITH a matching `FreeCell` in its function is already lowerer-proven
-///      non-escaping. A cell WITHOUT one (escaping, or created outside the entry block) stays heap.
+///      non-retained combinator callback. (Since ADR-114 heap cells are refcounted and a `FreeCell` is
+///      emitted for escaping cells too, so this signal no longer implies non-escaping; signal 2
+///      below is what keeps a captured cell on the heap.)
 ///
 ///   2. **Direct local-use scan (independent confirmation).** Every USE of the cell pointer temp
 ///      must be exactly `CellGet{cell}` / `CellSet{cell}` / `FreeCell{cell}` — i.e. a local

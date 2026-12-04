@@ -617,6 +617,19 @@ impl<'ctx> Codegen<'ctx> {
                 ) };
                 self.builder.store(cap_gep, cap);
             }
+            // The env owns a reference on every shared `var` cell it captures (kind 9 =
+            // `CaptureRelease::Cell`); `lin_closure_release` drops it.
+            if let Some(kinds) = capture_kinds {
+                for (i, &cap) in captures.iter().enumerate() {
+                    if kinds.get(i) == Some(&9) {
+                        let retain = self.get_or_declare_fn(
+                            "lin_cell_retain",
+                            self.context.void_type().fn_type(&[ptr_ty.into()], false),
+                        );
+                        self.builder.call(retain, &[cap.into()], "");
+                    }
+                }
+            }
             let ep_f = self.builder.struct_gep(cls_ty, cls_mem, 3, "ir_ep");
             self.builder.store(ep_f, env_mem);
             // env_size at offset 24.
