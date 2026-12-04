@@ -749,6 +749,13 @@ pub struct LinFunction {
 }
 
 impl LinFunction {
+    /// The parameters a CALLER supplies, i.e. `params` without a closure's implicit env pointer
+    /// (`params[0]`, `Temp(0)`). A self-`TailCall`'s `args[i]` flows into `user_params()[i]`, NOT
+    /// `params[i]`; codegen's TCO back-edge applies the same offset (`env_offset`).
+    pub fn user_params(&self) -> &[(Temp, Type)] {
+        if self.is_closure && !self.params.is_empty() { &self.params[1..] } else { &self.params }
+    }
+
     pub fn entry_block(&self) -> &BasicBlock {
         &self.blocks[0]
     }

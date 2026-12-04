@@ -307,7 +307,7 @@ fn analyze_fn(func: &mut LinFunction) {
                 // arg's class are one. If the param's class escapes anywhere, the arg's class does
                 // too — exactly the soundness we need. If there is NO corresponding param (arity
                 // mismatch — shouldn't happen for a self-tail-call) we conservatively mark escape.
-                let unmatched = carry::classify_tailcall_carry(args, &func.params, &mut uf);
+                let unmatched = carry::classify_tailcall_carry(args, func.user_params(), &mut uf);
                 for a in unmatched {
                     mark(&mut escaping, a);
                 }

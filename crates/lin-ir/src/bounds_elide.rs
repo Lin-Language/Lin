@@ -821,7 +821,7 @@ fn compute_tco_inductive_nonneg(
     // - It's in initially_nonneg (nonneg at all external call sites), AND
     // - Every TailCall arg at position k is in body_nonneg.
     let mut inductive = HashSet::new();
-    for (k, (p, _)) in func.params.iter().enumerate() {
+    for (k, (p, _)) in func.user_params().iter().enumerate() {
         if !initially_nonneg.contains(p) { continue; }
         let ok = tail_call_args.iter().all(|args| {
             args.get(k).map_or(true, |a| body_nonneg.contains(a))

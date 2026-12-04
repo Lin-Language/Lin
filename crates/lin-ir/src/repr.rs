@@ -466,9 +466,26 @@ fn make_array_repr(elem_ty: &Type) -> Repr {
 ///
 /// Indexed by `Temp.0`; `result[t]` is the repr of temp `t`.
 pub fn analyze(func: &LinFunction) -> Vec<Repr> {
+    analyze_detailed(func).result
+}
+
+/// The analysis' intermediate products, kept so the declared-repr checker and the drift report can
+/// compare what each producer DECLARED with what the carry-class join RESOLVED.
+pub struct Analysis {
+    /// Per temp: the repr its defining instruction / param declares by itself (`Unknown` for a pure
+    /// carry def: `Phi`/`Copy`/`Bind`/carry `Coerce`, which takes its carry class's repr).
+    pub declared: Vec<Repr>,
+    /// Per temp: the carry-class root (temps in one class share one resolved repr).
+    pub class_root: Vec<u32>,
+    /// Per temp: the final repr (what `analyze` returns).
+    pub result: Vec<Repr>,
+}
+
+/// [`analyze`] with its intermediate products.
+pub fn analyze_detailed(func: &LinFunction) -> Analysis {
     let n = func.temp_count as usize;
     if n == 0 {
-        return Vec::new();
+        return Analysis { declared: Vec::new(), class_root: Vec::new(), result: Vec::new() };
     }
 
     // STEP 1 — build carry classes (representation-preserving edges only).
@@ -518,7 +535,7 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
             // In these cases we intentionally BREAK the carry edge; the TCO back-edge store in
             // codegen handles the identity coerce transparently (both are raw `ptr` in LLVM).
             for (i, a) in args.iter().enumerate() {
-                if let Some((p, param_ty)) = func.params.get(i) {
+                if let Some((p, param_ty)) = func.user_params().get(i) {
                     let arg_ty = func.temp_types.get(a);
                     let arg_seed = arg_ty.map(type_seed).unwrap_or(Repr::boxed_opaque());
                     let param_seed = type_seed(param_ty);
@@ -579,6 +596,8 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
         }
     }
 
+    let declared = seeds.clone();
+
     // STEP 3 — fold per-temp seeds into per-class reprs via the lattice join.
     let mut class_repr: HashMap<u32, Repr> = HashMap::new();
     for t in 0..func.temp_count {
@@ -600,7 +619,8 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
             result[t as usize] = r.clone();
         }
     }
-    result
+    let class_root = (0..func.temp_count).map(|t| uf.find_raw(t)).collect();
+    Analysis { declared, class_root, result }
 }
 
 /// Seed the local repr of the temp(s) defined by one instruction (STEP 2). Only DEFINITE producers
@@ -1242,7 +1262,22 @@ pub fn verify(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
 /// so RC sees representation-stable IR.
 pub fn run(module: &mut LinModule) {
     for func in &mut module.functions {
-        let repr = analyze(func);
+        let analysis = analyze_detailed(func);
+        if std::env::var_os("LIN_REPR_DRIFT").is_some() {
+            for line in drift_report(func, &analysis) {
+                eprintln!("LIN_REPR_DRIFT {line} fn={}", func.name.as_deref().unwrap_or("?"));
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let declared = declared_violations(func, &analysis);
+            debug_assert!(
+                declared.is_empty(),
+                "repr DECLARED-vs-RESOLVED violation(s) (a producer's declared repr was changed by the carry-class join):\n{}",
+                declared.join("\n")
+            );
+        }
+        let repr = analysis.result;
         #[cfg(debug_assertions)]
         {
             let disagreements = oracle_check(func, &repr);
@@ -1561,6 +1596,59 @@ mod tests {
             substr_fuse: HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
         }
+    }
+
+    /// A self-tail-call in a CLOSURE: params are `[env, n]` but the call's args are `[n']`. The arg
+    /// must be unified with `n` (user param 0), not with the env pointer (stage 4 finding: the carry
+    /// edges were off by one for closures, so a scalar counter was joined with the boxed env).
+    fn closure_tail_loop(is_closure: bool) -> LinFunction {
+        let mut f = func_of(
+            vec![Instruction::Const { dst: Temp(2), val: Const::Int(1, Type::Int32) }],
+            None,
+            3,
+            if is_closure {
+                vec![(Temp(0), Type::Null), (Temp(1), Type::Int32)]
+            } else {
+                vec![(Temp(1), Type::Int32)]
+            },
+        );
+        f.is_closure = is_closure;
+        f.temp_types.insert(Temp(2), Type::Int32);
+        f.blocks[0].terminator = Terminator::TailCall { args: vec![Temp(2)], fresh: vec![] };
+        f
+    }
+
+    #[test]
+    fn closure_tail_call_args_map_to_user_params_not_the_env() {
+        for is_closure in [false, true] {
+            let f = closure_tail_loop(is_closure);
+            let a = analyze_detailed(&f);
+            assert_eq!(a.result[1], Repr::FlatScalar(ScalarTy::I32), "counter param, closure={is_closure}");
+            assert_eq!(a.result[2], Repr::FlatScalar(ScalarTy::I32), "tail arg, closure={is_closure}");
+            if is_closure {
+                assert_ne!(a.class_root[0], a.class_root[2], "env pointer must not join the counter's class");
+            }
+            assert!(declared_violations(&f, &a).is_empty());
+        }
+    }
+
+    #[test]
+    fn declared_violation_is_reported_when_the_join_overrides_a_producer() {
+        // Two producers declaring different reprs in one carry class (a phi over a scalar and a
+        // boxed value): the join demotes the scalar, which the checker must report.
+        let mut f = func_of(
+            vec![
+                Instruction::Const { dst: Temp(0), val: Const::Int(1, Type::Int32) },
+                Instruction::Phi { dst: Temp(2), incomings: vec![(Temp(0), BlockId(0)), (Temp(1), BlockId(0))], ty: Type::Int32 },
+            ],
+            Some(Temp(2)),
+            3,
+            vec![(Temp(1), Type::Union(vec![Type::Int32, Type::Null]))],
+        );
+        f.temp_types.insert(Temp(0), Type::Int32);
+        f.temp_types.insert(Temp(2), Type::Int32);
+        let a = analyze_detailed(&f);
+        assert!(!declared_violations(&f, &a).is_empty(), "{:?}", a.result);
     }
 
     #[test]
@@ -2171,4 +2259,114 @@ pub fn index_receiver_is_map(ty: &Type) -> bool {
         }
         _ => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Declared-repr drift report (simplification stage 4)
+// ---------------------------------------------------------------------------
+
+fn repr_kind(r: &Repr) -> String {
+    match r {
+        Repr::Unknown => "Unknown".into(),
+        Repr::Packed(Layout::PackedStruct { .. }) => "PackedStruct".into(),
+        Repr::Packed(Layout::PackedSealedArray { .. }) => "PackedSealedArray".into(),
+        Repr::Packed(Layout::SumNode { .. }) => "SumNode".into(),
+        Repr::Packed(Layout::NullableRecord { .. }) => "NullableRecord".into(),
+        Repr::Packed(Layout::NullableSumNode { .. }) => "NullableSumNode".into(),
+        Repr::Boxed(_) => "Boxed".into(),
+        Repr::FlatScalar(s) => format!("FlatScalar({:?})", s),
+        Repr::FlatNullable { .. } => "FlatNullable".into(),
+        Repr::Bottom => "Bottom".into(),
+    }
+}
+
+fn instr_kind(i: &Instruction) -> String {
+    let d = format!("{:?}", i);
+    d.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("?").to_string()
+}
+
+/// One line per temp whose resolved repr is not explained by "its producer declared it":
+///   `overridden <Producer> declared=<K> resolved=<K>` : a producer's declaration was changed by the
+///   carry-class join;
+///   `typed <Producer> type_seed=<K> resolved=<K>` : the temp's static-type repr differs from the
+///   resolved one (the flow-sensitive cases of the plan, section 2.2).
+pub fn drift_report(func: &LinFunction, a: &Analysis) -> Vec<String> {
+    let mut producer: HashMap<Temp, String> = HashMap::new();
+    for (p, _) in &func.params {
+        producer.insert(*p, "Param".to_string());
+    }
+    for b in &func.blocks {
+        for i in &b.instructions {
+            let (_u, defs) = crate::liveness::instr_use_def(i);
+            for d in defs {
+                producer.insert(d, instr_kind(i));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for t in 0..func.temp_count as usize {
+        let temp = Temp(t as u32);
+        let who = producer.get(&temp).cloned().unwrap_or_else(|| "?".to_string());
+        let (dec, res) = (&a.declared[t], &a.result[t]);
+        if !matches!(dec, Repr::Unknown) && dec != res {
+            let members: Vec<String> = (0..func.temp_count as usize)
+                .filter(|m| a.class_root[*m] == a.class_root[t])
+                .map(|m| {
+                    format!(
+                        "t{}:{}:{}",
+                        m,
+                        producer.get(&Temp(m as u32)).map(|s| s.as_str()).unwrap_or("?"),
+                        repr_kind(&a.declared[m])
+                    )
+                })
+                .collect();
+            out.push(format!(
+                "overridden {who} declared={} resolved={} class=[{}]",
+                repr_kind(dec),
+                repr_kind(res),
+                members.join(" ")
+            ));
+        }
+        if let Some(ty) = func.temp_types.get(&temp) {
+            let ts = type_seed(ty);
+            if &ts != res {
+                out.push(format!("typed {who} type_seed={} resolved={}", repr_kind(&ts), repr_kind(res)));
+            }
+        }
+    }
+    out
+}
+
+/// The declared-repr checker (simplification stage 4). A temp's repr is DECLARED by its producer
+/// (`Analysis::declared`: an instruction's result, a param's type) or, for a pure carry def, inherited
+/// from its carry class. The carry-class join may only FILL IN inherited temps; it must never change
+/// what a producer declared. Every temp whose resolved repr differs from its (non-`Unknown`) declared
+/// repr is returned, except the one documented exemption: a class that mixes unboxed scalars of
+/// different widths (a phi over e.g. `UInt32` and `Int32` values, which the lowerer leaves to codegen's
+/// numeric widening); the join demotes such a class to `Boxed(Opaque)`, which no scalar consumer reads.
+pub fn declared_violations(func: &LinFunction, a: &Analysis) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in 0..func.temp_count as usize {
+        let (dec, res) = (&a.declared[t], &a.result[t]);
+        if matches!(dec, Repr::Unknown) || dec == res {
+            continue;
+        }
+        if matches!((dec, res), (Repr::FlatScalar(_), Repr::Boxed(_))) {
+            let mixed_widths = (0..func.temp_count as usize).any(|m| {
+                a.class_root[m] == a.class_root[t]
+                    && matches!((&a.declared[m], dec), (Repr::FlatScalar(x), Repr::FlatScalar(y)) if x != y)
+            });
+            if mixed_widths {
+                continue;
+            }
+        }
+        out.push(format!(
+            "fn {}: t{} declared {} but resolved {}",
+            func.name.as_deref().unwrap_or("?"),
+            t,
+            repr_kind(dec),
+            repr_kind(res)
+        ));
+    }
+    out
 }
