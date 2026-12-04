@@ -228,6 +228,25 @@ pub fn lower_entry_module_with_imports(
         }
     }
 
+    // #298: guard the entry's top-level `val`/`var` globals with once-guarded init functions (emitted
+    // where `main` reaches each definition), so an importer that reads one before `main` has run its
+    // definition triggers the definition instead of reading an uninitialised global. A `var` held in
+    // a heap cell (captured/branch-reassigned) is not a global and is left as it was.
+    if entry_module_key.is_some() {
+        ctx.lazy_global_init = true;
+        for stmt in &module.statements {
+            let slot = match stmt {
+                TypedStmt::Val { slot, value, .. } if !matches!(value, TypedExpr::Function { .. }) => *slot,
+                TypedStmt::Var { slot, .. } => *slot,
+                _ => continue,
+            };
+            if ctx.global_val_slots.contains_key(&slot) && !ctx.slot_is_cell(slot) {
+                let mk = entry_module_key.as_deref().unwrap();
+                ctx.entry_lazy.insert(slot, format!("{}__entry_init_{}", mk, slot));
+            }
+        }
+    }
+
     // Pre-register default-argument adapters for EVERY top-level function before lowering any
     // body. A default-fill call dispatches to `default_adapters[(fid, k)]`; that entry must exist
     // by the time the call is lowered. Because a call site (in `main` or an earlier function) can
@@ -252,6 +271,22 @@ pub fn lower_entry_module_with_imports(
 
     builder.push_scope();
     for stmt in &module.statements {
+        let lazy_slot = match stmt {
+            TypedStmt::Val { slot, .. } | TypedStmt::Var { slot, .. } => ctx.entry_lazy.get(slot).map(|s| (*slot, s.clone())),
+            _ => None,
+        };
+        if let Some((slot, sym)) = lazy_slot {
+            emit_entry_init_fn(stmt, slot, &sym, &mut ctx);
+            let dst = builder.alloc_temp(Type::Null);
+            builder.emit(Instruction::Call { dst, callee: CallTarget::Named(sym), args: vec![], ret_ty: Type::Null });
+            if let TypedStmt::Val { ty, .. } = stmt {
+                // `main` reads the (now initialised) value from its global from here on.
+                let read = TypedExpr::LocalGet { slot, ty: ty.clone(), span: Span::dummy() };
+                let t = lower_expr(&read, &mut builder, &mut ctx);
+                builder.slots.insert(slot, t);
+            }
+            continue;
+        }
         lower_stmt(stmt, &mut builder, &mut ctx);
     }
     // Release module-level owned temps (main exits, nothing to return).
@@ -288,8 +323,35 @@ pub fn lower_entry_module_with_imports(
                     fid, Some(format!("{}_{}__val", mk, name)), vec![], false, ty.clone(), ctx.intrinsics.clone(),
                 );
                 wb.push_scope();
-                let read = TypedExpr::LocalGet { slot: *slot, ty: ty.clone(), span: Span::dummy() };
-                let t = lower_expr(&read, &mut wb, &mut ctx);
+                let t = if entry_wrapper_copies(ty) {
+                    // A dependency's async thunk may call this wrapper on another thread. Handing
+                    // out a +1 reference to the entry's shared global would retain/release its
+                    // non-atomic refcount concurrently (an import used to RECOMPUTE the value per
+                    // read, so each reader had a private one). Read the global BORROWED (no
+                    // refcount write), deep-copy it through the same transfer clone `async` uses
+                    // for captures, and unbox the private copy.
+                    ensure_entry_init(*slot, &mut wb, &ctx);
+                    let g = wb.alloc_temp(ty.clone());
+                    wb.emit(Instruction::GlobalValGet { dst: g, slot: *slot, ty: ty.clone(), immutable: false });
+                    let json = Type::TypeVar(u32::MAX);
+                    let boxed = wb.alloc_temp(json.clone());
+                    wb.emit(Instruction::Coerce { dst: boxed, src: g, from_ty: ty.clone(), to_ty: json.clone() });
+                    let cloned = wb.alloc_temp(json.clone());
+                    wb.emit(Instruction::Call {
+                        dst: cloned,
+                        callee: CallTarget::Named("lin_transfer_clone".to_string()),
+                        args: vec![boxed],
+                        ret_ty: json.clone(),
+                    });
+                    wb.emit(Instruction::FreeBoxShell { val: boxed });
+                    let out = wb.alloc_temp(ty.clone());
+                    wb.emit(Instruction::Coerce { dst: out, src: cloned, from_ty: json, to_ty: ty.clone() });
+                    wb.emit(Instruction::FreeBoxShell { val: cloned });
+                    out
+                } else {
+                    let read = TypedExpr::LocalGet { slot: *slot, ty: ty.clone(), span: Span::dummy() };
+                    lower_expr(&read, &mut wb, &mut ctx)
+                };
                 wb.pop_scope_releasing_keep(&[t]);
                 if matches!(ty, Type::Null | Type::Never) {
                     wb.terminate(Terminator::Return(None));
@@ -328,6 +390,52 @@ pub fn lower_entry_module_with_imports(
     // Lowering errors recorded by this module (and by imports lowered before it on this thread).
     diagnostics.extend(take_lowering_errors());
     (lin_module, diagnostics)
+}
+
+/// Emit the once-guarded init function for one entry-module top-level `val`/`var` (#298): if its
+/// flag is unset, set it (so a re-entrant read sees the partially initialised global rather than
+/// looping) and run the definition, which stores the value in its module global.
+fn emit_entry_init_fn(stmt: &TypedStmt, slot: usize, sym: &str, ctx: &mut LowerCtx) {
+    // A per-slot flag global; slot ids are small indices, so these never collide with real bindings.
+    let flag_slot = usize::MAX - 1 - slot;
+    let fid = ctx.alloc_func_id();
+    let mut ib = FuncBuilder::new(fid, Some(sym.to_string()), vec![], false, Type::Null, ctx.intrinsics.clone());
+    let do_init = ib.alloc_block("entry_init_do");
+    let done = ib.alloc_block("entry_init_done");
+    let flag = ib.alloc_temp(Type::Bool);
+    ib.emit(Instruction::GlobalValGet { dst: flag, slot: flag_slot, ty: Type::Bool, immutable: false });
+    ib.terminate(Terminator::CondJump { cond: flag, then_block: done, else_block: do_init });
+    ib.switch_to(do_init);
+    let t = ib.const_temp(Const::Bool(true));
+    ib.emit(Instruction::GlobalValSet { slot: flag_slot, value: t, ty: Type::Bool, immutable: false });
+    ib.push_scope();
+    lower_stmt(stmt, &mut ib, ctx);
+    ib.pop_scope_releasing(Temp(u32::MAX));
+    ib.terminate(Terminator::Jump(done));
+    ib.switch_to(done);
+    ib.terminate(Terminator::Return(None));
+    ib.seal();
+    ctx.functions.push(ib.finish());
+}
+
+/// Types whose `__val` wrapper hands the importer a private deep copy (see the entry wrapper
+/// emission): a `String`, or an array of scalars/strings. Other heap shapes (records, sums, nested
+/// containers) are returned as a retained shared reference, as for any owning read.
+fn entry_wrapper_copies(ty: &Type) -> bool {
+    match ty {
+        Type::Str => true,
+        Type::Array(e) => e.is_flat_scalar() || matches!(**e, Type::Str),
+        _ => false,
+    }
+}
+
+/// #298: before a read/write of a top-level global of an entry module that importers can reach, run
+/// its once-guarded initialiser (a no-op call once initialised). Nothing for any other slot.
+pub(crate) fn ensure_entry_init(slot: usize, builder: &mut FuncBuilder, ctx: &LowerCtx) {
+    if let Some(sym) = ctx.entry_lazy.get(&slot) {
+        let dst = builder.alloc_temp(Type::Null);
+        builder.emit(Instruction::Call { dst, callee: CallTarget::Named(sym.clone()), args: vec![], ret_ty: Type::Null });
+    }
 }
 
 thread_local! {
@@ -857,6 +965,11 @@ pub(crate) struct LowerCtx {
     /// exported entry point reads them. Cleared (taken) after one prologue is emitted so
     /// nested closures within the body do not re-run init.
     import_var_init_prologue: Option<String>,
+    /// #298: top-level `val`/`var` slots of an entry module that a dependency imports back, each
+    /// mapped to the symbol of its once-guarded init function. A read/write of such a global from
+    /// anywhere (an entry function, an importer's `__val` wrapper) first calls that function, so
+    /// the value exists whichever of `main` or the importer reaches it first.
+    entry_lazy: HashMap<usize, String>,
     /// Imported module: top-level globals are initialised lazily by the once-guarded init
     /// function, so reads must not be folded as link-time constants.
     lazy_global_init: bool,
@@ -921,6 +1034,7 @@ impl LowerCtx {
             safe_callback_depth: 0,
             packed_elem_slots: HashMap::new(),
             import_var_init_prologue: None,
+            entry_lazy: HashMap::new(),
             lazy_global_init: false,
             spec_origin_slots: std::collections::HashSet::new(),
         }

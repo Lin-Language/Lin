@@ -40785,6 +40785,9 @@ range(base[0], n).for(k => total = total + k)
 print(total)
 "#);
     assert_eq!(output, vec!["14"]);
+}
+
+#[test]
 fn test_entry_imported_back_is_one_module_init_once_globals_shared() {
     // #298: a dependency that imports the ENTRY module back (a supported cycle) used to get a
     // second compiled copy of the entry: its `val`s recomputed (init ran twice) and its top-level
@@ -40836,4 +40839,93 @@ fn test_entry_imported_back_is_one_module_init_once_globals_shared() {
     // `init val` exactly once (init ran once); `counter` is shared: bump() = inc()+peek() = 1+1 = 2,
     // main's inc() makes it 2, the next bump() = 3+3 = 6.
     assert_eq!(out.lines().collect::<Vec<_>>(), vec!["init val", "11", "2", "2", "6", "5", "11"], "{out}");
+}
+
+/// Build and run a two-module program whose dependency `b` imports the entry `main` back (#298);
+/// returns the program's stdout.
+fn run_entry_cycle(tag: &str, main_src: &str, b_src: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("lin_entry_cycle_{}_{}", tag, std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("main.lin"), main_src).unwrap();
+    std::fs::write(dir.join("b.lin"), b_src).unwrap();
+    let bin_path = dir.join("m.out");
+    let compile = lin_cmd()
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .output()
+        .expect("failed to invoke lin binary");
+    let combined = format!("{}{}", String::from_utf8_lossy(&compile.stderr), String::from_utf8_lossy(&compile.stdout));
+    assert!(compile.status.success(), "expected the entry-import cycle to compile, got: {combined}");
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run_out.status.success(), "stderr: {}", String::from_utf8_lossy(&run_out.stderr));
+    String::from_utf8_lossy(&run_out.stdout).to_string()
+}
+
+#[test]
+fn test_entry_imported_back_read_before_definition_string_record_var() {
+    // #298 review: an importer reaching an entry `val`/`var` BEFORE `main` has run its definition
+    // must trigger that definition (once), not read an uninitialised global.
+    let main_src = "import { print } from \"std/io\"\n\
+        import { describe, rec, cnt } from \"./b\"\n\
+        print(describe())\n\
+        print(rec())\n\
+        print(cnt())\n\
+        print(cnt())\n\
+        export val greeting = \"hi ${8080}\"\n\
+        export type P = { \"a\": Int32, \"s\": String }\n\
+        export val p: P = { \"a\": 3, \"s\": \"x\" }\n\
+        var counter = 40\n\
+        export val bumpc = (): Int32 =>\n\
+        \x20 counter = counter + 1\n\
+        \x20 counter\n";
+    let b_src = "import { greeting, p, bumpc } from \"./main\"\n\
+        export val describe = (): String => greeting\n\
+        export val rec = (): String => \"${p[\"s\"]}${p[\"a\"]}\"\n\
+        export val cnt = (): Int32 => bumpc()\n";
+    let out = run_entry_cycle("lazy", main_src, b_src);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["hi 8080", "x3", "41", "42"], "{out}");
+}
+
+#[test]
+fn test_entry_imported_back_definition_side_effect_runs_once_when_read_early() {
+    let main_src = "import { print } from \"std/io\"\n\
+        import { early } from \"./b\"\n\
+        print(early())\n\
+        val mk = (): Int32 =>\n\
+        \x20 print(\"defining\")\n\
+        \x20 7\n\
+        export val seven = mk()\n\
+        print(seven)\n";
+    let b_src = "import { seven } from \"./main\"\n\
+        export val early = (): Int32 => seven + 1\n";
+    let out = run_entry_cycle("once", main_src, b_src);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["defining", "8", "7"], "{out}");
+}
+
+#[test]
+fn test_entry_imported_back_val_read_from_dependency_async_thunks_is_thread_safe() {
+    // #298 review: a dependency's async thunks reading an entry `val` must not share its
+    // non-atomic refcount (the wrapper hands each reader a private copy).
+    let main_src = "import { print } from \"std/io\"\n\
+        import { runAll } from \"./b\"\n\
+        export val words: String[] = [\"a\", \"bb\", \"ccc\"]\n\
+        export val label = \"tag\"\n\
+        print(runAll())\n";
+    let b_src = "import { async, await } from \"std/async\"\n\
+        import { map, range, for } from \"std/iter\"\n\
+        import { length } from \"std/array\"\n\
+        import { words, label } from \"./main\"\n\
+        export val runAll = () =>\n\
+        \x20 val ps = [0, 1, 2, 3].map(k => async(() =>\n\
+        \x20   var t = 0\n\
+        \x20   range(0, 50000).for(i =>\n\
+        \x20     t = t + length(words[i % 3]) + length(label)\n\
+        \x20   )\n\
+        \x20   t\n\
+        \x20 ))\n\
+        \x20 ps.map(p => await(p))\n";
+    for _ in 0..5 {
+        let out = run_entry_cycle("thr", main_src, b_src);
+        assert_eq!(out.trim(), "[249999, 249999, 249999, 249999]", "{out}");
+    }
 }

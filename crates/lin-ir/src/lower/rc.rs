@@ -408,6 +408,7 @@ pub(crate) fn lower_container_base_borrowed(
         if is_union_ty(&gty) {
             return None;
         }
+        ensure_entry_init(*slot, builder, ctx);
         let dst = builder.alloc_temp(gty.clone());
         // Module-level `var` (mutable global): never foldable, so `immutable: false`.
         builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty, immutable: false });
@@ -423,6 +424,7 @@ pub(crate) fn lower_container_base_borrowed(
         if is_union_ty(&gty) {
             return None;
         }
+        ensure_entry_init(*slot, builder, ctx);
         let dst = builder.alloc_temp(gty.clone());
         builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty, immutable: !ctx.lazy_global_init });
         return Some(dst);

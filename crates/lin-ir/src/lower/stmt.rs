@@ -99,7 +99,10 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 // A `val` binding is single-store and never reassigned, so the global is
                 // immutable: mark it foldable (`immutable: true`).
                 if ctx.global_val_slots.contains_key(slot) {
-                    builder.emit(Instruction::GlobalValSet { slot: *slot, value: t, ty: ty.clone(), immutable: true });
+                    // An entry-module init function releases its scope temps, so the global owns its
+                    // own reference there (`lazy_global_init`), exactly as for an imported `var`.
+                    let gv = if ctx.lazy_global_init { own_for_store(t, ty, builder) } else { t };
+                    builder.emit(Instruction::GlobalValSet { slot: *slot, value: gv, ty: ty.clone(), immutable: !ctx.lazy_global_init });
                 }
             }
         }

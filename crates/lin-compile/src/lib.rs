@@ -14,7 +14,7 @@ pub use lin_codegen::PgoMode;
 use lin_lex::Lexer;
 use lin_parse::ast::{Module, Stmt};
 use lin_parse::Parser;
-use lin_ir::{lower_module_with_imports, rc_elide};
+use lin_ir::rc_elide;
 
 mod toolchain;
 pub use toolchain::{run_embedded_lld, LLD_SUBCOMMAND, RUNTIME_STAMP, STAMP_SUBCOMMAND};
@@ -1039,13 +1039,14 @@ fn closest_stdlib_module(import_path: &str, max_dist: usize) -> Option<String> {
     .map(|s| s.to_string())
 }
 
-/// A module's stable identity for cycle detection. Stdlib paths (`std/...`) are already
-/// canonical; user modules are keyed by their canonicalised absolute file path so that two
-/// different spellings of the same file (`../a` vs `a`) map to one identity.
+/// The identity of a module given its own file path (the entry module).
 fn module_identity_of_file(file: &Path) -> String {
     file.canonicalize().unwrap_or_else(|_| file.to_path_buf()).to_string_lossy().to_string()
 }
 
+/// A module's stable identity for cycle detection. Stdlib paths (`std/...`) are already
+/// canonical; user modules are keyed by their canonicalised absolute file path so that two
+/// different spellings of the same file (`../a` vs `a`) map to one identity.
 fn module_identity(path: &str, base_dir: &Path) -> String {
     if stdlib_source(path).is_some() {
         return path.to_string();
