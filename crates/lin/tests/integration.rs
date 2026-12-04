@@ -40770,3 +40770,19 @@ print(stringifyAll(docs))
 "#);
     assert!(output.join("\n").contains("1"), "{output:?}");
 }
+
+#[test]
+fn test_range_for_mixed_width_bounds_join_one_scalar_repr() {
+    // #299: a fused `range(a, b).for(..)` whose start is `UInt32` and end `Int32` used to feed the
+    // loop-counter phi a raw `UInt32` next to the `Int32` increment, so the carry class mixed two
+    // scalar reprs. The bounds are now explicitly converted to the counter's `Int32`.
+    let output = run(r#"import { range, for } from "std/iter"
+import { print } from "std/io"
+val base: UInt32[] = [2u32, 3u32]
+val n: Int32 = 6
+var total = 0
+range(base[0], n).for(k => total = total + k)
+print(total)
+"#);
+    assert_eq!(output, vec!["14"]);
+}
