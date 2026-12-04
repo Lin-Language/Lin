@@ -89,10 +89,19 @@ impl<'ctx> Codegen<'ctx> {
                 // a function), so the type is part of the key: two records that differ only in a tagged
                 // field's type must NOT share a descriptor (a shared descriptor is what the alias check
                 // takes as "same type").
+                // A NESTED record (or an array of records) row points at a nested descriptor, so the
+                // nested layout (field ORDER included) is part of the key too: `{ "in": { "y", "x" } }`
+                // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
+                // silently inherit the first's nested layout).
                 let ty_key = if Self::is_tagged_field(fty) {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     format!("{}", fty).hash(&mut h);
+                    format!("~{:x}", h.finish())
+                } else if matches!(fty, Type::Object { .. } | Type::Array(_)) {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    format!("{:?}", fty).hash(&mut h);
                     format!("~{:x}", h.finish())
                 } else {
                     String::new()
@@ -1220,6 +1229,18 @@ impl<'ctx> Codegen<'ctx> {
                         // The box is an AnyVal box whatever the field type (a closure, a map, ...): type it as
                         // such so the slot copies it as is instead of re-boxing its pointer.
                         rec_vals.push((k.clone(), rec_box, Type::TypeVar(u32::MAX), true));
+                    } else if let Some(nested_fields) = Self::sealed_fields(&fty).cloned() {
+                        // A NESTED packed record: the source's nested struct may have a different layout
+                        // (a reordered or wider record), so it is read as a box and projected (aliased only
+                        // when its layout is the target's) instead of its pointer being copied as is.
+                        let rec_box = self.builder.call(
+                            self.rt.record_get_field,
+                            &[sealed_ptr.into(), key_str.into()],
+                            "sproj_rgf_n",
+                        ).try_as_basic_value().unwrap_basic();
+                        let v = self.sealed_project_from_hint(rec_box, &Type::TypeVar(u32::MAX), &nested_fields, Some(&nested_fields));
+                        self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+                        rec_vals.push((k.clone(), v, fty, true));
                     } else if Self::sealed_field_kind(&fty).is_none() {
                         // Scalar field (Int*/UInt*/Float*/Bool): use lin_record_read_i64 — no alloc.
                         let raw_i64 = self.builder.call(

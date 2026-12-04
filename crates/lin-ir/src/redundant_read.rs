@@ -239,10 +239,13 @@ fn run_fn(func: &mut LinFunction) {
                     }
                 }
                 Instruction::Coerce { dst, src, .. } => {
-                    // A coerce may change representation; conservatively NOT an alias.
-                    // The dst is a new distinct value (no carry for CSE purposes).
+                    // A coerce may change representation; conservatively NOT an alias for CSE.
+                    // But a packed record boxed into `AnyVal` / a keep-packed union, or cast through the
+                    // identity Coerce into `R | Null`, IS the same struct as `src`: a write through `dst`
+                    // is a write to `src`. So `src` ESCAPES here and a later write through any other
+                    // alias evicts its cached reads.
+                    escaped.insert(alias_root(*src, &alias_map));
                     alias_map.insert(*dst, *dst);
-                    let _ = src;
                 }
                 Instruction::Phi { dst, incomings, .. } => {
                     // Cross-block merges: treat as opaque (not an alias within the block).

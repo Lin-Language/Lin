@@ -816,6 +816,33 @@ impl Type {
         }
     }
 
+    /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record stored into a slot of this union is
+    /// boxed BY POINTER (`lin_box_record`, TAG_RECORD) instead of being materialised to a map. Every
+    /// object-shaped member must be a sealed record and nothing else may need a raw-`LinMap` read-back.
+    /// Shared by codegen (the boxing decision) and the escape analysis (a record boxed by pointer
+    /// escapes with the box), so the two can never disagree.
+    pub fn union_keep_packed_record_safe(&self) -> bool {
+        let variants = match self {
+            Type::Union(vs) => vs,
+            _ => return false,
+        };
+        if Type::sum_type_eligible(self) {
+            return false;
+        }
+        for v in variants {
+            match v {
+                Type::Object { .. } if Type::sealed_fields(v).is_some() => {}
+                Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+                | Type::Float32 | Type::Float64 | Type::IntLit(_)
+                | Type::Str | Type::StrLit(_) | Type::Null
+                | Type::Array(_) | Type::FixedArray(_) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// THE sealed-record gate. `Some(fields)` iff `ty` is a `Type::Object { sealed: true }` whose
     /// fields are all sealed-eligible. FAIL SAFE: `None` → boxed path.
     pub fn sealed_fields(ty: &Type) -> Option<&IndexMap<String, Type>> {

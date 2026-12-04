@@ -791,7 +791,8 @@ string-keyed map), and a literal with a spread. Like a named record, a packed re
 has a **fixed set of fields**, and the compiler enforces it:
 
 - writing a field the record does not have is a compile error (`p["zzz"] = 1`);
-- writing through a runtime key (`r[k] = v` with a non-literal `k`) is a compile error;
+- writing through a runtime key (`r[k] = v` with a non-literal `k`) is a compile error, unless the key's type is a closed set of string literals that are all fields (`type K = "a" | "b"`);
+- both apply equally to an anonymous record parameter (`(o: { "x": Int32 }) => o["y"] = 1` is an error);
 - both messages suggest annotating the value as a map, which is the dictionary type:
   `val counts: { String: Int32 } = { "a": 0 }`, after which `counts[w] = 1` works.
 

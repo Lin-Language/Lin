@@ -3306,7 +3306,15 @@ impl Checker {
 
     pub(crate) fn infer_index_assign(&mut self, object: &Expr, key: &Expr, value: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
         let typed_obj = self.infer_expr(object)?;
-        let typed_key = self.infer_expr(key)?;
+        let mut typed_key = self.infer_expr(key)?;
+        // An integer-LITERAL key into a record whose fields are the closed integer-literal key set
+        // (`type M = { 1 | 2: String }`, fields "1" and "2") names the field by its decimal string.
+        if let (Type::Object { fields, .. }, TypedExpr::IntLit(n, _, kspan)) = (&typed_obj.ty(), &typed_key) {
+            let name = n.to_string();
+            if fields.contains_key(&name) {
+                typed_key = TypedExpr::StringLit(name.clone(), Type::StrLit(name), *kspan);
+            }
+        }
         // A write `obj[..] = ..` (where `obj` may itself be a compound place like `rec["a"]`)
         // invalidates any active index-narrowing rooted at the same identifier — the value at any
         // path under that root may have changed (e.g. `if m[k] == null then m[k] = []` followed by
@@ -3355,11 +3363,26 @@ impl Checker {
         }
         let typed_value = match &obj_ty {
             Type::Object { fields, .. } => {
-                // A PACKED record has a fixed set of fields (no hash table to grow): a write to an
-                // absent field, or through a runtime key, cannot be honoured, and silently dropping it
-                // is worse than refusing it. (ADR-121; the dictionary pattern needs `{ String: T }`.)
-                if Type::sealed_fields(&obj_ty).is_some() {
+                // A record (packed, or an open anonymous parameter specialised to a packed layout) has a
+                // FIXED set of fields (no hash table to grow): a write to an absent field, or through a
+                // runtime key that is not provably one of its fields, cannot be honoured, and silently
+                // dropping it is worse than refusing it. (ADR-121; the dictionary pattern needs
+                // `{ String: T }`.) An empty `{}` is the map-like open object and is exempt.
+                if !fields.is_empty() {
                     let hint = "a record has a fixed set of fields; to use it as a growing dictionary annotate it as a map, e.g. `val counts: { String: Int32 } = { \"a\": 0 }`";
+                    // The statically known key set of a runtime key whose type is a closed union of string
+                    // literals (`type K = "a" | "b"`): every member must name a field.
+                    fn closed_string_keys(t: &Type) -> Option<Vec<String>> {
+                        match t {
+                            Type::StrLit(s) => Some(vec![s.clone()]),
+                            Type::Union(ms) if !ms.is_empty() => {
+                                let mut out = Vec::new();
+                                for m in ms { out.extend(closed_string_keys(m)?); }
+                                Some(out)
+                            }
+                            _ => None,
+                        }
+                    }
                     match &typed_key {
                         TypedExpr::StringLit(ref key_str, _, _) if !fields.contains_key(key_str) => {
                             return Err(Diagnostic::error(
@@ -3368,12 +3391,31 @@ impl Checker {
                             ));
                         }
                         TypedExpr::StringLit(..) => {}
-                        _ => {
-                            return Err(Diagnostic::error(
-                                span,
-                                format!("cannot write to a record of type `{obj_ty}` through a runtime key: {hint}"),
-                            ));
-                        }
+                        other => match closed_string_keys(&other.ty()) {
+                            Some(keys) if keys.iter().all(|k| fields.contains_key(k)) => {
+                                // A sum-typed field is a `*SumNode`, projected by generated code that a
+                                // runtime-key write cannot reach: write it with a literal key.
+                                if let Some(k) = keys.iter().find(|k| Type::sum_type_eligible(&fields[*k])) {
+                                    return Err(Diagnostic::error(
+                                        span,
+                                        format!("cannot write the sum-typed field `{k}` through a runtime key; assign it with a literal key (`r[\"{k}\"] = ..`)"),
+                                    ));
+                                }
+                            }
+                            Some(keys) => {
+                                let bad = keys.iter().find(|k| !fields.contains_key(*k)).cloned().unwrap_or_default();
+                                return Err(Diagnostic::error(
+                                    span,
+                                    format!("cannot add the field `{bad}` to a record of type `{obj_ty}`: {hint}"),
+                                ));
+                            }
+                            None => {
+                                return Err(Diagnostic::error(
+                                    span,
+                                    format!("cannot write to a record of type `{obj_ty}` through a runtime key: {hint}"),
+                                ));
+                            }
+                        },
                     }
                 }
                 if let TypedExpr::StringLit(ref key_str, _, _) = typed_key {

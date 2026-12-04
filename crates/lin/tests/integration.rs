@@ -41402,3 +41402,118 @@ print(m["k"])
 "#);
     assert_eq!(output, vec!["false", "7"]);
 }
+
+// ── #320 second review ──────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_s7b_record_boxed_into_a_union_of_another_layout_is_heap_allocated() {
+    // Codegen boxes a packed record BY POINTER into any union that passes `union_keep_packed_record_safe`,
+    // whatever the source's layout; the escape analysis shares that gate, so `{a, b}` returned as
+    // `{a} | String` must not be stack allocated.
+    let src = r#"import { print } from "std/io"
+val f = (n: Int32): { "a": Int32 } | String =>
+  val r = { "a": n, "b": n }
+  r
+val x = f(3)
+match x
+  is String => print("s")
+  else => print(x["a"])
+"#;
+    let ir = build_ir(src);
+    let f = ir_function(&ir, "f");
+    assert!(!f.contains("sealed_stack"), "the escaping record must not live on the stack:\n{f}");
+    assert_eq!(run_rc_strict(src), vec!["3"]);
+}
+
+#[test]
+fn test_s7b_nested_record_of_a_different_field_order_is_projected_not_aliased() {
+    // `{ "in": { "y", "x" } }` and `{ "in": { "x", "y" } }` used to share one named descriptor (the nested
+    // layout was not part of its key), so a push through `AnyVal` kept the source's nested layout.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+type T = { "in": { "x": Int32, "y": String } }
+val src = { "in": { "y": "s", "x": 2 } }
+val a: AnyVal = src
+val ts: T[] = [{ "in": { "x": 1, "y": "q" } }]
+val d: AnyVal = ts
+push(d, a)
+print(ts[1]["in"]["x"])
+print(ts[1]["in"]["y"])
+"#);
+    assert_eq!(output, vec!["2", "s"]);
+}
+
+#[test]
+fn test_s7b_closed_key_sets_may_be_written_through_a_variable_key() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type K = "a" | "b"
+type I = { K: Int32 }
+val o: I = { "a": 1, "b": 2 }
+val k: K = "b"
+o[k] = 5
+print(o["a"])
+print(o["b"])
+type N = 1 | 2
+type M = { N: String }
+val m: M = { "1": "p", "2": "q" }
+m[2] = "x"
+print(m["1"])
+print(m["2"])
+"#);
+    assert_eq!(output, vec!["1", "5", "p", "x"]);
+    // A key set that names an absent field is still an error.
+    let err = run_expect_err(r#"type K = "a" | "z"
+type I = { "a": Int32, "b": Int32 }
+val o: I = { "a": 1, "b": 2 }
+val k: K = "a"
+o[k] = 5
+"#);
+    assert!(err.contains("cannot add the field `z`"), "got: {err}");
+}
+
+#[test]
+fn test_s7b_an_anonymous_record_parameter_cannot_gain_a_field_either() {
+    let err = run_expect_err(r#"val f = (o: { "x": Int32 }) =>
+  o["y"] = 1
+val w = { "x": 1, "y": 0 }
+f(w)
+"#);
+    assert!(err.contains("cannot add the field `y`") && err.contains("{ String:"), "got: {err}");
+    let err = run_expect_err(r#"val f = (o: { "x": Int32 }, k: String) =>
+  o[k] = 1
+"#);
+    assert!(err.contains("runtime key"), "got: {err}");
+}
+
+#[test]
+fn test_s7b_cse_does_not_cache_a_read_across_a_record_boxed_to_anyval() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val main = () =>
+  var r = { "x": 1 }
+  val a: AnyVal = r
+  val before = r["x"]
+  a["x"] = 5
+  print(before)
+  print(r["x"])
+main()
+"#);
+    assert_eq!(output, vec!["1", "5"]);
+}
+
+#[test]
+fn test_s7b_runtime_key_write_accepts_null_for_a_nullable_record_field() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "x": Int32 }
+type H = { "n": Int32, "q": P | Null }
+val setk = <T, V>(o: T, k: String, v: V): Null =>
+  o[k] = v
+val h: H = { "n": 1, "q": { "x": 4 } }
+setk(h, "q", null)
+print(toString(h["q"]))
+val p: P = { "x": 6 }
+setk(h, "q", p)
+print(toString(h["q"]))
+"#);
+    assert_eq!(output, vec!["null", r#"{"x": 6}"#]);
+}

@@ -419,11 +419,11 @@ fn classify_instr(
                 // A packed record into its own `R | Null` merge is an IDENTITY pointer cast (the same
                 // struct pointer flows on): the source escapes with the result.
                 mark(escaping, *src);
-            } else if is_stack_eligible_type(from_ty)
-                && matches!(to_ty, Type::Union(ms) if ms.iter().any(|m| from_ty.layout_eq(m)) && !ms.iter().any(|m| matches!(m, Type::Named(_))))
-            {
-                // The union has the record's OWN layout as a member: it is boxed by pointer
-                // (`lin_box_record`), so the source escapes with the box.
+            } else if is_stack_eligible_type(from_ty) && to_ty.union_keep_packed_record_safe() {
+                // Codegen boxes a packed record BY POINTER into any union that passes
+                // `union_keep_packed_record_safe` (whatever the source's layout: `{a,b}` into
+                // `{a} | String`), so the source escapes with the box. The gate is shared with
+                // codegen so the two cannot disagree.
                 mark(escaping, *src);
             } else if is_stack_eligible_type(from_ty)
                 && !matches!(to_ty, Type::TypeVar(_))
