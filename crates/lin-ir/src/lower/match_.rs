@@ -1195,6 +1195,9 @@ pub(crate) fn lower_match_pattern(
                 operand_ty: Type::TypeVar(u32::MAX),
                 ty: Type::Bool,
             });
+            // The literal's box was only read by the comparison: reclaim it (one shell leaked per
+            // `match x is "lit"` over a boxed scrutinee; found by the exact ownership verifier).
+            super::expr::free_transient_test_box(lit_raw, lit_temp, &lit_ty, builder);
             PatternTest::Cond(dst)
         }
         // Array pattern (`is []`, `is [a, b]`, `is [x, ...rest]`): the value must be an

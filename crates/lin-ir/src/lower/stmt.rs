@@ -316,6 +316,14 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 nonneg: false,
                 proven_inbounds: false,
                 });
+                // A union-typed element read out of an array / tuple is a fresh +1 box
+                // (`index_result_convention`): the binding owns it. It leaked one box per
+                // destructure (found by the exact ownership verifier).
+                if is_union_ty(field_ty)
+                    && crate::ownership_verify::index_result_convention(&arr_obj_ty, &Type::Int64) == Convention::Own
+                {
+                    builder.register_owned(dst, field_ty.clone());
+                }
                 builder.slots.insert(*binding_slot, dst);
                 publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
             }

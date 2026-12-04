@@ -146,6 +146,15 @@ jobs:
           LIN_CONV_DRIFT: "1"
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
+      - name: Exact ownership verifier over the corpus
+        # LIN_VERIFY_RC=exact (crates/lin-ir/src/rc_exact.rs, ADR-116) counts the references each
+        # function holds per temp and path and fails on a leak, an over-release, a consume of a
+        # reference it does not hold, a use after release, or a count that differs across a merge.
+        # Findings that are triaged but not fixed are listed in rc_exact::KNOWN_FINDINGS.
+        env:
+          LIN_VERIFY_RC: exact
+        run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
+
       - name: Type-check the RAPTOR port (every module and entry point)
         # The typed RAPTOR port is the reference workload for the simplification programme.
         # CI only compiles it and runs its unit tests; the full

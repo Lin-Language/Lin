@@ -103,6 +103,13 @@ impl ConvKind {
             Unbox => {
                 if to.is_flat_scalar() || matches!(to, Type::Bool | Type::Null) {
                     Ownership::Value
+                } else if is_sealed_scalar_repr(to) || is_sealed_scalar_array(to) || crate::repr::sum_type_eligible(to) {
+                    // A packed record / record array / sum is always PROJECTED out of the box into a new
+                    // value, even when `to` is a member of the source union (`Date | Error -> Date`): the
+                    // box may hold the boxed form, so the result is a fresh +1, never an alias. (The
+                    // exact ownership verifier found the table calling this narrowing an alias while the
+                    // runtime allocates.)
+                    Ownership::Fresh
                 } else if is_nullable_narrowing(from, to) {
                     // `X | Null -> X`: the box already holds an `X`; the result is that payload.
                     Ownership::Borrowed

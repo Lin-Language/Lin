@@ -1974,6 +1974,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     {
                         fresh_box_shells.push(boxed);
                     }
+                    // A FRESH boxed-union element (a call result) is likewise MOVED in by the raw copy:
+                    // the array owns the payload now, and the source box is an unregistered orphan shell
+                    // (one leaked per element of `[mk(), mk()]: AnyVal[]`; found by the exact ownership
+                    // verifier, the test-suite `[toBe(..), ..]` shape).
+                    if boxed == t
+                        && !fresh_handle_shell
+                        && expr_is_fresh_alloc(e)
+                        && is_tagged_box_ty(&ety)
+                        && is_tagged_box_ty(&elem_ty)
+                    {
+                        fresh_box_shells.push(t);
+                    }
                     boxed
                 })
                 .collect();
@@ -2556,16 +2568,20 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // the same path match-arm `is { .. }` uses.
             if let TypedPattern::Array { elements, rest, .. } = pattern {
                 // `x is [1, y]`: shape + element sub-tests, as the match-arm path does.
-                return match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
+                let r = match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
+                free_transient_test_box(raw, val_temp, &val_ty, builder);
+                return r;
             }
             if matches!(pattern, TypedPattern::Object { .. }) {
-                return match lower_object_pattern_test(pattern, val_temp, false, builder, ctx) {
+                let r = match lower_object_pattern_test(pattern, val_temp, false, builder, ctx) {
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
+                free_transient_test_box(raw, val_temp, &val_ty, builder);
+                return r;
             }
             // `is <Named>` resolving to a non-empty object shape (e.g. a user object-type alias
             // like `Person`): a bare tag check (or the mere field-presence the earlier rule folded
@@ -2581,7 +2597,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // one variant, so a cheap discriminator selects V without the
                 // recursive `MatchesSchema` re-validation. Falls back otherwise.
                 if let Some(disc) = union_discriminator(&val_ty, target, named_defs) {
-                    return emit_discriminator(&disc, val_temp, &val_ty, builder);
+                    let r = emit_discriminator(&disc, val_temp, &val_ty, builder);
+                    free_transient_test_box(raw, val_temp, &val_ty, builder);
+                    return r;
                 }
                 let dst = builder.alloc_temp(Type::Bool);
                 builder.emit(Instruction::MatchesSchema {
@@ -2590,6 +2608,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     target: target.clone(),
                     named_defs: named_defs.clone(),
                 });
+                free_transient_test_box(raw, val_temp, &val_ty, builder);
                 return dst;
             }
             let dst = builder.alloc_temp(Type::Bool);
@@ -2599,6 +2618,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 val: val_temp,
                 ty: check_ty,
             });
+            free_transient_test_box(raw, val_temp, &val_ty, builder);
             dst
         }
 
@@ -2620,10 +2640,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 box_to_json(raw, &val_ty, builder)
             };
             if let TypedPattern::Array { elements, rest, .. } = pattern {
-                return match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
+                let r = match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
+                free_transient_test_box(raw, val_temp, &val_ty, builder);
+                return r;
             }
             let dst = builder.alloc_temp(Type::Bool);
             let required_fields = pattern_required_fields(pattern);
@@ -2632,6 +2654,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 val: val_temp,
                 pattern: HasDesc { required_fields },
             });
+            free_transient_test_box(raw, val_temp, &val_ty, builder);
             dst
         }
 
@@ -2929,4 +2952,36 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
         Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(index_set_dynamic_container),
         _ => false,
     }
+}
+
+/// The box a type/shape test (`is` / `has`) made to inspect a concrete value (`box_to_json`, or the
+/// sum -> Json materialisation) is transient: the test only reads it. A plain `Box` aliases the
+/// payload the source temp still owns, so only the 16-byte shell goes; a conversion that built an
+/// independent value (a packed record or sum materialised to an object) owns what it made, so the
+/// box is released in full. It leaked one box per `x is T` over a concrete `x` (found by the exact
+/// ownership verifier).
+pub(crate) fn free_transient_test_box(raw: Temp, val_temp: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
+    if val_temp == raw {
+        return;
+    }
+    match crate::lower::plan(val_ty, &Type::TypeVar(u32::MAX)) {
+        // `lin_box_record` RETAINS the packed record it boxes, so that box owns a reference of its own
+        // and is released in full even though the conversion is classed `Box`.
+        Some(crate::lower::ConvKind::Box) if !is_sealed_scalar_repr(val_ty) => {
+            builder.emit(Instruction::FreeBoxShell { val: val_temp })
+        }
+        Some(_) => builder.emit(Instruction::Release { val: val_temp, ty: Type::TypeVar(u32::MAX) }),
+        None => {}
+    }
+}
+
+/// A type whose value really is a heap `TaggedVal*` box: a `Union` or a `TypeVar` that is not a
+/// `*SumNode` (sum), a raw nullable record/sum or a named-nullable. A `Named` alias is NOT one: it
+/// is a raw pointer (a sealed record or a sum node) and freeing it as a box frees the live value.
+fn is_tagged_box_ty(ty: &Type) -> bool {
+    matches!(ty, Type::Union(_) | Type::TypeVar(_))
+        && !crate::repr::sum_type_eligible(ty)
+        && !is_nullable_sum(ty)
+        && !is_nullable_sealed_record(ty)
+        && !crate::repr::is_named_nullable_union(ty)
 }
