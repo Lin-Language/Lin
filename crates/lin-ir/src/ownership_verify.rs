@@ -737,7 +737,7 @@ fn infer_fn(func: &mut LinFunction) {
             classify_carry_edges(instr, &mut uf);
         }
         if let Terminator::TailCall { args, .. } = &block.terminator {
-            let _ = classify_tailcall_carry(args, &func.params, &mut uf);
+            let _ = classify_tailcall_carry(args, func.user_params(), &mut uf);
         }
     }
 
