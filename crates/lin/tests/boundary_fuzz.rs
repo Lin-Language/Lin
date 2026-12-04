@@ -332,7 +332,7 @@ const KNOWN_LEAKS: &[(&str, &[&str])] = &[
     ("Int32 | Null", &["capvar"]),
     ("Int32[]", &["capvar"]),
     ("N", &["capvar", "reduce"]),
-    ("P", &["arr", "capvar", "closure", "filter", "mapiter", "rec", "reduce"]),
+    ("P", &["arr"]),
     ("P | Null", &["capvar", "closure", "if", "mapiter", "reduce"]),
     ("P[]", &["capvar", "map", "reduce"]),
     ("String", &["capvar"]),

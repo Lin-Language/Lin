@@ -1571,6 +1571,19 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
         registered_fresh = true;
     } else {
         registered_fresh = register_nr_projection(t, coerced, value_ty, slot_ty, builder);
+        // The conversion table is the authority for what a conversion's result owns
+        // (`conv::convert(..).result`). Any conversion it calls `Fresh` that no branch above
+        // registered (a boxed value projected into a sealed record, a nullable record re-laid-out,
+        // an unsealed object projected into a record: each builds an independent +1) would leak one
+        // allocation per evaluation; own it. The source keeps its own scope.
+        if !registered_fresh
+            && coerced != t
+            && crate::lower::conv::convert(value_ty, slot_ty)
+                .is_some_and(|p| p.result == crate::lower::conv::Ownership::Fresh)
+        {
+            builder.register_owned(coerced, slot_ty.clone());
+            registered_fresh = true;
+        }
     }
     super::conv::ownership_drift_check(value_ty, slot_ty, coerced != t, registered_fresh);
     coerced

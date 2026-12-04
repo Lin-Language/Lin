@@ -349,6 +349,75 @@ pub(crate) fn nested_array(from: &Type, to: &Type) -> Option<ConvKind> {
     None
 }
 
+// ---- repr x type: the conversions that depend on the SOURCE temp's physical representation ----
+
+/// The conversions whose applicability depends on the source temp's representation (what the repr
+/// pass proved it physically is), not just its static type: a `*SumNode`, a raw nullable record
+/// pointer, a boxed value statically typed as a raw-pointer alias. Codegen's `Coerce` used to find
+/// them with a hand-ordered `if` chain; [`repr_conversions`] is that chain's static guards, as data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ReprConv {
+    /// A `Named("T") | Null` the repr pass proves BOXED, going to a plain boxed destination: it
+    /// already IS the box, forward it (re-wrapping would box a box, #181).
+    NamedBoxedPassthrough,
+    /// Source is a raw nullable `*SumNode` (ADR-099).
+    NullableSumSource,
+    /// Destination is `S | Null` (a raw nullable `*SumNode`).
+    NullableSumTarget,
+    /// Source is a raw nullable sealed-record pointer (or a packed struct typed as one).
+    NullableRecordSource,
+    /// Destination is a nullable record (`T | Null` / `Named | Null`).
+    NullableRecordTarget,
+    /// Source is a `*SumNode`.
+    SumNodeSource,
+    /// Destination is a sum type (project / reconstruct a node).
+    SumTarget,
+}
+
+/// The ordered list of repr-dependent conversions whose STATIC guard holds for a crossing from a
+/// source of representation `src` and static type `from` to `to`. Order is the order codegen tries
+/// them; an executor may still decline at runtime (a guard on the LLVM value's shape) and let the
+/// next one, and finally the type-driven cascade, run.
+pub fn repr_conversions(src: &crate::repr::Repr, from: &Type, to: &Type) -> Vec<ReprConv> {
+    use crate::repr::Repr;
+    use lin_check::classify::{classify, is_named_nullable_union};
+    let mut out = Vec::new();
+    let to_is_boxed_union = classify(to).is_boxed_union_codegen();
+    if is_named_nullable_union(from)
+        && matches!(src, Repr::Boxed(_))
+        && (matches!(to, Type::TypeVar(_))
+            || (to_is_boxed_union
+                && !crate::repr::sum_type_eligible(to)
+                && crate::repr::nullable_sum(to).is_none()
+                && crate::repr::nullable_sealed_record(to).is_none()
+                && !is_named_nullable_union(to)))
+    {
+        out.push(ReprConv::NamedBoxedPassthrough);
+    }
+    if src.nullable_sumnode_sum_ty().is_some() {
+        out.push(ReprConv::NullableSumSource);
+    }
+    if crate::repr::nullable_sum(to).is_some() {
+        out.push(ReprConv::NullableSumTarget);
+    }
+    let nr_like_src = src.nullable_record_fields().is_some()
+        || (src.packed_struct_fields().is_some()
+            && (crate::repr::nullable_sealed_record(from).is_some() || is_named_nullable_union(from)));
+    if nr_like_src {
+        out.push(ReprConv::NullableRecordSource);
+    }
+    if crate::repr::nullable_sealed_record(to).is_some() || is_named_nullable_union(to) {
+        out.push(ReprConv::NullableRecordTarget);
+    }
+    if src.sumnode_sum_ty().is_some() {
+        out.push(ReprConv::SumNodeSource);
+    }
+    if crate::repr::sum_type_eligible(to) {
+        out.push(ReprConv::SumTarget);
+    }
+    out
+}
+
 /// `Scalar | Null` held as the flat `{ i1, i64 }` aggregate.
 fn is_flat_union_scalar_nullable(ty: &Type) -> bool {
     crate::repr::flat_nullable_scalar(ty).is_some()
