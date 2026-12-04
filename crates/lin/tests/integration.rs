@@ -41383,3 +41383,22 @@ print(h["p"]["x"])
 "#);
     assert_eq!(output, vec!["3"]);
 }
+
+#[test]
+fn test_s7b_record_returned_as_anyval_through_an_if_merge_is_not_stack_allocated() {
+    // An un-annotated `{ "k": i }` boxed into the `AnyVal` merge of an `if` chain escapes the frame: it
+    // must be heap allocated (ASan: stack-use-after-return on `is-type.test.lin`).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val any = (i: Int32): AnyVal =>
+  if i == 0 then
+    null
+  else if i == 1 then
+    [1, 2]
+  else
+    { "k": i }
+val m = any(7)
+print(m is Int32)
+print(m["k"])
+"#);
+    assert_eq!(output, vec!["false", "7"]);
+}

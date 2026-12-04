@@ -420,6 +420,12 @@ fn classify_instr(
                 // struct pointer flows on): the source escapes with the result.
                 mark(escaping, *src);
             } else if is_stack_eligible_type(from_ty)
+                && matches!(to_ty, Type::Union(ms) if ms.iter().any(|m| from_ty.layout_eq(m)) && !ms.iter().any(|m| matches!(m, Type::Named(_))))
+            {
+                // The union has the record's OWN layout as a member: it is boxed by pointer
+                // (`lin_box_record`), so the source escapes with the box.
+                mark(escaping, *src);
+            } else if is_stack_eligible_type(from_ty)
                 && !matches!(to_ty, Type::TypeVar(_))
             {
                 // A representation-changing coerce whose SOURCE is a sealed scalar record and
@@ -435,9 +441,11 @@ fn classify_instr(
                 // Mark the source as escaping ONLY for TypeVar targets to prevent stack-allocation
                 // of a sealed struct whose pointer will be stored in a persistent TAG_RECORD box.
                 //
-                // Union and Named targets still use `sealed_materialize_to_object` in codegen
-                // (they are if-merge/function-boundary cases, not persistent dynamic slots) —
-                // the source sealed struct is read-only (content copied, pointer not stored).
+                // A UNION target boxes a packed record BY POINTER since ADR-118 (`lin_box_record`, so a
+                // record read back out of the union is the same record): the source escapes there too
+                // (an un-annotated `{ "k": i }` returned as `AnyVal` through an `if` merge was
+                // stack-allocated and released after return). Only an unsealed-object / map target
+                // still materialises (content copied, pointer not stored).
                 let _ = (dst, src);
             } else {
                 // The source is NOT a stack-eligible sealed record (e.g. a Json/union value coerced
