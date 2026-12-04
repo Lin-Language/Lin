@@ -226,6 +226,18 @@ impl<'ctx> Codegen<'ctx> {
                     let b = self.box_nullable_record(rv.into_pointer_value(), wf_llvm);
                     self.emit_raw_nullable_record_release(rv.into_pointer_value(), &fields);
                     b
+                } else if Self::is_sum_type(&lin_ty) && rv.is_pointer_value() {
+                    // A sum-typed return is an owned `*SumNode`, NOT a `TaggedVal*`: materialize it
+                    // to a boxed map for the boxed-ABI caller and drop the body's +1 on the node.
+                    // (Passing the raw node through as "already boxed" only worked while the body
+                    // happened to return a box, #302.)
+                    let wf_llvm = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let obj = self.sumnode_materialize_to_object(rv, &lin_ty, wf_llvm);
+                    let b = self.box_map_of(obj);
+                    let total = Self::sumnode_total_size(&lin_ty);
+                    let size = self.context.i64_type().const_int(total, false);
+                    self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
+                    b
                 } else if Self::is_union_type(&lin_ty) { rv } else {
                     let boxed_rv = self.box_value(rv, &lin_ty);
                     // A SEALED-record return is an owned +1 packed struct that `box_value`

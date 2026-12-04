@@ -30276,6 +30276,62 @@ print(loop(0, 3000000, 0))
     assert_eq!(out, vec!["3000000"]);
 }
 
+/// #302: an `if` whose branches are raw boxed generic call results (`Result<Int32, ?E>` /
+/// `Result<?T, String>`) merging into an eligible sum (`Result<Int32, String>`) must re-project each
+/// branch into a `*SumNode`; forwarding the boxes made the merge phi `Boxed` while its consumers read
+/// it as a SumNode (repr-verifier panic, and a leak of 5 allocations per evaluation).
+#[test]
+fn test_if_merge_of_boxed_generic_results_into_sum_type() {
+    let out = run(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+
+val ok = <T, E>(v: T): Result<T, E> =>
+  { "type": "success", "value": v }
+
+val err = <T, E>(e: E): Result<T, E> =>
+  { "type": "failure", "error": e }
+
+val once = (i: Int32): Int32 =>
+  val r: Result<Int32, String> = if i % 2 == 0 then ok(i) else err("bad")
+  val s: Result<Int32, String> = r
+  match s
+    has { "type": "success", value } => value
+    else => 0
+
+var total = 0
+range(0, 10).for(i => total = total + once(i))
+print(total)
+"##);
+    assert_eq!(out, vec!["20"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_if_merge_of_boxed_generic_results_into_sum_type_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+
+val ok = <T, E>(v: T): Result<T, E> =>
+  { "type": "success", "value": v }
+
+val err = <T, E>(e: E): Result<T, E> =>
+  { "type": "failure", "error": e }
+
+val once = (i: Int32): Int32 =>
+  val r: Result<Int32, String> = if i % 2 == 0 then ok(i) else err("bad")
+  if r["type"] == "success" then 1 else 0
+
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["1500000"]);
+}
+
 // Flat `Scalar | Null` temps (`{ i1, i64 }`) are proven by `repr::mark_flat_nullable`; every other
 // consumer of a `Scalar | Null` call result sees an owned boxed value. Each program below used to
 // miscompile, fail LLVM verification or crash when its consumer was not flat-aware.
