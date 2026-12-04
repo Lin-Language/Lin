@@ -780,7 +780,7 @@ are pointer-backed (each element a shared sealed pointer), so `push` shares rath
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
 
-**Anonymous and un-annotated records are packed too (ADR-119).** The inferred type of a
+**Anonymous and un-annotated records are packed too (ADR-121).** The inferred type of a
 record literal (`val r = { "id": 1, "name": "x" }`) and an anonymous record annotation
 (`{ "x": Int32 }`, `{ "f": P }`, `{ "x": Int32 }[]`) are packed structs of their field list, with
 the same reference semantics as a named record (so a record stored into an anonymous

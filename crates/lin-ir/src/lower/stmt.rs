@@ -99,7 +99,10 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 // A `val` binding is single-store and never reassigned, so the global is
                 // immutable: mark it foldable (`immutable: true`).
                 if ctx.global_val_slots.contains_key(slot) {
-                    builder.emit(Instruction::GlobalValSet { slot: *slot, value: t, ty: ty.clone(), immutable: true });
+                    // An entry-module init function releases its scope temps, so the global owns its
+                    // own reference there (`lazy_global_init`), exactly as for an imported `var`.
+                    let gv = if ctx.lazy_global_init { own_for_store(t, ty, builder) } else { t };
+                    builder.emit(Instruction::GlobalValSet { slot: *slot, value: gv, ty: ty.clone(), immutable: !ctx.lazy_global_init });
                 }
             }
         }
@@ -194,6 +197,13 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                             ctx.safe_combinator_slots.insert(b.slot, idx);
                         }
                     }
+                } else if ctx.entry_key_mangled.as_deref() == Some(module_key.as_str()) {
+                    // The ENTRY module's `val`: a program-lifetime global that is never reassigned.
+                    // Read it through the borrowed wrapper (no retain, no release, no copy), like a
+                    // main-module closure reads a global.
+                    let wrapper = format!("{}_{}__valref", module_key, b.name);
+                    ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
+                    ctx.import_val_borrowed.insert(b.slot);
                 } else {
                     let wrapper = format!("{}_{}__val", module_key, b.name);
                     ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));

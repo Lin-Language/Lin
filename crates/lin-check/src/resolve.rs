@@ -893,7 +893,7 @@ mod sealed_marker_tests {
 
     #[test]
     fn anonymous_object_literal_is_sealed() {
-        // An inline `{ "x": Int32 }` annotation is a packed record (ADR-119); only a function parameter
+        // An inline `{ "x": Int32 }` annotation is a packed record (ADR-121); only a function parameter
         // position stays structural (`Type::open_param`).
         let mut obj_fields = Vec::new();
         obj_fields.push(("x".to_string(), TypeExpr::Named("Int32".to_string(), Span::dummy())));
@@ -925,7 +925,7 @@ mod sealed_marker_tests {
 
     #[test]
     fn intersection_merges_record_fields_sealed() {
-        // `{ "a": Int32 } & { "b": Int32 }` resolves to a Type::Object with BOTH fields, SEALED (ADR-119).
+        // `{ "a": Int32 } & { "b": Int32 }` resolves to a Type::Object with BOTH fields, SEALED (ADR-121).
         let te = TypeExpr::Intersection(
             vec![obj_te(&[("a", "Int32")]), obj_te(&[("b", "Int32")])],
             Span::dummy(),

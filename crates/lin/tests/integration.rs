@@ -40773,6 +40773,238 @@ print(stringifyAll(docs))
     assert!(output.join("\n").contains("1"), "{output:?}");
 }
 
+#[test]
+fn test_range_for_mixed_width_bounds_join_one_scalar_repr() {
+    // #299: a fused `range(a, b).for(..)` whose start is `UInt32` and end `Int32` used to feed the
+    // loop-counter phi a raw `UInt32` next to the `Int32` increment, so the carry class mixed two
+    // scalar reprs. The bounds are now explicitly converted to the counter's `Int32`.
+    let output = run(r#"import { range, for } from "std/iter"
+import { print } from "std/io"
+val base: UInt32[] = [2u32, 3u32]
+val n: Int32 = 6
+var total = 0
+range(base[0], n).for(k => total = total + k)
+print(total)
+"#);
+    assert_eq!(output, vec!["14"]);
+}
+
+#[test]
+fn test_entry_imported_back_is_one_module_init_once_globals_shared() {
+    // #298: a dependency that imports the ENTRY module back (a supported cycle) used to get a
+    // second compiled copy of the entry: its `val`s recomputed (init ran twice) and its top-level
+    // `var` was a second, unshared global. The entry is now a single module under the import-style
+    // symbols its importers call.
+    let dir = std::env::temp_dir().join(format!("lin_entry_back_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("main.lin"),
+        "import { print } from \"std/io\"\n\
+         import { fromB, bump, l, useG } from \"./b\"\n\
+         var counter = 0\n\
+         export val fromA = (): Int32 => 1\n\
+         export val inc = (): Int32 =>\n\
+         \x20 counter = counter + 1\n\
+         \x20 counter\n\
+         export val peek = (): Int32 => counter\n\
+         val mk = (): Int32 =>\n\
+         \x20 print(\"init val\")\n\
+         \x20 5\n\
+         export val loud = mk()\n\
+         export val ident = <T>(x: T): T => x\n\
+         export val dflt = (a: Int32, b: Int32 = 7): Int32 => a + b\n\
+         print(fromB())\n\
+         print(bump())\n\
+         inc()\n\
+         print(counter)\n\
+         print(bump())\n\
+         print(l())\n\
+         print(useG())\n").unwrap();
+    std::fs::write(dir.join("b.lin"),
+        "import { fromA, inc, peek, loud, ident, dflt } from \"./main\"\n\
+         export val fromB = (): Int32 => fromA() + 10\n\
+         export val bump = (): Int32 => inc() + peek()\n\
+         export val l = (): Int32 => loud\n\
+         export val useG = (): Int32 => ident(3) + dflt(1)\n").unwrap();
+
+    let bin_path = dir.join("m.out");
+    let compile = lin_cmd()
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .output()
+        .expect("failed to invoke lin binary");
+    let combined = format!("{}{}", String::from_utf8_lossy(&compile.stderr), String::from_utf8_lossy(&compile.stdout));
+    assert!(compile.status.success(), "expected the entry-import cycle to compile, got: {combined}");
+
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run_out.status.success(), "stderr: {}", String::from_utf8_lossy(&run_out.stderr));
+    let out = String::from_utf8_lossy(&run_out.stdout).to_string();
+    // `init val` exactly once (init ran once); `counter` is shared: bump() = inc()+peek() = 1+1 = 2,
+    // main's inc() makes it 2, the next bump() = 3+3 = 6.
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["init val", "11", "2", "2", "6", "5", "11"], "{out}");
+}
+
+/// Build and run a two-module program whose dependency `b` imports the entry `main` back (#298);
+/// returns the program's stdout.
+fn run_entry_cycle(tag: &str, main_src: &str, b_src: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("lin_entry_cycle_{}_{}", tag, std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("main.lin"), main_src).unwrap();
+    std::fs::write(dir.join("b.lin"), b_src).unwrap();
+    let bin_path = dir.join("m.out");
+    let compile = lin_cmd()
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .output()
+        .expect("failed to invoke lin binary");
+    let combined = format!("{}{}", String::from_utf8_lossy(&compile.stderr), String::from_utf8_lossy(&compile.stdout));
+    assert!(compile.status.success(), "expected the entry-import cycle to compile, got: {combined}");
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run_out.status.success(), "stderr: {}", String::from_utf8_lossy(&run_out.stderr));
+    String::from_utf8_lossy(&run_out.stdout).to_string()
+}
+
+#[test]
+fn test_entry_imported_back_read_before_definition_string_record_var() {
+    // #298 review: an importer reaching an entry `val`/`var` BEFORE `main` has run its definition
+    // must trigger that definition (once), not read an uninitialised global.
+    let main_src = "import { print } from \"std/io\"\n\
+        import { describe, rec, cnt } from \"./b\"\n\
+        print(describe())\n\
+        print(rec())\n\
+        print(cnt())\n\
+        print(cnt())\n\
+        export val greeting = \"hi ${8080}\"\n\
+        export type P = { \"a\": Int32, \"s\": String }\n\
+        export val p: P = { \"a\": 3, \"s\": \"x\" }\n\
+        var counter = 40\n\
+        export val bumpc = (): Int32 =>\n\
+        \x20 counter = counter + 1\n\
+        \x20 counter\n";
+    let b_src = "import { greeting, p, bumpc } from \"./main\"\n\
+        export val describe = (): String => greeting\n\
+        export val rec = (): String => \"${p[\"s\"]}${p[\"a\"]}\"\n\
+        export val cnt = (): Int32 => bumpc()\n";
+    let out = run_entry_cycle("lazy", main_src, b_src);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["hi 8080", "x3", "41", "42"], "{out}");
+}
+
+#[test]
+fn test_entry_imported_back_definition_side_effect_runs_once_when_read_early() {
+    let main_src = "import { print } from \"std/io\"\n\
+        import { early } from \"./b\"\n\
+        print(early())\n\
+        val mk = (): Int32 =>\n\
+        \x20 print(\"defining\")\n\
+        \x20 7\n\
+        export val seven = mk()\n\
+        print(seven)\n";
+    let b_src = "import { seven } from \"./main\"\n\
+        export val early = (): Int32 => seven + 1\n";
+    let out = run_entry_cycle("once", main_src, b_src);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["defining", "8", "7"], "{out}");
+}
+
+#[test]
+fn test_entry_imported_back_async_first_read_before_definition_inits_once() {
+    // #298 review: the entry's `words` is defined AFTER the call that makes four dependency async
+    // thunks read it at once. They race to trigger the definition: it must run exactly once
+    // (one "defining" line) and no thread may see the uninitialised global.
+    let main_src = "import { print } from \"std/io\"\n\
+        import { runAll } from \"./b\"\n\
+        print(runAll())\n\
+        val mk = (): String[] =>\n\
+        \x20 print(\"defining\")\n\
+        \x20 [\"a\", \"bb\", \"ccc\"]\n\
+        export val words: String[] = mk()\n";
+    let b_src = "import { async, await } from \"std/async\"\n\
+        import { map, range, for } from \"std/iter\"\n\
+        import { length } from \"std/array\"\n\
+        import { words } from \"./main\"\n\
+        export val runAll = () =>\n\
+        \x20 val ps = [0, 1, 2, 3].map(k => async(() =>\n\
+        \x20   var t = 0\n\
+        \x20   range(0, 20000).for(i =>\n\
+        \x20     t = t + length(words[i % 3])\n\
+        \x20   )\n\
+        \x20   t\n\
+        \x20 ))\n\
+        \x20 ps.map(p => await(p))\n";
+    for n in 0..5 {
+        let out = run_entry_cycle(&format!("once{n}"), main_src, b_src);
+        assert_eq!(out.lines().collect::<Vec<_>>(), vec!["defining", "[39999, 39999, 39999, 39999]"], "{out}");
+    }
+}
+
+#[test]
+fn test_entry_imported_back_destructure_is_lazily_initialised() {
+    // #298 review: a top-level destructuring in the entry is initialised lazily too: a lazy `val`
+    // read early by the dependency reads `s` and `a`, which must already be bound.
+    let main_src = "import { print } from \"std/io\"\n\
+        import { early } from \"./b\"\n\
+        print(early())\n\
+        val src = (): { \"s\": String, \"n\": Int32 } =>\n\
+        \x20 print(\"destructuring\")\n\
+        \x20 { \"s\": \"hello\", \"n\": 4 }\n\
+        val { \"s\": s, \"n\": n } = src()\n\
+        val [a, b] = [10, 20]\n\
+        export val msg = \"${s}-${n}-${a + b}\"\n\
+        print(msg)\n";
+    let b_src = "import { msg } from \"./main\"\n\
+        export val early = (): String => msg\n";
+    let out = run_entry_cycle("destr", main_src, b_src);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["destructuring", "hello-4-30", "hello-4-30"], "{out}");
+}
+
+#[test]
+fn test_entry_imported_back_record_read_from_async_thunks() {
+    // #298 review: a record `val` of the entry read by four dependency async thunks (borrowed, no
+    // per-read copy or refcount write on the shared global).
+    let main_src = "import { print } from \"std/io\"\n\
+        import { runAll } from \"./b\"\n\
+        export type P = { \"a\": Int32, \"s\": String }\n\
+        export val p: P = { \"a\": 3, \"s\": \"xyz\" }\n\
+        print(runAll())\n";
+    let b_src = "import { async, await } from \"std/async\"\n\
+        import { map, range, for } from \"std/iter\"\n\
+        import { length } from \"std/array\"\n\
+        import { p } from \"./main\"\n\
+        export val runAll = () =>\n\
+        \x20 val ps = [0, 1, 2, 3].map(k => async(() =>\n\
+        \x20   var t = 0\n\
+        \x20   range(0, 20000).for(i =>\n\
+        \x20     t = t + p[\"a\"] + length(p[\"s\"])\n\
+        \x20   )\n\
+        \x20   t\n\
+        \x20 ))\n\
+        \x20 ps.map(f => await(f))\n";
+    for n in 0..5 {
+        let out = run_entry_cycle(&format!("rec{n}"), main_src, b_src);
+        assert_eq!(out.trim(), "[120000, 120000, 120000, 120000]", "{out}");
+    }
+}
+
+#[test]
+fn test_entry_imported_back_array_read_in_loop_is_linear_not_copied() {
+    // #298 review: reading a big entry array element-by-element from the dependency in a 100k loop
+    // must not copy the array per read (that is ~1e9 element copies and takes far longer).
+    let main_src = "import { print } from \"std/io\"\n\
+        import { sumAt } from \"./b\"\n\
+        import { range, map } from \"std/iter\"\n\
+        export val big: Int32[] = range(0, 10000).map(i => i)\n\
+        print(sumAt())\n";
+    let b_src = "import { range, for } from \"std/iter\"\n\
+        import { big } from \"./main\"\n\
+        export val sumAt = (): Int64 =>\n\
+        \x20 var t: Int64 = 0\n\
+        \x20 range(0, 100000).for(i =>\n\
+        \x20   t = t + big[i % 10000]\n\
+        \x20 )\n\
+        \x20 t\n";
+    let start = std::time::Instant::now();
+    let out = run_entry_cycle("lin", main_src, b_src);
+    assert_eq!(out.trim(), "499950000", "{out}");
+    assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
+
 // ── Stage 7 step 2 (decision 2): anonymous and un-annotated record types are packed ────────────
 
 #[test]

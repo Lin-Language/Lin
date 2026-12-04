@@ -1661,6 +1661,22 @@ pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, buil
     }
 }
 
+/// `coerce_to_slot_type`, plus an explicit `Coerce` between two DIFFERENT numeric scalar types
+/// even when the conversion is a no-op at the machine level (`UInt32` -> `Int32`: same bit width,
+/// different signedness). Used where a value joins a phi/slot of a fixed scalar type, so the
+/// merged class holds one scalar repr instead of leaving the difference to codegen's implicit
+/// widening (#299).
+pub(crate) fn coerce_scalar_exact(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
+    if value_ty != slot_ty && value_ty.is_numeric() && slot_ty.is_numeric() {
+        let dst = builder.alloc_temp(slot_ty.clone());
+        builder.emit(Instruction::Coerce {
+            dst, src: t, from_ty: value_ty.clone(), to_ty: slot_ty.clone(),
+        });
+        return dst;
+    }
+    coerce_to_slot_type(t, value_ty, slot_ty, builder)
+}
+
 /// Coerce one branch of an `if` (used as a value) to the merge's result representation, producing
 /// a result the merge OWNS independently. Returns `(merge_value, keep_set, owns_plus_one)`:
 /// `keep_set` lists temps the branch scope must NOT release; `owns_plus_one` is true when
