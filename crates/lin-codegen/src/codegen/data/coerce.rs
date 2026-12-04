@@ -87,9 +87,17 @@ impl<'ctx> Codegen<'ctx> {
             // (`FixedArray`), string, function, map, unsealed object, or sealed-free array is a bare
             // unbox (alias).
             let unbox_aliases = match inner_to {
-                Type::FixedArray(_) | Type::Str | Type::StrLit(_) | Type::Function { .. } | Type::Map { .. } => true,
+                Type::FixedArray(_) | Type::Str | Type::StrLit(_) | Type::Function { .. } => true,
+                // A map target goes through `lin_to_map`, which RETAINS a TAG_MAP payload (or
+                // materialises a fresh map): not an alias, the box must be released in full.
+                Type::Map { .. } => false,
                 Type::Object { .. } => Self::sealed_scalar_fields(inner_to).is_none(),
-                Type::Array(_) => !Self::ty_contains_sealed(inner_to),
+                // Only a sealed-RECORD array target is projected (a fresh packed array,
+                // `sealed_array_project_owned`); an array of sums / unions / nested arrays is a bare
+                // `unbox_ptr` alias. Using `ty_contains_sealed` here treated `E[]` (E a sum, whose
+                // variants are sealed records) as projected, so the box was fully released over an
+                // aliased inner array: a double free per element (#292: `[xs].filter(..)` over `E[]`).
+                Type::Array(_) => Self::sealed_array_elem(inner_to).is_none(),
                 _ => false,
             };
             let coerce_is_passthrough = unbox_aliases

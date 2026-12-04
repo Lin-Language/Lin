@@ -8,6 +8,7 @@ pub mod lower;
 pub mod liveness;
 pub mod monomorphize;
 pub mod ownership_verify;
+pub mod param_conv;
 pub mod rc_elide;
 pub mod rc_verify;
 pub mod redundant_read;

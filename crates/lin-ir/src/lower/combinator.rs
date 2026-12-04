@@ -874,6 +874,14 @@ pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type,
             // the orphaned shell. `Release` on a Json temp lowers to `lin_tagged_release`.
             if boxed != val {
                 builder.emit(Instruction::Release { val: boxed, ty: Type::TypeVar(u32::MAX) });
+                // A sealed record (`lin_box_record`) is boxed with a RETAIN: the box owns its own
+                // reference, unlike a string/array/map box which takes over `val`'s +1. Releasing
+                // the box therefore drops only the box's reference; `val`'s own +1 (the moved
+                // result, or the retain taken just above for a borrowed element) is still ours.
+                // It leaked one record per pushed element (#290, `P` via `map`).
+                if is_sealed_scalar_repr(val_ty) || is_nullable_sealed_record(val_ty) || is_nullable_sum(val_ty) {
+                    builder.emit(Instruction::Release { val, ty: val_ty.clone() });
+                }
             }
         }
     }
@@ -4563,7 +4571,8 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // a union init may alias a borrowed local, and a freshly boxed concrete init shares its
         // inner payload with the raw value that its own scope still releases.
         let boxed = box_to_json(init_raw, &init_ty, builder);
-        if is_sealed_scalar_repr(&init_ty) {
+        if is_sealed_scalar_repr(&init_ty) || is_nullable_sealed_record(&init_ty) || is_nullable_sum(&init_ty) {
+            // (A nullable record is boxed the same way, `lin_box_record` on the non-null arm.)
             // Boxing a sealed record (`lin_box_record`) RETAINS the struct, so the fresh box already
             // owns an independent +1 on it: take the box as the phi's owned accumulator. Cloning it
             // and freeing only the shell (below) would strand the box's retain — one leaked sealed
@@ -4690,7 +4699,16 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // back a +1-owned array (a retained alias or a converted copy).
         // Must match codegen `is_flat_scalar` (which excludes Bool).
         let flat_scalar_array = matches!(result_type, Type::Array(e) if is_inline_scalar(e) && !matches!(**e, Type::Bool));
-        if is_sealed_scalar_repr(result_type) || flat_scalar_array {
+        // A sealed-record ARRAY result is likewise projected (`sealed_array_project_owned`: a
+        // retained keep-packed buffer or a rebuilt array, always a fresh +1) out of the box; it fell
+        // through every branch below, so neither the projection nor the phi's box was released
+        // (#290, `P[]` via `reduce`).
+        if is_sealed_scalar_repr(result_type) || flat_scalar_array || is_sealed_scalar_array(result_type) {
+            builder.register_owned(out, result_type.clone());
+            builder.emit(Instruction::Release { val: acc, ty: json });
+        } else if is_nullable_sealed_record(result_type) || is_nullable_sum(result_type) {
+            // `R | Null` / `S | Null`: the coerce projects the box into a raw nullable pointer (a
+            // fresh +1 struct/node, or null); the phi-owned box is still live. Neither was released.
             builder.register_owned(out, result_type.clone());
             builder.emit(Instruction::Release { val: acc, ty: json });
         } else if crate::repr::sum_type_eligible(result_type) {

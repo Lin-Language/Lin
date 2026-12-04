@@ -885,6 +885,19 @@ impl<'ctx> Codegen<'ctx> {
         // pointer pass-through. The source may arrive boxed (union/Json TaggedVal*) — unbox to the
         // raw pointer first. The fresh map is +1 owned (matching the `register_owned` the lowerer
         // applies to a Coerce result).
+        // `M | Null` -> `M` (a null-narrowing of a map the type already says is a map) is a bare
+        // payload unbox, a BORROW of the box's map: the conversion table says so (`Unbox`,
+        // `Borrowed`), and the lowerer's narrowed read retains it itself. `lin_to_map` retains too,
+        // so going through it took a second reference nothing released (#290: `m[k] ?? v` over a
+        // map of maps leaked both maps per evaluation).
+        if let (Type::Map { .. }, Type::Union(members)) = (to_ty, from_ty) {
+            if val.is_pointer_value()
+                && members.iter().all(|m| matches!(m, Type::Null) || m == to_ty)
+                && members.iter().any(|m| m == to_ty)
+            {
+                return self.builder.call(self.rt.unbox_ptr, &[val.into()], "map_narrow_unbox").try_as_basic_value().unwrap_basic();
+            }
+        }
         if matches!(to_ty, Type::Map { .. }) && !matches!(from_ty, Type::Map { .. }) && val.is_pointer_value() {
             // The runtime value may be EITHER a real `LinMap` (a `{ String: T }` value flowing
             // through the Json supertype — e.g. a nested map read as `T|Null`) or a TAG_RECORD

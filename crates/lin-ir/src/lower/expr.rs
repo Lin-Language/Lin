@@ -1062,7 +1062,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // borrowed-unbox of a heap payload aliases the box's inner and must be
                         // retained. A scalar (non-rc) narrowing needs neither. (Same distinctions
                         // as the local-slot branch below.)
-                        if narrowed && is_sealed_scalar_repr(ty) {
+                        if narrowed && (is_sealed_scalar_repr(ty) || is_sealed_scalar_array(ty)) {
                             builder.register_owned(d, ty.clone());
                         } else if narrowed_from_nullable {
                             builder.emit(Instruction::Retain { val: d, ty: ty.clone() });
@@ -1104,7 +1104,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // never balances (only one scope-exit release runs), leaking the struct every read —
                 // the `match trip is Trip => trip["dep"]` arm-narrowing leak (ASan-confirmed, both
                 // recursive and non-recursive).
-                let narrowed_to_sealed = narrowed && is_sealed_scalar_repr(ty);
+                // A union narrowed to a sealed-record ARRAY is likewise a fresh +1 projection
+                // (`sealed_array_project_owned`: a retained keep-packed buffer or a rebuilt array).
+                let narrowed_to_sealed = narrowed && (is_sealed_scalar_repr(ty) || is_sealed_scalar_array(ty));
                 // ADR-099: a `S | Null` slot read at a narrower type (`S`, a variant record, `Null`),
                 // or a `*SumNode` slot read at `S | Null`.
                 if (is_nullable_sum(&stored_ty) || is_nullable_sum(ty)) && &stored_ty != ty {
