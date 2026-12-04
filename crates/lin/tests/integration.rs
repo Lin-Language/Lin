@@ -41004,6 +41004,7 @@ fn test_entry_imported_back_array_read_in_loop_is_linear_not_copied() {
     let out = run_entry_cycle("lin", main_src, b_src);
     assert_eq!(out.trim(), "499950000", "{out}");
     assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
+}
 
 // ── Stage 7 step 2 (decision 2): anonymous and un-annotated record types are packed ────────────
 
