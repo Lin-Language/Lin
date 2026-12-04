@@ -30186,6 +30186,96 @@ print(total)
     assert_eq!(out, vec!["3000000"]);
 }
 
+/// Conversion-table ownership cross-check (stage 5c): an unsealed object bound to a sealed record slot is projected into a fresh struct. The conversion result is a fresh +1 the
+/// bind did not register, so every evaluation leaked one allocation; at the 60 MB cap a leak over
+/// 3M iterations aborts the program.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_unsealed_object_bound_to_record_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+type Person = { "name": String, "age": Int32 }
+val once = (i: Int32): Int32 =>
+  val wide = { "name": "Doris", "age": i, "wisdom": true }
+  val p: Person = wide
+  p["age"] % 2
+val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
+  if i >= n then acc
+  else loop(i + 1, n, acc + once(i))
+print(loop(0, 3000000, 0))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["1500000"]);
+}
+
+/// Conversion-table ownership cross-check (stage 5c): an `AnyVal` array element bound to a record slot (`val nx: T = arr[j]`) is projected into a fresh struct. The conversion result is a fresh +1 the
+/// bind did not register, so every evaluation leaked one allocation; at the 60 MB cap a leak over
+/// 3M iterations aborts the program.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_anyval_element_bound_to_record_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { push } from "std/array"
+type T = { "a": Int32, "b": Int32 }
+val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
+  if j >= n then
+    match cur
+      is T => cur["a"]
+      else => -1
+  else
+    val nx: T = arr[j]
+    scan(arr, j + 1, n, nx)
+val once = (i: Int32): Int32 =>
+  var arr: AnyVal = []
+  push(arr, { "a": i, "b": 0 })
+  scan(arr, 0, 1, null) % 2
+val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
+  if i >= n then acc
+  else loop(i + 1, n, acc + once(i))
+print(loop(0, 3000000, 0))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["1500000"]);
+}
+
+/// Conversion-table ownership cross-check (stage 5c): a `{v, s} | Null` record bound to a `{s} | Null` slot is re-laid-out into a fresh struct. The conversion result is a fresh +1 the
+/// bind did not register, so every evaluation leaked one allocation; at the 60 MB cap a leak over
+/// 3M iterations aborts the program.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nullable_record_reproject_bind_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+type P = { "v": Int32, "s": String }
+type Q = { "s": String }
+val once = (i: Int32): Int32 =>
+  val p: P = { "v": i, "s": "q" }
+  val pn: P | Null = p
+  val qn: Q | Null = pn
+  if qn == null then 0 else 1
+val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
+  if i >= n then acc
+  else loop(i + 1, n, acc + once(i))
+print(loop(0, 3000000, 0))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
+/// Conversion-table ownership cross-check (stage 5c): an empty object literal bound to a record whose only field is nullable is projected into a fresh struct. The conversion result is a fresh +1 the
+/// bind did not register, so every evaluation leaked one allocation; at the 60 MB cap a leak over
+/// 3M iterations aborts the program.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_empty_object_bound_to_record_with_nullable_field_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+type MyType = { "level1": { "level2": String } | Null }
+val once = (i: Int32): Int32 =>
+  val obj2: MyType = { }
+  if obj2["level1"] == null then 1 else 0
+val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
+  if i >= n then acc
+  else loop(i + 1, n, acc + once(i))
+print(loop(0, 3000000, 0))
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
 // Flat `Scalar | Null` temps (`{ i1, i64 }`) are proven by `repr::mark_flat_nullable`; every other
 // consumer of a `Scalar | Null` call result sees an owned boxed value. Each program below used to
 // miscompile, fail LLVM verification or crash when its consumer was not flat-aware.

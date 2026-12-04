@@ -875,22 +875,7 @@ impl<'ctx> Codegen<'ctx> {
     /// sealed fields cannot be resolved (Named isn't an inlined Object). Used to treat a
     /// PackedStruct → Named-nullable coerce as a pass-through identity.
     pub(crate) fn is_named_nullable_union(ty: &Type) -> bool {
-        let Type::Union(members) = ty else { return false };
-        // Same gate as `lin_ir::repr::is_named_nullable_union`: a sum type is never a raw sealed record.
-        if Type::sum_type_eligible(ty) { return false; }
-        let mut has_named = false;
-        for m in members {
-            match m {
-                Type::Null => {}
-                // #224: `Named(sum) | Null` names a SUM, not a sealed record — never a raw `*sealed`.
-                Type::Named(n) => {
-                    if Type::is_sum_alias_name(n) { return false; }
-                    has_named = true;
-                }
-                _ => return false,
-            }
-        }
-        has_named
+        lin_check::classify::is_named_nullable_union(ty)
     }
 
     /// Stage-3 NullableRecord gate. Delegates to the canonical `Type::nullable_sealed_record`
