@@ -18,8 +18,10 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # A healthy run takes ~15 min; cap hangs (issue #68: one macOS run sat for 54 min) so they fail fast.
-    timeout-minutes: 45
+    # A healthy run takes ~15 min (macOS: ~16, `Test` step ~11); cap hangs (issue #68: one macOS run
+    # sat for 54 min) so they fail fast. Slow steps carry their own tighter cap below, so a hang is
+    # attributed to the step that hung (and its log is kept) instead of the whole job timing out.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -82,6 +84,7 @@ jobs:
           }
 
       - name: Test
+        timeout-minutes: 25
         run: cargo test --workspace
 
       - name: Benchmark IR snapshot gate
@@ -115,6 +118,7 @@ jobs:
           ar rcs examples/sdl/clib/libmathlib.a examples/sdl/clib/mathlib.o
 
       - name: Run example projects through lin run
+        timeout-minutes: 10
         run: |
           # Each example is now a project directory with a runnable main.lin. Run every
           # main.lin, with per-project handling for the ones that need argv or artifacts.
