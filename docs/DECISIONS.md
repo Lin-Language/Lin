@@ -3572,4 +3572,12 @@ the result is always a fresh +1 box; previously `match f() is Error` on a closur
 
 **Effect on generated code.** None beyond symbol names: the full LLVM IR of all 40 benchmarks, with and without optimisation, is identical to before after stripping module tags and the content hashes embedded in descriptor/projector names (`scripts/ir_compare.py`; `--strict-names` shows the raw text difference). `CACHE_FORMAT_VERSION` 15.
 
-**Known limitation (#296).** Import tables are still keyed by the path string as spelled in the importing file, so two modules reached by the same spelling (`"./leaf"`) from different directories are conflated regardless of declaration ids; that is independent of this ADR and pre-dates it.
+**Known limitation (#296).** Fixed by ADR-108.
+
+## ADR-108: Imports are keyed by canonical module identity, not by the importer's spelling (#296)
+
+**Context.** The resolver, the checker's import tables, the module cache and codegen symbol mangling were all keyed by the path string as spelled in the importing file. Two different modules reached by the same spelling from different directories (`./leaf` from `a/mid.lin` and from `b/mid.lin`) were conflated: the first registered won, silently, for both values and types. The same file reached by two spellings was compiled twice.
+
+**Decision.** The import graph is keyed by the canonical file path (as before), and while it is built every `Stmt::Import::path` is rewritten to the module's canonical *key*: `std/...` unchanged, a user module as its path relative to the project root (the entry module's directory) with `.lin` removed and `./` prefixed (`./a/leaf`, `../shared/x`). The rewritten path is what the checker, `ModuleSignature`/`import_*` tables, the `cache`/`import_order`, `replace` bookkeeping and codegen mangling see, so they all key on identity with no further change, and each module is compiled exactly once however many spellings reach it. The key is deterministic across checkouts, like the module tag (ADR-107). The LSP does the same on a copy of the analysed AST (`module_key` in `lin-lsp`), keeping the user's spellings in the AST used for navigation and completion.
+
+**Consequence.** Diagnostics that print an import path print the canonical key (`./a/leaf`), not the spelling.

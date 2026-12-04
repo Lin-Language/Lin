@@ -38863,13 +38863,42 @@ print(evalB(cat(lit("x"), cat(lit("y"), lit("z")))))
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// #296: two modules reached by the SAME import spelling from different directories are different
+/// modules; values (and the cache and symbol names) must not be conflated.
+#[test]
+fn test_same_spelled_imports_from_different_directories_keep_distinct_values() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_leaf_vals_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::create_dir_all(dir.join("b")).unwrap();
+    fs::write(dir.join("a/leaf.lin"), "export val v = (): Int32 => 1\n").unwrap();
+    fs::write(dir.join("b/leaf.lin"), "export val v = (): Int32 => 2\n").unwrap();
+    let mid = "import { v } from \"./leaf\"\nexport val get = (): Int32 => v()\n";
+    fs::write(dir.join("a/mid.lin"), mid).unwrap();
+    fs::write(dir.join("b/mid.lin"), mid).unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, "import { print } from \"std/io\"\nimport { get as ga } from \"./a/mid\"\nimport { get as gb } from \"./b/mid\"\nprint(ga())\nprint(gb())\n").unwrap();
+    let bin = dir.join("main_bin");
+    for pass in ["cold", "warm"] {
+        let out = lin_cmd()
+            .args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pass}: {}", String::from_utf8_lossy(&out.stderr));
+        let run_out = Command::new(&bin).output().unwrap();
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["1", "2"], "{pass}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// #295 review (1): two modules with IDENTICAL source but different resolved imports must not share
-/// declaration ids. (Ignored until #296 is fixed: the identical `./leaf` spelling makes both resolve to
-/// the same module regardless of declaration ids; the id half is covered by the
-/// `module_tag_*` unit tests in lin-check.) `a/types.lin` and `b/types.lin` are byte-identical; each `./leaf` differs. The
+/// declaration ids. `a/types.lin` and `b/types.lin` are byte-identical; each `./leaf` differs. The
 /// recursive `Wrap` of one must never be resolved through the other (cold and warm build).
 #[test]
-#[ignore = "blocked by #296: same-spelled relative imports from different directories resolve to ONE module"]
 fn test_identical_source_modules_with_different_imports_keep_distinct_declarations() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();

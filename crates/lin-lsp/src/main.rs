@@ -1450,7 +1450,10 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
         .unwrap_or_else(|| PathBuf::from("."));
 
     let mut visiting: HashSet<String> = HashSet::new();
-    pre_resolve_imports(&module, &effective_base, &mut imported, &mut visiting);
+    // Check a copy whose import paths are rewritten to canonical module keys (#296); `module`
+    // keeps the user's spellings for navigation/completion.
+    let mut keyed_module = module.clone();
+    pre_resolve_imports(&mut keyed_module, &effective_base, &mut imported, &mut visiting);
 
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
@@ -1494,7 +1497,7 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     // Record every expression's type so dot completion can type any receiver (`f(x).▮`).
     checker.record_expr_types = true;
 
-    let typed = match checker.check_module(&module) {
+    let typed = match checker.check_module(&keyed_module) {
         Ok(typed) => Some(typed),
         Err(check_diags) => {
             diags.extend(check_diags.iter().map(|d| lsp_diagnostic(source, d)));
@@ -1511,10 +1514,11 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     // surface as the completion label.
     let imported_names: Vec<ImportedName> = collect_import_names(&module)
         .into_iter()
-        .map(|(local, export, module)| {
+        .zip(collect_import_names(&keyed_module))
+        .map(|((local, export, module), (_, _, key))| {
             let ty = checker
                 .import_types
-                .get(&(module.clone(), export))
+                .get(&(key, export))
                 .map(|t| t.to_string());
             ImportedName { name: local, module, ty }
         })
@@ -1786,8 +1790,21 @@ fn analyse_cached(source: &str, base_dir: Option<&Path>) -> Arc<Analysis> {
     analysis
 }
 
+/// The canonical, importer-independent key of a module, mirroring `lin_compile::module_key`:
+/// `std/...` as is; a user module as its path relative to the project root, `.lin` stripped and
+/// `./`-prefixed. `pre_resolve_imports` rewrites every import path in the AST it resolves to this
+/// key, so same-spelled imports from different directories (#296) never share a cache slot.
+fn module_key(spelling: &str, identity: &str, root: &Path) -> String {
+    if stdlib_source(spelling).is_some() {
+        return spelling.to_string();
+    }
+    let rel = Type::rel_module_path(identity, root);
+    let rel = rel.strip_suffix(".lin").unwrap_or(&rel);
+    if rel.starts_with("..") { rel.to_string() } else { format!("./{}", rel) }
+}
+
 fn pre_resolve_imports(
-    ast_module: &lin_parse::ast::Module,
+    ast_module: &mut lin_parse::ast::Module,
     base_dir: &Path,
     cache: &mut HashMap<String, Arc<TypedModule>>,
     visiting: &mut HashSet<String>,
@@ -1798,7 +1815,7 @@ fn pre_resolve_imports(
 }
 
 fn pre_resolve_imports_in(
-    ast_module: &lin_parse::ast::Module,
+    ast_module: &mut lin_parse::ast::Module,
     base_dir: &Path,
     root: &Path,
     cache: &mut HashMap<String, Arc<TypedModule>>,
@@ -1809,20 +1826,24 @@ fn pre_resolve_imports_in(
     // seed-and-recheck for accurate cross-cycle types.
     visiting: &mut HashSet<String>,
 ) {
-    for stmt in &ast_module.statements {
+    for stmt in &mut ast_module.statements {
         if let Stmt::Import { path, .. } = stmt {
+            let identity = module_identity(path.as_str(), base_dir);
+            // Rewrite the spelling to the canonical module key (see `module_key`); `spelling` is
+            // what to resolve on disk, `path` (now the key) is what every table is keyed by.
+            let key_path = module_key(path, &identity, root);
+            let spelling = std::mem::replace(path, key_path);
             if cache.contains_key(path.as_str()) {
                 continue;
             }
-            let identity = module_identity(path.as_str(), base_dir);
             // Already resolved or currently on the resolution stack: skip to break cycles.
             if !visiting.insert(identity.clone()) {
                 continue;
             }
-            let (src, child_base) = if let Some(src) = stdlib_source(path.as_str()) {
+            let (src, child_base) = if let Some(src) = stdlib_source(spelling.as_str()) {
                 (src.to_string(), base_dir.to_path_buf())
             } else {
-                let file_path = base_dir.join(format!("{}.lin", path));
+                let file_path = base_dir.join(format!("{}.lin", spelling));
                 match std::fs::read_to_string(&file_path) {
                     Ok(src) => {
                         let child = file_path.parent().unwrap_or(base_dir).to_path_buf();
@@ -1850,14 +1871,14 @@ fn pre_resolve_imports_in(
                 continue;
             }
 
-            let ast_mod = {
+            let mut ast_mod = {
                 let mut lexer = lin_lex::Lexer::new(&src, 0);
                 let tokens = lexer.tokenize();
                 let mut parser = lin_parse::Parser::new(tokens).with_source(&src);
                 parser.parse_module()
             };
 
-            pre_resolve_imports_in(&ast_mod, &child_base, root, cache, visiting);
+            pre_resolve_imports_in(&mut ast_mod, &child_base, root, cache, visiting);
 
             let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
             let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> =
@@ -1881,7 +1902,7 @@ fn pre_resolve_imports_in(
             checker.import_type_decls = import_type_decls;
             // Trusted stdlib modules legitimately reference `lin_*` intrinsics (ADR-060); allow
             // them here so resolving an imported `std/...` dependency doesn't spuriously error.
-            let is_stdlib = stdlib_source(path.as_str()).is_some();
+            let is_stdlib = stdlib_source(spelling.as_str()).is_some();
             checker.lenient_json = is_stdlib;
             checker.allow_intrinsics = is_stdlib;
             if let Ok(typed) = checker.check_module(&ast_mod) {
@@ -3768,14 +3789,14 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     let mut lexer = lin_lex::Lexer::new(src, 0);
     let tokens = lexer.tokenize();
     let mut parser = lin_parse::Parser::new(tokens).with_source(src);
-    let ast = parser.parse_module();
+    let mut ast = parser.parse_module();
 
     // Resolve the module's own imports (e.g. std/iter -> intrinsics) so it type-checks. stdlib ids
     // are absolute, so the base dir is unused for resolution.
     let base = PathBuf::from(".");
     let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
     let mut visiting: HashSet<String> = HashSet::new();
-    pre_resolve_imports(&ast, &base, &mut cache, &mut visiting);
+    pre_resolve_imports(&mut ast, &base, &mut cache, &mut visiting);
 
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     for (dep_path, dep_module) in cache.iter() {
@@ -9206,11 +9227,11 @@ export val thingCount = 7
         std::fs::write(dir.join("a.lin"), "import { fromB } from \"b\"\nval fromA = 1\n").unwrap();
         std::fs::write(dir.join("b.lin"), "import { fromA } from \"a\"\nval fromB = 2\n").unwrap();
 
-        let entry = parse("import { fromA } from \"a\"\n");
+        let mut entry = parse("import { fromA } from \"a\"\n");
         let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
         let mut visiting: HashSet<String> = HashSet::new();
         // The assertion is simply that this call returns (does not overflow the stack).
-        pre_resolve_imports(&entry, &dir, &mut cache, &mut visiting);
+        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9222,12 +9243,39 @@ export val thingCount = 7
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("leaf.lin"), "val leafVal = 42\n").unwrap();
 
-        let entry = parse("import { leafVal } from \"leaf\"\n");
+        let mut entry = parse("import { leafVal } from \"leaf\"\n");
         let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
         let mut visiting: HashSet<String> = HashSet::new();
-        pre_resolve_imports(&entry, &dir, &mut cache, &mut visiting);
+        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
 
-        assert!(cache.contains_key("leaf"), "acyclic import should resolve: {:?}", cache.keys().collect::<Vec<_>>());
+        assert!(cache.contains_key("./leaf"), "acyclic import should resolve: {:?}", cache.keys().collect::<Vec<_>>());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #296: the same import spelling reached from two directories is two modules, not one.
+    #[test]
+    fn same_spelled_imports_from_different_directories_stay_distinct() {
+        let dir = std::env::temp_dir().join(format!("lin_lsp_same_spelling_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(dir.join("a/leaf.lin"), "export val v = (): Int32 => 1\n").unwrap();
+        std::fs::write(dir.join("b/leaf.lin"), "export val v = (): String => \"s\"\n").unwrap();
+        let mid = "import { v } from \"./leaf\"\nexport val get = () => v()\n";
+        std::fs::write(dir.join("a/mid.lin"), mid).unwrap();
+        std::fs::write(dir.join("b/mid.lin"), mid).unwrap();
+
+        let mut entry = parse("import { get as ga } from \"./a/mid\"\nimport { get as gb } from \"./b/mid\"\n");
+        let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
+        let mut visiting: HashSet<String> = HashSet::new();
+        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
+
+        for k in ["./a/leaf", "./b/leaf", "./a/mid", "./b/mid"] {
+            assert!(cache.contains_key(k), "{k} missing: {:?}", cache.keys().collect::<Vec<_>>());
+        }
+        let ret = |k: &str| extract_exports(cache[k].as_ref()).into_iter().find(|(n, _)| n == "get").unwrap().1.to_string();
+        assert_ne!(ret("./a/mid"), ret("./b/mid"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9277,15 +9325,15 @@ export val thingCount = 7
         )
         .unwrap();
 
-        let entry = parse("import { makeId } from \"b\"\n");
+        let mut entry = parse("import { makeId } from \"b\"\n");
         let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
         let mut visiting: HashSet<String> = HashSet::new();
-        pre_resolve_imports(&entry, &dir, &mut cache, &mut visiting);
+        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
 
         // `b` checked successfully only if its `Id` annotation resolved (otherwise the
         // checker errors and `b` is never inserted into the cache).
         assert!(
-            cache.contains_key("b"),
+            cache.contains_key("./b"),
             "module `b` using a transitively-imported type must check: {:?}",
             cache.keys().collect::<Vec<_>>()
         );
