@@ -18,6 +18,7 @@ pub mod getset_map_fuse;
 
 pub use ir::*;
 pub use lower::{
+    coerce_report as conv_coerce_report, plan as conv_plan, ConvKind,
     lower_import_module, lower_import_module_with_imports, lower_module, lower_module_with_imports,
     mangle_module_key,
 };

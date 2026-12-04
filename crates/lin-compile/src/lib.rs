@@ -381,6 +381,11 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // Stage-1 drift gate (docs/COMPILER.md): compare the frozen pre-classify predicates with the
         // live `classify`-based ones over every type in the lowered module. The type registries are
         // thread-local, so this has to run here, in-process, right after lowering.
+        if std::env::var_os("LIN_CONV_TRACE").is_some() {
+            for line in lin_ir::conv_coerce_report(&ir_module) {
+                eprintln!("{line}");
+            }
+        }
         if std::env::var_os("LIN_CLASSIFY_DRIFT").is_some() {
             let (drift, n) = lin_ir::classify_drift::check_module(&ir_module);
             if !drift.is_empty() {

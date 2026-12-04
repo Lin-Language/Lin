@@ -91,6 +91,7 @@ jobs:
         # `scripts/ir_snapshot.py --update` and explain it in the PR.
         env:
           LIN_CLASSIFY_DRIFT: "1"
+          LIN_CONV_DRIFT: "1"
         run: python3 scripts/ir_snapshot.py --check
 
       - name: Boundary fuzzer smoke run with the leak-count oracle
@@ -142,6 +143,7 @@ jobs:
           # Stage-1 drift gate: every compile also compares the frozen pre-`classify` predicates with
           # the live `classify`-based ones over all lowered types (lin-ir classify_drift).
           LIN_CLASSIFY_DRIFT: "1"
+          LIN_CONV_DRIFT: "1"
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
       - name: Type-check the RAPTOR port (every module and entry point)

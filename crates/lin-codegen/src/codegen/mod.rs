@@ -425,6 +425,11 @@ impl<'ctx> Codegen<'ctx> {
         // type-erased call that crashes a concrete use site.
         let mut ir_module =
             lin_ir::lower_import_module_with_imports(module, &module_key, imports, replaced_exports, all_replaced);
+        if std::env::var_os("LIN_CONV_TRACE").is_some() {
+            for line in lin_ir::conv_coerce_report(&ir_module) {
+                eprintln!("{line}");
+            }
+        }
         // Ownership conventions (Path-10/11 Leg 1) — SHADOW MODE for imported/stdlib modules too,
         // so the corpus run covers std/* and example imports. Inference is pure data; the verifier
         // (gated by LIN_OWNERSHIP_SHADOW) is report-only. Neither changes codegen output.
