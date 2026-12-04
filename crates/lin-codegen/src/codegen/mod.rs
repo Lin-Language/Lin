@@ -945,6 +945,43 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// The drop glue of a heap `var` cell holding a `ty`: an internal `void(ptr value)` function
+    /// that releases the cell's current value, stored in the cell header so whichever owner drops
+    /// the last reference (the creating function's `FreeCell` or a closure env) can release it.
+    /// `None` when the value needs no release (scalars).
+    fn cell_drop_fn(&mut self, ty: &Type) -> Option<inkwell::values::PointerValue<'ctx>> {
+        if !(Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
+            return None;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{ty:?}").hash(&mut h);
+        let name = format!("lin_celldrop_{:x}", h.finish());
+        let f = match self.module.get_function(&name) {
+            Some(f) => f,
+            None => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let ft = self.context.void_type().fn_type(&[ptr_ty.into()], false);
+                let f = self.module.add_function(&name, ft, Some(inkwell::module::Linkage::Internal));
+                // The glue has no subprogram of its own, so emit it with a FRESH builder that has
+                // no debug location: reusing `self.builder` would stamp the glue's calls with the
+                // current function's `DILocation` (a `!dbg` scoped to another subprogram fails
+                // verification under `--debug`), and save/restoring that location is unsound
+                // when the builder has none yet (it reads back as an empty node).
+                let glue_builder = self.context.create_builder();
+                let outer = std::mem::replace(&mut self.builder, glue_builder);
+                let bb = self.context.append_basic_block(f, "entry");
+                self.builder.position_at_end(bb);
+                let v = f.get_nth_param(0).unwrap();
+                self.emit_release(v, ty);
+                self.builder.r#return(None);
+                self.builder = outer;
+                f
+            }
+        };
+        Some(f.as_global_value().as_pointer_value())
+    }
+
     // -------------------------------------------------------------------------
     // If / else
     // -------------------------------------------------------------------------
@@ -1400,6 +1437,12 @@ impl<'ctx> Codegen<'ctx> {
             }
 
             // Compile each block
+            // A function's first instructions may carry no span; without this they inherit the
+            // previous function's `DILocation` (a `!dbg` scoped to another subprogram, which the
+            // verifier rejects under `--debug`: e.g. the `EnvCapture` GEPs of a closure body).
+            if self.debug_info.is_some() {
+                self.builder.unset_current_debug_location();
+            }
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -2817,10 +2860,16 @@ impl<'ctx> Codegen<'ctx> {
                                     let wrapper_fn = self.boxed_abi_wrapper_full(
                                         callee_fn, ret.as_ref(), arg_tys.as_deref(), true);
                                     let fn_ptr = wrapper_fn.as_global_value().as_pointer_value();
-                                    let capture_vals: Vec<BasicValueEnum> = captures
+                                    // Keep each capture paired with ITS release kind: a capture whose temp
+                                    // was never materialised is dropped together with its kind, so the
+                                    // env slots and the descriptor can never go out of step (a shifted
+                                    // kind would `lin_cell_retain` a non-cell).
+                                    debug_assert_eq!(captures.len(), capture_kinds.len());
+                                    let (capture_vals, kinds): (Vec<BasicValueEnum>, Vec<u8>) = captures
                                         .iter()
-                                        .filter_map(|c| temp_map.get(c).copied())
-                                        .collect();
+                                        .zip(capture_kinds.iter())
+                                        .filter_map(|(c, k)| temp_map.get(c).copied().map(|v| (v, k.code())))
+                                        .unzip();
                                     // Per-capture release kinds (ADR-041 owning captures). The env
                                     // OWNS one reference per owning capture, so the capture
                                     // descriptor is ALWAYS emitted: `lin_closure_release` walks it
@@ -2828,7 +2877,6 @@ impl<'ctx> Codegen<'ctx> {
                                     // reuses the same encoding (CaptureRelease::code). The lowerer
                                     // already computed these in lockstep with the retain/CloneBox it
                                     // emitted, so codegen does not re-derive from temp types.
-                                    let kinds: Vec<u8> = capture_kinds.iter().map(|k| k.code()).collect();
                                     self.make_closure_struct_desc_caps(
                                         fn_ptr.into(), &capture_vals, descriptor,
                                         Some(&kinds),
@@ -3069,9 +3117,16 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                     slot
                                 } else {
+                                    // Refcounted heap cell (`lin_cell_alloc`): rc 1 for the
+                                    // creator, drop glue in the header for the last owner.
                                     let size = llvm_ty.size_of().unwrap();
                                     let size_i64 = self.builder.int_z_extend_or_bit_cast(size, i64_ty, "cell_sz");
-                                    self.builder.call(self.rt.alloc, &[size_i64.into()], "ir_cell").try_as_basic_value().unwrap_basic().into_pointer_value()
+                                    let drop_ptr = self.cell_drop_fn(ty).unwrap_or_else(|| ptr_ty.const_null());
+                                    let alloc_fn = self.get_or_declare_fn(
+                                        "lin_cell_alloc",
+                                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false),
+                                    );
+                                    self.builder.call(alloc_fn, &[size_i64.into(), drop_ptr.into()], "ir_cell").try_as_basic_value().unwrap_basic().into_pointer_value()
                                 };
                                 self.builder.store(cell, v);
                                 temp_map.insert(*dst, cell.into());
@@ -3115,33 +3170,26 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::FreeCell { cell, ty, stack } => {
                             if let Some(&c) = temp_map.get(cell) {
                                 if c.is_pointer_value() {
-                                    // Release the cell's CURRENT owned value, then free the cell
-                                    // allocation. Mirrors CellSet's release-old (the cell holds
-                                    // exactly one independent reference to its current value), but
-                                    // there is no new value to store — this is the cell's final
-                                    // teardown at the creating function's scope exit. Only emitted
-                                    // for provably-non-escaping cells (lowerer escape analysis), so
-                                    // no surviving closure can read the cell after this.
-                                    let llvm_ty = self.llvm_type(ty);
-                                    if Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty) {
-                                        let old = self.builder
-                                            .load(llvm_ty, c.into_pointer_value(), "ir_cell_final");
-                                        self.emit_release(old, ty);
-                                    }
-                                    // A stack (alloca) cell has no heap allocation — the
-                                    // contents-release above is still required (the cell owned one
-                                    // reference to its value), but there is nothing to `lin_cell_free`.
-                                    // The alloca is reclaimed automatically when the frame returns.
-                                    if !*stack {
-                                        // Free the raw cell allocation (no refcount header). Size
-                                        // matches MakeCell's `lin_alloc(size_of ty)`.
-                                        let size = llvm_ty.size_of().unwrap();
-                                        let size_i64 = self.builder.int_z_extend_or_bit_cast(size, i64_ty, "cell_free_sz");
-                                        let free_fn = self.get_or_declare_fn(
-                                            "lin_cell_free",
-                                            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into()], false),
+                                    if *stack {
+                                        // A stack (alloca) cell is unshared: release its current
+                                        // value (the cell owned one reference to it); the alloca
+                                        // itself is reclaimed with the frame.
+                                        let llvm_ty = self.llvm_type(ty);
+                                        if Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty) {
+                                            let old = self.builder
+                                                .load(llvm_ty, c.into_pointer_value(), "ir_cell_final");
+                                            self.emit_release(old, ty);
+                                        }
+                                    } else {
+                                        // Heap cells are refcounted: drop the creating function's
+                                        // reference. The last owner (this function, or a closure
+                                        // env that captured the cell) runs the value's drop glue
+                                        // and frees the allocation.
+                                        let rel_fn = self.get_or_declare_fn(
+                                            "lin_cell_release",
+                                            self.context.void_type().fn_type(&[ptr_ty.into()], false),
                                         );
-                                        self.builder.call(free_fn, &[c.into_pointer_value().into(), size_i64.into()], "");
+                                        self.builder.call(rel_fn, &[c.into_pointer_value().into()], "");
                                     }
                                 }
                             }

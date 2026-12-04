@@ -309,6 +309,11 @@ pub(crate) fn lower_function_expr_with_id(
     ctx: &mut LowerCtx,
 ) -> Temp {
     let forced_ret = forced_ret.as_ref();
+    // The safe-callback context describes how THIS closure value is consumed (a synchronous
+    // combinator argument), not how closures nested in its body are: a closure created inside the
+    // body may be returned or stored. Lower the body with the context cleared and restore it for
+    // this closure's own capture decisions below.
+    let saved_safe_depth = std::mem::replace(&mut ctx.safe_callback_depth, 0);
     // #154: a fresh scalar array literal returned from an `AnyVal`-returning function is built tagged.
     let retagged_body = if ret_type.is_any_val() || matches!(ret_type, Type::Array(i) if i.is_any_val()) { super::coerce::retag_fresh_literal_for_anyval(body) } else { None };
     let body = retagged_body.as_ref().unwrap_or(body);
@@ -366,7 +371,6 @@ pub(crate) fn lower_function_expr_with_id(
         null_consts: std::collections::HashSet::new(),
         cell_slots: HashMap::new(),
         created_cells: Vec::new(),
-        escaping_cells: std::collections::HashSet::new(),
         escape_alias: HashMap::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
         local_fn_exprs: HashMap::new(),
@@ -785,8 +789,8 @@ pub(crate) fn lower_function_expr_with_id(
     // scope-release Releases and the Return) — never inside the loop that uses it. Skipped when
     // the block already diverged (dead code). A cell pointer is never the return value (returns
     // come from CellGet copies, which `own_for_read` clones/retains independently), but we still
-    // exclude ret_temp/raw_ret defensively. Escaping cells (in `escaping_cells`) are left
-    // leaking — sound: freeing one would be a use-after-free when a surviving closure reads it.
+    // exclude ret_temp/raw_ret defensively. A cell a surviving closure captured is refcounted
+    // (`CaptureRelease::Cell`), so this only drops the creator's reference.
     if !inner_builder.is_current_block_terminated() {
         let to_free: Vec<(Temp, Type)> = inner_builder
             .created_cells
@@ -797,7 +801,6 @@ pub(crate) fn lower_function_expr_with_id(
             .filter(|(c, _, blk)| {
                 (*blk == BlockId(0)
                     || block_dominates_exit_acyclic(&inner_builder.blocks, *blk, inner_builder.current_block))
-                    && !inner_builder.escaping_cells.contains(c)
                     && !return_keep.contains(c)
             })
             .map(|(c, ty, _)| (*c, ty.clone()))
@@ -834,6 +837,7 @@ pub(crate) fn lower_function_expr_with_id(
     inner_builder.ret_ty = effective_ret;
     let inner_fn = inner_builder.finish();
     ctx.pending_functions.push(inner_fn);
+    ctx.safe_callback_depth = saved_safe_depth;
     // Restore the outer function's packed-elem views before the capture-reads below — they run in
     // the outer builder and consult `packed_elem_slots` to materialize a captured element view.
     ctx.packed_elem_slots = saved_packed_elem_slots;
@@ -893,7 +897,18 @@ pub(crate) fn lower_function_expr_with_id(
         });
         // Mutable-cell captures (the var-by-reference cell pointer) stay borrow-only — the cell
         // has its own MakeCell/FreeCell/escaping-cell lifecycle, so the env must NOT own it.
-        if cap.is_mutable || !needs_owning(&cap.ty) {
+        if cap.is_mutable {
+            // The cell is refcounted: a closure that may outlive the creating function (anything
+            // but a synchronous combinator callback argument) owns a reference on it, taken by
+            // codegen when the closure is built and dropped when the closure is freed. The
+            // creator's own reference is released by `FreeCell` at its scope exit, so the cell
+            // lives exactly as long as its last user (#290: it used to be leaked outright
+            // whenever a closure escaped).
+            capture_temps.push(base);
+            capture_kinds.push(if ctx.safe_callback_depth == 0 { CaptureRelease::Cell } else { CaptureRelease::None });
+            continue;
+        }
+        if !needs_owning(&cap.ty) {
             capture_temps.push(base);
             capture_kinds.push(CaptureRelease::None);
             continue;
@@ -940,7 +955,11 @@ pub(crate) fn lower_function_expr_with_id(
             capture_temps.push(base);
             capture_kinds.push(match &cap.ty {
                 Type::Str | Type::StrLit(_) => CaptureRelease::Str,
-                Type::Array(_) | Type::FixedArray(_) => CaptureRelease::Array,
+                // An `Iterator` is a `LinArray`-backed handle released by `lin_array_release`
+                // (codegen `emit_release`); a `Map` is a `LinMap`, the same word `Object` releases.
+                // Both were retained above but fell through to `None` (never released: #290).
+                Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) => CaptureRelease::Array,
+                Type::Map { .. } => CaptureRelease::Object,
                 // A SEALED scalar record is a packed struct, not a LinObject — its capture must be
                 // released via lin_sealed_release_self (CaptureRelease::Sealed), NOT lin_object_release.
                 Type::Object { .. } if is_sealed_scalar_repr(&cap.ty) => CaptureRelease::Sealed,
@@ -948,26 +967,12 @@ pub(crate) fn lower_function_expr_with_id(
                 Type::Function { .. } => CaptureRelease::Closure,
                 // ADR-099: a raw nullable `*SumNode`.
                 _ if is_nullable_sum(&cap.ty) => CaptureRelease::SumNode,
+                // A raw nullable sealed-record pointer (`R | Null`): retained above, released by the
+                // null-safe self-sized sealed release (it fell through to `None` and leaked).
+                _ if is_nullable_sealed_record(&cap.ty) => CaptureRelease::Sealed,
                 // is_rc_type covers exactly the above; any other owning type is union (handled).
                 _ => CaptureRelease::None,
             });
-        }
-    }
-
-    // Captured-cell escape analysis. A mutably-captured `var` is a heap cell whose pointer is
-    // shared into THIS closure's env. The cell is SAFE to free at the creating function's scope
-    // exit only if EVERY closure that captures it is consumed synchronously and non-retained
-    // (i.e. lowered as a direct callback argument to a known consuming combinator). When this
-    // closure is lowered OUTSIDE that context (`safe_callback_depth == 0`) — it is bound,
-    // returned, stored, passed to async/worker, or passed to an unknown callee — any cell it
-    // captures may outlive the creating function, so we mark it escaping and never free it.
-    // Conservative by construction: anything not provably a synchronous combinator callback
-    // escapes. (A capture temp that is one of THIS function's created cells is the cell pointer.)
-    if ctx.safe_callback_depth == 0 {
-        for &cap_t in &capture_temps {
-            if builder.created_cells.iter().any(|(c, _, _)| *c == cap_t) {
-                builder.escaping_cells.insert(cap_t);
-            }
         }
     }
 

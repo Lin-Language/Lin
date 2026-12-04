@@ -256,6 +256,11 @@ pub enum CaptureRelease {
     /// sound. The release action is the SAME as `Tagged` (`lin_tagged_release`); `Move` differs
     /// only in the CAPTURE side (no clone/retain) and in suppressing the source's scope release.
     Move,
+    /// A mutably-captured `var`'s shared heap cell. The env owns one reference (taken by codegen
+    /// at closure construction via `lin_cell_retain`, dropped by `lin_closure_release`), so the
+    /// cell outlives its creating function when a closure escapes (#290). Mirrors
+    /// `transfer::CAP_CELL`; not transferable across threads.
+    Cell,
 }
 
 impl CaptureRelease {
@@ -270,6 +275,7 @@ impl CaptureRelease {
             CaptureRelease::Tagged => 5,
             CaptureRelease::Sealed => 7,
             CaptureRelease::SumNode => 8,
+            CaptureRelease::Cell => 9,
             // CAP_MOVE: the worker releases a moved resource the same way it releases a Tagged
             // capture (`lin_tagged_release` → TAG_STREAM finalizer). The distinction is on the
             // capture/source side, not the release side. Mirrors `transfer::CAP_MOVE`.

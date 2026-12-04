@@ -459,6 +459,9 @@ pub const CAP_SEALED: u8 = 7;
 /// thread boundary by `clone_sumnode` (null-safe) and released via `lin_sumnode_release_self`.
 /// Mirrors `ir::CaptureRelease::SumNode`.
 pub const CAP_SUMNODE: u8 = 8;
+/// A shared captured-`var` cell (refcounted, `memory::lin_cell_alloc`). Not deep-copyable: a
+/// closure capturing one is not transferable (the spawn path runs it inline).
+pub const CAP_CELL: u8 = 9;
 
 /// Deep-copy a captured closure value (`CAP_CLOSURE`) for cross-thread transfer. A closure is a
 /// 48-byte struct (`lin_closure_release` documents the layout): rc @0, fn_ptr @8, env_ptr @16,
@@ -602,6 +605,9 @@ pub unsafe fn env_is_transferable(env_ptr: *const u8, desc: *const u8) -> bool {
     let count = *(desc as *const u32) as usize;
     let kinds = desc.add(std::mem::size_of::<u32>());
     for i in 0..count {
+        if *kinds.add(i) == CAP_CELL {
+            return false;
+        }
         if *kinds.add(i) == CAP_CLOSURE {
             // Recurse into the captured closure: transferable iff its own env is.
             let inner = *(env_ptr.add(8 + i * 8) as *const *const u8);

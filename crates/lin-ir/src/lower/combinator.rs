@@ -456,7 +456,6 @@ pub(crate) fn inline_lambda_body_tracking_elem_boxes(
             .filter(|(c, _, blk)| {
                 // Only free cells created in the block we started the inline in — dominance.
                 *blk == body_start_block
-                    && !builder.escaping_cells.contains(c)
                     && *c != raw
             })
             .map(|(c, ty, _)| (*c, ty.clone()))
@@ -4380,8 +4379,12 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // from the enclosing scope so the scope-exit Release does NOT double-free it. The phi
             // carries exactly one +1: either the final accumulator is released by the caller
             // (function scope exit), or by `ReleaseRawIfDistinct` each non-identity iteration.
-            builder.unregister_owned(init);
-            if init != init_raw { builder.unregister_owned(init_raw); }
+            // Only the MOST RECENT registration: a read of a `val` slot (`xs.reduce(v0, ..)`) retains
+            // and registers a second +1 on the same temp, and that one is what moves into the
+            // phi. Dropping every registration also dropped the binding's own, leaking the value
+            // once per call (#290, `reduce` over a record init).
+            builder.unregister_owned_once(init);
+            if init != init_raw { builder.unregister_owned_once(init_raw); }
 
             let len = emit_iterable_len(iterable, &iterable_ty, builder);
             let zero = builder.const_temp(Const::Int(0, Type::Int64));

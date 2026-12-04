@@ -642,9 +642,9 @@ pub(crate) fn lower_call(
         builder.register_owned(call_dst, json_ty.clone());
         // Coerce from boxed → SumNode; codegen compiles this to `sumnode_project_from_boxed`,
         // producing a fresh +1 *SumNode the caller uses. The intermediate box is owned (above)
-        // and released at scope-exit; the Coerce result is NOT registered (SumNode ownership is
-        // tracked per-construction, not via `needs_owning` — consistent with the construction
-        // site in `try_lower_sum_literal` and named call Coerce paths).
+        // and released at scope-exit. The Coerce result is a `Fresh` projection
+        // (`ConvKind::SumReproject`, ADR-111) the call site owns, like the nullable-record bridge
+        // below: left unregistered it leaked one node per evaluation (#290, `closure` x `E`).
         let coerce_dst = builder.alloc_temp(result_type.clone());
         builder.emit(Instruction::Coerce {
             dst: coerce_dst,
@@ -652,6 +652,7 @@ pub(crate) fn lower_call(
             from_ty: json_ty,
             to_ty: result_type.clone(),
         });
+        builder.register_owned(coerce_dst, result_type.clone());
         let _ = &escape_lits;
         return coerce_dst;
     }
