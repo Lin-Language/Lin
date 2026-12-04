@@ -30161,6 +30161,31 @@ fn run_with_vmem_cap_kb(source: &str, cap_kb: u64) -> Vec<String> {
         .collect()
 }
 
+/// Conversion-table ownership cross-check (stage 5): a generic `Result<Int32, ?E>` call result bound
+/// to a `Result<Int32, String>` slot is re-projected into a fresh `*SumNode` (`ConvKind::SumReproject`
+/// is `Fresh`); the bind used not to register it, leaking one node per evaluation.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_sum_reproject_bind_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+
+val ok = <T, E>(v: T): Result<T, E> =>
+  { "type": "success", "value": v }
+
+val once = (i: Int32): Int32 =>
+  val r: Result<Int32, String> = ok(i)
+  if r["type"] == "success" then 1 else 0
+
+var total = 0
+range(0, 3000000).for(i => total = total + once(i))
+print(total)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
 // Flat `Scalar | Null` temps (`{ i1, i64 }`) are proven by `repr::mark_flat_nullable`; every other
 // consumer of a `Scalar | Null` call result sees an owned boxed value. Each program below used to
 // miscompile, fail LLVM verification or crash when its consumer was not flat-aware.

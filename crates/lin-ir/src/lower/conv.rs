@@ -37,6 +37,11 @@ pub enum ConvKind {
     SealedRecordReproject,
     /// Sealed-record array <-> boxed-element array.
     SealedArrayBox,
+    /// `T[] -> U[]` where `U` contains a packed (sealed) structure and `T != U`: the outer array is
+    /// rebuilt element-wise, each element re-coerced from its boxed view into `U` (the type-erased
+    /// boxed-fallback results of `partition`/`groupBy`/`chunk`). Found by the codegen identity
+    /// checker: the lowerer's predicates never named it, codegen did it anyway.
+    NestedArrayReproject,
     // ---- nullable records (`T | Null` as a raw nullable pointer) ----
     /// Nullable record -> boxed union / Json (null-guarded box).
     NullableRecordBox,
@@ -52,10 +57,95 @@ pub enum ConvKind {
     /// `S | Null` (raw nullable `*SumNode`) <-> anything with different tags / a boxed form.
     NullableSumConv,
     // ---- boxed unions ----
-    /// A flat `Scalar | Null` ({ i1, i64 }) <-> a boxed union / Json.
+    /// A flat `Scalar | Null` ({ i1, i64 }) -> a boxed union / Json.
     FlatUnionBox,
-    /// The union/Json box boundary: concrete <-> `TaggedVal*`.
-    UnionBox,
+    /// A boxed union / Json -> a flat `Scalar | Null` ({ i1, i64 }).
+    FlatUnionUnbox,
+    /// Concrete -> `TaggedVal*` (union / Json / generic): O(1) for every kind. A fresh box.
+    Box,
+    /// `TaggedVal*` (union / Json / generic) -> concrete: checked unbox / projection. What the
+    /// result owns depends on the target (see [`Ownership`]).
+    Unbox,
+}
+
+/// What the RESULT of a conversion owns, in the lowerer's reference-counting terms. This is the
+/// fact the lowerer's per-site registrations (`coerce_to_slot_type_owning_bind`, `coerce_if_branch`,
+/// `register_nr_projection`, ...) each re-decide; here it is stated once per row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ownership {
+    /// An unboxed scalar / no reference involved.
+    Value,
+    /// A new independent +1 (a fresh box, projection, materialisation or restrided buffer). The
+    /// source keeps its own reference.
+    Fresh,
+    /// Aliases the source's payload with NO new reference (an unbox to a heap pointer inside the
+    /// source box): the source must outlive the result, or the caller takes its own reference.
+    Borrowed,
+}
+
+impl ConvKind {
+    /// The ownership of this conversion's result for the crossing `from -> to`. Depends on the target
+    /// only for [`ConvKind::Unbox`], which projects (fresh) into packed layouts but aliases (borrowed)
+    /// for a plain heap payload.
+    pub fn ownership(self, from: &Type, to: &Type) -> Ownership {
+        use ConvKind::*;
+        match self {
+            NumCast | IntResize => Ownership::Value,
+            // Boxing a non-refcounted payload (a scalar, `Null`, a literal) makes a cached/immortal
+            // box: nothing to release. Boxing a heap payload makes a fresh box.
+            Box => {
+                if is_rc_type(from) { Ownership::Fresh } else { Ownership::Value }
+            }
+            // A flat `Scalar | Null` unwrapped to its scalar is a value; into a boxed union it boxes.
+            FlatUnionBox => {
+                if is_union_ty(to) { Ownership::Fresh } else { Ownership::Value }
+            }
+            Unbox => {
+                if to.is_flat_scalar() || matches!(to, Type::Bool | Type::Null) {
+                    Ownership::Value
+                } else if is_nullable_narrowing(from, to) {
+                    // `X | Null -> X`: the box already holds an `X`; the result is that payload.
+                    Ownership::Borrowed
+                } else if matches!(to, Type::Array(e) if e.is_flat_scalar()) {
+                    // `lin_array_as_flat` returns a +1 array of the target kind (#154).
+                    Ownership::Fresh
+                } else if is_sealed_scalar_repr(to)
+                    || is_sealed_scalar_array(to)
+                    || crate::repr::sum_type_eligible(to)
+                    || matches!(to, Type::Map { .. })
+                    || is_nullable_sealed_record(to)
+                    || is_nullable_sum(to)
+                    || crate::repr::is_named_nullable_union(to)
+                {
+                    Ownership::Fresh
+                } else {
+                    Ownership::Borrowed
+                }
+            }
+            FlatUnionUnbox => Ownership::Value,
+            _ => Ownership::Fresh,
+        }
+    }
+}
+
+/// A resolved crossing: what it is and what its result owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvPlan {
+    pub kind: ConvKind,
+    pub result: Ownership,
+}
+
+/// [`plan`] with the result's ownership.
+pub fn convert(from: &Type, to: &Type) -> Option<ConvPlan> {
+    plan(from, to).map(|kind| ConvPlan { kind, result: kind.ownership(from, to) })
+}
+
+/// `from` is `X | Null` (or a wider union containing `to`) and `to` is one of its non-null members.
+fn is_nullable_narrowing(from: &Type, to: &Type) -> bool {
+    match from {
+        Type::Union(ms) => ms.iter().any(|m| !matches!(m, Type::Null) && m == to),
+        _ => false,
+    }
 }
 
 /// The `type_repr_differs` half: the box / project / re-layout boundary between pointer-ish
@@ -147,11 +237,11 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     // as a flat `{ i1, i64 }`, not a boxed `TaggedVal*`; the union arm below misses flat-vs-boxed
     // because both are `is_union_ty`.
     if is_flat_union_scalar_nullable(from) != is_flat_union_scalar_nullable(to) {
-        return Some(FlatUnionBox);
+        return Some(if is_flat_union_scalar_nullable(from) { FlatUnionBox } else { FlatUnionUnbox });
     }
-    // The union/Json box boundary.
+    // The union/Json box boundary: concrete -> boxed is a Box, boxed -> concrete an Unbox.
     if is_union_ty(from) != is_union_ty(to) {
-        return Some(UnionBox);
+        return Some(if is_union_ty(to) { Box } else { Unbox });
     }
     // The sealed scalar-record boundary: exactly one side sealed => materialise / project.
     if is_sealed_scalar_repr(from) != is_sealed_scalar_repr(to) {
@@ -227,11 +317,60 @@ pub fn plan(from: &Type, to: &Type) -> Option<ConvKind> {
         .or_else(|| int_width(from, to))
         .or_else(|| flat_array(from, to))
         .or_else(|| anon_object(from, to))
+        .or_else(|| nested_array(from, to))
+}
+
+/// Does `ty` contain a packed sealed structure anywhere a container would store it packed?
+/// (The one definition; codegen's `ty_contains_sealed` delegates here.)
+pub fn contains_sealed(ty: &Type) -> bool {
+    if Type::sealed_array_elem(ty).is_some() || Type::sealed_fields(ty).is_some() {
+        return true;
+    }
+    match ty {
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) => contains_sealed(t),
+        Type::Map { value: t, .. } => contains_sealed(t),
+        // ADR-099: a `S | Null` value is a raw `*SumNode` / null, stored BOXED in a container.
+        Type::Union(_) if Type::nullable_sum(ty).is_some() => false,
+        Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(contains_sealed),
+        _ => false,
+    }
+}
+
+/// See [`ConvKind::NestedArrayReproject`].
+pub(crate) fn nested_array(from: &Type, to: &Type) -> Option<ConvKind> {
+    if let (Type::Array(inner_to), Type::Array(inner_from)) = (to, from) {
+        if contains_sealed(inner_to)
+            && inner_from.as_ref() != inner_to.as_ref()
+            && !Type::nested_sum_array_passthrough(inner_from, inner_to)
+        {
+            return Some(ConvKind::NestedArrayReproject);
+        }
+    }
+    None
 }
 
 /// `Scalar | Null` held as the flat `{ i1, i64 }` aggregate.
 fn is_flat_union_scalar_nullable(ty: &Type) -> bool {
     crate::repr::flat_nullable_scalar(ty).is_some()
+}
+
+/// Cross-check of the table's ownership against what `coerce_to_slot_type_owning_bind` actually did.
+/// `converted` = a `Coerce` was emitted; `registered_fresh` = the site registered the result as an
+/// owned value / box shell. Prints `LIN_CONV_OWN <mismatch> <kind> <from> -> <to>` with
+/// `LIN_CONV_TRACE`; report only: the integration suite exercises record projections whose registration happens at the caller, so a mismatch here is a lead to check with the leak-count oracle, not yet an error.
+pub(crate) fn ownership_drift_check(from: &Type, to: &Type, converted: bool, registered_fresh: bool) {
+    if !converted || (!drift_enabled() && !trace_enabled()) {
+        return;
+    }
+    let Some(p) = convert(from, to) else { return };
+    let table_fresh = p.result == Ownership::Fresh;
+    if table_fresh == registered_fresh {
+        return;
+    }
+    let what = if registered_fresh { "site-owns-table-doesnt" } else { "table-owns-site-doesnt" };
+    if trace_enabled() {
+        eprintln!("LIN_CONV_OWN {what} {:?} {:?} -> {:?}", p.kind, from, to);
+    }
 }
 
 // ---- the drift gate -------------------------------------------------------------------------
@@ -301,8 +440,11 @@ mod tests {
     #[test]
     fn union_box_row() {
         let u = Type::Union(vec![Type::Str, Type::Bool]);
-        assert_eq!(plan(&Type::Str, &u), Some(ConvKind::UnionBox));
-        assert_eq!(plan(&u, &Type::Str), Some(ConvKind::UnionBox));
+        assert_eq!(plan(&Type::Str, &u), Some(ConvKind::Box));
+        assert_eq!(plan(&u, &Type::Str), Some(ConvKind::Unbox));
+        assert_eq!(convert(&Type::Str, &u).unwrap().result, Ownership::Fresh);
+        assert_eq!(convert(&u, &Type::Str).unwrap().result, Ownership::Borrowed);
+        assert_eq!(convert(&u, &Type::Int32).unwrap().result, Ownership::Value);
         assert_eq!(plan(&u, &u), None);
     }
 }

@@ -15,18 +15,7 @@ impl<'ctx> Codegen<'ctx> {
     /// a container/union holding one. Used to decide whether a NESTED-array Coerce must recurse
     /// element-wise (vs. the one-level sealed-array arms or a plain pointer pass-through).
     pub(crate) fn ty_contains_sealed(ty: &Type) -> bool {
-        if Self::sealed_array_elem(ty).is_some() || Self::sealed_scalar_fields(ty).is_some() {
-            return true;
-        }
-        match ty {
-            Type::Array(t) | Type::Iterator(t) | Type::Shared(t) => Self::ty_contains_sealed(t),
-            Type::Map { value: t, .. } => Self::ty_contains_sealed(t),
-            // ADR-099: a `S | Null` value is a raw `*SumNode` / null, stored BOXED in a container —
-            // no packed sealed layout (mirrors the lowerer's `to_contains_sealed_array`).
-            Type::Union(_) if Type::nullable_sum(ty).is_some() => false,
-            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(Self::ty_contains_sealed),
-            _ => false,
-        }
+        lin_ir::conv_contains_sealed(ty)
     }
 
     /// Coerce a boxed/Json source ARRAY into `Array(inner_to)` element-wise, where `inner_to` itself
