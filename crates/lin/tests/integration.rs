@@ -39700,3 +39700,29 @@ print(total)
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["1000000"]);
 }
+
+/// `M | Null -> M` narrowing must not treat a box holding a SEALED RECORD (`TAG_RECORD`, an `AnyVal`
+/// that was a packed struct) as a `LinMap`: only a `TAG_MAP` box is a bare unbox, anything else is
+/// materialised by `lin_to_map`. Runs under ASan in CI (a mis-read is a misaligned/garbage map).
+#[test]
+fn test_map_null_narrowing_of_boxed_record_materialises_a_map() {
+    let out = run(r##"import { print } from "std/io"
+import { keys } from "std/object"
+type Q = { "a": Int32, "b": Int32 }
+val q: Q = { "a": 1, "b": 2 }
+val j: AnyVal = q
+val f = (mm: { String: Int32 } | Null): Int32 =>
+  val m = mm ?? {}
+  print(keys(m))
+  m["a"] ?? 0
+print(f(j))
+val g = (o: { "x": { String: Int32 } | Null }): Int32 =>
+  val m = o["x"] ?? {}
+  m["b"] ?? 0
+val w: AnyVal = { "x": q }
+print(g(w))
+val real: { String: Int32 } = { "a": 7 }
+print(f(real))
+"##);
+    assert_eq!(out, vec![r#"["a", "b"]"#, "1", "2", r#"["a"]"#, "7"]);
+}

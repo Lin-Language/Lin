@@ -895,7 +895,35 @@ impl<'ctx> Codegen<'ctx> {
                 && members.iter().all(|m| matches!(m, Type::Null) || m == to_ty)
                 && members.iter().any(|m| m == to_ty)
             {
-                return self.builder.call(self.rt.unbox_ptr, &[val.into()], "map_narrow_unbox").try_as_basic_value().unwrap_basic();
+                // The box may hold a SEALED RECORD (`TAG_RECORD`: an `AnyVal` that was a packed
+                // struct reaching a `{ K: V } | Null` slot), which is not a `LinMap`: only a
+                // `TAG_MAP` box is a bare unbox; anything else is materialised by `lin_to_map` (a
+                // fresh map, as before; the narrowed read's retain then leaves that one map
+                // unreleased, the pre-existing behaviour for this rare shape).
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let i8_ty = self.context.i8_type();
+                let tag = self.builder.load(i8_ty, val.into_pointer_value(), "map_narrow_tag").into_int_value();
+                let is_map = self.builder.int_compare(
+                    IntPredicate::EQ, tag, i8_ty.const_int(TAG_MAP as u64, false), "map_narrow_is_map");
+                let map_bb = self.context.append_basic_block(llvm_fn, "map_narrow_map");
+                let other_bb = self.context.append_basic_block(llvm_fn, "map_narrow_other");
+                let merge_bb = self.context.append_basic_block(llvm_fn, "map_narrow_merge");
+                self.builder.conditional_branch(is_map, map_bb, other_bb);
+                self.builder.position_at_end(map_bb);
+                let unboxed = self.builder.call(self.rt.unbox_ptr, &[val.into()], "map_narrow_unbox")
+                    .try_as_basic_value().unwrap_basic();
+                self.builder.unconditional_branch(merge_bb);
+                let map_end = self.builder.get_insert_block().unwrap();
+                self.builder.position_at_end(other_bb);
+                let to_map = self.get_or_declare_fn("lin_to_map", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                let materialised = self.builder.call(to_map, &[val.into()], "map_narrow_to_map")
+                    .try_as_basic_value().unwrap_basic();
+                self.builder.unconditional_branch(merge_bb);
+                let other_end = self.builder.get_insert_block().unwrap();
+                self.builder.position_at_end(merge_bb);
+                let phi = self.builder.phi(ptr_ty, "map_narrow_phi");
+                phi.add_incoming(&[(&unboxed, map_end), (&materialised, other_end)]);
+                return phi.as_basic_value();
             }
         }
         if matches!(to_ty, Type::Map { .. }) && !matches!(from_ty, Type::Map { .. }) && val.is_pointer_value() {
