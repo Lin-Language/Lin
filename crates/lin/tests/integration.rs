@@ -40229,3 +40229,54 @@ print(go(mkAny(), 100000))
 "#);
     assert_eq!(output, vec!["0"]);
 }
+
+#[test]
+fn test_anyval_tagged_array_to_flat_param_is_a_converted_copy() {
+    // #313 (ADR-117): an `AnyVal` holding a TAGGED array (a parsed `[1, 2, 3]`) passed to a flat-array
+    // parameter is narrowed to a converted COPY, so the callee's `push` and element stores do NOT
+    // propagate to the caller. (Converting in place was rejected as unsound: statically `AnyVal[]` /
+    // tuple holders read the 16-byte tagged stride, and a read-only callee would permanently narrow the
+    // caller's values.) To mutate a shared array, type it at the source or use an `AnyVal[]`/generic
+    // parameter, which alias.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { parse } from "std/yaml"
+val add = (xs: Int32[]): Null => push(xs, 4)
+val fill = (buf: UInt8[]): Null =>
+  buf[0] = 9
+  buf[1] = 8
+val a: AnyVal = parse("[1, 2, 3]")
+add(a)
+print(length(a))
+print(a)
+val b: AnyVal = parse("[0, 0, 0]")
+fill(b)
+print(b)
+add(a)
+print(a)
+"#);
+    assert_eq!(output, vec!["3", "[1, 2, 3]", "[0, 0, 0]", "[1, 2, 3]"]);
+}
+
+#[test]
+fn test_anyval_tagged_array_to_flat_param_frozen_and_shared_copy() {
+    // #313 (ADR-117): the flat view of a frozen array reads correctly, and inside `withLock` a push
+    // through a flat-array parameter lands in the converted copy, not the shared box.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { parse } from "std/yaml"
+import { shared, get, withLock, frozen } from "std/async"
+val total = (xs: Int32[]): Int32 => xs[0] + xs[1] + xs[2]
+val add = (xs: Int32[]): Null => push(xs, 7)
+val f: AnyVal = frozen(parse("[1, 2, 3]"))
+print(total(f))
+print(total(f))
+val a: AnyVal = parse("[1, 2, 3]")
+val box = shared(a)
+withLock(box, x => add(x))
+withLock(box, x => add(x))
+print(length(get(box)))
+print(a)
+"#);
+    assert_eq!(output, vec!["6", "6", "3", "[1, 2, 3]"]);
+}

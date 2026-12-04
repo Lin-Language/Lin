@@ -3711,3 +3711,17 @@ the result is always a fresh +1 box; previously `match f() is Error` on a closur
 - RAPTOR (`LIN_VERIFY_RC=exact-report`, not gated in CI): 26 findings over the typed port, mostly packed-record maps and arrays (stores into a record map, `addStopTimes`, `searchDay`), not yet triaged.
 
 **Effects.** `stdlib/`, `examples/` and `crates/lin/tests/` are clean under `LIN_VERIFY_RC=exact` (CI runs it next to `strict`); the unit tests (`lin_ir::rc_exact::tests`) pin leak, over-release, borrowed return, use after release, a one-arm release, a phi move, the function-parameter rule and a stored element.
+
+
+## ADR-117: Narrowing an `AnyVal` to a flat-array parameter of a different element kind is a converted copy (#313)
+
+**Decision.** Passing an `AnyVal` to a parameter typed as a flat scalar array (`Int32[]`, `UInt8[]`, `Float64[]`, ...) goes through `lin_array_as_flat`. When the runtime array already has the target element kind it is the same array (an alias, +1 reference). When it does not (a tagged array such as a parsed `[1, 2, 3]`, or a flat array of another kind) the result is a converted COPY. Writes the callee makes through that parameter (`push`, element stores, a `lin_tcp_recv`-style buffer fill) land in the copy and do not reach the caller. To mutate a shared array, give it the element type at its source (`val buf: UInt8[] = ...`), or use an `AnyVal[]` / generic `<T>` parameter, which alias the original.
+
+**Rejected: convert the array in place.** Tried in #316 (swap the flat buffer into the source's header). It is unsound:
+- Other holders of the same header that are statically `AnyVal[]` or a fixed tuple read the 16-byte tagged stride with no `elem_tag` check, so after the retag their reads run past the end of the buffer.
+- It is lossy and permanent: a read-only callee changes the caller's values (`Float64[]` turns ints into floats, `UInt8[]` turns `[300]` into `[44]`), and later dynamic pushes of other types or a call through a different typed view then fault.
+- `fromJson<Float64[]>(j)` would alias and mutate its own input.
+
+**Also rejected.** Writing the converted array back into the box (it has the same stale-holder problem), and a checker error (too many legitimate read-only uses). A checker warning for an `AnyVal` argument flowing into a parameter the callee mutates was not added: it needs a callee mutation analysis that is not cheap or precise enough to avoid noise.
+
+**Spec.** Documented in the assignability rules (SPECIFICATION.md, next to the invariance rule for numeric element types). Pinned by `test_anyval_tagged_array_to_flat_param_is_a_converted_copy` and `..._frozen_and_shared_copy`.
