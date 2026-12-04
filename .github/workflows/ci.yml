@@ -290,7 +290,11 @@ jobs:
 
       - name: Build lin (compiler) and the ASan-instrumented, mimalloc-free runtime
         run: |
-          cargo build -p lin
+          # Build the regular lin-runtime staticlib too: `cargo build -p lin` alone does not
+          # rebuild it, and the cached target/debug/liblin_runtime.a goes stale (missing newer
+          # symbols such as lin_cell_alloc). Un-instrumented builds (e.g. the IR-shape tests,
+          # which drop LIN_SANITIZE) link against it.
+          cargo build -p lin -p lin-runtime
           # `scripts/build-asan-runtime.sh` builds lin-runtime with -Zsanitizer=address and
           # `--no-default-features` (no mimalloc, so heap ops go through ASan's allocator and a
           # use-after-free is reported instead of silently reusing mimalloc memory) into
