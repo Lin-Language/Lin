@@ -3706,14 +3706,27 @@ the result is always a fresh +1 box; previously `match f() is Error` on a closur
 **Findings left open (triaged in `rc_exact::KNOWN_FINDINGS`; the entries print as `known:` and do not fail the gate; remove an entry when its cause is fixed).**
 - *A generic `Result` combinator* (`mapOk`/`andThen` in `crates/lin/tests/mono_pattern_slots/outcome.lin`): the boxed generic call result re-projected into a `*SumNode` merge is never released, 5 allocations per evaluation on the leak-count runtime (this test program: 10 per `once()` with one success and one failure).
 - *`match parsed is Failure => parsed`* over a nested-union `Result` (`examples/calc` `evalAst`): the narrowed projection is not released, 3 allocations per call.
-- *An `AnyVal` argument converted to a flat-array parameter* (`UInt8[]`, `Int32[]`): `lin_array_as_flat` returns a retained alias or a fresh copy and nobody releases it, one array per call (`stdlib/encoding.test.lin` `bytesStr`, `examples/processes` `applyDefaults`/`validate`). Registering it for release, the obvious fix (tried, reverted), makes `withLock(box, a => push(a, 1))` lose updates ("shared withLock mutates in place" in `stdlib/async.test.lin` returns 1, not 3): some other path relies on the extra reference. This needs its own investigation and is the most important open item here.
+- *An `AnyVal` argument converted to a flat-array parameter* (`UInt8[]`, `Int32[]`): `lin_array_as_flat` returns a retained alias or a fresh copy and nobody releases it, one array per call (`stdlib/encoding.test.lin` `bytesStr`, `examples/processes` `applyDefaults`/`validate`). Registering it for release, the obvious fix (tried, reverted), makes `withLock(box, a => push(a, 1))` lose updates ("shared withLock mutates in place" in `stdlib/async.test.lin` returns 1, not 3): some other path relies on the extra reference. This needs its own investigation and is the most important open item here. **Fixed since by #312 and #315** (the argument is now released; see ADR-117 for the copy semantics of the conversion), so this entry no longer applies and its `KNOWN_FINDINGS` entries were removed.
 - Two shapes in `examples/web-server` routing (`solve`, `reconstructPath`: a loop-carried merge and a count that differs between paths) and one `null-test` closure that were not reduced to reproducers.
 - RAPTOR (`LIN_VERIFY_RC=exact-report`, not gated in CI): 26 findings over the typed port, mostly packed-record maps and arrays (stores into a record map, `addStopTimes`, `searchDay`), not yet triaged.
 
 **Effects.** `stdlib/`, `examples/` and `crates/lin/tests/` are clean under `LIN_VERIFY_RC=exact` (CI runs it next to `strict`); the unit tests (`lin_ir::rc_exact::tests`) pin leak, over-release, borrowed return, use after release, a one-arm release, a phi move, the function-parameter rule and a stored element.
 
 
-## ADR-117: Total sealing: every named record is a packed struct (tagged slots), records alias through dynamic slots, containers are invariant (simplification stage 7, step 1)
+## ADR-117: Narrowing an `AnyVal` to a flat-array parameter of a different element kind is a converted copy (#313)
+
+**Decision.** Passing an `AnyVal` to a parameter typed as a flat scalar array (`Int32[]`, `UInt8[]`, `Float64[]`, ...) goes through `lin_array_as_flat`. When the runtime array already has the target element kind it is the same array (an alias, +1 reference). When it does not (a tagged array such as a parsed `[1, 2, 3]`, or a flat array of another kind) the result is a converted COPY. Writes the callee makes through that parameter (`push`, element stores, a `lin_tcp_recv`-style buffer fill) land in the copy and do not reach the caller. To mutate a shared array, give it the element type at its source (`val buf: UInt8[] = ...`), or use an `AnyVal[]` / generic `<T>` parameter, which alias the original.
+
+**Rejected: convert the array in place.** Tried in #316 (swap the flat buffer into the source's header). It is unsound:
+- Other holders of the same header that are statically `AnyVal[]` or a fixed tuple read the 16-byte tagged stride with no `elem_tag` check, so after the retag their reads run past the end of the buffer.
+- It is lossy and permanent: a read-only callee changes the caller's values (`Float64[]` turns ints into floats, `UInt8[]` turns `[300]` into `[44]`), and later dynamic pushes of other types or a call through a different typed view then fault.
+- `fromJson<Float64[]>(j)` would alias and mutate its own input.
+
+**Also rejected.** Writing the converted array back into the box (it has the same stale-holder problem), and a checker error (too many legitimate read-only uses). A checker warning for an `AnyVal` argument flowing into a parameter the callee mutates was not added: it needs a callee mutation analysis that is not cheap or precise enough to avoid noise.
+
+**Spec.** Documented in the assignability rules (SPECIFICATION.md, next to the invariance rule for numeric element types). Pinned by `test_anyval_tagged_array_to_flat_param_is_a_converted_copy` and `..._frozen_and_shared_copy`.
+
+## ADR-118: Total sealing: every named record is a packed struct (tagged slots), records alias through dynamic slots, containers are invariant (simplification stage 7, step 1)
 
 **Context.** `Type::sealed_fields` admitted a field only if it was a scalar, a `String`, an array, a map, a nested sealed record or a sum pointer. A named record with any other field (`String | Null`, `Int32 | Null`, `T[] | Null`, a function type, `AnyVal`, a heterogeneous union, an opaque handle) failed the gate and silently fell back to a string-keyed `LinMap`: a hash lookup per field read, no constant-offset load, and a second set of representation rules (the unsealed paths, `BoxedArrayFieldGet`, `sealed_repr_differs`, the `Index` tag dispatch). The spec (section 5.9.1) already said a sealed record is always a flat packed struct; maintainer decision 1 (2026-12-03) called the fallback a gap.
 

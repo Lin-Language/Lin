@@ -1290,7 +1290,7 @@ Reproduce with `benchmarks/ab.sh <lin-binary> <out.tsv>` once per compiler (`SRC
 
 Two non-obvious details. (1) Fewer instructions was not faster: a first version with a depth-threaded `release_node` and a `DropStack` argument ran fewer instructions than master yet 10-20% slower on `binarytrees`/`sum_nullable_child`; recursive `drop_rec` must be `#[inline(never)]` (inlined, the recursive closure body bloated and `binarytrees` lost 8%). (2) Child free order matters on a balanced tree: the sum-node walk releases heap fields in reverse descriptor order (right child first), which matches the old stack's pop order and is what keeps `sum_nullable_child` fast; the sealed walk keeps forward order (`interp`).
 
-### 5.26 Total sealing: records with nullable, function and `AnyVal` fields are packed (simplification stage 7, ADR-117) — 2026-12-04
+### 5.26 Total sealing: records with nullable, function and `AnyVal` fields are packed (simplification stage 7, ADR-118) — 2026-12-04
 
 **Mechanism.** A named record with a `String | Null`, `Int32 | Null`, `T[] | Null`, function or `AnyVal` field used to fall back to a `LinMap` (a hash lookup per field read, `lin_map_get` + `lin_string_eq` + an unbox + a release). It is now a packed struct whose such fields are 16-byte inline tagged slots; reading one is `gep` + the owning read the type implies. The micro benchmark `benchmarks/record_nullable_fields.lin` (a `Row` with seven fields of those kinds, 1000 rows x 4000 passes, seven reads per row) went from `lin_map_get` x 7 per row to none in the emitted IR (`benchmarks/ir-snapshots/record_nullable_fields.txt`).
 

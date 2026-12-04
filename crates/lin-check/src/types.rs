@@ -1567,7 +1567,7 @@ mod layout_tests {
         assert!(!Type::same_layout(fields(&xy), fields(&yx)), "field order is part of the layout");
     }
 
-    /// ADR-117: an `Iterator` is a raw array pointer, not a boxed value, so it is not a tagged field.
+    /// ADR-118: an `Iterator` is a raw array pointer, not a boxed value, so it is not a tagged field.
     #[test]
     fn iterator_is_not_a_tagged_field() {
         assert!(!Type::Iterator(Box::new(Type::Int32)).is_sealed_tagged_field());

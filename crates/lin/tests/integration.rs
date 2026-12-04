@@ -40111,7 +40111,7 @@ print(total)
     assert_eq!(out, vec!["4000000"]);
 }
 
-// ── Simplification stage 7 (ADR-117): total sealing — every named record is a packed struct ─────
+// ── Simplification stage 7 (ADR-118): total sealing — every named record is a packed struct ─────
 
 #[test]
 fn test_s7_record_with_nullable_function_and_anyval_fields_is_packed_and_correct() {
@@ -40547,4 +40547,90 @@ withLock(box, a => push(a, 1))
 print(length(get(box)))
 "#);
     assert_eq!(output, vec!["1", "3"]);
+}
+
+#[test]
+fn test_anyval_to_map_param_does_not_leak() {
+    // #309 follow-up: an `AnyVal` argument unboxed to a `{ String: AnyVal }` map parameter goes
+    // through `lin_to_map`, which returns an independent +1 the callee only borrows. It was never
+    // released, leaking one map per call.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { keys } from "std/object"
+import { length } from "std/array"
+val mk = (): AnyVal => { "a": 1, "b": "some padding text to make the map non-trivial" }
+var acc = 0
+range(0, 300000).for(i =>
+  val v: AnyVal = mk()
+  acc = acc + v.keys().length()
+)
+print(acc)
+"#);
+    assert_eq!(output, vec!["600000"]);
+}
+
+#[test]
+fn test_self_tail_call_anyval_to_flat_array_does_not_leak() {
+    // #309 follow-up: a self-tail-call passing a fresh `AnyVal` to a flat-array parameter recorded
+    // an escape alias between the converted array and the source box, so the box was kept across the
+    // back-edge and leaked every iteration.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { map, range } from "std/iter"
+val mkAny = (): AnyVal => range(0, 2000).map(i => i % 200)
+val go = (b: UInt8[], n: Int32): Int32 =>
+  if n == 0 then b[0] else go(mkAny(), n - 1)
+print(go(mkAny(), 100000))
+"#);
+    assert_eq!(output, vec!["0"]);
+}
+
+#[test]
+fn test_anyval_tagged_array_to_flat_param_is_a_converted_copy() {
+    // #313 (ADR-117): an `AnyVal` holding a TAGGED array (a parsed `[1, 2, 3]`) passed to a flat-array
+    // parameter is narrowed to a converted COPY, so the callee's `push` and element stores do NOT
+    // propagate to the caller. (Converting in place was rejected as unsound: statically `AnyVal[]` /
+    // tuple holders read the 16-byte tagged stride, and a read-only callee would permanently narrow the
+    // caller's values.) To mutate a shared array, type it at the source or use an `AnyVal[]`/generic
+    // parameter, which alias.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { parse } from "std/yaml"
+val add = (xs: Int32[]): Null => push(xs, 4)
+val fill = (buf: UInt8[]): Null =>
+  buf[0] = 9
+  buf[1] = 8
+val a: AnyVal = parse("[1, 2, 3]")
+add(a)
+print(length(a))
+print(a)
+val b: AnyVal = parse("[0, 0, 0]")
+fill(b)
+print(b)
+add(a)
+print(a)
+"#);
+    assert_eq!(output, vec!["3", "[1, 2, 3]", "[0, 0, 0]", "[1, 2, 3]"]);
+}
+
+#[test]
+fn test_anyval_tagged_array_to_flat_param_frozen_and_shared_copy() {
+    // #313 (ADR-117): the flat view of a frozen array reads correctly, and inside `withLock` a push
+    // through a flat-array parameter lands in the converted copy, not the shared box.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { parse } from "std/yaml"
+import { shared, get, withLock, frozen } from "std/async"
+val total = (xs: Int32[]): Int32 => xs[0] + xs[1] + xs[2]
+val add = (xs: Int32[]): Null => push(xs, 7)
+val f: AnyVal = frozen(parse("[1, 2, 3]"))
+print(total(f))
+print(total(f))
+val a: AnyVal = parse("[1, 2, 3]")
+val box = shared(a)
+withLock(box, x => add(x))
+withLock(box, x => add(x))
+print(length(get(box)))
+print(a)
+"#);
+    assert_eq!(output, vec!["6", "6", "3", "[1, 2, 3]"]);
 }
