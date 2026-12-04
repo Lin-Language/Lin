@@ -1312,6 +1312,10 @@ impl FuncBuilder {
                     Instruction::Index { dst, obj_ty, key_ty, .. } if *dst == t => {
                         return crate::ownership_verify::index_result_convention(obj_ty, key_ty) == Convention::Own;
                     }
+                    // A box built by coercing a record or `Null` into a union (`R` / `Null` -> `R | Null`; a String may alias, so is excluded) is
+                    // a fresh +1 box (the cached Null box is immortal, so releasing it is a no-op).
+                    Instruction::Coerce { dst, from_ty, to_ty, .. }
+                        if *dst == t && is_union_ty(to_ty) && matches!(from_ty, Type::Object { .. } | Type::Null) => return true,
                     // A merge of boxes is a fresh +1 when every incoming one is.
                     Instruction::Phi { dst, incomings, .. } if *dst == t => {
                         return !incomings.is_empty() && incomings.iter().all(|(x, _)| self.owned_union_box_def(*x, depth + 1));

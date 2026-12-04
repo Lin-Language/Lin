@@ -686,8 +686,13 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
                     v
                 } else if Self::is_union_type(&v_ty) {
-                    // Already a boxed TaggedVal* — freeze it and return the same box.
-                    self.builder.call(freeze_fn, &[v.into()], "ir_freeze").try_as_basic_value().unwrap_basic()
+                    // Already a boxed TaggedVal* — freeze it in place, then return an INDEPENDENT box over
+                    // the (now immortal) payload. A box is not refcounted (`lin_tagged_release` frees the
+                    // shell), so handing back the SAME box made the caller's binding and the result
+                    // two owners of one shell: both were released at exit — a use-after-free / hang (#281).
+                    self.builder.call(freeze_fn, &[v.into()], "ir_freeze");
+                    let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                    self.builder.call(clone_fn, &[v.into()], "ir_freeze_box").try_as_basic_value().unwrap_basic()
                 } else if v.is_pointer_value()
                     && matches!(v_ty, Type::Object { .. })
                     && Self::sealed_scalar_fields(&v_ty).is_some()
