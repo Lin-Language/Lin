@@ -925,6 +925,16 @@ pub fn monomorphize_with_imports(
     monomorphize_inner(module, imports, false, replaced, &HashSet::new())
 }
 
+/// Like `monomorphize_with_imports` for an ENTRY module that a dependency imports back (#298):
+/// every local generic original is kept so an importer's boxed `Named` call resolves.
+pub fn monomorphize_entry_with_imports(
+    module: &mut TypedModule,
+    imports: &HashMap<String, TypedModule>,
+    replaced: &ReplacedExports,
+) -> Vec<Diagnostic> {
+    monomorphize_inner(module, imports, true, replaced, &HashSet::new())
+}
+
 /// Like `monomorphize_with_imports`, but compiling a module that is itself being lowered as an
 /// IMPORT (`lower_import_module`). Cross-module generic calls it makes (e.g. `examples/report`'s
 /// `records.reduce(0, …)` calling the generic `std/array.reduce`) are specialized HERE using the

@@ -1004,6 +1004,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // top-level immutable `val` can use the local-temp fast path below.)
             if ctx.global_var_slots.contains(slot) {
                 let gty = ctx.global_val_slots.get(slot).cloned().unwrap_or_else(|| ty.clone());
+                ensure_entry_init(*slot, builder, ctx);
                 let dst = builder.alloc_temp(gty.clone());
                 // Top-level `var` read: mutable global, never foldable (`immutable: false`).
                 builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: false });
@@ -1206,6 +1207,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     args: vec![],
                     ret_ty: val_ty.clone(),
                 });
+                if ctx.import_val_borrowed.contains(slot) {
+                    // Borrowed from the entry's global: take a reference only where this read needs
+                    // one (retain-on-escape; `rc_elide` drops it for a borrowing consumer).
+                    return own_for_read(dst, &val_ty, builder);
+                }
                 if is_rc_type(&val_ty) {
                     builder.register_owned(dst, val_ty);
                 }
@@ -1215,6 +1221,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // closure) — load it from its module global. Owning read: take an
                 // independently-owned copy (concrete rc: retain; union: clone the box) and
                 // register for scope-exit release.
+                ensure_entry_init(*slot, builder, ctx);
                 let dst = builder.alloc_temp(gty.clone());
                 // Reached only when the slot is in global_val_slots but NOT global_var_slots
                 // (the var branch above returns first), i.e. a top-level immutable `val` read
@@ -1340,6 +1347,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // `TaggedVal*` shell — NOT an alias of the producer's/return's shell. (The old
                 // code used `Retain`, which shared the shell: a discarding caller releasing the
                 // assignment result then freed the global's shell → use-after-free.)
+                ensure_entry_init(*slot, builder, ctx);
                 let stored = own_for_store(v, &gty, builder);
                 // A LocalSet to a module-global slot is a `var` REASSIGNMENT (an immutable
                 // `val` is single-store and never reaches LocalSet). Mutable → `immutable: false`.
@@ -2285,7 +2293,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let _ = lower_expr(object, builder, ctx);
                         return builder.const_temp(Const::Null);
                     }
-                    let obj_temp = lower_expr(object, builder, ctx);
+                    // An entry-module `val` record (#298) is borrowed through its wrapper: this read
+                    // only goes through it and the entry's global outlives the read.
+                    let obj_temp = match object.as_ref() {
+                        TypedExpr::LocalGet { slot, .. } if ctx.import_val_borrowed.contains(slot) => {
+                            lower_container_base_borrowed(object, builder, ctx)
+                                .unwrap_or_else(|| lower_expr(object, builder, ctx))
+                        }
+                        _ => lower_expr(object, builder, ctx),
+                    };
                     let dst = builder.alloc_temp(result_type.clone());
                     let field_is_tagged = matches!(&obj_ty, Type::Object { fields, .. }
                         if fields.get(name).is_some_and(|t| t.is_sealed_tagged_field()));
@@ -2526,7 +2542,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let boxed_sarr_read = matches!(&obj_ty, Type::Object { .. })
                 && Type::sealed_fields(&obj_ty).is_none()
                 && Type::sealed_array_elem(result_type).is_some();
-            let obj_temp = lower_expr(object, builder, ctx);
+            // A field read of an entry-module `val` record (#298) borrows the record: it only reads
+            // through it, and the entry's global outlives the read.
+            let obj_temp = match object.as_ref() {
+                TypedExpr::LocalGet { slot, .. } if ctx.import_val_borrowed.contains(slot) => {
+                    lower_container_base_borrowed(object, builder, ctx)
+                        .unwrap_or_else(|| lower_expr(object, builder, ctx))
+                }
+                _ => lower_expr(object, builder, ctx),
+            };
             let dst = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::FieldGet {
                 dst,
