@@ -386,7 +386,9 @@ pub(crate) unsafe fn freeze_sealed(ptr: *mut u8) {
 }
 
 /// `frozen(v)` — deep, transitive immortal+immutable seal of the graph rooted at boxed `v`
-/// (a `TaggedVal*`). Returns `v` unchanged (now frozen): the value keeps its ordinary type, so
+/// (a `TaggedVal*`). Returns `v` itself (now frozen) from this runtime function; the compiled
+/// `frozen()` intrinsic hands the caller a `lin_tagged_clone` of the box instead (a box is not
+/// refcounted, so one shell must not have two owners; #281). The value keeps its ordinary type, so
 /// readers use it through the plain type. `v` must be transferable/acyclic (same rule as
 /// `shared`). Idempotent and safe to call on an already-frozen graph.
 #[no_mangle]
@@ -397,7 +399,8 @@ pub unsafe extern "C" fn lin_freeze(v: *mut u8) -> *mut u8 {
     let tv = &*(v as *const TaggedVal);
     freeze_payload(tv.tag, tv.payload);
     // The box shell itself: if it's a heap-allocated TaggedVal (not a cached scalar box), leave
-    // it as the caller's owned box — the INNER graph is what's frozen and shared. Return as-is.
+    // it as the caller's owned box — the INNER graph is what's frozen and shared. Return as-is (the
+    // codegen caller clones the box when it needs an independently-owned result).
     v
 }
 

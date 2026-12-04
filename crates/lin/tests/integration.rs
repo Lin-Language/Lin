@@ -40120,3 +40120,39 @@ print(n)
 "#);
     assert_eq!(output, vec!["3000000"]);
 }
+
+#[test]
+fn test_map_callback_returning_borrowed_record_as_nullable_does_not_over_release() {
+    // #311 review: a map callback returning a BORROWED record (a captured val, a parameter, an array
+    // element) as `R | Null` must not release it; only a fresh coerced box (or Null) is given up.
+    let output = run_rc_strict(r##"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { length } from "std/array"
+
+type R = { "a": Int32, "n": String | Null, "f": AnyVal }
+
+val base: R = { "a": 7, "n": "hello", "f": [1, 2] }
+val keep = (i: Int32): R | Null => if i % 2 == 0 then base else null
+val viaMap = (k: Int32): Int32 =>
+  val rs = range(0, 3).map((i: Int32): R | Null => if i % 2 == 0 then base else null)
+  rs.length() + k
+val viaParam = (r: R, k: Int32): Int32 =>
+  val rs = range(0, 3).map((i: Int32): R | Null => if i % 2 == 0 then r else null)
+  rs.length() + k
+val arr: R[] = [base, base]
+var total = 0
+range(0, 50).for(i =>
+  total = total + viaMap(i) + viaParam(base, i)
+  val ys = arr.map((x: R): R | Null => x)
+  total = total + ys.length()
+  val zs = range(0, 2).map((j: Int32): R | Null => keep(j))
+  total = total + zs.length()
+)
+print(total)
+print(base["a"])
+print(base["n"])
+print(arr[0]["n"])
+print(arr[1]["f"])
+"##);
+    assert_eq!(output, vec!["2950", "7", "hello", "hello", "[1, 2]"]);
+}

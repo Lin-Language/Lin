@@ -661,7 +661,8 @@ impl<'ctx> Codegen<'ctx> {
             // (readers use the plain type transparently). For a concrete heap value (raw
             // LinArray*/LinObject*/LinString*) we box it just to hand a TaggedVal* to lin_freeze,
             // which seals the graph in place; we then return the ORIGINAL value `v` unchanged.
-            // For a boxed/union value we freeze it directly and return the same box.
+            // For a boxed/union value we freeze it in place and return a CLONE of the box (a box is
+            // not refcounted, so returning the same one would give two owners of one shell; #281).
             Intrinsic::Freeze => {
                 let v = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let v_ty = arg_tys.first().cloned().unwrap_or(Type::Null);

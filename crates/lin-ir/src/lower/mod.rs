@@ -1293,7 +1293,8 @@ impl FuncBuilder {
     /// its branch-scope +1 (current-frame owned) or must be CLONED (owned elsewhere / borrowed),
     /// so the merge ends up with an independently-owned box that an enclosing release can't free.
     /// True when `t` is defined, in the function built so far, by an instruction that hands back a
-    /// fresh +1 boxed union (a call, a clone, an owned `Index` read). A parameter, capture, merge or
+    /// fresh +1 boxed union (a call, a clone, an owned `Index` read, a `Coerce` of `Null` / a sealed record /
+    /// a fresh `MakeObject` into a union, or a merge of those). A parameter, capture, borrowed-object coerce or
     /// borrowed read has no such definition, so a caller that wants to give up "the callback's +1"
     /// must not assume one.
     fn defines_owned_union_box(&self, t: Temp) -> bool {
@@ -1312,10 +1313,21 @@ impl FuncBuilder {
                     Instruction::Index { dst, obj_ty, key_ty, .. } if *dst == t => {
                         return crate::ownership_verify::index_result_convention(obj_ty, key_ty) == Convention::Own;
                     }
-                    // A box built by coercing a record or `Null` into a union (`R` / `Null` -> `R | Null`; a String may alias, so is excluded) is
-                    // a fresh +1 box (the cached Null box is immortal, so releasing it is a no-op).
-                    Instruction::Coerce { dst, from_ty, to_ty, .. }
-                        if *dst == t && is_union_ty(to_ty) && matches!(from_ty, Type::Object { .. } | Type::Null) => return true,
+                    // A box built by coercing `Null` or a record into a union (`R` / `Null` -> `R | Null`; a
+                    // String may alias, so is excluded) is a fresh +1 box when the box takes its own
+                    // reference: the cached Null box is immortal; a SEALED record boxes via `lin_box_record`
+                    // (retains) or a materialized copy; an UNSEALED object boxes via `lin_box_map`, which
+                    // does NOT retain, so it is fresh only when the object itself is a fresh `MakeObject`
+                    // (a captured / parameter / element object would be over-released).
+                    Instruction::Coerce { dst, src, from_ty, to_ty, .. } if *dst == t && is_union_ty(to_ty) => {
+                        return match from_ty {
+                            Type::Null => true,
+                            Type::Object { sealed: true, .. } => true,
+                            Type::Object { .. } => self.blocks.iter().flat_map(|b| &b.instructions)
+                                .any(|i| matches!(i, Instruction::MakeObject { dst: d, .. } if d == src)),
+                            _ => false,
+                        };
+                    }
                     // A merge of boxes is a fresh +1 when every incoming one is.
                     Instruction::Phi { dst, incomings, .. } if *dst == t => {
                         return !incomings.is_empty() && incomings.iter().all(|(x, _)| self.owned_union_box_def(*x, depth + 1));

@@ -263,9 +263,13 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // CONFIDENT (shared.rs:112).
         SharedWithLock => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // frozen(v) → lin_freeze(v): SEALS the graph rooted at v IN PLACE (immortalizes its rc) and
-        // returns the SAME pointer v unchanged — not a fresh +1. So v is mutated-in-place (Inout) and
-        // the result is the borrowed-through same value (ret Borrow). CONFIDENT (frozen.rs:79 returns
-        // `v` as-is; intrinsics.rs:584 returns the original `v`, freeing only a transient box shell).
+        // returns the SAME pointer v for a CONCRETE value (record / array / string / sum node / raw
+        // nullable record) — not a fresh +1. So v is mutated-in-place (Inout) and the result is the
+        // borrowed-through same value (ret Borrow). EXCEPTION (#281): for an already-BOXED union value
+        // codegen returns an independent clone of the box (`lin_tagged_clone`: a fresh +1 box over the
+        // now-immortal payload) because boxes are not refcounted. The table is per-intrinsic and cannot
+        // see the type, so it states the common (Borrow) case; `rc_exact` skips the `Freeze` result
+        // (it is not a count it tracks) and the strict verifier is clean over the corpus either way.
         Freeze => IntrinsicConv::new(vec![Inout], Borrow),
         // w.request(w, msg) → lin_worker_request(w, msg): reads the worker handle, DEEP-CLONES msg for
         // transfer (`lin_transfer_clone`) — both borrowed; ret = the reply (Own). CONFIDENT
@@ -1456,7 +1460,9 @@ mod tests {
             intrinsic_conventions(&Intrinsic::StreamReduce).unwrap().params,
             vec![Convention::Borrow, Convention::Own, Convention::Borrow]
         );
-        // Freeze SEALS in place and returns the SAME pointer (not a fresh +1): Inout arg, Borrow ret.
+        // Freeze SEALS in place and returns the SAME pointer for a concrete value (not a fresh +1): Inout
+        // arg, Borrow ret. A boxed-union argument gets a fresh cloned box back (#281) — the table is
+        // type-blind, so that case is documented here, not encoded.
         let fr = intrinsic_conventions(&Intrinsic::Freeze).unwrap();
         assert_eq!(fr.params, vec![Convention::Inout]);
         assert_eq!(fr.ret, Convention::Borrow);
