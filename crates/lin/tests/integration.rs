@@ -40229,3 +40229,52 @@ print(go(mkAny(), 100000))
 "#);
     assert_eq!(output, vec!["0"]);
 }
+
+#[test]
+fn test_anyval_tagged_array_to_flat_param_writes_reach_caller() {
+    // #313: an `AnyVal` holding a TAGGED array (a parsed `[1, 2, 3]`, e.g. from YAML/JSON) passed to a
+    // flat-array parameter was converted to a throwaway COPY, so the callee's `push` and element
+    // stores never reached the caller. The array is now converted in place (same header), so the
+    // writes are visible through the original `AnyVal`.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { parse } from "std/yaml"
+val add = (xs: Int32[]): Null => push(xs, 4)
+val fill = (buf: UInt8[]): Null =>
+  buf[0] = 9
+  buf[1] = 8
+val a: AnyVal = parse("[1, 2, 3]")
+add(a)
+print(length(a))
+print(a)
+val b: AnyVal = parse("[0, 0, 0]")
+fill(b)
+print(b)
+add(a)
+print(a)
+"#);
+    assert_eq!(output, vec!["4", "[1, 2, 3, 4]", "[9, 8, 0]", "[1, 2, 3, 4, 4]"]);
+}
+
+#[test]
+fn test_anyval_tagged_array_to_flat_param_frozen_and_shared() {
+    // #313: a frozen (immortal) array is read-only, so the flat view of it is a copy and must read
+    // correctly; a thread-shared box is converted under its write lock and the push lands in the box.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { parse } from "std/yaml"
+import { shared, get, withLock, frozen } from "std/async"
+val total = (xs: Int32[]): Int32 => xs[0] + xs[1] + xs[2]
+val add = (xs: Int32[]): Null => push(xs, 7)
+val f: AnyVal = frozen(parse("[1, 2, 3]"))
+print(total(f))
+print(total(f))
+val a: AnyVal = parse("[1, 2, 3]")
+val box = shared(a)
+withLock(box, x => add(x))
+withLock(box, x => add(x))
+print(length(get(box)))
+print(a)
+"#);
+    assert_eq!(output, vec!["6", "6", "5", "[1, 2, 3]"]);
+}
