@@ -1066,6 +1066,15 @@ impl<'ctx> Codegen<'ctx> {
                     vals.push((k.clone(), null.into(), Type::Null, false));
                     continue;
                 }
+                // A numeric field that differs in WIDTH/KIND between the two layouts (`{ "x": Int32 }`
+                // joined with `{ "x": Float64 }`) is read at the SOURCE type, then converted.
+                let src_fty = src_fields.get(k).cloned().unwrap_or_else(|| fty.clone());
+                if src_fty.is_numeric() && fty.is_numeric() && src_fty != fty {
+                    let raw = self.sealed_field_get(src, k, &src_fields, &src_fty);
+                    let v = self.compile_numeric_convert(raw, &src_fty, &fty);
+                    vals.push((k.clone(), v, fty, false));
+                    continue;
+                }
                 let v = self.sealed_field_get(src, k, &src_fields, &fty);
                 self.note_tagged_target_shell(&src_fields, k, &fty, v, &mut shells);
                 vals.push((k.clone(), v, fty, false));

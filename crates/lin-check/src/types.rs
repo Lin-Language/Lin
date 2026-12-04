@@ -257,8 +257,6 @@ impl Type {
         Type::Object { fields, sealed: false, name: None }
     }
 
-    /// Construct a SEALED object type — used ONLY when unfolding a named record-type declaration
-    /// in `resolve.rs`. Inert in Stage 0.5 (codegen ignores it).
     /// An anonymous record type (an inline `{ "f": T }` annotation or an inferred literal type):
     /// SEALED (a packed struct) whenever every field has a slot kind (stage 7 / D2, decision 2),
     /// otherwise the legacy unsealed map form.
@@ -286,6 +284,8 @@ impl Type {
         }
     }
 
+    /// Construct a SEALED (packed) object type: the unfolding of a named record-type declaration in
+    /// `resolve.rs`, and (via `object_sealing`) an anonymous record type.
     pub fn sealed_object(fields: IndexMap<String, Type>) -> Type {
         Type::Object { fields, sealed: true, name: None }
     }

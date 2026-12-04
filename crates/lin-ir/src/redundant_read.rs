@@ -278,7 +278,9 @@ fn run_fn(func: &mut LinFunction) {
                 }
 
                 // FieldSet: invalidate available reads on the object (and its aliases).
-                Instruction::FieldSet { object, .. } => {
+                Instruction::FieldSet { object, value, .. } => {
+                    // The stored value is reachable through `object` from now on.
+                    escaped.insert(alias_root(*value, &alias_map));
                     let obj_root = alias_root(*object, &alias_map);
                     // Also invalidate reads on any temp that was loaded from the SAME container slot
                     // as `object` — they are aliases of `object` through the container path.
@@ -286,7 +288,9 @@ fn run_fn(func: &mut LinFunction) {
                 }
 
                 // IndexSet: invalidate available reads on the object (and its aliases).
-                Instruction::IndexSet { object, .. } => {
+                Instruction::IndexSet { object, value, .. } => {
+                    // The stored value is reachable through `object` from now on.
+                    escaped.insert(alias_root(*value, &alias_map));
                     let obj_root = alias_root(*object, &alias_map);
                     // Also invalidate reads on any temp that was loaded from the SAME container slot
                     // as `object` — they are aliases of `object` through the container path.

@@ -813,7 +813,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             Instruction::IndexSet { value, key, obj_ty, .. } => {
                 let _ = key;
                 // `lin_array_set` moves a union element in; the map/object setters retain it instead.
-                if matches!(obj_ty, Type::Array(_)) && crate::lower::is_sealed_scalar_array(obj_ty) {
+                if crate::lower::is_sealed_scalar_repr(obj_ty)
+                    || (matches!(obj_ty, Type::Array(_)) && crate::lower::is_sealed_scalar_array(obj_ty))
+                {
                     // A packed record array copies the element and retains it (`lin_sealed_ptr_array_set`):
                     // the source record stays owned by the caller.
                 } else if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {

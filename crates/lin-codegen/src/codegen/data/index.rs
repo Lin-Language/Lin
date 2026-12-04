@@ -1372,26 +1372,46 @@ impl<'ctx> Codegen<'ctx> {
             Type::Object { .. } | Type::Named(_) => {
                 if obj.is_pointer_value() && key.is_pointer_value() && Self::sealed_scalar_fields(obj_ty).is_some() {
                     // A PACKED record written through a runtime key: store by name (the packed bytes
-                    // are not a map). The value is boxed for the call; the box keeps its own reference.
+                    // are not a map). The value is boxed BY REPR for the call (the runtime retains what
+                    // it keeps; the box is reclaimed here): a raw nullable record / `S | Null` / sum node
+                    // is boxed from its raw pointer, a packed record by pointer (`TAG_RECORD`, so a
+                    // same-layout record is aliased), a packed array keep-packed, a boxed union as is.
                     let key_str = resolve_obj_key(self, key);
                     let ptr_ty = self.context.ptr_type(AddressSpace::default());
-                    let val_is_fresh_box = !Self::is_union_type(val_ty);
-                    let val_tagged = if val_is_fresh_box { self.box_value(value, val_ty) } else { value };
+                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    enum Rel { None, All, Shell }
+                    let (val_tagged, rel) = if value.is_pointer_value() && val_repr.nullable_sumnode_sum_ty().is_some() {
+                        let sum_ty = val_repr.nullable_sumnode_sum_ty().unwrap().clone();
+                        (self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn), Rel::All)
+                    } else if value.is_pointer_value() && val_repr.sumnode_sum_ty().is_some() {
+                        let sum_ty = val_repr.sumnode_sum_ty().unwrap().clone();
+                        let o = self.sumnode_materialize_to_object(value, &sum_ty, llvm_fn);
+                        (self.box_map_of(o), Rel::All)
+                    } else if value.is_pointer_value() && val_repr.nullable_record_fields().is_some() {
+                        (self.box_nullable_record(value.into_pointer_value(), llvm_fn), Rel::All)
+                    } else if value.is_pointer_value() && Self::sealed_fields(val_ty).is_some() {
+                        (self.builder.call(self.rt.box_record, &[value.into()], "rk_boxrec").try_as_basic_value().unwrap_basic(), Rel::All)
+                    } else if value.is_pointer_value() && val_repr.packed_sealed_array_layout().is_some() {
+                        (self.compile_ir_box_keep_packed(value, true), Rel::Shell)
+                    } else if Self::is_union_type(val_ty) {
+                        (value, Rel::None)
+                    } else {
+                        let b = self.box_value(value, val_ty);
+                        let materialised = Self::sealed_array_elem(val_ty).is_some() || Self::is_sum_type(val_ty);
+                        (b, if materialised { Rel::All } else { Rel::Shell })
+                    };
                     let f = self.get_or_declare_fn("lin_record_set_field",
                         self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
                     self.builder.call(f, &[obj.into(), key_str.into(), val_tagged.into()], "");
-                    if val_is_fresh_box && val_tagged.is_pointer_value() {
-                        // `box_value` of a HEAP value wraps the borrowed pointer (free only the shell);
-                        // a packed record / sum is MATERIALISED into a fresh map the box owns (release all).
-                        let materialised = Self::sealed_fields(val_ty).is_some()
-                            || Self::sealed_array_elem(val_ty).is_some()
-                            || Self::is_sum_type(val_ty);
-                        if materialised {
-                            self.builder.call(self.rt.tagged_release, &[val_tagged.into()], "");
-                        } else {
-                            let free_shell = self.get_or_declare_fn("lin_tagged_free_box",
-                                self.context.void_type().fn_type(&[ptr_ty.into()], false));
-                            self.builder.call(free_shell, &[val_tagged.into()], "");
+                    if val_tagged.is_pointer_value() {
+                        match rel {
+                            Rel::None => {}
+                            Rel::All => { self.builder.call(self.rt.tagged_release, &[val_tagged.into()], ""); }
+                            Rel::Shell => {
+                                let free_shell = self.get_or_declare_fn("lin_tagged_free_box",
+                                    self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                                self.builder.call(free_shell, &[val_tagged.into()], "");
+                            }
                         }
                     }
                 } else if obj.is_pointer_value() && key.is_pointer_value() {

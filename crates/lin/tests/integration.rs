@@ -8252,7 +8252,7 @@ fn test_index_assign() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 
-val hasBeenSeen = { "Linus": false }
+val hasBeenSeen: { String: Boolean } = { "Linus": false }
 val name = "Linus"
 hasBeenSeen[name] = true
 print(toString(hasBeenSeen[name]))
@@ -20700,13 +20700,13 @@ val main = () =>
   push(x, 99)
   print("proj=${length(o2["a"])}")
 
-  var o3 = { "a": [1, 2] }
-  val y = o3["a"]
+  var o3: { String: Int32[] } = { "a": [1, 2] }
+  val y = o3["a"] ?? []
   o3["b"] = [0]
   o3["c"] = [0]
   o3["d"] = [0]
   push(y, 99)
-  print("grow=${length(y)}/${length(o3["a"])}")
+  print("grow=${length(y)}/${length(o3["a"] ?? [])}")
 
 main()
 "#;
@@ -41065,22 +41065,6 @@ print(toString(mk(true)))
 }
 
 #[test]
-fn test_s7b_record_write_through_a_runtime_key() {
-    let output = run_rc_strict(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val seen = { "Linus": false }
-val name = "Linus"
-seen[name] = true
-print(toString(seen[name]))
-val rec = { "a": "x", "n": 1 }
-val k = "a"
-rec[k] = "y"
-print(toString(rec["a"]))
-"#);
-    assert_eq!(output, vec!["true", "y"]);
-}
-
-#[test]
 fn test_s7b_anyval_expected_literal_stays_a_dynamic_map() {
     // A literal handed to an `AnyVal` slot is wire-shaped data: decoding it converts integral numbers.
     let output = run_rc_strict(r#"import { print } from "std/io"
@@ -41230,4 +41214,172 @@ import { stringifyAll } from "std/yaml"
 print(stringifyAll([{ "a": 1 }, { "b": 2 }]))
 "#);
     assert!(output.join("\n").contains("a: 1"), "{output:?}");
+}
+
+// ── #320 review ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_s7b_same_field_set_in_a_different_order_is_repacked_not_reused() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (c: Boolean): Int32 =>
+  val r = if c then { "a": 1, "b": 10 } else { "b": 20, "a": 2 }
+  r["a"] * 100 + r["b"]
+print(f(true))
+print(f(false))
+type T = { "a": Int32, "b": Int32 }
+val one = { "b": 3, "a": 4 }
+val two: T = one
+print(two["a"] * 100 + two["b"])
+val arr: T[] = [{ "a": 1, "b": 11 }, { "b": 22, "a": 2 }]
+print(arr[1]["a"] * 100 + arr[1]["b"])
+val xs = [{ "a": 1, "b": 11 }, { "b": 22, "a": 2 }]
+print(xs[1]["a"] * 100 + xs[1]["b"])
+val g = (): T =>
+  val x = { "b": 7, "a": 5 }
+  x
+print(g()["a"] * 100 + g()["b"])
+"#);
+    assert_eq!(output, vec!["110", "220", "403", "222", "222", "507"]);
+}
+
+#[test]
+fn test_s7b_record_join_with_a_numeric_field_of_a_different_width_widens() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val f = (c: Boolean) =>
+  val p = if c then { "x": 1 } else { "x": 1.5 }
+  p["x"] * 2
+print(f(true))
+print(f(false))
+val g = (c: Boolean) =>
+  val p = if c then { "x": 1, "y": "s" } else { "y": "t", "x": 2.5 }
+  p["x"] * 2
+print(g(true))
+print(g(false))
+val h = (c: Boolean) =>
+  val p = if c then { "x": 1 } else { "x": 5i64 }
+  p["x"] * 2
+print(h(false))
+"#);
+    assert_eq!(output, vec!["2.0", "3.0", "2.0", "5.0", "10"]);
+}
+
+#[test]
+fn test_s7b_adding_a_field_or_writing_through_a_runtime_key_is_a_compile_error() {
+    let err = run_expect_err(r#"val counts = { "a": 0 }
+val w = "b"
+counts[w] = 1
+"#);
+    assert!(err.contains("runtime key") && err.contains("{ String: Int32 }"), "got: {err}");
+    let err = run_expect_err(r#"val p = { "a": 0 }
+p["zzz"] = 1
+"#);
+    assert!(err.contains("cannot add the field `zzz`") && err.contains("{ String:"), "got: {err}");
+    // The dictionary pattern works when annotated as a map.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val counts: { String: Int32 } = { "a": 0 }
+val w = "b"
+counts[w] = 1
+print(counts["b"])
+"#);
+    assert_eq!(output, vec!["1"]);
+}
+
+#[test]
+fn test_s7b_runtime_key_write_boxes_by_repr_and_aliases_a_packed_record() {
+    // Reached through a generic body (the checker rejects a direct runtime-key write to a record).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "x": Int32, "name": String }
+type H = { "n": Int32, "p": P, "q": P | Null, "s": String }
+val setk = <T, V>(o: T, k: String, v: V): Null =>
+  o[k] = v
+val h: H = { "n": 1, "p": { "x": 1, "name": "a" }, "q": null, "s": "s" }
+val np: P = { "x": 9, "name": "z" }
+setk(h, "p", np)
+np["x"] = 10
+print(h["p"]["x"])
+val other: P | Null = { "x": 5, "name": "o" }
+setk(h, "q", other)
+print(toString(h["q"]))
+setk(h, "n", 42)
+print(h["n"])
+setk(h, "s", "t")
+print(h["s"])
+"#);
+    assert_eq!(output, vec!["10", r#"{"x": 5, "name": "o"}"#, "42", "t"]);
+}
+
+fn run_failing_binary(src: &str) -> String {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&path, src).unwrap();
+    let c = lin_cmd().args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let out = std::process::Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(!out.status.success(), "expected a runtime fault");
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+#[test]
+fn test_s7b_runtime_key_write_of_the_wrong_kind_or_an_absent_key_faults() {
+    let prelude = "import { print } from \"std/io\"\nval setk = <T, V>(o: T, k: String, v: V): Null =>\n  o[k] = v\nval rec = { \"a\": \"x\", \"n\": 1 }\n";
+    let e = run_failing_binary(&format!("{prelude}setk(rec, \"a\", 5)\nprint(rec[\"a\"])\n"));
+    assert!(e.contains("not of the field's type"), "{e}");
+    let e = run_failing_binary(&format!("{prelude}setk(rec, \"zzz\", 5)\nprint(rec[\"a\"])\n"));
+    assert!(e.contains("cannot add the field `zzz`"), "{e}");
+}
+
+#[test]
+fn test_s7b_from_json_decodes_packed_records_at_every_level() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Item = { "id": Int32, "price": Float64 }
+type Box = { "items": Item[], "best": Item }
+val raw = { "items": [{ "id": 1, "price": 3 }, { "id": 2, "price": 4 }], "best": { "id": 3, "price": 5 } }
+val r = Box.fromJson(raw)
+match r
+  is Error => print("ERR")
+  is Box =>
+    print(r["items"][1]["price"])
+    print(r["best"]["price"] + 0.5)
+"#);
+    assert_eq!(output, vec!["4.0", "5.5"]);
+}
+
+#[test]
+fn test_s7b_cse_does_not_cache_a_read_across_a_stored_alias() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val orig = { "x": 1, "name": "p" }
+print(orig["x"])
+val w: { "f": { "x": Int32, "name": String } } = { "f": orig }
+val back = w["f"]
+back["x"] = 7
+print(orig["x"])
+val arr: { "x": Int32, "name": String }[] = [{ "x": 0, "name": "z" }]
+val o2 = { "x": 1, "name": "q" }
+print(o2["x"])
+arr[0] = o2
+val b2 = arr[0]
+b2["x"] = 8
+print(o2["x"])
+"#);
+    assert_eq!(output, vec!["1", "7", "1", "8"]);
+}
+
+#[test]
+fn test_s7b_record_store_into_a_record_field_keeps_the_source_owned() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type P = { "x": Int32 }
+type H = { "p": P }
+val h: H = { "p": { "x": 1 } }
+val q: P = { "x": 2 }
+h["p"] = q
+q["x"] = 3
+print(h["p"]["x"])
+"#);
+    assert_eq!(output, vec!["3"]);
 }

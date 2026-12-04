@@ -1942,7 +1942,43 @@ impl Checker {
             Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Object { .. })),
             _ => false,
         };
-        if holds_record(&then_ty) && holds_record(&else_ty) && !then_ty.layout_eq(&else_ty) && then_ty != else_ty {
+        // Two bare records over the SAME field set (a different order, or a numeric field of a different
+        // width) are the same shape: they join through Arm 5, and the branch whose layout differs is
+        // re-packed (with the numeric conversion) at the phi. Only a genuinely different field set keeps
+        // the union.
+        // Same field set: join field-wise (a numeric field widens: `{ "x": Int32 }` / `{ "x": Float64 }`
+        // is `{ "x": Float64 }`), keeping the then-branch's field order; the branch whose layout
+        // differs is re-packed at the phi. A field pair that is neither equal nor numeric falls through.
+        if let (Type::Object { fields: tf, sealed: ts, name: _ }, Type::Object { fields: ef, sealed: es, name: _ }) = (&then_ty, &else_ty) {
+            if tf.len() == ef.len() && tf.keys().all(|k| ef.contains_key(k)) && (*ts || *es) {
+                let mut joined = indexmap::IndexMap::new();
+                let mut ok = true;
+                for (k, a) in tf.iter() {
+                    let b = &ef[k];
+                    if a == b {
+                        joined.insert(k.clone(), a.clone());
+                    } else if a.is_numeric() && b.is_numeric() {
+                        match crate::widen::widen_numeric(a, b) {
+                            Some(w) => { joined.insert(k.clone(), w); }
+                            None => { ok = false; break; }
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && !then_ty.layout_eq(&else_ty) || (ok && joined.values().zip(tf.values()).any(|(j, t)| j != t)) {
+                    return Type::object_sealing(joined);
+                }
+            }
+        }
+        let same_field_set = match (&then_ty, &else_ty) {
+            (Type::Object { fields: a, .. }, Type::Object { fields: b, .. }) => {
+                a.len() == b.len() && a.keys().all(|k| b.contains_key(k))
+            }
+            _ => false,
+        };
+        if holds_record(&then_ty) && holds_record(&else_ty) && !same_field_set && !then_ty.layout_eq(&else_ty) && then_ty != else_ty {
             return Type::flatten_union(vec![then_ty, else_ty]);
         }
 
@@ -3319,6 +3355,27 @@ impl Checker {
         }
         let typed_value = match &obj_ty {
             Type::Object { fields, .. } => {
+                // A PACKED record has a fixed set of fields (no hash table to grow): a write to an
+                // absent field, or through a runtime key, cannot be honoured, and silently dropping it
+                // is worse than refusing it. (ADR-121; the dictionary pattern needs `{ String: T }`.)
+                if Type::sealed_fields(&obj_ty).is_some() {
+                    let hint = "a record has a fixed set of fields; to use it as a growing dictionary annotate it as a map, e.g. `val counts: { String: Int32 } = { \"a\": 0 }`";
+                    match &typed_key {
+                        TypedExpr::StringLit(ref key_str, _, _) if !fields.contains_key(key_str) => {
+                            return Err(Diagnostic::error(
+                                span,
+                                format!("cannot add the field `{key_str}` to a record of type `{obj_ty}`: {hint}"),
+                            ));
+                        }
+                        TypedExpr::StringLit(..) => {}
+                        _ => {
+                            return Err(Diagnostic::error(
+                                span,
+                                format!("cannot write to a record of type `{obj_ty}` through a runtime key: {hint}"),
+                            ));
+                        }
+                    }
+                }
                 if let TypedExpr::StringLit(ref key_str, _, _) = typed_key {
                     if let Some(field_ty) = fields.get(key_str) {
                         self.check_expr(value, field_ty)?

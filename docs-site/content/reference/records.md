@@ -117,8 +117,9 @@ reference semantics as a named record. Three forms are unchanged: an anonymous
 **parameter** type (`(o: { "x": Int32 }) => ...`) is structural, so a wider record is
 shared with the callee rather than copied; a literal written where `AnyVal` is expected
 (wire data) stays a string-keyed map; and a literal with a spread is a map. Like a named
-record, a packed record has a fixed set of fields, so `o["new"] = v` for a field it does
-not have does nothing: use a `{ String: T }` map for a dictionary that grows.
+record, a packed record has a **fixed set of fields**: `o["new"] = v` for a field it does
+not have, or a write through a runtime key (`o[k] = v`), is a compile error. For a dictionary
+that grows, annotate it as a map: `val counts: { String: Int32 } = { "a": 0 }`.
 
 ### Records have reference semantics
 
