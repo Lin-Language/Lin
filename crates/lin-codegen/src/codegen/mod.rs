@@ -633,6 +633,7 @@ impl<'ctx> Codegen<'ctx> {
             )
             .ok_or("Failed to create target machine")?;
 
+        set_layout_options();
         machine
             .write_to_file(&self.module, FileType::Object, output_path)
             .map_err(|e| e.to_string())
@@ -3842,4 +3843,34 @@ fn type_mentions_typevar(ty: &Type) -> bool {
         Type::Object { fields, .. } => fields.values().any(type_mentions_typevar),
         _ => false,
     }
+}
+
+/// Align every emitted function to 64 bytes (and raise the `.text` section alignment to match) so
+/// the program's performance does not depend on where the linker places its code relative to the
+/// runtime archive (issue #321). Without it a hot inner loop lands at an arbitrary 16-byte offset
+/// inside a 64-byte fetch line, and ANY change to code laid out before it (a runtime edit, an
+/// unrelated function) moves it: `compare/dijkstra` swung 0.17 s to 0.24 s on identical generated
+/// code. `--align-loops` does not help here (the loop was already fall-through-aligned inside
+/// the function); function alignment pins the whole function's position. Override or disable with
+/// `LIN_LAYOUT_FLAGS` (whitespace-separated LLVM options, e.g. `--align-all-functions=4`).
+fn set_layout_options() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let argv0 = CString::new("lin").unwrap();
+        let args: Vec<CString> = std::env::var("LIN_LAYOUT_FLAGS")
+            .unwrap_or_else(|_| "--align-all-functions=6".to_string())
+            .split_whitespace()
+            .map(|s| CString::new(s).unwrap())
+            .collect();
+        let mut argv: Vec<*const std::os::raw::c_char> = vec![argv0.as_ptr()];
+        argv.extend(args.iter().map(|a| a.as_ptr()));
+        unsafe {
+            llvm_sys::support::LLVMParseCommandLineOptions(
+                argv.len() as i32,
+                argv.as_ptr(),
+                std::ptr::null(),
+            );
+        }
+    });
 }
