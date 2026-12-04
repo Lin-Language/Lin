@@ -40231,11 +40231,13 @@ print(go(mkAny(), 100000))
 }
 
 #[test]
-fn test_anyval_tagged_array_to_flat_param_writes_reach_caller() {
-    // #313: an `AnyVal` holding a TAGGED array (a parsed `[1, 2, 3]`, e.g. from YAML/JSON) passed to a
-    // flat-array parameter was converted to a throwaway COPY, so the callee's `push` and element
-    // stores never reached the caller. The array is now converted in place (same header), so the
-    // writes are visible through the original `AnyVal`.
+fn test_anyval_tagged_array_to_flat_param_is_a_converted_copy() {
+    // #313 (ADR-117): an `AnyVal` holding a TAGGED array (a parsed `[1, 2, 3]`) passed to a flat-array
+    // parameter is narrowed to a converted COPY, so the callee's `push` and element stores do NOT
+    // propagate to the caller. (Converting in place was rejected as unsound: statically `AnyVal[]` /
+    // tuple holders read the 16-byte tagged stride, and a read-only callee would permanently narrow the
+    // caller's values.) To mutate a shared array, type it at the source or use an `AnyVal[]`/generic
+    // parameter, which alias.
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { push, length } from "std/array"
 import { parse } from "std/yaml"
@@ -40253,13 +40255,13 @@ print(b)
 add(a)
 print(a)
 "#);
-    assert_eq!(output, vec!["4", "[1, 2, 3, 4]", "[9, 8, 0]", "[1, 2, 3, 4, 4]"]);
+    assert_eq!(output, vec!["3", "[1, 2, 3]", "[0, 0, 0]", "[1, 2, 3]"]);
 }
 
 #[test]
-fn test_anyval_tagged_array_to_flat_param_frozen_and_shared() {
-    // #313: a frozen (immortal) array is read-only, so the flat view of it is a copy and must read
-    // correctly; a thread-shared box is converted under its write lock and the push lands in the box.
+fn test_anyval_tagged_array_to_flat_param_frozen_and_shared_copy() {
+    // #313 (ADR-117): the flat view of a frozen array reads correctly, and inside `withLock` a push
+    // through a flat-array parameter lands in the converted copy, not the shared box.
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { push, length } from "std/array"
 import { parse } from "std/yaml"
@@ -40276,5 +40278,5 @@ withLock(box, x => add(x))
 print(length(get(box)))
 print(a)
 "#);
-    assert_eq!(output, vec!["6", "6", "5", "[1, 2, 3]"]);
+    assert_eq!(output, vec!["6", "6", "3", "[1, 2, 3]"]);
 }

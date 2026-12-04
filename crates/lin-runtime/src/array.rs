@@ -3071,8 +3071,7 @@ mod slice_as_tests {
 /// - same flat kind: the SAME buffer, retained (an alias, exactly as a typed view always was);
 /// - a TAGGED (0xFF) or different-kind flat array: a FRESH flat array of `elem_tag`, each element
 ///   converted with the numeric widening rules. An element that is not a number (or a float going
-///   into an integer buffer) is a clear runtime fault. A tagged source is converted in place so writes
-///   through the result reach the original holders (#313); a different-kind flat source is copied.
+///   into an integer buffer) is a clear runtime fault. The source is untouched.
 /// A flat reader would otherwise interpret the 16-byte tagged slots at the flat stride (garbage).
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: u8) -> *mut LinArray {
@@ -3140,23 +3139,6 @@ pub unsafe extern "C" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: u8) -> 
             _ => {}
         }
         (*out).len = (i + 1) as u64;
-    }
-    // A TAGGED (0xFF) source that is not frozen/immortal is converted IN PLACE (#313): the box (and
-    // every other holder of this array, all of which read through the runtime's `elem_tag` dispatch)
-    // keeps pointing at the same header, which now owns the flat buffer, so the callee's writes
-    // (`push`, `lin_tcp_recv` into a buffer, element stores) are visible to the caller instead of
-    // landing in a discarded copy. The conversion above already validated every element, so the
-    // mutation cannot fault half-way. A different-kind FLAT source is left alone and copied: other
-    // statically-typed holders read it at its own stride, so retagging it would corrupt them. A
-    // frozen (immortal) array is read-only, so a copy is exact.
-    if (*arr).elem_tag == 0xFF && (*arr).refcount < crate::string::IMMORTAL_RC {
-        std::mem::swap(&mut (*arr).elem_tag, &mut (*out).elem_tag);
-        std::mem::swap(&mut (*arr).cap, &mut (*out).cap);
-        std::mem::swap(&mut (*arr).data, &mut (*out).data);
-        // `out` now holds the old tagged buffer (numeric elements only: nothing to release).
-        lin_array_free(out);
-        (*arr).refcount += 1;
-        return arr;
     }
     out
 }
