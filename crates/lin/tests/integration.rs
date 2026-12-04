@@ -40510,3 +40510,41 @@ print(total)
 "#);
     assert_eq!(output, vec!["240000"]);
 }
+
+#[test]
+fn test_anyval_to_flat_array_param_does_not_leak() {
+    // #309: an `AnyVal` argument coerced to a flat-array parameter (`lin_array_as_flat`: a +1
+    // reference, or a converted copy when the element kind differs) was never released, leaking one
+    // array per call. The Int32[] -> UInt8[] conversion builds a 2000-byte copy each call: 100k calls
+    // under the memory cap fail if the copy is not reclaimed.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { map, for, range } from "std/iter"
+val total = (b: UInt8[]): Int32 => b[0] + b[1999]
+val big: AnyVal = range(0, 2000).map(i => i % 200)
+var acc = 0
+range(0, 100000).for(i =>
+  acc = acc + total(big)
+)
+print(acc)
+"#);
+    assert_eq!(output, vec!["19900000"]);
+}
+
+#[test]
+fn test_with_lock_generic_param_to_flat_array_mutates_in_place() {
+    // #309: the lambda param of `withLock(box, a => push(a, 1))` is a generic `TypeVar`, unboxed to
+    // `push`'s flat `Int32[]` parameter by a borrowing `lin_unbox_ptr` (no +1). Releasing that
+    // borrow (the first attempt at the leak fix) over-released the shared array and lost updates.
+    // Every push must land in the shared array, with strict RC verification on.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { shared, get, withLock } from "std/async"
+val box = shared([])
+withLock(box, a => push(a, 1))
+print(length(get(box)))
+withLock(box, a => push(a, 1))
+withLock(box, a => push(a, 1))
+print(length(get(box)))
+"#);
+    assert_eq!(output, vec!["1", "3"]);
+}

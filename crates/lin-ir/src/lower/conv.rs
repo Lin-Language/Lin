@@ -114,8 +114,11 @@ impl ConvKind {
                     // `X | Null -> X`: the box already holds an `X`; the result is that payload.
                     Ownership::Borrowed
                 } else if matches!(to, Type::Array(e) if e.is_flat_scalar()) {
-                    // `lin_array_as_flat` returns a +1 array of the target kind (#154).
-                    Ownership::Fresh
+                    // An `AnyVal` source: `lin_array_as_flat` returns a +1 array of the target kind
+                    // (#154). A generic `TypeVar(n)` source (an unresolved lambda param, e.g. the
+                    // `a` of `withLock(box, a => push(a, 1))`) is a plain `lin_unbox_ptr` of the
+                    // box's array: a borrow of the box's own reference (#309).
+                    if from.is_any_val() { Ownership::Fresh } else { Ownership::Borrowed }
                 } else if is_sealed_scalar_repr(to)
                     || is_sealed_scalar_array(to)
                     || crate::repr::sum_type_eligible(to)

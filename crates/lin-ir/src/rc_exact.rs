@@ -1034,15 +1034,10 @@ const KNOWN_FINDINGS: &[(&str, &str)] = &[
     ("", "__routing_h58b7bec9b2eed2dc_reconstructPath"),
     // null-test closure: a released call result whose count differs between two paths.
     ("null-test.test.lin", "fn#18"),
-    // An `AnyVal` argument converted to a flat-array parameter (`UInt8[]`, `Int32[]`): the table calls
-    // the unbox `Fresh` (`lin_array_as_flat` takes a reference, or builds a copy of a tagged array) and
-    // no one releases it, one array per call. Registering it for release (the obvious fix, tried in
-    // this PR) makes `withLock(box, a => push(a, 1))` (stdlib/async.test.lin "shared withLock mutates
-    // in place") lose updates: some other path relies on the extra reference. Needs its own
-    // investigation; the leak oracle measures 1 array per call.
-    ("", "bytesStr"),
+    // An `AnyVal` argument unboxed to a `{ String: AnyVal }` map parameter (`keys(sch)` on an AnyVal):
+    // the table calls the `Unbox` to a `Map` `Fresh` but codegen takes a borrowed `lin_unbox_ptr`; an
+    // ownership-table/codegen disagreement, NOT the flat-array case fixed in #309. Not yet reduced.
     ("", "__config_hfc52f22c6c90f974_"),
-    ("async.test.lin", "fn#8"),
     ("object.test.lin", "fn#52"),
     // examples/processes `scheduler`: an `await(...)` result narrowed by `match r is TaskResult`. Once
     // `TaskResult` (an `Outcome` string-literal-union field) became a packed record in stage 7 the
