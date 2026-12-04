@@ -598,12 +598,15 @@ impl<'ctx> Codegen<'ctx> {
                 let argv0 = CString::new("lin").unwrap();
                 let flag = CString::new(format!("--pgo-test-profile-file={}", path)).unwrap();
                 let argv: [*const std::os::raw::c_char; 2] = [argv0.as_ptr(), flag.as_ptr()];
-                unsafe {
-                    llvm_sys::support::LLVMParseCommandLineOptions(
-                        2,
-                        argv.as_ptr(),
-                        std::ptr::null(),
-                    );
+                {
+                    let _guard = LLVM_OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    unsafe {
+                        llvm_sys::support::LLVMParseCommandLineOptions(
+                            2,
+                            argv.as_ptr(),
+                            std::ptr::null(),
+                        );
+                    }
                 }
                 format!("pgo-instr-use,default<O2>{IRCE_SUFFIX}")
             }
@@ -634,6 +637,7 @@ impl<'ctx> Codegen<'ctx> {
             )
             .ok_or("Failed to create target machine")?;
 
+        set_layout_options();
         machine
             .write_to_file(&self.module, FileType::Object, output_path)
             .map_err(|e| e.to_string())
@@ -3844,3 +3848,48 @@ fn type_mentions_typevar(ty: &Type) -> bool {
         _ => false,
     }
 }
+
+/// Align every emitted function to 64 bytes (and raise the `.text` section alignment to match) so
+/// the program's performance does not depend on where the linker places its code relative to the
+/// runtime archive (issue #321). Without it a hot inner loop lands at an arbitrary 16-byte offset
+/// inside a 64-byte fetch line, and ANY change to code laid out before it (a runtime edit, an
+/// unrelated function) moves it: `compare/dijkstra` swung 0.17 s to 0.24 s on identical generated
+/// code. `--align-loops` does not help here (the loop was already fall-through-aligned inside
+/// the function); function alignment pins the whole function's position. Override or disable with
+/// `LIN_LAYOUT_FLAGS` (whitespace-separated LLVM options, e.g. `--align-all-functions=4`).
+fn set_layout_options() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let argv0 = CString::new("lin").unwrap();
+        let default = "--align-all-functions=6";
+        let raw = std::env::var("LIN_LAYOUT_FLAGS").unwrap_or_else(|_| default.to_string());
+        // Only codegen options are supported. `-help`/`-version`/`-print-*` make LLVM's option
+        // parser call exit(0), so refuse them (and fall back to the default).
+        let bad = |t: &str| {
+            let n = t.trim_start_matches('-');
+            n.starts_with("help") || n.starts_with("version") || n.starts_with("print-")
+        };
+        let raw = if raw.split_whitespace().any(bad) {
+            eprintln!("warning: LIN_LAYOUT_FLAGS ignored: help/version/print-* options are not supported");
+            default.to_string()
+        } else {
+            raw
+        };
+        let args: Vec<CString> = raw.split_whitespace().map(|s| CString::new(s).unwrap()).collect();
+        let mut argv: Vec<*const std::os::raw::c_char> = vec![argv0.as_ptr()];
+        argv.extend(args.iter().map(|a| a.as_ptr()));
+        let _guard = LLVM_OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            llvm_sys::support::LLVMParseCommandLineOptions(
+                argv.len() as i32,
+                argv.as_ptr(),
+                std::ptr::null(),
+            );
+        }
+    });
+}
+
+/// LLVM's `cl::ParseCommandLineOptions` mutates process-global state and is not thread-safe;
+/// every caller (PGO-use, layout options) takes this lock.
+static LLVM_OPTIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
