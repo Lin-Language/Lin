@@ -39395,3 +39395,94 @@ print(total)
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["3000000"]);
 }
+
+/// `--debug` build of a program whose heap `var` cell has drop glue (`lin_celldrop_*`): the glue is
+/// emitted mid-function and must not inherit the current function's `DILocation` (the verifier
+/// rejects a `!dbg` scoped to another subprogram).
+#[test]
+fn test_debug_build_of_refcounted_cell_drop_glue() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, r#"import { print } from "std/io"
+import { length, push } from "std/array"
+val mk = (): (() => Int32) =>
+  var xs = [1, 2]
+  var n = 0
+  val f = (): Int32 =>
+    n = n + 1
+    xs = [n, n, n]
+    length(xs) + n
+  f
+val f = mk()
+print(f())
+print(f())
+"#).unwrap();
+    let compile = lin_cmd()
+        .args(["build", "--debug", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "debug build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+    assert_eq!(lines, vec!["4", "5"]);
+}
+
+/// A closure created inside a (non-inlined) combinator callback that escapes keeps the captured
+/// `var` cell alive: the safe-callback context describes the OUTER closure, not closures nested in
+/// its body, so the inner closure must own a reference on the cell (it used to capture it
+/// borrow-only and read freed memory).
+#[test]
+fn test_closure_nested_in_combinator_callback_keeps_cell_alive() {
+    let out = run(r##"import { print } from "std/io"
+import { map } from "std/iter"
+val mk = (): (() => String) =>
+  var t = "hello"
+  val fs = [1, 2].map(x => () => "${t}${x}")
+  t = "world"
+  fs[1]
+val f = mk()
+val junk = [1, 2, 3].map(i => "overwrite${i}")
+print(f())
+"##);
+    assert_eq!(out, vec!["world2"]);
+}
+
+/// A closure stored in the `var` it captures: the call works.
+#[test]
+fn test_recursive_closure_through_captured_var_works() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+val total = (n: Int32): Int32 =>
+  var f = (k: Int32): Int32 => 0
+  f = (k: Int32): Int32 => if k == 0 then 0 else k + f(k - 1)
+  f(n)
+print(toString(total(10)))
+"##);
+    assert_eq!(out, vec!["55"]);
+}
+
+/// KNOWN LEAK (ADR-114): a closure stored in the `var` it captures forms a reference cycle
+/// (cell -> closure -> env -> cell) that refcounting alone cannot free. Run with `--ignored` to
+/// see it; fixing it needs a weak reference from the env to its own cell.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn test_recursive_closure_through_captured_var_does_not_leak() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+val total = (n: Int32): Int32 =>
+  var f = (k: Int32): Int32 => 0
+  f = (k: Int32): Int32 => if k == 0 then 0 else k + f(k - 1)
+  f(n)
+var acc = 0
+range(0, 3000000).for(i => acc = acc + total(3) % 2)
+print(acc)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["0"]);
+}

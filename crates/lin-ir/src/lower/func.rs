@@ -309,6 +309,11 @@ pub(crate) fn lower_function_expr_with_id(
     ctx: &mut LowerCtx,
 ) -> Temp {
     let forced_ret = forced_ret.as_ref();
+    // The safe-callback context describes how THIS closure value is consumed (a synchronous
+    // combinator argument), not how closures nested in its body are: a closure created inside the
+    // body may be returned or stored. Lower the body with the context cleared and restore it for
+    // this closure's own capture decisions below.
+    let saved_safe_depth = std::mem::replace(&mut ctx.safe_callback_depth, 0);
     // #154: a fresh scalar array literal returned from an `AnyVal`-returning function is built tagged.
     let retagged_body = if ret_type.is_any_val() || matches!(ret_type, Type::Array(i) if i.is_any_val()) { super::coerce::retag_fresh_literal_for_anyval(body) } else { None };
     let body = retagged_body.as_ref().unwrap_or(body);
@@ -832,6 +837,7 @@ pub(crate) fn lower_function_expr_with_id(
     inner_builder.ret_ty = effective_ret;
     let inner_fn = inner_builder.finish();
     ctx.pending_functions.push(inner_fn);
+    ctx.safe_callback_depth = saved_safe_depth;
     // Restore the outer function's packed-elem views before the capture-reads below — they run in
     // the outer builder and consult `packed_elem_slots` to materialize a captured element view.
     ctx.packed_elem_slots = saved_packed_elem_slots;

@@ -963,15 +963,19 @@ impl<'ctx> Codegen<'ctx> {
                 let ptr_ty = self.context.ptr_type(AddressSpace::default());
                 let ft = self.context.void_type().fn_type(&[ptr_ty.into()], false);
                 let f = self.module.add_function(&name, ft, Some(inkwell::module::Linkage::Internal));
-                let saved = self.builder.get_insert_block();
+                // The glue has no subprogram of its own, so emit it with a FRESH builder that has
+                // no debug location: reusing `self.builder` would stamp the glue's calls with the
+                // current function's `DILocation` (a `!dbg` scoped to another subprogram fails
+                // verification under `--debug`), and save/restoring that location is unsound
+                // when the builder has none yet (it reads back as an empty node).
+                let glue_builder = self.context.create_builder();
+                let outer = std::mem::replace(&mut self.builder, glue_builder);
                 let bb = self.context.append_basic_block(f, "entry");
                 self.builder.position_at_end(bb);
                 let v = f.get_nth_param(0).unwrap();
                 self.emit_release(v, ty);
                 self.builder.r#return(None);
-                if let Some(b) = saved {
-                    self.builder.position_at_end(b);
-                }
+                self.builder = outer;
                 f
             }
         };
@@ -1433,6 +1437,12 @@ impl<'ctx> Codegen<'ctx> {
             }
 
             // Compile each block
+            // A function's first instructions may carry no span; without this they inherit the
+            // previous function's `DILocation` (a `!dbg` scoped to another subprogram, which the
+            // verifier rejects under `--debug`: e.g. the `EnvCapture` GEPs of a closure body).
+            if self.debug_info.is_some() {
+                self.builder.unset_current_debug_location();
+            }
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -2850,10 +2860,16 @@ impl<'ctx> Codegen<'ctx> {
                                     let wrapper_fn = self.boxed_abi_wrapper_full(
                                         callee_fn, ret.as_ref(), arg_tys.as_deref(), true);
                                     let fn_ptr = wrapper_fn.as_global_value().as_pointer_value();
-                                    let capture_vals: Vec<BasicValueEnum> = captures
+                                    // Keep each capture paired with ITS release kind: a capture whose temp
+                                    // was never materialised is dropped together with its kind, so the
+                                    // env slots and the descriptor can never go out of step (a shifted
+                                    // kind would `lin_cell_retain` a non-cell).
+                                    debug_assert_eq!(captures.len(), capture_kinds.len());
+                                    let (capture_vals, kinds): (Vec<BasicValueEnum>, Vec<u8>) = captures
                                         .iter()
-                                        .filter_map(|c| temp_map.get(c).copied())
-                                        .collect();
+                                        .zip(capture_kinds.iter())
+                                        .filter_map(|(c, k)| temp_map.get(c).copied().map(|v| (v, k.code())))
+                                        .unzip();
                                     // Per-capture release kinds (ADR-041 owning captures). The env
                                     // OWNS one reference per owning capture, so the capture
                                     // descriptor is ALWAYS emitted: `lin_closure_release` walks it
@@ -2861,7 +2877,6 @@ impl<'ctx> Codegen<'ctx> {
                                     // reuses the same encoding (CaptureRelease::code). The lowerer
                                     // already computed these in lockstep with the retain/CloneBox it
                                     // emitted, so codegen does not re-derive from temp types.
-                                    let kinds: Vec<u8> = capture_kinds.iter().map(|k| k.code()).collect();
                                     self.make_closure_struct_desc_caps(
                                         fn_ptr.into(), &capture_vals, descriptor,
                                         Some(&kinds),
