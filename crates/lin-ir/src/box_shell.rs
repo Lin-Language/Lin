@@ -30,6 +30,26 @@ fn allocates_fresh_result(i: &Intrinsic) -> bool {
     )
 }
 
+/// Runtime symbols audited in `lin-runtime` to return a FRESH value on every path (a new `alloc_tagged` box, a
+/// new array or stream), never one of their arguments. Everything else named `lin_*` is unknown. Each entry was
+/// read against its definition; add a symbol only after doing the same.
+const RUNTIME_FRESH_RESULT: &[&str] = &[
+    "lin_array_slice_dyn",
+    "lin_array_concat_dyn",
+    "lin_array_append_dyn",
+    "lin_array_prepend_dyn",
+    "lin_array_unique",
+    "lin_map_get_or_insert_array",
+    "lin_stream_cycle",
+    "lin_keys_any",
+];
+
+/// Can a value of this type BE a `TaggedVal` shell? Only a boxed union / `AnyVal` can; a string, array, record or
+/// scalar result is never the caller's argument shell, whatever the callee does.
+fn can_be_shell(ty: &lin_check::types::Type) -> bool {
+    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Boxed(_))
+}
+
 /// Is `t` held as a `TaggedVal*` box according to the representation table? Anything not proven boxed (a packed
 /// record, a sum node, a nullable record, a flat nullable, or no table at all) is not: `CloneBox` of such a
 /// source retains and forwards the same pointer.
@@ -60,6 +80,9 @@ pub fn ret_may_alias_param(module: &LinModule, imported: &HashMap<String, bool>)
 }
 
 fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap<&str, FuncId>, imported: &HashMap<String, bool>) -> bool {
+    if !can_be_shell(&f.ret_ty) {
+        return false;
+    }
     let mut set: HashSet<Temp> = f.params.iter().map(|(t, _)| *t).collect();
     loop {
         let before = set.len();
@@ -75,12 +98,12 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
                         set.insert(*dst);
                     }
                 }
-                Instruction::Call { dst, callee, args, .. } => {
-                    let known_fresh = match callee {
+                Instruction::Call { dst, callee, args, ret_ty } => {
+                    let known_fresh = !can_be_shell(ret_ty) || match callee {
                         CallTarget::Direct(g) => !ret.get(g).copied().unwrap_or(true),
                         CallTarget::Named(n) => match by_name.get(n.as_str()) {
                             Some(g) => !ret.get(g).copied().unwrap_or(true),
-                            None => imported.get(n.as_str()).is_some_and(|r| !*r),
+                            None => RUNTIME_FRESH_RESULT.contains(&n.as_str()) || imported.get(n.as_str()).is_some_and(|r| !*r),
                         },
                         CallTarget::Indirect(_) => false,
                     };
@@ -125,12 +148,12 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
             for d in crate::liveness::instr_use_def(i).1 {
                 *def_count.entry(d).or_insert(0) += 1;
             }
-            if let Instruction::Call { dst, callee, .. } = i {
-                let fresh = match callee {
+            if let Instruction::Call { dst, callee, ret_ty, .. } = i {
+                let fresh = !can_be_shell(ret_ty) || match callee {
                     CallTarget::Direct(g) => ret.get(g).is_some_and(|r| !*r),
                     CallTarget::Named(name) => match by_name.get(name) {
                         Some(g) => ret.get(g).is_some_and(|r| !*r),
-                        None => imported.get(name.as_str()).is_some_and(|r| !*r),
+                        None => RUNTIME_FRESH_RESULT.contains(&name.as_str()) || imported.get(name.as_str()).is_some_and(|r| !*r),
                     },
                     CallTarget::Indirect(_) => false,
                 };
@@ -146,6 +169,29 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
                     if owned_result.contains(other) && def_count.get(other) == Some(&1) && tagged.contains(val) {
                         *i = Instruction::FreeBoxShell { val: *val };
                     }
+                }
+            }
+        }
+    }
+    if std::env::var_os("LIN_BOX_SHELL_REPORT").is_some() {
+        // the guards that stay, by what produced the result
+        for f in &module.functions {
+            let mut defs: HashMap<Temp, String> = HashMap::new();
+            for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                let d = match i {
+                    Instruction::Call { dst, callee: CallTarget::Named(n), .. } => Some((*dst, format!("call {n}"))),
+                    Instruction::Call { dst, callee: CallTarget::Direct(g), .. } => Some((*dst, format!("call direct fn#{} (may return an arg: {})", g.0, ret.get(g).copied().unwrap_or(true)))),
+                    Instruction::Call { dst, callee: CallTarget::Indirect(_), .. } => Some((*dst, "call indirect".to_string())),
+                    Instruction::CallIntrinsic { dst, intrinsic, .. } => Some((*dst, format!("intrinsic {intrinsic:?}"))),
+                    _ => None,
+                };
+                if let Some((t, d)) = d {
+                    defs.insert(t, d);
+                }
+            }
+            for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                if let Instruction::FreeBoxShellIfDistinct { other, .. } = i {
+                    eprintln!("[box-shell] guard stays: {}", defs.get(other).cloned().unwrap_or_else(|| "not a call result".into()));
                 }
             }
         }
