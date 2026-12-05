@@ -42358,7 +42358,9 @@ fn run_rc_insert(source: &str, asan: bool) -> Option<Vec<String>> {
     let mut cmd = lin_cmd();
     cmd.env("LIN_RC_INSERT", "1").env("LIN_VERIFY_RC", "exact");
     if asan {
-        cmd.env("LIN_SANITIZE", "address");
+        // `lin_cmd()` points `LIN_RUNTIME_LIB` at the mimalloc runtime, which `lin build` prefers over the
+        // ASan one: drop it so the ASan runtime (mimalloc-free, instrumented) is what gets linked.
+        cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
     }
     let compile = cmd
         .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
@@ -42390,6 +42392,23 @@ print(run(rec))
 "#;
     for asan in [false, true] {
         if let Some(output) = run_rc_insert(src, asan) {
+            assert_eq!(output, vec!["old7"]);
+        }
+    }
+    // The original review repro: the record is a captured `var` (a cell), not a parameter.
+    let cell = r#"import { print } from "std/io"
+import { for, count, take } from "std/iter"
+type Rec = { "name": String }
+val run = (n: Int32): String =>
+  var rec: Rec = { "name": "old${n}" }
+  val r = rec
+  val nm = r["name"]
+  count(0).take(3).for(i => rec["name"] = "new${i}")
+  nm
+print(run(7))
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_rc_insert(cell, asan) {
             assert_eq!(output, vec!["old7"]);
         }
     }

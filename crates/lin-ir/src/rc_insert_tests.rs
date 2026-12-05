@@ -35,6 +35,7 @@ fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Ty
         substr_fuse: HashMap::new(),
         getset_fuse: HashSet::new(),
         rc_inserted: false,
+        read_parent: std::collections::HashMap::new(),
     }
 }
 
@@ -289,11 +290,56 @@ fn a_class_with_an_unknown_use_is_left_to_the_lowerer() {
     assert_eq!((count(&f, true), count(&f, false)), (1, 1), "untouched");
 }
 
+fn fresh_of(f: &LinFunction) -> Vec<usize> {
+    f.blocks
+        .iter()
+        .find_map(|b| match &b.terminator {
+            Terminator::TailCall { fresh, .. } => Some(fresh.clone()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// A tail call is a back edge into the parameter slots: a passed-through parameter costs nothing and is
+/// not `fresh`; a fresh value is moved in (no RC) and marked `fresh`, so the slot's old value is dropped.
 #[test]
-fn a_function_with_a_tail_call_is_left_alone() {
+fn a_tail_call_moves_a_fresh_argument_and_passes_a_parameter_through() {
+    let f = run_one(func(
+        vec![blk(0, vec![make(1)], Terminator::TailCall { args: vec![Temp(0), Temp(1)], fresh: vec![] })],
+        vec![(Temp(0), arr()), (Temp(2), arr())],
+        vec![(Temp(1), arr())],
+        Type::Null,
+    ));
+    assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
+    assert_eq!(fresh_of(&f), vec![1]);
+}
+
+/// A parameter handed to a DIFFERENT slot (or a view of one) is borrowed: it is retained, and `fresh`.
+#[test]
+fn a_tail_call_retains_a_borrowed_argument_for_another_slot() {
+    let f = run_one(func(
+        vec![blk(0, vec![], Terminator::TailCall { args: vec![Temp(1), Temp(0)], fresh: vec![] })],
+        vec![(Temp(0), arr()), (Temp(1), arr())],
+        vec![],
+        Type::Null,
+    ));
+    assert_eq!((count(&f, true), count(&f, false)), (2, 0), "{f:#?}");
+    assert_eq!(fresh_of(&f), vec![0, 1]);
+}
+
+/// A function-typed parameter is owned by the callee, which the back edge does not model: left alone.
+#[test]
+fn a_tail_call_function_with_a_function_parameter_is_left_alone() {
+    use lin_check::types::LambdaSet;
+    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top };
     let mut t = temps(1, arr());
     t.push((Temp(1), Type::Int64));
-    let f = run_one(func(vec![blk(0, vec![make(0), len(1, 0)], Terminator::TailCall { args: vec![Temp(1)], fresh: vec![] })], vec![], t, Type::Int64));
+    let f = run_one(func(
+        vec![blk(0, vec![make(0), len(1, 0)], Terminator::TailCall { args: vec![Temp(2)], fresh: vec![] })],
+        vec![(Temp(2), fun)],
+        t,
+        Type::Int64,
+    ));
     assert_eq!((count(&f, true), count(&f, false)), (0, 0));
 }
 
@@ -555,4 +601,58 @@ fn an_unbox_to_a_managed_value_is_owned_or_pinned_from_the_conversion_table() {
     ));
     // the unboxed array is an alias of the box's payload: one retain at the read, one release after its use
     assert_eq!((count(&f, true), count(&f, false)), (1, 1), "{f:#?}");
+}
+
+fn map_ty() -> Type {
+    Type::Map { key: Box::new(Type::Str), value: Box::new(Type::Int32), name: None }
+}
+
+/// Review of #334: only an exact `M | Null` source is a bare payload unbox (a borrow, pinned by the pass);
+/// any other source reaches a typed map through `lin_to_map`, a +1 the pass owns, so it must not also pin.
+#[test]
+fn a_map_unbox_is_owned_unless_the_source_is_exactly_map_or_null() {
+    let wider = Type::Union(vec![map_ty(), Type::Int32, Type::Null]);
+    let exact = Type::Union(vec![map_ty(), Type::Null]);
+    for (from, retains) in [(wider, 0), (exact, 1)] {
+        let t = vec![(Temp(0), from.clone()), (Temp(1), map_ty()), (Temp(2), Type::Int64)];
+        let f = run_one(func(
+            vec![blk(
+                0,
+                vec![
+                    Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: from.clone() },
+                    Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: from.clone(), to_ty: map_ty() },
+                    Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::Length, args: vec![Temp(1)], ret_ty: Type::Int64 },
+                ],
+                Terminator::Return(Some(Temp(2))),
+            )],
+            vec![],
+            t,
+            Type::Int64,
+        ));
+        assert_eq!((count(&f, true), count(&f, false)), (retains, 1), "{from:?}\n{f:#?}");
+    }
+}
+
+/// Review of #334: the shell of an ALIAS of the box is freed on its own too.
+#[test]
+fn an_unbox_of_a_box_whose_alias_has_its_shell_freed_is_left_to_the_lowerer() {
+    let t = vec![(Temp(0), any_val()), (Temp(1), any_val()), (Temp(2), arr())];
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: any_val() },
+                Instruction::Copy { dst: Temp(1), src: Temp(0) },
+                Instruction::Coerce { dst: Temp(2), src: Temp(0), from_ty: any_val(), to_ty: arr() },
+                Instruction::Retain { val: Temp(2), ty: arr() },
+                Instruction::FreeBoxShell { val: Temp(1) },
+                Instruction::Release { val: Temp(2), ty: arr() },
+            ],
+            Terminator::Return(None),
+        )],
+        vec![],
+        t,
+        Type::Null,
+    ));
+    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "untouched:\n{f:#?}");
 }

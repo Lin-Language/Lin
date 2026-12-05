@@ -1596,6 +1596,7 @@ mod tests {
             substr_fuse: HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         }
     }
 

@@ -756,6 +756,10 @@ pub struct LinFunction {
     /// are then placed by liveness (a parent can be released at its last use), and `rc_elide` must not
     /// pair a retain with a release across a release of another value.
     pub rc_inserted: bool,
+    /// Set by `rc_insert`: a borrowed read of an unmanaged value (a boxed union element), or a clone of
+    /// one, mapped to the managed container it points into, which the pass keeps alive until the temp's
+    /// last use. `rc_elide` uses it to tell which writes can invalidate such a read.
+    pub read_parent: HashMap<Temp, Temp>,
 }
 
 impl LinFunction {
