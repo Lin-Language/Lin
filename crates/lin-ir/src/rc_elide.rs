@@ -905,7 +905,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((clone_block_idx, i));
                     }
-                    if src_instr_invalidates(src, instr) {
+                    if fieldget_src_invalidates(src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -927,7 +927,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((bi, i));
                     }
-                    if src_instr_invalidates(src, instr) {
+                    if fieldget_src_invalidates(src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -948,7 +948,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((release_block_idx, i));
                     }
-                    if src_instr_invalidates(src, instr) {
+                    if fieldget_src_invalidates(src, instr) {
                         all_clean = false;
                         break;
                     }

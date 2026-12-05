@@ -231,6 +231,7 @@ fn alias_boxed(ty: &Type) -> bool {
 fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a> {
     let mut shelled = HashSet::new();
     let mut candidates: Vec<(Temp, Temp)> = Vec::new();
+    let mut read_candidates: Vec<(Temp, Temp)> = Vec::new();
     for b in &func.blocks {
         for i in &b.instructions {
             match i {
@@ -239,6 +240,18 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
                 }
                 Instruction::Coerce { dst, src, from_ty, to_ty } if alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) => {
                     candidates.push((*dst, *src));
+                }
+                // a borrowed read whose result is a pointer the pass does not manage (a boxed union
+                // element) points into its container
+                Instruction::Index { dst, object, result_ty, .. } | Instruction::FieldGet { dst, object, result_ty, .. }
+                    if !managed_ty(result_ty) && !is_value_ty(result_ty) && func.temp_types.get(object).is_some_and(managed_ty) =>
+                {
+                    read_candidates.push((*dst, *object));
+                }
+                Instruction::SealedArrayFieldGet { dst, array, result_ty, .. } | Instruction::BoxedArrayFieldGet { dst, array, result_ty, .. }
+                    if !managed_ty(result_ty) && !is_value_ty(result_ty) && func.temp_types.get(array).is_some_and(managed_ty) =>
+                {
+                    read_candidates.push((*dst, *array));
                 }
                 _ => {}
             }
@@ -295,6 +308,64 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
             }
         }
         box_parent.insert(dst, src);
+    }
+    // Borrowed union reads: the pointer is only ever READ at an instant (cloned, retained, compared,
+    // passed to a borrowing call, copied into a container), so keeping the container alive until its last
+    // use is all that is needed; it must never escape (return, phi, closure capture, cell / global store).
+    'read: for (dst, container) in read_candidates {
+        if def_count.get(&dst) != Some(&1) {
+            continue;
+        }
+        for b in &func.blocks {
+            for i in &b.instructions {
+                if !crate::liveness::instr_use_def(i).0.contains(&dst) {
+                    continue;
+                }
+                let ok = match i {
+                    Instruction::CloneBox { src, .. } => *src == dst,
+                    Instruction::Retain { val, .. } | Instruction::Release { val, .. } => *val == dst,
+                    Instruction::Binary { .. } | Instruction::IsType { .. } | Instruction::SumTagEq { .. } | Instruction::HasPattern { .. } | Instruction::MatchesSchema { .. } => true,
+                    Instruction::Unbox { .. } => true,
+                    Instruction::Coerce { from_ty, to_ty, .. } => matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox)),
+                    Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
+                    Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
+                    Instruction::Call { callee, ret_ty, args, .. } => {
+                        !matches!(ret_ty, Type::Function { .. })
+                            && match callee {
+                                CallTarget::Direct(_) => true,
+                                CallTarget::Named(n) => !n.starts_with("lin_"),
+                                CallTarget::Indirect(_) => false,
+                            }
+                            && args.contains(&dst)
+                    }
+                    Instruction::CallIntrinsic { intrinsic, args, .. } => {
+                        !matches!(intrinsic, Intrinsic::Worker)
+                            && intrinsic_conventions(intrinsic).is_some_and(|c| {
+                                args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
+                            })
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    continue 'read;
+                }
+            }
+            let term_uses = match &b.terminator {
+                Terminator::Return(Some(t)) => *t == dst,
+                Terminator::CondJump { cond, .. } => *cond == dst,
+                Terminator::Switch { val, .. } => *val == dst,
+                Terminator::TailCall { args, .. } => args.contains(&dst),
+                _ => false,
+            };
+            if term_uses {
+                continue 'read;
+            }
+        }
+        // a phi operand
+        let phi_use = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| *t == dst)));
+        if !phi_use {
+            box_parent.insert(dst, container);
+        }
     }
     Cx { arity, box_parent, shelled }
 }
@@ -545,7 +616,10 @@ fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)>
         }
         FreeCell { cell, .. } => v.push((*cell, Use::Unknown("cell"))),
         // Hand-placed RC: stripped for the classes this pass takes, so not a use.
-        Retain { .. } | Release { .. } => {}
+        Retain { val, .. } | Release { val, .. } => {
+            // not a use of a class (stripped for taken ones), but a read of an alias box / union read
+            v.push((*val, Use::Borrow));
+        }
         CloneBox { src, .. } => v.push((*src, Use::Unknown("clone box"))),
         FreeBoxShell { val } => v.push((*val, Use::Unknown("box shell"))),
         FreeBoxShellIfDistinct { val, other } | ReleaseIfDistinct { val, other } | ReleaseRawIfDistinct { val, other, .. } => {
@@ -731,8 +805,19 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     if func.blocks.is_empty() {
         return;
     }
-    // Tail calls re-enter through codegen's parameter-slot machinery; v1 leaves such functions alone.
-    if func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+    // A self tail call is a back edge into the parameter slots (codegen's TCO). Its protocol, which the
+    // pass relies on: the entry values of the parameters are borrowed; every `TailCall` argument is stored
+    // into its slot, which from then on OWNS it, and the slot's previous loop-owned value is released
+    // unless a new argument aliases it (an argument listed in `fresh` is exempt from that guard). So a
+    // tail argument is a CONSUME, except an argument that is just its own parameter passed through
+    // unchanged (the slot keeps what it has); every consumed argument carries its own +1 and is marked
+    // `fresh`, so the old value is always dropped. Function-typed parameters are owned by the callee, which
+    // the back edge does not model: such functions are left to the lowerer.
+    let has_tail_call = func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
+    if has_tail_call && func.user_params().iter().any(|(_, ty)| matches!(ty, Type::Function { .. })) {
+        let n = func.temp_types.values().filter(|t| managed_ty(t)).count();
+        stats.classes += n;
+        *stats.reasons.entry("tail-call function with function parameters".to_string()).or_insert(0) += n;
         return;
     }
 
@@ -804,6 +889,11 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             // element, say) points into its container: the container must outlive it, and only the
             // lowerer's scope-exit release knows how long that is.
             let borrowed_from: Vec<Temp> = match i {
+                Instruction::Index { dst, .. } | Instruction::FieldGet { dst, .. } | Instruction::SealedArrayFieldGet { dst, .. } | Instruction::BoxedArrayFieldGet { dst, .. }
+                    if cx.box_parent.contains_key(dst) =>
+                {
+                    vec![]
+                }
                 Instruction::Index { object, result_ty, .. } | Instruction::FieldGet { object, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*object],
                 Instruction::SealedArrayFieldGet { array, result_ty, .. } | Instruction::BoxedArrayFieldGet { array, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*array],
                 Instruction::CallIntrinsic { args, ret_ty, .. }
@@ -1037,6 +1127,20 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
         };
         match &b.terminator {
             Terminator::Return(Some(t)) => add(*t, &mut te),
+            Terminator::TailCall { args, .. } => {
+                for (i, a) in args.iter().enumerate() {
+                    let pass_through = cls(*a).is_some() && func.user_params().get(i).and_then(|(p, _)| cls(*p)) == cls(*a);
+                    if pass_through {
+                        if let Some(c) = cls(*a) {
+                            if classes[c].ok() && !classes[c].immortal() && !te.borrow.iter().any(|(x, _)| *x == c) {
+                                te.borrow.push((c, *a));
+                            }
+                        }
+                    } else {
+                        add(*a, &mut te);
+                    }
+                }
+            }
             Terminator::Jump(s) => {
                 if let Some(sb) = func.block(*s) {
                     for i in sb.instructions.iter().take_while(|i| matches!(i, Instruction::Phi { .. })) {
@@ -1334,6 +1438,28 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                 span: None,
                 instr_spans: vec![None; len],
             });
+        }
+    }
+    // every consumed tail argument carries its own reference: drop the slot's old value unconditionally
+    for bi in 0..func.blocks.len() {
+        let consumed: Vec<usize> = match &func.blocks[bi].terminator {
+            Terminator::TailCall { args, .. } => args
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| {
+                    cls(**a).is_some_and(|c| classes[c].ok() && !classes[c].immortal())
+                        && func.user_params().get(*i).and_then(|(p, _)| cls(*p)) != cls(**a)
+                })
+                .map(|(i, _)| i)
+                .collect(),
+            _ => continue,
+        };
+        if let Terminator::TailCall { fresh, .. } = &mut func.blocks[bi].terminator {
+            for i in consumed {
+                if !fresh.contains(&i) {
+                    fresh.push(i);
+                }
+            }
         }
     }
     stats.retains += n_ret;
