@@ -140,8 +140,10 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         llvm_fn: FunctionValue<'ctx>,
         owns_flag: PointerValue<'ctx>,
+        definite_flag: Option<PointerValue<'ctx>>,
         old: PointerValue<'ctx>,
         new_ptrs: &[PointerValue<'ctx>],
+        entry_ptrs: &[PointerValue<'ctx>],
         ty: &Type,
         repr: &Repr,
     ) {
@@ -156,6 +158,22 @@ impl<'ctx> Codegen<'ctx> {
             let np_int = self.builder.ptr_to_int(*np, i64_ty, "tco_new_i");
             let ne = self.builder.int_compare(IntPredicate::NE, old_int, np_int, "tco_ne");
             differs = self.builder.and(differs, ne, "tco_diff");
+        }
+        // #337: an entry pointer is the caller's borrowed value, so a slot that merely holds one must not release it.
+        // A slot whose value arrived as a `fresh` argument is DEFINITELY owned (its own +1), even when it equals an
+        // entry pointer (`val q = b[0]; f(q, b, ..)`), and then only the new-argument guard applies.
+        if !entry_ptrs.is_empty() {
+            let mut ent_ok = self.context.bool_type().const_int(1, false);
+            for ep in entry_ptrs {
+                let ent_int = self.builder.ptr_to_int(*ep, i64_ty, "tco_ent_i");
+                let ne = self.builder.int_compare(IntPredicate::NE, old_int, ent_int, "tco_entne");
+                ent_ok = self.builder.and(ent_ok, ne, "tco_entok");
+            }
+            if let Some(df) = definite_flag {
+                let def = self.builder.load(bool_ty, df, "tco_def").into_int_value();
+                ent_ok = self.builder.or(ent_ok, def, "tco_entdef");
+            }
+            differs = self.builder.and(differs, ent_ok, "tco_diffent");
         }
         let rel_bb = self.context.append_basic_block(llvm_fn, "tco_rel");
         let cont_bb = self.context.append_basic_block(llvm_fn, "tco_relcont");
@@ -192,6 +210,7 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         llvm_fn: FunctionValue<'ctx>,
         owns_flag: PointerValue<'ctx>,
+        definite_flag: Option<PointerValue<'ctx>>,
         slot_val: PointerValue<'ctx>,
         entry_ptrs: &[PointerValue<'ctx>],
         ty: &Type,
@@ -205,10 +224,19 @@ impl<'ctx> Codegen<'ctx> {
         let slot_int = self.builder.ptr_to_int(slot_val, i64_ty, "tco_fslot_i");
         // Don't release a value that is ANY borrowed entry param (the caller owns/frees them) — a
         // pass-through OR permuted-between-slots param ends the loop still holding a borrowed value.
-        for ep in entry_ptrs {
-            let ent_int = self.builder.ptr_to_int(*ep, i64_ty, "tco_fent_i");
-            let ne = self.builder.int_compare(IntPredicate::NE, slot_int, ent_int, "tco_fentne");
-            cond = self.builder.and(cond, ne, "tco_fentdiff");
+        if !entry_ptrs.is_empty() {
+            let mut ent_ok = bool_ty.const_int(1, false);
+            for ep in entry_ptrs {
+                let ent_int = self.builder.ptr_to_int(*ep, i64_ty, "tco_fent_i");
+                let ne = self.builder.int_compare(IntPredicate::NE, slot_int, ent_int, "tco_fentne");
+                ent_ok = self.builder.and(ent_ok, ne, "tco_fentdiff");
+            }
+            // a slot that holds a `fresh` argument owns its own +1 even when it equals an entry pointer (#337)
+            if let Some(df) = definite_flag {
+                let def = self.builder.load(bool_ty, df, "tco_fdef").into_int_value();
+                ent_ok = self.builder.or(ent_ok, def, "tco_fentdef");
+            }
+            cond = self.builder.and(cond, ent_ok, "tco_fentall");
         }
         let rel_bb = self.context.append_basic_block(llvm_fn, "tco_frel");
         let cont_bb = self.context.append_basic_block(llvm_fn, "tco_frelcont");
