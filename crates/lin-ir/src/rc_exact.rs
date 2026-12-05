@@ -644,7 +644,7 @@ fn consume_if_heap(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &
 /// (the lowerer retains and registers it itself) except where codegen projects/materialises it into a
 /// new value: a packed record or record array, a sum node, a nullable record, or a union-receiver
 /// string-key read (`lower::expr`, the `Index` arm: `union_str_key_owned`, `result_is_fresh_owned`).
-fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
+pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
     use crate::lower::{is_nullable_sealed_record, is_nullable_sum, is_sealed_scalar_array, is_sealed_scalar_repr};
     if lin_check::classify::classify(result_ty).is_boxed_union() {
         return index_result_convention(obj_ty, key_ty) == Convention::Own;

@@ -457,6 +457,9 @@ impl<'ctx> Codegen<'ctx> {
         // By this point `self.import_named_convs` already contains all previously compiled
         // imports' conventions (they are extended above, before this call). The compilation
         // order follows the import graph, so dependencies are compiled before dependents.
+        if lin_ir::rc_insert::enabled() {
+            lin_ir::rc_insert::run(&mut ir_module);
+        }
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
         // their Retain/Release emission (imports get the same analysis as the main module).
@@ -465,6 +468,7 @@ impl<'ctx> Codegen<'ctx> {
         // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
         lin_ir::escape::analyze_cells(&mut ir_module);
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
         // OFF by default. Runs over each IMPORTED module's final lowered IR too (so the corpus run
         // covers std/* + example imports). Never mutates the IR.

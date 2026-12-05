@@ -506,8 +506,26 @@ fn instr_is_interference(
         | Instruction::MakeCell { .. }
         | Instruction::CellSet { .. }
         | Instruction::IndexSet { .. }
+        // A field write drops the slot's previous value: a retained borrowed read of that slot is the
+        // only thing keeping the old value alive across the write (see the arm below, `rc_insert` only).
         | Instruction::GlobalValSet { .. } => true,
+        Instruction::FieldSet { .. } if crate::rc_insert::enabled() => true,
         Instruction::Release { val, .. } if *val == temp => true,
+        // A release of ANOTHER value can free the container `temp` was read out of (a borrowed field /
+        // element view), leaving the retain as the only thing keeping `temp` alive. Hand placement
+        // always released a parent after its children; the insertion pass (`rc_insert`) releases it at
+        // its last use, so under `LIN_RC_INSERT` every release is interference. (Off by default: the
+        // stricter rule would add runtime releases to the hand-placed IR, see the IR snapshot gate.)
+        Instruction::Release { .. }
+        | Instruction::ReleaseIfDistinct { .. }
+        | Instruction::ReleaseRawIfDistinct { .. }
+        | Instruction::FreeBoxShell { .. }
+        | Instruction::FreeBoxShellIfDistinct { .. }
+        | Instruction::FreeCell { .. }
+            if crate::rc_insert::enabled() =>
+        {
+            true
+        }
         // An intervening SECOND Retain of the same temp disqualifies eliding ACROSS it:
         // the one-to-one pairing of this Retain to a later Release would otherwise span a
         // sibling Retain whose own Release lies further on. Treating it as interference keeps
@@ -1119,7 +1137,7 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, V
                         all_clean = false;
                         break;
                     }
-                    if src_instr_invalidates(container, instr) {
+                    if fieldget_src_invalidates(container, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1137,7 +1155,7 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, V
                         all_clean = false;
                         break;
                     }
-                    if src_instr_invalidates(container, instr) {
+                    if fieldget_src_invalidates(container, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1155,7 +1173,7 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, V
                         all_clean = false;
                         break;
                     }
-                    if src_instr_invalidates(container, instr) {
+                    if fieldget_src_invalidates(container, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1230,6 +1248,26 @@ fn src_instr_invalidates(src: Temp, instr: &Instruction) -> bool {
     }
     let (_, defs) = crate::liveness::instr_use_def(instr);
     defs.contains(&src)
+}
+
+/// The stricter form used when eliding a borrowed FieldGet read's Retain/Release pair: besides what
+/// [`src_instr_invalidates`] rejects, a write into a container drops the slot's previous value, and a
+/// release of ANY other value can free the container the read points into (the insertion pass releases
+/// a parent as soon as its last use is over). Neither mentions the read's result, so the use-based
+/// interference check cannot see them.
+fn fieldget_src_invalidates(src: Temp, instr: &Instruction) -> bool {
+    (crate::rc_insert::enabled() && matches!(
+        instr,
+        Instruction::Release { .. }
+            | Instruction::ReleaseIfDistinct { .. }
+            | Instruction::ReleaseRawIfDistinct { .. }
+            | Instruction::FreeBoxShell { .. }
+            | Instruction::FreeBoxShellIfDistinct { .. }
+            | Instruction::FieldSet { .. }
+            | Instruction::IndexSet { .. }
+            | Instruction::CellSet { .. }
+            | Instruction::GlobalValSet { .. }
+    )) || src_instr_invalidates(src, instr)
 }
 
 /// Find the Release for `dst` using the idom post-dominator chain, starting from

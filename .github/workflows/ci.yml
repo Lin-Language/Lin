@@ -156,6 +156,15 @@ jobs:
           LIN_VERIFY_RC: exact
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
+      - name: Ownership insertion pass over the corpus (LIN_RC_INSERT=1)
+        # ADR-126: the insertion pass derives retains and releases from liveness for the classes it
+        # takes and strips the lowerer's. Until it is the default, run the corpus through it, with
+        # the exact verifier checking its output.
+        env:
+          LIN_RC_INSERT: "1"
+          LIN_VERIFY_RC: exact
+        run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
+
       - name: Type-check the RAPTOR port (every module and entry point)
         # The typed RAPTOR port is the reference workload for the simplification programme.
         # CI only compiles it and runs its unit tests; the full
