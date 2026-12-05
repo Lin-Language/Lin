@@ -2756,8 +2756,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // (§6.1); we fall through to the generic path which the codegen handles (object branch),
             // but a sealed record can never carry an extra field, so this is effectively a no-op
             // write — still safer to route present fields here and leave the rest to the fallback.
-            let boxed_elem_write = boxed_array_elem_write(object, key, obj_ty);
-            if boxed_elem_write.is_none() && is_sealed_scalar_repr(obj_ty) {
+            let boxed_elem_write = is_boxed_elem_write(object, key, obj_ty);
+            if !boxed_elem_write && is_sealed_scalar_repr(obj_ty) {
                 if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
                     let present = matches!(obj_ty,
                         Type::Object { fields, .. } if fields.contains_key(name));
@@ -2840,36 +2840,19 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // codegen routes the leaf set off this type, so adopt the vivify-returned one when it fires.
             let mut obj_ty = obj_ty.clone();
             let (obj_temp, key_temp, val_temp) =
-                if let Some((array, idx, elem_map_ty)) = &boxed_elem_write {
-                    // `rows[i]["f"] = v` over a BOXED `Object[]` of a record (one that is not array-packable):
-                    // the element is a shared `LinMap`, so the write goes to THAT map (reference semantics,
-                    // like a packed array's aliased element) instead of to a projected copy that is then
-                    // dropped. The element is read as an owned (+1) unsealed object and set generically.
-                    let (array_temp, idx_temp) = if lower_container_base_borrowed_check(array, ctx) {
-                        let i = lower_expr(idx, builder, ctx);
-                        let a = lower_container_base_borrowed(array, builder, ctx)
-                            .unwrap_or_else(|| lower_expr(array, builder, ctx));
-                        (a, i)
-                    } else {
-                        let a = lower_expr(array, builder, ctx);
-                        let i = lower_expr(idx, builder, ctx);
-                        (a, i)
-                    };
-                    let elem = builder.alloc_temp(elem_map_ty.clone());
-                    builder.emit(Instruction::Index {
-                        dst: elem,
-                        object: array_temp,
-                        key: idx_temp,
-                        obj_ty: Type::Array(Box::new(elem_map_ty.clone())),
-                        key_ty: idx.ty(),
-                        result_ty: elem_map_ty.clone(),
-                        nonneg: false,
-                        proven_inbounds: false,
-                    });
-                    builder.register_owned(elem, elem_map_ty.clone());
-                    obj_ty = elem_map_ty.clone();
+                if boxed_elem_write {
+                    // `rows[i]["f"] = v` (or a nested `rows[i]["pt"]["x"] = v`) over a BOXED `Object[]` of
+                    // records (one that is not array-packable): the element is a shared dynamic record, so
+                    // the write goes to THAT element (reference semantics, like a packed array's aliased
+                    // element) instead of to a projected copy that is then dropped. The key and the value
+                    // are lowered first; the element chain is read last as an owned `AnyVal` box and set
+                    // through the dynamic path, which dispatches on the element's tag (`TAG_MAP` and
+                    // `TAG_RECORD` both write in place).
                     let key_temp = lower_expr(key, builder, ctx);
                     let val_temp = lower_expr(value, builder, ctx);
+                    let elem = lower_boxed_elem_chain(object, builder, ctx)
+                        .expect("is_boxed_elem_write guarantees a lowerable chain");
+                    obj_ty = Type::TypeVar(u32::MAX);
                     (elem, key_temp, val_temp)
                 } else if lower_container_base_borrowed_check(object, ctx) {
                     let key_temp = lower_expr(key, builder, ctx);
@@ -3038,30 +3021,77 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
 
 use crate::repr::index_receiver_is_map;
 
-/// `rows[i]["f"] = v` where `rows` is an array of a sealed record that is NOT array-packable (a boxed
-/// `Object[]`, e.g. a record with a sum-typed field) and `"f"` is a declared field: the array, the index
-/// expression and the element's UNSEALED object type, so the write can target the shared element map.
-/// `None` for a packed array (its element is the shared struct) or anything else.
-fn boxed_array_elem_write<'a>(
-    object: &'a TypedExpr,
-    key: &TypedExpr,
-    obj_ty: &Type,
-) -> Option<(&'a TypedExpr, &'a TypedExpr, Type)> {
-    let TypedExpr::Index { object: array, key: idx, .. } = object else { return None };
-    let TypedExpr::StringLit(name, _, _) = key else { return None };
-    if !is_sealed_scalar_repr(obj_ty) {
-        return None;
+/// True for the element chain `rows[i]` / `rows[i]["pt"]` / ... over a BOXED `Object[]` of a sealed record
+/// (an array that is not array-packable): every step is an `Index` whose base is either that array or
+/// a sealed record read by a literal field name that is itself such a chain.
+fn is_boxed_elem_chain(e: &TypedExpr) -> bool {
+    let TypedExpr::Index { object: base, key, .. } = e else { return false };
+    let bt = base.ty();
+    if let Type::Array(el) = &bt {
+        return is_sealed_scalar_repr(el) && !is_sealed_scalar_array(&bt);
     }
-    let arr_ty = array.ty();
-    let Type::Array(elem) = &arr_ty else { return None };
-    if !is_sealed_scalar_repr(elem) || is_sealed_scalar_array(&arr_ty) {
-        return None;
+    if is_sealed_scalar_repr(&bt) {
+        if let (TypedExpr::StringLit(n, _, _), Type::Object { fields, .. }) = (key.as_ref(), &bt) {
+            return fields.contains_key(n.as_str()) && is_boxed_elem_chain(base);
+        }
     }
-    let Type::Object { fields, .. } = elem.as_ref() else { return None };
-    if !fields.contains_key(name.as_str()) {
-        return None;
+    false
+}
+
+/// `chain["f"] = v` where `chain` is a boxed-array element chain (`is_boxed_elem_chain`) and `"f"` is a
+/// declared field of the record it yields.
+fn is_boxed_elem_write(object: &TypedExpr, key: &TypedExpr, obj_ty: &Type) -> bool {
+    let TypedExpr::StringLit(name, _, _) = key else { return false };
+    let Type::Object { fields, .. } = obj_ty else { return false };
+    is_sealed_scalar_repr(obj_ty) && fields.contains_key(name.as_str()) && is_boxed_elem_chain(object)
+}
+
+/// Lower a boxed-array element chain to an OWNED `AnyVal` box that SHARES the element's record:
+/// the element read is a tagged-array get (a retained box over the same map / record), a field step is a
+/// dynamic string-key get on that box. Writing through the box therefore writes the array's element.
+fn lower_boxed_elem_chain(e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
+    let TypedExpr::Index { object: base, key, .. } = e else { return None };
+    let any = Type::TypeVar(u32::MAX);
+    let bt = base.ty();
+    if let Type::Array(_) = &bt {
+        let (array_temp, idx_temp) = if lower_container_base_borrowed_check(base, ctx) {
+            let i = lower_expr(key, builder, ctx);
+            let a = lower_container_base_borrowed(base, builder, ctx).unwrap_or_else(|| lower_expr(base, builder, ctx));
+            (a, i)
+        } else {
+            let a = lower_expr(base, builder, ctx);
+            let i = lower_expr(key, builder, ctx);
+            (a, i)
+        };
+        let elem = builder.alloc_temp(any.clone());
+        builder.emit(Instruction::Index {
+            dst: elem,
+            object: array_temp,
+            key: idx_temp,
+            obj_ty: Type::Array(Box::new(any.clone())),
+            key_ty: key.ty(),
+            result_ty: any.clone(),
+            nonneg: false,
+            proven_inbounds: false,
+        });
+        builder.register_owned(elem, any);
+        return Some(elem);
     }
-    Some((array.as_ref(), idx.as_ref(), Type::Object { fields: fields.clone(), sealed: false, name: None }))
+    let parent = lower_boxed_elem_chain(base, builder, ctx)?;
+    let key_temp = lower_expr(key, builder, ctx);
+    let child = builder.alloc_temp(any.clone());
+    builder.emit(Instruction::Index {
+        dst: child,
+        object: parent,
+        key: key_temp,
+        obj_ty: any.clone(),
+        key_ty: key.ty(),
+        result_ty: any.clone(),
+        nonneg: false,
+        proven_inbounds: false,
+    });
+    builder.register_owned(child, any);
+    Some(child)
 }
 
 /// True when an index-set destination container stores BOXED (`TaggedVal`) slots, so a raw nullable

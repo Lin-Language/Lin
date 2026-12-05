@@ -109,7 +109,7 @@ impl<'ctx> Codegen<'ctx> {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     format!("{}", fty).hash(&mut h);
                     format!("~{:x}", h.finish())
-                } else if matches!(fty, Type::Object { .. } | Type::Array(_)) {
+                } else if matches!(fty, Type::Object { .. } | Type::Array(_)) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode) {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     format!("{:?}", fty).hash(&mut h);
@@ -142,6 +142,14 @@ impl<'ctx> Codegen<'ctx> {
                     nested_ptrs.push(None);
                     continue;
                 }
+            }
+            // A sum-typed row carries the per-type PROJECTOR (`LinMap* -> *SumNode`, +1) in its nested
+            // slot: the runtime packs a `*SumNode` from a boxed source (a dynamic push / set of a record
+            // into a packed array) by calling it. (`named_desc_same` compares it by pointer.)
+            if Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode) {
+                let proj = self.get_or_build_sumnode_projector(fty);
+                nested_ptrs.push(Some(proj.as_global_value().as_pointer_value()));
+                continue;
             }
             nested_ptrs.push(Some(ptr_ty.const_null()));
         }

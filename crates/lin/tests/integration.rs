@@ -42137,3 +42137,102 @@ print(bs[1]["name"])
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["2000000", r#"{"x": 1999999, "y": 0}"#, "n1"]);
 }
+
+#[test]
+fn test_sum_field_array_dynamic_sinks_pack_sum_fields_326() {
+    // #329 review: a packed array of records with a sum-typed field (also one level down) accepts a record through every dynamic sink: an AnyVal set of a typed record, flatMap (a monomorphised push), a map literal and a record of a different layout.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { flatMap, map, for, range } from "std/iter"
+
+type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32 }
+type B = { "id": Int32, "shape": Shape }
+type Inner = { "s": Shape, "k": Int32 }
+type Outer = { "inner": Inner, "n": Int32 }
+
+val mk = (n: Int32): B => { "id": n, "shape": if n % 2 == 0 then { "kind": "c", "r": n } else { "kind": "s", "w": n, "h": 2 } }
+var bs: B[] = range(0, 4).map(i => mk(i))
+
+// 1. AnyVal set of a typed record
+var j: AnyVal = bs
+j[0] = bs[1]
+print(toString(j))
+
+// 2. flatMap through a monomorphised push
+val fm = bs.flatMap(b => [b])
+print(toString(fm.map(b => b["id"])))
+
+// 3. nested sum field one level down, via an AnyVal set
+val mo = (n: Int32): Outer => { "inner": { "s": { "kind": "c", "r": n }, "k": n }, "n": n }
+var os: Outer[] = [mo(0), mo(1)]
+var oj: AnyVal = os
+oj[0] = os[1]
+print(toString(oj))
+val ofm = os.flatMap(o => [o])
+print(toString(ofm.map(o => o["inner"]["k"])))
+
+// 4. a boxed (map) record into the packed array through AnyVal
+var mj: AnyVal = bs
+mj[2] = { "id": 77, "shape": { "kind": "s", "w": 3, "h": 4 } }
+print(toString(mj))
+
+// 5. a record of a DIFFERENT layout (reordered fields) set through AnyVal: rebuilt through a map, the sum
+// field is packed from the boxed source by the sum's projector
+type BR = { "shape": Shape, "id": Int32 }
+val br: BR = { "shape": { "kind": "c", "r": 9 }, "id": 9 }
+var rj: AnyVal = bs
+rj[3] = br
+print(toString(rj))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[{"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 2, "shape": {"kind": "c", "r": 2}}, {"id": 3, "shape": {"kind": "s", "w": 3, "h": 2}}]"#,
+            r#"[1, 1, 2, 3]"#,
+            r#"[{"inner": {"s": {"kind": "c", "r": 1}, "k": 1}, "n": 1}, {"inner": {"s": {"kind": "c", "r": 1}, "k": 1}, "n": 1}]"#,
+            r#"[1, 1]"#,
+            r#"[{"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 77, "shape": {"kind": "s", "w": 3, "h": 4}}, {"id": 3, "shape": {"kind": "s", "w": 3, "h": 2}}]"#,
+            r#"[{"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 77, "shape": {"kind": "s", "w": 3, "h": 4}}, {"id": 9, "shape": {"kind": "c", "r": 9}}]"#,
+        ]
+    );
+}
+
+#[test]
+fn test_boxed_array_element_chain_writes_and_tag_record_elements_326() {
+    // #329 review: in an array that stays boxed, a write through `xs[i]["f"]` and the nested `xs[i]["pt"]["x"]` reaches the element, including an element stored as a boxed TAG_RECORD.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+
+type Pt = { "x": Int32, "y": Int32 }
+type A = { "v": Int32, "name": String, "pt": Pt, "b": Bb | Null }
+type Bb = { "w": Int32, "a": A | Null }
+
+val mk = (i: Int32): A => { "v": i, "name": "a${i}", "pt": { "x": i, "y": i }, "b": null }
+var xs: A[] = []
+range(0, 3).for(i => push(xs, mk(i)))
+xs[1]["v"] = 10
+xs[1]["name"] = "renamed"
+xs[2]["pt"]["x"] = 55
+xs[0]["pt"] = { "x": 7, "y": 8 }
+print("${xs[1]["v"]} ${xs[1]["name"]} ${xs[0]["name"]}")
+print("${toString(xs[2]["pt"])} ${toString(xs[0]["pt"])}")
+
+// a typed record stored into the boxed array through an AnyVal alias (a boxed TAG_RECORD element), then written through
+var j: AnyVal = xs
+j[0] = mk(40)
+xs[0]["v"] = 41
+xs[0]["pt"]["y"] = 42
+print("${xs[0]["v"]} ${toString(xs[0]["pt"])}")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"10 renamed a0"#,
+            r#"{"x": 55, "y": 2} {"x": 7, "y": 8}"#,
+            r#"41 {"x": 40, "y": 42}"#,
+        ]
+    );
+}
