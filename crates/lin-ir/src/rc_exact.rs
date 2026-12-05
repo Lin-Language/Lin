@@ -460,7 +460,10 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // The incoming value stays live after the merge (its own scope still releases it):
                     // the result is a borrowed view, unless the incoming holds a spare reference (an
                     // owning read retained for the merged value), which is handed to the result.
-                    let moved = !live_after.contains(&t) && a.is_some();
+                    // Liveness is per ALIAS CLASS: an incoming whose own temp is dead but whose class mate lives on (a
+                    // narrowing `Coerce` of `m[k]` that is released after the merge, #338) does not give up the class's
+                    // whole count: only the one reference the merged value is handed moves.
+                    let moved = !live_after.iter().any(|x| cx.rep(*x) == r) && a.is_some();
                     let given = if moved {
                         // A merged value no longer aliases a particular box: its retained references stand alone.
                         match a {
@@ -810,11 +813,12 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     consume_if_heap(cx, &mut st, *value, block, sink, "a field store")
                 }
             }
-            Instruction::IndexSet { value, key, obj_ty, .. } => {
+            Instruction::IndexSet { value, key, obj_ty, val_ty, .. } => {
                 let _ = key;
                 // `lin_array_set` moves a union element in; the map/object setters retain it instead.
                 if crate::lower::is_sealed_scalar_repr(obj_ty)
                     || (matches!(obj_ty, Type::Array(_)) && crate::lower::is_sealed_scalar_array(obj_ty))
+                    || crate::lower::index_set_source_stays_owned(obj_ty, val_ty)
                 {
                     // A packed record array copies the element and retains it (`lin_sealed_ptr_array_set`):
                     // the source record stays owned by the caller.

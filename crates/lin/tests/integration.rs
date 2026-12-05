@@ -42683,3 +42683,342 @@ total(1)
     }
     assert!(reference.is_some_and(|r| r.iter().any(|l| l == "s2")));
 }
+
+/// #337, default build and flag on: a self tail call that moves a BORROWED entry value into another slot
+/// (swap, 3-way rotation, pass-through next to a replaced slot, mixed tail sites; string, record and union
+/// slots) must never release the caller's value on a later back-edge. Run under ASan with the pass off and on.
+#[test]
+fn test_tail_call_slot_permutations_never_free_a_borrowed_entry() {
+    let swap_arrays = r#"import { print } from "std/io"
+import { length } from "std/array"
+val h = (xs: Int32[], ys: Int32[], n: Int32): Int32 =>
+  if n == 0 then length(xs) * 100 + length(ys)
+  else if n % 2 == 0 then h(ys, xs, n - 1)
+  else h(xs, [n, n], n - 1)
+print(h([1, 2, 3], [4], 5))
+print(h([1, 2, 3], [4], 4))
+val s = (xs: Int32[], ys: Int32[], n: Int32): Int32 =>
+  if n == 0 then length(xs) * 100 + length(ys) else s(ys, xs, n - 1)
+print(s([1, 2, 3], [4], 5))
+print(s([1, 2, 3], [4], 4))
+"#;
+    let rotate = r#"import { print } from "std/io"
+import { length } from "std/array"
+val r = (a: Int32[], b: Int32[], c: Int32[], n: Int32): Int32 =>
+  if n == 0 then length(a) * 10000 + length(b) * 100 + length(c)
+  else if n % 4 == 0 then r(b, c, a, n - 1)
+  else if n % 4 == 1 then r(a, [n], c, n - 1)
+  else if n % 4 == 2 then r(c, b, [n, n], n - 1)
+  else r(a, b, c, n - 1)
+print(r([1], [2, 2], [3, 3, 3], 3))
+print(r([1], [2, 2], [3, 3, 3], 7))
+print(r([1], [2, 2], [3, 3, 3], 12))
+"#;
+    let strings = r#"import { print } from "std/io"
+val mk = (n: Int32): String => "s${n}"
+val g = (a: String, b: String, c: String, n: Int32): String =>
+  if n == 0 then "${a}|${b}|${c}"
+  else if n % 5 == 1 then g(b, a, c, n - 1)
+  else if n % 5 == 2 then g(a, "${b}z", c, n - 1)
+  else if n % 5 == 3 then g(a, c, b, n - 1)
+  else if n % 5 == 4 then g(c, b, a, n - 1)
+  else g(a, "lit${n}", c, n - 1)
+print(g(mk(1), mk(2), mk(3), 11))
+print(g(mk(1), mk(2), mk(3), 4))
+print(g(mk(1), mk(2), mk(3), 9))
+"#;
+    let records_unions = r#"import { print } from "std/io"
+type Rec = { "name": String, "n": Int32 }
+val mkRec = (n: Int32): Rec => { "name": "r${n}", "n": n }
+val rr = (a: Rec, b: Rec, n: Int32): String =>
+  if n == 0 then "${a["name"]}/${b["name"]}"
+  else if n % 3 == 0 then rr(b, a, n - 1)
+  else if n % 3 == 1 then rr(a, { "name": "new${n}", "n": n }, n - 1)
+  else rr(b, b, n - 1)
+print(rr(mkRec(1), mkRec(2), 5))
+print(rr(mkRec(1), mkRec(2), 6))
+val mkU = (n: Int32): String | Int32 => if n % 2 == 0 then "u${n}" else n
+val uu = (a: String | Int32, b: String | Int32, n: Int32): String =>
+  if n == 0 then "${a}/${b}"
+  else if n % 2 == 0 then uu(b, a, n - 1)
+  else uu(a, mkU(n + 2), n - 1)
+print(uu(mkU(2), mkU(4), 5))
+print(uu(mkU(2), mkU(4), 6))
+"#;
+    for src in [swap_arrays, rotate, strings, records_unions] {
+        let mut reference: Option<Vec<String>> = None;
+        for insert in [false, true] {
+            for asan in [false, true] {
+                if let Some(output) = run_asan_case(src, asan, insert, false) {
+                    match &reference {
+                        None => reference = Some(output),
+                        Some(r) => assert_eq!(&output, r, "insert={insert} asan={asan}\n{src}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #338: shapes the exact ownership verifier used to reject on the RAPTOR port, each one either a real leak or a gap
+/// in the verifier's model. Built with `LIN_VERIFY_RC=exact` with the insertion pass off and on (a violation fails
+/// the build), then run.
+#[test]
+fn test_exact_verifier_accepts_the_raptor_ownership_shapes() {
+    // a packed record stored into a map slot of a union value type: the slot materialises its own box
+    let record_into_union_map = r#"import { print } from "std/io"
+type Transfer = { "to": Int32, "d": Int32 }
+type Conn = [Int32, Int32]
+type CI = { Int32: { UInt8: Conn | Transfer } }
+val setT = (r: CI, s: Int32, tr: Transfer, k: UInt8): Null =>
+  r[s] = r[s] ?? {}
+  r[s][k] = tr
+val run = (n: Int32): Int32 =>
+  val r: CI = {}
+  val t: Transfer = { "to": n, "d": 2 }
+  setT(r, 3, t, 0)
+  setT(r, 3, t, 1)
+  print("${t["to"]}")
+  n
+run(7)
+"#;
+    // `m[k].push(x)` over a map of packed-record arrays: the read is a fresh +1, not a borrow
+    let push_through_map_of_arrays = r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { parseUInt16 } from "std/number"
+type Tr = { "origin": String, "duration": UInt16 }
+val run = (n: Int32): Int32 =>
+  val transfers: { String: Tr[] } = {}
+  val addT = (row: AnyVal) =>
+    transfers[row["from"]] = transfers[row["from"]] ?? []
+    transfers[row["from"]].push({ "origin": row["from"], "duration": row["d"].parseUInt16() })
+  addT({ "from": "a${n}", "d": "5" })
+  addT({ "from": "a${n}", "d": "6" })
+  length(transfers["a${n}"] ?? [])
+print("${run(1)}")
+"#;
+    // `m[k] ?? default` over a map of packed records: the narrowing alias is released after the merge
+    let nullish_default_of_a_record = r#"import { print } from "std/io"
+type Svc = { "startDate": UInt32, "endDate": UInt32, "name": String }
+val emptySvc: Svc = { "startDate": 0, "endDate": 0, "name": "e" }
+val run = (n: Int32): UInt32 =>
+  val services: { String: Svc } = {}
+  services["a${n}"] = { "startDate": 1, "endDate": 2, "name": "n${n}" }
+  val a = services["a${n % 2}"] ?? emptySvc
+  val b = services["zz${n}"] ?? emptySvc
+  a["endDate"] + b["endDate"]
+print("${run(3)}")
+"#;
+    // a self tail call in a closure after assigning a captured `var` from a call: both references of the call result
+    // (its own and the assignment expression's) are released before the back-edge
+    let var_assigned_before_tail_call = r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { keys } from "std/object"
+import { for } from "std/iter"
+type CI = { Int32: { UInt8: Int32[] | Int32 } }
+val scan = (o: { Int32: Int32 }, d: Int32): [CI, Int32[]] =>
+  val c: CI = {}
+  c[d] = {}
+  [c, [d, d]]
+val found = (c: CI, b: Int32[]): { Int32: Int32 } =>
+  val r: { Int32: Int32 } = {}
+  c.keys().for(s => r[s] = b[0])
+  r
+val run = (n: Int32): Int32 =>
+  var origins: { Int32: Int32 } = {}
+  val step = (i: Int32): Int32 =>
+    val [kc, ba] = scan(origins, i)
+    if i >= 3 then
+      length(origins.keys())
+    else
+      origins = found(kc, ba)
+      step(i + 1)
+  step(0)
+print("${run(1)}")
+"#;
+    let ws = workspace_root();
+    for (idx, src) in [record_into_union_map, push_through_map_of_arrays, nullish_default_of_a_record, var_assigned_before_tail_call].iter().enumerate() {
+        for insert in [false, true] {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+            let bin_path = ws.join(format!("target/lin_test_{}", id));
+            fs::write(&src_path, src).unwrap();
+            let mut cmd = lin_cmd();
+            cmd.env("LIN_VERIFY_RC", "exact");
+            if insert {
+                cmd.env("LIN_RC_INSERT", "1");
+            }
+            let compile = cmd
+                .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+                .current_dir(&ws)
+                .output()
+                .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+            let _ = fs::remove_file(&src_path);
+            let stderr = String::from_utf8_lossy(&compile.stderr).to_string();
+            assert!(compile.status.success(), "case {idx} insert={insert}: the exact verifier rejected it:\n{stderr}");
+            let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+            let _ = fs::remove_file(&bin_path);
+            assert!(out.status.success(), "case {idx} insert={insert}: binary failed");
+        }
+    }
+}
+
+/// Review of #340 (1): a `fresh` tail-call argument that equals an ENTRY pointer owns its own +1, so the next back-edge
+/// must still drop it (the entry guard applies only to values merely borrowed from the caller). Counted with ASan's
+/// leak detector over many runs: a leaked reference keeps one array alive per run.
+#[test]
+fn test_tail_call_fresh_arg_equal_to_an_entry_pointer_is_released() {
+    let src = r#"import { print } from "std/io"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+val f = (a: Int32[], b: Int32[][], n: Int32): Int32 =>
+  if n == 0 then length(a) + length(b)
+  else
+    val q = b[0]
+    f(q, b, n - 1)
+val run = (k: Int32): Int32 =>
+  val o: Int32[][] = [[k, 2], [3]]
+  f(o[0], o, 5)
+range(0, 200).for(i => run(i))
+print("done")
+"#;
+    for insert in [false, true] {
+        if let Some(output) = run_asan_case(src, true, insert, true) {
+            assert_eq!(output, vec!["done"], "insert={insert}");
+        }
+    }
+}
+
+/// Review of #340 (2) and (3): the other receivers of an `Index` over a record array (object field, sealed record
+/// field, union) keep their own retain, and Map temps with merge / narrowing registrations are not double-released at
+/// a tail-call pre-release. ASan with the leak detector, pass off and on.
+#[test]
+fn test_index_receivers_and_map_temps_at_a_tail_call_stay_balanced() {
+    let receivers = r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+type Tr = { "origin": String, "duration": UInt16 }
+type Holder = { "items": Tr[], "name": String }
+val total = (h: Holder, u: { String: Tr[] } | Null, n: Int32): Int32 =>
+  val items = h["items"]
+  val viaMap = (u ?? {})["a"] ?? []
+  if n == 0 then length(items) + length(viaMap)
+  else
+    items.push({ "origin": "o${n}", "duration": 1 })
+    total(h, u, n - 1)
+val run = (k: Int32): Int32 =>
+  val h: Holder = { "items": [{ "origin": "x${k}", "duration": 2 }], "name": "h" }
+  val m: { String: Tr[] } = {}
+  m["a"] = [{ "origin": "y${k}", "duration": 3 }]
+  total(h, m, 3)
+range(0, 200).for(i => run(i))
+print("done")
+"#;
+    let maps = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { keys } from "std/object"
+import { length } from "std/array"
+val pick = (m: { Int32: Int32 } | Null, n: Int32): { Int32: Int32 } | Null => if n % 2 == 0 then m else null
+val go = (m: { Int32: Int32 } | Null, acc: { Int32: Int32 }, n: Int32): Int32 =>
+  val merged = m ?? {}
+  val again = m ?? acc
+  if n == 0 then length(merged.keys()) + length(again.keys()) + length(acc.keys())
+  else
+    match m
+      is Null => go(pick(acc, n), merged, n - 1)
+      else =>
+        val mm: { Int32: Int32 } = m
+        mm[n] = n
+        go(pick(mm, n), again, n - 1)
+val run = (k: Int32): Int32 =>
+  val a: { Int32: Int32 } = {}
+  a[k] = 1
+  go(a, {}, 6)
+range(0, 200).for(i => run(i))
+print("done")
+"#;
+    for src in [receivers, maps] {
+        for insert in [false, true] {
+            if let Some(output) = run_asan_case(src, true, insert, true) {
+                assert_eq!(output, vec!["done"], "insert={insert}\n{src}");
+            }
+        }
+    }
+}
+
+/// Review of #340 (5): every `IndexSet` carve-out that leaves the source owned (packed record into a boxed slot,
+/// raw nullable record into a dynamic slot) is one shared predicate for the lowering, the exact verifier and the
+/// insertion pass. Built under the exact verifier and run under ASan with the leak detector, pass off and on.
+#[test]
+fn test_index_set_source_ownership_carve_outs_share_one_model() {
+    let nullable_into_dynamic = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Rec = { "a": Int32, "s": String }
+val mk = (n: Int32): Rec | Null => if n % 2 == 0 then { "a": n, "s": "s${n}" } else null
+val run = (n: Int32): Int32 =>
+  val arr: AnyVal[] = [1, 2]
+  val m: { String: AnyVal } = {}
+  val r = mk(n)
+  arr[0] = r
+  m["k"] = r
+  n
+range(0, 200).for(i => run(i))
+print("done")
+"#;
+    let nullable_typed = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Row = { "a": Int32, "s": String }
+val run = (n: Int32): Int32 =>
+  val a: { String: Row } = {}
+  a["x${n}"] = { "a": n, "s": "s${n}" }
+  val res: { String: Row | Null } = {}
+  res["k"] = a["x${n}"]
+  val arr: (Row | Null)[] = [null, null]
+  arr[1] = a["x${n}"]
+  arr[0] = a["zz"]
+  n
+range(0, 200).for(i => run(i))
+print("done")
+"#;
+    let ws = workspace_root();
+    for src in [nullable_into_dynamic, nullable_typed] {
+        for insert in [false, true] {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+            fs::write(&src_path, src).unwrap();
+            let mut cmd = lin_cmd();
+            cmd.env("LIN_VERIFY_RC", "exact");
+            if insert {
+                cmd.env("LIN_RC_INSERT", "1");
+            }
+            let out = cmd
+                .args(["check", src_path.to_str().unwrap()])
+                .current_dir(&ws)
+                .output()
+                .expect("failed to invoke lin binary");
+            let _ = fs::remove_file(&src_path);
+            assert!(out.status.success(), "check failed: {}", String::from_utf8_lossy(&out.stderr));
+            if let Some(output) = run_asan_case(src, true, insert, true) {
+                assert_eq!(output, vec!["done"], "insert={insert}\n{src}");
+            }
+            // the exact verifier runs on `build`: `run_asan_case` only enables it with the pass on, so build once more
+            let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+            let bin_path = ws.join(format!("target/lin_test_{}", id));
+            fs::write(&src_path, src).unwrap();
+            let mut cmd = lin_cmd();
+            cmd.env("LIN_VERIFY_RC", "exact");
+            if insert {
+                cmd.env("LIN_RC_INSERT", "1");
+            }
+            let out = cmd
+                .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+                .current_dir(&ws)
+                .output()
+                .expect("failed to invoke lin binary");
+            let _ = fs::remove_file(&src_path);
+            let _ = fs::remove_file(&bin_path);
+            assert!(out.status.success(), "insert={insert}: the exact verifier rejected it:\n{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}
