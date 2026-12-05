@@ -42640,3 +42640,46 @@ g()
         }
     }
 }
+
+/// Stage 9b-4: strings, arrays and maps boxed into a union that then escapes (returned, phi'd, stored in a
+/// container) own their payload; the pass supplies the payload's reference at the box. Under ASan with the
+/// leak detector, flag on and off.
+#[test]
+fn test_rc_insert_escaping_alias_boxes_own_their_payload() {
+    let src = r#"import { print } from "std/io"
+import { length } from "std/array"
+val pick = (n: Int32): String | Int32 =>
+  val s = "s${n}"
+  if n > 1 then s else n
+val wrap = (n: Int32): (String | Int32)[] =>
+  val s = "w${n}"
+  val a = [s, n]
+  print(length(s))
+  a
+val arr = (n: Int32): String[] | Int32 =>
+  val xs = ["x${n}", "y"]
+  if n > 1 then xs else n
+val total = (n: Int32): Int32 =>
+  val a = pick(n)
+  val b = wrap(n)
+  val c = arr(n)
+  print(a)
+  print(b)
+  print(c)
+  0
+total(2)
+total(1)
+"#;
+    let mut reference: Option<Vec<String>> = None;
+    for asan in [false, true] {
+        for insert in [false, true] {
+            if let Some(output) = run_asan_case(src, asan, insert, asan) {
+                match &reference {
+                    None => reference = Some(output),
+                    Some(r) => assert_eq!(&output, r, "insert={insert} asan={asan}"),
+                }
+            }
+        }
+    }
+    assert!(reference.is_some_and(|r| r.iter().any(|l| l == "s2")));
+}
