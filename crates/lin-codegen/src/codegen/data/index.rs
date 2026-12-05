@@ -2007,6 +2007,39 @@ impl<'ctx> Codegen<'ctx> {
         if &fld_ty == result_ty { loaded } else { self.compile_ir_coerce(loaded, &fld_ty, result_ty) }
     }
 
+    fn bafg_is_numeric_scalar(ty: &Type) -> bool {
+        matches!(ty, Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8
+            | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::Float32 | Type::Float64 | Type::IntLit(_))
+    }
+
+    /// Unbox a BORROWED field box for the fused boxed-array read (#331). A null box (missing field,
+    /// non-record element) must not reach `lin_unbox_int32/float64/bool`, which dereference it: a
+    /// numeric scalar result is zero / false there; pointer unboxes are already null-safe.
+    fn bafg_unbox_null_safe(&mut self, tagged: BasicValueEnum<'ctx>, ty: &Type) -> BasicValueEnum<'ctx> {
+        if !Self::bafg_is_numeric_scalar(ty) || !tagged.is_pointer_value() {
+            return self.unbox_tagged_val_to_type(tagged, ty);
+        }
+        let zero: BasicValueEnum<'ctx> = match self.llvm_type(ty) {
+            inkwell::types::BasicTypeEnum::IntType(t) => t.const_zero().into(),
+            inkwell::types::BasicTypeEnum::FloatType(t) => t.const_zero().into(),
+            _ => return self.unbox_tagged_val_to_type(tagged, ty),
+        };
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let is_null = self.emit_tagged_is_null(tagged.into_pointer_value());
+        let hit = self.context.append_basic_block(llvm_fn, "bafg_unbox");
+        let mrg = self.context.append_basic_block(llvm_fn, "bafg_unbox_mrg");
+        let pred = self.builder.get_insert_block().unwrap();
+        self.builder.conditional_branch(is_null, mrg, hit);
+        self.builder.position_at_end(hit);
+        let v = self.unbox_tagged_val_to_type(tagged, ty);
+        let hit_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(mrg);
+        let phi = self.builder.phi(v.get_type(), "bafg_unbox_phi");
+        phi.add_incoming(&[(&zero, pred), (&v, hit_exit)]);
+        phi.as_basic_value()
+    }
+
     /// `arr[index][field]` for a BOXED `Object[]` whose element is a sealed/typed record stored as a
     /// heap `LinMap` (the boxed `Token[]` representation — a record with heap fields, NOT a packed
     /// sealed-scalar array). Reads the BORROWED element box via `lin_array_get` (a `*TaggedVal*`
@@ -2072,7 +2105,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(map_bb);
         let map_tagged = self.builder.call(self.rt.map_get, &[inner_obj.into(), key_str.into()], "bafg_mget")
             .try_as_basic_value().unwrap_basic();
-        let map_val = self.unbox_tagged_val_to_type(map_tagged, result_ty);
+        let map_val = self.bafg_unbox_null_safe(map_tagged, result_ty);
         let map_pred = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
         // TAG_RECORD branch (#330): the element is a sealed struct (e.g. pushed from a typed record
@@ -2082,17 +2115,25 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(chk_rec_bb);
         self.builder.conditional_branch(is_rec_tag, rec_bb, no_bb);
         self.builder.position_at_end(rec_bb);
-        let rec_get_fn = self.get_or_declare_fn("lin_record_get_field",
-            ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-        let rec_box = self.builder.call(rec_get_fn, &[inner_obj.into(), key_str.into()], "bafg_recget")
-            .try_as_basic_value().unwrap_basic();
-        let rec_val = self.unbox_tagged_val_to_type(rec_box, result_ty);
-        self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+        let rec_val = if Self::bafg_is_numeric_scalar(result_ty) {
+            // Scalar field: unboxed read, no allocation, 0 for a missing field.
+            let raw = self.builder.call(self.rt.record_read_i64, &[inner_obj.into(), key_str.into()], "bafg_ri64")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            self.i64_to_sealed_field_llvm(raw, result_ty)
+        } else {
+            let rec_get_fn = self.get_or_declare_fn("lin_record_get_field",
+                ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            let rec_box = self.builder.call(rec_get_fn, &[inner_obj.into(), key_str.into()], "bafg_recget")
+                .try_as_basic_value().unwrap_basic();
+            let v = self.bafg_unbox_null_safe(rec_box, result_ty);
+            self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+            v
+        };
         let rec_pred = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
         // Anything else: Null.
         self.builder.position_at_end(no_bb);
-        let no_val = self.unbox_tagged_val_to_type(ptr_ty.const_null().into(), result_ty);
+        let no_val = self.bafg_unbox_null_safe(ptr_ty.const_null().into(), result_ty);
         let no_pred = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
         // merge

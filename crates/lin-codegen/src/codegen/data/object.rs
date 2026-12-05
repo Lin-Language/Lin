@@ -1177,7 +1177,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Convert a raw i64 (from `lin_record_read_i64`) to the correct LLVM value for a sealed
     /// record field slot of type `fty`. Mirrors `flat_union_extract_scalar` but takes IntValue
     /// directly rather than extracting from a flat-union struct.
-    fn i64_to_sealed_field_llvm(
+    pub(crate) fn i64_to_sealed_field_llvm(
         &mut self,
         raw: inkwell::values::IntValue<'ctx>,
         fty: &Type,

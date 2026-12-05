@@ -1067,14 +1067,20 @@ pub(crate) fn try_lower_boxed_array_field(
     if is_sealed_scalar_array(&arr_ty) {
         return None;
     }
-    // #330: the fused read is a BORROWED interior read, sound only for a scalar / String / Array field.
+    // #330: the fused read is a BORROWED interior read, sound only for a scalar, String, Array, FixedArray, Map, Function or unsealed Object field.
     // A field that is boxed (union, AnyVal) or PROJECTED into a packed form (nullable record, sum,
     // nested record) is a fresh or box-shaped value, so those take the generic element path.
     if !matches!(
         lin_check::classify::classify(result_ty),
         lin_check::classify::TypeClass::Scalar
-            | lin_check::classify::TypeClass::Heap(lin_check::classify::HeapKind::Str)
-            | lin_check::classify::TypeClass::Heap(lin_check::classify::HeapKind::Array)
+            | lin_check::classify::TypeClass::Heap(
+                lin_check::classify::HeapKind::Str
+                    | lin_check::classify::HeapKind::Array
+                    | lin_check::classify::HeapKind::FixedArray
+                    | lin_check::classify::HeapKind::Map
+                    | lin_check::classify::HeapKind::Function
+                    | lin_check::classify::HeapKind::Object
+            )
     ) {
         return None;
     }

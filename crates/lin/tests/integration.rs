@@ -42299,3 +42299,44 @@ print(toString(xs.flatMap(a => [a["v"], a["pt"]["y"]])))
         ]
     );
 }
+
+#[test]
+fn test_boxed_array_field_read_of_null_or_foreign_element_and_heap_kinds_330() {
+    // #331 review: a Null element or a record of another shape in the slot reads scalar fields as 0 / false
+    // (no unbox of a NULL box); Map / FixedArray / Function / unsealed Object fields read through the fused path.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+
+type A = { "v": Int32, "f": Float64, "ok": Boolean, "name": String, "m": { String: Int32 }, "fx": [Int32, String], "fn": (Int32) => Int32, "o": { "k": AnyVal }, "b": Bb | Null }
+type Bb = { "w": Int32, "a": A | Null }
+
+val mk = (i: Int32): A =>
+  { "v": i, "f": 2.5, "ok": true, "name": "a${i}", "m": { "k": i }, "fx": [i, "z"], "fn": (x: Int32) => x + i, "o": { "k": i }, "b": null }
+
+var xs: A[] = []
+range(0, 3).for(i => push(xs, mk(i)))
+var j: AnyVal = xs
+j[2] = mk(20)
+val show = (k: Int32): String =>
+  "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["m"])} ${toString(xs[k]["fx"])} ${xs[k]["fn"](1)} ${toString(xs[k]["o"])}"
+range(0, 3).for(k => print(show(k)))
+// null element, then a typed record of the wrong shape written into the slot: reads give 0 / false / null
+j[0] = null
+print("${xs[0]["v"]} ${xs[0]["f"]} ${xs[0]["ok"]}")
+var bb: Bb = { "w": 3, "a": null }
+j[1] = bb
+print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"0 2.5 true a0 {"k": 0} [0, "z"] 1 {"k": 0}"#,
+            r#"1 2.5 true a1 {"k": 1} [1, "z"] 2 {"k": 1}"#,
+            r#"20 2.5 true a20 {"k": 20} [20, "z"] 21 {"k": 20}"#,
+            r#"0 0.0 false"#,
+            r#"0 0.0 false"#,
+        ]
+    );
+}
