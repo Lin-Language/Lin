@@ -1336,6 +1336,9 @@ impl<'ctx> Codegen<'ctx> {
             // a back-edge are loop-owned and must be released before the next overwrite. We start
             // each flag at 0 (entry value = borrowed) and set it to 1 after the first back-edge store.
             let mut tco_owns: Vec<Option<PointerValue<'ctx>>> = Vec::new();
+            // Per owned param: the slot's current value arrived as a `fresh` argument (its own +1, #337), so the
+            // entry-pointer guard does not apply to it.
+            let mut tco_def: Vec<Option<PointerValue<'ctx>>> = Vec::new();
             if has_tail_call {
                 // Emit allocas + initial stores in a dedicated entry block that branches to
                 // the first IR block (which becomes the loop header).
@@ -1358,8 +1361,12 @@ impl<'ctx> Codegen<'ctx> {
                         let owns = self.builder.alloca(bool_ty, "tco_owns");
                         self.builder.store(owns, bool_ty.const_zero());
                         tco_owns.push(Some(owns));
+                        let def = self.builder.alloca(bool_ty, "tco_def");
+                        self.builder.store(def, bool_ty.const_zero());
+                        tco_def.push(Some(def));
                     } else {
                         tco_owns.push(None);
+                        tco_def.push(None);
                     }
                 }
                 if let Some(first_ir_bb) = func.blocks.first().and_then(|b| ir_block_to_llvm.get(&b.id)) {
@@ -3619,7 +3626,7 @@ impl<'ctx> Codegen<'ctx> {
                                         // value may legitimately equal a borrowed entry pointer (a swap), so no guard
                                         let exact = i.checked_sub(if func.is_closure { 1 } else { 0 }).is_some_and(|u| func.tco_exact_slots.contains(&u));
                                         let entries: &[inkwell::values::PointerValue<'ctx>] = if exact { &[] } else { &tco_entry_ptrs };
-                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), entries, ty, &repr);
+                                        self.emit_tco_release_final(llvm_fn, *owns, tco_def.get(i).copied().flatten(), slot_val.into_pointer_value(), entries, ty, &repr);
                                     }
                                 }
                             }
@@ -3660,7 +3667,7 @@ impl<'ctx> Codegen<'ctx> {
                                         // value may legitimately equal a borrowed entry pointer (a swap), so no guard
                                         let exact = i.checked_sub(if func.is_closure { 1 } else { 0 }).is_some_and(|u| func.tco_exact_slots.contains(&u));
                                         let entries: &[inkwell::values::PointerValue<'ctx>] = if exact { &[] } else { &tco_entry_ptrs };
-                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), entries, ty, &repr);
+                                        self.emit_tco_release_final(llvm_fn, *owns, tco_def.get(i).copied().flatten(), slot_val.into_pointer_value(), entries, ty, &repr);
                                     }
                                 }
                             }
@@ -3756,6 +3763,16 @@ impl<'ctx> Codegen<'ctx> {
                         // unconditionally (a `fresh` argument carries its own +1, so aliasing is not a reason to skip).
                         let exact = |i: usize| func.tco_exact_slots.contains(&i);
                         let pass_through = |i: usize| exact(i) && args[i] == func.params[i + env_offset].0;
+                        // #337: a heuristic (non-exact) slot flags itself loop-owned after ANY back-edge store, including
+                        // one that merely moved a BORROWED entry value into it (a swap/rotation, or a pass-through next
+                        // to a replaced slot). Releasing that value on a later back-edge frees the caller's array, so the
+                        // release also skips every entry pointer, unless the slot's value arrived as a `fresh` argument
+                        // (its own +1; the `tco_def` flag), which may legitimately equal an entry pointer.
+                        let entry_ptr_list: Vec<inkwell::values::PointerValue<'ctx>> = (0..func.params.len())
+                            .filter_map(|i| llvm_fn.get_nth_param(i as u32))
+                            .filter(|p| p.is_pointer_value())
+                            .map(|p| p.into_pointer_value())
+                            .collect();
                         for i in 0..new_vals.len() {
                             let pi = i + env_offset;
                             if pass_through(i) {
@@ -3766,7 +3783,8 @@ impl<'ctx> Codegen<'ctx> {
                                     let (t, ty) = &func.params[pi];
                                     let repr = func.repr_of(*t).clone();
                                     let guard: &[inkwell::values::PointerValue<'ctx>] = if exact(i) { &[] } else { &new_ptrs };
-                                    self.emit_tco_release_old(llvm_fn, *owns, old.into_pointer_value(), guard, ty, &repr);
+                                    let entry_guard: &[inkwell::values::PointerValue<'ctx>] = if exact(i) { &[] } else { &entry_ptr_list };
+                                    self.emit_tco_release_old(llvm_fn, *owns, tco_def.get(pi).copied().flatten(), old.into_pointer_value(), guard, entry_guard, ty, &repr);
                                 }
                             }
                         }
@@ -3785,6 +3803,9 @@ impl<'ctx> Codegen<'ctx> {
                                 // an exact slot is loop-owned only when it was handed a `fresh` +1
                                 let owned = !exact(i) || fresh.contains(&i);
                                 self.builder.store(*owns, bool_ty.const_int(owned as u64, false));
+                                if let Some(Some(def)) = tco_def.get(pi) {
+                                    self.builder.store(*def, bool_ty.const_int(fresh.contains(&i) as u64, false));
+                                }
                             }
                         }
                         if let Some(first_ir_bb) = func.blocks.first().and_then(|b| ir_block_to_llvm.get(&b.id)) {
