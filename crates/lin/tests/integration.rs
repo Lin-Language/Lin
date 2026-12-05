@@ -41871,6 +41871,30 @@ val dd: AnyVal = od1
 print(toString(dd))
 val od2: Odd = { "n": 2, "shape": od1["shape"], "d": 1 }
 print("${od2["d"]} ${od2["n"]} ${toString(od2["shape"])}")
+
+// 7. BY-NAME projection: an AnyVal holding a record of ANOTHER layout (extra and reordered fields) narrowed
+// back into Row / Odd; every field of the target is read through the descriptor by name.
+type RowW = { "extra": Int32, "m": { String: Int32 }, "f": (Int32) => Int32, "any": AnyVal, "pts": Pt[], "tags": String[],
+              "opt": Pt | Null, "pt": Pt, "nick": String | Null, "name": String, "id": Int32 }
+val rw: RowW = { "extra": 99, "m": { "a": 4 }, "f": (x: Int32) => x * 3, "any": "wild", "pts": [{ "x": 5, "y": 6 }], "tags": ["t"],
+                 "opt": { "x": 1, "y": 1 }, "pt": { "x": 2, "y": 3 }, "nick": "nn", "name": "wide", "id": 42 }
+val rwd: AnyVal = rw
+val narrowRow = (d: AnyVal): String =>
+  match d
+    is Row => show(d)
+    else => "not a Row"
+print(narrowRow(rwd))
+type WideOdd = { "n": Int32, "extra": String, "shape": Shape, "d": Dice, "any": AnyVal, "tag": String | Null }
+val probeOdd = (j: AnyVal): String =>
+  match j
+    is Odd => "${j["n"]} ${j["d"]} ${toString(j["shape"])}"
+    else => "not Odd"
+val wo: WideOdd = { "n": 5, "extra": "e", "shape": { "kind": "s", "w": 1, "h": 2 }, "d": 3, "any": 1, "tag": null }
+val wod: AnyVal = wo
+print(probeOdd(wod))
+var oddTotal: Int32 = 0
+range(0, 2000).for(i => oddTotal = oddTotal + length(probeOdd(wod)))
+print(toString(oddTotal))
 "#);
     assert_eq!(
         output,
@@ -41886,6 +41910,39 @@ print("${od2["d"]} ${od2["n"]} ${toString(od2["shape"])}")
             r#"100"#,
             r#"{"d": 3, "shape": {"kind": "s", "w": 4, "h": 5}, "n": 1}"#,
             r#"1 2 {"kind": "s", "w": 4, "h": 5}"#,
+            r#"42 wide nn 2,3 yes ["t"] 1 wild 3 4"#,
+            r#"5 3 {"kind": "s", "w": 1, "h": 2}"#,
+            r#"66000"#,
         ]
     );
+}
+
+/// Stage 8 (#327 review): the by-name projection of a sum-typed field (`sumnode_project_from_boxed`)
+/// returns a fresh +1 node the new struct takes verbatim; it was marked borrowed and leaked one
+/// `*SumNode` per narrowing.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_by_name_projection_of_a_sum_field_does_not_leak_stage8() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+type Dice = 1 | 2 | 3
+type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32 }
+type Odd = { "d": Dice, "shape": Shape, "n": Int32 }
+type Wide = { "n": Int32, "extra": String, "shape": Shape, "d": Dice, "any": AnyVal, "tag": String | Null }
+
+val probe = (j: AnyVal): Int32 =>
+  match j
+    is Odd => j["n"] + (if j["d"] == 3 then 10 else 0) + (if j["shape"]["kind"] == "c" then 1 else 2)
+    else => 0
+
+val w: Wide = { "n": 5, "extra": "e", "shape": { "kind": "s", "w": 1, "h": 2 }, "d": 3, "any": 1, "tag": null }
+val jw: AnyVal = w
+print(probe(jw))
+var t: Int32 = 0
+range(0, 3000000).for(i => t = t + probe(jw))
+print(t)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["17", "51000000"]);
 }

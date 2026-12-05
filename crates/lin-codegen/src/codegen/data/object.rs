@@ -1060,6 +1060,9 @@ impl<'ctx> Codegen<'ctx> {
             FieldSource::ByName { sealed_ptr } => {
                 let key_str = self.compile_string_lit(k).into_pointer_value();
                 let slot = Self::field_slot(fty);
+                // A packed-record target is always a `Ptr(Sealed)` slot (`field_slot`'s first `Object` arm),
+                // so the nested-record case below needs no separate precedence.
+                debug_assert!(Self::sealed_fields(fty).is_none() || slot == FieldSlot::Ptr(PtrSlot::Sealed));
                 if Self::sealed_array_elem(fty).is_some() {
                     let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf")
                         .try_as_basic_value().unwrap_basic();
@@ -1073,7 +1076,9 @@ impl<'ctx> Codegen<'ctx> {
                         .try_as_basic_value().unwrap_basic();
                     let v = self.unbox_tagged_val_to_type(rec_box, fty);
                     self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
-                    return (v, fty.clone(), false);
+                    // `sumnode_project_from_boxed` returns a FRESH +1 `*SumNode` (as in the map arm, #159):
+                    // the struct takes it verbatim; marking it borrowed leaked the node per projection.
+                    return (v, fty.clone(), true);
                 }
                 if fty.is_pure_int_lit_union() {
                     // `lin_record_read_i64` returns the raw i32 value as i64; truncate for the slot.
