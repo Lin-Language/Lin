@@ -41800,3 +41800,92 @@ print(h["d"])
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["3000000", "1"]);
 }
+
+#[test]
+fn test_projection_load_every_source_and_slot_class_stage8() {
+    // Stage 8: one projection load (`Codegen::load_projected_field`) serves a known packed source,
+    // a boxed record read by name and a map source. A record with a field of every slot class goes
+    // through AnyVal, a reordered and a widened layout, nested nullable records, arrays of records
+    // written through the index, and int-literal-union / sum-typed fields.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+
+type Pt = { "x": Int32, "y": Int32 }
+type PtR = { "y": Int32, "x": Int32 }
+type Wide = { "x": Int32, "y": Int32, "z": String }
+type Dice = 1 | 2 | 3
+type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32 }
+type Row = { "id": Int32, "name": String, "nick": String | Null, "pt": Pt, "opt": Pt | Null, "tags": String[], "pts": Pt[], "any": AnyVal, "f": (Int32) => Int32, "m": { String: Int32 } }
+
+val mk = (n: Int32): Row =>
+  { "id": n, "name": "r${n}", "nick": if n % 2 == 0 then "k${n}" else null, "pt": { "x": n, "y": n + 1 },
+    "opt": if n % 3 == 0 then { "x": 9, "y": 8 } else null, "tags": ["a", "b${n}"],
+    "pts": [{ "x": 1, "y": 2 }, { "x": n, "y": n }], "any": if n % 2 == 0 then n else "s${n}",
+    "f": (x: Int32) => x + n, "m": { "a": n } }
+
+val show = (r: Row): String =>
+  "${r["id"]} ${r["name"]} ${r["nick"] ?? "-"} ${r["pt"]["x"]},${r["pt"]["y"]} ${if r["opt"] == null then "no" else "yes"} ${toString(r["tags"])} ${length(r["pts"])} ${toString(r["any"])} ${r["f"](1)} ${r["m"]["a"]}"
+
+// 1. through AnyVal and back to the same type (by-name read of every slot class)
+val roundTrip = (r: Row): String =>
+  val d: AnyVal = r
+  "${show(r)} | ${toString(d)}"
+print(roundTrip(mk(1)))
+print(roundTrip(mk(6)))
+
+// 2. a wider record projected into a narrower one, reordered
+val w: Wide = { "x": 1, "y": 2, "z": "zz" }
+val p: Pt = w
+val pr: PtR = p
+print("${p["x"]} ${p["y"]} ${pr["x"]} ${pr["y"]}")
+val wd: AnyVal = w
+print(toString(wd))
+
+// 3. an anonymous literal projected into packed, via a function parameter
+val usePt = (q: Pt): String => "dyn ${q["x"]} ${q["y"]}"
+print(usePt({ "y": 6, "x": 5 }))
+
+// 4. nested: record holding records, projected from a reordered source
+type Outer = { "in": Pt, "n": Pt | Null }
+type OuterR = { "n": Pt | Null, "in": PtR }
+val o: Outer = { "in": { "x": 1, "y": 2 }, "n": { "x": 3, "y": 4 } }
+val od: OuterR = o
+print("outer ${od["in"]["x"]} ${od["n"]["y"]}")
+
+// 5. arrays of rows, read back through index after writes (project + alias)
+var rows: Row[] = []
+range(0, 3).for(i => push(rows, mk(i)))
+rows[1]["name"] = "renamed"
+rows[2]["opt"] = { "x": 7, "y": 7 }
+rows[0]["pts"][1]["x"] = 100
+print(show(rows[1]))
+print(toString(rows[2]["opt"]))
+print(toString(rows[0]["pts"][1]["x"]))
+
+// 6. a record with int-literal-union and sum-typed fields, projected and read (not array-stored: #326)
+type Odd = { "d": Dice, "shape": Shape, "n": Int32 }
+val od1: Odd = { "d": 3, "shape": { "kind": "s", "w": 4, "h": 5 }, "n": 1 }
+val dd: AnyVal = od1
+print(toString(dd))
+val od2: Odd = { "n": 2, "shape": od1["shape"], "d": 1 }
+print("${od2["d"]} ${od2["n"]} ${toString(od2["shape"])}")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"1 r1 - 1,2 no ["a", "b1"] 2 s1 2 1 | {"id": 1, "name": "r1", "nick": null, "pt": {"x": 1, "y": 2}, "opt": null, "tags": ["a", "b1"], "pts": [{"x": 1, "y": 2}, {"x": 1, "y": 1}], "any": "s1", "f": [object], "m": {"a": 1}}"#,
+            r#"6 r6 k6 6,7 yes ["a", "b6"] 2 6 7 6 | {"id": 6, "name": "r6", "nick": "k6", "pt": {"x": 6, "y": 7}, "opt": {"x": 9, "y": 8}, "tags": ["a", "b6"], "pts": [{"x": 1, "y": 2}, {"x": 6, "y": 6}], "any": 6, "f": [object], "m": {"a": 6}}"#,
+            r#"1 2 1 2"#,
+            r#"{"x": 1, "y": 2, "z": "zz"}"#,
+            r#"dyn 5 6"#,
+            r#"outer 2 4"#,
+            r#"1 renamed - 1,2 no ["a", "b1"] 2 s1 2 1"#,
+            r#"{"x": 7, "y": 7}"#,
+            r#"100"#,
+            r#"{"d": 3, "shape": {"kind": "s", "w": 4, "h": 5}, "n": 1}"#,
+            r#"1 2 {"kind": "s", "w": 4, "h": 5}"#,
+        ]
+    );
+}
