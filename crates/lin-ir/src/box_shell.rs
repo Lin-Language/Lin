@@ -15,7 +15,27 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::*;
-use crate::ownership_verify::intrinsic_conventions;
+use crate::repr::Repr;
+
+/// Intrinsics whose result is a NEW box (or a new heap value), never one of their arguments. `Own` in the
+/// convention table only says the caller receives a +1, not that the pointer is distinct (a retaining forward of
+/// an argument is also +1), so this is an explicit allowlist.
+fn allocates_fresh_result(i: &Intrinsic) -> bool {
+    use Intrinsic::*;
+    matches!(
+        i,
+        BoxNull | BoxBool | BoxInt32 | BoxInt64 | BoxFloat64 | BoxStr | BoxObject | BoxArray | BoxFunction | ToJson | Keys | ValueKey | ArrayAlloc
+            | ArrayAllocate | ArrayAllocateFilled | FlatArrayAlloc(_) | ObjectAlloc | Alloc | ToString | TaggedToString | IntToString | FloatToString
+            | BoolToString | NullToString | StringConcat | StringBuildN | Concat
+    )
+}
+
+/// Is `t` held as a `TaggedVal*` box according to the representation table? Anything not proven boxed (a packed
+/// record, a sum node, a nullable record, a flat nullable, or no table at all) is not: `CloneBox` of such a
+/// source retains and forwards the same pointer.
+fn is_tagged_box(f: &LinFunction, t: Temp) -> bool {
+    matches!(f.repr.get(t.0 as usize), Some(Repr::Boxed(_)))
+}
 
 /// Per function: may a `Return` operand alias one of its parameters (or the result of a call that may hand
 /// one back)? Conservative: anything unknown says yes.
@@ -69,8 +89,13 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
                     }
                 }
                 Instruction::CallIntrinsic { dst, intrinsic, args, .. } => {
-                    let fresh = intrinsic_conventions(intrinsic).is_some_and(|c| c.ret == Convention::Own);
-                    if !fresh && args.iter().any(|a| set.contains(a)) {
+                    if !allocates_fresh_result(intrinsic) && args.iter().any(|a| set.contains(a)) {
+                        set.insert(*dst);
+                    }
+                }
+                // a clone of a tagged box is a new box; of a packed / sum / nullable source it is the same pointer
+                Instruction::CloneBox { dst, src, .. } => {
+                    if set.contains(src) && !is_tagged_box(f, *src) {
                         set.insert(*dst);
                     }
                 }
@@ -85,11 +110,13 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
 }
 
 /// Rewrite `FreeBoxShellIfDistinct { val, other }` to `FreeBoxShell { val }` when `other` is the result of a
-/// call that cannot return an alias of its arguments. Returns how many were rewritten.
-pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<String, bool>) -> usize {
+/// call that cannot return an alias of its arguments and `val` is a real `TaggedVal` shell (the caller-side
+/// exclusions: a sum node or nullable record is not boxed, and `FreeBoxShell` of one is a no-op while the guard
+/// path is not). Must run AFTER `repr::run`. Returns the module's exported return-alias facts, by symbol name,
+/// for its importers; they are computed once.
+pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<String, bool>) -> HashMap<String, bool> {
     let ret = ret_may_alias_param(module, imported);
     let by_name: HashMap<String, FuncId> = module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.id))).collect();
-    let mut n = 0;
     for f in &mut module.functions {
         // temps defined exactly once, by a call to a callee that does not return an argument
         let mut def_count: HashMap<Temp, usize> = HashMap::new();
@@ -112,23 +139,17 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
                 }
             }
         }
+        let tagged: HashSet<Temp> = f.temp_types.keys().copied().filter(|t| is_tagged_box(f, *t)).collect();
         for b in &mut f.blocks {
             for i in &mut b.instructions {
                 if let Instruction::FreeBoxShellIfDistinct { val, other } = i {
-                    if owned_result.contains(other) && def_count.get(other) == Some(&1) {
+                    if owned_result.contains(other) && def_count.get(other) == Some(&1) && tagged.contains(val) {
                         *i = Instruction::FreeBoxShell { val: *val };
-                        n += 1;
                     }
                 }
             }
         }
     }
-    n
-}
-
-/// The exported return-alias facts of a compiled module, by symbol name, for its importers.
-pub fn export_ret_alias(module: &LinModule, imported: &HashMap<String, bool>) -> HashMap<String, bool> {
-    let ret = ret_may_alias_param(module, imported);
     module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, ret[&f.id]))).collect()
 }
 
@@ -155,7 +176,7 @@ mod tests {
             temp_types,
             temp_count: 16,
             intrinsic_slots: HashMap::new(),
-            repr: Vec::new(),
+            repr: vec![Repr::boxed_opaque(); 16],
             coverage_origin: None,
             substr_fuse: HashMap::new(),
             getset_fuse: HashSet::new(),
@@ -219,5 +240,35 @@ mod tests {
         assert_eq!(guarded(&m), 1);
         resolve_guarded_shell_frees(&mut m, &HashMap::from([("lib_f".to_string(), false)]));
         assert_eq!(guarded(&m), 0);
+    }
+
+    /// Review of #341: `CloneBox` of a source that is not a `TaggedVal` box (a sum node, a packed or nullable
+    /// record) retains and forwards the same pointer, so a callee returning such a clone may hand back its
+    /// argument: the guard stays. With a boxed source (or the old unconditional assumption) it would not.
+    #[test]
+    fn a_clone_of_a_non_box_source_may_return_the_argument() {
+        let u = Type::TypeVar(u32::MAX);
+        for (boxed, kept) in [(true, 0), (false, 1)] {
+            let mut callee = func(1, "clone", vec![(Temp(0), u.clone())], vec![Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: u.clone() }], Terminator::Return(Some(Temp(1))), u.clone());
+            if !boxed {
+                callee.repr[0] = Repr::Bottom;
+            }
+            let mut m = module(vec![caller(CallTarget::Direct(FuncId(1))), callee]);
+            resolve_guarded_shell_frees(&mut m, &HashMap::new());
+            assert_eq!(guarded(&m), kept, "boxed={boxed}");
+        }
+    }
+
+    /// Review of #341: the freed shell itself must be a `TaggedVal` box (the caller-side exclusions: a sum node or
+    /// a nullable record has no shell), whatever the callee does.
+    #[test]
+    fn a_shell_that_is_not_a_box_keeps_its_guard() {
+        let u = Type::TypeVar(u32::MAX);
+        let callee = func(1, "clone", vec![(Temp(0), u.clone())], vec![Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: u.clone() }], Terminator::Return(Some(Temp(1))), u.clone());
+        let mut c = caller(CallTarget::Direct(FuncId(1)));
+        c.repr[2] = Repr::Bottom;
+        let mut m = module(vec![c, callee]);
+        resolve_guarded_shell_frees(&mut m, &HashMap::new());
+        assert_eq!(guarded(&m), 1);
     }
 }

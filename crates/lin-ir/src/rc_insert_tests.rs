@@ -864,3 +864,30 @@ fn a_box_is_an_owner_only_when_it_reaches_an_ending_and_is_never_shelled() {
         assert_eq!((count(&f, true), count(&f, false)), (1, releases), "{end}\n{f:#?}");
     }
 }
+
+/// Review of #341 (3): the taint of a shell-freed call result walks back through a chain of calls: `a = f(b)`,
+/// then `g(a)` whose result is shell-freed, so neither `a` nor `b` may be an owner box.
+#[test]
+fn a_shelled_call_result_taints_boxes_through_a_call_chain() {
+    let t = vec![
+        (Temp(0), Type::Str),
+        (Temp(1), any_val()),
+        (Temp(2), any_val()),
+        (Temp(3), any_val()),
+        (Temp(4), Type::Int64),
+        (Temp(5), any_val()),
+    ];
+    let instrs = vec![
+        Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: Type::Str },
+        Instruction::Retain { val: Temp(0), ty: Type::Str },
+        Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: Type::Str, to_ty: any_val() },
+        Instruction::Call { dst: Temp(2), callee: CallTarget::Named("ext_f".into()), args: vec![Temp(1)], ret_ty: any_val() },
+        Instruction::Call { dst: Temp(3), callee: CallTarget::Named("ext_g".into()), args: vec![Temp(2)], ret_ty: any_val() },
+        Instruction::FreeBoxShellIfDistinct { val: Temp(5), other: Temp(3) },
+        Instruction::Release { val: Temp(1), ty: any_val() },
+        Instruction::Release { val: Temp(0), ty: Type::Str },
+    ];
+    let f = run_one(func(vec![blk(0, instrs, Terminator::Return(Some(Temp(3))))], vec![], t, any_val()));
+    // the payload's hand-placed retain and release are untouched (the box is not an owner)
+    assert_eq!((count(&f, true), count(&f, false)), (1, 2), "{f:#?}");
+}

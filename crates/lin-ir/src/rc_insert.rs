@@ -430,14 +430,21 @@ fn owner_boxes(func: &LinFunction, box_parent: &HashMap<Temp, Temp>) -> HashSet<
             _ => {}
         }
     }
-    // pass 2: a member passed to a call whose result group is tainted
-    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
-        if let Instruction::Call { dst, args, .. } = i {
-            if tainted.contains(&g(*dst)) {
-                for a in args {
-                    tainted.insert(g(*a));
+    // pass 2: a member passed to a call whose result group is tainted; the taint walks back through call chains
+    // (`f(b) -> a`, `g(a)` shelled), so iterate to a fixpoint
+    loop {
+        let before = tainted.len();
+        for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            if let Instruction::Call { dst, args, .. } = i {
+                if tainted.contains(&g(*dst)) {
+                    for a in args {
+                        tainted.insert(g(*a));
+                    }
                 }
             }
+        }
+        if tainted.len() == before {
+            break;
         }
     }
     boxes.into_iter().filter(|b| !box_parent.contains_key(b) && ended.contains(&g(*b)) && !tainted.contains(&g(*b))).collect()

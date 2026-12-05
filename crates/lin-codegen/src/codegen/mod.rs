@@ -455,10 +455,10 @@ impl<'ctx> Codegen<'ctx> {
         // Representation-inference pass (repr.rs) — STAGE 3; runs before rc_elide on the same IR
         // shape as the main module. Stores the per-temp repr table on each `func.repr` for codegen
         // to consume at DECIDE / ASSUME sites, and (debug builds) asserts the oracle + verifier.
-        lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &self.import_ret_alias);
-        let ret_alias = lin_ir::box_shell::export_ret_alias(&ir_module, &self.import_ret_alias);
-        self.import_ret_alias.extend(ret_alias);
         lin_ir::repr::run(&mut ir_module);
+        // After `repr::run`: the rewrite needs to know which temps are `TaggedVal` boxes.
+        let ret_alias = lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &self.import_ret_alias);
+        self.import_ret_alias.extend(ret_alias);
         // Pass the accumulated import conventions: an import can call functions from other
         // already-compiled imports (e.g. route_scanner calls timetable.departureTime).
         // By this point `self.import_named_convs` already contains all previously compiled
