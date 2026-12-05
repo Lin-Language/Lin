@@ -100,6 +100,64 @@ pub const KIND_SUMNODE_FIELD: u32 = 5;
 /// released / retained / frozen / transferred BY TAG. A zeroed slot is `TAG_NULL` (a valid Null).
 pub const KIND_TAGGED: u32 = 6;
 
+/// A pointer slot's kind in a SEALED descriptor (the decoded `KIND_STRING..KIND_SUMNODE_FIELD`).
+/// Every walker (release, retain, freeze, transfer) matches on this EXHAUSTIVELY, so a new kind is a
+/// compile error in each of them instead of a silently ignored `_ => {}`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PtrKind {
+    Str,
+    Array,
+    Sealed,
+    Map,
+    SumNode,
+}
+
+/// One decoded descriptor entry: the address of the field slot and what it holds.
+#[derive(Clone, Copy)]
+pub enum Slot {
+    /// An 8-byte owned pointer slot (possibly null).
+    Ptr(PtrKind, *mut *mut u8),
+    /// A 16-byte inline `TaggedVal` (its payload is owned BY TAG).
+    Tagged(*mut crate::tagged::TaggedVal),
+}
+
+/// Decode a descriptor `kind` code. `None` = `KIND_SCALAR` / unknown: never recorded in a descriptor,
+/// defensively skipped by every walk.
+#[inline]
+pub fn decode_kind(kind: u32, slot: *mut u8) -> Option<Slot> {
+    Some(match kind {
+        KIND_STRING => Slot::Ptr(PtrKind::Str, slot as *mut *mut u8),
+        KIND_ARRAY => Slot::Ptr(PtrKind::Array, slot as *mut *mut u8),
+        KIND_SEALED => Slot::Ptr(PtrKind::Sealed, slot as *mut *mut u8),
+        KIND_MAP => Slot::Ptr(PtrKind::Map, slot as *mut *mut u8),
+        KIND_SUMNODE_FIELD => Slot::Ptr(PtrKind::SumNode, slot as *mut *mut u8),
+        KIND_TAGGED => Slot::Tagged(slot as *mut crate::tagged::TaggedVal),
+        _ => return None,
+    })
+}
+
+/// THE descriptor walk. `desc` is `{ u32 count, { u32 offset, u32 kind } * count }` (null = no heap
+/// fields); each entry's STRUCT-relative `offset` is rebased by `rebase` (0 for a standalone struct,
+/// `SEALED_HEADER` for a header-less array element payload) and added to `base`. Calls `f` once per
+/// heap slot, in descriptor order. Every walker over a record's heap fields goes through here, so the
+/// descriptor format and the tagged-vs-pointer split are decoded in exactly one place.
+#[inline]
+pub unsafe fn for_each_slot(base: *mut u8, desc: *const u8, rebase: usize, mut f: impl FnMut(Slot)) {
+    if base.is_null() || desc.is_null() {
+        return;
+    }
+    let count = *(desc as *const u32);
+    let entries = desc.add(4);
+    for i in 0..count as usize {
+        let ent = entries.add(i * 8);
+        let offset = *(ent as *const u32) as usize;
+        let kind = *((ent.add(4)) as *const u32);
+        if let Some(slot) = decode_kind(kind, base.add(offset - rebase)) {
+            f(slot);
+        }
+    }
+}
+
 /// Read the HEAP descriptor pointer from a sealed struct's header (offset 8). Null = no heap fields.
 #[inline]
 unsafe fn desc_of(ptr: *const u8) -> *const u8 {
@@ -136,21 +194,18 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
     }
 }
 
-/// Release one heap field stored at `ptr` (an owned heap payload pointer) according to its `kind`.
-/// A NULL payload is a no-op (an unwritten/cleared heap slot). Used by the descriptor walk on drop.
+/// Release one owned pointer slot's payload. A NULL payload is a no-op (an unwritten/cleared slot).
 #[inline]
-unsafe fn release_field(payload: *mut u8, kind: u32) {
+unsafe fn release_ptr_slot(kind: PtrKind, payload: *mut u8) {
     if payload.is_null() {
         return;
     }
     match kind {
-        KIND_STRING => crate::string::lin_string_release(payload as *mut crate::string::LinString),
-        KIND_ARRAY => crate::array::lin_array_release(payload as *mut crate::array::LinArray),
-        KIND_SEALED => lin_sealed_release_self(payload),
-        KIND_MAP => crate::map::lin_map_release(payload as *mut crate::map::LinMap),
-        KIND_SUMNODE_FIELD => crate::sumnode::lin_sumnode_release_self(payload),
-        // KIND_SCALAR / unknown: never recorded in a descriptor; defensively a no-op.
-        _ => {}
+        PtrKind::Str => crate::string::lin_string_release(payload as *mut crate::string::LinString),
+        PtrKind::Array => crate::array::lin_array_release(payload as *mut crate::array::LinArray),
+        PtrKind::Sealed => lin_sealed_release_self(payload),
+        PtrKind::Map => crate::map::lin_map_release(payload as *mut crate::map::LinMap),
+        PtrKind::SumNode => crate::sumnode::lin_sumnode_release_self(payload),
     }
 }
 
@@ -164,30 +219,11 @@ unsafe fn release_field(payload: *mut u8, kind: u32) {
 /// records drops in bounded native stack.
 #[inline]
 unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(*mut u8)) {
-    let desc = desc_of(ptr);
-    if desc.is_null() {
-        return;
-    }
-    let count = *(desc as *const u32);
-    // Entries begin after the u32 count; each entry is { u32 offset, u32 kind } = 8 bytes.
-    let entries = desc.add(4);
-    for i in 0..count as usize {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        let kind = *((ent.add(4)) as *const u32);
-        if kind == KIND_TAGGED {
-            crate::tagged::release_tagged_payload_pub(&*(ptr.add(offset) as *const crate::tagged::TaggedVal));
-            continue;
-        }
-        // The field slot holds an owned heap-payload pointer (8 bytes).
-        let slot = ptr.add(offset) as *mut *mut u8;
-        let payload = *slot;
-        if kind == KIND_SEALED && !payload.is_null() {
-            on_child(payload);
-            continue;
-        }
-        release_field(payload, kind);
-    }
+    for_each_slot(ptr, desc_of(ptr), 0, |slot| match slot {
+        Slot::Tagged(tv) => crate::tagged::release_tagged_payload_pub(&*tv),
+        Slot::Ptr(PtrKind::Sealed, p) if !(*p).is_null() => on_child(*p),
+        Slot::Ptr(kind, p) => release_ptr_slot(kind, *p),
+    });
 }
 
 /// Release every deferred nested sealed child (see `release_heap_fields`) iteratively: each is one
@@ -290,23 +326,10 @@ pub unsafe extern "C" fn lin_sealed_release(ptr: *mut u8, size: usize) {
 /// scalar-only record) → no heap fields → no-op. Used on sealed-record array drop (Stage 3b).
 #[inline]
 unsafe fn release_payload_fields(payload: *mut u8, desc: *const u8) {
-    if desc.is_null() {
-        return;
-    }
-    let count = *(desc as *const u32);
-    let entries = desc.add(4);
-    for i in 0..count as usize {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        let kind = *((ent.add(4)) as *const u32);
-        // Element offsets are payload-relative; the descriptor stores struct-relative offsets.
-        if kind == KIND_TAGGED {
-            crate::tagged::release_tagged_payload_pub(&*(payload.add(offset - SEALED_HEADER) as *const crate::tagged::TaggedVal));
-            continue;
-        }
-        let slot = payload.add(offset - SEALED_HEADER) as *mut *mut u8;
-        release_field(*slot, kind);
-    }
+    for_each_slot(payload, desc, SEALED_HEADER, |slot| match slot {
+        Slot::Tagged(tv) => crate::tagged::release_tagged_payload_pub(&*tv),
+        Slot::Ptr(kind, p) => release_ptr_slot(kind, *p),
+    });
 }
 
 /// Public wrapper: release the heap fields of one element payload (for the overwrite-old path in
@@ -336,26 +359,16 @@ pub unsafe fn release_sealed_array_elems(data: *mut u8, len: u64, stride: u64, d
 /// (scalar-only) → no-op.
 #[no_mangle]
 pub unsafe extern "C" fn retain_sealed_payload_fields(payload: *mut u8, desc: *const u8) {
-    if payload.is_null() || desc.is_null() {
-        return;
-    }
-    let count = *(desc as *const u32);
-    let entries = desc.add(4);
-    for i in 0..count as usize {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        if *((ent.add(4)) as *const u32) == KIND_TAGGED {
-            crate::tagged::retain_tagged_payload_pub(&*(payload.add(offset - SEALED_HEADER) as *const crate::tagged::TaggedVal));
-            continue;
+    for_each_slot(payload, desc, SEALED_HEADER, |slot| match slot {
+        Slot::Tagged(tv) => crate::tagged::retain_tagged_payload_pub(&*tv),
+        // Every pointer kind (String/Array/Map/nested record/SumNode) carries a u32 refcount at
+        // offset 0, so the uniform retain (bump the u32) is correct for each.
+        Slot::Ptr(PtrKind::Str | PtrKind::Array | PtrKind::Sealed | PtrKind::Map | PtrKind::SumNode, p) => {
+            if !(*p).is_null() {
+                crate::memory::lin_rc_retain(*p as *mut u32);
+            }
         }
-        let slot = payload.add(offset - SEALED_HEADER) as *const *mut u8;
-        let p = *slot;
-        if !p.is_null() {
-            // All heap field kinds (String/Array/nested-sealed) carry a u32 refcount at offset 0,
-            // so the uniform retain (bump the u32) is correct for every kind.
-            crate::memory::lin_rc_retain(p as *mut u32);
-        }
-    }
+    });
 }
 
 /// Cold path for the inline sealed-release: walks heap fields and frees the allocation. Called

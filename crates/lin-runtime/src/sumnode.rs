@@ -170,65 +170,37 @@ impl DropStack {
     }
 }
 
-/// Release one heap field stored at `payload` (an owned heap-payload pointer) according to its
-/// `kind`. A NULL payload is a no-op. Used by the per-variant descriptor walk on drop. Mirrors
-/// `sealed::release_field`, plus the recursive-child (`KIND_SUMNODE`) kind for Stage 2.
-#[inline]
-unsafe fn release_field(payload: *mut u8, kind: u32) {
-    if payload.is_null() {
-        return;
-    }
-    // HAZARD guard: `KIND_SUMNODE == sealed::KIND_MAP == 4`. A sumnode descriptor must NEVER
-    // carry `KIND_SUMNODE_FIELD(5)` or `KIND_MAP` — those only appear in sealed descriptors.
-    // If a sealed descriptor were ever walked here by mistake, kind=4 would call
-    // `lin_sumnode_release_self` on a `*LinMap` → wild free. The disjoint-namespace invariant
-    // prevents this at construction time; this assert fires in debug builds if it breaks.
-    debug_assert!(
-        kind == crate::sealed::KIND_STRING
-            || kind == crate::sealed::KIND_ARRAY
-            || kind == crate::sealed::KIND_SEALED
-            || kind == KIND_SUMNODE,
-        "sumnode::release_field: unknown kind {kind} — possible namespace violation"
-    );
-    match kind {
-        crate::sealed::KIND_STRING => {
-            crate::string::lin_string_release(payload as *mut crate::string::LinString)
-        }
-        crate::sealed::KIND_ARRAY => {
-            crate::array::lin_array_release(payload as *mut crate::array::LinArray)
-        }
-        crate::sealed::KIND_SEALED => crate::sealed::lin_sealed_release_self(payload),
-        KIND_SUMNODE => lin_sumnode_release_self(payload),
-        _ => {}
-    }
+/// What one entry of a variant descriptor holds. The SUM-NODE namespace has no Map / tagged /
+/// sum-field kinds (those only appear in sealed descriptors, and `KIND_SUMNODE` shares the numeric
+/// value of `sealed::KIND_MAP`), so it is its own enum: a walker cannot confuse the two.
+#[derive(Clone, Copy)]
+pub enum VariantSlot {
+    Str(*mut *mut u8),
+    Array(*mut *mut u8),
+    Sealed(*mut *mut u8),
+    /// A recursive `*SumNode` child (`KIND_SUMNODE`).
+    Child(*mut *mut u8),
 }
 
-/// Walk the variant-indexed `SumDesc` for the node's current tag and release every heap field. Called
-/// by `lin_sumnode_release` exactly once when the refcount reaches zero, BEFORE freeing the block.
-/// No-op when the descriptor pointer is NULL (no variant has a heap field — every Stage-1 sum type).
+/// THE variant-descriptor walk: calls `f` for every heap slot of `node`'s CURRENT variant (selected by
+/// its tag; `desc` is the node's `SumDesc`, null = no heap fields). `reverse` walks the entries last to
+/// first (the drop order). An out-of-range tag or an unknown kind indexes nothing.
 ///
-/// Every non-null recursive child (`KIND_SUMNODE`) is NOT released here but handed to `on_child`
-/// (an owned reference): the shallow path recurses (`release_rec`), the deep path pushes it on a
-/// `DropStack` (`release_iter`), so dropping a deep tree — left- or right-leaning, e.g.
-/// `{ "k": "add", "l": acc, "r": num }` built 200000 deep — uses bounded native stack.
+/// SumDesc layout (keep-packed-through-record-fields extension): an 8-byte materializer fn-ptr
+/// PRECEDES the heap-field table, so `variant_count` and the VariantDesc blocks start at byte offset 8
+/// (`SUMDESC_TABLE_OFFSET`). Each VariantDesc is a variable-length `[u32 heap_count | {u32 off, u32 kind}*]`,
+/// so the walk skips forward to the target variant.
 #[inline]
-unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(*mut u8)) {
-    let desc = desc_of(ptr);
-    if desc.is_null() {
+pub unsafe fn for_each_variant_slot(node: *mut u8, desc: *const u8, reverse: bool, mut f: impl FnMut(VariantSlot)) {
+    if node.is_null() || desc.is_null() {
         return;
     }
-    // SumDesc layout (keep-packed-through-record-fields extension): an 8-byte materializer fn-ptr
-    // PRECEDES the heap-field drop table, so `variant_count` and the VariantDesc blocks start at byte
-    // offset 8 (`SUMDESC_TABLE_OFFSET`). The fn-ptr is read separately by `lin_sumnode_materialize`.
     let table = desc.add(SUMDESC_TABLE_OFFSET);
     let variant_count = *(table as *const u32);
-    let tag = tag_of(ptr);
+    let tag = tag_of(node);
     if tag >= variant_count {
-        return; // defensively: an out-of-range tag indexes nothing.
+        return;
     }
-    // Locate this variant's VariantDesc. The table is a u32 count followed by `variant_count`
-    // VariantDescs; each VariantDesc is a variable-length `[u32 heap_count | {u32 off, u32 kind}*]`.
-    // Walk forward to the target variant (variant blocks are not fixed-size, so we must skip).
     let mut cur = table.add(4);
     for _ in 0..tag {
         let hc = *(cur as *const u32) as usize;
@@ -236,19 +208,64 @@ unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(*mut u8)) {
     }
     let heap_count = *(cur as *const u32) as usize;
     let entries = cur.add(4);
-    for i in (0..heap_count).rev() {
+    let mut visit = |i: usize| {
         let ent = entries.add(i * 8);
         let offset = *(ent as *const u32) as usize;
         let kind = *((ent.add(4)) as *const u32);
-        // The field slot holds an owned heap-payload pointer (8 bytes), at a node-relative offset.
-        let slot = ptr.add(offset) as *mut *mut u8;
-        let payload = *slot;
-        if kind == KIND_SUMNODE && !payload.is_null() {
-            on_child(payload);
-            continue;
+        let slot = node.add(offset) as *mut *mut u8;
+        // HAZARD guard: `KIND_SUMNODE == sealed::KIND_MAP == 4`. A sumnode descriptor must NEVER carry
+        // `KIND_SUMNODE_FIELD` or a Map: those only appear in sealed descriptors.
+        match kind {
+            crate::sealed::KIND_STRING => f(VariantSlot::Str(slot)),
+            crate::sealed::KIND_ARRAY => f(VariantSlot::Array(slot)),
+            crate::sealed::KIND_SEALED => f(VariantSlot::Sealed(slot)),
+            KIND_SUMNODE => f(VariantSlot::Child(slot)),
+            _ => debug_assert!(false, "sumnode descriptor: unknown kind {kind} — possible namespace violation"),
         }
-        release_field(payload, kind);
+    };
+    if reverse {
+        for i in (0..heap_count).rev() {
+            visit(i);
+        }
+    } else {
+        for i in 0..heap_count {
+            visit(i);
+        }
     }
+}
+
+/// Release every heap field of the node's current variant. Called by `lin_sumnode_release` exactly
+/// once when the refcount reaches zero, BEFORE freeing the block. No-op when the descriptor pointer
+/// is NULL (no variant has a heap field).
+///
+/// Every non-null recursive child (`Child`) is NOT released here but handed to `on_child` (an owned
+/// reference): the shallow path recurses (`release_rec`), the deep path pushes it on a `DropStack`
+/// (`release_iter`), so dropping a deep tree — left- or right-leaning, e.g.
+/// `{ "k": "add", "l": acc, "r": num }` built 200000 deep — uses bounded native stack.
+#[inline]
+unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(*mut u8)) {
+    for_each_variant_slot(ptr, desc_of(ptr), true, |slot| match slot {
+        VariantSlot::Str(p) => {
+            if !(*p).is_null() {
+                crate::string::lin_string_release(*p as *mut crate::string::LinString)
+            }
+        }
+        VariantSlot::Array(p) => {
+            if !(*p).is_null() {
+                crate::array::lin_array_release(*p as *mut crate::array::LinArray)
+            }
+        }
+        VariantSlot::Sealed(p) => {
+            if !(*p).is_null() {
+                crate::sealed::lin_sealed_release_self(*p)
+            }
+        }
+        VariantSlot::Child(p) => {
+            if !(*p).is_null() {
+                on_child(*p)
+            }
+        }
+    });
 }
 
 /// Immortal-seal a `*SumNode` and (recursively) every heap field of its current variant — the
@@ -268,44 +285,28 @@ pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
         return; // already frozen — also breaks any accidental sharing/cycle
     }
     *rc = crate::string::IMMORTAL_RC;
-    let desc = desc_of(ptr);
-    if desc.is_null() {
-        return; // scalar-only sum type: no heap fields to seal
-    }
-    let table = desc.add(SUMDESC_TABLE_OFFSET);
-    let variant_count = *(table as *const u32);
-    let tag = tag_of(ptr);
-    if tag >= variant_count {
-        return;
-    }
-    // Skip to this variant's VariantDesc (variable-length blocks, exactly as release_heap_fields).
-    let mut cur = table.add(4);
-    for _ in 0..tag {
-        let hc = *(cur as *const u32) as usize;
-        cur = cur.add(4 + hc * 8);
-    }
-    let heap_count = *(cur as *const u32) as usize;
-    let entries = cur.add(4);
-    for i in 0..heap_count {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        let kind = *((ent.add(4)) as *const u32);
-        let payload = *(ptr.add(offset) as *const *mut u8);
-        if payload.is_null() {
-            continue;
-        }
-        match kind {
-            crate::sealed::KIND_STRING => {
-                crate::frozen::freeze_string(payload as *mut crate::string::LinString)
+    for_each_variant_slot(ptr, desc_of(ptr), false, |slot| match slot {
+        VariantSlot::Str(p) => {
+            if !(*p).is_null() {
+                crate::frozen::freeze_string(*p as *mut crate::string::LinString)
             }
-            crate::sealed::KIND_ARRAY => {
-                crate::frozen::freeze_array(payload as *mut crate::array::LinArray)
-            }
-            crate::sealed::KIND_SEALED => crate::frozen::freeze_sealed(payload),
-            KIND_SUMNODE => lin_sumnode_freeze(payload), // recursive child
-            _ => {}
         }
-    }
+        VariantSlot::Array(p) => {
+            if !(*p).is_null() {
+                crate::frozen::freeze_array(*p as *mut crate::array::LinArray)
+            }
+        }
+        VariantSlot::Sealed(p) => {
+            if !(*p).is_null() {
+                crate::frozen::freeze_sealed(*p)
+            }
+        }
+        VariantSlot::Child(p) => {
+            if !(*p).is_null() {
+                lin_sumnode_freeze(*p)
+            }
+        }
+    });
 }
 
 /// Release a `SumNode`: decrement its refcount and, on reaching zero, release each heap field of the
