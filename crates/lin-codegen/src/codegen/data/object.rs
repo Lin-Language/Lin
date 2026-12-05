@@ -440,7 +440,7 @@ impl<'ctx> Codegen<'ctx> {
     ) {
         let slot = Self::field_slot(fld_ty);
         if slot == FieldSlot::Tagged {
-            if matches!(fld_ty, Type::Object { .. }) && Self::is_union_type(val_ty) && val.is_pointer_value() {
+            if matches!(fld_ty, Type::Object { .. }) && Self::is_union_type(val_ty) && val.is_pointer_value() && !how.raw_nullable_record {
                 let as_map = self.builder.call(self.rt.map_force, &[val.into()], "ts_force_map")
                     .try_as_basic_value().unwrap_basic();
                 self.emit_tagged_slot_store(slot_ptr, as_map, fld_ty, false);
@@ -458,31 +458,51 @@ impl<'ctx> Codegen<'ctx> {
             let i32_val = self.builder.call(self.rt.unbox_int32, &[val.into()], "ilu_set_unbox")
                 .try_as_basic_value().unwrap_basic();
             self.builder.store(slot_ptr, i32_val);
+            if how.owned {
+                self.emit_release(val, val_ty);
+            }
             return;
         }
         // `Type` equality IGNORES the `sealed` flag, so use the representation-aware test: an unsealed
         // `{x,y}` literal must be PROJECTED into a nested packed field, never stored as a boxed map.
         let repr_change = Self::sealed_repr_differs(val_ty, fld_ty);
-        let stored = if repr_change { self.compile_ir_coerce(val, val_ty, fld_ty) } else { val };
+        let boxed_into_nullable_record = repr_change
+            && !how.raw_nullable_record
+            && val.is_pointer_value()
+            && Self::nullable_sealed_record_type(fld_ty).is_some()
+            && (Self::is_union_type(val_ty) || matches!(val_ty, Type::TypeVar(_)));
+        let stored = if boxed_into_nullable_record {
+            // A boxed union / Json value into a raw nullable-record slot: project it (null-guarded, a
+            // fresh +1). The repr-less `compile_ir_coerce` carries the box through unchanged, which
+            // would store a `TaggedVal*` where the slot holds a sealed-struct pointer.
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            self.project_into_nullable_record(val, val_ty, fld_ty, llvm_fn).unwrap_or(val)
+        } else if repr_change {
+            self.compile_ir_coerce(val, val_ty, fld_ty)
+        } else {
+            val
+        };
         if fld_ty.is_pure_int_lit_union() && stored.is_pointer_value() {
             let i32_val = self.builder.call(self.rt.unbox_int32, &[stored.into()], "ilu_con_unbox")
                 .try_as_basic_value().unwrap_basic();
             self.builder.store(slot_ptr, i32_val);
+            // An owned source box is consumed by the unbox (a coerce that returns the same pointer
+            // must not be released twice, so only the source is released here).
+            if how.owned {
+                self.emit_release(val, val_ty);
+            }
             return;
         }
         if !slot.is_heap() {
             self.builder.store(slot_ptr, stored);
             return;
         }
-        // A representation-changing coerce USUALLY yields a fresh +1 (projection, widen, materialize),
-        // but a union/Json -> concrete-heap unbox returns the source box's interior pointer BORROWED
-        // (a String, a boxed object array, a non-sealed object): the slot must take its own reference.
-        // Sealed record / packed array / Map targets genuinely allocate and are excluded.
+        // The conversion table states what the conversion's result owns: only a crossing that really
+        // BORROWS (a union/Json unboxed to a concrete heap value, which aliases the source box's
+        // payload) leaves the slot to take its own reference. Every other repr change (projection,
+        // restride, `to_map`, nullable-record project) already returns a fresh +1.
         let coerce_borrowed = repr_change
-            && Self::is_union_type(val_ty)
-            && Self::sealed_fields(fld_ty).is_none()
-            && Self::sealed_array_elem(fld_ty).is_none()
-            && !matches!(fld_ty, Type::Map { .. });
+            && matches!(lin_ir::conv_convert(val_ty, fld_ty), Some(p) if p.result == lin_ir::Ownership::Borrowed);
         let owned = (how.owned || repr_change) && !coerce_borrowed;
         if !owned && stored.is_pointer_value() {
             self.emit_rc_retain_inline(stored.into_pointer_value());

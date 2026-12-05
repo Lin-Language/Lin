@@ -41744,3 +41744,59 @@ print("${arr[2]["name"]} ${arr[2]["pt"]["y"]} ${arr[1]["name"]}")
         ]
     );
 }
+
+/// Stage 8 review (#325): a FIELD WRITE whose value needs a representation change must not take an
+/// extra reference. `Json` into a `Pt | Null` slot (project) and `AnyVal` into a flat `Int32[]` slot
+/// (restride) both return a fresh +1; the store used to retain them again (one leak per write).
+#[cfg(target_os = "linux")]
+#[test]
+fn test_field_write_repr_change_does_not_leak_stage8() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+type Pt = { "x": Int32, "y": Int32 }
+type N = { "opt": Pt | Null, "xs": Int32[], "name": String }
+
+val n: N = { "opt": null, "xs": [1], "name": "a" }
+val j: AnyVal = { "x": 1, "y": 2 }
+val a: AnyVal = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+val s: AnyVal = "str"
+var t = 0
+range(0, 3000000).for(i =>
+  n["opt"] = j
+  n["xs"] = a
+  t = t + 1
+)
+print(t)
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000"]);
+}
+
+/// Stage 8 review (#325): a record held as a raw nullable pointer written into an anonymous-object
+/// (tagged) slot must not be forced to a map as if it were a boxed union, and a field typed as an
+/// integer-literal union must release the owned box / fresh conversion result it unboxes.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_field_write_intlit_and_raw_nullable_to_anon_slot_stage8() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+type Pt = { "x": Int32, "y": Int32 }
+type Dice = 1 | 2 | 3
+type Holder = { "d": Dice, "inner": { "p": Pt | Null } }
+
+val mk = (i: Int32): Holder => { "d": 2, "inner": { "p": if i % 2 == 0 then { "x": i, "y": 1 } else null } }
+val h: Holder = mk(0)
+val dyn: AnyVal = 3
+var t = 0
+range(0, 3000000).for(i =>
+  val q: Pt | Null = if i % 2 == 0 then { "x": i, "y": 1 } else null
+  h["inner"]["p"] = q
+  h["d"] = 1
+  t = t + 1
+)
+print(t)
+print(h["d"])
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["3000000", "1"]);
+}
