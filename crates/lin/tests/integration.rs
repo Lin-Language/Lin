@@ -42236,3 +42236,107 @@ print("${xs[0]["v"]} ${toString(xs[0]["pt"])}")
         ]
     );
 }
+
+#[test]
+fn test_boxed_array_of_mutually_recursive_records_reads_every_field_class_330() {
+    // #330: reading a nullable-record field (and every other field class) from an element of a boxed
+    // array of mutually recursive records crashed; an element stored as a TAG_RECORD (a typed record
+    // pushed or written through an AnyVal alias) read back as Null/0. Also covers writes and
+    // map / filter / sort / flatMap over such an array.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length, sort } from "std/array"
+import { for, range, map, filter, flatMap } from "std/iter"
+
+type Pt = { "x": Int32, "y": Int32 }
+type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32 }
+type A = { "v": Int32, "f": Float64, "ok": Boolean, "name": String, "tags": String[], "pt": Pt, "sh": Shape, "any": AnyVal, "b": Bb | Null }
+type Bb = { "w": Int32, "a": A | Null }
+
+val mk = (i: Int32): A =>
+  { "v": i, "f": 1.5, "ok": i % 2 == 0, "name": "a${i}", "tags": ["t${i}"], "pt": { "x": i, "y": i + 1 }, "sh": if i % 2 == 0 then { "kind": "c", "r": i } else { "kind": "s", "w": i }, "any": i, "b": if i == 1 then { "w": 5, "a": null } else null }
+
+var xs: A[] = []
+range(0, 4).for(i => push(xs, mk(i)))
+var j: AnyVal = xs
+j[3] = mk(30)
+val show = (k: Int32): String =>
+  "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["tags"])} ${toString(xs[k]["pt"])} ${toString(xs[k]["sh"])} ${toString(xs[k]["any"])} ${toString(xs[k]["b"])}"
+range(0, 4).for(k => print(show(k)))
+val b1 = xs[1]["b"]
+print(toString(b1))
+xs[0]["v"] = 100
+xs[0]["name"] = "renamed"
+xs[0]["pt"]["x"] = 9
+xs[0]["b"] = { "w": 7, "a": null }
+xs[1]["b"] = null
+xs[2]["sh"] = { "kind": "s", "w": 77 }
+print(show(0))
+print(show(1))
+print(show(2))
+print(toString(xs.map(a => a["v"])))
+print(toString(xs.filter(a => a["v"] > 1).map(a => a["name"])))
+print(toString(xs.map(a => a["b"])))
+print(toString(xs.sort((p, q) => q["v"] - p["v"]).map(a => a["v"])))
+print(toString(xs.flatMap(a => [a["v"], a["pt"]["y"]])))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"0 1.5 true a0 ["t0"] {"x": 0, "y": 1} {"kind": "c", "r": 0} 0 null"#,
+            r#"1 1.5 false a1 ["t1"] {"x": 1, "y": 2} {"kind": "s", "w": 1} 1 {"w": 5, "a": null}"#,
+            r#"2 1.5 true a2 ["t2"] {"x": 2, "y": 3} {"kind": "c", "r": 2} 2 null"#,
+            r#"30 1.5 true a30 ["t30"] {"x": 30, "y": 31} {"kind": "c", "r": 30} 30 null"#,
+            r#"{"w": 5, "a": null}"#,
+            r#"100 1.5 true renamed ["t0"] {"x": 9, "y": 1} {"kind": "c", "r": 0} 0 {"w": 7, "a": null}"#,
+            r#"1 1.5 false a1 ["t1"] {"x": 1, "y": 2} {"kind": "s", "w": 1} 1 null"#,
+            r#"2 1.5 true a2 ["t2"] {"x": 2, "y": 3} {"kind": "s", "w": 77} 2 null"#,
+            r#"[100, 1, 2, 30]"#,
+            r#"["renamed", "a2", "a30"]"#,
+            r#"[{"w": 7, "a": null}, null, null, null]"#,
+            r#"[100, 30, 2, 1]"#,
+            r#"[100, 1, 1, 2, 2, 3, 30, 31]"#,
+        ]
+    );
+}
+
+#[test]
+fn test_boxed_array_field_read_of_null_or_foreign_element_and_heap_kinds_330() {
+    // #331 review: a Null element or a record of another shape in the slot reads scalar fields as 0 / false
+    // (no unbox of a NULL box); Map / FixedArray / Function / unsealed Object fields read through the fused path.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+
+type A = { "v": Int32, "f": Float64, "ok": Boolean, "name": String, "m": { String: Int32 }, "fx": [Int32, String], "fn": (Int32) => Int32, "o": { "k": AnyVal }, "b": Bb | Null }
+type Bb = { "w": Int32, "a": A | Null }
+
+val mk = (i: Int32): A =>
+  { "v": i, "f": 2.5, "ok": true, "name": "a${i}", "m": { "k": i }, "fx": [i, "z"], "fn": (x: Int32) => x + i, "o": { "k": i }, "b": null }
+
+var xs: A[] = []
+range(0, 3).for(i => push(xs, mk(i)))
+var j: AnyVal = xs
+j[2] = mk(20)
+val show = (k: Int32): String =>
+  "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["m"])} ${toString(xs[k]["fx"])} ${xs[k]["fn"](1)} ${toString(xs[k]["o"])}"
+range(0, 3).for(k => print(show(k)))
+// null element, then a typed record of the wrong shape written into the slot: reads give 0 / false / null
+j[0] = null
+print("${xs[0]["v"]} ${xs[0]["f"]} ${xs[0]["ok"]}")
+var bb: Bb = { "w": 3, "a": null }
+j[1] = bb
+print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"0 2.5 true a0 {"k": 0} [0, "z"] 1 {"k": 0}"#,
+            r#"1 2.5 true a1 {"k": 1} [1, "z"] 2 {"k": 1}"#,
+            r#"20 2.5 true a20 {"k": 20} [20, "z"] 21 {"k": 20}"#,
+            r#"0 0.0 false"#,
+            r#"0 0.0 false"#,
+        ]
+    );
+}
