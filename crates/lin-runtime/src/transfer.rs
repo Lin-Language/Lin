@@ -144,43 +144,19 @@ unsafe fn clone_sumnode(src: *mut u8) -> *mut u8 {
     if size > tag_off {
         std::ptr::copy_nonoverlapping(src.add(tag_off), fresh.add(tag_off), size - tag_off);
     }
-    // Deep-clone heap fields using the SumDesc variant table. The desc layout:
-    //   [u64 matfn_ptr | u32 variant_count | VariantDesc * variant_count]
-    // where VariantDesc = [u32 heap_count | {u32 offset, u32 kind} * heap_count].
-    if !desc.is_null() {
-        use crate::sumnode::SUMDESC_TABLE_OFFSET;
-        let table = desc.add(SUMDESC_TABLE_OFFSET);
-        let variant_count = *(table as *const u32) as usize;
-        let tag = *((src.add(crate::sumnode::SUMNODE_TAG_OFFSET)) as *const u32) as usize;
-        if tag < variant_count {
-            let mut cur = table.add(4);
-            for _ in 0..tag {
-                let hc = *(cur as *const u32) as usize;
-                cur = cur.add(4 + hc * 8);
-            }
-            let heap_count = *(cur as *const u32) as usize;
-            let entries = cur.add(4);
-            for i in 0..heap_count {
-                let ent = entries.add(i * 8);
-                let offset = *(ent as *const u32) as usize;
-                let kind = *((ent.add(4)) as *const u32);
-                let slot = fresh.add(offset) as *mut *mut u8;
-                let payload = *slot;
-                if payload.is_null() { continue; }
-                // SumNode variant descriptor KIND constants mirror sealed KIND_* but KIND_SUMNODE(=4)
-                // maps to "recursive SumNode child" (not a LinMap). Use numeric match to avoid the
-                // namespace ambiguity (sealed::KIND_MAP == sumnode::KIND_SUMNODE == 4).
-                let cloned: *mut u8 = match kind {
-                    crate::sealed::KIND_STRING => clone_string(payload as *const LinString) as *mut u8,
-                    crate::sealed::KIND_ARRAY => clone_array(payload as *const LinArray) as *mut u8,
-                    crate::sealed::KIND_SEALED => clone_sealed(payload as *const u8),
-                    4 /* KIND_SUMNODE — recursive child */ => clone_sumnode(payload),
-                    _ => payload,
-                };
-                *slot = cloned;
-            }
+    // Deep-clone heap fields using the SumDesc variant table (the tag was copied above).
+    crate::sumnode::for_each_variant_slot(fresh, desc, false, |slot| {
+        use crate::sumnode::VariantSlot;
+        let (p, f): (*mut *mut u8, unsafe fn(*mut u8) -> *mut u8) = match slot {
+            VariantSlot::Str(p) => (p, |x| clone_string(x as *const LinString) as *mut u8),
+            VariantSlot::Array(p) => (p, |x| clone_array(x as *const LinArray) as *mut u8),
+            VariantSlot::Sealed(p) => (p, |x| clone_sealed(x as *const u8)),
+            VariantSlot::Child(p) => (p, |x| clone_sumnode(x)),
+        };
+        if !(*p).is_null() {
+            *p = f(*p);
         }
-    }
+    });
     fresh
 }
 
@@ -210,36 +186,32 @@ unsafe fn clone_sealed(src: *const u8) -> *mut u8 {
         );
     }
     // Deep-clone each heap field, replacing the aliased pointer with a private +1 copy.
-    if !desc.is_null() {
-        let count = *(desc as *const u32);
-        let entries = desc.add(4);
-        for i in 0..count as usize {
-            let ent = entries.add(i * 8);
-            let offset = *(ent as *const u32) as usize;
-            let kind = *((ent.add(4)) as *const u32);
-            if kind == crate::sealed::KIND_TAGGED {
-                // Inline tagged slot: deep-clone the value by tag (the verbatim byte copy aliased it).
-                let tslot = fresh.add(offset) as *mut TaggedVal;
-                *tslot = transfer_clone_value(&*tslot);
-                continue;
-            }
-            let slot = fresh.add(offset) as *mut *mut u8;
-            let payload = *slot;
+    crate::sealed::for_each_slot(fresh, desc, 0, |s| clone_slot(s));
+    fresh
+}
+
+/// Replace one decoded descriptor slot (currently ALIASING the source after a byte copy) with a
+/// private deep clone. Shared by the struct and the array-element walks.
+#[inline]
+unsafe fn clone_slot(slot: crate::sealed::Slot) {
+    use crate::sealed::{PtrKind, Slot};
+    match slot {
+        // Inline tagged slot: deep-clone the value by tag.
+        Slot::Tagged(tv) => *tv = transfer_clone_value(&*tv),
+        Slot::Ptr(kind, p) => {
+            let payload = *p;
             if payload.is_null() {
-                continue;
+                return;
             }
-            let cloned: *mut u8 = match kind {
-                crate::sealed::KIND_STRING => clone_string(payload as *const LinString) as *mut u8,
-                crate::sealed::KIND_ARRAY => clone_array(payload as *const LinArray) as *mut u8,
-                crate::sealed::KIND_SEALED => clone_sealed(payload as *const u8),
-                crate::sealed::KIND_MAP => clone_map(payload as *const crate::map::LinMap) as *mut u8,
-                crate::sealed::KIND_SUMNODE_FIELD => clone_sumnode(payload),
-                _ => payload,
+            *p = match kind {
+                PtrKind::Str => clone_string(payload as *const LinString) as *mut u8,
+                PtrKind::Array => clone_array(payload as *const LinArray) as *mut u8,
+                PtrKind::Sealed => clone_sealed(payload as *const u8),
+                PtrKind::Map => clone_map(payload as *const crate::map::LinMap) as *mut u8,
+                PtrKind::SumNode => clone_sumnode(payload),
             };
-            *slot = cloned;
         }
     }
-    fresh
 }
 
 /// Deep-copy a SEALED-RECORD packed array (`elem_tag == 0xFE`, ADR-063 Stage 3b) for cross-thread
@@ -272,36 +244,9 @@ unsafe fn clone_sealed_array(src: *const LinArray) -> *mut LinArray {
     }
     // Deep-clone each element's heap fields, replacing each aliased pointer with a private +1 copy.
     // NULL desc (scalar-only) -> nothing to do.
-    if !desc.is_null() {
-        let count = *(desc as *const u32);
-        let entries = desc.add(4);
-        for ei in 0..len as usize {
-            let payload = ((*dst).data as *mut u8).add(ei * stride as usize);
-            for fi in 0..count as usize {
-                let ent = entries.add(fi * 8);
-                let offset = *(ent as *const u32) as usize;
-                let kind = *((ent.add(4)) as *const u32);
-                // Element offsets are payload-relative; the descriptor stores struct-relative ones.
-                if kind == crate::sealed::KIND_TAGGED {
-                    let tslot = payload.add(offset - crate::sealed::SEALED_HEADER) as *mut TaggedVal;
-                    *tslot = transfer_clone_value(&*tslot);
-                    continue;
-                }
-                let slot = payload.add(offset - crate::sealed::SEALED_HEADER) as *mut *mut u8;
-                let p = *slot;
-                if p.is_null() {
-                    continue;
-                }
-                let cloned: *mut u8 = match kind {
-                    crate::sealed::KIND_STRING => clone_string(p as *const LinString) as *mut u8,
-                    crate::sealed::KIND_ARRAY => clone_array(p as *const LinArray) as *mut u8,
-                    crate::sealed::KIND_SEALED => clone_sealed(p),
-                    crate::sealed::KIND_MAP => clone_map(p as *const crate::map::LinMap) as *mut u8,
-                    _ => p,
-                };
-                *slot = cloned;
-            }
-        }
+    for ei in 0..len as usize {
+        let payload = ((*dst).data as *mut u8).add(ei * stride as usize);
+        crate::sealed::for_each_slot(payload, desc, crate::sealed::SEALED_HEADER, |s| clone_slot(s));
     }
     dst
 }

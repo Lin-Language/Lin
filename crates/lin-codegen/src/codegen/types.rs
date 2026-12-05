@@ -1147,6 +1147,11 @@ impl FieldSlot {
         }
     }
 
+    /// True for a 16-byte inline `TaggedVal` slot.
+    pub(crate) fn is_tagged(self) -> bool {
+        self == FieldSlot::Tagged
+    }
+
     /// True for any slot that owns heap data (a pointer or a tagged slot).
     pub(crate) fn is_heap(self) -> bool {
         !matches!(self, FieldSlot::Scalar)
@@ -1193,4 +1198,16 @@ mod slot_tests {
             assert_ne!(k.named_kind(), Codegen::NKIND_TAGGED);
         }
     }
+}
+
+/// How a value reaches a record slot (`Codegen::store_field_slot`).
+#[derive(Clone, Copy)]
+pub(crate) struct SlotStore {
+    /// The caller hands over a +1 it will not release itself (a fresh literal field): an OWNED value is
+    /// moved into the slot (or released, for a tagged slot, which copies).
+    pub owned: bool,
+    /// The slot already holds a value that must be released (a field write; a fresh struct's slot is empty).
+    pub replace_old: bool,
+    /// The value is a RAW nullable record pointer (boxed fresh before a tagged slot copies it).
+    pub raw_nullable_record: bool,
 }

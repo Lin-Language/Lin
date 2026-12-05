@@ -1394,7 +1394,7 @@ pub(crate) fn nullable_sum_slot_ty(sum_ty: &Type) -> Type {
 /// (Function field → segfault on call). Regression: `test_var_cell_escaping_via_object_in_loop_body`.
 pub(crate) fn anon_object_slot_repr_differs(from: &Type, to: &Type) -> bool {
     let got = super::conv::anon_object(from, to);
-    super::conv::drift_check("anon_object", from, to, got, super::conv_legacy::legacy_anon_object_slot_repr_differs(from, to));
+    super::conv::trace_query("anon_object", got);
     got.is_some()
 }
 

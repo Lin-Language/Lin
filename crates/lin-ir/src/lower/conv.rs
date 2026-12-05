@@ -5,9 +5,9 @@
 //! `scalar_numeric_repr_differs`, `int_width_repr_differs`, `flat_scalar_array_repr_differs`,
 //! `anon_object_slot_repr_differs`) whose rows were only visible as `return true` sites in a 150-line
 //! cascade. Here every row has a NAME ([`ConvKind`]), the whole matrix is one function ([`plan`])
-//! and the old predicates are one-line queries on it. Behaviour is unchanged: `LIN_CONV_DRIFT=1`
-//! answers every query with both the frozen pre-stage-5 bodies (`conv_legacy.rs`) and this table and
-//! panics on any disagreement; the benchmark LLVM IR is byte-identical.
+//! and the old predicates are one-line queries on it. (The frozen pre-stage-5 predicates it was checked
+//! against, `conv_legacy.rs`, were deleted in stage 8 once the table had shipped; `LIN_CONV_DRIFT=1`
+//! still makes codegen panic on a conversion the table does not name.)
 //!
 //! What this is NOT yet: the table does not drive codegen. Codegen's `compile_ir_coerce` still
 //! re-derives what to do from `(from_ty, to_ty)`; the later steps make lowering emit one explicit
@@ -485,17 +485,9 @@ fn trace_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("LIN_CONV_TRACE").is_some())
 }
 
-/// With `LIN_CONV_DRIFT=1`: compare the table's answer with the frozen pre-stage-5 predicate and
-/// panic on a disagreement. With `LIN_CONV_TRACE=1` also print one `LIN_CONV <family> <kind>` line
-/// per query (aggregate with `sort | uniq -c` to get the matrix a corpus actually exercises).
-pub(crate) fn drift_check(family: &str, from: &Type, to: &Type, got: Option<ConvKind>, legacy: bool) {
-    if drift_enabled() {
-        assert_eq!(
-            got.is_some(),
-            legacy,
-            "LIN_CONV_DRIFT: {family}({from:?}, {to:?}): table says {got:?}, frozen predicate says {legacy}"
-        );
-    }
+/// With `LIN_CONV_TRACE=1`: print one `LIN_CONV <family> <kind>` line per query (aggregate with
+/// `sort | uniq -c` to get the matrix a corpus actually exercises).
+pub(crate) fn trace_query(family: &str, got: Option<ConvKind>) {
     if trace_enabled() {
         if let Some(k) = got {
             eprintln!("LIN_CONV {family} {k:?}");

@@ -24,7 +24,6 @@ mod call;
 mod combinator;
 mod conv;
 pub use conv::{coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
-mod conv_legacy;
 mod match_;
 mod func;
 

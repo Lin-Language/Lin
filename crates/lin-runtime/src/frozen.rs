@@ -286,29 +286,27 @@ unsafe fn freeze_sealed_payload(payload: *mut u8, desc: *const u8) {
         return;
     }
     use crate::sealed::SEALED_HEADER;
-    let count = *(desc as *const u32);
-    let entries = desc.add(4);
-    for i in 0..count as usize {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        let kind = *((ent.add(4)) as *const u32);
-        if kind == crate::sealed::KIND_TAGGED {
-            let tv = &*(payload.add(offset - SEALED_HEADER) as *const TaggedVal);
-            freeze_payload(tv.tag, tv.payload);
-            continue;
-        }
-        // Payload-relative: descriptor stores struct-relative offsets, subtract SEALED_HEADER.
-        let field_ptr = *(payload.add(offset - SEALED_HEADER) as *const *mut u8);
-        if field_ptr.is_null() {
-            continue;
-        }
-        match kind {
-            crate::sealed::KIND_STRING => freeze_string(field_ptr as *mut LinString),
-            crate::sealed::KIND_ARRAY => freeze_array(field_ptr as *mut LinArray),
-            crate::sealed::KIND_SEALED => freeze_sealed(field_ptr),
-            crate::sealed::KIND_MAP => freeze_map(field_ptr as *mut LinMap),
-            crate::sealed::KIND_SUMNODE_FIELD => crate::sumnode::lin_sumnode_freeze(field_ptr),
-            _ => {}
+    crate::sealed::for_each_slot(payload, desc, SEALED_HEADER, |s| freeze_slot(s));
+}
+
+/// Freeze what one decoded descriptor slot holds (shared by the struct and payload walks).
+#[inline]
+unsafe fn freeze_slot(slot: crate::sealed::Slot) {
+    use crate::sealed::{PtrKind, Slot};
+    match slot {
+        Slot::Tagged(tv) => freeze_payload((*tv).tag, (*tv).payload),
+        Slot::Ptr(kind, p) => {
+            let field_ptr = *p;
+            if field_ptr.is_null() {
+                return;
+            }
+            match kind {
+                PtrKind::Str => freeze_string(field_ptr as *mut LinString),
+                PtrKind::Array => freeze_array(field_ptr as *mut LinArray),
+                PtrKind::Sealed => freeze_sealed(field_ptr),
+                PtrKind::Map => freeze_map(field_ptr as *mut LinMap),
+                PtrKind::SumNode => crate::sumnode::lin_sumnode_freeze(field_ptr),
+            }
         }
     }
 }
@@ -369,30 +367,7 @@ pub(crate) unsafe fn freeze_sealed(ptr: *mut u8) {
     if desc.is_null() {
         return;
     }
-    let count = *(desc as *const u32);
-    let entries = desc.add(4); // each entry = { u32 offset, u32 kind }
-    for i in 0..count as usize {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        let kind = *((ent.add(4)) as *const u32);
-        if kind == crate::sealed::KIND_TAGGED {
-            let tv = &*(ptr.add(offset) as *const TaggedVal);
-            freeze_payload(tv.tag, tv.payload);
-            continue;
-        }
-        let payload = *(ptr.add(offset) as *const *mut u8);
-        if payload.is_null() {
-            continue;
-        }
-        match kind {
-            crate::sealed::KIND_STRING => freeze_string(payload as *mut LinString),
-            crate::sealed::KIND_ARRAY => freeze_array(payload as *mut LinArray),
-            crate::sealed::KIND_SEALED => freeze_sealed(payload),
-            crate::sealed::KIND_MAP => freeze_map(payload as *mut LinMap),
-            crate::sealed::KIND_SUMNODE_FIELD => crate::sumnode::lin_sumnode_freeze(payload),
-            _ => {}
-        }
-    }
+    crate::sealed::for_each_slot(ptr, desc, 0, |s| freeze_slot(s));
 }
 
 /// `frozen(v)` — deep, transitive immortal+immutable seal of the graph rooted at boxed `v`
