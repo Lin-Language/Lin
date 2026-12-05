@@ -483,6 +483,11 @@ impl Type {
             // row like any other slot: the row descriptor records it as `KIND_TAGGED`, and every
             // descriptor walk (release, retain, freeze, transfer, boxed read) handles it by tag.
             || self.is_sealed_tagged_field()
+            // An integer-literal union (`1 | 2 | 3`) is a 4-byte i32 slot (`NKIND_INT32`) like `Int32`.
+            || self.is_pure_int_lit_union()
+            // A sum-typed field is an 8-byte `*SumNode` pointer slot (`KIND_SUMNODE_FIELD`), released,
+            // retained, frozen and transferred by every descriptor walk.
+            || Type::sum_type_eligible(self)
             || matches!(self, Type::Object { fields, sealed: true, .. }
                 if !fields.is_empty() && fields.values().all(|f| f.is_sealed_array_field_packable()))
             // ADR-095: a nullable-record field (`R | Null`, resolved or a self-recursive `Named`) is an

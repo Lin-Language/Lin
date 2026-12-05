@@ -732,9 +732,27 @@ unsafe fn pack_named_payload_impl(
                 lin_tagged_slot_init(dst, tv as *const u8);
             }
             Some(NKind::SumNode) => {
-                crate::fault::runtime_fault(
-                    "Runtime error: internal — packing a sum-type field from a boxed element is not supported (extend pack_named_payload_impl with NKIND_SUMNODE when the array gate admits sum fields)",
-                );
+                // A `*SumNode` slot packed from a boxed source: a keep-packed node box is shared
+                // (retained), a record / map is projected by the sum's own projector (carried in the
+                // row's nested slot), Null clears the slot.
+                use crate::tagged::{TAG_SUMNODE, TAG_RECORD};
+                let node: *mut u8 = if tv.is_null() || tag == TAG_NULL {
+                    std::ptr::null_mut()
+                } else if tag == TAG_SUMNODE {
+                    crate::memory::lin_rc_retain(payload as *mut u32);
+                    payload as *mut u8
+                } else if (tag == TAG_MAP || tag == TAG_RECORD) && !nested.is_null() {
+                    let proj: unsafe extern "C" fn(*mut crate::map::LinMap) -> *mut u8 = std::mem::transmute(nested);
+                    let map = crate::map::lin_union_force_to_map(tv as *const u8);
+                    let n = proj(map);
+                    crate::map::lin_map_release(map);
+                    n
+                } else {
+                    crate::fault::runtime_fault(
+                        "Runtime error: the value written to a sum-typed record field is not a record of that sum",
+                    );
+                };
+                *(dst as *mut *mut u8) = node;
             }
             None => {
                 crate::fault::runtime_fault(
@@ -1083,6 +1101,14 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
         // tagged field are never proven the same type here (they are copied, not aliased).
         if ka == NKIND_TAGGED {
             return false;
+        }
+        // A sum-typed row's nested slot is the sum's projector FUNCTION (not a descriptor): same type
+        // iff the same function. Never walk it as a descriptor.
+        if ka == NKIND_SUMNODE {
+            if na != nb {
+                return false;
+            }
+            continue;
         }
         // A nested descriptor may point back at its own (recursive) descriptor: equal pointers or
         // equal-by-content recursion on non-recursive rows only; otherwise be conservative.
