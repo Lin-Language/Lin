@@ -1001,6 +1001,69 @@ fn slot_read_clobbered(temp: Temp, instr: &Instruction) -> bool {
     })
 }
 
+/// Blocks (by index) from which a REAL read of `dst` is still reachable after the block: a use other than the
+/// clone's own `Release`, which is removed when the clone is elided and so reads nothing. An instruction that
+/// invalidates the borrowed source after the clone's last real read cannot make the elided read dangle, which
+/// is exactly the shape of `val cur = m[k]; match cur ... m[k] = cur + 1` (the write comes after the last use
+/// of `cur`; the Release in the join block is not a use).
+fn blocks_needing(func: &LinFunction, dst: Temp) -> HashSet<usize> {
+    let index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut need: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|b| {
+            b.instructions.iter().any(|i| !matches!(i, Instruction::Release { val, .. } if *val == dst) && instr_uses_temp(i, dst))
+                || terminator_uses(&b.terminator, dst)
+        })
+        .collect();
+    let succs: Vec<Vec<usize>> = func
+        .blocks
+        .iter()
+        .map(|b| block_successors(&b.terminator).iter().filter_map(|s| index.get(s).copied()).collect())
+        .collect();
+    loop {
+        let mut changed = false;
+        for b in 0..need.len() {
+            if !need[b] && succs[b].iter().any(|&s| need[s]) {
+                need[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (0..need.len()).filter(|&b| succs[b].iter().any(|&s| need[s])).collect()
+}
+
+fn block_successors(t: &Terminator) -> Vec<BlockId> {
+    match t {
+        Terminator::Jump(b) => vec![*b],
+        Terminator::CondJump { then_block, else_block, .. } => vec![*then_block, *else_block],
+        Terminator::Switch { cases, default, .. } => cases.iter().map(|(_, b)| *b).chain(std::iter::once(*default)).collect(),
+        _ => vec![],
+    }
+}
+
+/// Can the clone still be really read at or after instruction `i` of block `bi` (within `i..end`, or later)?
+fn dst_read_from(func: &LinFunction, need_out: &HashSet<usize>, bi: usize, i: usize, end: usize, dst: Temp) -> bool {
+    let b = &func.blocks[bi];
+    if need_out.contains(&bi) || terminator_uses(&b.terminator, dst) {
+        return true;
+    }
+    b.instructions[i..end.max(i)].iter().any(|ins| !matches!(ins, Instruction::Release { val, .. } if *val == dst) && instr_uses_temp(ins, dst))
+}
+
+fn terminator_uses(t: &Terminator, temp: Temp) -> bool {
+    match t {
+        Terminator::Return(Some(x)) => *x == temp,
+        Terminator::CondJump { cond, .. } => *cond == temp,
+        Terminator::Switch { val, .. } => *val == temp,
+        Terminator::TailCall { args, .. } => args.contains(&temp),
+        _ => false,
+    }
+}
+
 /// Alias root of every temp joined by a `Copy` / `Bind` / identity `Coerce` (the temps then name one
 /// object whatever their static types say).
 fn alias_roots(func: &LinFunction) -> HashMap<Temp, Temp> {
@@ -1089,6 +1152,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                 }
             }).collect();
 
+            let need_out = blocks_needing(func, dst);
             // STEP 3: Check all blocks for sound elision.
             // For each block where dst is live, verify:
             //   (a) all uses of dst are at Borrow positions (no interference),
@@ -1114,7 +1178,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((clone_block_idx, i));
                     }
-                    if clonebox_src_invalidates(func, &roots, src, instr) {
+                    if dst_read_from(func, &need_out, clone_block_idx, i, end, dst) && clonebox_src_invalidates(func, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1136,7 +1200,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((bi, i));
                     }
-                    if clonebox_src_invalidates(func, &roots, src, instr) {
+                    if dst_read_from(func, &need_out, bi, i, end, dst) && clonebox_src_invalidates(func, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1157,7 +1221,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((release_block_idx, i));
                     }
-                    if clonebox_src_invalidates(func, &roots, src, instr) {
+                    if dst_read_from(func, &need_out, release_block_idx, i, release_instr_idx, dst) && clonebox_src_invalidates(func, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }

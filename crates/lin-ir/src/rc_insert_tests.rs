@@ -54,7 +54,7 @@ fn len(dst: u32, a: u32) -> Instruction {
 
 fn run_one(mut f: LinFunction) -> LinFunction {
     let mut stats = Stats::default();
-    run_fn(&mut f, &mut stats, &HashMap::new());
+    run_fn(&mut f, &mut stats, &HashMap::new(), &crate::rc_elide::Writes::default());
     f
 }
 
