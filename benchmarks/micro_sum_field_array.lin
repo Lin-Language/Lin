@@ -16,7 +16,19 @@ val ROUNDS = 3000
 
 var items: Item[] = []
 range(0, N).for(i =>
-  push(items, { "id": i, "d": 2, "shape": if i % 2 == 0 then { "kind": "c", "r": i } else { "kind": "s", "w": i, "h": 2 }, "score": 0 })
+  push(items, {
+    "id": i,
+    "d": 2,
+    "shape": if i % 2 == 0 then
+      { "kind": "c", "r": i }
+    else
+      {
+        "kind": "s",
+        "w": i,
+        "h": 2
+      },
+    "score": 0
+  })
 )
 
 var total: Int64 = 0
