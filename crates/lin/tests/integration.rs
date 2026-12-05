@@ -42346,6 +42346,18 @@ print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
 /// mimalloc-free ASan runtime (so a use-after-free is reported rather than silently reusing memory);
 /// returns `None` (test skipped) when that runtime has not been built (`scripts/build-asan-runtime.sh`).
 fn run_rc_insert(source: &str, asan: bool) -> Option<Vec<String>> {
+    run_asan_case(source, asan, true, false)
+}
+
+/// [`run_rc_insert`] with the pass switchable (`insert: false` is the default build) and ASan's leak
+/// detector optional (`leaks`: a leak fails the run).
+fn run_asan_case(source: &str, asan: bool, insert: bool, leaks: bool) -> Option<Vec<String>> {
+    run_asan_case_lib(source, None, asan, insert, leaks)
+}
+
+/// [`run_asan_case`] with an imported user module: `lib` is written next to the program and `{LIB}` in
+/// `source` is its import path (`"./{LIB}"`).
+fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, insert: bool, leaks: bool) -> Option<Vec<String>> {
     let ws = workspace_root();
     if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
         eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
@@ -42354,9 +42366,16 @@ fn run_rc_insert(source: &str, asan: bool) -> Option<Vec<String>> {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let src_path = ws.join(format!("target/lin_test_{}.lin", id));
     let bin_path = ws.join(format!("target/lin_test_{}", id));
-    fs::write(&src_path, source).unwrap();
+    let lib_name = format!("lin_test_lib_{}", id);
+    let lib_path = ws.join(format!("target/{}.lin", lib_name));
+    if let Some(l) = lib {
+        fs::write(&lib_path, l).unwrap();
+    }
+    fs::write(&src_path, source.replace("{LIB}", &lib_name)).unwrap();
     let mut cmd = lin_cmd();
-    cmd.env("LIN_RC_INSERT", "1").env("LIN_VERIFY_RC", "exact");
+    if insert {
+        cmd.env("LIN_RC_INSERT", "1").env("LIN_VERIFY_RC", "exact");
+    }
     if asan {
         // `lin_cmd()` points `LIN_RUNTIME_LIB` at the mimalloc runtime, which `lin build` prefers over the
         // ASan one: drop it so the ASan runtime (mimalloc-free, instrumented) is what gets linked.
@@ -42368,11 +42387,127 @@ fn run_rc_insert(source: &str, asan: bool) -> Option<Vec<String>> {
         .output()
         .expect("failed to invoke lin binary — run `cargo build -p lin` first");
     let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&lib_path);
     assert!(compile.status.success(), "insert build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
-    let out = std::process::Command::new(&bin_path).env("ASAN_OPTIONS", "detect_leaks=0").output().expect("failed to run binary");
+    let out = std::process::Command::new(&bin_path)
+        .env("ASAN_OPTIONS", if leaks { "detect_leaks=1" } else { "detect_leaks=0" })
+        .output()
+        .expect("failed to run binary");
     let _ = fs::remove_file(&bin_path);
     assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
     Some(String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect())
+}
+
+/// Review of #335 (1, 2, 5): a self tail call hands a parameter to a DIFFERENT slot (a swap), passes one
+/// through and replaces it later, replaces it with a literal, and mixes all of these in one loop. Every
+/// slot is checked under ASan with the leak detector (a swapped-in parameter used to leak at loop exit, a
+/// passed-through-then-replaced entry string was released at the caller's expense).
+#[test]
+fn test_rc_insert_tail_call_swap_pass_through_and_replace() {
+    let swap = r#"import { print } from "std/io"
+val pp = (a: String, b: String, n: Int32): String =>
+  if n == 0 then a else pp(b, a, n - 1)
+val mk = (n: Int32): String => "s${n}"
+print(pp(mk(1), mk(2), 3))
+print(pp(mk(1), mk(2), 4))
+"#;
+    let pass_then_replace = r#"import { print } from "std/io"
+val f = (s: String, n: Int32): String =>
+  if n == 0 then s
+  else if n == 1 then f("${s}x", n - 1)
+  else f(s, n - 1)
+val mk = (n: Int32): String => "s${n}"
+print(f(mk(1), 3))
+"#;
+    let mixed = r#"import { print } from "std/io"
+import { length } from "std/array"
+val mk = (n: Int32): String => "s${n}"
+val g = (a: String, b: String, c: String, n: Int32): String =>
+  if n == 0 then "${a}|${b}|${c}"
+  else if n % 5 == 1 then g(b, a, c, n - 1)
+  else if n % 5 == 2 then g(a, "${b}z", c, n - 1)
+  else if n % 5 == 3 then g(a, "lit", c, n - 1)
+  else if n % 5 == 4 then g(c, b, a, n - 1)
+  else g(a, b, c, n - 1)
+print(g(mk(1), mk(2), mk(3), 11))
+print(g(mk(1), mk(2), mk(3), 0))
+print(g(mk(1), mk(2), mk(3), 4))
+val h = (xs: Int32[], ys: Int32[], n: Int32): Int32 =>
+  if n == 0 then length(xs) * 100 + length(ys)
+  else if n % 2 == 0 then h(ys, xs, n - 1)
+  else h(xs, [n, n], n - 1)
+print(h([1, 2, 3], [4], 5))
+print(h([1, 2, 3], [4], 4))
+"#;
+    let cases: [(&str, Vec<&str>); 3] = [
+        (swap, vec!["s2", "s1"]),
+        (pass_then_replace, vec!["s1x"]),
+        (mixed, vec!["litz|s2|litz", "s1|s2|s3", "litz|s3|s1", "202", "202"]),
+    ];
+    for (src, want) in cases {
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case(src, asan, true, asan) {
+                assert_eq!(output, want, "{src}");
+            }
+        }
+    }
+}
+
+/// Review of #335 (7), DEFAULT build: the clone of a mutable module variable (or a captured `var`) is
+/// not elided across a call that assigns it, which freed the value the read still pointed at.
+#[test]
+fn test_clone_of_a_mutable_slot_survives_a_call_that_assigns_it() {
+    let global = r#"import { print } from "std/io"
+var g: String | Int32 = "a${1}"
+val set = () => g = 5
+val f = (): Int32 =>
+  val x = g
+  set()
+  print(x)
+  0
+f()
+"#;
+    let cell = r#"import { print } from "std/io"
+val cellCase = (n: Int32): Int32 =>
+  var v: String | Int32 = "c${n}"
+  val set = () => v = 7
+  val x = v
+  set()
+  print(x)
+  0
+cellCase(1)
+"#;
+    for (src, want) in [(global, "a1"), (cell, "c1")] {
+        for insert in [false, true] {
+            for asan in [false, true] {
+                if let Some(output) = run_asan_case(src, asan, insert, false) {
+                    assert_eq!(output, vec![want], "insert={insert} asan={asan}\n{src}");
+                }
+            }
+        }
+    }
+}
+
+/// Review of #335 (3): a union element read narrowed by `is` and used while the container is live; the
+/// unboxed alias must not outlive the container's release.
+#[test]
+fn test_rc_insert_union_read_narrowed_stays_valid() {
+    let src = r#"import { print } from "std/io"
+val mk = (n: Int32): (String | Int32)[] => ["a${n}", n]
+val f = (n: Int32): Int32 =>
+  val xs = mk(n)
+  val v = xs[0]
+  match v
+    is String => print(v)
+    else => print("int")
+  0
+f(1)
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, true, asan) {
+            assert_eq!(output, vec!["a1"]);
+        }
+    }
 }
 
 #[test]
@@ -42410,6 +42545,98 @@ print(run(7))
     for asan in [false, true] {
         if let Some(output) = run_rc_insert(cell, asan) {
             assert_eq!(output, vec!["old7"]);
+        }
+    }
+}
+
+/// Review of #336, default build: the borrowed read of a mutable module slot / cell must stay valid across
+/// every way of assigning it. Each case is run with the pass off and on, with and without ASan.
+#[test]
+fn test_borrowed_read_of_a_mutable_variable_survives_every_assigning_call() {
+    // (1) an import stores a closure that assigns the variable and runs it from a call with no code argument
+    let lib = r#"export var cb: () => String | Int32 = () => 0
+export val on = (f: () => String | Int32): Null =>
+  cb = f
+  null
+export val fire = (): String | Int32 => cb()
+"#;
+    let imported = r#"import { print } from "std/io"
+import { on, fire } from "./{LIB}"
+var g: String | Int32 = "a${1}"
+on(() => g = 5)
+val f = (): Int32 =>
+  val x = g
+  fire()
+  print(x)
+  0
+f()
+"#;
+    // (2) an alias (a `val` binding of the read) between the read and the clone
+    let alias = r#"import { print } from "std/io"
+var g: String | Int32 = "b${1}"
+val set = () => g = 5
+val f = (): Int32 =>
+  val x = g
+  val y = x
+  set()
+  print(y)
+  0
+f()
+"#;
+    // (3) a plain refcounted global and a captured cell: the retain/release pair of the owning read
+    let plain_global = r#"import { print } from "std/io"
+var g: String = "c${1}"
+val set = () => g = "d${2}"
+val f = (): Int32 =>
+  val x = g
+  set()
+  print(x)
+  0
+f()
+"#;
+    let plain_cell = r#"import { print } from "std/io"
+val run = (n: Int32): Int32 =>
+  var v: String = "e${n}"
+  val set = () => v = "f${n}"
+  val x = v
+  set()
+  print(x)
+  0
+run(1)
+"#;
+    let cases: [(&str, Option<&str>, &str); 4] =
+        [(imported, Some(lib), "a1"), (alias, None, "b1"), (plain_global, None, "c1"), (plain_cell, None, "e1")];
+    for (src, l, want) in cases {
+        for insert in [false, true] {
+            for asan in [false, true] {
+                if let Some(output) = run_asan_case_lib(src, l, asan, insert, false) {
+                    assert_eq!(output, vec![want], "insert={insert} asan={asan}\n{src}");
+                }
+            }
+        }
+    }
+}
+
+/// Review of #336 (4), flag on: a union element read narrowed to `s` whose unbox alias is then captured by
+/// a closure; the container must not be released at the read's last use.
+#[test]
+fn test_rc_insert_narrowed_union_read_captured_by_a_closure() {
+    let src = r#"import { print } from "std/io"
+val mk = (n: Int32): (String | Int32)[] => ["a${n}", n]
+val f = (n: Int32): () => Null =>
+  val xs = mk(n)
+  val v = xs[0]
+  match v
+    is String =>
+      val s = v
+      () => print(s)
+    else => () => print("int")
+val g = f(1)
+g()
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, true, asan) {
+            assert_eq!(output, vec!["a1"]);
         }
     }
 }

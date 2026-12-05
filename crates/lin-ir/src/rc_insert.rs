@@ -230,10 +230,7 @@ fn conv_def(cx: &Cx, src: Temp, from: &Type, to: &Type) -> Option<Def> {
     // source is exactly `M | Null`; every other source reaches a typed map through `lin_to_map`, which
     // hands back a +1 map. Follow codegen.
     let result = if matches!(to, Type::Map { .. }) && p.kind == Unbox && p.result == Borrowed {
-        match from {
-            Type::Union(ms) if ms.iter().all(|m| matches!(m, Type::Null) || m == to) && ms.iter().any(|m| m == to) => Borrowed,
-            _ => Fresh,
-        }
+        if conv::map_narrowing_is_bare_unbox(from, to) { Borrowed } else { Fresh }
     } else {
         p.result
     };
@@ -287,6 +284,19 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
             }
         }
     }
+    let mut uf = Uf { parent: HashMap::new() };
+    for b in &func.blocks {
+        for i in &b.instructions {
+            match i {
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if conv::plan(from_ty, to_ty).is_none() => uf.union(*dst, *src),
+                _ => {}
+            }
+        }
+    }
+    let temps: Vec<Temp> = uf.parent.keys().copied().collect();
+    let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
+    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone() };
     let mut box_parent = HashMap::new();
     'cand: for (dst, src) in candidates {
         if def_count.get(&dst) != Some(&1) {
@@ -347,8 +357,15 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
                     Instruction::CloneBox { src, .. } => *src == dst,
                     Instruction::Retain { val, .. } | Instruction::Release { val, .. } => *val == dst,
                     Instruction::Binary { .. } | Instruction::IsType { .. } | Instruction::SumTagEq { .. } | Instruction::HasPattern { .. } | Instruction::MatchesSchema { .. } => true,
-                    Instruction::Unbox { .. } => true,
-                    Instruction::Coerce { from_ty, to_ty, .. } => matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox)),
+                    // An unbox hands back either a copy of a scalar, or a managed value the pass models (an
+                    // owned +1, or its own pin of the payload). A bare `Unbox` of a managed payload, or a
+                    // conversion the table cannot model, is an alias the lowerer frees on its own schedule: the
+                    // container could then be released before the alias's last use.
+                    Instruction::Unbox { result_ty, .. } => is_value_ty(result_ty),
+                    Instruction::Coerce { src, from_ty, to_ty, .. } => {
+                        matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox))
+                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, from_ty, to_ty).is_some()))
+                    }
                     Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
                     Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
                     Instruction::Call { callee, ret_ty, args, .. } => {
@@ -360,10 +377,12 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
                             }
                             && args.contains(&dst)
                     }
-                    Instruction::CallIntrinsic { intrinsic, args, .. } => {
+                    Instruction::CallIntrinsic { intrinsic, args, ret_ty, .. } => {
                         !matches!(intrinsic, Intrinsic::Worker)
                             && intrinsic_conventions(intrinsic).is_some_and(|c| {
-                                args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
+                                // a borrowed result that is not a value the pass manages may alias the argument
+                                (managed_ty(ret_ty) || is_value_ty(ret_ty) || c.ret == Convention::Own)
+                                    && args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
                             })
                     }
                     _ => false,
@@ -403,18 +422,6 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
     for (c, p) in clones {
         box_parent.entry(c).or_insert(p);
     }
-    let mut uf = Uf { parent: HashMap::new() };
-    for b in &func.blocks {
-        for i in &b.instructions {
-            match i {
-                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
-                Instruction::Coerce { dst, src, from_ty, to_ty } if conv::plan(from_ty, to_ty).is_none() => uf.union(*dst, *src),
-                _ => {}
-            }
-        }
-    }
-    let temps: Vec<Temp> = uf.parent.keys().copied().collect();
-    let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
     Cx { arity, box_parent, shelled, alias_root }
 }
 
@@ -698,7 +705,7 @@ pub(crate) fn can_hold_code(ty: &Type) -> bool {
 }
 
 /// Whether an instruction may mutate or free what a borrowed view points into.
-fn clobbers(func: &LinFunction, instr: &Instruction) -> bool {
+pub(crate) fn clobbers(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
     use Instruction::*;
     match instr {
         // A runtime intrinsic that only reads all of its operands (a length, a comparison, a string
@@ -710,7 +717,7 @@ fn clobbers(func: &LinFunction, instr: &Instruction) -> bool {
         // argument can hold code: a function, stream, iterator, handle or boxed (`AnyVal`/union/generic)
         // argument makes it a clobber.
         CallIntrinsic { intrinsic, args, .. } => {
-            let may_run_code = args.iter().any(|a| can_hold_code(&ty_of(func, *a)));
+            let may_run_code = args.iter().any(|a| types.get(a).is_some_and(can_hold_code));
             may_run_code
                 || match intrinsic_conventions(intrinsic) {
                     Some(c) => !(c.params.iter().all(|p| *p == Convention::Borrow) && c.vararg.is_none_or(|v| v == Convention::Borrow)),
@@ -1013,6 +1020,45 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                 }
             }
         }
+        // A union read accepted as an instant use because its unbox is modelled: if the unbox's result class
+        // is NOT taken after all (it escapes to something the pass leaves to the lowerer), the alias outlives
+        // the container's last use, so the container is not taken either.
+        for b in &func.blocks {
+            for i in &b.instructions {
+                if let Instruction::Coerce { dst, src, from_ty, to_ty } = i {
+                    if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox)) && managed_ty(to_ty) {
+                        if let (Some(dc), Some(pc)) = (cls(*dst), cx.box_parent.get(src).and_then(|p| cls(*p))) {
+                            if classes[dc].bad.is_some() && classes[pc].bad.is_none() {
+                                classes[pc].bad = Some("unbox alias of a read is not taken");
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A tail call stores an argument into a parameter slot, and codegen's back edge treats a slot either
+        // exactly (the pass's protocol, `tco_exact_slots`) or by its own alias heuristics: the slot's parameter
+        // class and the class of the argument it receives must be taken together or not at all.
+        for b in &func.blocks {
+            if let Terminator::TailCall { args, .. } = &b.terminator {
+                for (i, a) in args.iter().enumerate() {
+                    let (Some(pc), ac) = (func.user_params().get(i).and_then(|(p, _)| cls(*p)), cls(*a)) else { continue };
+                    if Some(pc) == ac || ac.is_some_and(|c| classes[c].immortal()) {
+                        continue;
+                    }
+                    let a_ok = ac.is_some_and(|c| classes[c].ok());
+                    if classes[pc].ok() != a_ok {
+                        for x in std::iter::once(pc).chain(ac) {
+                            if classes[x].bad.is_none() {
+                                classes[x].bad = Some("tail-call slot coupling");
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !changed {
             break;
         }
@@ -1252,7 +1298,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             }
             for k in (0..effs[b].len()).rev() {
                 let e = &effs[b][k];
-                if clobbers(func, &func.blocks[b].instructions[k]) {
+                if clobbers(&func.temp_types, &func.blocks[b].instructions[k]) {
                     let mut across = live.clone();
                     for c in e.used() {
                         across.set(c);
@@ -1481,28 +1527,34 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             });
         }
     }
-    // every consumed tail argument carries its own reference: drop the slot's old value unconditionally
-    for bi in 0..func.blocks.len() {
-        let consumed: Vec<usize> = match &func.blocks[bi].terminator {
-            Terminator::TailCall { args, .. } => args
-                .iter()
-                .enumerate()
-                .filter(|(i, a)| {
-                    cls(**a).is_some_and(|c| classes[c].ok() && !classes[c].immortal())
-                        && func.user_params().get(*i).and_then(|(p, _)| cls(*p)) != cls(**a)
-                })
-                .map(|(i, _)| i)
-                .collect(),
-            _ => continue,
-        };
-        if let Terminator::TailCall { fresh, .. } = &mut func.blocks[bi].terminator {
-            for i in consumed {
-                if !fresh.contains(&i) {
+    // Exact back-edge protocol for every slot whose parameter class is taken (`tco_exact_slots`): a parameter
+    // passed straight through is the parameter temp itself (codegen recognises it by temp), every consumed
+    // argument carries its own reference and is `fresh` (the slot's old loop-owned value is always dropped),
+    // and `fresh` is rebuilt for the exact slots rather than only added to.
+    let exact: Vec<usize> = func
+        .user_params()
+        .iter()
+        .enumerate()
+        .filter(|(_, (p, _))| cls(*p).is_some_and(|c| classes[c].ok() && !classes[c].immortal()))
+        .map(|(i, _)| i)
+        .collect();
+    let params: Vec<Temp> = func.user_params().iter().map(|(p, _)| *p).collect();
+    for b in func.blocks.iter_mut() {
+        if let Terminator::TailCall { args, fresh } = &mut b.terminator {
+            fresh.retain(|i| !exact.contains(i));
+            for &i in &exact {
+                let Some(a) = args.get(i).copied() else { continue };
+                let pass_through = cls(a).is_some() && cls(a) == cls(params[i]);
+                if pass_through {
+                    args[i] = params[i];
+                } else if cls(a).is_some_and(|c| classes[c].ok() && !classes[c].immortal()) {
                     fresh.push(i);
                 }
             }
+            fresh.sort_unstable();
         }
     }
+    func.tco_exact_slots = exact;
     stats.retains += n_ret;
     stats.releases += n_rel;
     func.rc_inserted = true;

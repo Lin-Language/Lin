@@ -36,6 +36,7 @@ fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Ty
         getset_fuse: HashSet::new(),
         rc_inserted: false,
         read_parent: std::collections::HashMap::new(),
+        tco_exact_slots: Vec::new(),
     }
 }
 
@@ -315,6 +316,8 @@ fn a_tail_call_moves_a_fresh_argument_and_passes_a_parameter_through() {
 }
 
 /// A parameter handed to a DIFFERENT slot (or a view of one) is borrowed: it is retained, and `fresh`.
+/// Both slots are exact (codegen's exit guard against the entry pointers does not apply to them), so a
+/// swapped parameter that ends the loop in the other slot is released there instead of leaking.
 #[test]
 fn a_tail_call_retains_a_borrowed_argument_for_another_slot() {
     let f = run_one(func(
@@ -325,6 +328,59 @@ fn a_tail_call_retains_a_borrowed_argument_for_another_slot() {
     ));
     assert_eq!((count(&f, true), count(&f, false)), (2, 0), "{f:#?}");
     assert_eq!(fresh_of(&f), vec![0, 1]);
+    assert_eq!(f.tco_exact_slots, vec![0, 1]);
+}
+
+fn tail_blocks(f: &LinFunction) -> Vec<(Vec<Temp>, Vec<usize>)> {
+    f.blocks
+        .iter()
+        .filter_map(|b| match &b.terminator {
+            Terminator::TailCall { args, fresh } => Some((args.clone(), fresh.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Review of #335 (1): a parameter passed through on one edge and replaced on another. The pass-through
+/// edge must not be `fresh` (and a `fresh` the lowerer left there is dropped: `fresh` is rebuilt, not only
+/// added to) and its argument is the parameter temp itself, which is how codegen tells it from a store.
+#[test]
+fn a_passed_through_parameter_is_never_fresh_and_a_replacement_is() {
+    let f = run_one(func(
+        vec![
+            blk(0, vec![], Terminator::CondJump { cond: Temp(5), then_block: BlockId(1), else_block: BlockId(2) }),
+            // pass the parameter through (via a copy), the lowerer wrongly listed it as fresh
+            blk(1, vec![Instruction::Copy { dst: Temp(3), src: Temp(0) }], Terminator::TailCall { args: vec![Temp(3)], fresh: vec![0] }),
+            blk(2, vec![make(1)], Terminator::TailCall { args: vec![Temp(1)], fresh: vec![] }),
+        ],
+        vec![(Temp(0), arr()), (Temp(5), Type::Bool)],
+        vec![(Temp(1), arr()), (Temp(3), arr())],
+        Type::Null,
+    ));
+    let tails = tail_blocks(&f);
+    assert_eq!(tails[0], (vec![Temp(0)], vec![]), "{f:#?}");
+    assert_eq!(tails[1], (vec![Temp(1)], vec![0]), "{f:#?}");
+    assert_eq!(f.tco_exact_slots, vec![0]);
+    assert_exact_clean(&f);
+}
+
+/// A slot whose parameter class is taken must receive a taken argument (and vice versa): codegen treats a
+/// slot either exactly or by its own heuristics. An argument the pass does not take (a `CloneBox` result)
+/// leaves both classes with the lowerer, and the slot stays inexact.
+#[test]
+fn a_slot_is_exact_only_when_parameter_and_argument_are_both_taken() {
+    let ty = Type::Union(vec![Type::Str, Type::Int32]);
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![Instruction::CloneBox { dst: Temp(1), src: Temp(2), ty: ty.clone() }],
+            Terminator::TailCall { args: vec![Temp(1), Temp(3)], fresh: vec![] },
+        )],
+        vec![(Temp(0), ty.clone()), (Temp(4), arr())],
+        vec![(Temp(1), ty), (Temp(2), Type::Int32), (Temp(3), arr())],
+        Type::Null,
+    ));
+    assert!(!f.tco_exact_slots.contains(&0), "{f:#?}");
 }
 
 /// A function-typed parameter is owned by the callee, which the back edge does not model: left alone.
@@ -655,4 +711,92 @@ fn an_unbox_of_a_box_whose_alias_has_its_shell_freed_is_left_to_the_lowerer() {
         Type::Null,
     ));
     assert_eq!((count(&f, true), count(&f, false)), (1, 1), "untouched:\n{f:#?}");
+}
+
+fn union_elem() -> Type {
+    Type::Union(vec![Type::Str, Type::Int32])
+}
+
+/// Review of #335 (3): a union element read whose only use is a bare `Unbox` into a managed value is an
+/// alias of the payload the lowerer frees on its own schedule; the container must not be released at the
+/// read's last use (before the alias's), so the container is left to the lowerer.
+#[test]
+fn a_union_read_used_only_by_a_bare_unbox_leaves_its_container_to_the_lowerer() {
+    let ct = Type::Array(Box::new(union_elem()));
+    let t = vec![(Temp(0), ct.clone()), (Temp(1), union_elem()), (Temp(2), Type::Str), (Temp(3), Type::Int64), (Temp(4), Type::Int64)];
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: union_elem() },
+                Instruction::Const { dst: Temp(4), val: Const::Int(0, Type::Int64) },
+                Instruction::Index { dst: Temp(1), object: Temp(0), key: Temp(4), obj_ty: ct.clone(), key_ty: Type::Int64, result_ty: union_elem(), nonneg: false, proven_inbounds: false },
+                Instruction::Unbox { dst: Temp(2), val: Temp(1), result_ty: Type::Str },
+                Instruction::CallIntrinsic { dst: Temp(3), intrinsic: Intrinsic::StringLength, args: vec![Temp(2)], ret_ty: Type::Int64 },
+                Instruction::Release { val: Temp(0), ty: ct },
+            ],
+            Terminator::Return(Some(Temp(3))),
+        )],
+        vec![],
+        t,
+        Type::Int64,
+    ));
+    // untouched: the lowerer's release stays last, after the use of the unboxed alias
+    assert!(matches!(f.blocks[0].instructions.last(), Some(Instruction::Release { val: Temp(0), .. })), "{f:#?}");
+    assert_eq!(count(&f, false), 1);
+}
+
+/// Review of #335 (3): likewise for a borrowing intrinsic whose result is an unmanaged alias of its
+/// argument (`UnboxPtr` handing back a box-typed pointer).
+#[test]
+fn a_union_read_feeding_an_alias_returning_intrinsic_leaves_its_container_to_the_lowerer() {
+    let ct = Type::Array(Box::new(union_elem()));
+    let t = vec![(Temp(0), ct.clone()), (Temp(1), union_elem()), (Temp(2), union_elem()), (Temp(3), Type::Int64), (Temp(4), Type::Int64)];
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: union_elem() },
+                Instruction::Const { dst: Temp(4), val: Const::Int(0, Type::Int64) },
+                Instruction::Index { dst: Temp(1), object: Temp(0), key: Temp(4), obj_ty: ct.clone(), key_ty: Type::Int64, result_ty: union_elem(), nonneg: false, proven_inbounds: false },
+                Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::UnboxPtr, args: vec![Temp(1)], ret_ty: union_elem() },
+                Instruction::CallIntrinsic { dst: Temp(3), intrinsic: Intrinsic::GetTag, args: vec![Temp(2)], ret_ty: Type::Int64 },
+                Instruction::Release { val: Temp(0), ty: ct },
+            ],
+            Terminator::Return(Some(Temp(3))),
+        )],
+        vec![],
+        t,
+        Type::Int64,
+    ));
+    assert!(matches!(f.blocks[0].instructions.last(), Some(Instruction::Release { val: Temp(0), .. })), "{f:#?}");
+    assert_eq!(count(&f, false), 1);
+}
+
+/// Review of #336 (4): a modelled unbox keeps the container only if the unbox's result class is taken. Here
+/// the alias flows into a `Box` (left to the lowerer), so the alias outlives the read and the container stays
+/// with the lowerer, its release last.
+#[test]
+fn a_modelled_unbox_whose_result_class_is_not_taken_leaves_the_container_alone() {
+    let ct = Type::Array(Box::new(union_elem()));
+    let t = vec![(Temp(0), ct.clone()), (Temp(1), union_elem()), (Temp(2), Type::Str), (Temp(3), any_val()), (Temp(4), Type::Int64), (Temp(5), Type::Int64)];
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: union_elem() },
+                Instruction::Const { dst: Temp(4), val: Const::Int(0, Type::Int64) },
+                Instruction::Index { dst: Temp(1), object: Temp(0), key: Temp(4), obj_ty: ct.clone(), key_ty: Type::Int64, result_ty: union_elem(), nonneg: false, proven_inbounds: false },
+                Instruction::Coerce { dst: Temp(2), src: Temp(1), from_ty: union_elem(), to_ty: Type::Str },
+                Instruction::Box { dst: Temp(3), val: Temp(2), ty: Type::Str },
+                Instruction::CallIntrinsic { dst: Temp(5), intrinsic: Intrinsic::GetTag, args: vec![Temp(3)], ret_ty: Type::Int64 },
+                Instruction::Release { val: Temp(0), ty: ct },
+            ],
+            Terminator::Return(Some(Temp(5))),
+        )],
+        vec![],
+        t,
+        Type::Int64,
+    ));
+    assert!(matches!(f.blocks[0].instructions.last(), Some(Instruction::Release { val: Temp(0), .. })), "{f:#?}");
 }

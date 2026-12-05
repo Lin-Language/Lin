@@ -760,6 +760,14 @@ pub struct LinFunction {
     /// one, mapped to the managed container it points into, which the pass keeps alive until the temp's
     /// last use. `rc_elide` uses it to tell which writes can invalidate such a read.
     pub read_parent: HashMap<Temp, Temp>,
+    /// Set by `rc_insert`: the user-parameter slots (indices into `user_params()`) of a self-tail-calling
+    /// function whose back-edge ownership is EXACT. For such a slot codegen's TCO machinery follows the
+    /// pass's protocol instead of the lowerer's alias-guard heuristics: an argument that is the slot's own
+    /// parameter temp is passed through (nothing happens), an argument listed in `TailCall::fresh` carries
+    /// its own +1 (the slot's previous loop-owned value is released unconditionally, the slot becomes
+    /// loop-owned), any other argument is not owned (the previous value is released, the slot becomes
+    /// borrowed). At loop exit a loop-owned slot is released with no entry-pointer guard.
+    pub tco_exact_slots: Vec<usize>,
 }
 
 impl LinFunction {
