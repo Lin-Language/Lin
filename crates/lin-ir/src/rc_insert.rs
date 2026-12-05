@@ -42,7 +42,8 @@ use crate::ownership_verify::intrinsic_conventions;
 
 /// `LIN_DUMP_FINAL_IR=<substr>`: print the final IR (after every pass) of the functions whose name contains the text.
 pub fn dump_final_if_requested(module: &LinModule) {
-    let Ok(want) = std::env::var("LIN_DUMP_FINAL_IR") else { return };
+    static W: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(want) = W.get_or_init(|| std::env::var("LIN_DUMP_FINAL_IR").ok()) else { return };
     for f in &module.functions {
         if f.name.as_deref().is_some_and(|n| n.contains(want.as_str())) {
             eprintln!("=== FINAL fn {} ===", f.name.as_deref().unwrap_or(""));
@@ -74,51 +75,53 @@ pub struct Stats {
     pub reasons: BTreeMap<String, usize>,
 }
 
+/// Debug knobs, read once. `LIN_RC_INSERT_ONLY=<substr>` / `_SKIP=<substr>` restrict the pass to functions
+/// whose name (or `fn#<id>`) matches, which bisects a miscompile to a function; `_CLASSES=<k>` takes only
+/// the first k classes of each selected function (by temp order), which bisects it to a class;
+/// `_DUMP=<substr>` prints the selected functions after the pass; `_STATS=1` prints what was taken and
+/// why the rest were not.
+struct Knobs {
+    only: Option<String>,
+    skip: Option<String>,
+    classes: Option<usize>,
+    dump: Option<String>,
+    stats: bool,
+}
+
+fn knobs() -> &'static Knobs {
+    static K: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
+    K.get_or_init(|| Knobs {
+        only: std::env::var("LIN_RC_INSERT_ONLY").ok(),
+        skip: std::env::var("LIN_RC_INSERT_SKIP").ok(),
+        classes: std::env::var("LIN_RC_INSERT_CLASSES").ok().and_then(|v| v.parse().ok()),
+        dump: std::env::var("LIN_RC_INSERT_DUMP").ok(),
+        stats: std::env::var_os("LIN_RC_INSERT_STATS").is_some(),
+    })
+}
+
 pub fn run(module: &mut LinModule) -> Stats {
+    let k = knobs();
     let mut stats = Stats::default();
-    let dump = std::env::var("LIN_RC_INSERT_DUMP").ok();
-    let only = std::env::var("LIN_RC_INSERT_ONLY").ok();
-    let skip = std::env::var("LIN_RC_INSERT_SKIP").ok();
     let arity: HashMap<FuncId, usize> = module.functions.iter().map(|f| (f.id, f.user_params().len())).collect();
     for f in &mut module.functions {
         let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
-        // Bisecting aid: `LIN_RC_INSERT_LIMIT=n` takes only the first n functions (counted across modules).
-        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let idx = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let limit = std::env::var("LIN_RC_INSERT_LIMIT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
-        if let Ok(w) = std::env::var("LIN_RC_INSERT_TRACE") {
-            if w == "1" { eprintln!("[rc-insert] #{idx} {nm}"); }
+        let go = k.only.as_ref().is_none_or(|o| nm.contains(o.as_str())) && k.skip.as_ref().is_none_or(|o| !nm.contains(o.as_str()));
+        if !go {
+            continue;
         }
-        let only_idx = std::env::var("LIN_RC_INSERT_IDX").ok().and_then(|v| v.parse::<usize>().ok());
-        let go = idx < limit && only_idx.is_none_or(|i| i == idx) && only.as_ref().is_none_or(|o| nm.contains(o.as_str())) && skip.as_ref().is_none_or(|o| !nm.contains(o.as_str()));
-        let before = if go && dump.as_deref() == Some(format!("#{idx}").as_str()) { Some(f.clone()) } else { None };
-        if go {
-            run_fn(f, &mut stats, &arity);
-        }
-        if let Some(b) = before {
-            eprintln!("=== BEFORE {nm} ===");
-            for bl in &b.blocks {
-                eprintln!("  block {}:", bl.id.0);
-                for i in &bl.instructions {
+        run_fn(f, &mut stats, &arity);
+        if k.dump.as_ref().is_some_and(|w| nm.contains(w.as_str())) {
+            eprintln!("=== rc_insert fn {nm} ===");
+            for b in &f.blocks {
+                eprintln!("  block {}:", b.id.0);
+                for i in &b.instructions {
                     eprintln!("    {}", format!("{i:?}").chars().take(400).collect::<String>());
                 }
-                eprintln!("    term: {:?}", bl.terminator);
-            }
-        }
-        if let Some(want) = &dump {
-            if go && (nm.contains(want.as_str()) || *want == format!("#{idx}")) {
-                eprintln!("=== rc_insert fn {} ===", f.name.as_deref().unwrap_or(""));
-                for b in &f.blocks {
-                    eprintln!("  block {}:", b.id.0);
-                    for i in &b.instructions {
-                        eprintln!("    {}", format!("{i:?}").chars().take(400).collect::<String>());
-                    }
-                    eprintln!("    term: {:?}", b.terminator);
-                }
+                eprintln!("    term: {:?}", b.terminator);
             }
         }
     }
-    if std::env::var("LIN_RC_INSERT_STATS").is_ok() {
+    if k.stats {
         eprintln!(
             "[rc-insert] classes {} taken {} (inserted {} retain / {} release, stripped {}); untaken: {:?}",
             stats.classes, stats.taken, stats.retains, stats.releases, stats.stripped, stats.reasons
@@ -406,7 +409,8 @@ fn uses_of(func: &LinFunction, instr: &Instruction, arity: &HashMap<FuncId, usiz
         }
         EnvCapture { env, .. } => v.push((*env, Use::Borrow)),
         ArrayLenCheck { val, .. } => v.push((*val, Use::Borrow)),
-        ObjectRest { src, .. } => v.push((*src, Use::Borrow)),
+        // Unaudited: the result is an unmanaged object built from `src`'s fields; `src` stays with the lowerer.
+        ObjectRest { src, .. } => v.push((*src, Use::Unknown("object rest"))),
         // An immutable module `val` stores the pointer WITHOUT its own reference (codegen is a plain
         // store): the producer's reference must stay alive for the whole run, which only the
         // lowerer's scope end knows. Mutable globals take over the reference they are given.
@@ -434,16 +438,31 @@ fn uses_of(func: &LinFunction, instr: &Instruction, arity: &HashMap<FuncId, usiz
 }
 
 /// Whether an instruction may mutate or free what a borrowed view points into.
-fn clobbers(instr: &Instruction) -> bool {
+fn clobbers(func: &LinFunction, instr: &Instruction) -> bool {
     use Instruction::*;
     match instr {
         // A runtime intrinsic that only reads all of its operands (a length, a comparison, a string
         // test) cannot mutate or free what a view points into; anything that stores, mutates in place
         // or is not audited might.
-        CallIntrinsic { intrinsic, .. } => match intrinsic_conventions(intrinsic) {
-            Some(c) => !(c.params.iter().all(|p| *p == Convention::Borrow) && c.vararg.is_none_or(|v| v == Convention::Borrow)),
-            None => true,
-        },
+        // Some intrinsics run user closures (`for`/`find`/`some`/`every`/`while` over a stream, `withLock`,
+        // `retry`, `serve`, a stream `map`/`drain`/`collect`, ...) while all their parameters are
+        // `Borrow`, and a closure can write through any alias. So an intrinsic is pure only when no
+        // argument can hold code: a function, stream, iterator, handle or boxed (`AnyVal`/union/generic)
+        // argument makes it a clobber.
+        CallIntrinsic { intrinsic, args, .. } => {
+            let may_run_code = args.iter().any(|a| {
+                let ty = ty_of(func, *a);
+                matches!(
+                    ty,
+                    Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(_) | Type::Named(_)
+                ) || matches!(lin_check::classify::classify(&ty), lin_check::classify::TypeClass::Boxed(_))
+            });
+            may_run_code
+                || match intrinsic_conventions(intrinsic) {
+                    Some(c) => !(c.params.iter().all(|p| *p == Convention::Borrow) && c.vararg.is_none_or(|v| v == Convention::Borrow)),
+                    None => true,
+                }
+        }
         Call { .. } | IndexSet { .. } | FieldSet { .. } | CellSet { .. } | GlobalValSet { .. } => true,
         _ => false,
     }
@@ -647,8 +666,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             let borrowed_from: Vec<Temp> = match i {
                 Instruction::Index { object, result_ty, .. } | Instruction::FieldGet { object, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*object],
                 Instruction::SealedArrayFieldGet { array, result_ty, .. } | Instruction::BoxedArrayFieldGet { array, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*array],
-                Instruction::CallIntrinsic { intrinsic, args, ret_ty, .. }
-                    if !managed_ty(ret_ty) && !is_value_ty(ret_ty) && intrinsic_conventions(intrinsic).map(|c| c.ret) != Some(Convention::Own) =>
+                Instruction::CallIntrinsic { args, ret_ty, .. }
+                    if !managed_ty(ret_ty) && !is_value_ty(ret_ty) =>
                 {
                     args.clone()
                 }
@@ -689,13 +708,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             mark(c, "not single-def");
         }
     }
-    // Bisecting aid: `LIN_RC_INSERT_CLASSES=k` takes only the first k classes (by temp order) of each function.
-    if let Some(k) = std::env::var("LIN_RC_INSERT_CLASSES").ok().and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(k) = knobs().classes {
         for (i, c) in classes.iter_mut().enumerate() {
-            if std::env::var("LIN_RC_INSERT_IDX").is_ok() {
-                let ts: Vec<u32> = { let mut v: Vec<u32> = cls_of.iter().filter(|(_, x)| **x == i).map(|(t, _)| t.0).collect(); v.sort(); v };
-                eprintln!("[rc-insert] class {i} temps {ts:?} def {:?} bad {:?}", c.def, c.bad);
-            }
             if i >= k {
                 mark(c, "limit");
             }
@@ -750,10 +764,14 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
         let mut new_blocks: Vec<BasicBlock> = Vec::new();
         let ids: Vec<BlockId> = func.blocks.iter().map(|b| b.id).collect();
         for pid in ids {
-            let succs = successors(&func.block(pid).unwrap().terminator);
-            if succs.len() < 2 {
+            // Decide by terminator kind, not by the number of DISTINCT successors: a `CondJump`/`Switch`
+            // whose arms all go to one block dedups to a single successor but is still not a `Jump`, and
+            // only a `Jump` carries its phi operands as a consume at the end of its own block.
+            let term = &func.block(pid).unwrap().terminator;
+            if matches!(term, Terminator::Jump(_)) {
                 continue;
             }
+            let succs = successors(term);
             for s in succs {
                 let needs = func
                     .block(s)
@@ -949,7 +967,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             }
             for k in (0..effs[b].len()).rev() {
                 let e = &effs[b][k];
-                if clobbers(&func.blocks[b].instructions[k]) {
+                if clobbers(func, &func.blocks[b].instructions[k]) {
                     let mut across = live.clone();
                     for c in e.used() {
                         across.set(c);

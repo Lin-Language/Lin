@@ -42340,3 +42340,46 @@ print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
         ]
     );
 }
+
+/// Compile and run with the ownership insertion pass on (`LIN_RC_INSERT=1`, ADR-126) and the exact
+/// verifier checking its output.
+fn run_rc_insert(source: &str) -> Vec<String> {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_RC_INSERT", "1")
+        .env("LIN_VERIFY_RC", "exact")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "insert build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect()
+}
+
+#[test]
+fn test_rc_insert_view_live_across_a_callback_intrinsic_is_pinned() {
+    // Review of #332: a closure run by `for` writes through an alias of the record a borrowed view was
+    // read from; the view must hold its own reference (use-after-free under ASan otherwise).
+    let output = run_rc_insert(
+        r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Rec = { "name": String }
+val run = (n: Int32): String =>
+  var rec: Rec = { "name": "old${n}" }
+  val r = rec
+  val nm = r["name"]
+  range(0, 3).for(i => rec["name"] = "new${i}")
+  nm
+print(run(7))
+"#,
+    );
+    assert_eq!(output, vec!["old7"]);
+}

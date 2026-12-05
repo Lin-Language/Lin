@@ -295,3 +295,147 @@ fn a_function_with_a_tail_call_is_left_alone() {
     let f = run_one(func(vec![blk(0, vec![make(0), len(1, 0)], Terminator::TailCall { args: vec![Temp(1)], fresh: vec![] })], vec![], t, Type::Int64));
     assert_eq!((count(&f, true), count(&f, false)), (0, 0));
 }
+
+fn rec_ty() -> Type {
+    Type::object(std::iter::once(("name".to_string(), Type::Str)).collect())
+}
+
+/// Review finding 1: an intrinsic that runs a user closure (here a stream `for`) while all its
+/// parameters are `Borrow` is a clobber; a view live across it must pin its own reference.
+#[test]
+fn a_view_live_across_a_callback_intrinsic_is_pinned() {
+    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top };
+    let mut t = temps(1, Type::Array(Box::new(arr())));
+    t.push((Temp(1), arr()));
+    t.push((Temp(2), Type::Int64));
+    t.push((Temp(3), Type::Int64));
+    t.push((Temp(4), Type::Stream(Box::new(Type::Int64))));
+    t.push((Temp(5), fun));
+    t.push((Temp(6), Type::Null));
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: arr() },
+                Instruction::Const { dst: Temp(3), val: Const::Int(0, Type::Int64) },
+                index0(1, 0, 3, arr()),
+                Instruction::CallIntrinsic { dst: Temp(6), intrinsic: Intrinsic::StreamFor, args: vec![Temp(4), Temp(5)], ret_ty: Type::Null },
+                len(2, 1),
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![(Temp(4), Type::Stream(Box::new(Type::Int64))), (Temp(5), Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top })],
+        t,
+        Type::Int64,
+    ));
+    assert!(count(&f, true) >= 1, "the view is retained at the read:\n{f:#?}");
+}
+
+/// Review finding 2: a `CondJump` whose arms share one target dedups to a single successor; its phi
+/// operand is still a consume on that edge (no double release).
+#[test]
+fn a_cond_jump_with_one_target_still_consumes_its_phi_operand() {
+    let mut t = temps(1, arr());
+    t.push((Temp(1), Type::Bool));
+    t.push((Temp(2), arr()));
+    let f = run_one(func(
+        vec![
+            blk(0, vec![make(0), Instruction::Const { dst: Temp(1), val: Const::Bool(true) }], Terminator::CondJump { cond: Temp(1), then_block: BlockId(1), else_block: BlockId(1) }),
+            blk(1, vec![Instruction::Phi { dst: Temp(2), ty: arr(), incomings: vec![(Temp(0), BlockId(0))] }], Terminator::Return(Some(Temp(2)))),
+        ],
+        vec![],
+        t,
+        arr(),
+    ));
+    assert_eq!(count(&f, false), 0, "moved into the phi, never released:\n{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// Review finding 3: an intrinsic whose result is unmanaged may borrow from its argument (the Box*
+/// family returns `Own` without bumping), so the argument class is not taken, whatever the ret convention.
+#[test]
+fn the_argument_of_an_intrinsic_with_an_unmanaged_result_is_left_to_the_lowerer() {
+    let mut t = temps(1, arr());
+    t.push((Temp(1), Type::TypeVar(u32::MAX)));
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                make(0),
+                Instruction::Retain { val: Temp(0), ty: arr() },
+                Instruction::CallIntrinsic { dst: Temp(1), intrinsic: Intrinsic::BoxArray, args: vec![Temp(0)], ret_ty: Type::TypeVar(u32::MAX) },
+                Instruction::Release { val: Temp(0), ty: arr() },
+            ],
+            Terminator::Return(None),
+        )],
+        vec![],
+        t,
+        Type::Null,
+    ));
+    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "untouched");
+}
+
+#[test]
+fn the_source_of_an_object_rest_is_left_to_the_lowerer() {
+    let mut t = temps(1, rec_ty());
+    t.push((Temp(1), Type::Null));
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(3)), args: vec![], ret_ty: rec_ty() },
+                Instruction::Retain { val: Temp(0), ty: rec_ty() },
+                Instruction::ObjectRest { dst: Temp(1), src: Temp(0), src_ty: rec_ty(), exclude: vec![] },
+                Instruction::Release { val: Temp(0), ty: rec_ty() },
+            ],
+            Terminator::Return(None),
+        )],
+        vec![],
+        t,
+        Type::Null,
+    ));
+    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "untouched");
+}
+
+/// Review nit 4: a view handed to a loop phi while its parent dies at the latch, with a call in an inner
+/// block. Pinning is decided from the view's own range, and the parent's range is extended by the
+/// unpinned views only, so the call must pin the view.
+#[test]
+fn a_view_that_feeds_a_loop_phi_and_crosses_a_call_is_pinned() {
+    // b0: p = make; k = 0; v = p[k]; jump b1
+    // b1: phi acc = (v, b0), (v, b2); cond; b2 / b3
+    // b2: call f(); jump b1        b3: return acc
+    let mut t = temps(1, Type::Array(Box::new(arr())));
+    t.push((Temp(1), arr())); // v
+    t.push((Temp(2), arr())); // acc (phi)
+    t.push((Temp(3), Type::Int64)); // k
+    t.push((Temp(4), Type::Bool));
+    t.push((Temp(5), Type::Int64));
+    let f = run_one(func(
+        vec![
+            blk(
+                0,
+                vec![
+                    Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: arr() },
+                    Instruction::Const { dst: Temp(3), val: Const::Int(0, Type::Int64) },
+                    index0(1, 0, 3, arr()),
+                ],
+                Terminator::Jump(BlockId(1)),
+            ),
+            blk(
+                1,
+                vec![
+                    Instruction::Phi { dst: Temp(2), ty: arr(), incomings: vec![(Temp(1), BlockId(0)), (Temp(1), BlockId(2))] },
+                    Instruction::Const { dst: Temp(4), val: Const::Bool(true) },
+                ],
+                Terminator::CondJump { cond: Temp(4), then_block: BlockId(2), else_block: BlockId(3) },
+            ),
+            blk(2, vec![Instruction::Call { dst: Temp(5), callee: CallTarget::Direct(FuncId(7)), args: vec![], ret_ty: Type::Int64 }], Terminator::Jump(BlockId(1))),
+            blk(3, vec![], Terminator::Return(Some(Temp(2)))),
+        ],
+        vec![],
+        t,
+        arr(),
+    ));
+    assert_exact_clean(&f);
+}
