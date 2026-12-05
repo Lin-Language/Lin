@@ -5,6 +5,16 @@ use lin_check::types::Type;
 use super::super::Codegen;
 
 use super::super::types::{FieldSlot, PtrSlot, SlotStore};
+
+/// Where a projection reads its source fields from (`Codegen::load_projected_field`).
+pub(crate) enum FieldSource<'a, 'ctx> {
+    /// A packed struct of statically known layout (const-offset reads, BORROWED).
+    Offsets { obj: BasicValueEnum<'ctx>, src_fields: &'a indexmap::IndexMap<String, Type> },
+    /// A boxed `TAG_RECORD` whose layout is only known at run time (by-name runtime readers).
+    ByName { sealed_ptr: inkwell::values::PointerValue<'ctx> },
+    /// A `LinMap*` / boxed object read through `getter` (`lin_map_get` / `lin_object_get`).
+    Map { container: BasicValueEnum<'ctx>, getter: inkwell::values::FunctionValue<'ctx> },
+}
 impl<'ctx> Codegen<'ctx> {
     // ───────────────────────── Sealed records (Stages 1–2) ─────────────────────────
     //
@@ -1008,40 +1018,152 @@ impl<'ctx> Codegen<'ctx> {
         getter: inkwell::values::FunctionValue<'ctx>,
         target_fields: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
-        let mut vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> =
-            Vec::with_capacity(target_fields.len());
-        for (k, fty0) in target_fields.iter() {
-            let fty = fty0.clone();
-            let key_str = self.compile_string_lit(k).into_pointer_value();
-            let tagged = self.builder.call(getter, &[container.into(), key_str.into()], "sealed_proj_get")
-                .try_as_basic_value().unwrap_basic();
-            if Self::sealed_array_elem(&fty).is_some() {
-                let packed = self.sealed_array_project_owned(tagged, &Type::TypeVar(u32::MAX), &fty);
-                vals.push((k.clone(), packed, fty, true));
-                continue;
+        self.project_fields(&FieldSource::Map { container, getter }, target_fields)
+    }
+
+    /// THE record-slot LOAD for a projection (simplification stage 8): read field `k` of a source into
+    /// the value `sealed_construct` / `store_field_slot` will store into a target slot of type `fty`.
+    /// The read-side twin of `store_field_slot`: every projection of a record (a known packed source,
+    /// a boxed `TAG_RECORD` read by name, a `LinMap*` / boxed object read by key) picks its read and its
+    /// ownership HERE, from the target slot class, instead of three copies of one ladder. Returns the
+    /// value, the static type the store should see it at, and whether it is an owned +1 (the store
+    /// then moves it in; otherwise the store retains its own reference).
+    fn load_projected_field(
+        &mut self,
+        src: &FieldSource<'_, 'ctx>,
+        k: &str,
+        fty: &Type,
+        shells: &mut Vec<(BasicValueEnum<'ctx>, u8, Type)>,
+    ) -> (BasicValueEnum<'ctx>, Type, bool) {
+        let any = Type::TypeVar(u32::MAX);
+        match src {
+            // A known packed source: const-offset reads, BORROWED from the source struct.
+            FieldSource::Offsets { obj, src_fields } => {
+                // A source literal that OMITTED a nullable field has no slot for it: it reads `null`.
+                if !src_fields.contains_key(k) {
+                    let null = self.context.ptr_type(AddressSpace::default()).const_null();
+                    return (null.into(), Type::Null, false);
+                }
+                // A numeric field that differs in WIDTH/KIND between the two layouts is read at the
+                // SOURCE type, then converted.
+                let src_fty = src_fields.get(k).cloned().unwrap_or_else(|| fty.clone());
+                if src_fty.is_numeric() && fty.is_numeric() && src_fty != *fty {
+                    let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    let v = self.compile_numeric_convert(raw, &src_fty, fty);
+                    return (v, fty.clone(), false);
+                }
+                let v = self.sealed_field_get(*obj, k, src_fields, fty);
+                self.note_tagged_target_shell(src_fields, k, fty, v, shells);
+                (v, fty.clone(), false)
             }
-            // Pure IntLit-union: the map holds a boxed TAG_INT32 value; unbox to raw i32 for
-            // direct storage into the i32 sealed field slot (no RC — scalar).
-            if fty.is_pure_int_lit_union() && tagged.is_pointer_value() {
-                let i32_val = self.builder.call(self.rt.unbox_int32, &[tagged.into()], "ilu_proj_i32")
+            // A boxed `TAG_RECORD` whose layout is not statically known: by-name runtime readers.
+            FieldSource::ByName { sealed_ptr } => {
+                let key_str = self.compile_string_lit(k).into_pointer_value();
+                let slot = Self::field_slot(fty);
+                // A packed-record target is always a `Ptr(Sealed)` slot (`field_slot`'s first `Object` arm),
+                // so the nested-record case below needs no separate precedence.
+                debug_assert!(Self::sealed_fields(fty).is_none() || slot == FieldSlot::Ptr(PtrSlot::Sealed));
+                if Self::sealed_array_elem(fty).is_some() {
+                    let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf")
+                        .try_as_basic_value().unwrap_basic();
+                    let packed = self.sealed_array_project_owned(rec_box, &any, fty);
+                    self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+                    return (packed, fty.clone(), true);
+                }
+                if slot == FieldSlot::Ptr(PtrSlot::SumNode) {
+                    // SumNode: materialise via record_get_field (rare; complex runtime path).
+                    let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf")
+                        .try_as_basic_value().unwrap_basic();
+                    let v = self.unbox_tagged_val_to_type(rec_box, fty);
+                    self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+                    // `sumnode_project_from_boxed` returns a FRESH +1 `*SumNode` (as in the map arm, #159):
+                    // the struct takes it verbatim; marking it borrowed leaked the node per projection.
+                    return (v, fty.clone(), true);
+                }
+                if fty.is_pure_int_lit_union() {
+                    // `lin_record_read_i64` returns the raw i32 value as i64; truncate for the slot.
+                    let raw_i64 = self.builder.call(self.rt.record_read_i64, &[(*sealed_ptr).into(), key_str.into()], "sproj_ri64")
+                        .try_as_basic_value().unwrap_basic().into_int_value();
+                    let i32_val = self.builder.int_truncate_or_bit_cast(raw_i64, self.context.i32_type(), "sproj_ilu_i32").into();
+                    return (i32_val, fty.clone(), false);
+                }
+                match slot {
+                    // `lin_record_get_field` boxes a tagged field as an OWNED +1 `TaggedVal*`; the new
+                    // struct's slot takes its own reference, then the box is released in full. It is an
+                    // AnyVal box whatever the field type (a closure, a map, ...): type it as such so the
+                    // slot copies it as is instead of re-boxing its pointer.
+                    FieldSlot::Tagged => {
+                        let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf")
+                            .try_as_basic_value().unwrap_basic();
+                        (rec_box, any, true)
+                    }
+                    FieldSlot::Ptr(PtrSlot::Sealed) if Self::sealed_fields(fty).is_some() => {
+                        // A NESTED packed record: the source's nested struct may have a different layout
+                        // (a reordered or wider record), so it is read as a box and projected (aliased
+                        // only when its layout is the target's) instead of its pointer being copied.
+                        let nested_fields = Self::sealed_fields(fty).cloned().unwrap();
+                        let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf_n")
+                            .try_as_basic_value().unwrap_basic();
+                        let v = self.sealed_project_from_hint(rec_box, &any, &nested_fields, Some(&nested_fields));
+                        self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+                        (v, fty.clone(), true)
+                    }
+                    // Scalar field (Int*/UInt*/Float*/Bool): `lin_record_read_i64`, no allocation.
+                    FieldSlot::Scalar => {
+                        let raw_i64 = self.builder.call(self.rt.record_read_i64, &[(*sealed_ptr).into(), key_str.into()], "sproj_ri64")
+                            .try_as_basic_value().unwrap_basic().into_int_value();
+                        (self.i64_to_sealed_field_llvm(raw_i64, fty), fty.clone(), false)
+                    }
+                    // Heap pointer field (Str/Array/Map/nullable Sealed): `lin_record_read_ptr_retain`
+                    // returns an owned (+1) raw pointer, no `TaggedVal` box.
+                    FieldSlot::Ptr(PtrSlot::Str | PtrSlot::Array | PtrSlot::Map | PtrSlot::Sealed | PtrSlot::SumNode) => {
+                        let raw_ptr = self.builder.call(self.rt.record_read_ptr_retain, &[(*sealed_ptr).into(), key_str.into()], "sproj_rptr")
+                            .try_as_basic_value().unwrap_basic();
+                        (raw_ptr, fty.clone(), true)
+                    }
+                }
+            }
+            // A `LinMap*` / boxed object: the entry is a BORROWED interior `TaggedVal*`.
+            FieldSource::Map { container, getter } => {
+                let key_str = self.compile_string_lit(k).into_pointer_value();
+                let tagged = self.builder.call(*getter, &[(*container).into(), key_str.into()], "sealed_proj_get")
                     .try_as_basic_value().unwrap_basic();
-                vals.push((k.clone(), i32_val, fty, false));
-                continue;
+                if Self::sealed_array_elem(fty).is_some() {
+                    let packed = self.sealed_array_project_owned(tagged, &any, fty);
+                    return (packed, fty.clone(), true);
+                }
+                // Pure IntLit-union: the map holds a boxed TAG_INT32 value; unbox to raw i32.
+                if fty.is_pure_int_lit_union() && tagged.is_pointer_value() {
+                    let i32_val = self.builder.call(self.rt.unbox_int32, &[tagged.into()], "ilu_proj_i32")
+                        .try_as_basic_value().unwrap_basic();
+                    return (i32_val, fty.clone(), false);
+                }
+                if let Some((rn, rf)) = self.named_nullable_record(fty) {
+                    let child = self.project_named_nullable_field(tagged, &rn, &rf);
+                    return (child, fty.clone(), true);
+                }
+                let v = self.unbox_tagged_val_to_type(tagged, fty);
+                // A sum-typed field is read back via `sumnode_project_from_boxed`, which returns a FRESH
+                // +1 `*SumNode` the struct takes verbatim (retaining again leaked the subtree, #159); a
+                // nested packed record is likewise projected fresh.
+                let owned = (matches!(fty, Type::Object { .. }) && Self::sealed_fields(fty).is_some())
+                    || Self::is_sum_type(fty);
+                (v, fty.clone(), owned)
             }
-            if let Some((rn, rf)) = self.named_nullable_record(&fty) {
-                let child = self.project_named_nullable_field(tagged, &rn, &rf);
-                vals.push((k.clone(), child, fty, true));
-                continue;
-            }
-            let v = self.unbox_tagged_val_to_type(tagged, &fty);
-            // A sum-typed field is read back via `sumnode_project_from_boxed`, which returns a FRESH +1
-            // `*SumNode` (kp: unwrap+retain; map: projector alloc) — the struct takes it verbatim.
-            // Retaining it again leaked the whole child subtree per projection (#159).
-            let owned = (matches!(fty, Type::Object { .. }) && Self::sealed_fields(&fty).is_some())
-                || Self::is_sum_type(&fty);
-            vals.push((k.clone(), v, fty, owned));
         }
-        self.sealed_construct(target_fields, &vals)
+    }
+
+    /// Project every field of `target_fields` out of `src` and build the fresh +1 packed struct.
+    fn project_fields(&mut self, src: &FieldSource<'_, 'ctx>, target_fields: &indexmap::IndexMap<String, Type>) -> BasicValueEnum<'ctx> {
+        let mut vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = Vec::with_capacity(target_fields.len());
+        let mut shells: Vec<(BasicValueEnum<'ctx>, u8, Type)> = Vec::new();
+        for (k, fty) in target_fields.iter() {
+            let (v, vty, owned) = self.load_projected_field(src, k, fty, &mut shells);
+            vals.push((k.clone(), v, vty, owned));
+        }
+        let built = self.sealed_construct(target_fields, &vals);
+        self.free_tagged_target_shells(&shells);
+        built
     }
 
     /// Convert a raw i64 (from `lin_record_read_i64`) to the correct LLVM value for a sealed
@@ -1102,38 +1224,9 @@ impl<'ctx> Codegen<'ctx> {
         // so the fresh struct must RETAIN each heap field (`already_owned = false`).
         if let Some(src_fields) = Self::sealed_scalar_fields(src_ty) {
             let src_fields = src_fields.clone();
-            let mut vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = Vec::with_capacity(target_fields.len());
-            let mut shells: Vec<(BasicValueEnum<'ctx>, u8, Type)> = Vec::new();
-            for k in target_fields.keys() {
-                let fty = target_fields.get(k).cloned().unwrap_or(Type::Null);
-                // A source literal that OMITTED a nullable field (`{ "delimiter": ";" }` for a record whose
-                // other fields are `T | Null`) has no slot for it: it reads `null`.
-                if !src_fields.contains_key(k) {
-                    let null = self.context.ptr_type(AddressSpace::default()).const_null();
-                    vals.push((k.clone(), null.into(), Type::Null, false));
-                    continue;
-                }
-                // A numeric field that differs in WIDTH/KIND between the two layouts (`{ "x": Int32 }`
-                // joined with `{ "x": Float64 }`) is read at the SOURCE type, then converted.
-                let src_fty = src_fields.get(k).cloned().unwrap_or_else(|| fty.clone());
-                if src_fty.is_numeric() && fty.is_numeric() && src_fty != fty {
-                    let raw = self.sealed_field_get(src, k, &src_fields, &src_fty);
-                    let v = self.compile_numeric_convert(raw, &src_fty, &fty);
-                    vals.push((k.clone(), v, fty, false));
-                    continue;
-                }
-                let v = self.sealed_field_get(src, k, &src_fields, &fty);
-                self.note_tagged_target_shell(&src_fields, k, &fty, v, &mut shells);
-                vals.push((k.clone(), v, fty, false));
-            }
-            let built = self.sealed_construct(target_fields, &vals);
-            self.free_tagged_target_shells(&shells);
-            return built;
+            return self.project_fields(&FieldSource::Offsets { obj: src, src_fields: &src_fields }, target_fields);
         }
         // Source is a boxed object / Json.
-        let target_keys: Vec<String> = target_fields.keys().cloned().collect();
-        let mut vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = Vec::with_capacity(target_keys.len());
-
         if Self::is_union_type(src_ty) {
             // Stage 2: dispatch on the runtime tag of `src` to avoid materialising TAG_RECORD to a
             // LinMap when the source is already a packed sealed struct. Two arms:
@@ -1197,111 +1290,12 @@ impl<'ctx> Codegen<'ctx> {
             let alias_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(recm_bb);
             self.builder.position_at_end(proj_bb);
-            let mut rec_vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> =
-                Vec::with_capacity(target_fields.len());
-            let mut rec_shells: Vec<(BasicValueEnum<'ctx>, u8, Type)> = Vec::new();
-
-            // Check whether the hint covers every target field (all names present in src_fields).
             // The caller's hint says what layout the source is EXPECTED to have, but a TAG_RECORD can hold
             // any record that passed the structural test (`is R` on a wider record): reaching this arm
-            // means the descriptors differ, so the const-offset reads would be at the wrong offsets. Read
-            // by name instead.
-            let use_offset_path = false && src_fields_hint
-                .map(|sf| target_fields.keys().all(|k| sf.contains_key(k.as_str())))
-                .unwrap_or(false);
-
-            if use_offset_path {
-                // FAST PATH: all target fields are statically known in the source — emit
-                // const-offset GEP loads (identical to the known-sealed-source path above).
-                // sealed_field_get returns BORROWED; sealed_construct retains heap fields.
-                let sf = src_fields_hint.unwrap();
-                for (k, fty0) in target_fields.iter() {
-                    let fty = fty0.clone();
-                    let v = self.sealed_field_get(sealed_ptr, k, sf, &fty);
-                    self.note_tagged_target_shell(sf, k, &fty, v, &mut rec_shells);
-                    rec_vals.push((k.clone(), v, fty, false));
-                }
-            } else {
-                // FALLBACK PATH: by-name descriptor walk via runtime helpers.
-                for (k, fty0) in target_fields.iter() {
-                    let fty = fty0.clone();
-                    let key_str = self.compile_string_lit(k).into_pointer_value();
-                    if Self::sealed_array_elem(&fty).is_some() {
-                        // Sealed-array: keep existing record_get_field + project path.
-                        let rec_box = self.builder.call(
-                            self.rt.record_get_field,
-                            &[sealed_ptr.into(), key_str.into()],
-                            "sproj_rgf",
-                        ).try_as_basic_value().unwrap_basic();
-                        let packed = self.sealed_array_project_owned(rec_box, &Type::TypeVar(u32::MAX), &fty);
-                        self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
-                        rec_vals.push((k.clone(), packed, fty, true));
-                    } else if Self::field_slot(&fty) == FieldSlot::Ptr(PtrSlot::SumNode) {
-                        // SumNode: materialise via record_get_field (rare; complex runtime path).
-                        let rec_box = self.builder.call(
-                            self.rt.record_get_field,
-                            &[sealed_ptr.into(), key_str.into()],
-                            "sproj_rgf",
-                        ).try_as_basic_value().unwrap_basic();
-                        let v = self.unbox_tagged_val_to_type(rec_box, &fty);
-                        self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
-                        rec_vals.push((k.clone(), v, fty, false));
-                    } else if fty.is_pure_int_lit_union() {
-                        // Pure IntLit-union: lin_record_read_i64 returns the raw i32 value as i64;
-                        // truncate to i32 for the sealed slot.
-                        let raw_i64 = self.builder.call(
-                            self.rt.record_read_i64,
-                            &[sealed_ptr.into(), key_str.into()],
-                            "sproj_ri64",
-                        ).try_as_basic_value().unwrap_basic().into_int_value();
-                        let i32_val = self.builder.int_truncate_or_bit_cast(raw_i64, self.context.i32_type(), "sproj_ilu_i32").into();
-                        rec_vals.push((k.clone(), i32_val, fty, false));
-                    } else if Self::field_slot(&fty).is_tagged() {
-                        // Tagged field: `lin_record_get_field` boxes it as an OWNED +1 `TaggedVal*`; the
-                        // new struct's slot takes its own reference, then the box is released in full.
-                        let rec_box = self.builder.call(
-                            self.rt.record_get_field,
-                            &[sealed_ptr.into(), key_str.into()],
-                            "sproj_rgf",
-                        ).try_as_basic_value().unwrap_basic();
-                        // The box is an AnyVal box whatever the field type (a closure, a map, ...): type it as
-                        // such so the slot copies it as is instead of re-boxing its pointer.
-                        rec_vals.push((k.clone(), rec_box, Type::TypeVar(u32::MAX), true));
-                    } else if let Some(nested_fields) = Self::sealed_fields(&fty).cloned() {
-                        // A NESTED packed record: the source's nested struct may have a different layout
-                        // (a reordered or wider record), so it is read as a box and projected (aliased only
-                        // when its layout is the target's) instead of its pointer being copied as is.
-                        let rec_box = self.builder.call(
-                            self.rt.record_get_field,
-                            &[sealed_ptr.into(), key_str.into()],
-                            "sproj_rgf_n",
-                        ).try_as_basic_value().unwrap_basic();
-                        let v = self.sealed_project_from_hint(rec_box, &Type::TypeVar(u32::MAX), &nested_fields, Some(&nested_fields));
-                        self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
-                        rec_vals.push((k.clone(), v, fty, true));
-                    } else if !Self::field_slot(&fty).is_heap() {
-                        // Scalar field (Int*/UInt*/Float*/Bool): use lin_record_read_i64 — no alloc.
-                        let raw_i64 = self.builder.call(
-                            self.rt.record_read_i64,
-                            &[sealed_ptr.into(), key_str.into()],
-                            "sproj_ri64",
-                        ).try_as_basic_value().unwrap_basic().into_int_value();
-                        let v = self.i64_to_sealed_field_llvm(raw_i64, &fty);
-                        rec_vals.push((k.clone(), v, fty, false));
-                    } else {
-                        // Heap pointer field (Str/Array/Map/Sealed): use lin_record_read_ptr_retain.
-                        // Returns an owned (+1) raw pointer — no TaggedVal box allocated.
-                        let raw_ptr = self.builder.call(
-                            self.rt.record_read_ptr_retain,
-                            &[sealed_ptr.into(), key_str.into()],
-                            "sproj_rptr",
-                        ).try_as_basic_value().unwrap_basic();
-                        rec_vals.push((k.clone(), raw_ptr, fty, true));
-                    }
-                }
-            }
-            let proj_result = self.sealed_construct(target_fields, &rec_vals);
-            self.free_tagged_target_shells(&rec_shells);
+            // means the descriptors differ, so const-offset reads would be at the wrong offsets. Read by
+            // name instead.
+            let _ = src_fields_hint;
+            let proj_result = self.project_fields(&FieldSource::ByName { sealed_ptr: sealed_ptr.into_pointer_value() }, target_fields);
             let proj_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(recm_bb);
             self.builder.position_at_end(recm_bb);
@@ -1328,37 +1322,7 @@ impl<'ctx> Codegen<'ctx> {
         }
 
         // Non-union source: a concrete raw `LinMap*`. Borrowed per-field reads, no copy, no release.
-        let container = src;
-        for k in &target_keys {
-            let fty = target_fields.get(k).cloned().unwrap_or(Type::Null);
-            let key_str = self.compile_string_lit(k).into_pointer_value();
-            let tagged = self.builder.call(self.rt.map_get, &[container.into(), key_str.into()], "sealed_proj_get").try_as_basic_value().unwrap_basic();
-            if Self::sealed_array_elem(&fty).is_some() {
-                let packed = self.sealed_array_project_owned(tagged, &Type::TypeVar(u32::MAX), &fty);
-                vals.push((k.clone(), packed, fty, true));
-                continue;
-            }
-            // Pure IntLit-union: map holds a borrowed TAG_INT32 box; unbox to raw i32.
-            if fty.is_pure_int_lit_union() && tagged.is_pointer_value() {
-                let i32_val = self.builder.call(self.rt.unbox_int32, &[tagged.into()], "ilu_mproj_i32")
-                    .try_as_basic_value().unwrap_basic();
-                vals.push((k.clone(), i32_val, fty, false));
-                continue;
-            }
-            if let Some((rn, rf)) = self.named_nullable_record(&fty) {
-                let child = self.project_named_nullable_field(tagged, &rn, &rf);
-                vals.push((k.clone(), child, fty, true));
-                continue;
-            }
-            let v = self.unbox_tagged_val_to_type(tagged, &fty);
-            // A sum-typed field is read back via `sumnode_project_from_boxed`, which returns a FRESH +1
-            // `*SumNode` (kp: unwrap+retain; map: projector alloc) — the struct takes it verbatim.
-            // Retaining it again leaked the whole child subtree per projection (#159).
-            let owned = (matches!(fty, Type::Object { .. }) && Self::sealed_fields(&fty).is_some())
-                || Self::is_sum_type(&fty);
-            vals.push((k.clone(), v, fty, owned));
-        }
-        self.sealed_construct(target_fields, &vals)
+        self.project_fields(&FieldSource::Map { container: src, getter: self.rt.map_get }, target_fields)
     }
 
     /// Project a WIDER `LinMap*` into a FRESH `LinMap*` with exactly `target_fields`.
