@@ -1107,6 +1107,9 @@ pub(crate) struct FuncBuilder {
     diverged_blocks: std::collections::HashSet<BlockId>,
     /// Borrowed packed-pointer temps (`note_borrowed`), for the tail-call retain.
     borrowed_packed: std::collections::HashSet<Temp>,
+    /// Concrete-rc temps registered owned TWICE by a captured-`var` assignment (the producing call's +1 and the
+    /// assignment expression's `own_for_read` retain): a tail-call pre-release must release both (#338).
+    double_registered: std::collections::HashSet<Temp>,
     /// Temps holding a `null` constant (a neutral `Phi` incoming for `borrowed_packed`).
     null_consts: std::collections::HashSet<Temp>,
     /// Slots stored as heap cells (mutably-captured `var`s): slot → stored value type.
@@ -1189,6 +1192,7 @@ impl FuncBuilder {
             scope_box_shells: Vec::new(),
             diverged_blocks: std::collections::HashSet::new(),
             borrowed_packed: std::collections::HashSet::new(),
+            double_registered: std::collections::HashSet::new(),
             null_consts: std::collections::HashSet::new(),
             cell_slots: HashMap::new(),
             created_cells: Vec::new(),
@@ -1925,9 +1929,10 @@ impl FuncBuilder {
                 || is_nullable_sum(&ty)
                 || matches!(ty, Type::Str | Type::StrLit(_))
                 || matches!(ty, Type::Array(_) | Type::FixedArray(_))
-                // 4. CONCRETE-RC MAP (#338): `origins = f(kc, ba)` over a captured `var` registers the call result
-                //    (+1) and the assignment-expression read (+1, `own_for_read`): the dedup released one and the
-                //    exact verifier saw the other leak once per iteration (RAPTOR's group-station `searchDay`).
+                // 4. A captured-`var` assignment's value (#338): `origins = f(kc, ba)` registers the call result (+1) and
+                //    the assignment expression's own read (+1) for the same temp; the dedup released one and the exact
+                //    verifier saw the other leak once per iteration (RAPTOR's group-station `searchDay`).
+                || self.double_registered.contains(&t)
                 || matches!(ty, Type::Map { .. });
             if !args.contains(&t) && !per_registration {
                 if non_arg_seen.contains(&t) {

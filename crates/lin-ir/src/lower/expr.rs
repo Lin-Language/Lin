@@ -1308,7 +1308,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // `own_for_read` clones the box (union) / retains (concrete rc) and registers it
                     // for scope-exit release.
                     if needs_owning(&cell_ty) {
+                        let was_owned = builder.is_owned_in_scope(v);
                         let result = own_for_read(v, &cell_ty, builder);
+                        if result == v && was_owned && is_rc_type(&cell_ty) {
+                            builder.double_registered.insert(v);
+                        }
                         // Free the transient coercion box shell AFTER both clones read it (freeing
                         // earlier would be a use-after-free of the shell). A fresh box implies a
                         // union slot, so this only runs on the owning path. `result` is a distinct
@@ -2369,7 +2373,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let obj_ty_is_sealed = is_sealed_scalar_repr(&obj_ty);
             let recv_is_map = index_receiver_is_map(&obj_ty);
             let obj_ty_for_nr = obj_ty.clone();
-            let key_ty_for_fresh = key_ty.clone();
             // Whether codegen's array path (`lin_array_get_tagged`) produces a FRESH +1 box for
             // this index — if so, the union relocation below must NOT clone it again (that leaks
             // the original box, once per evaluation). Read the ownership fact from the ownership
@@ -2515,11 +2518,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }
-            // #338: an inner PACKED sealed-record array read out of a Map / object / union receiver (`m[k]` over
-            // `{ K: Rec[] }`) is a FRESH +1 from codegen (`compile_ir_unbox_keep_packed` retains the slot's buffer;
+            // #338: an inner PACKED sealed-record array read out of a string-keyed MAP receiver (`m[k]` over
+            // `{ String: Rec[] }`, exactly the codegen Map arm; other receivers keep the retain) is a FRESH +1 from codegen (`compile_ir_unbox_keep_packed` retains the slot's buffer;
             // `read_sealed_array_slot_owned` retains or rebuilds): the generic retain below was a second reference
             // that nothing released, leaking the array once per read (`m[k].push(x)` in RAPTOR's gtfs loader).
-            if is_sealed_scalar_array(result_type) && !recv_is_array && crate::rc_exact::index_result_fresh(&obj_ty_for_nr, &key_ty_for_fresh, result_type) {
+            if is_sealed_scalar_array(result_type) && matches!(&obj_ty_for_nr, Type::Map { key: mk, .. } if mk.is_string_ish()) {
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }
@@ -2966,16 +2969,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // per-field retains). A `transfer_into_container` Retain here would add a reference the
             // array never holds → a per-set leak of the source struct (ASan-confirmed once the
             // materialization crash was fixed). Skip the transfer for this case too.
-            let set_sealed_elem_into_tagged = is_sealed_scalar_repr(&val_ty)
-                && !is_sealed_scalar_array(&obj_ty);
+            let set_sealed_elem_into_tagged = is_sealed_scalar_repr(&val_ty) && !is_sealed_scalar_array(&obj_ty);
+            let source_stays_owned = index_set_source_stays_owned(&obj_ty, &val_ty);
             // A raw nullable sealed record (`Z | Null`) stored into a DYNAMIC slot (AnyVal[] / AnyVal
             // container / tuple / open object) is boxed by codegen into a fresh TAG_RECORD box that
             // carries the SLOT's own struct reference (and whether the slot keeps it — tagged move vs
             // flat / sealed copy / out-of-range — is only known at runtime). So no container-insert
             // reference is taken on the source struct: it stays owned by its temp (released at scope
             // exit), and codegen's box fully accounts for the slot (#130).
-            let nr_into_dynamic_slot = (is_nullable_sealed_record(&val_ty) || crate::repr::is_named_nullable_union(&val_ty))
-                && index_set_dynamic_container(&obj_ty);
+            let nr_into_dynamic_slot = source_stays_owned && !set_sealed_elem_into_tagged;
             // A PACKED RECORD written through a runtime key (`lin_record_set_field`, which retains the new
             // value itself) or through an absent literal key (a no-op: a record cannot gain a field)
             // takes no container-insert reference: the source stays owned by its scope.
@@ -3101,6 +3103,21 @@ fn lower_boxed_elem_chain(e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut Lo
     });
     builder.register_owned(child, any);
     Some(child)
+}
+
+/// Whether an `IndexSet` of `val_ty` into `obj_ty` leaves the SOURCE value owned by its scope: codegen copies or
+/// materialises the value into a box that carries the slot's own reference, so no container-insert reference is
+/// taken and the instruction does not consume the value. The ONE predicate behind the lowering's carve-outs, the
+/// exact verifier and the insertion pass (#338).
+///  - `set_sealed_elem_into_tagged`: a packed record into a boxed (map / object / tagged-array) slot is
+///    materialised into a fresh box;
+///  - `nr_into_dynamic_slot`: a raw nullable sealed record into a dynamic slot is boxed by codegen.
+/// (The third carve-out, `sum_slot_store`, rewrites the stored value into a fresh box that the array MOVES in, so
+/// the IR's `IndexSet` already consumes its own temp: nothing to share there.)
+pub(crate) fn index_set_source_stays_owned(obj_ty: &Type, val_ty: &Type) -> bool {
+    (is_sealed_scalar_repr(val_ty) && !is_sealed_scalar_array(obj_ty))
+        || ((is_nullable_sealed_record(val_ty) || crate::repr::is_named_nullable_union(val_ty))
+            && index_set_dynamic_container(obj_ty))
 }
 
 /// True when an index-set destination container stores BOXED (`TaggedVal`) slots, so a raw nullable

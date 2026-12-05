@@ -636,13 +636,6 @@ fn lenient_drop(st: &mut State, r: Temp) {
     }
 }
 
-/// A PACKED record stored into a boxed (map / object / tagged-array) slot is MATERIALISED into a fresh box that carries
-/// the slot's own reference (`emit_map_set`): the lowerer's `set_sealed_elem_into_tagged` skips the container-insert
-/// transfer for exactly this, so the source stays owned by its scope (#338).
-pub(crate) fn index_set_copies_sealed_value(obj_ty: &Type, val_ty: &Type) -> bool {
-    crate::lower::is_sealed_scalar_repr(val_ty) && !crate::lower::is_sealed_scalar_array(obj_ty)
-}
-
 fn consume_if_heap(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &mut Sink, what: &str) {
     if is_heap(cx.func, t) {
         take(cx, st, t, block, sink, what, false);
@@ -825,7 +818,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // `lin_array_set` moves a union element in; the map/object setters retain it instead.
                 if crate::lower::is_sealed_scalar_repr(obj_ty)
                     || (matches!(obj_ty, Type::Array(_)) && crate::lower::is_sealed_scalar_array(obj_ty))
-                    || index_set_copies_sealed_value(obj_ty, val_ty)
+                    || crate::lower::index_set_source_stays_owned(obj_ty, val_ty)
                 {
                     // A packed record array copies the element and retains it (`lin_sealed_ptr_array_set`):
                     // the source record stays owned by the caller.
