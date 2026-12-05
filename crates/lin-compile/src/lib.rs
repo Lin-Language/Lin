@@ -422,17 +422,6 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
                 eprintln!("{line}");
             }
         }
-        if std::env::var_os("LIN_CLASSIFY_DRIFT").is_some() {
-            let (drift, n) = lin_ir::classify_drift::check_module(&ir_module);
-            if !drift.is_empty() {
-                eprintln!("LIN_CLASSIFY_DRIFT: {} disagreement(s) over {} types in {}:", drift.len(), n, opts.source_path.display());
-                for d in &drift {
-                    eprintln!("  {d}");
-                }
-                return Err(CompileError::TypeCheck(Vec::new()));
-            }
-            eprintln!("LIN_CLASSIFY_DRIFT: ok ({} types) {}", n, opts.source_path.display());
-        }
         if !errors.is_empty() {
             return Err(CompileError::TypeCheck(errors));
         }

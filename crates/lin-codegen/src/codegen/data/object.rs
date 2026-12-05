@@ -4,7 +4,7 @@ use inkwell::AddressSpace;
 use lin_check::types::Type;
 use super::super::Codegen;
 
-use super::super::types::{FieldSlot, PtrSlot};
+use super::super::types::{FieldSlot, PtrSlot, SlotStore};
 impl<'ctx> Codegen<'ctx> {
     // ───────────────────────── Sealed records (Stages 1–2) ─────────────────────────
     //
@@ -419,6 +419,88 @@ impl<'ctx> Codegen<'ctx> {
         obj.into()
     }
 
+    /// THE record-slot store (simplification stage 8): put `val` (static type `val_ty`) into the field
+    /// slot at `slot_ptr` whose declared type is `fld_ty`. Both a literal's construction (`sealed_construct`,
+    /// slots start empty) and a field write (`compile_ir_field_set`, slots hold a value to replace) go
+    /// through here, so the packed-vs-boxed boundary rules live in one place:
+    ///
+    /// - `Tagged` slot: the slot copies + retains (`lin_tagged_slot_set`); an anonymous-object slot is read
+    ///   back as a `LinMap`, so a boxed record is normalised to a map first. An OWNED `val` is released.
+    /// - `Ptr`/`Scalar` slot: a value whose representation differs is coerced into the field's layout
+    ///   (a fresh +1, except a union-to-concrete-heap unbox which BORROWS from the source box); the slot
+    ///   takes its own reference whenever the stored pointer is not an owned +1 (retained BEFORE the old
+    ///   value is released, so a self-assignment cannot free the value in between).
+    pub(crate) fn store_field_slot(
+        &mut self,
+        slot_ptr: inkwell::values::PointerValue<'ctx>,
+        fld_ty: &Type,
+        val: BasicValueEnum<'ctx>,
+        val_ty: &Type,
+        how: SlotStore,
+    ) {
+        let slot = Self::field_slot(fld_ty);
+        if slot == FieldSlot::Tagged {
+            if matches!(fld_ty, Type::Object { .. }) && Self::is_union_type(val_ty) && val.is_pointer_value() {
+                let as_map = self.builder.call(self.rt.map_force, &[val.into()], "ts_force_map")
+                    .try_as_basic_value().unwrap_basic();
+                self.emit_tagged_slot_store(slot_ptr, as_map, fld_ty, false);
+                self.builder.call(self.rt.map_release, &[as_map.into()], "");
+            } else {
+                self.emit_tagged_slot_store(slot_ptr, val, val_ty, how.raw_nullable_record);
+            }
+            if how.owned {
+                self.emit_release(val, val_ty);
+            }
+            return;
+        }
+        // Pure IntLit-union: the physical slot is i32; an incoming `TaggedVal*` is unboxed first.
+        if fld_ty.is_pure_int_lit_union() && val.is_pointer_value() {
+            let i32_val = self.builder.call(self.rt.unbox_int32, &[val.into()], "ilu_set_unbox")
+                .try_as_basic_value().unwrap_basic();
+            self.builder.store(slot_ptr, i32_val);
+            return;
+        }
+        // `Type` equality IGNORES the `sealed` flag, so use the representation-aware test: an unsealed
+        // `{x,y}` literal must be PROJECTED into a nested packed field, never stored as a boxed map.
+        let repr_change = Self::sealed_repr_differs(val_ty, fld_ty);
+        let stored = if repr_change { self.compile_ir_coerce(val, val_ty, fld_ty) } else { val };
+        if fld_ty.is_pure_int_lit_union() && stored.is_pointer_value() {
+            let i32_val = self.builder.call(self.rt.unbox_int32, &[stored.into()], "ilu_con_unbox")
+                .try_as_basic_value().unwrap_basic();
+            self.builder.store(slot_ptr, i32_val);
+            return;
+        }
+        if !slot.is_heap() {
+            self.builder.store(slot_ptr, stored);
+            return;
+        }
+        // A representation-changing coerce USUALLY yields a fresh +1 (projection, widen, materialize),
+        // but a union/Json -> concrete-heap unbox returns the source box's interior pointer BORROWED
+        // (a String, a boxed object array, a non-sealed object): the slot must take its own reference.
+        // Sealed record / packed array / Map targets genuinely allocate and are excluded.
+        let coerce_borrowed = repr_change
+            && Self::is_union_type(val_ty)
+            && Self::sealed_fields(fld_ty).is_none()
+            && Self::sealed_array_elem(fld_ty).is_none()
+            && !matches!(fld_ty, Type::Map { .. });
+        let owned = (how.owned || repr_change) && !coerce_borrowed;
+        if !owned && stored.is_pointer_value() {
+            self.emit_rc_retain_inline(stored.into_pointer_value());
+        }
+        if how.replace_old {
+            let old = self.builder.load(self.context.ptr_type(AddressSpace::default()), slot_ptr, "sealed_set_old");
+            // A SumNode field holds a raw `*SumNode`, NOT a `*TaggedVal`: releasing it as a union would
+            // read offset 0 as a tag byte (wrong-tag dealloc).
+            let fld_repr = if slot == FieldSlot::Ptr(PtrSlot::SumNode) {
+                lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty: fld_ty.clone() })
+            } else {
+                lin_ir::repr::Repr::boxed_opaque()
+            };
+            self.emit_release_repr(old, fld_ty, &fld_repr);
+        }
+        self.builder.store(slot_ptr, stored);
+    }
+
     pub(crate) fn sealed_construct(
         &mut self,
         fields: &indexmap::IndexMap<String, Type>,
@@ -444,75 +526,10 @@ impl<'ctx> Codegen<'ctx> {
             }
             let (offset, _) = Self::sealed_field_layout(fields, name);
             let fld_ty = fields.get(name).cloned().unwrap_or(Type::Null);
-            // Stage 7 / D2: a TAGGED field is a 16-byte inline `TaggedVal` slot. The slot takes its own
-            // reference (`lin_tagged_slot_set` copies + retains), so an OWNED incoming value is then
-            // released in full.
-            if Self::field_slot(&fld_ty).is_tagged() {
-                let slot = unsafe {
-                    self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "sealed_tag_slot")
-                };
-                // An anonymous (unsealed) object slot is READ BACK as a `LinMap`, so a boxed record
-                // (`TAG_RECORD`, e.g. from a by-name projection) must be normalised to a map first.
-                if matches!(fld_ty, Type::Object { .. }) && Self::is_union_type(val_ty) && val.is_pointer_value() {
-                    let as_map = self.builder.call(self.rt.map_force, &[(*val).into()], "ts_force_map")
-                        .try_as_basic_value().unwrap_basic();
-                    self.emit_tagged_slot_store(slot, as_map, &fld_ty, false);
-                    self.builder.call(self.rt.map_release, &[as_map.into()], "");
-                } else {
-                    self.emit_tagged_slot_store(slot, *val, val_ty, false);
-                }
-                if *already_owned {
-                    self.emit_release(*val, val_ty);
-                }
-                continue;
-            }
-            // Convert the supplied value to the field's stored representation if needed. NOTE:
-            // `Type`'s PartialEq IGNORES the `sealed` flag, so an unsealed `{x,y}` literal value
-            // compares EQUAL to a sealed `Pt` field type — but their runtime representations DIFFER
-            // (boxed LinObject vs packed struct). Use the representation-aware `sealed_repr_differs`
-            // (not `!=`) to decide whether to coerce, so a nested sealed field's value is PROJECTED
-            // into the struct layout rather than stored as a raw boxed object (which `release` would
-            // then mis-walk as a sealed struct — the crash this fixes). A coerce that changes
-            // representation produces a FRESH +1, so the stored value is owned regardless of the
-            // caller's flag.
-            let repr_change = Self::sealed_repr_differs(val_ty, &fld_ty);
-            let stored =if repr_change { self.compile_ir_coerce(*val, val_ty, &fld_ty) } else { *val };
             let p = unsafe {
                 self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "sealed_set_p")
             };
-            // Pure IntLit-union: physical slot is i32. The incoming value may be a TaggedVal*
-            // (pointer) from a Union context — unbox to i32 before storing.
-            if fld_ty.is_pure_int_lit_union() && stored.is_pointer_value() {
-                let i32_val = self.builder.call(self.rt.unbox_int32, &[stored.into()], "ilu_con_unbox")
-                    .try_as_basic_value().unwrap_basic();
-                self.builder.store(p, i32_val);
-                // Skip the retain check below (scalar slot, no RC).
-                continue;
-            }
-            self.builder.store(p, stored);
-            // A representation-changing coerce USUALLY produces a FRESH +1-owned value — a sealed
-            // record/array PROJECTION (allocates), a flat-array WIDEN (fresh buffer), or a Json→Map
-            // MATERIALIZE (fresh LinMap) — so the struct can store it verbatim and own it. BUT the
-            // union/Json → concrete-HEAP unbox (a `String`, a BOXED `Object[]` — e.g. `StopTime[]`,
-            // whose String fields keep it boxed — or a non-sealed object field) routes through
-            // `unbox_tagged_val_to_type` → `lin_unbox_ptr`, which returns the source box's interior
-            // pointer BORROWED, with NO new reference. Treating that as owned (the old `owned =
-            // repr_change`) skipped the retain, so when the lowerer releases the source box at scope
-            // exit the field's buffer is freed and the struct dangles — the `Trip { stopTimes:
-            // StopTime[] }`-built-from-a-`Json`-array use-after-free (a packed `Trip[]` then read
-            // garbage lengths / corrupted data). Detect that borrowing path and fall through to the
-            // retain below so the struct takes its own +1. Sealed-record / packed-sealed-array / Map
-            // fields are EXCLUDED (their coerce genuinely allocates a fresh +1) — unchanged, so those
-            // paths stay byte-identical.
-            let coerce_borrowed = repr_change
-                && Self::is_union_type(val_ty)
-                && Self::sealed_fields(&fld_ty).is_none()
-                && Self::sealed_array_elem(&fld_ty).is_none()
-                && !matches!(fld_ty, Type::Map { .. });
-            let owned = (*already_owned || repr_change) && !coerce_borrowed;
-            if Self::field_slot(&fld_ty).is_heap() && !owned && stored.is_pointer_value() {
-                self.emit_rc_retain_inline(stored.into_pointer_value());
-            }
+            self.store_field_slot(p, &fld_ty, *val, val_ty, SlotStore { owned: *already_owned, replace_old: false, raw_nullable_record: false });
         }
         obj.into()
     }

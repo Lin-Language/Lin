@@ -41629,3 +41629,118 @@ print(toString(a["ni"] ?? 0))
         ]
     );
 }
+
+#[test]
+fn test_slot_store_cse_alias_escape_and_self_assign_stage8() {
+    // Stage 8: one record-slot store (`Codegen::store_field_slot`) serves literal construction and
+    // field writes. CSE aliases (read, write, read), two names for one record, a record stored into a
+    // literal and mutated afterwards, self-assignment of heap / tagged / nullable-record slots (master
+    // released the old value BEFORE the new one was retained: a use-after-free that printed garbage),
+    // function-local records escaping through a union / closure / record field, and narrowed union
+    // values written to heap and tagged slots.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+
+type Pt = { "x": Int32, "y": Int32 }
+type Node = { "name": String, "tag": String | Null, "pt": Pt, "opt": Pt | Null, "xs": Int32[], "any": AnyVal }
+
+val mk = (n: Int32): Node => { "name": "n${n}", "tag": null, "pt": { "x": n, "y": n }, "opt": null, "xs": [n], "any": n }
+
+// CSE alias: a read, a write to the same field, a second read must see the write
+val cse1 = (r: Node): String =>
+  val a = r["name"]
+  r["name"] = "changed"
+  val b = r["name"]
+  "${a}/${b}"
+
+// two names for one record: writes through one are visible through the other
+val cse2 = (r: Node): String =>
+  val alias = r
+  val before = r["pt"]["x"]
+  alias["pt"]["x"] = 99
+  "${before}/${r["pt"]["x"]}"
+
+// record stored into a fresh literal, original mutated afterwards
+val cse3 = (): String =>
+  val orig: Pt = { "x": 1, "y": 2 }
+  val w: { "f": Pt } = { "f": orig }
+  orig["x"] = 50
+  "${w["f"]["x"]}"
+
+// self assignment of heap / tagged / nullable-record slots (retain before release)
+val selfAssign = (r: Node): String =>
+  range(0, 50).for(i =>
+    r["name"] = r["name"]
+    r["xs"] = r["xs"]
+    r["tag"] = r["tag"]
+    r["any"] = r["any"]
+    r["opt"] = r["opt"]
+    r["pt"] = r["pt"]
+  )
+  "${r["name"]} ${length(r["xs"])} ${toString(r["any"])}"
+
+// escape: a function-local record leaves through a union, an array, a closure and a record field
+val escUnion = (n: Int32): Pt | String =>
+  val p: Pt = { "x": n, "y": n + 1 }
+  if n > 0 then p else "none"
+
+val escClosure = (n: Int32): () => Int32 =>
+  val p: Pt = { "x": n, "y": 7 }
+  () => p["x"] + p["y"]
+
+val escField = (r: Node, n: Int32): Null =>
+  val p: Pt = { "x": n, "y": n * 2 }
+  r["opt"] = p
+  r["pt"] = p
+  null
+
+// narrowed union value written to a heap field and a tagged field
+val narrowSet = (r: Node, v: String | Int32): String =>
+  if v is String then
+    r["name"] = v
+    r["tag"] = v
+  else
+    r["any"] = v
+  "${r["name"]} ${toString(r["tag"])} ${toString(r["any"])}"
+
+val r = mk(3)
+print(cse1(r))
+print(cse2(r))
+print(cse3())
+print(selfAssign(mk(4)))
+val u = escUnion(5)
+print(toString(u))
+val c = escClosure(6)
+var acc: Int32 = 0
+range(0, 3).for(i => acc = acc + c())
+print(toString(acc))
+val n2 = mk(8)
+escField(n2, 9)
+n2["pt"]["x"] = 1
+print("${n2["opt"]["x"]} ${n2["pt"]["x"]}")
+print(narrowSet(mk(1), "word"))
+print(narrowSet(mk(2), 77))
+var arr: Node[] = []
+range(0, 5).for(i => push(arr, mk(i)))
+arr[2]["name"] = "two"
+arr[2]["pt"]["y"] = 20
+print("${arr[2]["name"]} ${arr[2]["pt"]["y"]} ${arr[1]["name"]}")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"n3/changed"#,
+            r#"3/99"#,
+            r#"50"#,
+            r#"n4 1 4"#,
+            r#"{"x": 5, "y": 6}"#,
+            r#"39"#,
+            r#"1 1"#,
+            r#"word word 1"#,
+            r#"n2 null 77"#,
+            r#"two 20 n1"#,
+        ]
+    );
+}

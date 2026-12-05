@@ -883,7 +883,7 @@ pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type,
 /// / re-layout boundary (see `conv::boundary` for the named rows). `None` there = identity.
 pub(crate) fn type_repr_differs(from: &Type, to: &Type) -> bool {
     let got = super::conv::boundary(from, to);
-    super::conv::drift_check("boundary", from, to, got, super::conv_legacy::legacy_type_repr_differs(from, to));
+    super::conv::trace_query("boundary", got);
     got.is_some()
 }
 
@@ -899,7 +899,7 @@ pub(crate) fn type_repr_differs(from: &Type, to: &Type) -> bool {
 /// emit the proper int→float / float-width conversion at the push site.
 pub(crate) fn scalar_numeric_repr_differs(from: &Type, to: &Type) -> bool {
     let got = super::conv::numeric(from, to);
-    super::conv::drift_check("numeric", from, to, got, super::conv_legacy::legacy_scalar_numeric_repr_differs(from, to));
+    super::conv::trace_query("numeric", got);
     got.is_some()
 }
 
@@ -920,7 +920,7 @@ pub(crate) fn scalar_numeric_repr_differs(from: &Type, to: &Type) -> bool {
 /// zext for unsigned) — so a `UInt8` 0xFF widens to 255, a signed `Int8` -1 to -1.
 pub(crate) fn int_width_repr_differs(from: &Type, to: &Type) -> bool {
     let got = super::conv::int_width(from, to);
-    super::conv::drift_check("int_width", from, to, got, super::conv_legacy::legacy_int_width_repr_differs(from, to));
+    super::conv::trace_query("int_width", got);
     got.is_some()
 }
 
@@ -935,7 +935,7 @@ pub(crate) fn int_width_repr_differs(from: &Type, to: &Type) -> bool {
 /// `scalar_numeric_repr_differs` (the mixed-numeric array LITERAL element case).
 pub(crate) fn flat_scalar_array_repr_differs(from: &Type, to: &Type) -> bool {
     let got = super::conv::flat_array(from, to);
-    super::conv::drift_check("flat_array", from, to, got, super::conv_legacy::legacy_flat_scalar_array_repr_differs(from, to));
+    super::conv::trace_query("flat_array", got);
     got.is_some()
 }
 

@@ -36,7 +36,6 @@ mod r#match;
 mod debug_info;
 
 use debug_info::DebugInfoState;
-use types::FieldSlot;
 
 /// Pre-built TBAA metadata nodes for flat-array accesses.
 ///

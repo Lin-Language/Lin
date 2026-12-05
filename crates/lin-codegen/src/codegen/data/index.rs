@@ -4,7 +4,7 @@ use inkwell::{AddressSpace, IntPredicate};
 use lin_common::tags::{TAG_ARRAY, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64};
 use lin_check::types::Type;
 use super::super::Codegen;
-use super::super::types::{FieldSlot, PtrSlot};
+use super::super::types::SlotStore;
 
 /// Returns `true` when `ty` is an integer-literal union (e.g. `DayOfWeek = 0|1|…|6`),
 /// meaning its runtime representation is a boxed `TaggedVal*` wrapping a small int.
@@ -1883,50 +1883,8 @@ impl<'ctx> Codegen<'ctx> {
         let p = unsafe {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_set_fld_p")
         };
-        // Stage 7 / D2: a tagged slot is rewritten in place (`lin_tagged_slot_set` retains the new
-        // payload, then releases the old one); the value stays borrowed.
-        if Self::field_slot(&fld_ty).is_tagged() {
-            let raw_nr = val_repr.nullable_record_fields().is_some();
-            self.emit_tagged_slot_store(p, value, val_ty, raw_nr);
-            return;
-        }
-        let is_heap = Self::field_slot(&fld_ty).is_heap();
-        // Pure IntLit-union: physical slot is i32, but the incoming value is a TaggedVal* (pointer).
-        // Unbox to i32 before the scalar store path.
-        if fld_ty.is_pure_int_lit_union() && value.is_pointer_value() {
-            let i32_val = self.builder.call(self.rt.unbox_int32, &[value.into()], "ilu_set_unbox")
-                .try_as_basic_value().unwrap_basic();
-            self.builder.store(p, i32_val);
-            return;
-        }
-        // Coerce a representation-mismatched source into the field's layout (a narrower/wider scalar,
-        // or an unsealed `{...}` / Json projected into a nested sealed field). A repr-changing coerce
-        // yields a FRESH +1 we then own (and must NOT additionally retain below).
-        let repr_change = Self::sealed_repr_differs(val_ty, &fld_ty);
-        let stored = if repr_change { self.compile_ir_coerce(value, val_ty, &fld_ty) } else { value };
-        if is_heap {
-            // Release the OLD heap pointer the slot held (balanced against its construction/prior-set
-            // +1), then store and take a fresh +1 for the struct. A repr-changing coerce already
-            // produced an owned +1, so only retain when the source was stored verbatim (borrowed).
-            let old = self.builder.load(self.context.ptr_type(AddressSpace::default()), p, "sealed_set_old");
-            // A SumNode field (`KIND_SUMNODE_FIELD`) stores a raw `*SumNode`, NOT a `*TaggedVal`.
-            // Routing it through `emit_release` with a Union/TypeVar type would call
-            // `lin_tagged_release`, which reads offset-0 as a tag byte → wrong-tag dealloc → UAF.
-            // Derive the field's physical repr and call the repr-aware release.
-            let fld_repr = if Self::field_slot(&fld_ty) == FieldSlot::Ptr(PtrSlot::SumNode) {
-                lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty: fld_ty.clone() })
-            } else {
-                lin_ir::repr::Repr::boxed_opaque()
-            };
-            self.emit_release_repr(old, &fld_ty, &fld_repr);
-            self.builder.store(p, stored);
-            if !repr_change && stored.is_pointer_value() {
-                self.emit_rc_retain_inline(stored.into_pointer_value());
-            }
-        } else {
-            // Scalar field: a plain store (coerced to the field width above). No RC.
-            self.builder.store(p, stored);
-        }
+        let raw_nr = val_repr.nullable_record_fields().is_some();
+        self.store_field_slot(p, &fld_ty, value, val_ty, SlotStore { owned: false, replace_old: true, raw_nullable_record: raw_nr });
     }
 
     /// FUSED `arr[idx].field` over a SEALED-RECORD ARRAY: a single constant-offset scalar load from
