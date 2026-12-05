@@ -1,0 +1,29 @@
+// #326: an array of records with a sum-typed and an integer-literal-union field. Such a record was not
+// array-packable, so `R[]` was a boxed `Object[]` whose every element read PROJECTED a fresh struct (and
+// every element write was lost). Now the array is pointer-backed: an element read is a pointer load, a
+// field read is a constant-offset load, and a field write reaches the element.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { push } from "std/array"
+
+type Dice = 1 | 2 | 3
+type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32 }
+type Item = { "id": Int32, "d": Dice, "shape": Shape, "score": Int64 }
+
+val N = 1000
+val ROUNDS = 3000
+
+var items: Item[] = []
+range(0, N).for(i =>
+  push(items, { "id": i, "d": 2, "shape": if i % 2 == 0 then { "kind": "c", "r": i } else { "kind": "s", "w": i, "h": 2 }, "score": 0 })
+)
+
+var total: Int64 = 0
+range(0, ROUNDS).for(r =>
+  range(0, N).for(i =>
+    items[i]["score"] = items[i]["score"] + 1
+    total = total + items[i]["id"] + items[i]["score"]
+  )
+)
+print("total ${toString(total)}")

@@ -41800,3 +41800,194 @@ print(h["d"])
 "##, FLAT_NULLABLE_VMEM_CAP_KB);
     assert_eq!(out, vec!["3000000", "1"]);
 }
+
+#[test]
+fn test_array_element_field_write_every_field_class_326() {
+    // #326: `rows[i]["f"] = v` reaches the element for every field class, in a packed array (int-literal-union field) and in an array of a record with a sum-typed field (now packed too).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+
+type Pt = { "x": Int32, "y": Int32 }
+type Dice = 1 | 2 | 3
+type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32 }
+
+// Packable now (int-literal union field): the element is the shared struct.
+type P = { "id": Int32, "name": String, "nick": String | Null, "d": Dice, "pt": Pt, "opt": Pt | Null, "xs": Int32[], "m": { String: Int32 }, "any": AnyVal, "f": (Int32) => Int32 }
+// Still a boxed Object[] (sum-typed field): writes must reach the element.
+type B = { "id": Int32, "name": String, "nick": String | Null, "d": Dice, "shape": Shape, "pt": Pt, "opt": Pt | Null, "xs": Int32[], "m": { String: Int32 }, "any": AnyVal, "f": (Int32) => Int32 }
+
+val mkP = (n: Int32): P =>
+  { "id": n, "name": "p${n}", "nick": null, "d": 1, "pt": { "x": n, "y": n }, "opt": null, "xs": [n], "m": { "a": n }, "any": n, "f": (x: Int32) => x + n }
+val mkB = (n: Int32): B =>
+  { "id": n, "name": "b${n}", "nick": null, "d": 1, "shape": { "kind": "c", "r": n }, "pt": { "x": n, "y": n }, "opt": null, "xs": [n], "m": { "a": n }, "any": n, "f": (x: Int32) => x + n }
+
+var ps: P[] = []
+var bs: B[] = []
+range(0, 3).for(i =>
+  push(ps, mkP(i))
+  push(bs, mkB(i))
+)
+
+ps[1]["id"] = 10
+ps[1]["name"] = "renamed"
+ps[1]["nick"] = "nn"
+ps[1]["d"] = 3
+ps[1]["pt"] = { "x": 7, "y": 8 }
+ps[1]["opt"] = { "x": 1, "y": 2 }
+ps[1]["xs"] = [4, 5, 6]
+ps[1]["m"] = { "z": 9 }
+ps[1]["any"] = "str"
+ps[1]["f"] = (x: Int32) => x * 100
+ps[2]["pt"]["x"] = 55
+ps[2]["opt"] = { "x": 3, "y": 3 }
+print("${ps[1]["id"]} ${ps[1]["name"]} ${toString(ps[1]["nick"])} ${ps[1]["d"]} ${toString(ps[1]["pt"])} ${toString(ps[1]["opt"])} ${toString(ps[1]["xs"])} ${toString(ps[1]["m"])} ${toString(ps[1]["any"])} ${ps[1]["f"](2)}")
+print("${ps[2]["pt"]["x"]} ${toString(ps[2]["opt"])} ${ps[0]["name"]}")
+
+bs[1]["id"] = 10
+bs[1]["name"] = "renamed"
+bs[1]["nick"] = "nn"
+bs[1]["d"] = 3
+bs[1]["shape"] = { "kind": "s", "w": 4, "h": 5 }
+bs[1]["pt"] = { "x": 7, "y": 8 }
+bs[1]["opt"] = { "x": 1, "y": 2 }
+bs[1]["xs"] = [4, 5, 6]
+bs[1]["m"] = { "z": 9 }
+bs[1]["any"] = "str"
+bs[1]["f"] = (x: Int32) => x * 100
+bs[2]["pt"]["x"] = 55
+bs[2]["opt"] = { "x": 3, "y": 3 }
+print("${bs[1]["id"]} ${bs[1]["name"]} ${toString(bs[1]["nick"])} ${bs[1]["d"]} ${toString(bs[1]["shape"])} ${toString(bs[1]["pt"])} ${toString(bs[1]["opt"])} ${toString(bs[1]["xs"])} ${toString(bs[1]["m"])} ${toString(bs[1]["any"])} ${bs[1]["f"](2)}")
+print("${bs[2]["pt"]["x"]} ${toString(bs[2]["opt"])} ${bs[0]["name"]} ${toString(bs[0]["shape"])}")
+
+// a write through the element is visible through a later read of the same element, and a snapshot read before it is not
+val before = bs[0]["name"]
+bs[0]["name"] = "after"
+print("${before} ${bs[0]["name"]} ${length(bs)}")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"10 renamed nn 3 {"x": 7, "y": 8} {"x": 1, "y": 2} [4, 5, 6] {"z": 9} str 200"#,
+            r#"55 {"x": 3, "y": 3} p0"#,
+            r#"10 renamed nn 3 {"kind": "s", "w": 4, "h": 5} {"x": 7, "y": 8} {"x": 1, "y": 2} [4, 5, 6] {"z": 9} str 200"#,
+            r#"55 {"x": 3, "y": 3} b0 {"kind": "c", "r": 0}"#,
+            r#"b0 after 3"#,
+        ]
+    );
+}
+
+#[test]
+fn test_sum_field_record_array_ops_and_element_aliasing_326() {
+    // #326: a record with a sum-typed field is array-packable: map/filter/sort/concat/reverse/slice/partition/groupBy/chunk work, and an element is aliased (a write through `acc[0]` is seen through `bs[0]`).
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length, sort, slice, reverse } from "std/array"
+import { map, filter, reduce, for, range, concat } from "std/iter"
+import { groupBy, partition, chunk } from "std/array"
+
+type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32 }
+type B = { "id": Int32, "shape": Shape, "n": Int32 | Null }
+
+val mk = (n: Int32): B => { "id": n, "shape": if n % 2 == 0 then { "kind": "c", "r": n } else { "kind": "s", "w": n, "h": 2 }, "n": if n % 3 == 0 then null else n }
+val bs: B[] = range(0, 6).map(i => mk(i))
+val area = (b: B): Int32 => if b["shape"]["kind"] == "c" then 1 else 2
+print(toString(bs.map(area)))
+print(toString(bs.filter(b => b["id"] > 2).map(b => b["id"])))
+val sorted = sort(bs, (a, b) => b["id"] - a["id"])
+print(toString(sorted.map(b => b["id"])))
+print(toString(concat(bs, [mk(9)]).map(b => b["id"])))
+print(toString(reverse(bs).map(b => b["id"])))
+print(toString(slice(bs, 1, 3).map(b => toString(b["shape"]))))
+val parts = partition(bs, b => b["id"] % 2 == 0)
+print(toString(parts.map(p => length(p))))
+val g = groupBy(bs, b => if b["id"] % 2 == 0 then "e" else "o")
+print(toString(length(g["e"])))
+val ch = chunk(bs, 4)
+print(toString(ch.map(c => length(c))))
+var acc: B[] = []
+bs.for(b => push(acc, b))
+acc[0]["shape"] = { "kind": "s", "w": 9, "h": 9 }
+print(toString(bs[0]["shape"]))
+print(toString(acc[0]["shape"]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[1, 2, 1, 2, 1, 2]"#,
+            r#"[3, 4, 5]"#,
+            r#"[5, 4, 3, 2, 1, 0]"#,
+            r#"[0, 1, 2, 3, 4, 5, 9]"#,
+            r#"[5, 4, 3, 2, 1, 0]"#,
+            r#"["{"kind": "s", "w": 1, "h": 2}", "{"kind": "c", "r": 2}"]"#,
+            r#"[3, 3]"#,
+            r#"3"#,
+            r#"[4, 2]"#,
+            r#"{"kind": "s", "w": 9, "h": 9}"#,
+            r#"{"kind": "s", "w": 9, "h": 9}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_array_element_write_reaches_a_boxed_element_326() {
+    // #326: an array that stays boxed (mutually recursive records) still receives the write on the shared element map instead of a dropped copy.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+
+type A = { "v": Int32, "name": String, "b": Bb | Null }
+type Bb = { "w": Int32, "a": A | Null }
+
+var xs: A[] = []
+range(0, 3).for(i => push(xs, { "v": i, "name": "a${i}", "b": null }))
+xs[1]["v"] = 10
+xs[1]["name"] = "renamed"
+print("${xs[1]["v"]} ${xs[1]["name"]} ${xs[0]["name"]}")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"10 renamed a0"#,
+        ]
+    );
+}
+
+/// #326: writes through `rows[i]` in a loop (strings, sums, nullable records, AnyVal, int-literal unions,
+/// nested record fields) do not leak.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_array_element_field_writes_in_a_loop_do_not_leak_326() {
+    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+
+type Pt = { "x": Int32, "y": Int32 }
+type Dice = 1 | 2 | 3
+type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32 }
+type B = { "id": Int32, "name": String, "d": Dice, "shape": Shape, "pt": Pt, "opt": Pt | Null, "any": AnyVal }
+
+val mk = (n: Int32): B =>
+  { "id": n, "name": "b${n}", "d": 1, "shape": { "kind": "c", "r": n }, "pt": { "x": n, "y": n }, "opt": null, "any": n }
+
+var bs: B[] = []
+range(0, 4).for(i => push(bs, mk(i)))
+var t = 0
+range(0, 2000000).for(i =>
+  bs[1]["name"] = "n${i % 7}"
+  bs[2]["shape"] = if i % 2 == 0 then { "kind": "c", "r": i } else { "kind": "s", "w": i, "h": 1 }
+  bs[3]["opt"] = if i % 3 == 0 then null else { "x": i, "y": 1 }
+  bs[0]["any"] = if i % 2 == 0 then "s" else i
+  bs[1]["d"] = if i % 2 == 0 then 2 else 3
+  bs[0]["pt"]["x"] = i
+  t = t + 1
+)
+print(t)
+print(toString(bs[0]["pt"]))
+print(bs[1]["name"])
+"##, FLAT_NULLABLE_VMEM_CAP_KB);
+    assert_eq!(out, vec!["2000000", r#"{"x": 1999999, "y": 0}"#, "n1"]);
+}
