@@ -4,6 +4,7 @@ use inkwell::{AddressSpace, IntPredicate};
 use lin_common::tags::{TAG_ARRAY, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64};
 use lin_check::types::Type;
 use super::super::Codegen;
+use super::super::types::{FieldSlot, PtrSlot};
 
 /// Returns `true` when `ty` is an integer-literal union (e.g. `DayOfWeek = 0|1|…|6`),
 /// meaning its runtime representation is a boxed `TaggedVal*` wrapping a small int.
@@ -24,7 +25,7 @@ fn sealed_seq_int_key_layout(fields: &indexmap::IndexMap<String, Type>) -> Optio
     // All values must share the same scalar type (no heap fields — those need retain).
     let mut it = fields.values();
     let first_ty = it.next().unwrap().clone();
-    if Codegen::sealed_field_kind(&first_ty).is_some() { return None; } // heap field
+    if Codegen::field_slot(&first_ty).is_heap() { return None; } // heap field
     for ty in it {
         if ty != &first_ty { return None; }
     }
@@ -1814,7 +1815,7 @@ impl<'ctx> Codegen<'ctx> {
         // `TaggedVal*` — exactly what a `lin_map_get` of the same field used to return. A boxed
         // (union) result is that pointer; any other result is read out of it the way the map path did
         // (`map_slot_to_result`: unbox, or project into the packed form the type implies).
-        if Self::is_tagged_field(&fld_ty) {
+        if (Self::field_slot(&fld_ty) == FieldSlot::Tagged) {
             let p = unsafe {
                 self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_tag_slot")
             };
@@ -1884,12 +1885,12 @@ impl<'ctx> Codegen<'ctx> {
         };
         // Stage 7 / D2: a tagged slot is rewritten in place (`lin_tagged_slot_set` retains the new
         // payload, then releases the old one); the value stays borrowed.
-        if Self::is_tagged_field(&fld_ty) {
+        if (Self::field_slot(&fld_ty) == FieldSlot::Tagged) {
             let raw_nr = val_repr.nullable_record_fields().is_some();
             self.emit_tagged_slot_store(p, value, val_ty, raw_nr);
             return;
         }
-        let is_heap = Self::sealed_field_kind(&fld_ty).is_some();
+        let is_heap = Self::field_slot(&fld_ty).is_heap();
         // Pure IntLit-union: physical slot is i32, but the incoming value is a TaggedVal* (pointer).
         // Unbox to i32 before the scalar store path.
         if fld_ty.is_pure_int_lit_union() && value.is_pointer_value() {
@@ -1912,7 +1913,7 @@ impl<'ctx> Codegen<'ctx> {
             // Routing it through `emit_release` with a Union/TypeVar type would call
             // `lin_tagged_release`, which reads offset-0 as a tag byte → wrong-tag dealloc → UAF.
             // Derive the field's physical repr and call the repr-aware release.
-            let fld_repr = if Self::sealed_field_kind(&fld_ty) == Some(Self::KIND_SUMNODE_FIELD) {
+            let fld_repr = if Self::field_slot(&fld_ty) == FieldSlot::Ptr(PtrSlot::SumNode) {
                 lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty: fld_ty.clone() })
             } else {
                 lin_ir::repr::Repr::boxed_opaque()

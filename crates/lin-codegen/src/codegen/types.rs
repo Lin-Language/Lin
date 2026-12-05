@@ -442,7 +442,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// True when `ty` is a sealed (packed) record carrying at least one HEAP field (String / Array /
-    /// Map / nested-sealed — anything `sealed_field_kind` recognises). Such a record is a heap-
+    /// Map / nested-sealed — anything `field_slot` classifies as a heap slot). Such a record is a heap-
     /// allocated `lin_sealed_*` struct whose header refcount + per-field heap pointers must be
     /// released (`lin_sealed_release` walks the heap fields). A PURELY-scalar sealed record, by
     /// contrast, holds no owned heap references — it is (or may be) a stack-resident immortal-rc
@@ -450,7 +450,7 @@ impl<'ctx> Codegen<'ctx> {
     /// basis of the TCO-param carve-out narrowing below.
     pub(crate) fn sealed_record_is_heap_bearing(ty: &Type) -> bool {
         match Self::sealed_fields(ty) {
-            Some(fields) => fields.values().any(|fty| Self::sealed_field_kind(fty).is_some()),
+            Some(fields) => fields.values().any(|fty| Self::field_slot(fty).is_heap()),
             None => false,
         }
     }
@@ -539,30 +539,32 @@ impl<'ctx> Codegen<'ctx> {
         ty.is_sealed_scalar_field()
     }
 
-    /// The descriptor kind code for a HEAP field of a sealed record, or `None` if `ty` is not an
-    /// eligible heap field. Heap fields are stored as an 8-byte owned pointer slot and need per-field
-    /// retain-on-construct / release-on-drop. MUST stay in lockstep with the `lin_runtime::sealed`
-    /// `KIND_*` constants. Eligible (Stage 2): `String`/`StrLit` → KIND_STRING, `Array`/`FixedArray`
-    /// → KIND_ARRAY, a NESTED SEALED RECORD → KIND_SEALED. Everything else (`Object` that is NOT a
-    /// sealed record, `Union`/`Json`/`TypeVar`, `Iterator`/`Stream`/`Shared`/`Function`, bare
-    /// recursive `Named`) → `None` → the whole record stays BOXED (fail-safe).
-    pub(crate) fn sealed_field_kind(ty: &Type) -> Option<u32> {
+    /// THE slot classifier (simplification stage 8): which physical slot a record field of type `ty`
+    /// occupies. Every per-field decision (descriptor heap kind, named kind, slot size/alignment, who
+    /// retains/releases, whether a read is a borrowed `TaggedVal*`) is a `match` on this enum, so a new
+    /// slot kind is a compile error at every site instead of a silently missed `if`.
+    ///
+    /// - `Ptr(_)`: an 8-byte owned pointer (nullable where the type is `T | Null` for a record/sum).
+    /// - `Tagged`: a 16-byte inline `TaggedVal` (any other union, `AnyVal`, function, handle).
+    /// - `Scalar`: an unboxed value of its natural width (also what a non-field type classifies as;
+    ///   `sealed_fields` rules those out upstream).
+    pub(crate) fn field_slot(ty: &Type) -> FieldSlot {
         match ty {
-            Type::Str | Type::StrLit(_) => Some(Self::KIND_STRING),
-            Type::Array(_) | Type::FixedArray(_) => Some(Self::KIND_ARRAY),
+            Type::Str | Type::StrLit(_) => FieldSlot::Ptr(PtrSlot::Str),
+            Type::Array(_) | Type::FixedArray(_) => FieldSlot::Ptr(PtrSlot::Array),
             // A `{ String: T }` index-signature map is a `*LinMap` owned-pointer heap field.
-            Type::Map { .. } => Some(Self::KIND_MAP),
+            Type::Map { .. } => FieldSlot::Ptr(PtrSlot::Map),
             // A nested sealed record (a field whose type is itself sealed-eligible). The recursion
             // bottoms out: a field's eligibility is decided by `sealed_fields` on that field type.
-            Type::Object { .. } if Self::sealed_fields(ty).is_some() => Some(Self::KIND_SEALED),
+            Type::Object { .. } if Self::sealed_fields(ty).is_some() => FieldSlot::Ptr(PtrSlot::Sealed),
             // A sum-type union: runtime value is a `*SumNode` owned pointer slot.
-            Type::Union(_) if Self::is_sum_type(ty) => Some(Self::KIND_SUMNODE_FIELD),
+            Type::Union(_) if Self::is_sum_type(ty) => FieldSlot::Ptr(PtrSlot::SumNode),
             // A NullableRecord `T | Null` where T is a sealed record: physically a nullable
-            // `*sealed_T` pointer. Uses KIND_SEALED — `release_field` and `lin_sealed_release_self`
+            // `*sealed_T` pointer. Uses the sealed kind: `release_field` and `lin_sealed_release_self`
             // are both null-safe, so a null pointer in the slot is a drop no-op. The retain path
-            // (`emit_rc_retain_inline`) is already null-safe. Comes AFTER sum-type check so a
+            // (`emit_rc_retain_inline`) is already null-safe. Comes AFTER the sum-type check so a
             // discriminated union with Null variants stays a SumNode, not a NullableRecord.
-            Type::Union(_) if Self::nullable_sealed_record_type(ty).is_some() => Some(Self::KIND_SEALED),
+            Type::Union(_) if Self::nullable_sealed_record_type(ty).is_some() => FieldSlot::Ptr(PtrSlot::Sealed),
             // Named-alias nullable form: `Union([Named(n), Null])` — a self-recursive type alias where
             // `Named("Tree")` is the opaque cycle-breaking ref. By construction the named type seals; we
             // accept it eagerly here (same reasoning as `is_nullable_record_param` in lin-ir). The IR
@@ -572,19 +574,12 @@ impl<'ctx> Codegen<'ctx> {
                 let mut ok = true;
                 for m in members { match m { Type::Null => {} Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; } _ => { ok = false; break; } } }
                 has_named && ok
-            } => Some(Self::KIND_SEALED),
+            } => FieldSlot::Ptr(PtrSlot::Sealed),
             // Stage 7 / D2: a TAGGED field is a 16-byte inline `TaggedVal` slot (see
             // `Type::is_sealed_tagged_field`), released / retained by tag.
-            _ if ty.is_sealed_tagged_field() => Some(Self::KIND_TAGGED),
-            _ => None,
+            _ if ty.is_sealed_tagged_field() => FieldSlot::Tagged,
+            _ => FieldSlot::Scalar,
         }
-    }
-
-    /// True when a field of type `ty` is stored in a sealed record as a 16-byte inline `TaggedVal`
-    /// slot (stage 7 / D2). A tagged slot is NOT a pointer: reads hand out a fresh box
-    /// (`lin_tagged_slot_read`), writes go through `lin_tagged_slot_set`.
-    pub(crate) fn is_tagged_field(ty: &Type) -> bool {
-        ty.is_sealed_tagged_field()
     }
 
     /// Descriptor heap-field kind codes. MUST stay in lockstep with `lin_runtime::sealed::KIND_*`.
@@ -632,6 +627,15 @@ impl<'ctx> Codegen<'ctx> {
     /// field — scalar OR heap. Returns `None` only for a type that is not a valid sealed field (which
     /// `sealed_fields` already rules out upstream). Mirrors `type_tag`'s boxing choices.
     pub(crate) fn sealed_named_field_kind(ty: &Type) -> Option<u32> {
+        match Self::field_slot(ty) {
+            FieldSlot::Tagged => Some(Self::NKIND_TAGGED),
+            FieldSlot::Ptr(k) => Some(k.named_kind()),
+            FieldSlot::Scalar => Self::scalar_named_kind(ty),
+        }
+    }
+
+    /// The named-descriptor kind of an unboxed scalar slot (`None` for a type that is not one).
+    fn scalar_named_kind(ty: &Type) -> Option<u32> {
         match ty {
             Type::Bool => Some(Self::NKIND_BOOL),
             // Int8/Int16 occupy 1/2-byte slots in the packed struct (physical i8/i16). The dynamic
@@ -659,26 +663,6 @@ impl<'ctx> Codegen<'ctx> {
             // reconstructs the correct slot size instead of over-sizing to 8 bytes.
             Type::Float32 => Some(Self::NKIND_FLOAT32),
             Type::Float64 => Some(Self::NKIND_FLOAT64),
-            Type::Str | Type::StrLit(_) => Some(Self::NKIND_STRING),
-            Type::Array(_) | Type::FixedArray(_) => Some(Self::NKIND_ARRAY),
-            Type::Map { .. } => Some(Self::NKIND_MAP),
-            Type::Object { .. } if Self::sealed_fields(ty).is_some() => Some(Self::NKIND_SEALED),
-            // A sum-type union stored as a `*SumNode` pointer slot.
-            Type::Union(_) if Self::is_sum_type(ty) => Some(Self::NKIND_SUMNODE),
-            // A NullableRecord `T | Null` where T is a sealed record: physically a nullable
-            // `*sealed_T` pointer — same NKIND as a non-null nested sealed record. `box_field_value`
-            // handles a null pointer for NKIND_SEALED by returning null_mut() (the null field case).
-            // Comes AFTER sum-type check so a discriminated union with Null is still NKIND_SUMNODE.
-            Type::Union(_) if Self::nullable_sealed_record_type(ty).is_some() => Some(Self::NKIND_SEALED),
-            // Named-alias nullable form: `Union([Named(n), Null])` — self-recursive cycle-breaking alias.
-            // Same physical representation as a non-null sealed pointer but nullable. See `sealed_field_kind`.
-            Type::Union(members) if {
-                let mut has_named = false;
-                let mut ok = true;
-                for m in members { match m { Type::Null => {} Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; } _ => { ok = false; break; } } }
-                has_named && ok
-            } => Some(Self::NKIND_SEALED),
-            _ if ty.is_sealed_tagged_field() => Some(Self::NKIND_TAGGED),
             _ => None,
         }
     }
@@ -697,15 +681,15 @@ impl<'ctx> Codegen<'ctx> {
     /// Byte width of a field SLOT in a sealed record. A scalar occupies its natural width (1/2/4/8);
     /// a HEAP field occupies an 8-byte pointer slot. Used by both layout and size.
     fn sealed_slot_size(fty: &Type) -> u64 {
-        // Pure IntLit-union: stored as i32 (4 bytes). bit_width() returns None for Union, so
-        // we must special-case it before the fallback to avoid a wrong 1-byte slot.
-        if fty.is_pure_int_lit_union() { return 4; }
-        // A tagged field is a 16-byte inline `TaggedVal` slot (8-aligned: see `sealed_slot_align`).
-        if Self::is_tagged_field(fty) { return 16; }
-        if Self::sealed_field_kind(fty).is_some() {
-            8 // heap field: pointer slot
-        } else {
-            fty.bit_width().map(|b| (b as u64) / 8).unwrap_or(1).max(1)
+        match Self::field_slot(fty) {
+            // A tagged field is a 16-byte inline `TaggedVal` slot (8-aligned: see `sealed_slot_align`).
+            FieldSlot::Tagged => 16,
+            // A heap field: an owned pointer slot.
+            FieldSlot::Ptr(_) => 8,
+            // Pure IntLit-union: stored as i32 (4 bytes). bit_width() returns None for Union, so
+            // it must be special-cased before the fallback to avoid a wrong 1-byte slot.
+            FieldSlot::Scalar if fty.is_pure_int_lit_union() => 4,
+            FieldSlot::Scalar => fty.bit_width().map(|b| (b as u64) / 8).unwrap_or(1).max(1),
         }
     }
 
@@ -904,7 +888,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// `Union([Named(n), Null])` where `n` names a registered sum/union alias: an 8-byte nullable
     /// pointer slot inside a sum node (ADR-100 nullable child). Outside a sum node such a slot is NOT a
-    /// sealed-record pointer (#224), which is why `sealed_field_kind` no longer claims it.
+    /// sealed-record pointer (#224), which is why `field_slot` no longer claims it.
     fn is_nullable_sum_alias_ref(fty: &Type) -> bool {
         let Type::Union(ms) = fty else { return false };
         let mut named = false;
@@ -928,7 +912,7 @@ impl<'ctx> Codegen<'ctx> {
             // slot — `Named(self) | Null` (KIND_SEALED below would agree) or, in a narrowed
             // variant whose child the checker unrolled, the `S | Null` union itself.
             8
-        } else if Self::sealed_field_kind(fty).is_some() && !Self::is_sum_scalar_field(fty) {
+        } else if Self::field_slot(fty).is_heap() && !Self::is_sum_scalar_field(fty) {
             8 // heap field (String/Array/nested-sealed): owned heap pointer slot (Stage 3)
         } else {
             fty.bit_width().map(|b| (b as u64) / 8).unwrap_or(1).max(1)
@@ -1101,4 +1085,112 @@ impl<'ctx> Codegen<'ctx> {
     }
 
 
+}
+/// Which owned-pointer kind an 8-byte record slot holds (see [`FieldSlot`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PtrSlot {
+    /// `*LinString`
+    Str,
+    /// `*LinArray` (flat, boxed or packed-record array)
+    Array,
+    /// `*LinMap` (`{ String: T }`)
+    Map,
+    /// a nested packed record, or a nullable one (`T | Null`: the same pointer, possibly null)
+    Sealed,
+    /// a `*SumNode` (also a nullable one)
+    SumNode,
+}
+
+impl PtrSlot {
+    /// The heap-descriptor kind code (`lin_runtime::sealed::KIND_*`).
+    pub(crate) fn heap_kind(self) -> u32 {
+        match self {
+            PtrSlot::Str => Codegen::KIND_STRING,
+            PtrSlot::Array => Codegen::KIND_ARRAY,
+            PtrSlot::Map => Codegen::KIND_MAP,
+            PtrSlot::Sealed => Codegen::KIND_SEALED,
+            PtrSlot::SumNode => Codegen::KIND_SUMNODE_FIELD,
+        }
+    }
+
+    /// The named-descriptor kind code (`lin_common::tags::NKIND_*`).
+    pub(crate) fn named_kind(self) -> u32 {
+        match self {
+            PtrSlot::Str => Codegen::NKIND_STRING,
+            PtrSlot::Array => Codegen::NKIND_ARRAY,
+            PtrSlot::Map => Codegen::NKIND_MAP,
+            PtrSlot::Sealed => Codegen::NKIND_SEALED,
+            PtrSlot::SumNode => Codegen::NKIND_SUMNODE,
+        }
+    }
+}
+
+/// The physical slot a record field occupies (`Codegen::field_slot`). The ONE classification every
+/// per-field decision derives from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldSlot {
+    /// An unboxed scalar of its natural width (no reference counting).
+    Scalar,
+    /// An 8-byte owned pointer (retain on store, release on drop; null-safe).
+    Ptr(PtrSlot),
+    /// A 16-byte inline `TaggedVal` (copied/retained/released by tag; its address is a borrowed box).
+    Tagged,
+}
+
+impl FieldSlot {
+    /// The heap-descriptor kind, `None` for a scalar slot.
+    pub(crate) fn heap_kind(self) -> Option<u32> {
+        match self {
+            FieldSlot::Scalar => None,
+            FieldSlot::Ptr(k) => Some(k.heap_kind()),
+            FieldSlot::Tagged => Some(Codegen::KIND_TAGGED),
+        }
+    }
+
+    /// True for any slot that owns heap data (a pointer or a tagged slot).
+    pub(crate) fn is_heap(self) -> bool {
+        !matches!(self, FieldSlot::Scalar)
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    use indexmap::IndexMap;
+
+    fn rec(fields: &[(&str, Type)]) -> Type {
+        let mut m = IndexMap::new();
+        for (k, t) in fields {
+            m.insert(k.to_string(), t.clone());
+        }
+        Type::sealed_object(m)
+    }
+
+    #[test]
+    fn classification_is_total_and_consistent() {
+        let nested = rec(&[("x", Type::Int32)]);
+        let cases: Vec<(Type, FieldSlot, u64)> = vec![
+            (Type::Int32, FieldSlot::Scalar, 4),
+            (Type::Int64, FieldSlot::Scalar, 8),
+            (Type::Bool, FieldSlot::Scalar, 1),
+            (Type::Str, FieldSlot::Ptr(PtrSlot::Str), 8),
+            (Type::Array(Box::new(Type::Int32)), FieldSlot::Ptr(PtrSlot::Array), 8),
+            (nested.clone(), FieldSlot::Ptr(PtrSlot::Sealed), 8),
+            (Type::Union(vec![nested, Type::Null]), FieldSlot::Ptr(PtrSlot::Sealed), 8),
+            (Type::Union(vec![Type::Str, Type::Null]), FieldSlot::Tagged, 16),
+            (Type::Union(vec![Type::Int32, Type::Null]), FieldSlot::Tagged, 16),
+            (Type::TypeVar(u32::MAX), FieldSlot::Tagged, 16),
+        ];
+        for (ty, want, size) in cases {
+            let got = Codegen::field_slot(&ty);
+            assert_eq!(got, want, "{ty:?}");
+            assert_eq!(Codegen::sealed_slot_size(&ty), size, "{ty:?}");
+            assert!(Codegen::sealed_named_field_kind(&ty).is_some(), "{ty:?}");
+            assert_eq!(got.heap_kind().is_some(), got.is_heap(), "{ty:?}");
+        }
+        for k in [PtrSlot::Str, PtrSlot::Array, PtrSlot::Map, PtrSlot::Sealed, PtrSlot::SumNode] {
+            assert_ne!(k.heap_kind(), Codegen::KIND_TAGGED);
+            assert_ne!(k.named_kind(), Codegen::NKIND_TAGGED);
+        }
+    }
 }

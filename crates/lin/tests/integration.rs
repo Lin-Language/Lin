@@ -41517,3 +41517,115 @@ print(toString(h["q"]))
 "#);
     assert_eq!(output, vec!["null", r#"{"x": 6}"#]);
 }
+
+#[test]
+fn test_slot_kinds_every_field_class_round_trips_stage8() {
+    // Stage 8: one slot classifier (`Codegen::field_slot`) drives every per-field decision. One record
+    // with a field of every slot class (scalar widths, string, nullable string/int/bool/array, map,
+    // nested and nullable-nested record, closure, AnyVal), written, read, aliased, boxed through
+    // AnyVal and back, stored in an array and reordered.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for } from "std/iter"
+
+type Z = { "z": Int32 }
+type ZR = { "b": Int32, "a": Int32 }
+type Mix = {
+  "s": String,
+  "ns": String | Null,
+  "i": Int8,
+  "ni": Int32 | Null,
+  "arr": Int64[],
+  "narr": String[] | Null,
+  "m": { String: Int32 },
+  "inner": Z,
+  "ninner": Z | Null,
+  "f": (Int32) => Int32,
+  "any": AnyVal,
+  "u": UInt16,
+  "fl": Float32,
+  "ok": Boolean | Null
+}
+
+val mk = (n: Int32, withNulls: Boolean): Mix =>
+  {
+    "s": "s${n}",
+    "ns": if withNulls then null else "ns${n}",
+    "i": 3i8,
+    "ni": if withNulls then null else n,
+    "arr": [1i64, 2i64, 7i64],
+    "narr": if withNulls then null else ["x", "y"],
+    "m": { "k": n },
+    "inner": { "z": n },
+    "ninner": if withNulls then null else { "z": n + 1 },
+    "f": (x: Int32) => x + n,
+    "any": if withNulls then "str" else n,
+    "u": 7u16,
+    "fl": 1.5f32,
+    "ok": if withNulls then null else true
+  }
+
+val show = (r: Mix): String =>
+  "${r["s"]} ${r["ns"] ?? "-"} ${r["i"]} ${r["ni"] ?? -1} ${length(r["arr"])} ${length(r["narr"] ?? [])} ${r["m"]["k"]} ${r["inner"]["z"]} ${(r["ninner"] ?? { "z": -1 })["z"]} ${r["f"](10)} ${r["any"]} ${r["u"]} ${r["fl"]} ${r["ok"]}"
+
+val a = mk(1, false)
+val b = mk(2, true)
+print(show(a))
+print(show(b))
+
+// array of such records, read back by index, pushed copies share the record
+var rows: Mix[] = []
+push(rows, a)
+push(rows, b)
+push(rows, mk(3, false))
+rows[1]["s"] = "changed"
+rows[0]["ns"] = null
+rows[1]["ns"] = "now"
+rows[2]["any"] = [1, 2, 3]
+print(show(rows[0]))
+print(show(rows[1]))
+print(toString(rows[2]["any"]))
+
+// by-name round trip through AnyVal
+val dyn: AnyVal = a
+print(toString(dyn))
+val back: Mix = if dyn is Mix then dyn else mk(0, true)
+print(show(back))
+
+// field-order permutations of a nested record
+val zr: ZR = { "a": 1, "b": 2 }
+val zr2: ZR = { "b": 2, "a": 1 }
+print(toString(zr == zr2))
+var cnt: Int32 = 0
+val items: ZR[] = [zr, zr2, { "b": 5, "a": 6 }]
+items.for(it => cnt = cnt + it["a"] * 10 + it["b"])
+print(toString(cnt))
+
+// reassigning a union-typed (tagged) slot repeatedly, through an alias
+val alias = a
+alias["any"] = "alias"
+print(toString(a["any"]))
+alias["ni"] = null
+print(toString(a["ni"]))
+alias["ni"] = 9
+print(toString(a["ni"] ?? 0))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"s1 ns1 3 1 3 2 1 1 2 11 1 7 1.5 true"#,
+            r#"s2 - 3 -1 3 0 2 2 -1 12 str 7 1.5 null"#,
+            r#"s1 - 3 1 3 2 1 1 2 11 1 7 1.5 true"#,
+            r#"changed now 3 -1 3 0 2 2 -1 12 str 7 1.5 null"#,
+            r#"[1, 2, 3]"#,
+            r#"{"s": "s1", "ns": null, "i": 3, "ni": 1, "arr": [1, 2, 7], "narr": ["x", "y"], "m": {"k": 1}, "inner": {"z": 1}, "ninner": {"z": 2}, "f": [object], "any": 1, "u": 7, "fl": 1.5, "ok": true}"#,
+            r#"s1 - 3 1 3 2 1 1 2 11 1 7 1.5 true"#,
+            r#"true"#,
+            r#"89"#,
+            r#"alias"#,
+            r#"null"#,
+            r#"9"#,
+        ]
+    );
+}
