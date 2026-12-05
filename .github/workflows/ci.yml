@@ -18,10 +18,11 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # A healthy run takes ~15 min (macOS: ~16, `Test` step ~11); cap hangs (issue #68: one macOS run
-    # sat for 54 min) so they fail fast. Slow steps carry their own tighter cap below, so a hang is
-    # attributed to the step that hung (and its log is kept) instead of the whole job timing out.
-    timeout-minutes: 30
+    # macOS takes ~16 min (`Test` ~11), but the Linux `Test` step alone takes 25+ min, so the caps
+    # are sized for Linux. They still stop a hang (issue #68: one macOS run sat for 54 min) well
+    # before GitHub's 6h default. Slow steps carry their own cap below, so a hang is attributed to
+    # the step that hung (and its log is kept) instead of the whole job timing out.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -84,7 +85,7 @@ jobs:
           }
 
       - name: Test
-        timeout-minutes: 25
+        timeout-minutes: 50
         run: cargo test --workspace
 
       - name: Benchmark IR snapshot gate
