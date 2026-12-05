@@ -1815,7 +1815,7 @@ impl<'ctx> Codegen<'ctx> {
         // `TaggedVal*` — exactly what a `lin_map_get` of the same field used to return. A boxed
         // (union) result is that pointer; any other result is read out of it the way the map path did
         // (`map_slot_to_result`: unbox, or project into the packed form the type implies).
-        if (Self::field_slot(&fld_ty) == FieldSlot::Tagged) {
+        if Self::field_slot(&fld_ty).is_tagged() {
             let p = unsafe {
                 self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_tag_slot")
             };
@@ -1885,7 +1885,7 @@ impl<'ctx> Codegen<'ctx> {
         };
         // Stage 7 / D2: a tagged slot is rewritten in place (`lin_tagged_slot_set` retains the new
         // payload, then releases the old one); the value stays borrowed.
-        if (Self::field_slot(&fld_ty) == FieldSlot::Tagged) {
+        if Self::field_slot(&fld_ty).is_tagged() {
             let raw_nr = val_repr.nullable_record_fields().is_some();
             self.emit_tagged_slot_store(p, value, val_ty, raw_nr);
             return;

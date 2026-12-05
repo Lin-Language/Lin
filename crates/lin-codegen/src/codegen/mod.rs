@@ -2575,7 +2575,7 @@ impl<'ctx> Codegen<'ctx> {
                                             // Stage 7 / D2: a RAW nullable sealed record bound for a tagged slot
                                             // is boxed fresh here (its repr is only known at this site); the
                                             // owned box is then released after the slot copied it.
-                                            let tagged_slot = sf.get(k).is_some_and(|t| Self::field_slot(t) == FieldSlot::Tagged);
+                                            let tagged_slot = sf.get(k).is_some_and(|t| Self::field_slot(t).is_tagged());
                                             if tagged_slot
                                                 && v.is_pointer_value()
                                                 && Self::nullable_sealed_record_type(&vty).is_some()

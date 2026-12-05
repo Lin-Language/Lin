@@ -1147,6 +1147,11 @@ impl FieldSlot {
         }
     }
 
+    /// True for a 16-byte inline `TaggedVal` slot.
+    pub(crate) fn is_tagged(self) -> bool {
+        self == FieldSlot::Tagged
+    }
+
     /// True for any slot that owns heap data (a pointer or a tagged slot).
     pub(crate) fn is_heap(self) -> bool {
         !matches!(self, FieldSlot::Scalar)

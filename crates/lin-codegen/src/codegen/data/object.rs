@@ -94,7 +94,7 @@ impl<'ctx> Codegen<'ctx> {
                 // nested layout (field ORDER included) is part of the key too: `{ "in": { "y", "x" } }`
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
                 // silently inherit the first's nested layout).
-                let ty_key = if (Self::field_slot(fty) == FieldSlot::Tagged) {
+                let ty_key = if Self::field_slot(fty).is_tagged() {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     format!("{}", fty).hash(&mut h);
@@ -447,7 +447,7 @@ impl<'ctx> Codegen<'ctx> {
             // Stage 7 / D2: a TAGGED field is a 16-byte inline `TaggedVal` slot. The slot takes its own
             // reference (`lin_tagged_slot_set` copies + retains), so an OWNED incoming value is then
             // released in full.
-            if (Self::field_slot(&fld_ty) == FieldSlot::Tagged) {
+            if Self::field_slot(&fld_ty).is_tagged() {
                 let slot = unsafe {
                     self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "sealed_tag_slot")
                 };
@@ -531,7 +531,7 @@ impl<'ctx> Codegen<'ctx> {
         shells: &mut Vec<(BasicValueEnum<'ctx>, u8, Type)>,
     ) {
         let Some(sfty) = src_fields.get(k) else { return };
-        if (Self::field_slot(fty) == FieldSlot::Tagged) && !(Self::field_slot(sfty) == FieldSlot::Tagged) && v.is_pointer_value() {
+        if Self::field_slot(fty).is_tagged() && !Self::field_slot(sfty).is_tagged() && v.is_pointer_value() {
             if Self::is_union_type(fty) {
                 shells.push((v, Self::box_value_yields_fresh_owned(sfty) as u8, fty.clone()));
             } else if Self::box_value_yields_fresh_owned(sfty) {
@@ -772,7 +772,7 @@ impl<'ctx> Codegen<'ctx> {
             let fld_ty = fields.get(k).cloned().unwrap_or(Type::Null);
             // Stage 7 / D2: a tagged slot IS a `TaggedVal` — `lin_map_set` copies it and retains the
             // payload, exactly what a materialized map slot needs. Nothing to box or free.
-            if (Self::field_slot(&fld_ty) == FieldSlot::Tagged) {
+            if Self::field_slot(&fld_ty).is_tagged() {
                 let (off, _) = Self::sealed_field_layout(fields, k);
                 let slot = unsafe {
                     self.builder.gep(self.context.i8_type(), obj.into_pointer_value(), &[self.context.i64_type().const_int(off, false)], "mat_tag_slot")
@@ -1219,7 +1219,7 @@ impl<'ctx> Codegen<'ctx> {
                         ).try_as_basic_value().unwrap_basic().into_int_value();
                         let i32_val = self.builder.int_truncate_or_bit_cast(raw_i64, self.context.i32_type(), "sproj_ilu_i32").into();
                         rec_vals.push((k.clone(), i32_val, fty, false));
-                    } else if (Self::field_slot(&fty) == FieldSlot::Tagged) {
+                    } else if Self::field_slot(&fty).is_tagged() {
                         // Tagged field: `lin_record_get_field` boxes it as an OWNED +1 `TaggedVal*`; the
                         // new struct's slot takes its own reference, then the box is released in full.
                         let rec_box = self.builder.call(
