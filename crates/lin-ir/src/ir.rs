@@ -752,6 +752,10 @@ pub struct LinFunction {
     /// single `lin_map_upsert_slot_bytes` probe).  Codegen uses this to emit ONE probe instead of
     /// a separate `get_bytes` + `set_bytes`.
     pub getset_fuse: std::collections::HashSet<Temp>,
+    /// Set by `rc_insert` when it took at least one class of this function: its retains and releases
+    /// are then placed by liveness (a parent can be released at its last use), and `rc_elide` must not
+    /// pair a retain with a release across a release of another value.
+    pub rc_inserted: bool,
 }
 
 impl LinFunction {

@@ -81,6 +81,15 @@ pub fn extract_named_conventions(module: &LinModule) -> HashMap<String, Vec<Conv
 /// inferred param-convention vectors. Built by the caller from previously-compiled import
 /// modules via [`extract_named_conventions`]. Pass an empty map when no cross-module
 /// convention information is available (e.g. for standalone import compilation).
+thread_local! {
+    /// Set while eliding a function whose RC the insertion pass placed (`LinFunction::rc_inserted`).
+    static STRICT_VIEWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn strict_views() -> bool {
+    STRICT_VIEWS.with(|c| c.get())
+}
+
 pub fn elide_rc(module: &mut LinModule, named_conv_map: &HashMap<String, Vec<Convention>>) {
     // Build a stable function-id → convention table before mutating.
     // We only need the param_conventions (populated by infer_conventions which runs first).
@@ -91,10 +100,12 @@ pub fn elide_rc(module: &mut LinModule, named_conv_map: &HashMap<String, Vec<Con
         .collect();
 
     for func in &mut module.functions {
+        STRICT_VIEWS.with(|c| c.set(func.rc_inserted));
         elide_rc_fn(func, &conv_map, named_conv_map);
         elide_clonebox_reads_fn(func, &conv_map, named_conv_map);
         elide_fieldget_retain_fn(func, &conv_map, named_conv_map);
     }
+    STRICT_VIEWS.with(|c| c.set(false));
 }
 
 fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
@@ -509,7 +520,7 @@ fn instr_is_interference(
         // A field write drops the slot's previous value: a retained borrowed read of that slot is the
         // only thing keeping the old value alive across the write (see the arm below, `rc_insert` only).
         | Instruction::GlobalValSet { .. } => true,
-        Instruction::FieldSet { .. } if crate::rc_insert::enabled() => true,
+        Instruction::FieldSet { .. } if strict_views() => true,
         Instruction::Release { val, .. } if *val == temp => true,
         // A release of ANOTHER value can free the container `temp` was read out of (a borrowed field /
         // element view), leaving the retain as the only thing keeping `temp` alive. Hand placement
@@ -522,7 +533,7 @@ fn instr_is_interference(
         | Instruction::FreeBoxShell { .. }
         | Instruction::FreeBoxShellIfDistinct { .. }
         | Instruction::FreeCell { .. }
-            if crate::rc_insert::enabled() =>
+            if strict_views() =>
         {
             true
         }
@@ -1256,7 +1267,7 @@ fn src_instr_invalidates(src: Temp, instr: &Instruction) -> bool {
 /// a parent as soon as its last use is over). Neither mentions the read's result, so the use-based
 /// interference check cannot see them.
 fn fieldget_src_invalidates(src: Temp, instr: &Instruction) -> bool {
-    (crate::rc_insert::enabled() && matches!(
+    (strict_views() && matches!(
         instr,
         Instruction::Release { .. }
             | Instruction::ReleaseIfDistinct { .. }
@@ -1443,6 +1454,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         }
     }
 
@@ -1490,6 +1502,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         }
     }
 
@@ -1547,6 +1560,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         }
     }
 
@@ -1904,6 +1918,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -1978,6 +1993,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         }
     }
 
@@ -2051,6 +2067,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -2120,6 +2137,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         }
     }
 
@@ -2165,6 +2183,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         }
     }
 
@@ -2412,6 +2431,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         };
 
         // Verify that t0 IS live_out of block 1 (the liveness gate would block without
@@ -2489,6 +2509,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &named_conv_map);

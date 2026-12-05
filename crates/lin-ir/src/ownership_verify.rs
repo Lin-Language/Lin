@@ -1279,6 +1279,7 @@ mod tests {
             coverage_origin: None,
             substr_fuse: HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
         }
     }
 
