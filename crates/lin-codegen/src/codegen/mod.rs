@@ -3749,6 +3749,15 @@ impl<'ctx> Codegen<'ctx> {
                         // unconditionally (a `fresh` argument carries its own +1, so aliasing is not a reason to skip).
                         let exact = |i: usize| func.tco_exact_slots.contains(&i);
                         let pass_through = |i: usize| exact(i) && args[i] == func.params[i + env_offset].0;
+                        // #337: a heuristic (non-exact) slot flags itself loop-owned after ANY back-edge store, including
+                        // one that merely moved a BORROWED entry value into it (a swap/rotation, or a pass-through next
+                        // to a replaced slot). Releasing that value on a later back-edge frees the caller's array. So the
+                        // heuristic guard also skips every entry pointer (as the loop-exit release does).
+                        let heuristic_guard: Vec<inkwell::values::PointerValue<'ctx>> = new_ptrs
+                            .iter()
+                            .copied()
+                            .chain((0..func.params.len()).filter_map(|i| llvm_fn.get_nth_param(i as u32)).filter(|p| p.is_pointer_value()).map(|p| p.into_pointer_value()))
+                            .collect();
                         for i in 0..new_vals.len() {
                             let pi = i + env_offset;
                             if pass_through(i) {
@@ -3758,7 +3767,7 @@ impl<'ctx> Codegen<'ctx> {
                                 if old.is_pointer_value() {
                                     let (t, ty) = &func.params[pi];
                                     let repr = func.repr_of(*t).clone();
-                                    let guard: &[inkwell::values::PointerValue<'ctx>] = if exact(i) { &[] } else { &new_ptrs };
+                                    let guard: &[inkwell::values::PointerValue<'ctx>] = if exact(i) { &[] } else { &heuristic_guard };
                                     self.emit_tco_release_old(llvm_fn, *owns, old.into_pointer_value(), guard, ty, &repr);
                                 }
                             }

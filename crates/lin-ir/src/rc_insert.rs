@@ -637,11 +637,12 @@ fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)>
             v.push((*object, Use::Borrow));
             v.push((*key, Use::Borrow));
         }
-        IndexSet { object, key, value, obj_ty, .. } => {
+        IndexSet { object, key, value, obj_ty, val_ty, .. } => {
             v.push((*object, Use::Borrow));
             v.push((*key, Use::Borrow));
             let copies = crate::lower::is_sealed_scalar_repr(obj_ty)
-                || (matches!(obj_ty, Type::Array(_)) && crate::lower::is_sealed_scalar_array(obj_ty));
+                || (matches!(obj_ty, Type::Array(_)) && crate::lower::is_sealed_scalar_array(obj_ty))
+                || crate::rc_exact::index_set_copies_sealed_value(obj_ty, val_ty);
             v.push((*value, if copies { Use::Borrow } else { Use::Consume }));
         }
         FieldGet { object, .. } => v.push((*object, Use::Borrow)),

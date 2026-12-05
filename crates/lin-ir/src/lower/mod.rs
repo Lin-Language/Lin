@@ -1924,7 +1924,11 @@ impl FuncBuilder {
                 || is_nullable_sealed_record(&ty)
                 || is_nullable_sum(&ty)
                 || matches!(ty, Type::Str | Type::StrLit(_))
-                || matches!(ty, Type::Array(_) | Type::FixedArray(_));
+                || matches!(ty, Type::Array(_) | Type::FixedArray(_))
+                // 4. CONCRETE-RC MAP (#338): `origins = f(kc, ba)` over a captured `var` registers the call result
+                //    (+1) and the assignment-expression read (+1, `own_for_read`): the dedup released one and the
+                //    exact verifier saw the other leak once per iteration (RAPTOR's group-station `searchDay`).
+                || matches!(ty, Type::Map { .. });
             if !args.contains(&t) && !per_registration {
                 if non_arg_seen.contains(&t) {
                     continue;

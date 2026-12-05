@@ -2369,6 +2369,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let obj_ty_is_sealed = is_sealed_scalar_repr(&obj_ty);
             let recv_is_map = index_receiver_is_map(&obj_ty);
             let obj_ty_for_nr = obj_ty.clone();
+            let key_ty_for_fresh = key_ty.clone();
             // Whether codegen's array path (`lin_array_get_tagged`) produces a FRESH +1 box for
             // this index — if so, the union relocation below must NOT clone it again (that leaks
             // the original box, once per evaluation). Read the ownership fact from the ownership
@@ -2511,6 +2512,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array))
                 || (recv_is_array && crate::repr::is_named_nullable_union(result_type))
             {
+                builder.register_owned(dst, result_type.clone());
+                return dst;
+            }
+            // #338: an inner PACKED sealed-record array read out of a Map / object / union receiver (`m[k]` over
+            // `{ K: Rec[] }`) is a FRESH +1 from codegen (`compile_ir_unbox_keep_packed` retains the slot's buffer;
+            // `read_sealed_array_slot_owned` retains or rebuilds): the generic retain below was a second reference
+            // that nothing released, leaking the array once per read (`m[k].push(x)` in RAPTOR's gtfs loader).
+            if is_sealed_scalar_array(result_type) && !recv_is_array && crate::rc_exact::index_result_fresh(&obj_ty_for_nr, &key_ty_for_fresh, result_type) {
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }
