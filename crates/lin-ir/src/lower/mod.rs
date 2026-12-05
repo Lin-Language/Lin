@@ -23,7 +23,7 @@ mod expr;
 mod call;
 mod combinator;
 mod conv;
-pub use conv::{coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
+pub use conv::{map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
 mod func;
 
@@ -1407,6 +1407,7 @@ impl FuncBuilder {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         }
     }
 

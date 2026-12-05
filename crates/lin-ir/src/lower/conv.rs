@@ -340,6 +340,20 @@ pub(crate) fn anon_object(from: &Type, to: &Type) -> Option<ConvKind> {
     }
 }
 
+/// `M | Null` -> `M` (a null-narrowing of a map the type already says is a map): codegen does a bare
+/// payload `unbox_ptr` (a borrow of the box's map) for a `TAG_MAP` box. Any other source reaches a typed
+/// map through `lin_to_map`, which hands back a +1 map. This is the single predicate codegen and the
+/// insertion pass share (it compares the member types structurally, so a map `name` is part of the test
+/// exactly as it is for codegen).
+pub fn map_narrowing_is_bare_unbox(from: &Type, to: &Type) -> bool {
+    match (to, from) {
+        (Type::Map { .. }, Type::Union(members)) => {
+            members.iter().all(|m| matches!(m, Type::Null) || m == to) && members.iter().any(|m| m == to)
+        }
+        _ => false,
+    }
+}
+
 /// The whole matrix: the first family that says the crossing changes representation. The families
 /// are mutually exclusive in practice (numeric vs pointer-ish), the order only matters for naming.
 pub fn plan(from: &Type, to: &Type) -> Option<ConvKind> {

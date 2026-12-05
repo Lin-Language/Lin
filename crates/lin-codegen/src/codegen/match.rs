@@ -908,11 +908,8 @@ impl<'ctx> Codegen<'ctx> {
         // `Borrowed`), and the lowerer's narrowed read retains it itself. `lin_to_map` retains too,
         // so going through it took a second reference nothing released (#290: `m[k] ?? v` over a
         // map of maps leaked both maps per evaluation).
-        if let (Type::Map { .. }, Type::Union(members)) = (to_ty, from_ty) {
-            if val.is_pointer_value()
-                && members.iter().all(|m| matches!(m, Type::Null) || m == to_ty)
-                && members.iter().any(|m| m == to_ty)
-            {
+        {
+            if val.is_pointer_value() && lin_ir::conv_map_narrowing_is_bare_unbox(from_ty, to_ty) {
                 // The box may hold a SEALED RECORD (`TAG_RECORD`: an `AnyVal` that was a packed
                 // struct reaching a `{ K: V } | Null` slot), which is not a `LinMap`: only a
                 // `TAG_MAP` box is a bare unbox; anything else is materialised by `lin_to_map` (a

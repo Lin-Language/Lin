@@ -99,10 +99,11 @@ pub fn elide_rc(module: &mut LinModule, named_conv_map: &HashMap<String, Vec<Con
         .map(|f| (f.id, f.param_conventions.clone()))
         .collect();
 
+    let writes = Writes::build(module);
     for func in &mut module.functions {
         STRICT_VIEWS.with(|c| c.set(func.rc_inserted));
         elide_rc_fn(func, &conv_map, named_conv_map);
-        elide_clonebox_reads_fn(func, &conv_map, named_conv_map);
+        elide_clonebox_reads_fn(func, &writes, &conv_map, named_conv_map);
         elide_fieldget_retain_fn(func, &conv_map, named_conv_map);
     }
     STRICT_VIEWS.with(|c| c.set(false));
@@ -822,7 +823,157 @@ struct CloneBoxElision {
     substitutions: Vec<(usize, usize)>,
 }
 
-fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
+/// Which functions of a module may assign a mutable module slot (`GlobalValSet`) or a captured `var` cell
+/// (`CellSet`), directly or by calling something that does. It decides whether an elided `CloneBox` of a
+/// borrowed read of such a variable can still be read after a call. A callee that cannot reach a writer
+/// (no direct or transitive call to a function that assigns the variable, and no closure that assigns it
+/// can be run) leaves the read valid; any other callee may free the old value.
+///
+/// Reachability follows direct calls (a `Named` call resolved to a function of this module too). A closure
+/// that assigns the variable can only be run through an indirect call, or by a callee that was handed it as
+/// an argument (a type that `can_hold_code`), and only exists when some `MakeClosure` / `MakeNamedClosure`
+/// targets a function that may write it. A slot this module never assigns may be an import's `export var`,
+/// which any imported function can assign: every call is a write for it.
+#[derive(Default)]
+pub(crate) struct Writes {
+    by_name: HashMap<String, FuncId>,
+    /// per variable (slot, or [`Writes::CELL`]): the functions that may assign it, closed over callers
+    may_write: HashMap<usize, HashSet<FuncId>>,
+    /// per variable: a closure that assigns it may be created, so an opaque call may run it
+    closure_writer: HashMap<usize, bool>,
+}
+
+impl Writes {
+    pub(crate) const CELL: usize = usize::MAX;
+
+    pub(crate) fn build(module: &LinModule) -> Writes {
+        let by_name: HashMap<String, FuncId> = module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.id))).collect();
+        let resolve = |c: &CallTarget| match c {
+            CallTarget::Direct(id) => Some(*id),
+            CallTarget::Named(n) => by_name.get(n).copied(),
+            CallTarget::Indirect(_) => None,
+        };
+        let mut direct: HashMap<usize, HashSet<FuncId>> = HashMap::new();
+        let mut callers: HashMap<FuncId, Vec<FuncId>> = HashMap::new();
+        let mut opaque: HashSet<FuncId> = HashSet::new();
+        let mut closure_targets: HashSet<FuncId> = HashSet::new();
+        for f in &module.functions {
+            for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                match i {
+                    Instruction::GlobalValSet { slot, .. } => {
+                        direct.entry(*slot).or_default().insert(f.id);
+                    }
+                    Instruction::CellSet { .. } => {
+                        direct.entry(Self::CELL).or_default().insert(f.id);
+                    }
+                    Instruction::Call { callee, args, .. } => {
+                        let code_arg = args.iter().any(|a| f.temp_types.get(a).is_some_and(crate::rc_insert::can_hold_code));
+                        match resolve(callee) {
+                            Some(g) => callers.entry(g).or_default().push(f.id),
+                            None if matches!(callee, CallTarget::Indirect(_)) || code_arg => {
+                                opaque.insert(f.id);
+                            }
+                            None => {}
+                        }
+                    }
+                    Instruction::CallIntrinsic { args, .. } if args.iter().any(|a| f.temp_types.get(a).is_some_and(crate::rc_insert::can_hold_code)) => {
+                        opaque.insert(f.id);
+                    }
+                    Instruction::MakeClosure { func, .. } => {
+                        closure_targets.insert(*func);
+                    }
+                    Instruction::MakeNamedClosure { sym, .. } => {
+                        if let Some(g) = by_name.get(sym) {
+                            closure_targets.insert(*g);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let close = |seed: HashSet<FuncId>| {
+            let mut set = seed;
+            let mut work: Vec<FuncId> = set.iter().copied().collect();
+            while let Some(g) = work.pop() {
+                for c in callers.get(&g).into_iter().flatten() {
+                    if set.insert(*c) {
+                        work.push(*c);
+                    }
+                }
+            }
+            set
+        };
+        let mut may_write = HashMap::new();
+        let mut closure_writer = HashMap::new();
+        for (key, seed) in direct {
+            let set = close(seed);
+            let flag = set.iter().any(|g| closure_targets.contains(g));
+            // with a closure that assigns the variable around, any function that makes an opaque call may run it
+            let set = if flag { close(set.union(&opaque).copied().collect()) } else { set };
+            may_write.insert(key, set);
+            closure_writer.insert(key, flag);
+        }
+        Writes { by_name, may_write, closure_writer }
+    }
+
+    /// May `instr` (in `func`) assign variable `key`, or run code that does?
+    pub(crate) fn may_write(&self, func: &LinFunction, instr: &Instruction, key: usize) -> bool {
+        let local = self.may_write.contains_key(&key);
+        let flag = self.closure_writer.get(&key).copied().unwrap_or(false);
+        let code_arg = |args: &[Temp]| args.iter().any(|a| func.temp_types.get(a).is_some_and(crate::rc_insert::can_hold_code));
+        match instr {
+            Instruction::GlobalValSet { slot, .. } => *slot == key,
+            Instruction::CellSet { .. } => key == Self::CELL,
+            // a variable nothing in this module assigns may belong to an import: any call can write it
+            Instruction::Call { .. } | Instruction::CallIntrinsic { .. } if !local => true,
+            Instruction::Call { callee, args, .. } => {
+                let target = match callee {
+                    CallTarget::Direct(id) => Some(*id),
+                    CallTarget::Named(n) => self.by_name.get(n).copied(),
+                    CallTarget::Indirect(_) => return flag,
+                };
+                match target {
+                    Some(g) => self.may_write[&key].contains(&g),
+                    None => flag && code_arg(args),
+                }
+            }
+            Instruction::CallIntrinsic { args, .. } => flag && code_arg(args),
+            _ => false,
+        }
+    }
+}
+
+/// Alias root of every temp joined by a `Copy` / `Bind` / identity `Coerce` (the temps then name one
+/// object whatever their static types say).
+fn alias_roots(func: &LinFunction) -> HashMap<Temp, Temp> {
+    fn find(p: &mut HashMap<Temp, Temp>, t: Temp) -> Temp {
+        let mut r = t;
+        while let Some(&n) = p.get(&r) {
+            if n == r {
+                break;
+            }
+            r = n;
+        }
+        r
+    }
+    let mut p: HashMap<Temp, Temp> = HashMap::new();
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        let (a, b) = match i {
+            Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => (*dst, *src),
+            Instruction::Coerce { dst, src, from_ty, to_ty } if crate::lower::plan(from_ty, to_ty).is_none() => (*dst, *src),
+            _ => continue,
+        };
+        let (ra, rb) = (find(&mut p, a), find(&mut p, b));
+        if ra != rb {
+            p.insert(ra, rb);
+        }
+    }
+    let keys: Vec<Temp> = p.keys().copied().collect();
+    keys.into_iter().map(|t| (t, find(&mut p, t))).collect()
+}
+
+fn elide_clonebox_reads_fn(func: &mut LinFunction, writes: &Writes, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
+    let roots = alias_roots(func);
     // Compute liveness and post-dominators once.
     let liveness = Liveness::compute(func);
     let postdom = PostDom::compute(func);
@@ -905,7 +1056,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((clone_block_idx, i));
                     }
-                    if clonebox_src_invalidates(func, src, instr) {
+                    if clonebox_src_invalidates(func, writes, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -927,7 +1078,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((bi, i));
                     }
-                    if clonebox_src_invalidates(func, src, instr) {
+                    if clonebox_src_invalidates(func, writes, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -948,7 +1099,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((release_block_idx, i));
                     }
-                    if clonebox_src_invalidates(func, src, instr) {
+                    if clonebox_src_invalidates(func, writes, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1265,7 +1416,20 @@ fn src_instr_invalidates(src: Temp, instr: &Instruction) -> bool {
 /// the insertion pass the container is kept alive until the last use of the clone (`rc_insert` extends it
 /// through the clone), so only a WRITE into a container (which drops or moves what the read points at)
 /// invalidates; the hand-placed form needs nothing more than [`src_instr_invalidates`].
-fn clonebox_src_invalidates(func: &LinFunction, src: Temp, instr: &Instruction) -> bool {
+fn clonebox_src_invalidates(func: &LinFunction, writes: &Writes, roots: &HashMap<Temp, Temp>, src: Temp, instr: &Instruction) -> bool {
+    // The source is the borrowed value of a MUTABLE module slot or a captured `var` cell: an instruction that
+    // may assign it (directly, or by running code that does) replaces it and frees the old value the read
+    // points at, with no use of the clone or of the slot in this function to show for it.
+    let slot_key = func.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
+        Instruction::GlobalValGet { dst, slot, immutable, .. } if *dst == src && !*immutable => Some(*slot),
+        Instruction::CellGet { dst, .. } if *dst == src => Some(Writes::CELL),
+        _ => None,
+    });
+    if let Some(key) = slot_key {
+        if writes.may_write(func, instr, key) {
+            return true;
+        }
+    }
     if strict_views() {
         // a clone of a mutable module slot's value: only a store to that same slot replaces the value
         let slot = func.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
@@ -1278,13 +1442,16 @@ fn clonebox_src_invalidates(func: &LinFunction, src: Temp, instr: &Instruction) 
             }
             return src_instr_invalidates(src, instr);
         }
-        let container_ty = func.read_parent.get(&src).and_then(|c| func.temp_types.get(c));
+        let container = func.read_parent.get(&src).copied();
+        let container_ty = container.and_then(|c| func.temp_types.get(&c));
+        let root = |t: Temp| roots.get(&t).copied().unwrap_or(t);
         let hit = match instr {
-            // a write that MAY target the container the read points into: equal static types, or either
-            // side unresolved; without a recorded container, any write
-            Instruction::FieldSet { obj_ty, .. } | Instruction::IndexSet { obj_ty, .. } => match container_ty {
-                Some(cty) => obj_ty == cty || is_unresolved(obj_ty) || is_unresolved(cty),
-                None => true,
+            // a write that MAY target the container the read points into: the same alias class (an
+            // identity `Coerce` / `Bind` can change the static type), equal static types, or either side
+            // unresolved; without a recorded container, any write
+            Instruction::FieldSet { object, obj_ty, .. } | Instruction::IndexSet { object, obj_ty, .. } => match (container, container_ty) {
+                (Some(c), Some(cty)) => root(*object) == root(c) || obj_ty == cty || is_unresolved(obj_ty) || is_unresolved(cty),
+                _ => true,
             },
             Instruction::CellSet { .. } | Instruction::GlobalValSet { .. } => true,
             _ => false,
@@ -1495,6 +1662,7 @@ mod tests {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         }
     }
 
@@ -1544,6 +1712,7 @@ mod tests {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         }
     }
 
@@ -1603,6 +1772,7 @@ mod tests {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         }
     }
 
@@ -1962,6 +2132,7 @@ mod tests {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -2038,6 +2209,7 @@ mod tests {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         }
     }
 
@@ -2113,6 +2285,7 @@ mod tests {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -2184,6 +2357,7 @@ mod tests {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         }
     }
 
@@ -2231,6 +2405,7 @@ mod tests {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         }
     }
 
@@ -2480,6 +2655,7 @@ mod tests {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         };
 
         // Verify that t0 IS live_out of block 1 (the liveness gate would block without
@@ -2559,6 +2735,7 @@ mod tests {
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &named_conv_map);
@@ -2584,8 +2761,111 @@ mod tests {
         let conv_map = HashMap::new();
         let named_conv_map = HashMap::new();
         let mut func = make_clonebox_fn(FuncId(0), instrs);
-        elide_clonebox_reads_fn(&mut func, &conv_map, &named_conv_map);
+        elide_clonebox_reads_fn(&mut func, &Writes::default(), &conv_map, &named_conv_map);
         // The CloneBox (Str-typed) must survive the CloneBox-read pass.
         assert_eq!(count_clonebox(&func, Temp(1)), 1, "Non-union CloneBox must not be touched by clonebox-read pass");
+    }
+
+    /// Review of #335 (7), default path: the clone of a mutable module slot's value is not elided across a
+    /// call that may run user code (the call can assign the slot and free the value the read points at).
+    #[test]
+    fn clonebox_of_a_mutable_global_is_kept_across_a_call() {
+        let union_ty = Type::Union(vec![Type::Int32, Type::Null]);
+        for (immutable, kept) in [(false, 1), (true, 0)] {
+            let instrs = vec![
+                Instruction::GlobalValGet { dst: Temp(0), slot: 3, ty: union_ty.clone(), immutable },
+                Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: union_ty.clone() },
+                Instruction::Call { dst: Temp(2), callee: CallTarget::Direct(FuncId(9)), args: vec![], ret_ty: Type::Int32 },
+                Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::UnboxInt32, args: vec![Temp(1)], ret_ty: Type::Int32 },
+                Instruction::Release { val: Temp(1), ty: union_ty.clone() },
+            ];
+            let mut module = make_module(make_clonebox_fn(FuncId(0), instrs));
+            elide_rc(&mut module, &HashMap::new());
+            assert_eq!(count_clonebox(&module.functions[0], Temp(1)), kept, "immutable={immutable}");
+        }
+    }
+
+    /// Review of #335 (4): under the insertion pass a write through an alias of the read's container whose
+    /// static type differs (an identity `Coerce`) still invalidates the elided clone.
+    #[test]
+    fn a_write_through_a_differently_typed_alias_of_the_container_blocks_the_clone_elision() {
+        let union_ty = Type::Union(vec![Type::Int32, Type::Null]);
+        let rec = Type::object(std::iter::once(("a".to_string(), union_ty.clone())).collect());
+        let rec2 = Type::object([("a".to_string(), union_ty.clone()), ("b".to_string(), Type::Int32)].into_iter().collect());
+        let instrs = vec![
+            Instruction::FieldGet { dst: Temp(0), object: Temp(5), field: "a".into(), obj_ty: rec.clone(), result_ty: union_ty.clone() },
+            Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: union_ty.clone() },
+            Instruction::Bind { dst: Temp(6), src: Temp(5), ty: rec2.clone() },
+            Instruction::FieldSet { object: Temp(6), field: "a".into(), value: Temp(7), obj_ty: rec2.clone(), val_ty: union_ty.clone() },
+            Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::UnboxInt32, args: vec![Temp(1)], ret_ty: Type::Int32 },
+            Instruction::Release { val: Temp(1), ty: union_ty.clone() },
+        ];
+        let mut f = make_clonebox_fn(FuncId(0), instrs);
+        f.temp_types.insert(Temp(5), rec.clone());
+        f.temp_types.insert(Temp(6), rec2);
+        f.temp_types.insert(Temp(7), union_ty);
+        f.rc_inserted = true;
+        f.read_parent.insert(Temp(0), Temp(5));
+        let mut module = make_module(f);
+        elide_rc(&mut module, &HashMap::new());
+        assert_eq!(count_clonebox(&module.functions[0], Temp(1)), 1);
+    }
+
+    /// The precision of the rule above: a call that cannot reach an assignment of the slot keeps the
+    /// elision (this is what keeps `dijkstra`'s `adj[i]` reads free of a clone), one that can does not.
+    #[test]
+    fn clonebox_of_a_mutable_global_is_elided_across_calls_that_cannot_assign_it() {
+        let union_ty = Type::Union(vec![Type::Int32, Type::Null]);
+        let slot = 3usize;
+        // function 1 assigns the slot, function 2 does not; function 3 reaches function 1 through a call
+        let writer = |id: u32, callee: Option<u32>| {
+            let mut f = make_clonebox_fn(FuncId(id), vec![]);
+            f.temp_types.insert(Temp(5), union_ty.clone());
+            f.blocks[0].instructions = match callee {
+                None => vec![Instruction::GlobalValSet { slot, value: Temp(5), ty: union_ty.clone(), immutable: false }],
+                Some(c) => vec![Instruction::Call { dst: Temp(6), callee: CallTarget::Direct(FuncId(c)), args: vec![], ret_ty: Type::Null }],
+            };
+            f
+        };
+        let neutral = make_clonebox_fn(FuncId(2), vec![]);
+        let reader = |callee: CallTarget, extra: Vec<Instruction>| {
+            let mut instrs = vec![
+                Instruction::GlobalValGet { dst: Temp(0), slot, ty: union_ty.clone(), immutable: false },
+                Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: union_ty.clone() },
+                Instruction::Call { dst: Temp(3), callee, args: vec![], ret_ty: Type::Null },
+                Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::UnboxInt32, args: vec![Temp(1)], ret_ty: Type::Int32 },
+                Instruction::Release { val: Temp(1), ty: union_ty.clone() },
+            ];
+            instrs.extend(extra);
+            let mut f = make_clonebox_fn(FuncId(0), instrs);
+            f.temp_types.insert(Temp(3), Type::Null);
+            f
+        };
+        let kept = |reader: LinFunction, others: Vec<LinFunction>| {
+            let mut functions = vec![reader];
+            functions.extend(others);
+            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+            elide_rc(&mut module, &HashMap::new());
+            count_clonebox(&module.functions[0], Temp(1))
+        };
+        // a callee that never reaches an assignment: elided
+        assert_eq!(kept(reader(CallTarget::Direct(FuncId(2)), vec![]), vec![writer(1, None), neutral.clone()]), 0);
+        // a callee that assigns the slot, or reaches one that does: kept
+        assert_eq!(kept(reader(CallTarget::Direct(FuncId(1)), vec![]), vec![writer(1, None), neutral.clone()]), 1);
+        assert_eq!(kept(reader(CallTarget::Direct(FuncId(3)), vec![]), vec![writer(1, None), neutral.clone(), writer(3, Some(1))]), 1);
+        // an indirect call runs any closure, but only matters once a closure that assigns the slot exists
+        let mut maker = make_clonebox_fn(FuncId(4), vec![Instruction::MakeClosure { dst: Temp(7), func: FuncId(1), captures: vec![], capture_kinds: vec![], ret_ty: Type::Null }]);
+        maker.temp_types.insert(Temp(7), Type::Null);
+        let indirect = |cl: bool| {
+            let mut others = vec![writer(1, None), neutral.clone()];
+            if cl {
+                others.push(maker.clone());
+            }
+            let mut r = reader(CallTarget::Indirect(Temp(8)), vec![]);
+            r.temp_types.insert(Temp(8), Type::Null);
+            kept(r, others)
+        };
+        assert_eq!(indirect(false), 0);
+        assert_eq!(indirect(true), 1);
     }
 }
