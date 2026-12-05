@@ -1067,6 +1067,17 @@ pub(crate) fn try_lower_boxed_array_field(
     if is_sealed_scalar_array(&arr_ty) {
         return None;
     }
+    // #330: the fused read is a BORROWED interior read, sound only for a scalar / String / Array field.
+    // A field that is boxed (union, AnyVal) or PROJECTED into a packed form (nullable record, sum,
+    // nested record) is a fresh or box-shaped value, so those take the generic element path.
+    if !matches!(
+        lin_check::classify::classify(result_ty),
+        lin_check::classify::TypeClass::Scalar
+            | lin_check::classify::TypeClass::Heap(lin_check::classify::HeapKind::Str)
+            | lin_check::classify::TypeClass::Heap(lin_check::classify::HeapKind::Array)
+    ) {
+        return None;
+    }
     // The field must actually be a declared field of the element record (else the generic path's
     // safe-access → Null handling applies; keep that conservative behavior).
     let field_present = matches!(elem, Type::Object { fields, .. } if fields.contains_key(field));
