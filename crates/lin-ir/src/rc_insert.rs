@@ -45,8 +45,9 @@ pub fn dump_final_if_requested(module: &LinModule) {
     static W: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let Some(want) = W.get_or_init(|| std::env::var("LIN_DUMP_FINAL_IR").ok()) else { return };
     for f in &module.functions {
-        if f.name.as_deref().is_some_and(|n| n.contains(want.as_str())) {
-            eprintln!("=== FINAL fn {} ===", f.name.as_deref().unwrap_or(""));
+        let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
+        if nm.contains(want.as_str()) {
+            eprintln!("=== FINAL fn {nm} ===");
             for b in &f.blocks {
                 eprintln!("  block {}:", b.id.0);
                 for i in &b.instructions {
@@ -198,6 +199,16 @@ pub(crate) struct Cx<'a> {
     /// Boxes whose 16-byte shell is freed on its own (`FreeBoxShell*`): an unbox alias of such a box
     /// inherits the payload's reference, which the pass cannot model.
     shelled: HashSet<Temp>,
+    /// Alias roots (`Copy` / `Bind` / identity `Coerce`, unmanaged types included) of every temp.
+    alias_root: HashMap<Temp, Temp>,
+}
+
+impl Cx<'_> {
+    /// Is the shell of `t`, or of any alias of it, freed on its own?
+    fn is_shelled(&self, t: Temp) -> bool {
+        let r = self.alias_root.get(&t).copied().unwrap_or(t);
+        self.shelled.iter().any(|s| self.alias_root.get(s).copied().unwrap_or(*s) == r)
+    }
 }
 
 /// What a representation-changing `Coerce`/`Unbox` of a managed value gives, from the conversion table
@@ -215,9 +226,20 @@ fn conv_def(cx: &Cx, src: Temp, from: &Type, to: &Type) -> Option<Def> {
     if !managed_ty(to) {
         return None;
     }
-    match (p.kind, p.result) {
+    // The table says `Borrowed` for any `M | X -> M`, but codegen only does a bare `unbox_ptr` when the
+    // source is exactly `M | Null`; every other source reaches a typed map through `lin_to_map`, which
+    // hands back a +1 map. Follow codegen.
+    let result = if matches!(to, Type::Map { .. }) && p.kind == Unbox && p.result == Borrowed {
+        match from {
+            Type::Union(ms) if ms.iter().all(|m| matches!(m, Type::Null) || m == to) && ms.iter().any(|m| m == to) => Borrowed,
+            _ => Fresh,
+        }
+    } else {
+        p.result
+    };
+    match (p.kind, result) {
         (Unbox, Fresh) => Some(Def::Owned),
-        (Unbox, Borrowed) if !cx.shelled.contains(&src) => Some(Def::RetainAtDef),
+        (Unbox, Borrowed) if !cx.is_shelled(src) => Some(Def::RetainAtDef),
         (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
         _ => None,
     }
@@ -367,7 +389,33 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
             box_parent.insert(dst, container);
         }
     }
-    Cx { arity, box_parent, shelled }
+    // A clone of a modelled read is a read of the same interior once `rc_elide` elides the clone (it
+    // substitutes the read for the clone), so the clone's uses keep the container alive as well.
+    let clones: Vec<(Temp, Temp)> = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            Instruction::CloneBox { dst, src, .. } => box_parent.get(src).map(|p| (*dst, *p)),
+            _ => None,
+        })
+        .collect();
+    for (c, p) in clones {
+        box_parent.entry(c).or_insert(p);
+    }
+    let mut uf = Uf { parent: HashMap::new() };
+    for b in &func.blocks {
+        for i in &b.instructions {
+            match i {
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if conv::plan(from_ty, to_ty).is_none() => uf.union(*dst, *src),
+                _ => {}
+            }
+        }
+    }
+    let temps: Vec<Temp> = uf.parent.keys().copied().collect();
+    let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
+    Cx { arity, box_parent, shelled, alias_root }
 }
 
 fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)> {
@@ -467,10 +515,8 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
         CloneBox { dst, .. } => one(*dst, Def::Unknown("clone box")),
         IsType { .. } | SumTagEq { .. } | HasPattern { .. } | MatchesSchema { .. } => vec![],
         Box { dst, .. } => one(*dst, Def::Unknown("box")),
-        Unbox { dst, val, result_ty } => match conv_def(cx, *val, &ty_of(func, *val), result_ty) {
-            Some(d) => one(*dst, d),
-            None => one(*dst, Def::Unknown("unbox")),
-        },
+        // `Instruction::Unbox` is codegen's bare `unbox_ptr` whatever the table says for the crossing.
+        Unbox { dst, .. } => one(*dst, Def::Unknown("unbox")),
         Panic { .. } | DebugDeclare { .. } => vec![],
     }
 }
@@ -628,12 +674,7 @@ fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)>
         }
         IsType { val, .. } | SumTagEq { val, .. } | HasPattern { val, .. } | MatchesSchema { val, .. } => v.push((*val, Use::Borrow)),
         Box { val, .. } => v.push((*val, Use::Unknown("box"))),
-        Unbox { val, result_ty, .. } => {
-            // the box is not a class; a managed source of an unbox does not occur
-            if conv_def(cx, *val, &ty_of(func, *val), result_ty).is_none() {
-                v.push((*val, Use::Unknown("unbox")));
-            }
-        }
+        Unbox { val, .. } => v.push((*val, Use::Unknown("unbox"))),
         Panic { msg } => v.push((*msg, Use::Borrow)),
     }
     // every use of an alias box is also a borrow of its payload, so the payload outlives the box
@@ -1465,6 +1506,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     stats.retains += n_ret;
     stats.releases += n_rel;
     func.rc_inserted = true;
+    func.read_parent = cx.box_parent.clone();
 }
 
 /// Redirect the edge `pred -> old` to `new`, fixing the phis of `old`.

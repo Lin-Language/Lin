@@ -905,7 +905,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((clone_block_idx, i));
                     }
-                    if fieldget_src_invalidates(src, instr) {
+                    if clonebox_src_invalidates(func, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -927,7 +927,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((bi, i));
                     }
-                    if fieldget_src_invalidates(src, instr) {
+                    if clonebox_src_invalidates(func, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -948,7 +948,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((release_block_idx, i));
                     }
-                    if fieldget_src_invalidates(src, instr) {
+                    if clonebox_src_invalidates(func, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1261,6 +1261,45 @@ fn src_instr_invalidates(src: Temp, instr: &Instruction) -> bool {
     defs.contains(&src)
 }
 
+/// Eliding a `CloneBox` of a borrowed read makes the clone's uses reads of the container's interior. Under
+/// the insertion pass the container is kept alive until the last use of the clone (`rc_insert` extends it
+/// through the clone), so only a WRITE into a container (which drops or moves what the read points at)
+/// invalidates; the hand-placed form needs nothing more than [`src_instr_invalidates`].
+fn clonebox_src_invalidates(func: &LinFunction, src: Temp, instr: &Instruction) -> bool {
+    if strict_views() {
+        // a clone of a mutable module slot's value: only a store to that same slot replaces the value
+        let slot = func.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
+            Instruction::GlobalValGet { dst, slot, .. } if *dst == src => Some(*slot),
+            _ => None,
+        });
+        if let Some(slot) = slot {
+            if matches!(instr, Instruction::GlobalValSet { slot: s2, .. } if *s2 == slot) {
+                return true;
+            }
+            return src_instr_invalidates(src, instr);
+        }
+        let container_ty = func.read_parent.get(&src).and_then(|c| func.temp_types.get(c));
+        let hit = match instr {
+            // a write that MAY target the container the read points into: equal static types, or either
+            // side unresolved; without a recorded container, any write
+            Instruction::FieldSet { obj_ty, .. } | Instruction::IndexSet { obj_ty, .. } => match container_ty {
+                Some(cty) => obj_ty == cty || is_unresolved(obj_ty) || is_unresolved(cty),
+                None => true,
+            },
+            Instruction::CellSet { .. } | Instruction::GlobalValSet { .. } => true,
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    src_instr_invalidates(src, instr)
+}
+
+fn is_unresolved(t: &Type) -> bool {
+    matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_))
+}
+
 /// The stricter form used when eliding a borrowed FieldGet read's Retain/Release pair: besides what
 /// [`src_instr_invalidates`] rejects, a write into a container drops the slot's previous value, and a
 /// release of ANY other value can free the container the read points into (the insertion pass releases
@@ -1455,6 +1494,7 @@ mod tests {
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         }
     }
 
@@ -1503,6 +1543,7 @@ mod tests {
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         }
     }
 
@@ -1561,6 +1602,7 @@ mod tests {
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         }
     }
 
@@ -1919,6 +1961,7 @@ mod tests {
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -1994,6 +2037,7 @@ mod tests {
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         }
     }
 
@@ -2068,6 +2112,7 @@ mod tests {
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -2138,6 +2183,7 @@ mod tests {
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         }
     }
 
@@ -2184,6 +2230,7 @@ mod tests {
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         }
     }
 
@@ -2432,6 +2479,7 @@ mod tests {
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         };
 
         // Verify that t0 IS live_out of block 1 (the liveness gate would block without
@@ -2510,6 +2558,7 @@ mod tests {
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
             rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &named_conv_map);
