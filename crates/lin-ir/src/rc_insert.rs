@@ -74,6 +74,8 @@ pub struct Stats {
     pub releases: usize,
     pub stripped: usize,
     pub reasons: BTreeMap<String, usize>,
+    /// `LIN_BOX_AUDIT=1`: how the boxes made by `Coerce` are ended (kind | the categories of their uses).
+    pub boxes: BTreeMap<String, usize>,
 }
 
 /// Debug knobs, read once. `LIN_RC_INSERT_ONLY=<substr>` / `_SKIP=<substr>` restrict the pass to functions
@@ -122,6 +124,11 @@ pub fn run(module: &mut LinModule) -> Stats {
             }
         }
     }
+    if box_audit_on() {
+        for (k, n) in &stats.boxes {
+            eprintln!("[box-audit] {n:6} {k}");
+        }
+    }
     if k.stats {
         eprintln!(
             "[rc-insert] classes {} taken {} (inserted {} retain / {} release, stripped {}); untaken: {:?}",
@@ -129,6 +136,76 @@ pub fn run(module: &mut LinModule) -> Stats {
         );
     }
     stats
+}
+
+fn box_audit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIN_BOX_AUDIT").is_some())
+}
+
+/// The box lifecycle model of stage 9b-4: a box made by `Coerce` is an ALIAS of its payload (a string, array
+/// or map: no reference taken), an OWNER of it (a record: `lin_box_record` retains), or carries no heap
+/// payload (a scalar). This audit records, per box, its kind and what ends its life (a shell free, a full
+/// release, a call that only borrows it, a store that moves the payload, a return, ...), which is the data
+/// the lifecycle design is checked against.
+fn box_audit(func: &LinFunction, out: &mut BTreeMap<String, usize>) {
+    use std::collections::BTreeSet;
+    let mut boxes: HashMap<Temp, &'static str> = HashMap::new();
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        if let Instruction::Coerce { dst, from_ty, to_ty, .. } = i {
+            if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) {
+                let kind = if alias_boxed(from_ty) {
+                    "alias"
+                } else if managed_ty(from_ty) {
+                    "owner"
+                } else {
+                    "scalar"
+                };
+                boxes.insert(*dst, kind);
+            }
+        }
+    }
+    if boxes.is_empty() {
+        return;
+    }
+    let mut uses: HashMap<Temp, BTreeSet<&'static str>> = HashMap::new();
+    for b in &func.blocks {
+        for i in &b.instructions {
+            let (u, _) = crate::liveness::instr_use_def(i);
+            for t in u {
+                if !boxes.contains_key(&t) {
+                    continue;
+                }
+                let c = match i {
+                    Instruction::FreeBoxShell { .. } => "shell",
+                    Instruction::FreeBoxShellIfDistinct { val, .. } => if *val == t { "shell-if-distinct" } else { "other-operand-of-if-distinct" },
+                    Instruction::Release { .. } => "release",
+                    Instruction::Retain { .. } => "retain",
+                    Instruction::ReleaseIfDistinct { .. } | Instruction::ReleaseRawIfDistinct { .. } => "release-if-distinct",
+                    Instruction::Call { callee: CallTarget::Direct(_), .. } => "call-lin",
+                    Instruction::Call { callee: CallTarget::Named(n), .. } => if n.starts_with("lin_") { "call-runtime" } else { "call-lin" },
+                    Instruction::Call { callee: CallTarget::Indirect(_), .. } => "call-indirect",
+                    Instruction::CallIntrinsic { .. } => "intrinsic",
+                    Instruction::Binary { .. } | Instruction::IsType { .. } => "read",
+                    Instruction::IndexSet { .. } | Instruction::FieldSet { .. } | Instruction::MakeArray { .. } | Instruction::MakeObject { .. } | Instruction::CellSet { .. } | Instruction::GlobalValSet { .. } | Instruction::MakeClosure { .. } => "store",
+                    Instruction::Phi { .. } => "phi",
+                    Instruction::Copy { .. } | Instruction::Bind { .. } | Instruction::Coerce { .. } => "alias-or-convert",
+                    _ => "other",
+                };
+                uses.entry(t).or_default().insert(c);
+            }
+        }
+        match &b.terminator {
+            Terminator::Return(Some(t)) if boxes.contains_key(t) => {
+                uses.entry(*t).or_default().insert("return");
+            }
+            _ => {}
+        }
+    }
+    for (t, kind) in boxes {
+        let u = uses.remove(&t).map(|s| s.into_iter().collect::<Vec<_>>().join("+")).unwrap_or_else(|| "(none)".into());
+        *out.entry(format!("{kind} | {u}")).or_insert(0) += 1;
+    }
 }
 
 // ---- facts -------------------------------------------------------------------------------------
@@ -204,6 +281,15 @@ pub(crate) struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    /// A box of a string / array / map that is NOT a transient borrow (`box_parent`) and whose shell is never
+    /// freed on its own: the lowerer ends its life with a full release (or hands it on), so the box OWNS its
+    /// payload. The box is the third state of the lifecycle model (alias / owner / moved): `lin_box_str` and
+    /// friends take no reference themselves, so the pass supplies the payload's reference at the box, as a
+    /// consume of the payload.
+    fn owning_box(&self, dst: &Temp, from_ty: &Type, to_ty: &Type) -> bool {
+        alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && !self.box_parent.contains_key(dst) && !self.is_shelled(*dst)
+    }
+
     /// Is the shell of `t`, or of any alias of it, freed on its own?
     fn is_shelled(&self, t: Temp) -> bool {
         let r = self.alias_root.get(&t).copied().unwrap_or(t);
@@ -543,7 +629,14 @@ fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)>
         Coerce { dst, src, from_ty, to_ty } => {
             if !is_alias_coerce(from_ty, to_ty) {
                 let modelled = cx.box_parent.contains_key(dst) || conv_def(cx, *src, from_ty, to_ty).is_some();
-                v.push((*src, if modelled { Use::Borrow } else { Use::Unknown("conversion") }));
+                if modelled {
+                    v.push((*src, Use::Borrow));
+                } else if cx.owning_box(dst, from_ty, to_ty) {
+                    // the box takes over a reference to its payload (see `Cx::owning_box`)
+                    v.push((*src, Use::Consume));
+                } else {
+                    v.push((*src, Use::Unknown("conversion")));
+                }
             }
         }
         Call { callee, args, ret_ty, .. } => {
@@ -853,6 +946,9 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     let cx = &build_cx(func, arity);
     if func.blocks.is_empty() {
         return;
+    }
+    if box_audit_on() {
+        box_audit(func, &mut stats.boxes);
     }
     // A self tail call is a back edge into the parameter slots (codegen's TCO). Its protocol, which the
     // pass relies on: the entry values of the parameters are borrowed; every `TailCall` argument is stored
