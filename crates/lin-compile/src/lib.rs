@@ -442,6 +442,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             emit_ownership_shadow_report(&ir_module, &opts.source_path.to_string_lossy());
         }
         lin_ir::repr::run(&mut ir_module);
+        if lin_ir::rc_insert::enabled() {
+            lin_ir::rc_insert::run(&mut ir_module);
+        }
         rc_elide::elide_rc(&mut ir_module, &cg.import_named_convs);
         // Sealed-records Stage 4: mark non-escaping all-scalar sealed-record constructions for
         // stack allocation AND suppress their Retain/Release emission (see lin_ir::escape). Runs
@@ -474,6 +477,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // OFF by default so it can never affect a normal build. Runs on the FINAL lowered IR (after
         // RC insertion + rc_elide + escape stack-alloc) and reports per-path leak / over-release /
         // use-after-release imbalances to stderr. Never mutates `ir_module`.
+        lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         lin_ir::rc_verify::verify_if_enabled(&ir_module, &opts.source_path.to_string_lossy());
         cg.compile_module_from_ir(&ir_module);
     }

@@ -1,0 +1,1225 @@
+//! The ownership insertion pass (simplification stage 9; ADR-126).
+//!
+//! Lowering used to place every `Retain` / `Release` by hand (`register_owned`, `own_for_read`,
+//! scope-exit releases, keep sets). This pass derives them instead, Perceus-style, from two facts the
+//! IR already carries:
+//!
+//! * **what each definition gives the function** ([`Def`]): an owned +1 (a call result, a literal, a
+//!   `Phi`), a view borrowed from a parent value (a field / element read), a borrowed global, or a
+//!   reference the function must take itself (`RetainAtDef`); and
+//! * **what each use does to its operand** ([`Use`]): `Borrow` (read only) or `Consume` (takes over
+//!   one reference: a return, a container store, a function-typed argument, an `Own` intrinsic
+//!   parameter, a `Phi` edge). These mirror, instruction by instruction, what codegen and the runtime
+//!   do, which is also what `rc_exact` (the independent exact verifier) models.
+//!
+//! The algorithm, per alias class (`Copy` / `Bind` / identity `Coerce` share one count):
+//!
+//! * a class that owns a reference (holds a *token*) holds it exactly while it is live;
+//! * a `Consume` that is not the class's last use takes a new reference first (`Retain`); the last use
+//!   moves the token, so a value used once and handed on costs nothing;
+//! * after the last `Borrow` use of a held class, `Release`; a held class that dies on one arm of a
+//!   branch is released on that edge (splitting the edge when needed);
+//! * a consume of a class the function does not own (a parameter, a view) retains first;
+//! * a view of a parent stays valid because every use of the view is also a use of the parent (the
+//!   parent's token is held until the view's last use); a view whose live range crosses an instruction
+//!   that may mutate or free (a call, a store) pins its own reference at the read instead.
+//!
+//! A class is only handled when every def and every use of every member is in the tables above;
+//! anything else (boxes and unboxes, `CloneBox` / `*IfDistinct`, tail calls, cells, sums crossing a
+//! conversion, ...) leaves the class to the lowerer's hand-placed RC, exactly as before. Migration is
+//! therefore construct by construct: widen the tables, delete the corresponding lowerer path.
+//!
+//! Gate: `LIN_RC_INSERT=1`. The pass strips the lowerer's retains and releases of the classes it takes.
+//! `LIN_RC_INSERT_STATS=1` prints how many classes were taken and why the rest were not.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use lin_check::types::Type;
+
+use crate::ir::*;
+use crate::lower as conv;
+use crate::ownership_verify::intrinsic_conventions;
+
+/// `LIN_DUMP_FINAL_IR=<substr>`: print the final IR (after every pass) of the functions whose name contains the text.
+pub fn dump_final_if_requested(module: &LinModule) {
+    let Ok(want) = std::env::var("LIN_DUMP_FINAL_IR") else { return };
+    for f in &module.functions {
+        if f.name.as_deref().is_some_and(|n| n.contains(want.as_str())) {
+            eprintln!("=== FINAL fn {} ===", f.name.as_deref().unwrap_or(""));
+            for b in &f.blocks {
+                eprintln!("  block {}:", b.id.0);
+                for i in &b.instructions {
+                    if !matches!(i, Instruction::DebugDeclare { .. }) {
+                        eprintln!("    {}", format!("{i:?}").chars().take(200).collect::<String>());
+                    }
+                }
+                eprintln!("    term: {:?}", b.terminator);
+            }
+        }
+    }
+}
+
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LIN_RC_INSERT").map(|v| v != "0" && !v.is_empty()).unwrap_or(false))
+}
+
+#[derive(Default, Debug)]
+pub struct Stats {
+    pub classes: usize,
+    pub taken: usize,
+    pub retains: usize,
+    pub releases: usize,
+    pub stripped: usize,
+    pub reasons: BTreeMap<String, usize>,
+}
+
+pub fn run(module: &mut LinModule) -> Stats {
+    let mut stats = Stats::default();
+    let dump = std::env::var("LIN_RC_INSERT_DUMP").ok();
+    let only = std::env::var("LIN_RC_INSERT_ONLY").ok();
+    let skip = std::env::var("LIN_RC_INSERT_SKIP").ok();
+    let arity: HashMap<FuncId, usize> = module.functions.iter().map(|f| (f.id, f.user_params().len())).collect();
+    for f in &mut module.functions {
+        let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
+        // Bisecting aid: `LIN_RC_INSERT_LIMIT=n` takes only the first n functions (counted across modules).
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let idx = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let limit = std::env::var("LIN_RC_INSERT_LIMIT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
+        if let Ok(w) = std::env::var("LIN_RC_INSERT_TRACE") {
+            if w == "1" { eprintln!("[rc-insert] #{idx} {nm}"); }
+        }
+        let only_idx = std::env::var("LIN_RC_INSERT_IDX").ok().and_then(|v| v.parse::<usize>().ok());
+        let go = idx < limit && only_idx.is_none_or(|i| i == idx) && only.as_ref().is_none_or(|o| nm.contains(o.as_str())) && skip.as_ref().is_none_or(|o| !nm.contains(o.as_str()));
+        let before = if go && dump.as_deref() == Some(format!("#{idx}").as_str()) { Some(f.clone()) } else { None };
+        if go {
+            run_fn(f, &mut stats, &arity);
+        }
+        if let Some(b) = before {
+            eprintln!("=== BEFORE {nm} ===");
+            for bl in &b.blocks {
+                eprintln!("  block {}:", bl.id.0);
+                for i in &bl.instructions {
+                    eprintln!("    {}", format!("{i:?}").chars().take(400).collect::<String>());
+                }
+                eprintln!("    term: {:?}", bl.terminator);
+            }
+        }
+        if let Some(want) = &dump {
+            if go && (nm.contains(want.as_str()) || *want == format!("#{idx}")) {
+                eprintln!("=== rc_insert fn {} ===", f.name.as_deref().unwrap_or(""));
+                for b in &f.blocks {
+                    eprintln!("  block {}:", b.id.0);
+                    for i in &b.instructions {
+                        eprintln!("    {}", format!("{i:?}").chars().take(400).collect::<String>());
+                    }
+                    eprintln!("    term: {:?}", b.terminator);
+                }
+            }
+        }
+    }
+    if std::env::var("LIN_RC_INSERT_STATS").is_ok() {
+        eprintln!(
+            "[rc-insert] classes {} taken {} (inserted {} retain / {} release, stripped {}); untaken: {:?}",
+            stats.classes, stats.taken, stats.retains, stats.releases, stats.stripped, stats.reasons
+        );
+    }
+    stats
+}
+
+// ---- facts -------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Use {
+    Borrow,
+    Consume,
+    Unknown(&'static str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Def {
+    /// A fresh +1.
+    Owned,
+    /// Borrowed from the value `.0` (a field / element read): valid while the parent is alive and
+    /// unmodified.
+    View(Temp),
+    /// Borrowed from something that outlives the function body (an immutable global, a capture, a
+    /// parameter).
+    Stable,
+    /// A borrowed read the function must pin with its own reference (a cell / mutable global read, a
+    /// borrowing intrinsic result).
+    RetainAtDef,
+    /// A `Phi`: takes one reference from each incoming edge.
+    Phi,
+    /// A string literal: immortal, no count to manage.
+    Immortal,
+    /// Same value as another temp (`Copy` / `Bind` / identity `Coerce`); handled by the class.
+    Alias,
+    Unknown(&'static str),
+}
+
+/// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records,
+/// maps, closures). Raw nullable records / sums have their own null-guarded conventions and stay with
+/// the lowerer for now (they fail the integration suite when taken).
+fn managed_ty(ty: &Type) -> bool {
+    lin_check::classify::classify(ty).is_plain_rc()
+}
+
+fn ty_of(func: &LinFunction, t: Temp) -> Type {
+    func.temp_types.get(&t).cloned().unwrap_or(Type::Null)
+}
+
+fn is_rc(func: &LinFunction, t: Temp) -> bool {
+    func.temp_types.get(&t).map(managed_ty).unwrap_or(false)
+}
+
+/// A type whose values are copied out of a read (no pointer into the container). Only plain scalars:
+/// even a `Scalar | Null` union read out of a map is a borrowed pointer into the map's storage that the
+/// lowerer then `CloneBox`es, so it is not a copy.
+fn is_value_ty(ty: &Type) -> bool {
+    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar)
+}
+
+fn is_alias_coerce(from_ty: &Type, to_ty: &Type) -> bool {
+    conv::plan(from_ty, to_ty).is_none() && managed_ty(from_ty) && managed_ty(to_ty)
+}
+
+fn defs_of(func: &LinFunction, instr: &Instruction) -> Vec<(Temp, Def)> {
+    use Instruction::*;
+    let one = |t: Temp, d: Def| vec![(t, d)];
+    match instr {
+        Const { dst, val } => match val {
+            crate::ir::Const::Str(_) => one(*dst, Def::Immortal),
+            _ => vec![],
+        },
+        Copy { dst, .. } | Bind { dst, .. } => one(*dst, Def::Alias),
+        Phi { dst, .. } => one(*dst, Def::Phi),
+        Unary { .. } | Binary { .. } => vec![],
+        Coerce { dst, from_ty, to_ty, .. } => {
+            if is_alias_coerce(from_ty, to_ty) {
+                one(*dst, Def::Alias)
+            } else {
+                one(*dst, Def::Unknown("conversion"))
+            }
+        }
+        Call { dst, callee, ret_ty, .. } => {
+            if !managed_ty(ret_ty) {
+                return vec![];
+            }
+            match callee {
+                CallTarget::Named(n) if n.ends_with("__valref") => one(*dst, Def::Stable),
+                _ => one(*dst, Def::Owned),
+            }
+        }
+        CallIntrinsic { dst, intrinsic, ret_ty, .. } => {
+            if !managed_ty(ret_ty) {
+                return vec![];
+            }
+            if matches!(intrinsic, Intrinsic::Freeze) {
+                return one(*dst, Def::Unknown("freeze"));
+            }
+            match intrinsic_conventions(intrinsic).map(|c| c.ret) {
+                Some(Convention::Own) => one(*dst, Def::Owned),
+                Some(Convention::Borrow) => one(*dst, Def::RetainAtDef),
+                _ => one(*dst, Def::Unknown("intrinsic")),
+            }
+        }
+        MakeClosure { dst, .. } => one(*dst, Def::Owned),
+        MakeNamedClosure { dst, .. } => one(*dst, Def::Unknown("named closure")),
+        MakeObject { dst, stack, .. } => one(*dst, if *stack { Def::Unknown("stack object") } else { Def::Owned }),
+        MakeArray { dst, .. } => one(*dst, Def::Owned),
+        Index { dst, object, obj_ty, key_ty, result_ty, .. } => {
+            if !managed_ty(result_ty) {
+                return vec![];
+            }
+            if crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty) {
+                one(*dst, Def::Owned)
+            } else if is_rc(func, *object) {
+                one(*dst, Def::View(*object))
+            } else {
+                one(*dst, Def::RetainAtDef)
+            }
+        }
+        FieldGet { dst, object, result_ty, .. } => {
+            if !managed_ty(result_ty) {
+                return vec![];
+            }
+            if is_rc(func, *object) { one(*dst, Def::View(*object)) } else { one(*dst, Def::RetainAtDef) }
+        }
+        SealedArrayFieldGet { dst, array, result_ty, .. } | BoxedArrayFieldGet { dst, array, result_ty, .. } => {
+            if !managed_ty(result_ty) {
+                return vec![];
+            }
+            if is_rc(func, *array) { one(*dst, Def::View(*array)) } else { one(*dst, Def::RetainAtDef) }
+        }
+        EnvCapture { dst, ty, .. } => {
+            if managed_ty(ty) { one(*dst, Def::Stable) } else { vec![] }
+        }
+        ArrayLenCheck { .. } => vec![],
+        ObjectRest { dst, .. } => one(*dst, Def::Unknown("object rest")),
+        GlobalValSet { .. } => vec![],
+        GlobalValGet { dst, ty, immutable, .. } => {
+            if !managed_ty(ty) {
+                vec![]
+            } else if *immutable {
+                one(*dst, Def::Stable)
+            } else {
+                one(*dst, Def::RetainAtDef)
+            }
+        }
+        MakeCell { dst, .. } => one(*dst, Def::Unknown("cell")),
+        CellGet { dst, ty, .. } => {
+            if managed_ty(ty) { one(*dst, Def::RetainAtDef) } else { vec![] }
+        }
+        CellSet { .. } | FreeCell { .. } | IndexSet { .. } | FieldSet { .. } => vec![],
+        Retain { .. } | Release { .. } | FreeBoxShell { .. } | FreeBoxShellIfDistinct { .. } | ReleaseIfDistinct { .. } | ReleaseRawIfDistinct { .. } => vec![],
+        CloneBox { dst, .. } => one(*dst, Def::Unknown("clone box")),
+        IsType { .. } | SumTagEq { .. } | HasPattern { .. } | MatchesSchema { .. } => vec![],
+        Box { dst, .. } | Unbox { dst, .. } => one(*dst, Def::Unknown("box/unbox")),
+        Panic { .. } | DebugDeclare { .. } => vec![],
+    }
+}
+
+fn uses_of(func: &LinFunction, instr: &Instruction, arity: &HashMap<FuncId, usize>) -> Vec<(Temp, Use)> {
+    use Instruction::*;
+    let mut v: Vec<(Temp, Use)> = Vec::new();
+    match instr {
+        Const { .. } | MakeNamedClosure { .. } | GlobalValGet { .. } | DebugDeclare { .. } => {}
+        // Same count: not a use of the class at all.
+        Copy { .. } | Bind { .. } | Phi { .. } => {}
+        Unary { operand, .. } => v.push((*operand, Use::Borrow)),
+        Binary { lhs, rhs, .. } => {
+            v.push((*lhs, Use::Borrow));
+            v.push((*rhs, Use::Borrow));
+        }
+        Coerce { src, from_ty, to_ty, .. } => {
+            if !is_alias_coerce(from_ty, to_ty) {
+                v.push((*src, Use::Unknown("conversion")));
+            }
+        }
+        Call { callee, args, ret_ty, .. } => {
+            let runtime = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_"));
+            // A call that returns a closure may be a PARTIAL APPLICATION (`f(x,)`): the closure captures
+            // the supplied arguments with borrow semantics (no retain), so they must outlive it, which
+            // only the lowerer's scope end knows. A direct call that supplies every parameter is not one.
+            let may_capture = matches!(ret_ty, Type::Function { .. })
+                && match callee {
+                    CallTarget::Direct(f) => arity.get(f).is_none_or(|n| args.len() < *n),
+                    _ => !runtime,
+                };
+            let consumed: &[usize] = match callee {
+                CallTarget::Named(n) => match n.as_str() {
+                    "lin_strbuf_push_owned" => &[1],
+                    "lin_strbuf_finish" => &[0],
+                    _ => &[],
+                },
+                _ => &[],
+            };
+            if let CallTarget::Indirect(t) = callee {
+                v.push((*t, Use::Borrow));
+            }
+            for (i, a) in args.iter().enumerate() {
+                let u = if may_capture {
+                    Use::Unknown("argument of a call that may be a partial application")
+                } else if consumed.contains(&i) {
+                    Use::Consume
+                } else if matches!(ty_of(func, *a), Type::Function { .. }) {
+                    if runtime { Use::Unknown("function arg of a runtime symbol") } else { Use::Consume }
+                } else {
+                    Use::Borrow
+                };
+                v.push((*a, u));
+            }
+        }
+        CallIntrinsic { intrinsic, args, .. } => match intrinsic_conventions(intrinsic) {
+            None => {
+                for a in args {
+                    v.push((*a, Use::Unknown("unaudited intrinsic")));
+                }
+            }
+            Some(c) => {
+                for (i, a) in args.iter().enumerate() {
+                    let u = if matches!(intrinsic, Intrinsic::Worker) {
+                        Use::Unknown("worker")
+                    } else if crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
+                        // Whether a packed record handed to an owning parameter is copied or moved
+                        // depends on the container's element slot, which the intrinsic does not state.
+                        Use::Unknown("packed record stored by an intrinsic")
+                    } else if c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
+                        Use::Consume
+                    } else {
+                        Use::Borrow
+                    };
+                    v.push((*a, u));
+                }
+            }
+        },
+        MakeClosure { captures, capture_kinds, .. } => {
+            for (i, t) in captures.iter().enumerate() {
+                let k = capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None);
+                v.push((*t, if k != CaptureRelease::None { Use::Consume } else { Use::Borrow }));
+            }
+        }
+        MakeObject { fields, spreads, computed_fields, .. } => {
+            for (_, t) in fields {
+                v.push((*t, Use::Borrow));
+            }
+            for t in spreads {
+                v.push((*t, Use::Borrow));
+            }
+            for (k, x) in computed_fields {
+                v.push((*k, Use::Borrow));
+                v.push((*x, Use::Borrow));
+            }
+        }
+        MakeArray { elements, spreads, elem_ty, .. } => {
+            // The array's ELEMENT SLOT decides: a packed-record slot copies each element's payload (the
+            // source stays owned); every other slot (boxed `Named`, `AnyVal`, `String`, ...) takes the
+            // element's reference over.
+            let copies = crate::lower::is_sealed_scalar_repr(elem_ty);
+            for t in elements {
+                v.push((*t, if copies { Use::Borrow } else { Use::Consume }));
+            }
+            for (_, t) in spreads {
+                v.push((*t, Use::Borrow));
+            }
+        }
+        Index { object, key, .. } => {
+            v.push((*object, Use::Borrow));
+            v.push((*key, Use::Borrow));
+        }
+        IndexSet { object, key, value, obj_ty, .. } => {
+            v.push((*object, Use::Borrow));
+            v.push((*key, Use::Borrow));
+            let copies = crate::lower::is_sealed_scalar_repr(obj_ty)
+                || (matches!(obj_ty, Type::Array(_)) && crate::lower::is_sealed_scalar_array(obj_ty));
+            v.push((*value, if copies { Use::Borrow } else { Use::Consume }));
+        }
+        FieldGet { object, .. } => v.push((*object, Use::Borrow)),
+        FieldSet { object, value, obj_ty, .. } => {
+            v.push((*object, Use::Borrow));
+            v.push((*value, if crate::lower::is_sealed_scalar_repr(obj_ty) { Use::Borrow } else { Use::Consume }));
+        }
+        SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
+            v.push((*array, Use::Borrow));
+            v.push((*index, Use::Borrow));
+        }
+        EnvCapture { env, .. } => v.push((*env, Use::Borrow)),
+        ArrayLenCheck { val, .. } => v.push((*val, Use::Borrow)),
+        ObjectRest { src, .. } => v.push((*src, Use::Borrow)),
+        // An immutable module `val` stores the pointer WITHOUT its own reference (codegen is a plain
+        // store): the producer's reference must stay alive for the whole run, which only the
+        // lowerer's scope end knows. Mutable globals take over the reference they are given.
+        GlobalValSet { value, immutable, .. } => v.push((*value, if *immutable { Use::Unknown("immutable global store") } else { Use::Consume })),
+        MakeCell { init, .. } => v.push((*init, Use::Consume)),
+        CellGet { cell, .. } => v.push((*cell, Use::Unknown("cell"))),
+        CellSet { cell, value, .. } => {
+            v.push((*cell, Use::Unknown("cell")));
+            v.push((*value, Use::Consume));
+        }
+        FreeCell { cell, .. } => v.push((*cell, Use::Unknown("cell"))),
+        // Hand-placed RC: stripped for the classes this pass takes, so not a use.
+        Retain { .. } | Release { .. } => {}
+        CloneBox { src, .. } => v.push((*src, Use::Unknown("clone box"))),
+        FreeBoxShell { val } => v.push((*val, Use::Unknown("box shell"))),
+        FreeBoxShellIfDistinct { val, other } | ReleaseIfDistinct { val, other } | ReleaseRawIfDistinct { val, other, .. } => {
+            v.push((*val, Use::Unknown("if-distinct")));
+            v.push((*other, Use::Unknown("if-distinct")));
+        }
+        IsType { val, .. } | SumTagEq { val, .. } | HasPattern { val, .. } | MatchesSchema { val, .. } => v.push((*val, Use::Borrow)),
+        Box { val, .. } | Unbox { val, .. } => v.push((*val, Use::Unknown("box/unbox"))),
+        Panic { msg } => v.push((*msg, Use::Borrow)),
+    }
+    v
+}
+
+/// Whether an instruction may mutate or free what a borrowed view points into.
+fn clobbers(instr: &Instruction) -> bool {
+    use Instruction::*;
+    match instr {
+        // A runtime intrinsic that only reads all of its operands (a length, a comparison, a string
+        // test) cannot mutate or free what a view points into; anything that stores, mutates in place
+        // or is not audited might.
+        CallIntrinsic { intrinsic, .. } => match intrinsic_conventions(intrinsic) {
+            Some(c) => !(c.params.iter().all(|p| *p == Convention::Borrow) && c.vararg.is_none_or(|v| v == Convention::Borrow)),
+            None => true,
+        },
+        Call { .. } | IndexSet { .. } | FieldSet { .. } | CellSet { .. } | GlobalValSet { .. } => true,
+        _ => false,
+    }
+}
+
+fn successors(term: &Terminator) -> Vec<BlockId> {
+    let v = match term {
+        Terminator::Jump(b) => vec![*b],
+        Terminator::CondJump { then_block, else_block, .. } => vec![*then_block, *else_block],
+        Terminator::Switch { cases, default, .. } => {
+            let mut v: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
+            v.push(*default);
+            v
+        }
+        Terminator::Return(_) | Terminator::TailCall { .. } | Terminator::Unreachable => vec![],
+    };
+    let mut seen = HashSet::new();
+    v.into_iter().filter(|b| seen.insert(*b)).collect()
+}
+
+// ---- bit sets ----------------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, Eq)]
+struct Bits(Vec<u64>);
+impl Bits {
+    fn new(n: usize) -> Self {
+        Bits(vec![0; n.div_ceil(64).max(1)])
+    }
+    fn set(&mut self, i: usize) {
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+    fn clear(&mut self, i: usize) {
+        self.0[i / 64] &= !(1 << (i % 64));
+    }
+    fn get(&self, i: usize) -> bool {
+        self.0[i / 64] & (1 << (i % 64)) != 0
+    }
+    fn or(&mut self, o: &Bits) {
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            *a |= *b;
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(w, &x)| (0..64usize).filter(move |b| x & (1u64 << b) != 0).map(move |b| w * 64 + b))
+    }
+}
+
+// ---- classes -----------------------------------------------------------------------------------
+
+struct Uf {
+    parent: HashMap<Temp, Temp>,
+}
+impl Uf {
+    fn find(&mut self, t: Temp) -> Temp {
+        let p = *self.parent.get(&t).unwrap_or(&t);
+        if p == t {
+            return t;
+        }
+        let r = self.find(p);
+        self.parent.insert(t, r);
+        r
+    }
+    fn union(&mut self, a: Temp, b: Temp) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.parent.insert(rb, ra);
+        }
+    }
+}
+
+struct Class {
+    bad: Option<&'static str>,
+    ndefs: u32,
+    def: Option<Def>,
+    param_owned: bool,
+    /// For a view: the class it borrows from.
+    parent: Option<usize>,
+    /// For a `Phi`: the classes of its incoming temps.
+    incomings: Vec<usize>,
+    /// A view that must pin its own reference (its live range crosses a clobber).
+    pinned: bool,
+    /// A temp of the class that is defined at the class's definition point.
+    rep: Option<Temp>,
+}
+
+impl Class {
+    fn ok(&self) -> bool {
+        self.bad.is_none()
+    }
+    /// Does the function hold a reference to this class while it is live?
+    fn token(&self) -> bool {
+        match self.def {
+            Some(Def::Owned) | Some(Def::Phi) | Some(Def::RetainAtDef) => true,
+            Some(Def::Stable) => self.param_owned,
+            Some(Def::View(_)) => self.pinned,
+            _ => false,
+        }
+    }
+    /// The definition takes a reference right after the read.
+    fn pin_at_def(&self) -> bool {
+        matches!(self.def, Some(Def::RetainAtDef)) || (self.parent.is_some() && self.pinned)
+    }
+    fn immortal(&self) -> bool {
+        matches!(self.def, Some(Def::Immortal))
+    }
+}
+
+/// What one instruction (or terminator) does to the taken classes.
+#[derive(Default, Clone)]
+struct Eff {
+    /// (class, number of consuming uses, a temp of that class named by the use)
+    cons: Vec<(usize, u32, Temp)>,
+    /// classes read (borrowed) or kept alive by this instruction
+    borrow: Vec<(usize, Temp)>,
+    /// classes defined here
+    defs: Vec<(usize, Temp)>,
+}
+
+impl Eff {
+    fn used(&self) -> impl Iterator<Item = usize> + '_ {
+        self.cons.iter().map(|(c, _, _)| *c).chain(self.borrow.iter().map(|(c, _)| *c))
+    }
+}
+
+pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<FuncId, usize>) {
+    if func.blocks.is_empty() {
+        return;
+    }
+    // Tail calls re-enter through codegen's parameter-slot machinery; v1 leaves such functions alone.
+    if func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+        return;
+    }
+
+    // ---- classes ----
+    let mut uf = Uf { parent: HashMap::new() };
+    for b in &func.blocks {
+        for i in &b.instructions {
+            match i {
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(from_ty, to_ty) => uf.union(*dst, *src),
+                _ => {}
+            }
+        }
+    }
+    let mut rc_temps: Vec<Temp> = func.temp_types.iter().filter(|(_, ty)| managed_ty(ty)).map(|(t, _)| *t).collect();
+    rc_temps.sort_by_key(|t| t.0);
+    if rc_temps.is_empty() {
+        return;
+    }
+    let mut cls_of: HashMap<Temp, usize> = HashMap::new();
+    let mut root_id: HashMap<Temp, usize> = HashMap::new();
+    for &t in &rc_temps {
+        let r = uf.find(t);
+        let next = root_id.len();
+        let id = *root_id.entry(r).or_insert(next);
+        cls_of.insert(t, id);
+    }
+    let n = root_id.len();
+    let mut classes: Vec<Class> = (0..n)
+        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None })
+        .collect();
+    let cls = |t: Temp| cls_of.get(&t).copied();
+
+    fn mark(c: &mut Class, why: &'static str) {
+        if c.bad.is_none() {
+            c.bad = Some(why);
+        }
+    }
+
+    for (t, ty) in &func.params {
+        if let Some(c) = cls(*t) {
+            classes[c].ndefs += 1;
+            classes[c].def = Some(Def::Stable);
+            classes[c].param_owned = matches!(ty, Type::Function { .. });
+            classes[c].rep = Some(*t);
+        }
+    }
+    for b in &func.blocks {
+        for i in &b.instructions {
+            for (t, d) in defs_of(func, i) {
+                let Some(c) = cls(t) else { continue };
+                match d {
+                    Def::Alias => {}
+                    Def::Unknown(why) => mark(&mut classes[c], why),
+                    d => {
+                        classes[c].ndefs += 1;
+                        classes[c].def = Some(d);
+                        classes[c].rep = Some(t);
+                        if let Def::View(p) = d {
+                            match cls(p) {
+                                Some(pc) if pc != c => classes[c].parent = Some(pc),
+                                _ => classes[c].def = Some(Def::RetainAtDef),
+                            }
+                        }
+                    }
+                }
+            }
+            // A borrowed read whose result is a pointer the pass does not manage (a boxed union
+            // element, say) points into its container: the container must outlive it, and only the
+            // lowerer's scope-exit release knows how long that is.
+            let borrowed_from: Vec<Temp> = match i {
+                Instruction::Index { object, result_ty, .. } | Instruction::FieldGet { object, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*object],
+                Instruction::SealedArrayFieldGet { array, result_ty, .. } | Instruction::BoxedArrayFieldGet { array, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*array],
+                Instruction::CallIntrinsic { intrinsic, args, ret_ty, .. }
+                    if !managed_ty(ret_ty) && !is_value_ty(ret_ty) && intrinsic_conventions(intrinsic).map(|c| c.ret) != Some(Convention::Own) =>
+                {
+                    args.clone()
+                }
+                _ => vec![],
+            };
+            for t in borrowed_from {
+                if let Some(c) = cls(t) {
+                    mark(&mut classes[c], "container of an unmanaged borrowed read");
+                }
+            }
+            if let Instruction::Phi { dst, incomings, .. } = i {
+                if let Some(c) = cls(*dst) {
+                    for (t, _) in incomings {
+                        match cls(*t) {
+                            Some(ic) => classes[c].incomings.push(ic),
+                            None => mark(&mut classes[c], "phi of a non-class value"),
+                        }
+                    }
+                }
+            }
+            for (t, u) in uses_of(func, i, arity) {
+                if let (Some(c), Use::Unknown(why)) = (cls(t), u) {
+                    mark(&mut classes[c], why);
+                }
+            }
+        }
+        match &b.terminator {
+            Terminator::CondJump { cond: t, .. } | Terminator::Switch { val: t, .. } => {
+                if let Some(c) = cls(*t) {
+                    mark(&mut classes[c], "branch operand");
+                }
+            }
+            _ => {}
+        }
+    }
+    for c in classes.iter_mut() {
+        if c.ndefs != 1 {
+            mark(c, "not single-def");
+        }
+    }
+    // Bisecting aid: `LIN_RC_INSERT_CLASSES=k` takes only the first k classes (by temp order) of each function.
+    if let Some(k) = std::env::var("LIN_RC_INSERT_CLASSES").ok().and_then(|v| v.parse::<usize>().ok()) {
+        for (i, c) in classes.iter_mut().enumerate() {
+            if std::env::var("LIN_RC_INSERT_IDX").is_ok() {
+                let ts: Vec<u32> = { let mut v: Vec<u32> = cls_of.iter().filter(|(_, x)| **x == i).map(|(t, _)| t.0).collect(); v.sort(); v };
+                eprintln!("[rc-insert] class {i} temps {ts:?} def {:?} bad {:?}", c.def, c.bad);
+            }
+            if i >= k {
+                mark(c, "limit");
+            }
+        }
+    }
+    // Propagate ineligibility across phi and view links until stable.
+    loop {
+        let mut changed = false;
+        for c in 0..n {
+            if classes[c].def == Some(Def::Phi) {
+                let incs = classes[c].incomings.clone();
+                let any_bad = classes[c].bad.is_some() || incs.iter().any(|&i| classes[i].bad.is_some());
+                if any_bad {
+                    for x in std::iter::once(c).chain(incs) {
+                        if classes[x].bad.is_none() {
+                            classes[x].bad = Some("phi-linked");
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if let Some(p) = classes[c].parent {
+                if classes[c].bad.is_some() != classes[p].bad.is_some() {
+                    for x in [c, p] {
+                        if classes[x].bad.is_none() {
+                            classes[x].bad = Some("view-linked");
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    stats.classes += n;
+    for c in &classes {
+        match c.bad {
+            Some(why) => *stats.reasons.entry(why.to_string()).or_insert(0) += 1,
+            None => stats.taken += 1,
+        }
+    }
+    if classes.iter().all(|c| !c.ok()) {
+        return;
+    }
+    let taken = |t: Temp| cls(t).map(|c| classes[c].ok()).unwrap_or(false);
+
+    // ---- split edges that carry a taken phi operand out of a multi-successor block ----
+    {
+        let mut next_block = func.blocks.iter().map(|b| b.id.0).max().unwrap_or(0) + 1;
+        let mut new_blocks: Vec<BasicBlock> = Vec::new();
+        let ids: Vec<BlockId> = func.blocks.iter().map(|b| b.id).collect();
+        for pid in ids {
+            let succs = successors(&func.block(pid).unwrap().terminator);
+            if succs.len() < 2 {
+                continue;
+            }
+            for s in succs {
+                let needs = func
+                    .block(s)
+                    .map(|sb| {
+                        sb.instructions.iter().take_while(|i| matches!(i, Instruction::Phi { .. })).any(|i| match i {
+                            Instruction::Phi { incomings, .. } => incomings.iter().any(|(t, b)| *b == pid && taken(*t)),
+                            _ => false,
+                        })
+                    })
+                    .unwrap_or(false);
+                if !needs {
+                    continue;
+                }
+                let nid = BlockId(next_block);
+                next_block += 1;
+                retarget(func, pid, s, nid);
+                new_blocks.push(BasicBlock {
+                    id: nid,
+                    label: Some("rc_edge".into()),
+                    instructions: vec![],
+                    terminator: Terminator::Jump(s),
+                    span: None,
+                    instr_spans: vec![],
+                });
+            }
+        }
+        func.blocks.extend(new_blocks);
+    }
+
+    // ---- strip the hand-placed retains / releases of taken classes ----
+    for b in &mut func.blocks {
+        let spans = std::mem::take(&mut b.instr_spans);
+        let sync = spans.len() == b.instructions.len();
+        let mut out_i = Vec::with_capacity(b.instructions.len());
+        let mut out_s = Vec::new();
+        for (k, ins) in std::mem::take(&mut b.instructions).into_iter().enumerate() {
+            let drop_it = matches!(&ins, Instruction::Retain { val, .. } | Instruction::Release { val, .. } if taken(*val));
+            if drop_it {
+                stats.stripped += 1;
+            } else {
+                out_i.push(ins);
+                if sync {
+                    out_s.push(spans[k]);
+                }
+            }
+        }
+        b.instructions = out_i;
+        b.instr_spans = out_s;
+    }
+
+    // ---- block graph ----
+    let order: Vec<BlockId> = func.blocks.iter().map(|b| b.id).collect();
+    let idx_of: HashMap<BlockId, usize> = order.iter().enumerate().map(|(i, b)| (*b, i)).collect();
+    let nb = order.len();
+    let succs: Vec<Vec<BlockId>> = func.blocks.iter().map(|b| successors(&b.terminator)).collect();
+    let mut reach = vec![false; nb];
+    let mut stack = vec![0usize];
+    reach[0] = true;
+    while let Some(b) = stack.pop() {
+        for s in &succs[b] {
+            let si = idx_of[s];
+            if !reach[si] {
+                reach[si] = true;
+                stack.push(si);
+            }
+        }
+    }
+    let mut npreds = vec![0usize; nb];
+    for b in 0..nb {
+        if reach[b] {
+            for s in &succs[b] {
+                npreds[idx_of[s]] += 1;
+            }
+        }
+    }
+
+    // ---- per-instruction effects on taken classes ----
+    let mut effs: Vec<Vec<Eff>> = Vec::with_capacity(nb);
+    let mut term_effs: Vec<Eff> = Vec::with_capacity(nb);
+    for b in &func.blocks {
+        let mut be = Vec::with_capacity(b.instructions.len());
+        for i in &b.instructions {
+            let mut e = Eff::default();
+            for (t, u) in uses_of(func, i, arity) {
+                let Some(c) = cls(t) else { continue };
+                if !classes[c].ok() || classes[c].immortal() {
+                    continue;
+                }
+                match u {
+                    Use::Consume => match e.cons.iter_mut().find(|(x, _, _)| *x == c) {
+                        Some(x) => x.1 += 1,
+                        None => e.cons.push((c, 1, t)),
+                    },
+                    _ => {
+                        if !e.borrow.iter().any(|(x, _)| *x == c) {
+                            e.borrow.push((c, t));
+                        }
+                    }
+                }
+            }
+            for (t, d) in defs_of(func, i) {
+                if d == Def::Alias {
+                    continue;
+                }
+                if let Some(c) = cls(t) {
+                    if classes[c].ok() && !classes[c].immortal() {
+                        e.defs.push((c, t));
+                    }
+                }
+            }
+            be.push(e);
+        }
+        let mut te = Eff::default();
+        let add = |t: Temp, te: &mut Eff| {
+            if let Some(c) = cls(t) {
+                if classes[c].ok() && !classes[c].immortal() {
+                    match te.cons.iter_mut().find(|(x, _, _)| *x == c) {
+                        Some(x) => x.1 += 1,
+                        None => te.cons.push((c, 1, t)),
+                    }
+                }
+            }
+        };
+        match &b.terminator {
+            Terminator::Return(Some(t)) => add(*t, &mut te),
+            Terminator::Jump(s) => {
+                if let Some(sb) = func.block(*s) {
+                    for i in sb.instructions.iter().take_while(|i| matches!(i, Instruction::Phi { .. })) {
+                        if let Instruction::Phi { incomings, .. } = i {
+                            for (t, p) in incomings {
+                                if *p == b.id {
+                                    add(*t, &mut te);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        effs.push(be);
+        term_effs.push(te);
+    }
+
+    // ---- liveness over classes ----
+    let compute_live = |effs: &Vec<Vec<Eff>>, term_effs: &Vec<Eff>| -> (Vec<Bits>, Vec<Bits>) {
+        let mut live_in = vec![Bits::new(n); nb];
+        let mut live_out = vec![Bits::new(n); nb];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..nb).rev() {
+                let mut out = Bits::new(n);
+                for s in &succs[b] {
+                    out.or(&live_in[idx_of[s]]);
+                }
+                let mut live = out.clone();
+                for c in term_effs[b].used() {
+                    live.set(c);
+                }
+                for e in effs[b].iter().rev() {
+                    for (d, _) in &e.defs {
+                        live.clear(*d);
+                    }
+                    for c in e.used() {
+                        live.set(c);
+                    }
+                }
+                if live_out[b] != out {
+                    live_out[b] = out;
+                    changed = true;
+                }
+                if live_in[b] != live {
+                    live_in[b] = live;
+                    changed = true;
+                }
+            }
+        }
+        (live_in, live_out)
+    };
+
+    // Pass 1 (no view extension): which views must pin their own reference because an instruction
+    // that may mutate or free runs while they are live (or uses them).
+    {
+        let (_, live_out) = compute_live(&effs, &term_effs);
+        for b in 0..nb {
+            if !reach[b] {
+                continue;
+            }
+            let mut live = live_out[b].clone();
+            for c in term_effs[b].used() {
+                live.set(c);
+            }
+            for k in (0..effs[b].len()).rev() {
+                let e = &effs[b][k];
+                if clobbers(&func.blocks[b].instructions[k]) {
+                    let mut across = live.clone();
+                    for c in e.used() {
+                        across.set(c);
+                    }
+                    for c in across.iter() {
+                        if classes[c].parent.is_some() {
+                            classes[c].pinned = true;
+                        }
+                    }
+                }
+                for (d, _) in &e.defs {
+                    live.clear(*d);
+                }
+                for c in e.used() {
+                    live.set(c);
+                }
+            }
+        }
+    }
+    // Extend: a use of an unpinned view is also a use of the class it borrows from (transitively).
+    let rep_of = |c: usize, classes: &Vec<Class>| -> Temp { classes[c].rep.expect("class without a defining temp") };
+    for b in 0..nb {
+        for k in 0..=effs[b].len() {
+            let e = if k < effs[b].len() { &mut effs[b][k] } else { &mut term_effs[b] };
+            let mut extra: Vec<(usize, Temp)> = Vec::new();
+            let used: Vec<usize> = e.used().collect();
+            for c in used {
+                let mut cur = c;
+                while !classes[cur].pinned {
+                    let Some(p) = classes[cur].parent else { break };
+                    extra.push((p, rep_of(p, &classes)));
+                    cur = p;
+                }
+            }
+            for (p, t) in extra {
+                if !e.cons.iter().any(|(x, _, _)| *x == p) && !e.borrow.iter().any(|(x, _)| *x == p) {
+                    e.borrow.push((p, t));
+                }
+            }
+        }
+    }
+    let (live_in, live_out) = compute_live(&effs, &term_effs);
+
+    // ---- insertion ----
+    let mut edge_releases: Vec<(usize, BlockId, Vec<usize>)> = Vec::new();
+    let mut new_blocks_content: Vec<(Vec<Instruction>, Vec<Option<lin_common::Span>>)> = Vec::new();
+    let mut n_ret = 0usize;
+    let mut n_rel = 0usize;
+    let mk_retain = |t: Temp| Instruction::Retain { val: t, ty: ty_of(func, t) };
+    let mk_release = |t: Temp| Instruction::Release { val: t, ty: ty_of(func, t) };
+    for bi in 0..nb {
+        let b = &func.blocks[bi];
+        let ni = b.instructions.len();
+        let sync = b.instr_spans.len() == ni;
+        let mut before: Vec<Vec<Instruction>> = vec![Vec::new(); ni + 1]; // [ni] = before the terminator
+        let mut after: Vec<Vec<Instruction>> = vec![Vec::new(); ni];
+        if reach[bi] {
+            let nphi = b.instructions.iter().take_while(|i| matches!(i, Instruction::Phi { .. })).count();
+            let mut live = live_out[bi].clone();
+            // terminator: consumes only
+            for (c, k, t) in &term_effs[bi].cons {
+                let retains = if classes[*c].token() && !live.get(*c) { k.saturating_sub(1) } else { *k };
+                for _ in 0..retains {
+                    before[ni].push(mk_retain(*t));
+                    n_ret += 1;
+                }
+            }
+            // classes only kept alive by the terminator (the parent of a viewed value that is returned or
+            // handed to a phi): released after the retains above took their own reference
+            for (c, t) in &term_effs[bi].borrow {
+                if !term_effs[bi].cons.iter().any(|(x, _, _)| x == c) && classes[*c].token() && !live.get(*c) {
+                    before[ni].push(mk_release(*t));
+                    n_rel += 1;
+                }
+            }
+            for c in term_effs[bi].used() {
+                live.set(c);
+            }
+            let mut live_after_phis: Option<Bits> = if nphi == ni { Some(live.clone()) } else { None };
+            for k in (0..ni).rev() {
+                let e = &effs[bi][k];
+                // `live` = set live after instruction k.
+                let mixed = |c: usize| e.borrow.iter().any(|(x, _)| *x == c) && e.cons.iter().any(|(x, _, _)| *x == c);
+                for (c, cnt, t) in &e.cons {
+                    let last = classes[*c].token() && !live.get(*c);
+                    let retains = if last && !mixed(*c) { cnt.saturating_sub(1) } else { *cnt };
+                    for _ in 0..retains {
+                        before[k].push(mk_retain(*t));
+                        n_ret += 1;
+                    }
+                    if last && mixed(*c) {
+                        after[k].push(mk_release(*t));
+                        n_rel += 1;
+                    }
+                }
+                for (c, t) in &e.borrow {
+                    if e.cons.iter().any(|(x, _, _)| x == c) {
+                        continue;
+                    }
+                    if classes[*c].token() && !live.get(*c) {
+                        after[k].push(mk_release(*t));
+                        n_rel += 1;
+                    }
+                }
+                let is_phi = matches!(b.instructions[k], Instruction::Phi { .. });
+                for (d, t) in &e.defs {
+                    if classes[*d].pin_at_def() {
+                        after[k].insert(0, mk_retain(*t));
+                        n_ret += 1;
+                    }
+                    if !is_phi && classes[*d].token() && !live.get(*d) {
+                        after[k].push(mk_release(*t));
+                        n_rel += 1;
+                    }
+                }
+                for (d, _) in &e.defs {
+                    live.clear(*d);
+                }
+                for c in e.used() {
+                    live.set(c);
+                }
+                if k == nphi {
+                    live_after_phis = Some(live.clone());
+                }
+            }
+            // phi results never used: release right after the phi group (phis stay contiguous)
+            if nphi > 0 {
+                let l = live_after_phis.unwrap_or_else(|| live.clone());
+                for k in 0..nphi {
+                    for (d, t) in &effs[bi][k].defs {
+                        if classes[*d].token() && !l.get(*d) {
+                            after[nphi - 1].push(mk_release(*t));
+                            n_rel += 1;
+                        }
+                    }
+                }
+            }
+            // owned parameters that are never used
+            if bi == 0 {
+                for (t, _) in &func.params {
+                    if let Some(c) = cls(*t) {
+                        if classes[c].ok() && classes[c].token() && !live.get(c) && classes[c].rep == Some(*t) {
+                            before[0].push(mk_release(*t));
+                            n_rel += 1;
+                        }
+                    }
+                }
+            }
+            // edge releases for multi-successor blocks
+            if succs[bi].len() > 1 {
+                for s in &succs[bi] {
+                    let si = idx_of[s];
+                    let rel: Vec<usize> = live_out[bi].iter().filter(|c| !live_in[si].get(*c) && classes[*c].token() && classes[*c].ok()).collect();
+                    if !rel.is_empty() {
+                        edge_releases.push((bi, *s, rel));
+                    }
+                }
+            }
+        }
+        let mut ins_out = Vec::with_capacity(ni);
+        let mut sp_out = Vec::new();
+        for k in 0..ni {
+            for x in std::mem::take(&mut before[k]) {
+                ins_out.push(x);
+                if sync {
+                    sp_out.push(None);
+                }
+            }
+            ins_out.push(b.instructions[k].clone());
+            if sync {
+                sp_out.push(b.instr_spans[k]);
+            }
+            for x in std::mem::take(&mut after[k]) {
+                ins_out.push(x);
+                if sync {
+                    sp_out.push(None);
+                }
+            }
+        }
+        for x in std::mem::take(&mut before[ni]) {
+            ins_out.push(x);
+            if sync {
+                sp_out.push(None);
+            }
+        }
+        new_blocks_content.push((ins_out, sp_out));
+    }
+    for (bi, (ins, sp)) in new_blocks_content.into_iter().enumerate() {
+        let ok = sp.len() == ins.len();
+        func.blocks[bi].instructions = ins;
+        func.blocks[bi].instr_spans = if ok { sp } else { Vec::new() };
+    }
+    let mut next_block = func.blocks.iter().map(|b| b.id.0).max().unwrap_or(0) + 1;
+    for (pi, s, rel) in edge_releases {
+        let si = idx_of[&s];
+        let instrs: Vec<Instruction> = rel
+            .iter()
+            .map(|c| {
+                let t = rep_of(*c, &classes);
+                n_rel += 1;
+                Instruction::Release { val: t, ty: ty_of(func, t) }
+            })
+            .collect();
+        if npreds[si] == 1 {
+            let at = func.blocks[si].instructions.iter().take_while(|i| matches!(i, Instruction::Phi { .. })).count();
+            let sync = func.blocks[si].instr_spans.len() == func.blocks[si].instructions.len();
+            for (j, ins) in instrs.into_iter().enumerate() {
+                func.blocks[si].instructions.insert(at + j, ins);
+                if sync {
+                    func.blocks[si].instr_spans.insert(at + j, None);
+                }
+            }
+        } else {
+            let pid = order[pi];
+            let nid = BlockId(next_block);
+            next_block += 1;
+            retarget(func, pid, s, nid);
+            let len = instrs.len();
+            func.blocks.push(BasicBlock {
+                id: nid,
+                label: Some("rc_edge".into()),
+                instructions: instrs,
+                terminator: Terminator::Jump(s),
+                span: None,
+                instr_spans: vec![None; len],
+            });
+        }
+    }
+    stats.retains += n_ret;
+    stats.releases += n_rel;
+}
+
+/// Redirect the edge `pred -> old` to `new`, fixing the phis of `old`.
+fn retarget(func: &mut LinFunction, pred: BlockId, old: BlockId, new: BlockId) {
+    let b = func.blocks.iter_mut().find(|b| b.id == pred).unwrap();
+    match &mut b.terminator {
+        Terminator::Jump(t) => {
+            if *t == old {
+                *t = new;
+            }
+        }
+        Terminator::CondJump { then_block, else_block, .. } => {
+            if *then_block == old {
+                *then_block = new;
+            }
+            if *else_block == old {
+                *else_block = new;
+            }
+        }
+        Terminator::Switch { cases, default, .. } => {
+            for (_, t) in cases.iter_mut() {
+                if *t == old {
+                    *t = new;
+                }
+            }
+            if *default == old {
+                *default = new;
+            }
+        }
+        _ => {}
+    }
+    if let Some(sb) = func.blocks.iter_mut().find(|b| b.id == old) {
+        for i in sb.instructions.iter_mut() {
+            if let Instruction::Phi { incomings, .. } = i {
+                for (_, p) in incomings.iter_mut() {
+                    if *p == pred {
+                        *p = new;
+                    }
+                }
+            }
+        }
+    }
+}
