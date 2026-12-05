@@ -613,9 +613,9 @@ fn an_alias_box_keeps_its_payload_alive_until_the_shell_is_freed() {
     assert_exact_clean(&f);
 }
 
-/// A box that is returned (or otherwise moved) keeps the payload with the lowerer.
+/// A box that is returned (or otherwise moved) owns the payload from then on (stage 9b-4: the pass supplies it).
 #[test]
-fn an_alias_box_that_escapes_leaves_its_payload_to_the_lowerer() {
+fn an_alias_box_that_escapes_takes_its_payloads_reference() {
     let mut t = temps(1, Type::Str);
     t.push((Temp(1), any_val()));
     let f = run_one(func(
@@ -632,7 +632,7 @@ fn an_alias_box_that_escapes_leaves_its_payload_to_the_lowerer() {
         t,
         any_val(),
     ));
-    assert_eq!(count(&f, false), 1, "untouched");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
 }
 
 /// An unbox that projects (`Fresh`) is an owned value; one that aliases the box's payload (`Borrowed`) is
@@ -799,4 +799,26 @@ fn a_modelled_unbox_whose_result_class_is_not_taken_leaves_the_container_alone()
         Type::Int64,
     ));
     assert!(matches!(f.blocks[0].instructions.last(), Some(Instruction::Release { val: Temp(0), .. })), "{f:#?}");
+}
+
+/// Stage 9b-4 (owner box): a string boxed to `AnyVal` that is returned (not a transient argument box) owns
+/// its payload; `lin_box_str` takes no reference, so the pass hands the payload's reference to the box as a
+/// consume. The payload's last use is the box: it moves, no RC. A payload used again afterwards is retained.
+#[test]
+fn an_escaping_box_owns_its_payload() {
+    for (later_use, retains) in [(false, 0), (true, 1)] {
+        let mut t = vec![(Temp(0), Type::Str), (Temp(1), any_val()), (Temp(2), Type::Int64)];
+        t.push((Temp(3), Type::Int64));
+        let mut instrs = vec![
+            Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: Type::Str },
+            Instruction::Retain { val: Temp(0), ty: Type::Str },
+            Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: Type::Str, to_ty: any_val() },
+        ];
+        if later_use {
+            instrs.push(Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::StringLength, args: vec![Temp(0)], ret_ty: Type::Int64 });
+        }
+        instrs.push(Instruction::Release { val: Temp(0), ty: Type::Str });
+        let f = run_one(func(vec![blk(0, instrs, Terminator::Return(Some(Temp(1))))], vec![], t, any_val()));
+        assert_eq!((count(&f, true), count(&f, false)), (retains, retains), "later_use={later_use}\n{f:#?}");
+    }
 }
