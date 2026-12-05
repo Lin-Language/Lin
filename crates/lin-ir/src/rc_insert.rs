@@ -199,6 +199,14 @@ fn box_audit(func: &LinFunction, out: &mut BTreeMap<String, usize>) {
             Terminator::Return(Some(t)) if boxes.contains_key(t) => {
                 uses.entry(*t).or_default().insert("return");
             }
+            Terminator::TailCall { args, .. } => {
+                for a in args.iter().filter(|a| boxes.contains_key(a)) {
+                    uses.entry(*a).or_default().insert("tail-call");
+                }
+            }
+            Terminator::CondJump { cond: t, .. } | Terminator::Switch { val: t, .. } if boxes.contains_key(t) => {
+                uses.entry(*t).or_default().insert("branch");
+            }
             _ => {}
         }
     }
@@ -278,16 +286,16 @@ pub(crate) struct Cx<'a> {
     shelled: HashSet<Temp>,
     /// Alias roots (`Copy` / `Bind` / identity `Coerce`, unmanaged types included) of every temp.
     alias_root: HashMap<Temp, Temp>,
+    /// Boxes proven to OWN their payload (see [`owner_boxes`]): a positive property, not "no shell free seen".
+    owner_boxes: HashSet<Temp>,
 }
 
 impl Cx<'_> {
-    /// A box of a string / array / map that is NOT a transient borrow (`box_parent`) and whose shell is never
-    /// freed on its own: the lowerer ends its life with a full release (or hands it on), so the box OWNS its
-    /// payload. The box is the third state of the lifecycle model (alias / owner / moved): `lin_box_str` and
-    /// friends take no reference themselves, so the pass supplies the payload's reference at the box, as a
-    /// consume of the payload.
+    /// A box of a string / array / map that owns its payload: `lin_box_str` and friends take no reference, so
+    /// the pass supplies the payload's reference at the box (a consume of the payload) and the lowerer's full
+    /// release (or a move to a return / container) of the box balances it. Decided by [`owner_boxes`].
     fn owning_box(&self, dst: &Temp, from_ty: &Type, to_ty: &Type) -> bool {
-        alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && !self.box_parent.contains_key(dst) && !self.is_shelled(*dst)
+        alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && self.owner_boxes.contains(dst)
     }
 
     /// Is the shell of `t`, or of any alias of it, freed on its own?
@@ -331,6 +339,108 @@ fn conv_def(cx: &Cx, src: Temp, from: &Type, to: &Type) -> Option<Def> {
 /// Payload types a `Box` conversion takes no reference to (`lin_box_str` / `lin_box_array` / `lin_box_map`).
 fn alias_boxed(ty: &Type) -> bool {
     matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. })
+}
+
+/// The boxes (`Coerce` + `ConvKind::Box` of a string / array / map) that OWN their payload. Positive check
+/// over the box's flow group: the box, every alias of it (`Copy` / `Bind` / identity `Coerce`) and every phi
+/// it feeds or is fed by. The group owns when something in it reaches a full `Release`, a `Return` or a
+/// container / cell / global / closure store, and nothing in it is ever the subject of a shell free or of a
+/// guarded release (as the freed value or as the `other` operand), and no member is passed to a call whose
+/// result is shell-freed (the callee may hand the box straight back, and the free would take our box with
+/// it). A read-only box with no ending, a transient borrow (`box_parent`), and anything unclear stay with the
+/// lowerer.
+fn owner_boxes(func: &LinFunction, box_parent: &HashMap<Temp, Temp>) -> HashSet<Temp> {
+    let mut boxes: Vec<Temp> = Vec::new();
+    let mut uf = Uf { parent: HashMap::new() };
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        match i {
+            Instruction::Coerce { dst, from_ty, to_ty, .. } if alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) => {
+                boxes.push(*dst);
+            }
+            _ => {}
+        }
+        match i {
+            Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
+            Instruction::Coerce { dst, src, from_ty, to_ty } if conv::plan(from_ty, to_ty).is_none() => uf.union(*dst, *src),
+            Instruction::Phi { dst, incomings, .. } => {
+                for (t, _) in incomings {
+                    uf.union(*dst, *t);
+                }
+            }
+            _ => {}
+        }
+    }
+    if boxes.is_empty() {
+        return HashSet::new();
+    }
+    let mut g = |t: Temp| uf.find(t);
+    let mut tainted: HashSet<Temp> = HashSet::new();
+    let mut ended: HashSet<Temp> = HashSet::new();
+    // pass 1: shell frees and guarded releases taint, endings mark
+    for b in &func.blocks {
+        for i in &b.instructions {
+            match i {
+                Instruction::FreeBoxShell { val } => {
+                    tainted.insert(g(*val));
+                }
+                Instruction::FreeBoxShellIfDistinct { val, other } | Instruction::ReleaseIfDistinct { val, other } | Instruction::ReleaseRawIfDistinct { val, other, .. } => {
+                    tainted.insert(g(*val));
+                    tainted.insert(g(*other));
+                }
+                Instruction::Release { val, .. } => {
+                    ended.insert(g(*val));
+                }
+                Instruction::IndexSet { value, .. } | Instruction::FieldSet { value, .. } | Instruction::CellSet { value, .. } | Instruction::GlobalValSet { value, .. } => {
+                    ended.insert(g(*value));
+                }
+                Instruction::MakeArray { elements, spreads, .. } => {
+                    for e in elements.iter().chain(spreads.iter().map(|(_, t)| t)) {
+                        ended.insert(g(*e));
+                    }
+                }
+                Instruction::MakeObject { fields, spreads, computed_fields, .. } => {
+                    for (_, v) in fields {
+                        ended.insert(g(*v));
+                    }
+                    for v in spreads {
+                        ended.insert(g(*v));
+                    }
+                    for (_, v) in computed_fields {
+                        ended.insert(g(*v));
+                    }
+                }
+                Instruction::MakeClosure { captures, .. } => {
+                    for c in captures {
+                        ended.insert(g(*c));
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &b.terminator {
+            Terminator::Return(Some(t)) => {
+                ended.insert(g(*t));
+            }
+            // handed to the next iteration's parameter slot: not an ending the pass models for a box
+            Terminator::TailCall { args, .. } => {
+                for a in args {
+                    tainted.insert(g(*a));
+                }
+            }
+            _ => {}
+        }
+    }
+    // pass 2: a member passed to a call whose result group is tainted
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        if let Instruction::Call { dst, args, .. } = i {
+            if tainted.contains(&g(*dst)) {
+                for a in args {
+                    tainted.insert(g(*a));
+                }
+            }
+        }
+    }
+    boxes.into_iter().filter(|b| !box_parent.contains_key(b) && ended.contains(&g(*b)) && !tainted.contains(&g(*b))).collect()
 }
 
 fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a> {
@@ -382,7 +492,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
     }
     let temps: Vec<Temp> = uf.parent.keys().copied().collect();
     let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
-    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone() };
+    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new() };
     let mut box_parent = HashMap::new();
     'cand: for (dst, src) in candidates {
         if def_count.get(&dst) != Some(&1) {
@@ -508,7 +618,8 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
     for (c, p) in clones {
         box_parent.entry(c).or_insert(p);
     }
-    Cx { arity, box_parent, shelled, alias_root }
+    let owner_boxes = owner_boxes(func, &box_parent);
+    Cx { arity, box_parent, shelled, alias_root, owner_boxes }
 }
 
 fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)> {

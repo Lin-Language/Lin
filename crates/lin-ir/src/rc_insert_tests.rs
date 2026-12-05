@@ -822,3 +822,45 @@ fn an_escaping_box_owns_its_payload() {
         assert_eq!((count(&f, true), count(&f, false)), (retains, retains), "later_use={later_use}\n{f:#?}");
     }
 }
+
+/// Review of #339: a box that is only read (no full release, return or store) is not an owner, so its
+/// payload is left to the lowerer; a box whose phi is shell-freed is not an owner either; a box passed to a
+/// call whose result is shell-freed is not an owner (the callee may hand the same shell back).
+#[test]
+fn a_box_is_an_owner_only_when_it_reaches_an_ending_and_is_never_shelled() {
+    let build = |end: &str| {
+        let t = vec![(Temp(0), Type::Str), (Temp(1), any_val()), (Temp(2), any_val()), (Temp(3), Type::Int64), (Temp(4), any_val())];
+        let mut instrs = vec![
+            Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: Type::Str },
+            Instruction::Retain { val: Temp(0), ty: Type::Str },
+            Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: Type::Str, to_ty: any_val() },
+        ];
+        let term = match end {
+            // only read by a borrowing intrinsic
+            "read" => {
+                instrs.push(Instruction::CallIntrinsic { dst: Temp(3), intrinsic: Intrinsic::GetTag, args: vec![Temp(1)], ret_ty: Type::Int64 });
+                Terminator::Return(Some(Temp(3)))
+            }
+            // passed to a call whose result is shell-freed
+            "call-shelled" => {
+                instrs.push(Instruction::Call { dst: Temp(2), callee: CallTarget::Named("ext_id".into()), args: vec![Temp(1)], ret_ty: any_val() });
+                instrs.push(Instruction::FreeBoxShellIfDistinct { val: Temp(1), other: Temp(2) });
+                instrs.push(Instruction::Release { val: Temp(1), ty: any_val() });
+                Terminator::Return(Some(Temp(2)))
+            }
+            // returned
+            _ => Terminator::Return(Some(Temp(1))),
+        };
+        instrs.push(Instruction::Release { val: Temp(0), ty: Type::Str });
+        let rets = if end == "return" { any_val() } else if end == "read" { Type::Int64 } else { any_val() };
+        run_one(func(vec![blk(0, instrs, term)], vec![], t, rets))
+    };
+    // returned: payload moves into the box, no RC
+    let f = build("return");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
+    // read only / shelled: untouched (the lowerer's retain and release stay)
+    for (end, releases) in [("read", 1), ("call-shelled", 2)] {
+        let f = build(end);
+        assert_eq!((count(&f, true), count(&f, false)), (1, releases), "{end}\n{f:#?}");
+    }
+}

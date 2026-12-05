@@ -441,6 +441,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         if std::env::var("LIN_OWNERSHIP_SHADOW").is_ok() {
             emit_ownership_shadow_report(&ir_module, &opts.source_path.to_string_lossy());
         }
+        lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &cg.import_ret_alias);
         lin_ir::repr::run(&mut ir_module);
         if lin_ir::rc_insert::enabled() {
             lin_ir::rc_insert::run(&mut ir_module);
