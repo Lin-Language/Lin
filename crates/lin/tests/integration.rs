@@ -43022,3 +43022,67 @@ print("done")
         }
     }
 }
+
+/// Review of #339: an alias box is an owner only when it, or an alias of it, positively reaches a full
+/// release, a return or a store, and is never shell-freed. Leak detector on, flag off and on, all four runs
+/// must print the same lines.
+#[test]
+fn test_rc_insert_box_ownership_is_a_positive_property() {
+    // (1) a phi of a box and a scalar whose result is shell-freed by the caller (`if c then s else 0`)
+    let phi = r#"import { print } from "std/io"
+val pick = (c: Boolean, n: Int32): String | Int32 =>
+  val s = "p${n}"
+  if c then s else 0
+val use = (c: Boolean, n: Int32): Int32 =>
+  val r = pick(c, n)
+  print(r)
+  0
+use(true, 1)
+use(false, 2)
+use(true, 3)
+"#;
+    // (2) the identity function over a union parameter, called with a string boxed at the call site, and a
+    // box passed to a call whose result is shelled
+    let identity = r#"import { print } from "std/io"
+val idu = (x: String | Int32): String | Int32 => x
+val twice = (x: String | Int32): (String | Int32)[] => [x, x]
+val use = (n: Int32): Int32 =>
+  val s = "i${n}"
+  val a = idu(s)
+  val b = twice(s)
+  print(a)
+  print(b)
+  print(s)
+  0
+use(1)
+use(2)
+"#;
+    // (3) a box that is only read (printed through a union parameter), never returned or stored
+    let read_only = r#"import { print } from "std/io"
+val show = (x: String | Int32): Null =>
+  print(x)
+val use = (n: Int32): Int32 =>
+  val s = "r${n}"
+  val xs = ["a${n}", "b"]
+  show(s)
+  show(xs[0])
+  show(n)
+  0
+use(1)
+use(2)
+"#;
+    for src in [phi, identity, read_only] {
+        let mut reference: Option<Vec<String>> = None;
+        for asan in [false, true] {
+            for insert in [false, true] {
+                if let Some(output) = run_asan_case(src, asan, insert, asan) {
+                    match &reference {
+                        None => reference = Some(output),
+                        Some(r) => assert_eq!(&output, r, "insert={insert} asan={asan}\n{src}"),
+                    }
+                }
+            }
+        }
+        assert!(reference.is_some_and(|r| !r.is_empty()));
+    }
+}

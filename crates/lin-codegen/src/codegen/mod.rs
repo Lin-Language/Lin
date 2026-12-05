@@ -186,6 +186,9 @@ pub struct Codegen<'ctx> {
     /// `elide_rc` for the main module so Named calls to imported functions are recognized as
     /// non-interference when all touched parameters have Borrow/Inout convention.
     pub import_named_convs: HashMap<String, Vec<lin_ir::ir::Convention>>,
+    /// Per exported symbol of the already-compiled import modules: may its result alias one of its arguments?
+    /// (`lin_ir::box_shell`). Absent means unknown.
+    pub import_ret_alias: HashMap<String, bool>,
 }
 
 impl<'ctx> Codegen<'ctx> {
@@ -231,6 +234,7 @@ impl<'ctx> Codegen<'ctx> {
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
+            import_ret_alias: HashMap::new(),
         }
     }
 
@@ -452,6 +456,9 @@ impl<'ctx> Codegen<'ctx> {
         // shape as the main module. Stores the per-temp repr table on each `func.repr` for codegen
         // to consume at DECIDE / ASSUME sites, and (debug builds) asserts the oracle + verifier.
         lin_ir::repr::run(&mut ir_module);
+        // After `repr::run`: the rewrite needs to know which temps are `TaggedVal` boxes.
+        let ret_alias = lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &self.import_ret_alias);
+        self.import_ret_alias.extend(ret_alias);
         // Pass the accumulated import conventions: an import can call functions from other
         // already-compiled imports (e.g. route_scanner calls timetable.departureTime).
         // By this point `self.import_named_convs` already contains all previously compiled

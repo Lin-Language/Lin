@@ -1,3 +1,3 @@
 build: lin_panic=1 lin_string_release=3 lin_sumnode_alloc=3
-main: lin_alloc=2 lin_box_int64=1 lin_closure_release=2 lin_sumnode_release=2 lin_tagged_free_box_if_distinct=1
+main: lin_alloc=2 lin_box_int64=1 lin_closure_release=2 lin_sumnode_release=2 lin_tagged_free_box=1
 sumIds: lin_sumnode_release=4
