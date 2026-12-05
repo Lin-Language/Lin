@@ -34,6 +34,7 @@ fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Ty
         coverage_origin: None,
         substr_fuse: HashMap::new(),
         getset_fuse: HashSet::new(),
+        rc_inserted: false,
     }
 }
 
@@ -438,4 +439,120 @@ fn a_view_that_feeds_a_loop_phi_and_crosses_a_call_is_pinned() {
         arr(),
     ));
     assert_exact_clean(&f);
+}
+
+/// Review of #333: the closure may sit inside a container argument, not only be the argument.
+#[test]
+fn code_reachable_through_containers_counts() {
+    use lin_check::types::LambdaSet;
+    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top };
+    let rec = Type::object(std::iter::once(("handler".to_string(), fun.clone())).collect());
+    for ty in [
+        Type::Array(Box::new(fun.clone())),
+        rec.clone(),
+        Type::Union(vec![rec.clone(), Type::Null]),
+        Type::Array(Box::new(rec)),
+        Type::Map { key: Box::new(Type::Str), value: Box::new(fun.clone()), name: None },
+        Type::FixedArray(vec![Type::Int32, fun]),
+    ] {
+        assert!(crate::rc_insert::can_hold_code(&ty), "{ty:?}");
+    }
+    assert!(!crate::rc_insert::can_hold_code(&arr()));
+    assert!(!crate::rc_insert::can_hold_code(&Type::Array(Box::new(Type::Array(Box::new(Type::Int32))))));
+}
+
+fn any_val() -> Type {
+    Type::TypeVar(u32::MAX)
+}
+
+fn names(f: &LinFunction) -> Vec<&'static str> {
+    f.blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .map(|i| match i {
+            Instruction::Retain { .. } => "retain",
+            Instruction::Release { .. } => "release",
+            Instruction::FreeBoxShell { .. } => "shell",
+            Instruction::FreeBoxShellIfDistinct { .. } => "shell?",
+            Instruction::Coerce { .. } => "coerce",
+            Instruction::Call { .. } => "call",
+            _ => "-",
+        })
+        .collect()
+}
+
+/// A string boxed to `AnyVal` for a call argument (the dominant boxing pattern): the box takes no
+/// reference, the callee only borrows it, the lowerer frees the shell. The payload's last use is the shell
+/// free, so its release must come after it, never before the call.
+#[test]
+fn an_alias_box_keeps_its_payload_alive_until_the_shell_is_freed() {
+    let mut t = temps(1, Type::Str);
+    t.push((Temp(1), any_val()));
+    t.push((Temp(2), Type::Int64));
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: Type::Str },
+                Instruction::Retain { val: Temp(0), ty: Type::Str },
+                Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: Type::Str, to_ty: any_val() },
+                Instruction::Call { dst: Temp(2), callee: CallTarget::Direct(FuncId(6)), args: vec![Temp(1)], ret_ty: Type::Int64 },
+                Instruction::FreeBoxShellIfDistinct { val: Temp(1), other: Temp(2) },
+                Instruction::Release { val: Temp(0), ty: Type::Str },
+                Instruction::Release { val: Temp(0), ty: Type::Str },
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![],
+        t,
+        Type::Int64,
+    ));
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// A box that is returned (or otherwise moved) keeps the payload with the lowerer.
+#[test]
+fn an_alias_box_that_escapes_leaves_its_payload_to_the_lowerer() {
+    let mut t = temps(1, Type::Str);
+    t.push((Temp(1), any_val()));
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: Type::Str },
+                Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: Type::Str, to_ty: any_val() },
+                Instruction::Release { val: Temp(0), ty: Type::Str },
+            ],
+            Terminator::Return(Some(Temp(1))),
+        )],
+        vec![],
+        t,
+        any_val(),
+    ));
+    assert_eq!(count(&f, false), 1, "untouched");
+}
+
+/// An unbox that projects (`Fresh`) is an owned value; one that aliases the box's payload (`Borrowed`) is
+/// pinned with the pass's own reference.
+#[test]
+fn an_unbox_to_a_managed_value_is_owned_or_pinned_from_the_conversion_table() {
+    let mut t = vec![(Temp(0), any_val()), (Temp(1), arr()), (Temp(2), Type::Int64)];
+    t.push((Temp(3), Type::Null));
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: any_val() },
+                Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: any_val(), to_ty: arr() },
+                len(2, 1),
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![],
+        t,
+        Type::Int64,
+    ));
+    // the unboxed array is an alias of the box's payload: one retain at the read, one release after its use
+    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "{f:#?}");
 }

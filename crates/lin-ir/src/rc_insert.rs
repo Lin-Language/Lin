@@ -187,7 +187,119 @@ fn is_alias_coerce(from_ty: &Type, to_ty: &Type) -> bool {
     conv::plan(from_ty, to_ty).is_none() && managed_ty(from_ty) && managed_ty(to_ty)
 }
 
-fn defs_of(func: &LinFunction, instr: &Instruction) -> Vec<(Temp, Def)> {
+/// Per-function facts the tables need besides the instruction itself.
+pub(crate) struct Cx<'a> {
+    arity: &'a HashMap<FuncId, usize>,
+    /// Boxes of a managed, alias-boxed payload (a string / array / map: `lin_box_str` etc. take NO
+    /// reference) whose every use is a borrow: `box temp -> the payload temp`. The shell is freed by
+    /// the lowerer's `FreeBoxShell*`; the payload's count is the pass's, and it must stay alive until the
+    /// box's last use, so every use of the box is also a borrow of the payload.
+    box_parent: HashMap<Temp, Temp>,
+    /// Boxes whose 16-byte shell is freed on its own (`FreeBoxShell*`): an unbox alias of such a box
+    /// inherits the payload's reference, which the pass cannot model.
+    shelled: HashSet<Temp>,
+}
+
+/// What a representation-changing `Coerce`/`Unbox` of a managed value gives, from the conversion table
+/// (`conv::convert`), when the pass can model it; `None` leaves the class to the lowerer.
+///
+/// * `Unbox` with a `Fresh` result projects into a new value: an owned +1, the box is only read.
+/// * `Unbox` with a `Borrowed` result aliases the payload of the box: the pass pins it with its own
+///   reference at the read, which stays valid however the lowerer then frees the box (unless the box's
+///   shell is freed alone, which hands the payload's reference to the alias: not modelled).
+/// * The projections (`AnonObjectProject`, `SealedRecordReproject`, `FlatArrayRestride`,
+///   `NestedArrayReproject`) build a fresh value from a borrowed source.
+fn conv_def(cx: &Cx, src: Temp, from: &Type, to: &Type) -> Option<Def> {
+    use conv::{ConvKind::*, Ownership::*};
+    let p = conv::convert(from, to)?;
+    if !managed_ty(to) {
+        return None;
+    }
+    match (p.kind, p.result) {
+        (Unbox, Fresh) => Some(Def::Owned),
+        (Unbox, Borrowed) if !cx.shelled.contains(&src) => Some(Def::RetainAtDef),
+        (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
+        _ => None,
+    }
+}
+
+/// Payload types a `Box` conversion takes no reference to (`lin_box_str` / `lin_box_array` / `lin_box_map`).
+fn alias_boxed(ty: &Type) -> bool {
+    matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. })
+}
+
+fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a> {
+    let mut shelled = HashSet::new();
+    let mut candidates: Vec<(Temp, Temp)> = Vec::new();
+    for b in &func.blocks {
+        for i in &b.instructions {
+            match i {
+                Instruction::FreeBoxShell { val } | Instruction::FreeBoxShellIfDistinct { val, .. } => {
+                    shelled.insert(*val);
+                }
+                Instruction::Coerce { dst, src, from_ty, to_ty } if alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) => {
+                    candidates.push((*dst, *src));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut def_count: HashMap<Temp, usize> = HashMap::new();
+    for b in &func.blocks {
+        for i in &b.instructions {
+            for d in crate::liveness::instr_use_def(i).1 {
+                *def_count.entry(d).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut box_parent = HashMap::new();
+    'cand: for (dst, src) in candidates {
+        if def_count.get(&dst) != Some(&1) {
+            continue;
+        }
+        for b in &func.blocks {
+            for i in &b.instructions {
+                if !crate::liveness::instr_use_def(i).0.contains(&dst) {
+                    continue;
+                }
+                let ok = match i {
+                    // a call to a Lin function (never a runtime symbol, whose result may alias its
+                    // argument) that is not a partial application; the callee only borrows the box
+                    Instruction::Call { callee, ret_ty, args, .. } => {
+                        !matches!(ret_ty, Type::Function { .. })
+                            && match callee {
+                                CallTarget::Direct(_) => true,
+                                CallTarget::Named(n) => !n.starts_with("lin_"),
+                                CallTarget::Indirect(_) => false,
+                            }
+                            && args.contains(&dst)
+                    }
+                    Instruction::Binary { .. } => true,
+                    Instruction::FreeBoxShell { val } => *val == dst,
+                    Instruction::FreeBoxShellIfDistinct { val, other } => *val == dst && *other != dst,
+                    _ => false,
+                };
+                if !ok {
+                    continue 'cand;
+                }
+            }
+            let term_uses = match &b.terminator {
+                Terminator::Return(Some(t)) => *t == dst,
+                Terminator::CondJump { cond, .. } => *cond == dst,
+                Terminator::Switch { val, .. } => *val == dst,
+                Terminator::TailCall { args, .. } => args.contains(&dst),
+                _ => false,
+            };
+            if term_uses {
+                continue 'cand;
+            }
+        }
+        box_parent.insert(dst, src);
+    }
+    Cx { arity, box_parent, shelled }
+}
+
+fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)> {
     use Instruction::*;
     let one = |t: Temp, d: Def| vec![(t, d)];
     match instr {
@@ -198,9 +310,14 @@ fn defs_of(func: &LinFunction, instr: &Instruction) -> Vec<(Temp, Def)> {
         Copy { dst, .. } | Bind { dst, .. } => one(*dst, Def::Alias),
         Phi { dst, .. } => one(*dst, Def::Phi),
         Unary { .. } | Binary { .. } => vec![],
-        Coerce { dst, from_ty, to_ty, .. } => {
+        Coerce { dst, src, from_ty, to_ty } => {
             if is_alias_coerce(from_ty, to_ty) {
                 one(*dst, Def::Alias)
+            } else if cx.box_parent.contains_key(dst) {
+                // the box is an unmanaged temp whose payload is kept alive through `box_parent`
+                vec![]
+            } else if let Some(d) = conv_def(cx, *src, from_ty, to_ty) {
+                one(*dst, d)
             } else {
                 one(*dst, Def::Unknown("conversion"))
             }
@@ -278,12 +395,16 @@ fn defs_of(func: &LinFunction, instr: &Instruction) -> Vec<(Temp, Def)> {
         Retain { .. } | Release { .. } | FreeBoxShell { .. } | FreeBoxShellIfDistinct { .. } | ReleaseIfDistinct { .. } | ReleaseRawIfDistinct { .. } => vec![],
         CloneBox { dst, .. } => one(*dst, Def::Unknown("clone box")),
         IsType { .. } | SumTagEq { .. } | HasPattern { .. } | MatchesSchema { .. } => vec![],
-        Box { dst, .. } | Unbox { dst, .. } => one(*dst, Def::Unknown("box/unbox")),
+        Box { dst, .. } => one(*dst, Def::Unknown("box")),
+        Unbox { dst, val, result_ty } => match conv_def(cx, *val, &ty_of(func, *val), result_ty) {
+            Some(d) => one(*dst, d),
+            None => one(*dst, Def::Unknown("unbox")),
+        },
         Panic { .. } | DebugDeclare { .. } => vec![],
     }
 }
 
-fn uses_of(func: &LinFunction, instr: &Instruction, arity: &HashMap<FuncId, usize>) -> Vec<(Temp, Use)> {
+fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)> {
     use Instruction::*;
     let mut v: Vec<(Temp, Use)> = Vec::new();
     match instr {
@@ -295,9 +416,10 @@ fn uses_of(func: &LinFunction, instr: &Instruction, arity: &HashMap<FuncId, usiz
             v.push((*lhs, Use::Borrow));
             v.push((*rhs, Use::Borrow));
         }
-        Coerce { src, from_ty, to_ty, .. } => {
+        Coerce { dst, src, from_ty, to_ty } => {
             if !is_alias_coerce(from_ty, to_ty) {
-                v.push((*src, Use::Unknown("conversion")));
+                let modelled = cx.box_parent.contains_key(dst) || conv_def(cx, *src, from_ty, to_ty).is_some();
+                v.push((*src, if modelled { Use::Borrow } else { Use::Unknown("conversion") }));
             }
         }
         Call { callee, args, ret_ty, .. } => {
@@ -307,7 +429,7 @@ fn uses_of(func: &LinFunction, instr: &Instruction, arity: &HashMap<FuncId, usiz
             // only the lowerer's scope end knows. A direct call that supplies every parameter is not one.
             let may_capture = matches!(ret_ty, Type::Function { .. })
                 && match callee {
-                    CallTarget::Direct(f) => arity.get(f).is_none_or(|n| args.len() < *n),
+                    CallTarget::Direct(f) => cx.arity.get(f).is_none_or(|n| args.len() < *n),
                     _ => !runtime,
                 };
             let consumed: &[usize] = match callee {
@@ -431,10 +553,33 @@ fn uses_of(func: &LinFunction, instr: &Instruction, arity: &HashMap<FuncId, usiz
             v.push((*other, Use::Unknown("if-distinct")));
         }
         IsType { val, .. } | SumTagEq { val, .. } | HasPattern { val, .. } | MatchesSchema { val, .. } => v.push((*val, Use::Borrow)),
-        Box { val, .. } | Unbox { val, .. } => v.push((*val, Use::Unknown("box/unbox"))),
+        Box { val, .. } => v.push((*val, Use::Unknown("box"))),
+        Unbox { val, result_ty, .. } => {
+            // the box is not a class; a managed source of an unbox does not occur
+            if conv_def(cx, *val, &ty_of(func, *val), result_ty).is_none() {
+                v.push((*val, Use::Unknown("unbox")));
+            }
+        }
         Panic { msg } => v.push((*msg, Use::Borrow)),
     }
+    // every use of an alias box is also a borrow of its payload, so the payload outlives the box
+    let extra: Vec<(Temp, Use)> = v.iter().filter_map(|(t, _)| cx.box_parent.get(t).map(|p| (*p, Use::Borrow))).collect();
+    v.extend(extra);
     v
+}
+
+/// Whether a value of this type can reach code to run: a function, stream, iterator or handle, anything
+/// boxed or unresolved (`AnyVal`, a union with such an arm, a generic), or a container of those (an array
+/// of closures, a record with a function field, a server config with a handler, a nullable inner).
+pub(crate) fn can_hold_code(ty: &Type) -> bool {
+    match ty {
+        Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(_) | Type::Named(_) | Type::TypeVar(_) => true,
+        Type::Array(e) => can_hold_code(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(can_hold_code),
+        Type::Object { fields, .. } => fields.values().any(can_hold_code),
+        Type::Map { value, .. } => can_hold_code(value),
+        _ => matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Boxed(_)),
+    }
 }
 
 /// Whether an instruction may mutate or free what a borrowed view points into.
@@ -450,13 +595,7 @@ fn clobbers(func: &LinFunction, instr: &Instruction) -> bool {
         // argument can hold code: a function, stream, iterator, handle or boxed (`AnyVal`/union/generic)
         // argument makes it a clobber.
         CallIntrinsic { intrinsic, args, .. } => {
-            let may_run_code = args.iter().any(|a| {
-                let ty = ty_of(func, *a);
-                matches!(
-                    ty,
-                    Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(_) | Type::Named(_)
-                ) || matches!(lin_check::classify::classify(&ty), lin_check::classify::TypeClass::Boxed(_))
-            });
+            let may_run_code = args.iter().any(|a| can_hold_code(&ty_of(func, *a)));
             may_run_code
                 || match intrinsic_conventions(intrinsic) {
                     Some(c) => !(c.params.iter().all(|p| *p == Convention::Borrow) && c.vararg.is_none_or(|v| v == Convention::Borrow)),
@@ -588,6 +727,7 @@ impl Eff {
 }
 
 pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<FuncId, usize>) {
+    let cx = &build_cx(func, arity);
     if func.blocks.is_empty() {
         return;
     }
@@ -642,7 +782,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     }
     for b in &func.blocks {
         for i in &b.instructions {
-            for (t, d) in defs_of(func, i) {
+            for (t, d) in defs_of(func, i, cx) {
                 let Some(c) = cls(t) else { continue };
                 match d {
                     Def::Alias => {}
@@ -688,7 +828,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                     }
                 }
             }
-            for (t, u) in uses_of(func, i, arity) {
+            for (t, u) in uses_of(func, i, cx) {
                 if let (Some(c), Use::Unknown(why)) = (cls(t), u) {
                     mark(&mut classes[c], why);
                 }
@@ -855,7 +995,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
         let mut be = Vec::with_capacity(b.instructions.len());
         for i in &b.instructions {
             let mut e = Eff::default();
-            for (t, u) in uses_of(func, i, arity) {
+            for (t, u) in uses_of(func, i, cx) {
                 let Some(c) = cls(t) else { continue };
                 if !classes[c].ok() || classes[c].immortal() {
                     continue;
@@ -872,7 +1012,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                     }
                 }
             }
-            for (t, d) in defs_of(func, i) {
+            for (t, d) in defs_of(func, i, cx) {
                 if d == Def::Alias {
                     continue;
                 }
@@ -1198,6 +1338,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     }
     stats.retains += n_ret;
     stats.releases += n_rel;
+    func.rc_inserted = true;
 }
 
 /// Redirect the edge `pred -> old` to `new`, fixing the phis of `old`.
