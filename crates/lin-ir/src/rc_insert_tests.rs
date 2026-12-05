@@ -772,3 +772,31 @@ fn a_union_read_feeding_an_alias_returning_intrinsic_leaves_its_container_to_the
     assert!(matches!(f.blocks[0].instructions.last(), Some(Instruction::Release { val: Temp(0), .. })), "{f:#?}");
     assert_eq!(count(&f, false), 1);
 }
+
+/// Review of #336 (4): a modelled unbox keeps the container only if the unbox's result class is taken. Here
+/// the alias flows into a `Box` (left to the lowerer), so the alias outlives the read and the container stays
+/// with the lowerer, its release last.
+#[test]
+fn a_modelled_unbox_whose_result_class_is_not_taken_leaves_the_container_alone() {
+    let ct = Type::Array(Box::new(union_elem()));
+    let t = vec![(Temp(0), ct.clone()), (Temp(1), union_elem()), (Temp(2), Type::Str), (Temp(3), any_val()), (Temp(4), Type::Int64), (Temp(5), Type::Int64)];
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: union_elem() },
+                Instruction::Const { dst: Temp(4), val: Const::Int(0, Type::Int64) },
+                Instruction::Index { dst: Temp(1), object: Temp(0), key: Temp(4), obj_ty: ct.clone(), key_ty: Type::Int64, result_ty: union_elem(), nonneg: false, proven_inbounds: false },
+                Instruction::Coerce { dst: Temp(2), src: Temp(1), from_ty: union_elem(), to_ty: Type::Str },
+                Instruction::Box { dst: Temp(3), val: Temp(2), ty: Type::Str },
+                Instruction::CallIntrinsic { dst: Temp(5), intrinsic: Intrinsic::GetTag, args: vec![Temp(3)], ret_ty: Type::Int64 },
+                Instruction::Release { val: Temp(0), ty: ct },
+            ],
+            Terminator::Return(Some(Temp(5))),
+        )],
+        vec![],
+        t,
+        Type::Int64,
+    ));
+    assert!(matches!(f.blocks[0].instructions.last(), Some(Instruction::Release { val: Temp(0), .. })), "{f:#?}");
+}

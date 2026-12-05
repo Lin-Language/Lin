@@ -705,7 +705,7 @@ pub(crate) fn can_hold_code(ty: &Type) -> bool {
 }
 
 /// Whether an instruction may mutate or free what a borrowed view points into.
-pub(crate) fn clobbers(func: &LinFunction, instr: &Instruction) -> bool {
+pub(crate) fn clobbers(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
     use Instruction::*;
     match instr {
         // A runtime intrinsic that only reads all of its operands (a length, a comparison, a string
@@ -717,7 +717,7 @@ pub(crate) fn clobbers(func: &LinFunction, instr: &Instruction) -> bool {
         // argument can hold code: a function, stream, iterator, handle or boxed (`AnyVal`/union/generic)
         // argument makes it a clobber.
         CallIntrinsic { intrinsic, args, .. } => {
-            let may_run_code = args.iter().any(|a| can_hold_code(&ty_of(func, *a)));
+            let may_run_code = args.iter().any(|a| types.get(a).is_some_and(can_hold_code));
             may_run_code
                 || match intrinsic_conventions(intrinsic) {
                     Some(c) => !(c.params.iter().all(|p| *p == Convention::Borrow) && c.vararg.is_none_or(|v| v == Convention::Borrow)),
@@ -1020,6 +1020,23 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                 }
             }
         }
+        // A union read accepted as an instant use because its unbox is modelled: if the unbox's result class
+        // is NOT taken after all (it escapes to something the pass leaves to the lowerer), the alias outlives
+        // the container's last use, so the container is not taken either.
+        for b in &func.blocks {
+            for i in &b.instructions {
+                if let Instruction::Coerce { dst, src, from_ty, to_ty } = i {
+                    if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox)) && managed_ty(to_ty) {
+                        if let (Some(dc), Some(pc)) = (cls(*dst), cx.box_parent.get(src).and_then(|p| cls(*p))) {
+                            if classes[dc].bad.is_some() && classes[pc].bad.is_none() {
+                                classes[pc].bad = Some("unbox alias of a read is not taken");
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // A tail call stores an argument into a parameter slot, and codegen's back edge treats a slot either
         // exactly (the pass's protocol, `tco_exact_slots`) or by its own alias heuristics: the slot's parameter
         // class and the class of the argument it receives must be taken together or not at all.
@@ -1281,7 +1298,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             }
             for k in (0..effs[b].len()).rev() {
                 let e = &effs[b][k];
-                if clobbers(func, &func.blocks[b].instructions[k]) {
+                if clobbers(&func.temp_types, &func.blocks[b].instructions[k]) {
                     let mut across = live.clone();
                     for c in e.used() {
                         across.set(c);
