@@ -143,8 +143,8 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`scan`](#scan) | `<T, U>(T[], U, (U, T) -> U) -> U[]` | Reduce returning all intermediate values |
 | [`set`](#set-array) | `<T>(T[], Int32, T) -> Null` | Set an element by index in place |
 | [`slice`](#slice) | `<T>(T[], Int32, Int32 = length(arr)) -> T[]` | Sub-buffer copy; preserves element type; `end` optional, negatives count from end |
-| [`sort`](#sort) | `<T>(T[], (T, T) -> Int32) -> T[]` | Return sorted copy using comparator |
-| [`sortBy`](#sortBy) | `<T, K>(T[], (T) -> K) -> T[]` | Return sorted copy using key extractor |
+| [`sort`](#sort) | `<T>(T[], (T, T) -> Int32) -> T[]` | Sorted copy via a comparator of two elements (descending, multi-key, custom) |
+| [`sortBy`](#sortBy) | `<T, K>(T[], (T) -> K) -> T[]` | Sorted copy, ascending by a key function of one element (number/string key) |
 | [`sum`](#sum) | `(Number[]) -> Number` | Sum all elements |
 | [`unique`](#unique) | `<T>(T[]) -> T[]` | Remove duplicate elements (deep equality) |
 | [`zip`](#zip) | `<A, B>(A[], B[]) -> [A, B][]` | Pair elements by index |
@@ -1590,7 +1590,7 @@ max([42])                   // 42
 val maxBy: <T>(arr: T[], f: (T) -> Number) -> T
 ```
 
-Returns the element of `arr` for which `f` produces the largest value. The array must be non-empty. Generic over the element type `T`: `f` is checked against the element type, and the result is a bare `T`.
+Returns the element of `arr` for which `f` produces the largest value. The array must be non-empty. `f` is a key function like [`sortBy`](#sortBy)'s, but must return a number. Generic over the element type `T`: `f` is checked against the element type, and the result is a bare `T`.
 
 ```txt
 [{ "name": "Alice", "age": 30 }, { "name": "Bob", "age": 25 }]
@@ -1621,7 +1621,7 @@ min([42])                   // 42
 val minBy: <T>(arr: T[], f: (T) -> Number) -> T
 ```
 
-Returns the element of `arr` for which `f` produces the smallest value. The array must be non-empty. Generic over the element type `T`: `f` is checked against the element type, and the result is a bare `T`.
+Returns the element of `arr` for which `f` produces the smallest value. The array must be non-empty. `f` is a key function like [`sortBy`](#sortBy)'s, but must return a number. Generic over the element type `T`: `f` is checked against the element type, and the result is a bare `T`.
 
 ```txt
 [{ "name": "Alice", "age": 30 }, { "name": "Bob", "age": 25 }]
@@ -1764,16 +1764,45 @@ Returns a copy of the elements in the half-open range `[start, end)`. `end` is o
 val sort: <T>(arr: T[], compare: (T, T) -> Int32) -> T[]
 ```
 
-Returns a new array with elements sorted according to `compare`. The comparator must return a negative number if the first argument should come first, a positive number if the second should come first, and `0` if they are equal. Does not modify `arr`. Generic over the element type `T`: the comparator is checked against the array's element type (a mistyped comparator is a compile error), and the result is a `T[]` that preserves the element type. The sort is **stable** (equal elements keep their input order).
+Sorts with a **comparator** — a function of **two** elements that says which comes first. (Compare [`sortBy`](#sortBy), which takes a **key function** of **one** element.) The comparator must return a negative number if the first argument should come first, a positive number if the second should come first, and `0` if they are equal. Does not modify `arr`. Generic over the element type `T`: the comparator is checked against the array's element type (a mistyped comparator is a compile error), and the result is a `T[]` that preserves the element type. The sort is **stable** (equal elements keep their input order) and O(n log n); the comparator is called O(n log n) times.
+
+Use `sort` when `sortBy` can't express the order: **descending** order, **multi-field** ordering or tie-breaks, or any custom ordering. To sort ascending by one field, `sortBy` is shorter.
 
 ```txt
 [3, 1, 4, 1, 5].sort((a, b) => a - b)   // [1, 1, 3, 4, 5]
-[3, 1, 4, 1, 5].sort((a, b) => b - a)   // [5, 4, 3, 1, 1]
+[3, 1, 4, 1, 5].sort((a, b) => b - a)   // [5, 4, 3, 1, 1]  (descending: swap a and b)
 
 [{ "n": 3 }, { "n": 1 }, { "n": 2 }]
   .sort((a, b) => a["n"] - b["n"])
 // [{ "n": 1 }, { "n": 2 }, { "n": 3 }]
 ```
+
+Strings can't be subtracted, so compare them with `<`/`>`. A multi-key comparator checks each field in turn and falls through to the next one on a tie:
+
+```txt
+val people = [
+  { "name": "Cara", "last": "Smith", "age": 30 },
+  { "name": "Ann", "last": "Jones", "age": 25 },
+  { "name": "Bob", "last": "Smith", "age": 25 },
+  { "name": "Dan", "last": "Jones", "age": 30 }
+]
+
+// last name A→Z, then oldest first
+people.sort((a, b) =>
+  if a["last"] < b["last"] then -1
+  else if a["last"] > b["last"] then 1
+  else b["age"] - a["age"]
+)
+// Dan Jones (30), Ann Jones (25), Cara Smith (30), Bob Smith (25)
+
+// last name Z→A (descending strings)
+people.sort((a, b) =>
+  if a["last"] > b["last"] then -1 else if a["last"] < b["last"] then 1 else 0
+)
+// Cara, Bob (Smith), Ann, Dan (Jones): ties keep input order
+```
+
+See also: [`sortBy`](#sortBy).
 
 ---
 
@@ -1783,7 +1812,27 @@ Returns a new array with elements sorted according to `compare`. The comparator 
 val sortBy: <T, K>(arr: T[], f: (T) -> K) -> T[]
 ```
 
-Returns a new array sorted in ascending order by the key extracted by `f`. Keys are compared using Lin's natural ordering (numbers numerically, strings lexicographically). Does not modify `arr`. Generic over the element type `T` and the key type `K`: `f` is checked against the element type and its key type `K` is inferred, while the result is a `T[]` that preserves the element type. `K` may be any comparable type (e.g. `Int32`, `Float64`, `String`).
+Sorts **ascending** by a **key function** — a function of **one** element that returns the value to sort on. (Compare [`sort`](#sort), which takes a **comparator** of **two** elements.) Each key is computed **once per element** (the pairs are sorted, then unpacked), not on every comparison, so an expensive key costs n calls rather than O(n log n). The sort is **stable** (elements with equal keys keep their input order). Does not modify `arr`. Generic over the element type `T` and the key type `K`: `f` is checked against the element type and `K` is inferred, while the result is a `T[]` that preserves the element type.
+
+Use `sortBy` for "sort by a field". The same task both ways:
+
+```txt
+people.sortBy(p => p["age"])                   // key function: one element
+people.sort((a, b) => a["age"] - b["age"])     // comparator: two elements
+// both: Ann (25), Bob (25), Cara (30), Dan (30)
+```
+
+**Supported keys.** Keys are compared with Lin's natural ordering:
+
+- **Numbers** (`Int32`, `Int64`, `Float64`, …) compare numerically; integers and floats mix by value.
+- **Strings** compare byte by byte, so uppercase sorts before lowercase (`"Z"` before `"a"`) and digit strings sort as text (`"10"` before `"9"`).
+- **Booleans, arrays and objects are not ordered** as keys: every such key compares equal, so the array comes back in its input order, with no error. Map them to a number or string first (`b => if b then 1 else 0`), or use `sort`. A key of `[last, first]` does **not** give a multi-key sort.
+- Keys of different types (e.g. an `AnyVal` key that is sometimes a number and sometimes a string) are ordered by an unspecified internal rule. Use a single key type.
+- A `NaN` key compares equal to every key, so the order is undefined when `NaN` keys are present.
+
+**Descending.** `sortBy` is ascending only. For numeric keys, negate the key: `people.sortBy(p => -p["age"])` (stable, so equal ages keep input order). For strings or anything else, use `sort` with the arguments swapped. Appending `.reverse()` also gives descending order, but it puts ties in reverse input order too, so the result is no longer stable.
+
+**Multiple keys.** Use a `sort` comparator (see [`sort`](#sort)). Alternatively, because `sortBy` is stable, you can chain sorts from the least to the most significant key: `people.sortBy(p => p["name"]).sortBy(p => p["last"])` sorts by last name, then first name.
 
 ```txt
 ["banana", "apple", "cherry"].sortBy(s => s)
@@ -1792,7 +1841,12 @@ Returns a new array sorted in ascending order by the key extracted by `f`. Keys 
 [{ "name": "Bob", "age": 25 }, { "name": "Alice", "age": 30 }]
   .sortBy(p => p["name"])
 // [{ "name": "Alice", "age": 30 }, { "name": "Bob", "age": 25 }]
+
+people.sortBy(p => -p["age"])
+// Cara (30), Dan (30), Ann (25), Bob (25)
 ```
+
+See also: [`sort`](#sort), [`minBy`](#minBy) / [`maxBy`](#maxBy) (same key-function style, numeric keys only).
 
 ---
 
