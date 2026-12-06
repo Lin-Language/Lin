@@ -60,8 +60,9 @@ pub fn run(module: &mut LinModule) {
     if std::env::var("LIN_NO_CSE").is_ok() {
         return;
     }
+    let writes = crate::rc_elide::Writes::build(module);
     for func in &mut module.functions {
-        run_fn(func);
+        run_fn(func, &writes);
     }
 }
 
@@ -102,7 +103,7 @@ enum ResultRepr {
     Concrete, // raw concrete pointer (Array*, String*, Object*) or scalar
 }
 
-fn run_fn(func: &mut LinFunction) {
+fn run_fn(func: &mut LinFunction, writes: &crate::rc_elide::Writes) {
     // Collect replacements: (block_idx, instr_idx) → new_src temp.
     // We collect first, then apply, to avoid borrow conflicts.
     let mut replacements: Vec<(usize, usize, Temp, Temp)> = Vec::new(); // (bi, ii, old_dst, new_src)
@@ -136,8 +137,26 @@ fn run_fn(func: &mut LinFunction) {
         // work: if m1 and m2 are both loaded from `outer["a"]`, we need the two GVGet(outer)
         // temps to have the same alias root so the source_map entries match.
         let mut gvget_canon: HashMap<usize, Temp> = HashMap::new();
+        // slot_of: alias root of a read of a mutable module slot (`GlobalValGet`) or a captured
+        // cell (`CellGet`) -> that variable (slot, or `Writes::CELL`).
+        let mut slot_of: HashMap<Temp, usize> = HashMap::new();
 
         for (ii, instr) in block.instructions.iter().enumerate() {
+            // A call (or cell store) that may assign a mutable variable, directly, through a callee, or
+            // through a stored closure, makes every read through that variable's earlier loads stale.
+            if matches!(instr, Instruction::Call { .. } | Instruction::CallIntrinsic { .. } | Instruction::CellSet { .. }) {
+                let mut keys: Vec<usize> = slot_of.values().copied().collect();
+                keys.sort_unstable();
+                keys.dedup();
+                for k in keys {
+                    if !writes.may_write(&func.temp_types, instr, k) {
+                        continue;
+                    }
+                    let roots: HashSet<Temp> = slot_of.iter().filter(|(_, v)| **v == k).map(|(t, _)| *t).collect();
+                    avail.retain(|(o, _, _), r| !roots.contains(o) && !roots.contains(&r.obj));
+                    gvget_canon.remove(&k);
+                }
+            }
             match instr {
                 Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, .. } => {
                     let obj_root = alias_root(*object, &alias_map);
@@ -387,6 +406,15 @@ fn run_fn(func: &mut LinFunction) {
             // After processing the instruction: if any available read's obj temp was
             // REDEFINED by this instruction, invalidate it.
             let (_uses, defs) = instr_use_def(instr);
+            match instr {
+                Instruction::GlobalValGet { dst, slot, immutable: false, .. } => {
+                    slot_of.insert(alias_root(*dst, &alias_map), *slot);
+                }
+                Instruction::CellGet { dst, .. } => {
+                    slot_of.insert(*dst, crate::rc_elide::Writes::CELL);
+                }
+                _ => {}
+            }
             for def in &defs {
                 // Invalidate any available read whose obj is this defined temp.
                 invalidate_by_obj_exact(&mut avail, *def);
