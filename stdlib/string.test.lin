@@ -420,6 +420,11 @@ val s = suite("std/string", [
     expect("5".padStart(3)).toBe("  5")
   ]),
 
+  test("padStart and padEnd with an empty pad return the input unchanged", () => [
+    expect("a".padStart(3, "")).toBe("a"),
+    expect("a".padEnd(3, "")).toBe("a")
+  ]),
+
   test("padEnd pads right with character", () => [
     expect("hi".padEnd(5, ".")).toBe("hi...")
   ]),

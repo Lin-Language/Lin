@@ -2017,8 +2017,18 @@ fn fmt_interp(parts: &[StringPart]) -> String {
                 }
             }
             StringPart::Expr(e) => {
-                // Inner expression uses fmt_expr at no particular indent.
-                out.push_str(&format!("${{{}}}", fmt_expr(e, false, "")));
+                // Inner expression uses fmt_expr at no particular indent. An interpolation must
+                // stay on one source line (the lexer does not continue a `${ ... }` across a
+                // newline), so when the width/author-driven layout would break a literal inside
+                // it (an array of more than 4 atoms, say) fall back to the single-line rendering.
+                let mut inner = fmt_expr(e, false, "");
+                if inner.contains('\n') {
+                    let inline = fmt_inline(e);
+                    if !inline.contains('\n') {
+                        inner = inline;
+                    }
+                }
+                out.push_str(&format!("${{{}}}", inner));
             }
         }
     }
@@ -3241,5 +3251,15 @@ mod tests {
             assert_eq!(out, src, "formatter changed {src:?}");
             assert_eq!(out, format(&out), "formatter not idempotent for {src:?}");
         }
+    }
+    /// An array literal of more than four atoms is laid out one element per line; inside a
+    /// `${ ... }` that produced a newline the lexer cannot continue across (the formatted file no
+    /// longer compiled, and a second pass corrupted it further). An interpolation stays on one line.
+    #[test]
+    fn interpolated_long_array_stays_on_one_line() {
+        let src = "val s = \"a ${toString([1, 2, 3, 4, 5])} b ${f([1, 1, 2, 2, 1], [3, 1, 3, 2, 1])}\"\n";
+        let out = format(src);
+        assert!(!out.contains("\n  1,"), "interpolation was broken across lines:\n{out}");
+        assert_eq!(out, format(&out), "formatter not idempotent:\n{out}");
     }
 }

@@ -1,0 +1,10 @@
+ctr {"x": 1, "name": "ctr"} {"x": 2, "name": "ctr"} {"x": 3, "name": "ctr"}
+ctr2 {"x": 4, "name": "ctr"} {"x": 99, "name": "ctr"}
+acc null {"x": 1, "tag": null} {"x": 2, "tag": "s"}
+compose n2
+twice {"x": 4, "name": "t"}
+adders [{"x": 11, "name": "ad"}, {"x": 12, "name": "ad"}, {"x": 13, "name": "ad"}]
+fold {"x": 6, "name": "f"}
+capArr [{"x": 1, "name": "a"}, {"x": 2, "name": "z"}, {"x": 3, "name": "z"}] [{"x": 1, "name": "a"}, {"x": 2, "name": "z"}, {"x": 3, "name": "z"}] 3
+while [{"x": 0, "tag": "e"}, {"x": 1, "tag": null}, {"x": 2, "tag": "e"}, {"x": 3, "tag": null}]
+nested {"x": 6, "tag": "n5"}
