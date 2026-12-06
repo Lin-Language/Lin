@@ -44363,9 +44363,7 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
             let bin_path = ws.join(format!("target/lin_test_{}", id));
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             if asan {
                 cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
             }
@@ -44561,9 +44559,7 @@ forward2({ "name": "n", "addr": { "street": "main" } })
         let bin_path = ws.join(format!("target/lin_test_{}", id));
         fs::write(&src_path, src).unwrap();
         let mut cmd = lin_cmd();
-        if insert {
-            cmd.env("LIN_RC_INSERT", "1");
-        }
+        cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
         if asan {
             cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
         }

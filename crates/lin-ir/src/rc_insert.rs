@@ -63,7 +63,7 @@ pub fn dump_final_if_requested(module: &LinModule) {
 
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LIN_RC_INSERT").map(|v| v != "0" && !v.is_empty()).unwrap_or(true))
+    *ON.get_or_init(|| std::env::var("LIN_RC_INSERT").map(|v| v != "0").unwrap_or(true))
 }
 
 #[derive(Default, Debug)]
@@ -2502,6 +2502,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
         }
     }
+    func.rc_taken = cls_of.iter().filter(|(_, c)| classes[**c].ok()).map(|(t, _)| *t).collect();
     func.alias_boxes = cx.ubox_payload.iter().filter(|(b, _)| cls(**b).is_some_and(|c| classes[c].ok())).map(|(b, p)| (*b, *p)).collect();
 }
 

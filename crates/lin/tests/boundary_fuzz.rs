@@ -451,7 +451,7 @@ const REPS_1: &[&str] = &[];
 const REPS_4: &[&str] = &["a", "b", "c", "d"];
 
 /// Build env for the LEGACY hand-placed RC path (`LIN_RC_INSERT=0`); the default is now the insertion pass (oracle 7).
-const RC_INSERT_ON: &[(&str, &str)] = &[("LIN_RC_INSERT", "0")];
+const RC_LEGACY: &[(&str, &str)] = &[("LIN_RC_INSERT", "0")];
 
 /// Per-repetition leak of `src` relative to its own single-repetition run: the difference of live
 /// allocations between 4 repetitions and 1, so one-time initialisation cancels.
@@ -532,7 +532,7 @@ fn check(chains: &[Chain]) -> Result<(), String> {
     // Oracle 7 (`LIN_RC_INSERT=0`): the legacy path must agree with the default (insertion) path, and its
     // own chain-free baseline, on output and (below) on per-repetition leaks.
     if std::env::var_os("LIN_FUZZ_RC_INSERT").is_some() {
-        let on = build_and_run(&chain_src, RC_INSERT_ON, None)
+        let on = build_and_run(&chain_src, RC_LEGACY, None)
             .map_err(|e| format!("oracle 7 (LIN_RC_INSERT=0 build/run): {e}"))?;
         if on.stdout != chain.stdout {
             return Err(format!(
@@ -554,9 +554,9 @@ fn check(chains: &[Chain]) -> Result<(), String> {
             ));
         }
         if std::env::var_os("LIN_FUZZ_RC_INSERT").is_some() {
-            let g_chain = growth_env(&chain_src, rt, RC_INSERT_ON)
+            let g_chain = growth_env(&chain_src, rt, RC_LEGACY)
                 .map_err(|e| format!("oracle 7 (rc_insert leak-count build/run): {e}"))?;
-            let g_base = growth_env(&base_src, rt, RC_INSERT_ON)
+            let g_base = growth_env(&base_src, rt, RC_LEGACY)
                 .map_err(|e| format!("GENERATOR: baseline rc_insert leak-count run: {e}"))?;
             if g_chain != g_base {
                 return Err(format!(
@@ -671,7 +671,7 @@ val body = (i: Int32): Null =>
 val reps = length(args())
 range(0, reps).for(i => body(i))
 "#;
-    for envs in [&[][..], RC_INSERT_ON] {
+    for envs in [&[][..], RC_LEGACY] {
         assert_eq!(growth_env(src, &rt, envs).unwrap(), 0, "leak per call (env {envs:?})");
     }
 }

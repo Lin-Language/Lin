@@ -89,11 +89,11 @@ fn check(name: &str, tag: &str, envs: &[(&str, &str)]) {
 macro_rules! adversarial_programs {
     ($($name:ident),* $(,)?) => {
         const PROGRAMS: &[&str] = &[$(stringify!($name)),*];
-        mod default_rc {
-            $(#[test] fn $name() { super::check(stringify!($name), "default", &[("LIN_RC_INSERT", "0")]); })*
+        mod legacy_rc {
+            $(#[test] fn $name() { super::check(stringify!($name), "legacy", &[("LIN_RC_INSERT", "0")]); })*
         }
-        mod rc_insert {
-            $(#[test] fn $name() { super::check(stringify!($name), "rcinsert", &[("LIN_RC_INSERT", "1")]); })*
+        mod insertion_pass {
+            $(#[test] fn $name() { super::check(stringify!($name), "insertion", &[("LIN_RC_INSERT", "1")]); })*
         }
     };
 }
