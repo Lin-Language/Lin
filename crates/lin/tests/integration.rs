@@ -44800,3 +44800,11 @@ print(b)
 "#);
     assert_eq!(out, vec!["[]", "7", "6", "[1, 3]"]);
 }
+
+// Diagnostics print an array of a union with parentheses: `(Int32 | Null)[]`, not `Int32 | Null[]`.
+#[test]
+fn test_diagnostic_parenthesises_array_of_union() {
+    let err = run_expect_err("val src: (Int32 | Null)[] = [1, null]\nval b: Int32[] = src\n");
+    assert!(err.contains("got (Int32 | Null)[]"), "{err}");
+    assert!(!err.contains("Int32 | Null[]"), "{err}");
+}

@@ -1527,6 +1527,14 @@ thread_local! {
 /// Prefix marking a `TypedModule.sum_aliases` entry that records a union alias (no sum gate).
 pub const UNION_ALIAS_PREFIX: &str = "union:";
 
+impl Type {
+    /// Whether this type must be parenthesised as the operand of a postfix `[]` when displayed:
+    /// a union (`(A | B)[]`) or a non-opaque function type (`((Int32) => Int32)[]`).
+    fn needs_parens_in_postfix(&self) -> bool {
+        matches!(self, Type::Union(_) | Type::Function { opaque: false, .. })
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1545,6 +1553,10 @@ impl fmt::Display for Type {
             Type::Str => write!(f, "String"),
             Type::StrLit(s) => write!(f, "\"{}\"", s),
             Type::IntLit(n) => write!(f, "{}", n),
+            // The postfix `[]` binds tighter than `|` and `=>`, so a union / function element must
+            // be parenthesised: `(Int32 | Null)[]`, not `Int32 | Null[]` (which reads as
+            // `Int32 | (Null[])`). Mirrors the source formatter's `fmt_type`.
+            Type::Array(inner) if inner.needs_parens_in_postfix() => write!(f, "({})[]", inner),
             Type::Array(inner) => write!(f, "{}[]", inner),
             Type::FixedArray(types) => {
                 write!(f, "[")?;
@@ -1580,7 +1592,13 @@ impl fmt::Display for Type {
                     if i > 0 {
                         write!(f, " | ")?;
                     }
-                    write!(f, "{}", t)?;
+                    // A function member is parenthesised, or its return would absorb the
+                    // following members: `((Int32) => Int32) | Null`.
+                    if matches!(t, Type::Function { opaque: false, .. }) {
+                        write!(f, "({})", t)?;
+                    } else {
+                        write!(f, "{}", t)?;
+                    }
                 }
                 Ok(())
             }
@@ -1716,5 +1734,33 @@ mod module_tag_tests {
         assert_eq!(Type::rel_module_path("/home/alice/shared/x.lin", root), "../shared/x.lin");
         // The embedded stdlib is already canonical.
         assert_eq!(Type::rel_module_path("std/io", root), "std/io");
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::{LambdaSet, Type};
+
+    fn func(params: Vec<Type>, ret: Type) -> Type {
+        let required = params.len();
+        Type::Function { params, ret: Box::new(ret), required, lset: LambdaSet::Top, opaque: false }
+    }
+
+    /// `[]` binds tighter than `|` and `=>`: union / function elements are parenthesised, and a
+    /// function member of a union is parenthesised so its return does not absorb later members.
+    #[test]
+    fn display_parenthesises_by_precedence() {
+        let int_or_null = Type::Union(vec![Type::Int32, Type::Null]);
+        assert_eq!(Type::Array(Box::new(int_or_null.clone())).to_string(), "(Int32 | Null)[]");
+        assert_eq!(Type::Array(Box::new(Type::Array(Box::new(int_or_null)))).to_string(), "(Int32 | Null)[][]");
+        assert_eq!(Type::Union(vec![Type::Int32, Type::Array(Box::new(Type::Str))]).to_string(), "Int32 | String[]");
+        let f = func(vec![Type::Int32], Type::Int32);
+        assert_eq!(Type::Array(Box::new(f.clone())).to_string(), "((Int32) => Int32)[]");
+        assert_eq!(Type::Union(vec![f, Type::Null]).to_string(), "((Int32) => Int32) | Null");
+        assert_eq!(
+            func(vec![Type::Int32], Type::Union(vec![Type::Str, Type::Null])).to_string(),
+            "(Int32) => String | Null"
+        );
+        assert_eq!(Type::Array(Box::new(Type::Str)).to_string(), "String[]");
     }
 }
