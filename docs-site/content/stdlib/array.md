@@ -291,8 +291,11 @@ Return a new array with all `null` elements removed.
 val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[]
 ```
 
-Stable, O(n log n) sort (bottom-up merge sort, O(n) extra space). Equal elements keep their
-original input order, and it scales to large inputs. Does not mutate `arr`.
+Sort with a **comparator** of two elements, `(a, b) => Int32` (vs `sortBy`, which takes a key
+function of one element). Use `sort` for descending order, multi-field ordering/tie-breaks, or any
+custom ordering; for "sort ascending by one field" `sortBy` is shorter. Stable, O(n log n)
+(bottom-up merge sort, O(n) extra space; the comparator is called O(n log n) times). Equal
+elements keep their original input order. Does not mutate `arr`. See also: `sortBy`.
 - **`arr`** — the array to sort.
 - **`cmp`** — comparator `(a, b) => Int32`: negative if `a` sorts before `b`, positive if after, 0 if equal.
 - **Returns** a new sorted `T[]`; ties retain their original relative order.
@@ -303,22 +306,49 @@ original input order, and it scales to large inputs. Does not mutate `arr`.
 [3, 1, 4, 1, 5].sort((a, b) => a - b)   // [1, 1, 3, 4, 5]
 ```
 
+**Example:**
+
+```lin
+[3, 1, 4, 1, 5].sort((a, b) => b - a)   // [5, 4, 3, 1, 1] (descending)
+```
+
+**Example:**
+
+```lin
+people.sort((a, b) => if a["last"] < b["last"] then -1 else if a["last"] > b["last"] then 1 else b["age"] - a["age"])   // by last name, then oldest first
+```
+
 #### `sortBy`
 
 ```lin
 val sortBy = <T, K>(arr: T[], keyFn: (T) => K): T[]
 ```
 
-Stably sort `arr` by a key extracted from each element, comparing keys with Lin's natural
-`<`/`>` ordering. Does not mutate `arr`. (Paired with `searchBy`, which searches such an array.)
+Sort ascending by a **key function** of one element, `(item) => key` (vs `sort`, which takes a
+comparator of two elements). The best fit for "sort by a field": shorter than a comparator, and
+each key is computed once per element (decorate-sort-undecorate) rather than on every comparison.
+Stable; ascending only. Keys compare with Lin's natural ordering: numbers numerically (Int and
+Float mix by value), strings by byte (so "Z" < "a" and "10" < "9"). Booleans, arrays and objects
+are **not** ordered as keys: every such key compares equal, so the input order is kept unchanged —
+map them to a number or string first, or use `sort`. Keys of different types are ordered by an
+unspecified internal rule, so use a single key type. A NaN key compares equal to every key, so the
+order is undefined when NaN keys are present.
+Descending numbers: negate the key. Descending strings or multi-field: use `sort` (`.reverse()`
+also flips the order of ties). Does not mutate `arr`. See also: `sort`, `minBy`/`maxBy`, `searchBy`.
 - **`arr`** — the array to sort.
-- **`keyFn`** — maps an element to its (comparable) sort key `K`; must accept the element type `T`.
+- **`keyFn`** — maps an element to its sort key `K` (a number or string); must accept the element type `T`.
 - **Returns** a new `T[]` sorted ascending by key, ties in original order.
 
 **Example:**
 
 ```lin
 people.sortBy(p => p["name"])
+```
+
+**Example:**
+
+```lin
+people.sortBy(p => -p["age"])   // oldest first; equal ages keep input order
 ```
 
 ### Sortedarray search layer (binary search / bounds / sortedinsert)
@@ -473,6 +503,7 @@ val minBy = <T>(arr: T[], keyFn: (T) => Number): T
 ```
 
 Find the element with the smallest key under `keyFn`.
+Takes a key function like `sortBy`, but keys must be numbers.
 - **`arr`** — a non-empty array.
 - **`keyFn`** — maps an element to a `Number` key, compared with `<`; checked against the element type.
 - **Returns** the element whose key is smallest (the first such element on a tie).
@@ -484,6 +515,7 @@ val maxBy = <T>(arr: T[], keyFn: (T) => Number): T
 ```
 
 Find the element with the largest key under `keyFn`.
+Takes a key function like `sortBy`, but keys must be numbers.
 - **`arr`** — a non-empty array.
 - **`keyFn`** — maps an element to a `Number` key, compared with `>`; checked against the element type.
 - **Returns** the element whose key is largest (the first such element on a tie).
