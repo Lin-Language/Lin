@@ -16,6 +16,23 @@ mod ops;
 mod pattern;
 mod stmt;
 
+/// Transient checker state captured by `checker_state_snapshot` and rolled back by
+/// `restore_checker_state` when a speculative check is DISCARDED.
+pub(crate) struct CheckerSnapshot {
+    function_scope_depths: usize,
+    capture_frames: Vec<std::collections::HashSet<usize>>,
+    scope_depth: usize,
+    current_function: Option<String>,
+    in_tail_position: bool,
+    param_def_span_types: usize,
+    diagnostics: usize,
+    expr_type_records: usize,
+    span_type_map: usize,
+    solved_log: usize,
+    consumed_streams: std::collections::HashSet<usize>,
+    index_narrowings: Vec<crate::checker::expr::IndexNarrow>,
+}
+
 pub struct Checker {
     env: TypeEnv,
     diagnostics: Vec<Diagnostic>,
@@ -77,6 +94,8 @@ pub struct Checker {
     /// Global accumulator of TypeVar solutions discovered during inference.
     /// Populated by every call to collect_type_subs. Used by the zonking pass.
     solved_type_vars: std::collections::HashMap<u32, Type>,
+    /// Insertion order of `solved_type_vars` keys (it is insert-only), for speculative rollback.
+    solved_type_var_log: Vec<u32>,
     /// TypeVar IDs from imported module signatures. These are generic "any" slots
     /// that must never be solved to a concrete type in this module's zonking pass.
     protected_type_vars: std::collections::HashSet<u32>,
@@ -241,6 +260,7 @@ impl Checker {
             import_type_decls: std::collections::HashMap::new(),
             fully_resolved_import_paths: std::collections::HashSet::new(),
             solved_type_vars: std::collections::HashMap::new(),
+            solved_type_var_log: Vec::new(),
             protected_type_vars: std::collections::HashSet::new(),
             mutable_global_slots: std::collections::HashMap::new(),
             callback_declared_concrete: None,
@@ -640,37 +660,64 @@ impl Checker {
     /// phantom capture set (which would give a top-level function a spurious closure env and break
     /// its call ABI). Restore only ever TRUNCATES (never grows) — a clean attempt leaves the lengths
     /// unchanged, so this is a no-op on the success path.
-    pub(crate) fn checker_state_snapshot(&self) -> (usize, usize, usize, Option<String>, bool, usize, usize, usize) {
-        (
-            self.function_scope_depths.len(),
-            self.capture_stack.len(),
-            self.env.scope_depth(),
-            self.current_function.clone(),
-            self.in_tail_position,
-            // Drop any param def-site entries pushed by the discarded speculative attempt, so a
-            // failed hint can't leave a wrongly-typed parameter entry in `span_type_map` — only
-            // the kept attempt's params are recorded.
-            self.param_def_span_types.len(),
-            // Drop any shadow-error diagnostics pushed during a discarded speculative check.
-            // The `reported_shadow_spans` dedup set is intentionally NOT rolled back — keeping
-            // a site marked as "reported" prevents a re-checked site from emitting the diagnostic
-            // a second time on the committed path, but rolling it back would allow double-reporting.
-            self.diagnostics.len(),
-            // Drop expression-type records from the discarded attempt (LSP metadata).
-            self.expr_type_records.len(),
-        )
+    pub(crate) fn checker_state_snapshot(&self) -> CheckerSnapshot {
+        CheckerSnapshot {
+            function_scope_depths: self.function_scope_depths.len(),
+            // The capture KEYS of every open frame: a discarded attempt can record captures into
+            // enclosing frames (an inner function reading an outer local), which must not outlive it.
+            capture_frames: self.capture_stack.iter().map(|f| f.keys().copied().collect()).collect(),
+            scope_depth: self.env.scope_depth(),
+            current_function: self.current_function.clone(),
+            in_tail_position: self.in_tail_position,
+            // Drop param def-site entries pushed by the discarded attempt, so a failed hint can't
+            // leave a wrongly-typed parameter entry — only the kept attempt's params are recorded.
+            param_def_span_types: self.param_def_span_types.len(),
+            // Drop shadow-error diagnostics pushed by a discarded check. `reported_shadow_spans` is
+            // intentionally NOT rolled back: keeping a site marked reported prevents a double report.
+            diagnostics: self.diagnostics.len(),
+            // Drop expression-type / span-type records from the discarded attempt (LSP metadata).
+            expr_type_records: self.expr_type_records.len(),
+            span_type_map: self.span_type_map.len(),
+            // Type-variable bindings made by a discarded generic attempt (insert-only log).
+            solved_log: self.solved_type_var_log.len(),
+            // A discarded attempt may have CONSUMED a Stream; the retry re-infers the same argument,
+            // so the consumption must be rolled back or a single use is counted twice.
+            consumed_streams: self.consumed_streams.clone(),
+            // An attempt containing a call CLEARS the caller's index-place narrowings
+            // (`clear_index_narrowings_after_call`); restore them so the retry sees `m[k]` narrowed.
+            index_narrowings: self.index_narrowings.clone(),
+        }
     }
 
-    pub(crate) fn restore_checker_state(&mut self, snap: (usize, usize, usize, Option<String>, bool, usize, usize, usize)) {
-        let (fsd_len, cap_len, scope_len, cur_fn, tail, param_types_len, diag_len, expr_types_len) = snap;
-        self.function_scope_depths.truncate(fsd_len);
-        self.capture_stack.truncate(cap_len);
-        self.env.truncate_scopes(scope_len);
-        self.current_function = cur_fn;
-        self.in_tail_position = tail;
-        self.param_def_span_types.truncate(param_types_len);
-        self.diagnostics.truncate(diag_len);
-        self.expr_type_records.truncate(expr_types_len);
+    pub(crate) fn restore_checker_state(&mut self, snap: CheckerSnapshot) {
+        self.function_scope_depths.truncate(snap.function_scope_depths);
+        self.capture_stack.truncate(snap.capture_frames.len());
+        for (frame, keep) in self.capture_stack.iter_mut().zip(&snap.capture_frames) {
+            frame.retain(|k, _| keep.contains(k));
+        }
+        self.env.truncate_scopes(snap.scope_depth);
+        self.current_function = snap.current_function;
+        self.in_tail_position = snap.in_tail_position;
+        self.param_def_span_types.truncate(snap.param_def_span_types);
+        self.diagnostics.truncate(snap.diagnostics);
+        self.expr_type_records.truncate(snap.expr_type_records);
+        self.span_type_map.truncate(snap.span_type_map);
+        while self.solved_type_var_log.len() > snap.solved_log {
+            if let Some(id) = self.solved_type_var_log.pop() {
+                self.solved_type_vars.remove(&id);
+            }
+        }
+        self.consumed_streams = snap.consumed_streams;
+        self.index_narrowings = snap.index_narrowings;
+    }
+
+    /// Bind type variable `id` (first binding wins) and log it so a discarded speculative attempt
+    /// can undo it.
+    pub(crate) fn record_solved(&mut self, id: u32, ty: Type) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.solved_type_vars.entry(id) {
+            e.insert(ty);
+            self.solved_type_var_log.push(id);
+        }
     }
 
     pub(crate) fn types_compatible(&self, value: &Type, target: &Type) -> bool {
@@ -1012,4 +1059,47 @@ pub(crate) fn fn_annotation_is_opaque(ann: &lin_parse::ast::TypeExpr, params: &[
         && params.len() == 1
         && matches!(params[0], Type::TypeVar(n) if n == u32::MAX)
         && matches!(ret, Type::TypeVar(n) if *n == u32::MAX)
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::checker::expr::{IndexKey, IndexNarrow, PlacePath};
+    use crate::typed_ir::Capture;
+
+    /// A discarded speculative attempt must leave NO trace: the caller's index-place narrowings
+    /// (cleared by any call inside the attempt), type-variable bindings, span-type records,
+    /// captures added to enclosing frames, and consumed streams are all rolled back.
+    #[test]
+    fn restore_rolls_back_all_speculative_state() {
+        let mut c = Checker::new();
+        let path = PlacePath::Index(Box::new(PlacePath::Root("m".into())), IndexKey::StrLit("a".into()));
+        c.index_narrowings.push(IndexNarrow { path, ty: Type::Int32 });
+        c.capture_stack.push(std::collections::HashMap::new());
+        c.record_solved(1, Type::Int32);
+        c.span_type_map.push((Span::new(0, 0, 0), "T".into(), None));
+        c.consumed_streams.insert(7);
+
+        let snap = c.checker_state_snapshot();
+
+        // The discarded attempt.
+        c.index_narrowings.clear();
+        c.record_solved(2, Type::Bool);
+        c.record_solved(1, Type::Bool); // already bound: first binding wins, not logged
+        c.span_type_map.push((Span::new(0, 0, 0), "U".into(), None));
+        c.consumed_streams.insert(8);
+        c.capture_stack[0].insert(
+            3,
+            Capture { name: "x".into(), outer_slot: 3, is_mutable: false, ty: Type::Int32 },
+        );
+
+        c.restore_checker_state(snap);
+
+        assert_eq!(c.index_narrowings.len(), 1, "index narrowing restored");
+        assert_eq!(c.solved_type_vars.get(&1), Some(&Type::Int32));
+        assert!(!c.solved_type_vars.contains_key(&2), "discarded binding removed");
+        assert_eq!(c.span_type_map.len(), 1);
+        assert!(c.capture_stack[0].is_empty(), "capture added by the discarded attempt dropped");
+        assert!(c.consumed_streams.contains(&7) && !c.consumed_streams.contains(&8));
+    }
 }
