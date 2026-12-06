@@ -1032,7 +1032,7 @@ fn an_alias_box_class_ends_with_a_shell_free_and_a_retain_when_it_escapes() {
 fn a_union_captured_by_a_closure_and_read_afterwards_is_cloned() {
     let tag = Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::GetTag, args: vec![Temp(0)], ret_ty: Type::Int64 };
     let clo = Instruction::MakeClosure { dst: Temp(1), func: FuncId(9), captures: vec![Temp(0)], capture_kinds: vec![CaptureRelease::Tagged], ret_ty: Type::Null };
-    let fn_ty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top };
+    let fn_ty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
     let t = vec![(Temp(0), any_val()), (Temp(1), fn_ty), (Temp(2), Type::Int64)];
     let f = run_one(func(vec![blk(0, vec![union_call(0), clo, tag], Terminator::Return(Some(Temp(2))))], vec![], t, Type::Int64));
     assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(0), .. })), 1, "{f:#?}");
@@ -1086,7 +1086,7 @@ fn unaudited_union_uses_leave_the_class_to_the_lowerer() {
 #[test]
 fn guarded_frees_against_an_indirect_call_result_are_resolved() {
     let u = any_val();
-    let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top };
+    let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top, opaque: false };
     let mut f = func(
         vec![blk(
             0,
@@ -1152,7 +1152,7 @@ fn a_clone_of_a_borrowed_union_read_that_is_only_read_is_an_alias_unless_a_call_
 #[test]
 fn a_union_call_result_is_owned_only_when_the_callee_cannot_alias_its_argument() {
     let tag = |d: u32, v: u32| Instruction::CallIntrinsic { dst: Temp(d), intrinsic: Intrinsic::GetTag, args: vec![Temp(v)], ret_ty: Type::Int64 };
-    let fn_ty = Type::Function { params: vec![any_val()], ret: Box::new(any_val()), required: 1, lset: lin_check::types::LambdaSet::Top };
+    let fn_ty = Type::Function { params: vec![any_val()], ret: Box::new(any_val()), required: 1, lset: lin_check::types::LambdaSet::Top, opaque: false };
     let build = |callee: CallTarget| {
         let mut ps = vec![(Temp(2), any_val())];
         if matches!(callee, CallTarget::Indirect(_)) {

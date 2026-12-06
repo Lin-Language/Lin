@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn indirect_guards_resolve_only_when_no_function_may_return_an_alias() {
         let u = Type::TypeVar(u32::MAX);
-        let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top };
+        let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top, opaque: false };
         let mk = |forwarder: bool| {
             let mut c = caller(CallTarget::Indirect(Temp(7)));
             c.params.push((Temp(7), fn_ty.clone()));
@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn an_import_keeps_its_indirect_guards_until_the_whole_program_is_known() {
         let u = Type::TypeVar(u32::MAX);
-        let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top };
+        let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top, opaque: false };
         let mk = || {
             let mut c = caller(CallTarget::Indirect(Temp(7)));
             c.params.push((Temp(7), fn_ty.clone()));
