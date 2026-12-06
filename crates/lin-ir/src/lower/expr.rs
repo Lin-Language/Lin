@@ -420,6 +420,10 @@ pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
         TypedExpr::Call { .. } | TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. } => true,
         TypedExpr::Index { object: container, key, .. } => {
             matches!(container.ty(), Type::Map { .. })
+                // A string-keyed read of an OPEN (unsealed) record field whose type is `R | Null` (a generic wrapper `{ "v": T }`
+                // instantiated with `P | Null`): codegen's concrete open-object arm projects the slot into a raw nullable struct
+                // (#371), so a chained `w["v"]["x"]` takes the null-guarded offset path and is not registered a second time as a box.
+                || (matches!(container.ty(), Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(&key.ty()))
                 // A `(R | Null)[]` element read: codegen's array arm projects the element box into a raw
                 // nullable struct (`finish_owned_box_result`, #187), so `arr[i]["v"]` / `f(arr[i])` see a
                 // raw pointer, not a `TaggedVal` (the boxed Index path returned `null`).
@@ -2180,7 +2184,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // expression is a {String:T} Map index (lin_map_get → raw ptr) or a local variable/
             // parameter with NullableRecord type (type-seeded Packed(NullableRecord)). A general
             // lin_object_get on an unsealed Object returns a TaggedVal* (boxed union), NOT a raw
-            // pointer — that case must fall through to the existing lin_map_get path.
+            // pointer — that case must fall through to the existing lin_map_get path. (Exception, #371: an unsealed
+            // Object FIELD whose type is `R | Null` is projected by codegen into the raw nullable struct, so a read of it
+            // IS a raw pointer; `is_raw_nullable_ptr_expr` knows.)
             //
             // The union tag-dispatch in compile_ir_index reads the first byte as a tag — but for
             // a raw NullableRecord pointer the first byte is the sealed struct's refcount, NOT a
@@ -2373,6 +2379,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let obj_ty_is_sealed = is_sealed_scalar_repr(&obj_ty);
             let recv_is_map = index_receiver_is_map(&obj_ty);
             let obj_ty_for_nr = obj_ty.clone();
+            let key_ty_for_open = key_ty.clone();
             // Whether codegen's array path (`lin_array_get_tagged`) produces a FRESH +1 box for
             // this index — if so, the union relocation below must NOT clone it again (that leaks
             // the original box, once per evaluation). Read the ownership fact from the ownership
@@ -2396,7 +2403,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 && matches!(key.as_ref(), TypedExpr::StringLit(..))
                 && matches!(key_ty, Type::Str | Type::StrLit(_))
                 && !is_raw_nullable_ptr_expr(object);
-            let result_is_fresh_owned = boxed_nr_recv || matches!(
+            let result_is_fresh_owned = boxed_nr_recv
+                || crate::rc_exact::open_object_sealed_read(&obj_ty, &key_ty, result_type)
+                || matches!(
                 crate::ownership_verify::index_result_convention(&obj_ty, &key_ty),
                 crate::ir::Convention::Own
             );
@@ -2512,7 +2521,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // A `(T | Null)[]` read is the same: codegen's array arm reads the owned element box and
             // PROJECTS it to the raw nullable struct (`finish_owned_box_result`), a fresh +1 (#187).
             let recv_is_array = matches!(&obj_ty_for_nr, Type::Array(_) | Type::FixedArray(_));
-            if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array))
+            let recv_is_open_obj = matches!(&obj_ty_for_nr, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(&key_ty_for_open);
+            if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array || recv_is_open_obj))
                 || (recv_is_array && crate::repr::is_named_nullable_union(result_type))
             {
                 builder.register_owned(dst, result_type.clone());

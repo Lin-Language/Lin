@@ -648,7 +648,7 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
         // `unbox_tagged_val_to_type` whose sealed-target arm PROJECTS the boxed LinObject into a
         // fresh packed struct (boxing.rs:365 -> sealed_project_from). So the discriminator is the
         // RESULT type, not the array repr. A flat element is FlatScalar.
-        Instruction::Index { dst, obj_ty, result_ty, .. } => {
+        Instruction::Index { dst, obj_ty, key_ty, result_ty, .. } => {
             if sum_type_eligible(result_ty) {
                 // UNBOXED SUM TYPE (Stage 3): an `obj[k]` / `arr[i]` whose RESULT is a sum type is
                 // PROJECTED back into a fresh `*SumNode` by codegen — both the array arm
@@ -674,7 +674,9 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // object index (NestedPerson|Error → Addr|Null) keeps Boxed(Opaque) repr.
                 // A `(T | Null)[]` element read is projected to the raw nullable struct too
                 // (codegen's array arm, #187), so it is a NullableRecord as well.
-                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+                // A string-keyed read of an OPEN (unsealed) record field (a generic wrapper `{ "v": T }` with `T = P | Null`) is
+                // projected the same way (the concrete open-object arm of `compile_ir_index`).
+                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
             } else if is_named_nullable_union(result_ty) && matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
