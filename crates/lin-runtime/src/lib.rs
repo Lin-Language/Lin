@@ -4,7 +4,46 @@
 
 #[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: FastMiMalloc = FastMiMalloc;
+
+/// `mimalloc::MiMalloc` always routes through the `*_aligned` entry points, which cost ~25
+/// extra instructions per call over `mi_malloc`/`mi_zalloc`. Every Lin heap object needs at most
+/// 8-byte alignment (mimalloc's natural minimum), so take the plain entry points for that case
+/// and the aligned ones only for the rare over-aligned layout.
+#[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
+struct FastMiMalloc;
+
+#[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
+unsafe impl std::alloc::GlobalAlloc for FastMiMalloc {
+    #[inline]
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        if l.align() <= 8 {
+            libmimalloc_sys::mi_malloc(l.size()) as *mut u8
+        } else {
+            libmimalloc_sys::mi_malloc_aligned(l.size(), l.align()) as *mut u8
+        }
+    }
+    #[inline]
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if l.align() <= 8 {
+            libmimalloc_sys::mi_zalloc(l.size()) as *mut u8
+        } else {
+            libmimalloc_sys::mi_zalloc_aligned(l.size(), l.align()) as *mut u8
+        }
+    }
+    #[inline]
+    unsafe fn dealloc(&self, p: *mut u8, _l: std::alloc::Layout) {
+        libmimalloc_sys::mi_free(p as *mut std::ffi::c_void)
+    }
+    #[inline]
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        if l.align() <= 8 {
+            libmimalloc_sys::mi_realloc(p as *mut std::ffi::c_void, new_size) as *mut u8
+        } else {
+            libmimalloc_sys::mi_realloc_aligned(p as *mut std::ffi::c_void, new_size, l.align()) as *mut u8
+        }
+    }
+}
 
 #[cfg(feature = "leak-count")]
 pub mod leak_count;
