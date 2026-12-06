@@ -1274,6 +1274,22 @@ impl Checker {
                     }
                 }
             }
+            // A concrete expected return that mentions a LITERAL type (`StopId | Null` seeded
+            // from `val xs: (StopId | Null)[] = arr.map(c => …)`, ADR-127): check the body against
+            // it so a bare literal in a branch keeps its literal type instead of widening to
+            // `String`. Speculative, like the record case above.
+            None if !expected_ret.contains_type_var()
+                && super::expr::type_mentions_literal(expected_ret) =>
+            {
+                let snap = self.checker_state_snapshot();
+                match self.check_expr(body, expected_ret) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.restore_checker_state(snap);
+                        self.infer_expr(body)?
+                    }
+                }
+            }
             None if acc_ret_hint.is_some() => {
                 let hint = acc_ret_hint.as_ref().unwrap();
                 self.check_expr(body, hint)?

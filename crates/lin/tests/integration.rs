@@ -44684,3 +44684,54 @@ val f = (c: String): "r" =>
 "#);
     assert!(err.contains("Expected"), "{err}");
 }
+
+// ADR-127: a literal in an `if`/`match` branch, block tail or callback body keeps its literal type
+// when the expected type is a literal union mixed with other members (`StopId | Null`).
+#[test]
+fn test_literal_in_branch_checked_against_expected_literal_union() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type StopId = "r" | "o" | "y"
+type Port = 80 | 443
+val viaIf = (c: String): StopId | Null => if c == "r" then "r" else null
+val viaMatch = (c: String): StopId | Null =>
+  match c
+    is "o" => "o"
+    else => null
+val viaBlock = (c: String): StopId | Null =>
+  val y = "y"
+  if c == y then "y" else if c == "o" then "o" else null
+val port = (n: Int32): Port | Null => if n == 1 then 443 else null
+val direct: StopId | Null = "y"
+val arr: (StopId | Null)[] = ["r", null]
+val mapped: (StopId | Null)[] = ["r", "x"].map(c => if c == "r" then "r" else null)
+print(viaIf("r"))
+print(viaIf("q"))
+print(viaMatch("o"))
+print(viaBlock("y"))
+print(viaBlock("z"))
+print(port(1))
+print(direct)
+print(arr)
+print(mapped)
+"#);
+    assert_eq!(out, vec!["r", "null", "o", "y", "null", "443", "y", "[\"r\", null]", "[\"r\", null]"]);
+}
+
+#[test]
+fn test_literal_in_branch_rejects_non_member() {
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null => if c == "r" then "x" else null
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null =>
+  match c
+    is "r" => "q"
+    else => null
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+}

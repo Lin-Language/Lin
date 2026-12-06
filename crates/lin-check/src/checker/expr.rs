@@ -258,6 +258,15 @@ impl Checker {
                     format!("Expected type {}, got {}", expected, v),
                 ));
             }
+            // A union mixing integer literals with non-integer members (`Port | Null`, ADR-127):
+            // mirrors the string-literal rule below.
+            let members = self.flat_union_members(expected);
+            if members.len() > 1
+                && !members.iter().any(|m| m.is_numeric() || m.is_any_val())
+                && members.iter().any(|m| matches!(m, Type::IntLit(t) if t == v))
+            {
+                return Ok(TypedExpr::IntLit(*v, Type::IntLit(*v), *span));
+            }
         }
 
         // Suffixless numeric literal against an expected UNION (`Int64 | String`, `Float64 | Null`,
@@ -453,6 +462,17 @@ impl Checker {
                     format!("Expected type {}, got \"{}\"", expected, s),
                 ));
             }
+            // A union MIXING string literals with non-string members (`StopId | Null`, ADR-127):
+            // a literal equal to one of the string-literal members takes that member's `StrLit`,
+            // unless the union also admits any `String` (then the literal is fine as `String`).
+            // A non-member literal falls through and is rejected by the ordinary check.
+            let members = self.flat_union_members(expected);
+            if members.len() > 1
+                && !members.iter().any(|m| matches!(m, Type::Str) || m.is_any_val())
+                && members.iter().any(|m| matches!(m, Type::StrLit(t) if t == s))
+            {
+                return Ok(TypedExpr::StringLit(s.clone(), Type::StrLit(s.clone()), *span));
+            }
         }
 
         // Object-literal refinement against an expected object/union/named type. Pushing the
@@ -482,9 +502,16 @@ impl Checker {
             let nullable_map_target = matches!(expected, Type::Union(vs)
                 if vs.iter().any(|v| matches!(v, Type::Null))
                     && vs.iter().any(|v| matches!(v, Type::Map { .. })));
+            // Likewise against a nullable LITERAL union (`StopId | Null`, ADR-127): a bare
+            // literal in the other branch must be checked against the literal members, or it is
+            // inferred as `String` and rejected.
+            let literal_target = self
+                .flat_union_members(expected)
+                .iter()
+                .any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)));
             if expected_pushes_into_branches(expected)
                 && array_branches_pushable(expected, expr)
-                && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target)
+                && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target || literal_target)
             {
                 let in_tail = self.in_tail_position;
                 self.in_tail_position = false;
@@ -3792,6 +3819,19 @@ pub(crate) fn type_mentions_named(ty: &Type, name: &str) -> bool {
         Type::FixedArray(elems) | Type::Union(elems) => elems.iter().any(|e| type_mentions_named(e, name)),
         Type::Object { fields, .. } => fields.values().any(|f| type_mentions_named(f, name)),
         Type::Map { value, .. } => type_mentions_named(value, name),
+        _ => false,
+    }
+}
+
+/// Whether `ty` has a string/integer literal type as a VALUE position — itself, a union member, or
+/// an array/tuple element — rather than only inside a record field (a discriminant, which the
+/// record-literal paths already handle).
+pub(crate) fn type_mentions_literal(ty: &Type) -> bool {
+    match ty {
+        Type::StrLit(_) | Type::IntLit(_) => true,
+        Type::Array(inner) => type_mentions_literal(inner),
+        Type::FixedArray(elems) => elems.iter().any(type_mentions_literal),
+        Type::Union(variants) => variants.iter().any(type_mentions_literal),
         _ => false,
     }
 }
