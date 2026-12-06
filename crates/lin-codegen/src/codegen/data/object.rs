@@ -992,8 +992,8 @@ impl<'ctx> Codegen<'ctx> {
                 // The helper has no subprogram of its own: drop the caller's DILocation while
                 // emitting its body (a stale `!dbg` pointing at another subprogram fails the
                 // verifier after inlining) and restore it afterwards.
-                let saved_loc = if self.debug_info.is_some() { self.builder.get_current_debug_location() } else { None };
-                self.builder.unset_current_debug_location();
+                let saved_loc = if self.debug_info.is_some() { self.current_dbg_loc.get() } else { None };
+                self.unset_dbg_loc();
                 let entry = self.context.append_basic_block(f, "entry");
                 self.builder.position_at_end(entry);
                 let arg = f.get_nth_param(0).unwrap();
@@ -1001,7 +1001,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.build_return(Some(&body)).unwrap();
                 self.builder.position_at_end(saved_bb);
                 if let Some(loc) = saved_loc {
-                    self.builder.set_current_debug_location(loc);
+                    self.set_dbg_loc(loc);
                 }
                 f
             }
@@ -1752,6 +1752,7 @@ impl<'ctx> Codegen<'ctx> {
             _ => unreachable!(),
         };
         let saved_block = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
         let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
         let func = self.module.add_function(&key, fn_ty, None);
         let entry = self.context.append_basic_block(func, "entry");
@@ -1903,6 +1904,7 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(b) = saved_block {
             self.builder.position_at_end(b);
         }
+        self.leave_helper_fn_dbg(saved_dbg);
         func
     }
 
@@ -2033,6 +2035,7 @@ impl<'ctx> Codegen<'ctx> {
             _ => unreachable!(),
         };
         let saved_block = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
         let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
         let func = self.module.add_function(&key, fn_ty, None);
         let entry = self.context.append_basic_block(func, "entry");
@@ -2149,6 +2152,7 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(b) = saved_block {
             self.builder.position_at_end(b);
         }
+        self.leave_helper_fn_dbg(saved_dbg);
         func
     }
 }
