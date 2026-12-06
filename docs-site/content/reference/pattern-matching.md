@@ -149,6 +149,23 @@ val process = (x: String | Int32): String =>
     is Int32  => "number doubled: ${x * 2}"       // x: Int32 here
 ```
 
+A literal type narrows a wider value too. `is` against a string-literal union (or a single literal) compares the **value** at runtime, and narrows a `String` to the literal(s) in the matched arm. The `else` arm keeps `String`, except over a literal-union value, which narrows to the remaining members:
+
+```lin
+type StopId = "r" | "o" | "y"
+
+val toStop = (c: String): StopId | Null =>
+  match c
+    is StopId => c    // c: StopId
+    else => null      // c: String
+
+val next = (s: StopId): StopId =>
+  if s is "r" then "o" // s: "r"
+  else s               // s: "o" | "y"
+```
+
+Integer-literal types (`type Port = 80 | 443`) work the same way over an `Int32`. A literal in a branch is checked against the expected type, so `if c == "r" then "r" else null` is a valid `StopId | Null` and `"x"` there would be a type error.
+
 ## `is` and `has` as Boolean expressions
 
 `is` and `has` can be used outside of `match`, in any expression context:
