@@ -44849,3 +44849,28 @@ fn test_diagnostic_parenthesises_array_of_union() {
     assert!(err.contains("got (Int32 | Null)[]"), "{err}");
     assert!(!err.contains("Int32 | Null[]"), "{err}");
 }
+
+// ADR-127: a narrowed `Int32` read at a literal union (`n is Port => n` with `Port = 80000 | 90000`)
+// boxes the integer into a fresh shell (only small integers come from the immortal cache). The
+// box is owned by the read, so it moves into the result instead of being cloned and orphaned
+// (the old shape, `lin_tagged_clone` of an unfreed box, leaked 16 B per call).
+#[test]
+fn test_narrowed_int_literal_union_read_does_not_leak_box() {
+    let src = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+type Port = 80000 | 90000
+val f = (n: Int32): Port | Null => if n is Port then n else null
+var hits = 0
+range(0, 1000).for(i =>
+  if f(80000 + (i % 3) * 10000) != null then hits = hits + 1
+)
+print(hits)
+"#;
+    assert_eq!(run(src), vec!["667"]);
+    let ll = build_ir(src);
+    let start = ll.find("define internal ptr @f(").expect("missing f");
+    let body = &ll[start..];
+    let body = &body[..body.find("\n}").map(|e| e + 2).unwrap_or(body.len())];
+    assert!(!body.contains("lin_tagged_clone"), "the narrowed read's box must move, not be cloned:\n{body}");
+}

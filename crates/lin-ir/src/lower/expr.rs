@@ -111,17 +111,16 @@ pub(crate) fn literal_union_narrowing(stored: &Type, want: &Type) -> bool {
 /// Box the narrowed read (see `literal_union_narrowing`). A string box aliases its payload and
 /// takes over the payload's reference, so the read first takes its own reference to the string
 /// (the slot keeps its own), which the box then owns; the box is registered owned for scope-exit
-/// release. Same shape as binding a `String` into a `String | Null` slot.
+/// release. Same shape as binding a `String` into a `String | Null` slot. A boxed `Int32` is a
+/// fresh shell too (only small integers come from the immortal cache), so the box is registered
+/// owned for a scalar source as well, or every narrowed read of a large integer leaks its shell.
 pub(crate) fn box_literal_narrowed_read(t: Temp, stored: &Type, want: &Type, builder: &mut FuncBuilder) -> Temp {
-    let rc = is_rc_type(stored);
-    if rc {
+    if is_rc_type(stored) {
         builder.emit(Instruction::Retain { val: t, ty: stored.clone() });
     }
     let d = builder.alloc_temp(want.clone());
     builder.emit(Instruction::Coerce { dst: d, src: t, from_ty: stored.clone(), to_ty: want.clone() });
-    if rc {
-        builder.register_owned(d, want.clone());
-    }
+    builder.register_owned(d, want.clone());
     d
 }
 
