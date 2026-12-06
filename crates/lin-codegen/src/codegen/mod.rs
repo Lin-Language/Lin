@@ -457,7 +457,7 @@ impl<'ctx> Codegen<'ctx> {
         // to consume at DECIDE / ASSUME sites, and (debug builds) asserts the oracle + verifier.
         lin_ir::repr::run(&mut ir_module);
         // After `repr::run`: the rewrite needs to know which temps are `TaggedVal` boxes.
-        let ret_alias = lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &self.import_ret_alias);
+        let ret_alias = lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &self.import_ret_alias, false);
         self.import_ret_alias.extend(ret_alias);
         // Pass the accumulated import conventions: an import can call functions from other
         // already-compiled imports (e.g. route_scanner calls timetable.departureTime).
@@ -465,7 +465,7 @@ impl<'ctx> Codegen<'ctx> {
         // imports' conventions (they are extended above, before this call). The compilation
         // order follows the import graph, so dependencies are compiled before dependents.
         if lin_ir::rc_insert::enabled() {
-            lin_ir::rc_insert::run(&mut ir_module);
+            lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, false);
         }
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
