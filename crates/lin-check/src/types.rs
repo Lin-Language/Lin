@@ -152,6 +152,14 @@ pub enum Type {
         /// regardless so stale bincode is rejected rather than mis-decoded.
         #[serde(default = "LambdaSet::top")]
         lset: LambdaSet,
+        /// True ONLY for the bare `Function` annotation ("any function, any arity"; see
+        /// `Type::opaque_function`). An explicit marker, NOT inferred from the signature shape: a
+        /// written `(a: AnyVal) => AnyVal` — even one with a defaulted param — has the same
+        /// `params`/`ret` but a definite arity that call sites enforce (#347). Invisible to equality
+        /// (like `lset`, so `Function == (AnyVal) => AnyVal` and unions/generics keep deduping
+        /// exactly as before); shown by `Display` as `Function`.
+        #[serde(default)]
+        opaque: bool,
     },
     Iterator(Box<Type>),
     /// `Shared<T>` — opt-in shared *mutable* state (ADR-029). An opaque box over `T`; the ONLY
@@ -303,9 +311,27 @@ impl Type {
     /// Construct a function type with no default arguments (`required == params.len()`).
     /// The lambda set defaults to `Top` (unknown inhabitants) — populated lazily by the checker
     /// for actual lambda values.
+    /// The bare `Function` annotation: "any function, any arity". Same shape as a written
+    /// `(a: AnyVal) => AnyVal` (so equality/compat are unchanged) but carrying the explicit
+    /// `opaque` marker, which is what call sites key on to skip the arity check (#347).
+    pub fn opaque_function() -> Type {
+        Type::Function {
+            params: vec![Type::TypeVar(u32::MAX)],
+            ret: Box::new(Type::TypeVar(u32::MAX)),
+            required: 1,
+            lset: LambdaSet::Top,
+            opaque: true,
+        }
+    }
+
+    /// True for the type built by [`Type::opaque_function`] (the marker, not the shape).
+    pub fn is_opaque_function(&self) -> bool {
+        matches!(self, Type::Function { opaque: true, .. })
+    }
+
     pub fn func(params: Vec<Type>, ret: Type) -> Type {
         let required = params.len();
-        Type::Function { params, ret: Box::new(ret), required, lset: LambdaSet::Top }
+        Type::Function { params, ret: Box::new(ret), required, lset: LambdaSet::Top, opaque: false }
     }
 
     /// For a SELF-recursive named map alias (`type Tree = { String: Tree }`, or with a wrapped
@@ -356,6 +382,7 @@ impl Type {
                 ret: Box::new(ret.erase_lambda_sets()),
                 required: *required,
                 lset: LambdaSet::Top,
+                opaque: false, // not part of a mono key: `Function` and `(AnyVal) => AnyVal` must not fork duplicate specs
             },
             other => other.clone(),
         }
@@ -602,6 +629,19 @@ impl Type {
         None
     }
 
+    /// Order-preserving set insert for `flatten_union`. When an equal member is already present and
+    /// both are function types, OR their `opaque` marker (`PartialEq` ignores it) so the result does
+    /// not depend on member order: the bare `Function` annotation (any arity) wins.
+    fn push_union_member(flat: &mut Vec<Type>, m: Type) {
+        if let Some(existing) = flat.iter_mut().find(|e| **e == m) {
+            if let (Type::Function { opaque: eo, .. }, Type::Function { opaque: mo, .. }) = (existing, &m) {
+                *eo = *eo || *mo;
+            }
+        } else {
+            flat.push(m);
+        }
+    }
+
     pub fn flatten_union(types: Vec<Type>) -> Type {
         let mut flat: Vec<Type> = Vec::new();
         for t in types {
@@ -614,16 +654,10 @@ impl Type {
                     // consecutive-only `Vec::dedup()` would leave that duplicate in place and leak
                     // malformed types like `Null | Null` into diagnostics.
                     for m in inner {
-                        if !flat.contains(&m) {
-                            flat.push(m);
-                        }
+                        Self::push_union_member(&mut flat, m);
                     }
                 }
-                other => {
-                    if !flat.contains(&other) {
-                        flat.push(other);
-                    }
-                }
+                other => Self::push_union_member(&mut flat, other),
             }
         }
         if flat.len() == 1 {
@@ -1550,6 +1584,7 @@ impl fmt::Display for Type {
                 }
                 Ok(())
             }
+            Type::Function { opaque: true, .. } => write!(f, "Function"),
             Type::Function { params, ret, required, .. } => {
                 write!(f, "(")?;
                 for (i, p) in params.iter().enumerate() {

@@ -1618,8 +1618,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             dst
         }
 
-        TypedExpr::Call { func, args, result_type, is_tail, partial, .. } => {
-            lower_call(func, args, result_type, *is_tail, *partial, builder, ctx)
+        TypedExpr::Call { func, args, result_type, is_tail, partial, span, .. } => {
+            lower_call(func, args, result_type, *is_tail, *partial, *span, builder, ctx)
         }
 
         TypedExpr::If { cond, then_br, else_br, result_type, .. } => {

@@ -389,7 +389,7 @@ fn a_slot_is_exact_only_when_parameter_and_argument_are_both_taken() {
 #[test]
 fn a_tail_call_function_with_a_function_parameter_is_left_alone() {
     use lin_check::types::LambdaSet;
-    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top };
+    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top, opaque: false };
     let mut t = temps(1, arr());
     t.push((Temp(1), Type::Int64));
     let f = run_one(func(
@@ -409,7 +409,7 @@ fn rec_ty() -> Type {
 /// parameters are `Borrow` is a clobber; a view live across it must pin its own reference.
 #[test]
 fn a_view_live_across_a_callback_intrinsic_is_pinned() {
-    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top };
+    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
     let mut t = temps(1, Type::Array(Box::new(arr())));
     t.push((Temp(1), arr()));
     t.push((Temp(2), Type::Int64));
@@ -429,7 +429,7 @@ fn a_view_live_across_a_callback_intrinsic_is_pinned() {
             ],
             Terminator::Return(Some(Temp(2))),
         )],
-        vec![(Temp(4), Type::Stream(Box::new(Type::Int64))), (Temp(5), Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top })],
+        vec![(Temp(4), Type::Stream(Box::new(Type::Int64))), (Temp(5), Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false })],
         t,
         Type::Int64,
     ));
@@ -549,7 +549,7 @@ fn a_view_that_feeds_a_loop_phi_and_crosses_a_call_is_pinned() {
 #[test]
 fn code_reachable_through_containers_counts() {
     use lin_check::types::LambdaSet;
-    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top };
+    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top, opaque: false };
     let rec = Type::object(std::iter::once(("handler".to_string(), fun.clone())).collect());
     for ty in [
         Type::Array(Box::new(fun.clone())),
@@ -1032,7 +1032,7 @@ fn an_alias_box_class_ends_with_a_shell_free_and_a_retain_when_it_escapes() {
 fn a_union_captured_by_a_closure_and_read_afterwards_is_cloned() {
     let tag = Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::GetTag, args: vec![Temp(0)], ret_ty: Type::Int64 };
     let clo = Instruction::MakeClosure { dst: Temp(1), func: FuncId(9), captures: vec![Temp(0)], capture_kinds: vec![CaptureRelease::Tagged], ret_ty: Type::Null };
-    let fn_ty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top };
+    let fn_ty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
     let t = vec![(Temp(0), any_val()), (Temp(1), fn_ty), (Temp(2), Type::Int64)];
     let f = run_one(func(vec![blk(0, vec![union_call(0), clo, tag], Terminator::Return(Some(Temp(2))))], vec![], t, Type::Int64));
     assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(0), .. })), 1, "{f:#?}");
@@ -1086,7 +1086,7 @@ fn unaudited_union_uses_leave_the_class_to_the_lowerer() {
 #[test]
 fn guarded_frees_against_an_indirect_call_result_are_resolved() {
     let u = any_val();
-    let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top };
+    let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top, opaque: false };
     let mut f = func(
         vec![blk(
             0,
@@ -1152,7 +1152,7 @@ fn a_clone_of_a_borrowed_union_read_that_is_only_read_is_an_alias_unless_a_call_
 #[test]
 fn a_union_call_result_is_owned_only_when_the_callee_cannot_alias_its_argument() {
     let tag = |d: u32, v: u32| Instruction::CallIntrinsic { dst: Temp(d), intrinsic: Intrinsic::GetTag, args: vec![Temp(v)], ret_ty: Type::Int64 };
-    let fn_ty = Type::Function { params: vec![any_val()], ret: Box::new(any_val()), required: 1, lset: lin_check::types::LambdaSet::Top };
+    let fn_ty = Type::Function { params: vec![any_val()], ret: Box::new(any_val()), required: 1, lset: lin_check::types::LambdaSet::Top, opaque: false };
     let build = |callee: CallTarget| {
         let mut ps = vec![(Temp(2), any_val())];
         if matches!(callee, CallTarget::Indirect(_)) {
