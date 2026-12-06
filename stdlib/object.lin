@@ -1,6 +1,6 @@
 // std/object — object introspection and transformation, plus Result/Option ergonomics.
 //
-//   import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
+//   import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
 //
 // `keys`/`values`/`entries` are tag-aware — they work on both a plain `{}`/`AnyVal` record and a typed
 // index-signature map `{ K: V }` of any key type, returning keys/values in their native types.
@@ -103,6 +103,48 @@ export val fromEntries = <K, V>(pairs: [K, V][]): { K: V } =>
     result[pair[0]] = pair[1]
   )
   result
+
+// Shared body of every `invert` overload. NOT exported: on its own `{ V: K }` would accept any `V`
+// as a key type — the exported overloads below are what restrict `V` to the valid key types.
+val invertMap = <K, V>(obj: { K: V }): { V: K } =>
+  var result: { V: K } = {}
+  lin_keys(obj).for(k =>
+    val v: V = obj[k]
+    result[v] = k
+  )
+  result
+
+// Swap the keys and values of a map: each `value` becomes a key mapping back to its original key.
+// Map keys can only be `String` or an integer type, so `invert` is an overload set over the VALUE
+// type — one overload per valid key type (`String`, `Int8`…`Int64`, `UInt8`…`UInt64`). A map whose
+// values are anything else (`{ String: Int32[] }`, `{ String: Float64 }`, …) is a compile error
+// (`no matching overload`). Both halves keep their native types, so an integer-keyed map
+// round-trips: `m.invert().invert()` rebuilds `m` when its values are distinct. When several keys
+// share a value, the key visited LAST in key order wins (insertion order for a record, hash order
+// for a typed map) — so with duplicate values, which key survives is not something to rely on.
+// Pass a typed map (`{ K: String }` etc.), not a plain record or an `AnyVal` value.
+// @param obj  a typed map whose values are `String` or an integer type.
+// @returns a `{ V: K }` map from each value to its key (`{ String: K }` for string values).
+// @example { 0: "r", 1: "o" }.invert()   // { "r": 0, "o": 1 } : { String: Int32 }
+// @example ages.invert()   // { 30: "ann", 41: "bob" } : { Int32: String }  (for ages: { String: Int32 })
+export val invert = <K>(obj: { K: String }): { String: K } =>
+  invertMap(obj)
+export val invert = <K>(obj: { K: Int8 }): { Int8: K } =>
+  invertMap(obj)
+export val invert = <K>(obj: { K: Int16 }): { Int16: K } =>
+  invertMap(obj)
+export val invert = <K>(obj: { K: Int32 }): { Int32: K } =>
+  invertMap(obj)
+export val invert = <K>(obj: { K: Int64 }): { Int64: K } =>
+  invertMap(obj)
+export val invert = <K>(obj: { K: UInt8 }): { UInt8: K } =>
+  invertMap(obj)
+export val invert = <K>(obj: { K: UInt16 }): { UInt16: K } =>
+  invertMap(obj)
+export val invert = <K>(obj: { K: UInt32 }): { UInt32: K } =>
+  invertMap(obj)
+export val invert = <K>(obj: { K: UInt64 }): { UInt64: K } =>
+  invertMap(obj)
 
 // Merge two maps into a new one. Right-biased: keys present in `b` win over those in `a`.
 // @param a  the base map.

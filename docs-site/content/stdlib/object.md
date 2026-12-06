@@ -3,7 +3,7 @@
 std/object — object introspection and transformation, plus Result/Option ergonomics.
 
 ```lin
-import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
+import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
 ```
 
 `keys`/`values`/`entries` are tag-aware — they work on both a plain `{}`/`AnyVal` record and a typed
@@ -147,6 +147,44 @@ fromEntries([["a", 1], ["b", 2]])   // { "a": 1, "b": 2 }
 
 ```lin
 entries(m).map(([k, v]) => [k, v * 2]).fromEntries()   // double every value
+```
+
+#### `invert`
+
+```lin
+val invert = <K>(obj: { K: String }): { String: K }
+val invert = <K>(obj: { K: Int8 }): { Int8: K }
+val invert = <K>(obj: { K: Int16 }): { Int16: K }
+val invert = <K>(obj: { K: Int32 }): { Int32: K }
+val invert = <K>(obj: { K: Int64 }): { Int64: K }
+val invert = <K>(obj: { K: UInt8 }): { UInt8: K }
+val invert = <K>(obj: { K: UInt16 }): { UInt16: K }
+val invert = <K>(obj: { K: UInt32 }): { UInt32: K }
+val invert = <K>(obj: { K: UInt64 }): { UInt64: K }
+```
+
+Swap the keys and values of a map: each `value` becomes a key mapping back to its original key.
+Map keys can only be `String` or an integer type, so `invert` is an overload set over the VALUE
+type — one overload per valid key type (`String`, `Int8`…`Int64`, `UInt8`…`UInt64`). A map whose
+values are anything else (`{ String: Int32[] }`, `{ String: Float64 }`, …) is a compile error
+(`no matching overload`). Both halves keep their native types, so an integer-keyed map
+round-trips: `m.invert().invert()` rebuilds `m` when its values are distinct. When several keys
+share a value, the key visited LAST in key order wins (insertion order for a record, hash order
+for a typed map) — so with duplicate values, which key survives is not something to rely on.
+Pass a typed map (`{ K: String }` etc.), not a plain record or an `AnyVal` value.
+- **`obj`** — a typed map whose values are `String` or an integer type.
+- **Returns** a `{ V: K }` map from each value to its key (`{ String: K }` for string values).
+
+**Example:**
+
+```lin
+{ 0: "r", 1: "o" }.invert()   // { "r": 0, "o": 1 } : { String: Int32 }
+```
+
+**Example:**
+
+```lin
+ages.invert()   // { 30: "ann", 41: "bob" } : { Int32: String }  (for ages: { String: Int32 })
 ```
 
 #### `merge`

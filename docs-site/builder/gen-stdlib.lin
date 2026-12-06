@@ -202,8 +202,29 @@ val genModule = (modName: String, source: String): String =>
   // A section banner is held in `pendingSection` and only emitted when the NEXT export fires — so a
   // banner over a purely-private region (e.g. "--- shared tables ---" above internal `val`s) is
   // never shown in the public reference.
+  // An undocumented export that repeats the previous export's name is another member of the same
+  // overload set: its signature joins the previous entry's code block instead of getting an empty
+  // entry of its own. So each entry is held in `cur*` and only emitted (`flush`) once the next
+  // documented/different export, or the end of the module, shows it is complete.
   var pending: String[] = []
   var pendingSection = ""
+  var curName = ""
+  var curSigs: String[] = []
+  var curDoc: String[] = []
+  val flush = (): Null =>
+    if curName != "" then
+      push(out, "#### `${curName}`")
+      push(out, "")
+      push(out, "```lin")
+      curSigs.for(sig => push(out, sig))
+      push(out, "```")
+      push(out, "")
+      renderDoc(curDoc, out)
+      push(out, "")
+    curName = ""
+    curSigs = []
+    curDoc = []
+    null
   var bidx = 0
   lines.for(line =>
     if bidx < headerEnd then
@@ -217,21 +238,20 @@ val genModule = (modName: String, source: String): String =>
       else
         push(pending, text)
     else if isExport(line) then
-      // Emit a held section header lazily, now that we know a public export follows it.
-      if pendingSection != "" then
-        push(out, "### ${pendingSection}")
-        push(out, "")
-        pendingSection = ""
       val nm = exportName(line)
       val sig = signature(line)
-      push(out, "#### `${nm}`")
-      push(out, "")
-      push(out, "```lin")
-      push(out, sig)
-      push(out, "```")
-      push(out, "")
-      renderDoc(pending, out)
-      push(out, "")
+      if nm == curName && length(pending) == 0 && pendingSection == "" then
+        push(curSigs, sig)
+      else
+        flush()
+        // Emit a held section header lazily, now that we know a public export follows it.
+        if pendingSection != "" then
+          push(out, "### ${pendingSection}")
+          push(out, "")
+          pendingSection = ""
+        curName = nm
+        curSigs = [sig]
+        curDoc = pending
       pending = []
     else if isBlank(line) then
       // Blank line breaks a pending doc block from a non-doc'd export below it.
@@ -240,6 +260,7 @@ val genModule = (modName: String, source: String): String =>
       // Any other code line (a private `val`, a continuation) clears pending docs.
       pending = []
   )
+  flush()
 
   join(out, "\n")
 
