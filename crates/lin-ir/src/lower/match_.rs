@@ -1337,6 +1337,9 @@ pub(crate) fn lower_match_pattern(
             if is_definitely_subtype(scrut_ty, &check_ty) {
                 return PatternTest::Always;
             }
+            if let Some(test) = lower_literal_type_test(&check_ty, scrut, scrut_ty, builder, ctx) {
+                return test;
+            }
             let dst = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::IsType {
                 dst,
@@ -1352,6 +1355,58 @@ pub(crate) fn lower_match_pattern(
         }
         TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, false, builder, ctx),
     }
+}
+
+/// ADR-127: `is L` where `L` is (or is a union containing) a string/integer LITERAL type tests by
+/// VALUE — a literal type has no runtime tag of its own (`"r"` is a `String`, `3` an `Int32`), so
+/// the bare `IsType` tag check would accept every string / integer. Each literal member becomes a
+/// literal-pattern equality test and every other member a plain `is T` test; the results are
+/// OR-ed (each sub-test is a pure compare, so no short-circuit is needed). `None` when `ty` has no
+/// literal member (the caller keeps the plain tag check).
+pub(crate) fn lower_literal_type_test(
+    ty: &Type,
+    scrut: Temp,
+    scrut_ty: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<PatternTest> {
+    let members: Vec<Type> = match ty {
+        Type::Union(ms) => ms.clone(),
+        other => vec![other.clone()],
+    };
+    if !members.iter().any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_))) {
+        return None;
+    }
+    let span = lin_common::Span::dummy();
+    let null_body = TypedExpr::NullLit(span);
+    let mut acc: Option<Temp> = None;
+    for m in members {
+        let pat = match m {
+            Type::StrLit(s) => TypedPattern::Literal(Box::new(TypedExpr::StringLit(s, Type::Str, span))),
+            Type::IntLit(v) => TypedPattern::Literal(Box::new(TypedExpr::IntLit(v, Type::Int32, span))),
+            other => TypedPattern::TypeCheck(other, span),
+        };
+        let cond = match lower_match_pattern(&TypedMatchPattern::Is(pat), scrut, scrut_ty, &null_body, builder, ctx) {
+            PatternTest::Always => return Some(PatternTest::Always),
+            PatternTest::Cond(c) => c,
+        };
+        acc = Some(match acc {
+            None => cond,
+            Some(prev) => {
+                let dst = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::Binary {
+                    dst,
+                    op: BinOp::Or,
+                    lhs: prev,
+                    rhs: cond,
+                    operand_ty: Type::Bool,
+                    ty: Type::Bool,
+                });
+                dst
+            }
+        });
+    }
+    acc.map(PatternTest::Cond)
 }
 
 /// Lower an array pattern test (`is`/`has [p0, p1, ...rest]`): the value must be an array of the

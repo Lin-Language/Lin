@@ -44588,3 +44588,99 @@ forward2({ "name": "n", "addr": { "street": "main" } })
         assert_eq!(got, want, "asan={asan} insert={insert}");
     }
 }
+
+// ADR-127: `is` with a string/integer literal type narrows a `String`/`Int32` (or `String | X`)
+// to the literal(s), and the runtime test compares the VALUE (a literal type has no tag of its own).
+#[test]
+fn test_is_literal_type_narrows_string() {
+    let out = run(r#"
+import { print } from "std/io"
+type StopId = "r" | "o" | "y" | "g" | "b" | "v"
+val viaIf = (c: String): StopId | Null => if c is StopId then c else null
+val viaMatch = (c: String): StopId | Null =>
+  match c
+    is StopId => c
+    else => null
+val viaLit = (c: String): StopId | Null =>
+  match c
+    is "r" => c
+    is "o" => c
+    else => null
+val ifLit = (c: String): StopId | Null => if c is "g" then c else null
+val nullable = (c: String | Null): StopId | Null => if c is StopId then c else null
+val asBool = (c: String): Boolean => c is StopId
+val litBool = (c: String): Boolean => c is "rb"
+val intLit = (n: Int32): Boolean => n is 3
+print(viaIf("r"))
+print(viaIf("x"))
+print(viaMatch("o"))
+print(viaMatch("x"))
+print(viaLit("o"))
+print(viaLit("y"))
+print(ifLit("g"))
+print(ifLit("r"))
+print(nullable(null))
+print(nullable("y"))
+print(nullable("q"))
+print(asBool("b"))
+print(asBool("x"))
+print(litBool("rb"))
+print(litBool("r"))
+print(intLit(3))
+print(intLit(4))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "r", "null", "o", "null", "o", "null", "g", "null", "null", "y", "null", "true", "false", "true",
+            "false", "true", "false",
+        ]
+    );
+}
+
+// ADR-127: over a literal-union scrutinee, a literal test narrows the else branch / later arms to
+// the remaining members.
+#[test]
+fn test_is_literal_narrows_literal_union_remainder() {
+    let out = run(r#"
+import { print } from "std/io"
+type StopId = "r" | "o" | "y"
+val name = (c: StopId): String =>
+  match c
+    is "r" => "red"
+    else =>
+      val rest: "o" | "y" = c
+      rest
+val flip = (c: StopId): "o" | "y" => if c is "r" then "o" else c
+print(name("r"))
+print(name("y"))
+print(flip("r"))
+print(flip("y"))
+"#);
+    assert_eq!(out, vec!["red", "y", "o", "y"]);
+}
+
+// ADR-127: the narrowed literal type is still checked — a non-member literal is rejected, and the
+// un-narrowed else branch keeps `String`.
+#[test]
+fn test_is_literal_narrowing_still_rejects() {
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId =>
+  if c is StopId then c else "x"
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null =>
+  if c is StopId then null else c
+"#);
+    assert!(err.contains("String"), "{err}");
+    let err = run_expect_err(r#"
+val f = (c: String): "r" =>
+  match c
+    is "o" => c
+    else => "r"
+"#);
+    assert!(err.contains("Expected"), "{err}");
+}

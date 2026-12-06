@@ -1575,6 +1575,8 @@ impl Checker {
                     lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                         Type::Null
                     }
+                    // `x is "r"` / `x is 3`: the singleton literal type (ADR-127).
+                    lin_parse::ast::Pattern::Literal(e) => Self::literal_pattern_type(e)?,
                     _ => return None,
                 };
                 (NarrowPlace::Ident(ident.clone()), matched, true)
@@ -1584,6 +1586,13 @@ impl Checker {
         // The place's current static type — for an ident it is the binding's type; for an index
         // place it is the index read's result type (`T | Null` for a `{String:T}` map).
         let place_ty = self.narrow_place_type(&place)?;
+        // A literal test (`is "r"`, `is StopId` with `StopId = "r" | "o"`) narrows a `String`-ish
+        // place to the matching literals (ADR-127), which `without_variant` (exact members only)
+        // cannot express.
+        if self.literal_members(&matched).is_some() {
+            let (then_ty, else_ty) = self.literal_test_narrowing(&place_ty, &matched)?;
+            return Some(NarrowTest { place, then_ty, else_ty });
+        }
         // The complement (union minus the matched member) — also confirms `matched` is an exact
         // member of the union, the precondition for narrowing in either direction.
         let complement = place_ty.without_variant(&matched)?;
@@ -1595,6 +1604,78 @@ impl Checker {
             (Some(complement), Some(matched))
         };
         Some(NarrowTest { place, then_ty, else_ty })
+    }
+
+    /// The singleton literal type of a literal PATTERN expression: `"r"` → `StrLit("r")`,
+    /// `3` / `-3` → `IntLit`. `None` for any other pattern expression (null, floats, booleans, …).
+    pub(crate) fn literal_pattern_type(e: &Expr) -> Option<Type> {
+        match e {
+            Expr::StringLit(s, _) => Some(Type::StrLit(s.clone())),
+            Expr::IntLit(v, None, _) => Some(Type::IntLit(*v)),
+            _ => None,
+        }
+    }
+
+    /// The members of `ty` after peeling `Named` aliases and flattening nested unions.
+    fn flat_union_members(&self, ty: &Type) -> Vec<Type> {
+        let resolved = self.resolve_named_body(ty).unwrap_or_else(|| ty.clone());
+        match resolved {
+            Type::Union(vs) => vs.iter().flat_map(|v| self.flat_union_members(v)).collect(),
+            other => vec![other],
+        }
+    }
+
+    /// If EVERY member of `ty` (after peeling aliases) is a string or integer literal type, return
+    /// those members; otherwise `None`.
+    pub(crate) fn literal_members(&self, ty: &Type) -> Option<Vec<Type>> {
+        let members = self.flat_union_members(ty);
+        members
+            .iter()
+            .all(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)))
+            .then_some(members)
+    }
+
+    /// Narrowing for a literal type test `place is L`, where every member of `L` is a literal
+    /// (ADR-127). Returns `(then, else)`:
+    ///   - THEN: the members of `L` the place can actually hold — a member is kept when the place
+    ///     type has it as an exact member, or has its base type (`String` for a string literal, an
+    ///     integer type for an integer literal), or is dynamic (`AnyVal`). `L` itself is kept (for
+    ///     its alias name) when every member survives. `None` when no member survives.
+    ///   - ELSE: the place type with `L`'s exact literal members removed (`"r" | "o" | Null` minus
+    ///     `"r"` = `"o" | Null`). `None` when nothing was removed (`String` stays `String`) or the
+    ///     remainder would be empty.
+    pub(crate) fn literal_test_narrowing(&self, place_ty: &Type, matched: &Type) -> Option<(Option<Type>, Option<Type>)> {
+        let lits = self.literal_members(matched)?;
+        let place = self.flat_union_members(place_ty);
+        // The narrowed binding reuses the original slot, so the literal's representation must be
+        // the place's: a string literal is a `String` (and may come out of a boxed `AnyVal`); an
+        // integer literal is an `Int32`, so only an `Int32` place narrows to it (an `Int64` or
+        // `AnyVal` slot holds a different width / may carry another integer tag).
+        let holds = |l: &Type| {
+            place.iter().any(|p| {
+                p == l
+                    || match l {
+                        Type::StrLit(_) => matches!(p, Type::Str) || p.is_any_val(),
+                        Type::IntLit(_) => matches!(p, Type::Int32),
+                        _ => false,
+                    }
+            })
+        };
+        let kept: Vec<Type> = lits.iter().filter(|l| holds(l)).cloned().collect();
+        let then_ty = if kept.is_empty() {
+            None
+        } else if kept.len() == lits.len() && !place.iter().any(|p| lits.contains(p)) {
+            Some(matched.clone())
+        } else {
+            Some(Type::flatten_union(kept))
+        };
+        let rest: Vec<Type> = place.iter().filter(|p| !lits.contains(p)).cloned().collect();
+        let else_ty = if rest.len() == place.len() || rest.is_empty() {
+            None
+        } else {
+            Some(Type::flatten_union(rest))
+        };
+        Some((then_ty, else_ty))
     }
 
     /// Recursive compound-condition narrowing: given a boolean condition expression, return the
@@ -2188,6 +2269,13 @@ impl Checker {
             }
             let Some(excluded) = self.arm_excluded_type(arm) else { continue };
             let base = narrowed.as_ref().unwrap_or(scrutinee_ty);
+            // A literal arm (`is "r"`, `is StopId`) removes its literal members (ADR-127).
+            if self.literal_members(&excluded).is_some() {
+                if let Some((_, Some(next))) = self.literal_test_narrowing(base, &excluded) {
+                    narrowed = Some(next);
+                }
+                continue;
+            }
             if let Some(next) = base.without_variant(&excluded) {
                 narrowed = Some(next);
             }
@@ -2208,6 +2296,7 @@ impl Checker {
             lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                 Some(Type::Null)
             }
+            lin_parse::ast::Pattern::Literal(e) => Self::literal_pattern_type(e),
             lin_parse::ast::Pattern::TypeName(name, span) => {
                 // `is Error` resolves to the structural Error alias; resolving "Error" via the
                 // env yields exactly `error_type()`, which is the union member to subtract.

@@ -67,17 +67,7 @@ impl Checker {
                 let tp = self.check_pattern(pat, scrutinee_ty)?;
                 // Narrow the scrutinee variable within this arm's scope.
                 // Reuse the same slot so LocalGet can unbox the TaggedVal pointer correctly.
-                // `TypeCheckDeep` (ADR-036) narrows to its object type exactly like `TypeCheck`.
-                let narrowed = match &tp {
-                    TypedPattern::TypeCheck(ty, _) => Some(ty.clone()),
-                    TypedPattern::TypeCheckDeep(ty, _, _) => Some(ty.clone()),
-                    _ if Self::is_error_pattern(pat) => Self::error_member(scrutinee_ty).or_else(|| narrow_to.cloned()),
-                    // No positive narrowing for this `is`-pattern (e.g. `is Error` desugars to an
-                    // object discriminant pattern, a literal check, a binding/destructure). Fall
-                    // back to the complement of preceding excluded arms, if any — this still tightens
-                    // the scrutinee away from cases already handled above.
-                    _ => narrow_to.cloned(),
-                };
+                let narrowed = self.is_arm_narrowing(pat, &tp, scrutinee_ty, narrow_to);
                 if let (Some(name), Some(narrowed_ty)) = (scrutinee_name, narrowed) {
                     if let Some(orig_info) = self.env.lookup(name) {
                         let orig_slot = orig_info.slot;
@@ -165,6 +155,37 @@ impl Checker {
         }
     }
 
+    /// The type the scrutinee binding narrows to inside an `is`-arm.
+    ///   - `is T` (`TypeCheck`/`TypeCheckDeep`, ADR-036) narrows to `T` — except when every member
+    ///     of `T` is a literal (`is StopId` with `StopId = "r" | "o"`), and for a literal pattern
+    ///     (`is "r"`): those narrow to the literals the scrutinee can hold (ADR-127).
+    ///   - `is Error` narrows to the union's `Error` member.
+    ///   - Anything else (a binding/destructure, or a literal test that cannot narrow) falls back
+    ///     to the complement of preceding excluded arms, if any — this still tightens the
+    ///     scrutinee away from cases already handled above.
+    fn is_arm_narrowing(&self, pat: &Pattern, tp: &TypedPattern, scrutinee_ty: &Type, narrow_to: Option<&Type>) -> Option<Type> {
+        let base = narrow_to.unwrap_or(scrutinee_ty);
+        let literal_then =
+            |matched: &Type| self.literal_test_narrowing(base, matched).and_then(|(then_ty, _)| then_ty);
+        match tp {
+            TypedPattern::TypeCheck(ty, _) | TypedPattern::TypeCheckDeep(ty, _, _) => {
+                if self.literal_members(ty).is_some() {
+                    literal_then(ty).or_else(|| Some(ty.clone()))
+                } else {
+                    Some(ty.clone())
+                }
+            }
+            TypedPattern::Literal(_) => match pat {
+                Pattern::Literal(e) => Self::literal_pattern_type(e)
+                    .and_then(|lit| literal_then(&lit))
+                    .or_else(|| narrow_to.cloned()),
+                _ => narrow_to.cloned(),
+            },
+            _ if Self::is_error_pattern(pat) => Self::error_member(scrutinee_ty).or_else(|| narrow_to.cloned()),
+            _ => narrow_to.cloned(),
+        }
+    }
+
     fn is_error_pattern(pat: &Pattern) -> bool {
         matches!(pat, Pattern::TypeName(name, _) if name == "Error")
     }
@@ -200,14 +221,7 @@ impl Checker {
         let typed_pattern = match &arm.pattern {
             MatchPattern::Is(pat) => {
                 let tp = self.check_pattern(pat, scrutinee_ty)?;
-                let narrowed = match &tp {
-                    TypedPattern::TypeCheck(ty, _) => Some(ty.clone()),
-                    TypedPattern::TypeCheckDeep(ty, _, _) => Some(ty.clone()),
-                    _ if Self::is_error_pattern(pat) => Self::error_member(scrutinee_ty).or_else(|| narrow_to.cloned()),
-                    // See `check_match_arm`: fall back to the complement when this `is`-pattern has
-                    // no positive narrowing (e.g. `is Error`).
-                    _ => narrow_to.cloned(),
-                };
+                let narrowed = self.is_arm_narrowing(pat, &tp, scrutinee_ty, narrow_to);
                 if let (Some(name), Some(narrowed_ty)) = (scrutinee_name, narrowed) {
                     if let Some(orig_info) = self.env.lookup(name) {
                         let orig_slot = orig_info.slot;
