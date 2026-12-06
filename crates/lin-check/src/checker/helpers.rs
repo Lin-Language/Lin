@@ -325,12 +325,11 @@ pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, T
     apply_type_subs_impl(ty, subs, false)
 }
 
-/// `apply_type_subs` for a call's RETURN type: an anonymous record whose field mentioned a type
-/// parameter was left unsealed by `Type::object_sealing` (sealing deferred until the parameter is
-/// concrete). Once the parameter is substituted, seal it exactly as the checker would the concrete
-/// annotation, so the call result has the same representation the specialised body builds
-/// (`wrap(a): { "v": P }`, #372). Parameter types are not resealed: an anonymous record PARAMETER
-/// is a deliberately open (unsealed) structural type.
+/// `apply_type_subs` for a call's RETURN type: a deferred anonymous record (`{ "v": T }`) is resealed
+/// once its parameters are concrete (`Type::reseal_after_subst`, shared with the monomorphizer), so
+/// the call result has the representation the specialised body builds (#372). PARAMETER types use
+/// plain `apply_type_subs`: an anonymous record parameter is a deliberately open (unsealed) type.
+/// Function-type parameters are never resealed.
 pub(crate) fn apply_type_subs_sealing(ty: &Type, subs: &std::collections::HashMap<u32, Type>) -> Type {
     apply_type_subs_impl(ty, subs, true)
 }
@@ -353,7 +352,8 @@ fn apply_type_subs_impl(ty: &Type, subs: &std::collections::HashMap<u32, Type>, 
             Type::flatten_union(ts.iter().map(|t| apply_type_subs_impl(t, subs, seal)).collect())
         }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
-            params: params.iter().map(|p| apply_type_subs_impl(p, subs, seal)).collect(),
+            // A function type's PARAMETERS are open structural positions: never resealed.
+            params: params.iter().map(|p| apply_type_subs_impl(p, subs, false)).collect(),
             ret: Box::new(apply_type_subs_impl(ret, subs, seal)),
             required: *required,
             lset: lset.clone(),
@@ -369,8 +369,8 @@ fn apply_type_subs_impl(ty: &Type, subs: &std::collections::HashMap<u32, Type>, 
         Type::Object { fields, sealed, name } => {
             let new_fields: indexmap::IndexMap<String, Type> =
                 fields.iter().map(|(k, v)| (k.clone(), apply_type_subs_impl(v, subs, seal))).collect();
-            if seal && !*sealed && name.is_none() && Type::seals_after_subst(fields, &new_fields) {
-                Type::sealed_object(new_fields)
+            if seal {
+                Type::reseal_after_subst(*sealed, name.clone(), fields, new_fields)
             } else {
                 Type::Object { fields: new_fields, sealed: *sealed, name: name.clone() }
             }
