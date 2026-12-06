@@ -43780,6 +43780,7 @@ print(toString(escapes(2)[3]))
 print(globalAcross(5))
 print(toString(shared(7)))
 "#);
+}
 
 /// Review of #346: an import's indirect calls (`apply(f, x)`, a combinator over a callback) can reach a closure defined in the
 /// entry module or in a later import, so their guarded frees must survive until the whole program is known. Two modules, the
@@ -43812,4 +43813,63 @@ print(toString(run(1)))
         }
     }
     assert_eq!(base, run_asan_case_lib(main, Some(lib), false, true, false).expect("insert build"));
+}
+
+/// Review of #358: a union cell read that is RETURNED (directly, through a narrowing `match` arm, through a phi, or inside an
+/// array) must not take its clone after the scope-exit `FreeCell` released the cell's box. Differential under ASan + leaks.
+#[test]
+fn test_rc_insert_union_cell_read_returned_after_the_cell_is_freed() {
+    assert_union_case(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+type V = Int32 | String
+
+val mk = (n: Int32): V => if n % 2 == 0 then "s${n}" else n
+
+// the cell's value is the function's result: read, then the cell is freed at scope exit
+val retCell = (n: Int32): V =>
+  var cur: V = mk(n)
+  val w = (v: V) => cur = v
+  w(mk(n + 1))
+  cur
+
+// the same through a narrowing match (the arm returns the narrowed alias of the read)
+val retNarrow = (n: Int32): V =>
+  var cur: V = mk(n)
+  val w = (v: V) => cur = v
+  w(mk(n + 2))
+  match cur
+    is String => cur
+    else => cur
+
+// the read feeds a phi that is returned
+val retPhi = (n: Int32): V =>
+  var cur: V = mk(n)
+  val w = (v: V) => cur = v
+  w(mk(n + 3))
+  if n > 2 then cur else mk(n)
+
+// the read is stored into an array that escapes, then the cell goes away
+val retArr = (n: Int32): V[] =>
+  var cur: V = mk(n)
+  val w = (v: V) => cur = v
+  w(mk(n + 1))
+  [cur, cur]
+
+// a loop overwrites the cell; the last read is returned
+val retLoop = (n: Int32): V =>
+  var cur: V = "init"
+  range(0, n).for(i => cur = mk(i))
+  cur
+
+print(toString(retCell(4)))
+print(toString(retCell(5)))
+print(toString(retNarrow(4)))
+print(toString(retNarrow(5)))
+print(toString(retPhi(4)))
+print(toString(retPhi(1)))
+print(toString(retArr(2)[1]))
+print(toString(retLoop(5)))
+"#);
 }

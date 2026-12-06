@@ -1234,3 +1234,41 @@ fn a_tail_call_hands_whole_union_boxes_to_exact_slots() {
     assert!(f.tco_exact_slots.contains(&0) && f.tco_exact_slots.contains(&1), "{:?}", f.tco_exact_slots);
     assert_exact_clean(&f);
 }
+
+/// Review of #358: a union `CellGet` is a borrowed view of the cell's own box, valid only until the cell is assigned or freed.
+/// Its consuming uses (a return through an identity alias, a phi edge) would take their clone AFTER the scope-exit `FreeCell`,
+/// so such a class stays with the lowerer (nothing inserted); a read that is only tested is still taken.
+#[test]
+fn a_union_cell_read_that_is_consumed_stays_with_the_lowerer() {
+    let tag = |d: u32, v: u32| Instruction::CallIntrinsic { dst: Temp(d), intrinsic: Intrinsic::GetTag, args: vec![Temp(v)], ret_ty: Type::Int64 };
+    let cell = |d: u32| Instruction::MakeCell { dst: Temp(d), init: Temp(9), ty: any_val(), stack: false };
+    let get = Instruction::CellGet { dst: Temp(1), cell: Temp(0), ty: any_val() };
+    let free = Instruction::FreeCell { cell: Temp(0), ty: any_val(), stack: false };
+    let base = vec![(Temp(0), any_val()), (Temp(1), any_val()), (Temp(2), any_val()), (Temp(3), Type::Int64), (Temp(9), any_val())];
+    let params = vec![(Temp(9), any_val())];
+    // (the cell's own initialiser, a parameter, is cloned: that is not the read)
+    // returned through an identity alias after the cell is freed: no clone may be inserted after the FreeCell
+    let f = run_one(func(
+        vec![blk(0, vec![cell(0), get.clone(), Instruction::Copy { dst: Temp(2), src: Temp(1) }, free.clone()], Terminator::Return(Some(Temp(2))))],
+        params.clone(),
+        base.clone(),
+        any_val(),
+    ));
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(1) | Temp(2), .. })), 0, "{f:#?}");
+    assert!(matches!(f.blocks[0].terminator, Terminator::Return(Some(Temp(2)))), "{f:#?}");
+    // a phi edge is a consume too
+    let f = run_one(func(
+        vec![
+            blk(0, vec![cell(0), get.clone(), free.clone()], Terminator::Jump(BlockId(1))),
+            blk(1, vec![Instruction::Phi { dst: Temp(2), ty: any_val(), incomings: vec![(Temp(1), BlockId(0))] }], Terminator::Return(Some(Temp(2)))),
+        ],
+        params.clone(),
+        base.clone(),
+        any_val(),
+    ));
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(1) | Temp(2), .. })), 0, "{f:#?}");
+    // only tested: nothing is held, nothing is inserted for the read
+    let f = run_one(func(vec![blk(0, vec![cell(0), get, tag(3, 1), free], Terminator::Return(Some(Temp(3))))], params, base, Type::Int64));
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(1) | Temp(2), .. })), 0, "{f:#?}");
+    assert_eq!(count(&f, true), 0, "{f:#?}");
+}

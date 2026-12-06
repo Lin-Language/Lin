@@ -1416,6 +1416,8 @@ struct Class {
     payload: Option<usize>,
     /// A `CloneBox` that is only read (see `Cx::clone_views`): a view that keeps its clone only when pinned.
     clone_view: bool,
+    /// A union read out of a cell (`CellGet`): a borrowed view of the cell's own box, valid until the cell is assigned or freed.
+    cell_view: bool,
 }
 
 impl Class {
@@ -1525,7 +1527,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     }
     let n = root_id.len();
     let mut classes: Vec<Class> = (0..n)
-        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None, clone_view: false })
+        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None, clone_view: false, cell_view: false })
         .collect();
     for &t in &rc_temps {
         if is_union(func, t) {
@@ -1575,6 +1577,9 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                         classes[c].rep = Some(t);
                         if let (Def::Root, Instruction::GlobalValGet { slot, .. }) = (d, i) {
                             classes[c].root_slot = Some(*slot);
+                        }
+                        if matches!(i, Instruction::CellGet { .. }) && classes[c].is_union {
+                            classes[c].cell_view = true;
                         }
                         if matches!(i, Instruction::CloneBox { .. }) && classes[c].is_union && matches!(d, Def::View(_)) {
                             classes[c].clone_view = true;
@@ -1653,14 +1658,39 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             _ => {}
         }
     }
+    // A cell view is never pinned: it is valid only while the cell is neither assigned nor freed, and the scope-exit `FreeCell`
+    // is not a use of it. A CONSUME of it (a return, a phi edge, a store, a capture, a tail argument) would take its clone
+    // after that `FreeCell`, so the class stays with the lowerer, which clones at the read. Borrowing uses happen in the
+    // lowerer's own order, before the free.
+    let mut consumed: Vec<usize> = Vec::new();
+    for b in &func.blocks {
+        for i in &b.instructions {
+            for (t, u) in uses_of(func, i, cx) {
+                if matches!(u, Use::Consume | Use::ConsumeP) {
+                    consumed.extend(cls(t));
+                }
+            }
+        }
+        match &b.terminator {
+            Terminator::Return(Some(t)) => consumed.extend(cls(*t)),
+            Terminator::TailCall { args, .. } => consumed.extend(args.iter().filter_map(|a| cls(*a))),
+            _ => {}
+        }
+    }
+    for c in 0..n {
+        // a phi takes one reference from each incoming edge: a consume of every incoming class
+        if classes[c].def == Some(Def::Phi) {
+            consumed.extend(classes[c].incomings.iter().copied());
+        }
+    }
+    for c in consumed {
+        if classes[c].cell_view {
+            mark(&mut classes[c], "cell read that is consumed");
+        }
+    }
     for c in classes.iter_mut() {
         if c.ndefs != 1 {
             mark(c, "not single-def");
-        }
-        // a self tail call stores into parameter slots by the back edge's own protocol, which models plain
-        // classes only
-        if false && c.is_union && has_tail_call {
-            mark(c, "boxed union in a tail-call function");
         }
     }
     if let Some(k) = knobs().classes {
@@ -2106,7 +2136,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     // Boxed unions a consumer needs its OWN box of (`CloneBox`), and where the clone replaces the operand.
     let mut next_temp = func.temp_count;
     let mut new_temps: Vec<(Temp, Temp)> = Vec::new(); // (new, source)
-    // (block ending in a `Return` / `Jump`, the class, how many consumers keep the original, the clones the others take)
+    // (block ending in a `Return`, a `Jump` into phis or a `TailCall`; the class; how many consumers keep the original; the clones
+    // the others take)
     let mut rewrites: Vec<(BlockId, usize, usize, Vec<Temp>)> = Vec::new();
     // the same for instructions that consume a union whole: (block index, instruction index) -> (operand, kept, clones)
     let mut instr_rw: HashMap<(usize, usize), Vec<(Temp, usize, Vec<Temp>)>> = HashMap::new();
@@ -2402,7 +2433,6 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 }
             }
         } else if let Some(b) = func.blocks.iter_mut().find(|b| b.id == bid) {
-            let params_now: Vec<Temp> = func_params_cls.clone();
             match &mut b.terminator {
                 Terminator::Return(Some(t)) => {
                     if cls(*t) == Some(c) && keep == 0 {
@@ -2414,7 +2444,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 Terminator::TailCall { args, .. } => {
                     let mut n = 0usize;
                     for (i, a) in args.iter_mut().enumerate() {
-                        let pass_through = cls(*a).is_some() && params_now.get(i).is_some_and(|p| cls(*p) == cls(*a));
+                        let pass_through = cls(*a).is_some() && func_params_cls.get(i).is_some_and(|p| cls(*p) == cls(*a));
                         if pass_through || cls(*a) != Some(c) {
                             continue;
                         }
