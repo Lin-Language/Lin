@@ -43455,4 +43455,37 @@ fn test_defaulted_anyval_function_too_many_args_is_a_checker_error() {
         "import { print } from \"std/io\"\nval d = (a: AnyVal = null): AnyVal => a\nprint(\"${d(1, 2)}\")\n",
     );
     assert!(out.contains("Too many arguments"), "got: {out}");
+
+// #369: a Stream used ONCE inside the argument of an overloaded AnyVal wrapper (`toString`,
+// `length`) must not be counted as consumed twice (the retried argument inference used to leave
+// the first attempt's consumption behind).
+#[test]
+fn test_stream_single_use_in_tostring_length_arg_accepted() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { take, repeat } from "std/iter"
+val a = repeat("cd", 2)
+print(toString(a.take(5)))
+val b = repeat("cd", 2)
+print(length(b.take(5)))
+val d = repeat("cd", 2)
+print("${toString(d.take(5))}")
+"#;
+    let (ok, out) = check_source(src);
+    assert!(ok, "single use inside toString/length arg must type-check:\n{}", out);
+}
+
+#[test]
+fn test_stream_reuse_after_tostring_arg_still_rejected() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { take, repeat } from "std/iter"
+val a = repeat("cd", 2)
+print(toString(a.take(5)))
+print(toString(a.take(5)))
+"#;
+    let (ok, out) = check_source(src);
+    assert!(!ok, "real reuse must still be rejected:\n{}", out);
+    assert!(out.contains("used after it was consumed"), "{}", out);
 }

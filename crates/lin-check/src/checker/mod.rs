@@ -16,6 +16,9 @@ mod ops;
 mod pattern;
 mod stmt;
 
+/// Transient checker state captured by `checker_state_snapshot` (see there).
+pub(crate) type CheckerSnapshot = (usize, usize, usize, Option<String>, bool, usize, usize, usize, std::collections::HashSet<usize>);
+
 pub struct Checker {
     env: TypeEnv,
     diagnostics: Vec<Diagnostic>,
@@ -640,7 +643,7 @@ impl Checker {
     /// phantom capture set (which would give a top-level function a spurious closure env and break
     /// its call ABI). Restore only ever TRUNCATES (never grows) — a clean attempt leaves the lengths
     /// unchanged, so this is a no-op on the success path.
-    pub(crate) fn checker_state_snapshot(&self) -> (usize, usize, usize, Option<String>, bool, usize, usize, usize) {
+    pub(crate) fn checker_state_snapshot(&self) -> CheckerSnapshot {
         (
             self.function_scope_depths.len(),
             self.capture_stack.len(),
@@ -658,11 +661,15 @@ impl Checker {
             self.diagnostics.len(),
             // Drop expression-type records from the discarded attempt (LSP metadata).
             self.expr_type_records.len(),
+            // A discarded attempt may have CONSUMED a Stream (moved it into an adapter); the retry
+            // re-infers the same argument, so the consumption must be rolled back or a single use
+            // is counted twice ("used after it was consumed").
+            self.consumed_streams.clone(),
         )
     }
 
-    pub(crate) fn restore_checker_state(&mut self, snap: (usize, usize, usize, Option<String>, bool, usize, usize, usize)) {
-        let (fsd_len, cap_len, scope_len, cur_fn, tail, param_types_len, diag_len, expr_types_len) = snap;
+    pub(crate) fn restore_checker_state(&mut self, snap: CheckerSnapshot) {
+        let (fsd_len, cap_len, scope_len, cur_fn, tail, param_types_len, diag_len, expr_types_len, consumed) = snap;
         self.function_scope_depths.truncate(fsd_len);
         self.capture_stack.truncate(cap_len);
         self.env.truncate_scopes(scope_len);
@@ -671,6 +678,7 @@ impl Checker {
         self.param_def_span_types.truncate(param_types_len);
         self.diagnostics.truncate(diag_len);
         self.expr_type_records.truncate(expr_types_len);
+        self.consumed_streams = consumed;
     }
 
     pub(crate) fn types_compatible(&self, value: &Type, target: &Type) -> bool {
