@@ -44104,3 +44104,53 @@ print(toString(ap((x: AnyVal): AnyVal => frozen(x), "via${length([1,2])}")))
     assert_eq!(base, run_asan_case(SRC, false, true, false).expect("insert build"));
 
 }
+
+/// Review of #358: `w["v"]["x"]` with `w: { "v": T }` and `T = P | Null`: the inner read is a raw nullable struct (#371), so the chained read takes the null-guarded offset path and is not registered a second time as a box (a double release / use after free). ASan with the leak detector, default path and the pass.
+#[test]
+fn test_leak_chained_read_through_an_open_record_nullable_field() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val body = (i: Int32): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val w = wrap(v0)
+  val x = w["v"]["x"]
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    for insert in [false, true] {
+        let _ = run_asan_case(SRC, true, insert, true);
+    }
+}
+
+/// Review of #358: an open-record `P | Null` field read through a literal-union key (`k: "a" | "b"`) projects a fresh +1 like a `String` key; the lowering and the exact model agree on the key set (one record leaked per call). ASan with the leak detector, default path and the pass.
+#[test]
+fn test_leak_open_record_nullable_field_read_with_a_literal_union_key() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+type K = "a" | "b"
+val wrap = <T>(x: T): { "a": T, "b": T } => { "a": x, "b": x }
+
+val body = (i: Int32): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val w = wrap(v0)
+  val k: K = "a"
+  val r = w[k]
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    for insert in [false, true] {
+        let _ = run_asan_case(SRC, true, insert, true);
+    }
+}

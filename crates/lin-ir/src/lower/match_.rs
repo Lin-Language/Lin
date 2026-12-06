@@ -901,6 +901,9 @@ pub(crate) fn lower_match(
         && !is_nullable_sealed_record(result_type)
         && !crate::repr::sum_type_eligible(result_type)
         && !is_nullable_sum(result_type)
+        // a self-recursive `Node | Null` result is boxed without a retain (`NullableRecordBox` returns the same raw pointer), so its
+        // arm does not own an independent +1 the way `lin_box_record` gives one
+        && !crate::repr::is_named_nullable_union(result_type)
         && arms.iter().any(|a| is_nullable_sealed_record(&a.body.ty()));
     let mut nullable_other_arms = 0usize;
     // True while EVERY arm that reached the merge was a CONCRETE (non-union) heap/scalar value boxed

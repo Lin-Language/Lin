@@ -666,12 +666,22 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
             && matches!(key_ty, Type::Str | Type::StrLit(_)))
 }
 
+/// A key type whose runtime value is a string: `String`, a string literal, or a union of those (`"a" | "b"`). Codegen's open-object
+/// read projects the same way for every one of them, so the lowering, the repr seed and the exact model must agree on this set.
+pub(crate) fn string_key_ty(ty: &Type) -> bool {
+    match ty {
+        Type::Str | Type::StrLit(_) => true,
+        Type::Union(vs) => !vs.is_empty() && vs.iter().all(string_key_ty),
+        _ => false,
+    }
+}
+
 /// A string-keyed read of a record field of an OPEN (unsealed) object whose result type is a sealed record: the slot holds the
 /// boxed map, and codegen's `unbox_tagged_val_to_type` PROJECTS it into a fresh +1 sealed struct (a generic wrapper `{ "v": T }`
 /// instantiated with a record, #354). It is not a borrowed interior pointer, whatever the object/map convention says.
 pub(crate) fn open_object_sealed_read(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
     matches!(obj_ty, Type::Object { sealed: false, .. })
-        && matches!(key_ty, Type::Str | Type::StrLit(_))
+        && string_key_ty(key_ty)
         && (crate::lower::is_sealed_scalar_repr(result_ty) || crate::lower::is_nullable_sealed_record(result_ty))
 }
 
