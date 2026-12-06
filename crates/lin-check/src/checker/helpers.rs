@@ -322,25 +322,39 @@ pub(crate) fn occurs_in(id: u32, ty: &Type, subs: &std::collections::HashMap<u32
 
 /// Apply collected substitutions to a type.
 pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, Type>) -> Type {
+    apply_type_subs_impl(ty, subs, false)
+}
+
+/// `apply_type_subs` for a call's RETURN type: an anonymous record whose field mentioned a type
+/// parameter was left unsealed by `Type::object_sealing` (sealing deferred until the parameter is
+/// concrete). Once the parameter is substituted, seal it exactly as the checker would the concrete
+/// annotation, so the call result has the same representation the specialised body builds
+/// (`wrap(a): { "v": P }`, #372). Parameter types are not resealed: an anonymous record PARAMETER
+/// is a deliberately open (unsealed) structural type.
+pub(crate) fn apply_type_subs_sealing(ty: &Type, subs: &std::collections::HashMap<u32, Type>) -> Type {
+    apply_type_subs_impl(ty, subs, true)
+}
+
+fn apply_type_subs_impl(ty: &Type, subs: &std::collections::HashMap<u32, Type>, seal: bool) -> Type {
     match ty {
         Type::TypeVar(id) => subs.get(id).cloned().unwrap_or_else(|| ty.clone()),
-        Type::Array(t) => Type::Array(Box::new(apply_type_subs(t, subs))),
-        Type::Iterator(t) => Type::Iterator(Box::new(apply_type_subs(t, subs))),
-        Type::Shared(t) => Type::Shared(Box::new(apply_type_subs(t, subs))),
-        Type::Stream(t) => Type::Stream(Box::new(apply_type_subs(t, subs))),
-        Type::Promise(t) => Type::Promise(Box::new(apply_type_subs(t, subs))),
-        Type::Map { key, value, .. } => Type::Map { key: Box::new(apply_type_subs(key, subs)), value: Box::new(apply_type_subs(value, subs)), name: None },
+        Type::Array(t) => Type::Array(Box::new(apply_type_subs_impl(t, subs, seal))),
+        Type::Iterator(t) => Type::Iterator(Box::new(apply_type_subs_impl(t, subs, seal))),
+        Type::Shared(t) => Type::Shared(Box::new(apply_type_subs_impl(t, subs, seal))),
+        Type::Stream(t) => Type::Stream(Box::new(apply_type_subs_impl(t, subs, seal))),
+        Type::Promise(t) => Type::Promise(Box::new(apply_type_subs_impl(t, subs, seal))),
+        Type::Map { key, value, .. } => Type::Map { key: Box::new(apply_type_subs_impl(key, subs, seal)), value: Box::new(apply_type_subs_impl(value, subs, seal)), name: None },
         // Substituting a union's members can DUPLICATE or collapse it: `<T, D>(…): T | D` with
         // `T = D` (e.g. `at(ints, i, 0)` over `Int32[]`, both members `Int32`) naively becomes the
         // degenerate `Int32 | Int32`. `flatten_union` dedups members and collapses a singleton to
         // the bare type, so the call-site result is the clean `Int32` a definitely-present read
         // should have (usable directly in arithmetic) — matching the monomorphizer's `subst_type`.
         Type::Union(ts) => {
-            Type::flatten_union(ts.iter().map(|t| apply_type_subs(t, subs)).collect())
+            Type::flatten_union(ts.iter().map(|t| apply_type_subs_impl(t, subs, seal)).collect())
         }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
-            params: params.iter().map(|p| apply_type_subs(p, subs)).collect(),
-            ret: Box::new(apply_type_subs(ret, subs)),
+            params: params.iter().map(|p| apply_type_subs_impl(p, subs, seal)).collect(),
+            ret: Box::new(apply_type_subs_impl(ret, subs, seal)),
             required: *required,
             lset: lset.clone(),
             opaque: *opaque,
@@ -352,13 +366,17 @@ pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, T
         // unsubstituted even when `subs` binds it — so the call result stays
         // `{ value: ?U } | …` and an index of it degrades to `?U | Null`. Substitute
         // through the fields, preserving the sealed marker and alias name.
-        Type::Object { fields, sealed, name } => Type::Object {
-            fields: fields.iter().map(|(k, v)| (k.clone(), apply_type_subs(v, subs))).collect(),
-            sealed: *sealed,
-            name: name.clone(),
-        },
+        Type::Object { fields, sealed, name } => {
+            let new_fields: indexmap::IndexMap<String, Type> =
+                fields.iter().map(|(k, v)| (k.clone(), apply_type_subs_impl(v, subs, seal))).collect();
+            if seal && !*sealed && name.is_none() && Type::seals_after_subst(fields, &new_fields) {
+                Type::sealed_object(new_fields)
+            } else {
+                Type::Object { fields: new_fields, sealed: *sealed, name: name.clone() }
+            }
+        }
         Type::FixedArray(elems) => {
-            Type::FixedArray(elems.iter().map(|t| apply_type_subs(t, subs)).collect())
+            Type::FixedArray(elems.iter().map(|t| apply_type_subs_impl(t, subs, seal)).collect())
         }
         _ => ty.clone(),
     }
