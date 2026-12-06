@@ -13,7 +13,7 @@ source.lin
   └─ lin-check     Type checker    Module → TypedModule
   └─ lin-ir        Lowering        TypedModule → LinModule (flat 3-address IR)
        └─ liveness Liveness        backwards dataflow → per-instruction live sets
-       └─ rc_insert ownership      LinModule → LinModule (retain/release derived from liveness; `LIN_RC_INSERT=1`, ADR-126)
+       └─ rc_insert ownership      LinModule → LinModule (retain/release derived from liveness; on by default, `LIN_RC_INSERT=0` opts out, ADR-126)
        └─ rc_elide RC elision      LinModule → LinModule (paired Retain/Release removed)
   └─ lin-codegen   LLVM backend    LinModule → LLVM IR (via inkwell)
        └─ O2 passes                LLVM IR → optimised LLVM IR

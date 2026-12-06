@@ -1,5 +1,5 @@
-__lin_fn_4: lin_box_sumnode=1 lin_string_release=2 lin_sumnode_alloc=2 lin_sumnode_release=1
-build: lin_string_release=2 lin_sumnode_alloc=2 lin_sumnode_release=2
-main: lin_alloc=3 lin_box_int64=2 lin_box_str=2 lin_closure_release=3 lin_string_release=3 lin_sumnode_alloc=1 lin_sumnode_release=3 lin_tagged_free_box=4
+__lin_fn_4: lin_box_sumnode=1 lin_sumnode_alloc=2 lin_sumnode_release=1
+build: lin_sumnode_alloc=2 lin_sumnode_release=2
+main: lin_alloc=3 lin_box_int64=2 lin_box_str=2 lin_closure_release=3 lin_string_release=2 lin_sumnode_alloc=1 lin_sumnode_release=3 lin_tagged_free_box=2 lin_tagged_release=2
 sumE: lin_panic=1
-viaReduce: lin_alloc=1 lin_array_length=1 lin_array_release=1 lin_box_int32=2 lin_box_map=1 lin_closure_release=1 lin_flat_array_get_i32=1 lin_get_tag=1 lin_map_alloc=1 lin_map_release=2 lin_map_set=2 lin_string_release=1 lin_sumproj_H=1 lin_tagged_clone=1 lin_tagged_free_box=3 lin_tagged_release=2 lin_unbox_ptr=1 lin_union_force_to_map=1
+viaReduce: lin_alloc=1 lin_array_length=1 lin_array_release=1 lin_box_int32=2 lin_box_map=1 lin_closure_release=1 lin_flat_array_get_i32=1 lin_get_tag=1 lin_map_alloc=1 lin_map_release=2 lin_map_set=2 lin_sumproj_H=1 lin_tagged_clone=1 lin_tagged_free_box=1 lin_tagged_release=4 lin_unbox_ptr=1 lin_union_force_to_map=1

@@ -19,7 +19,7 @@
 // Oracle 2 (typed vs `AnyVal`) is not implemented: the `AnyVal -> typed` direction needs `fromJson`
 // per type, which would make the chains type-specific.
 //
-// Oracle 7 (opt-in, `LIN_FUZZ_RC_INSERT=1`): the build under `LIN_RC_INSERT=1` prints the same and
+// Oracle 7 (opt-in, `LIN_FUZZ_RC_INSERT=1`): the build under the legacy `LIN_RC_INSERT=0` prints the same and
 // leaks the same as the default build. Extra crossings (opt-in, `LIN_FUZZ_EXTRA=1`) add module-level
 // `var`, `match`, `T | Null` widening, destructured pairs, `sort`/`flatMap`, generic wrappers, ...
 //
@@ -456,8 +456,8 @@ fn build_and_run_multi(
 const REPS_1: &[&str] = &[];
 const REPS_4: &[&str] = &["a", "b", "c", "d"];
 
-/// Build env for the default RC path vs the `LIN_RC_INSERT=1` path (oracle 7).
-const RC_INSERT_ON: &[(&str, &str)] = &[("LIN_RC_INSERT", "1")];
+/// Build env for the LEGACY hand-placed RC path (`LIN_RC_INSERT=0`); the default is now the insertion pass (oracle 7).
+const RC_INSERT_ON: &[(&str, &str)] = &[("LIN_RC_INSERT", "0")];
 
 /// Per-repetition leak of `src` relative to its own single-repetition run: the difference of live
 /// allocations between 4 repetitions and 1, so one-time initialisation cancels.
@@ -535,14 +535,14 @@ fn check(chains: &[Chain]) -> Result<(), String> {
         return Err(format!("oracle 3 (opt levels): outputs differ\n--- default ---\n{}\n--- no-opt ---\n{}", chain.stdout, noopt.stdout));
     }
 
-    // Oracle 7 (`LIN_RC_INSERT=1`): the RC-insertion path must agree with the default path, and its
+    // Oracle 7 (`LIN_RC_INSERT=0`): the legacy path must agree with the default (insertion) path, and its
     // own chain-free baseline, on output and (below) on per-repetition leaks.
     if std::env::var_os("LIN_FUZZ_RC_INSERT").is_some() {
         let on = build_and_run(&chain_src, RC_INSERT_ON, None)
-            .map_err(|e| format!("oracle 7 (LIN_RC_INSERT=1 build/run): {e}"))?;
+            .map_err(|e| format!("oracle 7 (LIN_RC_INSERT=0 build/run): {e}"))?;
         if on.stdout != chain.stdout {
             return Err(format!(
-                "oracle 7 (rc_insert): outputs differ\n--- default ---\n{}\n--- LIN_RC_INSERT=1 ---\n{}",
+                "oracle 7 (rc_insert): outputs differ\n--- default ---\n{}\n--- LIN_RC_INSERT=0 ---\n{}",
                 chain.stdout, on.stdout
             ));
         }

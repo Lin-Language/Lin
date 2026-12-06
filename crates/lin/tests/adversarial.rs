@@ -4,7 +4,7 @@
 // `AnyVal` round trips, runtime-key map writes, stale reads after mutation) and has a hand-checked
 // expected output in the sibling `.out` file.
 //
-// Every program is built and run twice: with the default RC placement and with `LIN_RC_INSERT=1`.
+// Every program is built and run twice: with the legacy RC placement (`LIN_RC_INSERT=0`) and with the insertion pass (the default, `LIN_RC_INSERT=1`).
 // Both must print exactly the `.out` file, so the suite validates the RC-insertion flip as well as
 // the default path. One test per program and mode, so they run in parallel; add a program by
 // dropping `name.lin` + `name.out` into the directory and listing it in `adversarial_programs!`
@@ -90,7 +90,7 @@ macro_rules! adversarial_programs {
     ($($name:ident),* $(,)?) => {
         const PROGRAMS: &[&str] = &[$(stringify!($name)),*];
         mod default_rc {
-            $(#[test] fn $name() { super::check(stringify!($name), "default", &[]); })*
+            $(#[test] fn $name() { super::check(stringify!($name), "default", &[("LIN_RC_INSERT", "0")]); })*
         }
         mod rc_insert {
             $(#[test] fn $name() { super::check(stringify!($name), "rcinsert", &[("LIN_RC_INSERT", "1")]); })*

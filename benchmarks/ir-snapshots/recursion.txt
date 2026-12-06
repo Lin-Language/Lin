@@ -1,1 +1,1 @@
-main: lin_alloc=2 lin_box_int32=2 lin_box_str=2 lin_closure_release=2 lin_string_release=2 lin_tagged_free_box=4
+main: lin_alloc=2 lin_box_int32=2 lin_box_str=2 lin_closure_release=2 lin_string_release=2 lin_tagged_free_box=2 lin_tagged_release=2
