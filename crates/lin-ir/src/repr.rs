@@ -1958,7 +1958,7 @@ mod tests {
             object: Temp(4),
             key: Temp(3),
             obj_ty: Type::Union(vec![p.clone(), err.clone()]),
-            key_ty: Type::Str,
+            key_ty: Type::Int32,
             result_ty: pn.clone(),
             nonneg: false,
             proven_inbounds: false,
@@ -1974,7 +1974,7 @@ mod tests {
         assert!(!matches!(a.result[5], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
     }
 
-    /// Reverse direction with a BOXED nullable side (a union-receiver `Index` returning `P | Null`):
+    /// Reverse direction with a BOXED nullable side (a boxed read returning `P | Null`):
     /// the packed-typed phi must unify with it, never split.
     #[test]
     fn packed_phi_over_a_boxed_nullable_producer_is_not_split() {
@@ -1983,7 +1983,7 @@ mod tests {
         instrs.push(Instruction::Const { dst: Temp(3), val: Const::Str("addr".into()) });
         instrs.push(Instruction::Index {
             dst: Temp(5), object: Temp(4), key: Temp(3),
-            obj_ty: Type::Union(vec![p.clone(), Type::Str]), key_ty: Type::Str,
+            obj_ty: Type::Union(vec![p.clone(), Type::Str]), key_ty: Type::Int32,
             result_ty: pn.clone(), nonneg: false, proven_inbounds: false,
         });
         instrs.push(Instruction::Phi { dst: Temp(6), ty: p.clone(), incomings: vec![(Temp(5), BlockId(0)), (Temp(2), BlockId(1))] });

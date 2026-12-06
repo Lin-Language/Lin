@@ -420,6 +420,10 @@ pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
         TypedExpr::Call { .. } | TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. } => true,
         TypedExpr::Index { object: container, key, .. } => {
             matches!(container.ty(), Type::Map { .. })
+                // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`): codegen's tag-dispatch union read
+                // projects the field into a raw nullable struct (#384), so a chained `person["addr"]["street"]` takes the
+                // null-guarded offset path rather than reading the raw pointer as a `TaggedVal`.
+                || crate::repr::union_receiver_string_key(&container.ty(), &key.ty())
                 // A string-keyed read of an OPEN (unsealed) record field whose type is `R | Null` (a generic wrapper `{ "v": T }`
                 // instantiated with `P | Null`): codegen's concrete open-object arm projects the slot into a raw nullable struct
                 // (#371), so a chained `w["v"]["x"]` takes the null-guarded offset path and is not registered a second time as a box.

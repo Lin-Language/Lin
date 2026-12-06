@@ -44565,6 +44565,10 @@ val asArg = (person: NP | Err): Null =>
   val w: Addr | Null = person["addr"]
   show(w)
   null
+// A chained read off the raw nullable struct (the offset path, not a box read as a raw pointer).
+val chain = (person: NP | Err): Null =>
+  print(person["addr"]["street"])
+  null
 reverse({ "name": "n", "addr": { "street": "main" } })
 forward({ "name": "n", "addr": { "street": "main" } })
 forward2({ "name": "n", "addr": { "street": "main" } })
@@ -44572,8 +44576,10 @@ viaIf({ "name": "n", "addr": { "street": "main" } })
 viaIf({ "name": "n", "addr": null })
 asArg({ "name": "n", "addr": { "street": "main" } })
 asArg({ "name": "n", "addr": null })
+chain({ "name": "n", "addr": { "street": "main" } })
+chain({ "name": "n", "addr": null })
 "#;
-    let want: Vec<String> = ["main", "a", "main", "main", "null", "main", "main", "null", "null"].iter().map(|s| s.to_string()).collect();
+    let want: Vec<String> = ["main", "a", "main", "main", "null", "main", "main", "null", "null", "main", "null"].iter().map(|s| s.to_string()).collect();
     for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
         // Exact ownership verifier and (under ASan) the leak detector: the union-receiver read is a fresh +1 raw nullable struct.
         let ws = workspace_root();
