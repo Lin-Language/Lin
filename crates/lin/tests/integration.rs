@@ -44588,3 +44588,39 @@ forward2({ "name": "n", "addr": { "street": "main" } })
         assert_eq!(got, want, "asan={asan} insert={insert}");
     }
 }
+
+// ADR-127: `sortBy` keys must be orderable. An object key (or an array of objects) would compare
+// equal to every other key at runtime and silently keep the input order, so it is a compile error.
+#[test]
+fn test_sortby_object_key_is_compile_error() {
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+type P = { "name": String, "meta": { "age": Int32 } }
+val ps: P[] = [{ "name": "a", "meta": { "age": 1 } }]
+val s = ps.sortBy(p => p["meta"])
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+val ps = [{ "name": "a" }, { "name": "b" }]
+val s = sortBy(ps, p => [p])
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+}
+
+// Orderable keys (boolean, tuple) on monomorphised typed records sort for real.
+#[test]
+fn test_sortby_boolean_and_tuple_keys() {
+    let out = run(r#"import { print } from "std/io"
+import { sortBy } from "std/array"
+import { map } from "std/iter"
+type P = { "first": String, "last": String, "on": Boolean }
+val ps: P[] = [
+  { "first": "Zed", "last": "Smith", "on": true },
+  { "first": "Ann", "last": "Smith", "on": false },
+  { "first": "Bob", "last": "Jones", "on": true }
+]
+print(ps.sortBy(p => p["on"]).map(p => p["first"]))
+print(ps.sortBy(p => [p["last"], p["first"]]).map(p => p["first"]))
+"#);
+    assert_eq!(out, vec![r#"["Ann", "Zed", "Bob"]"#, r#"["Bob", "Ann", "Zed"]"#]);
+}

@@ -328,21 +328,37 @@ Sort ascending by a **key function** of one element, `(item) => key` (vs `sort`,
 comparator of two elements). The best fit for "sort by a field": shorter than a comparator, and
 each key is computed once per element (decorate-sort-undecorate) rather than on every comparison.
 Stable; ascending only. Keys compare with Lin's natural ordering: numbers numerically (Int and
-Float mix by value), strings by byte (so "Z" < "a" and "10" < "9"). Booleans, arrays and objects
-are **not** ordered as keys: every such key compares equal, so the input order is kept unchanged —
-map them to a number or string first, or use `sort`. Keys of different types are ordered by an
-unspecified internal rule, so use a single key type. A NaN key compares equal to every key, so the
-order is undefined when NaN keys are present.
-Descending numbers: negate the key. Descending strings or multi-field: use `sort` (`.reverse()`
-also flips the order of ties). Does not mutate `arr`. See also: `sort`, `minBy`/`maxBy`, `searchBy`.
+Float mix by value), strings by byte (so "Z" < "a" and "10" < "9"), booleans `false` before
+`true`, and arrays lexicographically — element by element with the same rules, a shorter array
+that is a prefix of a longer one first — so a tuple key `p => [p["last"], p["first"]]` sorts by
+several fields. An object key (or an array of objects) is a compile-time error; an object
+reaching the comparison through an `AnyVal` key compares equal to every other object (input
+order kept). Keys of different kinds order null < boolean < number < string < array < object, but
+prefer a single key type. A NaN key compares equal to every key, so the order is undefined when
+NaN keys are present.
+Descending numbers: negate the key. Descending strings or mixed directions: use `sort`
+(`.reverse()` also flips the order of ties). Does not mutate `arr`. See also: `sort`,
+`minBy`/`maxBy`, `searchBy`.
 - **`arr`** — the array to sort.
-- **`keyFn`** — maps an element to its sort key `K` (a number or string); must accept the element type `T`.
+- **`keyFn`** — maps an element to its sort key `K` (a number, string, boolean or array of those); must accept the element type `T`.
 - **Returns** a new `T[]` sorted ascending by key, ties in original order.
 
 **Example:**
 
 ```lin
 people.sortBy(p => p["name"])
+```
+
+**Example:**
+
+```lin
+people.sortBy(p => [p["last"], p["first"]])   // by last name, then first name
+```
+
+**Example:**
+
+```lin
+people.sortBy(p => p["active"])   // inactive (false) first
 ```
 
 **Example:**

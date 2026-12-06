@@ -497,6 +497,9 @@ impl Checker {
                             if reads_object {
                                 self.object_map_reader_slots.insert(slot);
                             }
+                            if is_sort_key_checked(path, &binding.name) {
+                                self.sort_key_slots.insert(slot);
+                            }
                             import_slots.push(ImportSlot {
                                 name: binding.name.clone(),
                                 slot,
@@ -553,6 +556,9 @@ impl Checker {
                     };
                     if is_object_map_reader(path, &binding.name) {
                         self.object_map_reader_slots.insert(slot);
+                    }
+                    if is_sort_key_checked(path, &binding.name) {
+                        self.sort_key_slots.insert(slot);
                     }
                     // Record this binding's origin so a later `replace <local_name> = ...`
                     // (ADR-046) can resolve the imported export it targets.
@@ -723,6 +729,11 @@ impl Checker {
 
 /// std/object's read-only introspection wrappers, which alone accept a record / `AnyVal` object
 /// into their generic `{ K: V }` param (ADR-090).
+/// std/array's keyed sort, whose key function's return type must be orderable (ADR-127).
+fn is_sort_key_checked(path: &str, export: &str) -> bool {
+    path == "std/array" && export == "sortBy"
+}
+
 fn is_object_map_reader(path: &str, export: &str) -> bool {
     path == "std/object" && matches!(export, "keys" | "values" | "entries")
 }

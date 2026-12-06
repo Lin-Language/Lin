@@ -3362,6 +3362,8 @@ Every primitive supports `toString`:
 
 `<`, `<=`, `>`, `>=` on strings compare by codepoint order. On numbers, by mathematical value after widening (§21). On other types: compile-time error.
 
+The key order used by `std/array`'s `sortBy` is a separate, wider order (booleans `false` before `true`, arrays lexicographically, object keys rejected at compile time); it is defined in `docs/STDLIB.md` and does not extend these operators.
+
 ### 28.11 `length()`
 
 `length()` is defined for:

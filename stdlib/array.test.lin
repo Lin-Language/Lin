@@ -4,6 +4,7 @@ import { indexOf, reverse, push, length, partition, zip, unique, chunk, compact,
 import { map, filter, reduce, find, some, every, flatMap, concat, range, for, take, drop, takeWhile, dropWhile, flatten, iterOf } from "std/iter"
 
 type UniqueRec = { "name": String, "score": Int32 }
+type SortPerson = { "first": String, "last": String, "active": Boolean, "scores": Int32[] }
 
 val s = suite("std/array", [
   test("length of array", () => [
@@ -1703,6 +1704,175 @@ val s = suite("std/array", [
     val result = ["pear", "apple", "fig", "banana"].sortBy(w => w)
     [
       expect(result.toString()).toBe("[\"apple\", \"banana\", \"fig\", \"pear\"]")
+    ]
+  ),
+
+  // --- sortBy over boolean / array / tuple keys (ADR-127) ---
+  test("sortBy a Boolean key puts false before true, stable within each", () =>
+    val people: SortPerson[] = [
+      {
+        "first": "A",
+        "last": "X",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "B",
+        "last": "X",
+        "active": false,
+        "scores": []
+      },
+      {
+        "first": "C",
+        "last": "X",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "D",
+        "last": "X",
+        "active": false,
+        "scores": []
+      }
+    ]
+    val sorted = people.sortBy(p => p["active"])
+    [
+      expect(sorted.map(p => p["first"]).toString()).toBe("[\"B\", \"D\", \"A\", \"C\"]")
+    ]
+  ),
+
+  test("sortBy Boolean values directly", () =>
+    val result = [true, false, true, false].sortBy(b => b)
+    [
+      expect(result.toString()).toBe("[false, false, true, true]")
+    ]
+  ),
+
+  test("sortBy an Int32[] key is lexicographic, prefix and empty first", () =>
+    val people: SortPerson[] = [
+      {
+        "first": "a",
+        "last": "",
+        "active": true,
+        "scores": [2]
+      },
+      {
+        "first": "b",
+        "last": "",
+        "active": true,
+        "scores": [1, 5]
+      },
+      {
+        "first": "c",
+        "last": "",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "d",
+        "last": "",
+        "active": true,
+        "scores": [1]
+      },
+      {
+        "first": "e",
+        "last": "",
+        "active": true,
+        "scores": [1, 5, 0]
+      },
+      {
+        "first": "f",
+        "last": "",
+        "active": true,
+        "scores": [1, 4, 9]
+      }
+    ]
+    val sorted = people.sortBy(p => p["scores"])
+    [
+      expect(sorted.map(p => p["first"]).toString()).toBe("[\"c\", \"d\", \"f\", \"b\", \"e\", \"a\"]")
+    ]
+  ),
+
+  test("sortBy a String[] key", () =>
+    val result = [["b", "a"], ["a", "z"], ["a"], ["a", "b"]].sortBy(k => k)
+    [
+      expect(result.toString()).toBe("[[\"a\"], [\"a\", \"b\"], [\"a\", \"z\"], [\"b\", \"a\"]]")
+    ]
+  ),
+
+  test("sortBy a tuple key sorts by several fields", () =>
+    val people: SortPerson[] = [
+      {
+        "first": "Zed",
+        "last": "Smith",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "Ann",
+        "last": "Jones",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "Bob",
+        "last": "Smith",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "Ann",
+        "last": "Smith",
+        "active": true,
+        "scores": []
+      }
+    ]
+    val sorted = people.sortBy(p => [p["last"], p["first"]])
+    [
+      expect(sorted.map(p => "${p["first"]} ${p["last"]}").toString()).toBe("[\"Ann Jones\", \"Ann Smith\", \"Bob Smith\", \"Zed Smith\"]")
+    ]
+  ),
+
+  test("sortBy a mixed tuple key: Boolean then Int32 descending via negation", () =>
+    val rows = [
+      { "on": true, "n": 1 },
+      { "on": false, "n": 2 },
+      { "on": true, "n": 3 },
+      { "on": false, "n": 4 }
+    ]
+    val sorted = rows.sortBy(r => [r["on"], -r["n"]])
+    [
+      expect(sorted.map(r => r["n"]).toString()).toBe("[4, 2, 3, 1]")
+    ]
+  ),
+
+  test("sortBy AnyVal keys orders booleans and arrays", () =>
+    val rows: AnyVal = [{ "k": [2, 1] }, { "k": [1] }, { "k": [] }, { "k": [2] }]
+    val sorted = sortBy(rows, r => r["k"])
+    val flags: AnyVal = [{ "k": true }, { "k": false }, { "k": null }]
+    val sortedFlags = sortBy(flags, r => r["k"])
+    [
+      expect(sorted.map(r => r["k"]).toString()).toBe("[[], [1], [2], [2, 1]]"),
+      expect(sortedFlags.map(r => r["k"]).toString()).toBe("[null, false, true]")
+    ]
+  ),
+
+  test("sortBy AnyVal object keys compare equal and keep input order", () =>
+    val rows: AnyVal = [
+      { "k": { "a": 2 }, "i": 0 },
+      { "k": { "a": 1 }, "i": 1 },
+      { "k": { "a": 0 }, "i": 2 }
+    ]
+    val sorted = sortBy(rows, r => r["k"])
+    [
+      expect(sorted.map(r => r["i"]).toString()).toBe("[0, 1, 2]")
+    ]
+  ),
+
+  test("sort with a comparator still sorts descending", () =>
+    val result = [3, 1, 2].sort((a, b) => b - a)
+    [
+      expect(result.toString()).toBe("[3, 2, 1]")
     ]
   ),
 
