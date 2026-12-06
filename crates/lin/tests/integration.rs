@@ -43455,6 +43455,7 @@ fn test_defaulted_anyval_function_too_many_args_is_a_checker_error() {
         "import { print } from \"std/io\"\nval d = (a: AnyVal = null): AnyVal => a\nprint(\"${d(1, 2)}\")\n",
     );
     assert!(out.contains("Too many arguments"), "got: {out}");
+}
 
 // #369: a Stream used ONCE inside the argument of an overloaded AnyVal wrapper (`toString`,
 // `length`) must not be counted as consumed twice (the retried argument inference used to leave
