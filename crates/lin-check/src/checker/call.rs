@@ -1687,15 +1687,6 @@ impl Checker {
     ) -> Result<(usize, Type), Diagnostic> {
         let candidates = self.env.overload_candidates(name);
         // Speculatively infer argument types (rolled back below).
-        let stream_snap = self.consumed_streams.clone();
-        // Preserve the caller's active index-place flow narrowings (`x[k] = x[k] ?? d` then a
-        // narrowed read of `x[k]`) across the speculative pass: inferring an argument that contains a
-        // call CLEARS `index_narrowings` (`clear_index_narrowings_after_call`), which would otherwise
-        // leak out of this throw-away pass and un-narrow the REAL argument inference that follows —
-        // surfacing the receiver of an overloaded dot-call (now desugared to arg 0) as its pre-narrow
-        // nullable union. `checker_state_snapshot` doesn't cover this Vec, so snapshot it explicitly,
-        // exactly as `consumed_streams` is handled.
-        let index_narrow_snap = self.index_narrowings.clone();
         let snap = self.checker_state_snapshot();
         let mut arg_inference_failed = false; // stream-consumption error: fall back to primary overload
         let mut arg_diag: Option<Diagnostic> = None; // first other arg failure (reported if selection fails)
@@ -1720,8 +1711,6 @@ impl Checker {
             })
             .collect();
         self.restore_checker_state(snap);
-        self.consumed_streams = stream_snap;
-        self.index_narrowings = index_narrow_snap;
         // A non-lambda argument whose inference failed because a stream was used after it was
         // consumed has a genuine error of its own. Selecting on a missing type would mask that error with a
         // misleading "no matching overload"/"ambiguous" diagnostic, so fall back to the primary

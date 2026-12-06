@@ -597,7 +597,7 @@ impl Checker {
                                     && !self.protected_type_vars.contains(&id)
                                     && !occurs_in(id, new_ret, &self.solved_type_vars)
                                 {
-                                    self.solved_type_vars.entry(id).or_insert_with(|| *new_ret.clone());
+                                    self.record_solved(id, (**new_ret).clone());
                                 }
                             }
                         }
@@ -699,7 +699,7 @@ impl Checker {
                 && !self.protected_type_vars.contains(id)
                 && !occurs_in(*id, ty, &self.solved_type_vars)
             {
-                self.solved_type_vars.entry(*id).or_insert_with(|| ty.clone());
+                self.record_solved(*id, ty.clone());
             }
         }
     }
@@ -745,7 +745,7 @@ impl Checker {
                         && !self.protected_type_vars.contains(&id)
                         && !occurs_in(id, &ty, &self.solved_type_vars)
                     {
-                        self.solved_type_vars.entry(id).or_insert(ty);
+                        self.record_solved(id, ty);
                     }
                 }
             }

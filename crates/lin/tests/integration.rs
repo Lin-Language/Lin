@@ -43478,14 +43478,21 @@ print("${toString(d.take(5))}")
 
 #[test]
 fn test_stream_reuse_after_tostring_arg_still_rejected() {
-    let src = r#"import { print } from "std/io"
+    // Real reuse stays rejected through every wrapper shape that used to double-count.
+    let prelude = r#"import { print } from "std/io"
 import { toString } from "std/string"
+import { length } from "std/array"
 import { take, repeat } from "std/iter"
 val a = repeat("cd", 2)
-print(toString(a.take(5)))
-print(toString(a.take(5)))
 "#;
-    let (ok, out) = check_source(src);
-    assert!(!ok, "real reuse must still be rejected:\n{}", out);
-    assert!(out.contains("used after it was consumed"), "{}", out);
+    for use_twice in [
+        "print(toString(a.take(5)))\nprint(toString(a.take(5)))\n",
+        "print(length(a.take(5)))\nprint(length(a.take(5)))\n",
+        "print(\"${toString(a.take(5))}\")\nprint(\"${toString(a.take(5))}\")\n",
+    ] {
+        let src = format!("{prelude}{use_twice}");
+        let (ok, out) = check_source(&src);
+        assert!(!ok, "real reuse must still be rejected:\n{src}\n{out}");
+        assert!(out.contains("used after it was consumed"), "{src}\n{out}");
+    }
 }
