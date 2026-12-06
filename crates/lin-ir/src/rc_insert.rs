@@ -655,7 +655,17 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
                 if matches!(i, Instruction::Phi { .. }) {
                     continue;
                 }
-                if uses_of(func, i, &cx0).iter().any(|(t, u)| *t == dst && matches!(u, Use::Unknown(_))) {
+                if let Some((_, Use::Unknown(why))) = uses_of(func, i, &cx0).iter().find(|(t, u)| *t == dst && matches!(u, Use::Unknown(_))) {
+                    if why_on() {
+                        let d = format!("{i:?}");
+                        let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
+                        let extra = match i {
+                            Instruction::Call { callee: CallTarget::Named(n), .. } => format!(" {n}"),
+                            Instruction::CallIntrinsic { intrinsic, .. } => format!(" {intrinsic:?}"),
+                            _ => String::new(),
+                        };
+                        eprintln!("[rc-why] alias-box blocked by {why} :: {head}{extra}");
+                    }
                     continue 'ubox;
                 }
             }
@@ -912,6 +922,10 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
         }
         EnvCapture { .. } => Def::Stable,
         GlobalValGet { immutable: true, .. } => Def::Stable,
+        // A union cell holds its own box: a read is a borrowed view of it, valid until the cell is assigned or freed. The
+        // lowerer clones it before anything that could do so (the clone is a class of its own); a read that is only
+        // compared or tested needs nothing held.
+        CellGet { .. } => Def::Stable,
         _ => Def::Unknown("union read"),
     }
 }
@@ -1042,7 +1056,22 @@ fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)>
 /// arguments: `lin_iterable_length` reads the tag and the array length; `lin_array_concat_dyn`,
 /// `lin_array_append_dyn` and `lin_array_prepend_dyn` build a new array, copying and RETAINING the elements of
 /// their operands (`copy_all_retaining`, `lin_push_dyn`).
-const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &["lin_iterable_length", "lin_array_concat_dyn", "lin_array_append_dyn", "lin_array_prepend_dyn"];
+///
+/// Also (each read in `lin-runtime`): `lin_array_slice_dyn`, `lin_array_unique` and `lin_keys_any` only read their operand
+/// and build a new value; `lin_map_get_or_insert_array` reads its map (a missing entry is stored by `lin_map_set`, which
+/// retains) and the key; `lin_stream_cycle` and `lin_stream_repeat` take their own reference with `lin_tagged_clone`.
+const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
+    "lin_iterable_length",
+    "lin_array_concat_dyn",
+    "lin_array_append_dyn",
+    "lin_array_prepend_dyn",
+    "lin_array_slice_dyn",
+    "lin_array_unique",
+    "lin_keys_any",
+    "lin_map_get_or_insert_array",
+    "lin_stream_cycle",
+    "lin_stream_repeat",
+];
 
 fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use {
     use Instruction::*;

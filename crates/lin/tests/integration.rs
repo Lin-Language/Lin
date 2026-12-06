@@ -43634,3 +43634,150 @@ print(toString(run(1)))
     }
     assert_eq!(base, run_asan_case(src, false, true, false).expect("insert build"));
 }
+
+/// Boxed unions as classes in self-tail-calling functions: swapped parameters, a parameter passed through then
+/// replaced, an alias box of a fresh string as an argument (this leaked its shell on the default path), scalar boxes and
+/// owned call results as arguments, a read-and-pass-on loop. Differential against the default build under ASan + leaks.
+#[test]
+fn test_rc_insert_union_tail_calls() {
+    assert_union_case(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+type V = Int32 | String
+
+val mk = (n: Int32): V => if n > 100 then n else "m${n}"
+
+// swap two union params
+val swap = (a: V, b: V, n: Int32): V =>
+  if n == 0 then a else swap(b, a, n - 1)
+
+// pass one through, replace the other with an alias box of a fresh string
+val replB = (a: V, b: V, n: Int32): V =>
+  if n == 0 then b else replB(a, "t${n}", n - 1)
+
+// pass through then replace later
+val late = (a: V, n: Int32): V =>
+  if n == 0 then a
+  else if n == 1 then late("x${length([n])}", n - 1)
+  else late(a, n - 1)
+
+// scalar boxes and owned call results as arguments
+val mix = (a: V, b: V, n: Int32): V =>
+  if n == 0 then b
+  else if n % 3 == 0 then mix(mk(n), a, n - 1)
+  else if n % 3 == 1 then mix(a, n, n - 1)
+  else mix(b, mk(200 + n), n - 1)
+
+// union param used by a read and then passed on
+val reads = (a: V, acc: Int32, n: Int32): Int32 =>
+  if n == 0 then acc
+  else reads(if a == "q" then "r" else "q", acc + (if a == "q" then 1 else 2), n - 1)
+
+print(toString(swap("A", mk(3), 5)))
+print(toString(swap("A", mk(3), 4)))
+print(toString(replB("keep", "init", 6)))
+print(toString(late("start", 4)))
+print(toString(mix("a", "b", 7)))
+print(toString(reads("q", 0, 5)))
+"#);
+}
+
+/// The same alias box passed to two tail-call slots: on the default path the loop-back double-frees / hangs, so only the
+/// insertion pass is run (with the exact verifier, ASan and the leak detector).
+#[test]
+fn test_rc_insert_union_tail_call_same_alias_box_in_two_slots() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type V = Int32 | String
+
+// the same alias box passed to two slots
+val dup = (a: V, b: V, n: Int32): V =>
+  if n == 0 then b
+  else
+    val s: V = "d${n}"
+    dup(s, s, n - 1)
+
+print(toString(dup("p", "q", 3)))
+print(toString(dup("p", "q", 0)))
+"#;
+    if let Some(out) = run_asan_case(src, true, true, true) {
+        assert_eq!(out, vec!["d1", "q"]);
+    }
+    assert_eq!(run_asan_case(src, false, true, false).expect("insert build"), vec!["d1", "q"]);
+}
+
+/// Union `var` cells and a mutable union global: a cell read before and after a write through a closure, a read in a
+/// loop that overwrites the cell, a value read from the cell and stored after the cell is overwritten, a global read
+/// across a call that assigns it, and two closures sharing a cell.
+#[test]
+fn test_rc_insert_union_cells_and_mutable_globals() {
+    assert_union_case(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { range, for, map } from "std/iter"
+
+type V = Int32 | String
+
+var gv: V = "g0"
+val setG = (v: V) => gv = v
+val getG = (): V => gv
+val mk = (n: Int32): V => if n % 2 == 0 then "s${n}" else n
+
+// read a union cell, write it (through a closure), then use the value read before the write
+val readThenWrite = (n: Int32): String =>
+  var cur: V = "start"
+  val bump = (k: Int32) => cur = mk(k)
+  val before = cur
+  bump(n)
+  val after = cur
+  "${toString(before)}|${toString(after)}"
+
+// a union var read in a loop body, compared, and overwritten by the loop
+val loopCell = (n: Int32): V =>
+  var cur: V = "init"
+  range(0, n).for(i =>
+    if cur == "init" then cur = mk(i + 1)
+    else cur = mk(i)
+  )
+  cur
+
+// the value read from the cell escapes (returned / stored in an array) after the cell is overwritten
+val escapes = (n: Int32): V[] =>
+  var cur: V = mk(n)
+  var out: V[] = []
+  range(0, 3).for(i =>
+    push(out, cur)
+    cur = mk(n + i + 1)
+  )
+  push(out, cur)
+  out
+
+// mutable global union read across a call that assigns it
+val globalAcross = (n: Int32): String =>
+  setG(mk(n))
+  val seen = getG()
+  setG(mk(n + 1))
+  "${toString(seen)}|${toString(getG())}"
+
+// two closures sharing a union cell, one reads and returns, one writes
+val shared = (n: Int32): V =>
+  var cur: V = "a"
+  val w = (v: V) => cur = v
+  val r = (): V => cur
+  w("w${n}")
+  val x = r()
+  w(n)
+  x
+
+print(readThenWrite(3))
+print(readThenWrite(4))
+print(toString(loopCell(4)))
+print(toString(length(escapes(2))))
+print(toString(escapes(2)[0]))
+print(toString(escapes(2)[3]))
+print(globalAcross(5))
+print(toString(shared(7)))
+"#);
+}
