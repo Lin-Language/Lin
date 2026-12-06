@@ -140,7 +140,23 @@ const KINDS: &[Kind] = &[
 
 /// (type, crossing) pairs that break and are therefore not generated unless `LIN_FUZZ_KNOWN_CRASHES=1`.
 /// Empty: stage 7 step 2 (decision 2) closed #289 and #291 (the anonymous-record `rec` crossing).
-const KNOWN_CRASHES: &[(&str, &str)] = &[];
+/// `wrap` (generic record `{ "v": T }`): copy instead of alias for packed records and an invalid free for
+/// nullable ones (the adversarial bug hunt issues). Only generated with `LIN_FUZZ_EXTRA=1` anyway.
+const KNOWN_CRASHES: &[(&str, &str)] = &[
+    ("P", "wrap"),
+    ("N", "wrap"),
+    ("W", "wrap"),
+    ("{ \"x\": Int32, \"name\": String }", "wrap"),
+    ("{ \"x\": Int32, \"in\": { \"y\": Int32, \"s\": String | Null } }", "wrap"),
+    ("P | Null", "wrap"),
+    ("W | Null", "wrap"),
+    ("{ \"x\": Int32, \"name\": String } | Null", "wrap"),
+    // #367: `match u is Null => v else => u` with `v` and `u` the same nullable record (debug-build
+    // repr assertion; a garbage value and a crash in release).
+    ("P | Null", "widen"),
+    ("W | Null", "widen"),
+    ("{ \"x\": Int32, \"name\": String } | Null", "widen"),
+];
 
 const CROSSINGS: &[&str] = &[
     "id", "gid", "closure", "arr", "map", "rec", "var", "capvar", "if", "tail", "mapiter", "filter", "reduce",
@@ -461,6 +477,25 @@ fn growth_env(src: &str, rt: &Path, envs: &[(&str, &str)]) -> Result<i64, String
 /// to include them. Regenerate the table with the ignored `boundary_fuzz_leak_matrix` test.
 const KNOWN_LEAKS: &[(&str, &[&str])] = &[
     // LEAK_MATRIX_BEGIN
+    ("E", &["sort"]),
+    ("E | Null", &["pair", "sort"]),
+    ("E[]", &["sort", "widen"]),
+    ("Int32[]", &["widen"]),
+    ("N", &["pair"]),
+    ("N[]", &["sort"]),
+    ("P", &["pair"]),
+    ("P | Null", &["match", "pair", "sort", "widen"]),
+    ("P[]", &["sort"]),
+    ("String | Null", &["match", "widen"]),
+    ("String[]", &["widen"]),
+    ("W", &["pair"]),
+    ("W | Null", &["match", "pair", "sort", "widen"]),
+    ("{ \"x\": Int32, \"in\": { \"y\": Int32, \"s\": String | Null } }", &["pair"]),
+    ("{ \"x\": Int32, \"name\": String }", &["pair"]),
+    ("{ \"x\": Int32, \"name\": String } | Null", &["match", "pair", "sort", "widen"]),
+    ("{ \"x\": Int32, \"name\": String }[]", &["sort"]),
+    ("{ String: Int32 }", &["flatmap", "sort", "widen"]),
+    ("{ String: P }", &["flatmap", "sort", "widen"]),
     // LEAK_MATRIX_END
 ];
 

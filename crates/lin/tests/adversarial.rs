@@ -100,6 +100,9 @@ macro_rules! adversarial_programs {
 
 adversarial_programs!(
     closures_cells,
+    destructuring_match,
+    errors_ranges_iters,
+    generics_defaults_partial,
     module_var_alias_sort,
     numeric_edges,
     stdlib_array_object_ops,

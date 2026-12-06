@@ -1,0 +1,49 @@
+import { print, args } from "std/io"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { map, range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+type Shape = { "k": "circle", "r": Float64 } | { "k": "rect", "w": Float64, "h": Float64 } | { "k": "pt" }
+
+val area = (s: Shape): Float64 =>
+  match s
+    is { "k": "circle", r } => 3.0 * r * r
+    is { "k": "rect", w, h } => w * h
+    is { "k": "pt" } => 0.0
+
+val first = ([a, b]: [Int32, Int32]): Int32 => a - b
+
+val swap = ([a, b]: [P, P]): [P, P] => [b, a]
+
+val body = (i: Int32): Null =>
+  val { "x": px, "name": pn } = { "x": 3, "name": "nm" }
+  print("destr ${px} ${pn}")
+  val [h, ...rest] = [1, 2, 3]
+  print("rest ${h} ${toString(rest)}")
+  print(
+    "areas ${area({ "k": "circle", "r": 2.0 })} ${area({ "k": "rect", "w": 2.0, "h": 4.0 })} ${area({ "k": "pt" })}"
+  )
+  print("first ${first([10, 3])}")
+  val p1: P = { "x": 1, "name": "a" }
+  val p2: P = { "x": 2, "name": "b" }
+  val [q1, q2] = swap([p1, p2])
+  q1["x"] = 20
+  print("swap ${toString(q1)} ${toString(q2)} ${toString(p1)} ${toString(p2)}")
+  val pairs = [[1, "a"], [2, "b"]].map(([n, s]) => "${s}${n}")
+  print("pairs ${toString(pairs)}")
+  val r = match p1
+    has { "x": 1 } => "x1"
+    else => "other"
+  print("has ${r}")
+  val v: Int32 | String | Null = if i == 0 then "s" else 4
+  val d = match v
+    is Int32 when v > 3 => "big"
+    is Int32 => "small"
+    is String => "str"
+    is Null => "nul"
+  print("when ${d}")
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
