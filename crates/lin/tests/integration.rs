@@ -43854,3 +43854,58 @@ val a = repeat("cd", 2)
     }
 
 }
+
+#[test]
+fn test_debug_build_calls_to_inlinable_helpers_have_dbg_location() {
+    // `lin_get_tag` / `lin_unbox_*` are module-local `alwaysinline` definitions, and LLVM's verifier
+    // rejects a call to an inlinable function from a function with a DISubprogram unless the call
+    // has a `!dbg`. Unboxes in a function/closure prologue (before the first spanned instruction)
+    // used to carry none under `--debug`; a function-level fallback location now covers them.
+    // Also covers the TCO entry allocas, which used to inherit the previous function's location.
+    let progs: [(&str, &str); 3] = [
+        (
+            r#"import { print } from "std/io"
+val mk = (n: Int32 | Null) =>
+  () => if n == null then 0 else n + 1
+print(mk(4)())
+print(mk(null)())
+"#,
+            "5\n0\n",
+        ),
+        (
+            r#"import { print } from "std/io"
+val f = (a: Int32 | String, b: Float64 | Null): Int32 =>
+  val x = if a is Int32 then a else 1
+  if b == null then x else x + 1
+print(f(3, null))
+print(f("s", 2.5))
+"#,
+            "3\n2\n",
+        ),
+        (
+            r#"import { print } from "std/io"
+val sumTo = (n: Int32, acc: Int32): Int32 => if n == 0 then acc else sumTo(n - 1, acc + n)
+print(sumTo(10, 0))
+"#,
+            "55\n",
+        ),
+    ];
+    let ws = workspace_root();
+    for (src, expected) in progs {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+        let bin_path = ws.join(format!("target/lin_test_{}", id));
+        fs::write(&src_path, src).unwrap();
+        let compile = lin_cmd()
+            .args(["build", "--debug", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+        let _ = fs::remove_file(&src_path);
+        assert!(compile.status.success(), "debug build failed for:\n{src}\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+        let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+        let _ = fs::remove_file(&bin_path);
+        assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{src}");
+    }
+}

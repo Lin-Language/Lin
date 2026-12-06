@@ -57,7 +57,9 @@ pub struct DebugInfoState<'ctx> {
     pub main_source: String,
     /// Per-IR-function `DISubprogram` scope, keyed by `FuncId`. Used as the scope of every
     /// `DILocation` emitted while compiling that function's body.
-    pub subprograms: HashMap<lir::FuncId, DISubprogram<'ctx>>,
+    /// Each function's subprogram together with its declared line (the line is used for the
+    /// function-level fallback `DILocation`).
+    pub subprograms: HashMap<lir::FuncId, (DISubprogram<'ctx>, u32)>,
     /// Cache of `DIType`s by a small key string, so identical types reuse one metadata node
     /// (LLVM also dedups, but this avoids rebuilding the named runtime-struct pointer types per
     /// variable). Phase 3 only.
@@ -303,7 +305,7 @@ impl<'ctx> DebugInfoState<'ctx> {
             /* is_optimized */ false,
         );
         llvm_fn.set_subprogram(subprogram);
-        self.subprograms.insert(func_id, subprogram);
+        self.subprograms.insert(func_id, (subprogram, line));
         let _ = context;
     }
 
@@ -315,12 +317,31 @@ impl<'ctx> DebugInfoState<'ctx> {
         func_id: lir::FuncId,
         offset: u32,
     ) -> Option<inkwell::debug_info::DILocation<'ctx>> {
-        let subprogram = self.subprograms.get(&func_id)?;
+        let (subprogram, _) = self.subprograms.get(&func_id)?;
         let (line, col) = offset_to_line_col(&self.main_source, offset);
         Some(self.builder.create_debug_location(
             context,
             line,
             col,
+            subprogram.as_debug_info_scope(),
+            /* inlined_at */ None,
+        ))
+    }
+
+    /// A function-level fallback `DILocation` (the subprogram's declared line, column 0). Set as the
+    /// current location at function entry so every emitted instruction has a `!dbg` scoped to this
+    /// function: the verifier requires one on calls to inlinable functions (the `alwaysinline`
+    /// `lin_get_tag`/`lin_unbox_*` definitions) made from a function with a `DISubprogram`.
+    pub fn fallback_location(
+        &self,
+        context: &'ctx inkwell::context::Context,
+        func_id: lir::FuncId,
+    ) -> Option<inkwell::debug_info::DILocation<'ctx>> {
+        let (subprogram, line) = self.subprograms.get(&func_id)?;
+        Some(self.builder.create_debug_location(
+            context,
+            *line,
+            0,
             subprogram.as_debug_info_scope(),
             /* inlined_at */ None,
         ))

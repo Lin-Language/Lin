@@ -166,6 +166,10 @@ pub struct Codegen<'ctx> {
     /// module's source path is known (`init_debug_info`). Owns the `DebugInfoBuilder`/`DICompileUnit`
     /// and the per-function `DISubprogram` scopes used to attach `DILocation`s.
     debug_info: Option<DebugInfoState<'ctx>>,
+    /// The `DILocation` last installed on the builder via `set_dbg_loc`/`unset_dbg_loc` (None when
+    /// cleared). Tracked here because inkwell 0.9's `Builder::get_current_debug_location` wraps the
+    /// wrong LLVM object (a `MetadataAsValue`), yielding an invalid `!{}` location when re-set.
+    current_dbg_loc: std::cell::Cell<Option<inkwell::debug_info::DILocation<'ctx>>>,
     /// Content-keyed cache of compile-time-constant `LinString` globals (one immortal `LinString`
     /// in rodata per distinct literal). A string literal becomes a POINTER to its global — no
     /// runtime `lin_string_literal` call, no intern-cache hash, no per-occurrence work. RAPTOR
@@ -230,6 +234,7 @@ impl<'ctx> Codegen<'ctx> {
             cov_import_file_idx: HashMap::new(),
             debug,
             debug_info: None,
+            current_dbg_loc: std::cell::Cell::new(None),
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
@@ -320,6 +325,46 @@ impl<'ctx> Codegen<'ctx> {
     /// so `nounwind` would be unsound on any reachable function — and we can't cheaply prove a
     /// given function is unreachable from a thunk, so we conservatively drop it program-wide.
     /// The common non-async program keeps the attribute (and its optimisation value).
+    /// Under `--debug`, make `func_id`'s fallback `DILocation` (its subprogram line) the current
+    /// location, or clear it when the function has no subprogram.
+    fn set_fallback_debug_location(&self, func_id: lir::FuncId) {
+        if let Some(di) = &self.debug_info {
+            match di.fallback_location(self.context, func_id) {
+                Some(loc) => self.set_dbg_loc(loc),
+                None => self.unset_dbg_loc(),
+            }
+        }
+    }
+
+    fn set_dbg_loc(&self, loc: inkwell::debug_info::DILocation<'ctx>) {
+        self.builder.set_current_debug_location(loc);
+        self.current_dbg_loc.set(Some(loc));
+    }
+
+    fn unset_dbg_loc(&self) {
+        self.builder.unset_current_debug_location();
+        self.current_dbg_loc.set(None);
+    }
+
+    /// Entering a helper/wrapper/adapter function body emitted on demand while another function is
+    /// being compiled: save and clear the current `DILocation` so the helper (which has no
+    /// subprogram of its own) doesn't inherit the caller's subprogram. Pair with
+    /// `leave_helper_fn_dbg` once the builder is back in the caller.
+    pub(crate) fn enter_helper_fn_dbg(&self) -> Option<inkwell::debug_info::DILocation<'ctx>> {
+        if self.debug_info.is_none() {
+            return None;
+        }
+        let saved = self.current_dbg_loc.get();
+        self.unset_dbg_loc();
+        saved
+    }
+
+    pub(crate) fn leave_helper_fn_dbg(&self, saved: Option<inkwell::debug_info::DILocation<'ctx>>) {
+        if let Some(loc) = saved {
+            self.set_dbg_loc(loc);
+        }
+    }
+
     pub(crate) fn mark_user_fn_nounwind(&self, f: FunctionValue<'ctx>) {
         if !self.uses_async {
             self.add_fn_attrs(f, &["nounwind"]);
@@ -1296,6 +1341,11 @@ impl<'ctx> Codegen<'ctx> {
         // ---- Pass 2: compile each function body ----
         for func in &module.functions {
             let llvm_fn = ir_fn_to_llvm[&func.id];
+            // Rather than leave it unset, install a function-level fallback location (the
+            // subprogram's line) before ANY instruction of this function is emitted (incl. the TCO
+            // entry allocas): calls to the inlinable `alwaysinline` `lin_get_tag`/`lin_unbox_*`
+            // definitions must carry a `!dbg` when the caller has a subprogram.
+            self.set_fallback_debug_location(func.id);
             // VA.1 CPR: true when this function was declared with a flat `{ i1, i64 }` return type.
             let is_flat_union_fn = self.flat_union_return_fns.contains(&func.id);
 
@@ -1465,12 +1515,9 @@ impl<'ctx> Codegen<'ctx> {
             }
 
             // Compile each block
-            // A function's first instructions may carry no span; without this they inherit the
-            // previous function's `DILocation` (a `!dbg` scoped to another subprogram, which the
-            // verifier rejects under `--debug`: e.g. the `EnvCapture` GEPs of a closure body).
-            if self.debug_info.is_some() {
-                self.builder.unset_current_debug_location();
-            }
+            // Re-apply the fallback: a prologue path above may have cleared the location, and the
+            // first block's calls to the inlinable helpers need a `!dbg`.
+            self.set_fallback_debug_location(func.id);
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -1500,7 +1547,7 @@ impl<'ctx> Codegen<'ctx> {
                     if let Some(di) = &self.debug_info {
                         if let Some(Some(span)) = block.instr_spans.get(instr_idx) {
                             if let Some(loc) = di.location_for(self.context, func.id, span.start) {
-                                self.builder.set_current_debug_location(loc);
+                                self.set_dbg_loc(loc);
                             }
                         }
                     }
@@ -3560,8 +3607,8 @@ impl<'ctx> Codegen<'ctx> {
                                     // debug location so they don't inherit a stale `!dbg` scoped to a
                                     // prior instruction (which the LLVM verifier rejects as pointing at
                                     // the wrong subprogram). The dbg.declare carries its own location.
-                                    let saved_loc = self.builder.get_current_debug_location();
-                                    self.builder.unset_current_debug_location();
+                                    let saved_loc = self.current_dbg_loc.get();
+                                    self.unset_dbg_loc();
                                     // Place the home alloca at the TOP of the function entry block (not
                                     // in the current — possibly loop — block), so it is allocated once.
                                     let entry_bb = llvm_fn.get_first_basic_block().unwrap();
@@ -3574,7 +3621,7 @@ impl<'ctx> Codegen<'ctx> {
                                     self.builder.position_at_end(cur_block);
                                     self.builder.store(home, v);
                                     if let Some(loc) = saved_loc {
-                                        self.builder.set_current_debug_location(loc);
+                                        self.set_dbg_loc(loc);
                                     }
                                     self.debug_info.as_mut().unwrap().declare_local(
                                         self.context,
@@ -3879,6 +3926,10 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
             }
+        }
+        // Don't leak the last function's `DILocation` into whatever the builder emits next.
+        if self.debug_info.is_some() {
+            self.unset_dbg_loc();
         }
     }
 }
