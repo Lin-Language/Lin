@@ -43352,3 +43352,52 @@ f()
         }
     }
 }
+
+#[test]
+fn test_anyval_function_too_few_args_is_a_checker_error() {
+    // #347: params + return all AnyVal used to bypass the arity check (garbage read / segfault).
+    for call in ["id()", "h3(1)", "h3(1, 2)"] {
+        let out = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\n\
+             val id = (a: AnyVal): AnyVal => a\n\
+             val h3 = (a: AnyVal, b: AnyVal, c: AnyVal): AnyVal => c\n\
+             print(\"${{{call}}}\")\n"
+        ));
+        assert!(out.contains("Too few arguments"), "{call}: got: {out}");
+    }
+}
+
+#[test]
+fn test_from_json_missing_target_type_is_a_checker_error() {
+    let out = run_expect_err(
+        "import { print } from \"std/io\"\nimport { fromJson } from \"std/json\"\nprint(\"${fromJson(\"1\")}\")\n",
+    );
+    assert!(out.contains("Too few arguments: expected at least 2, got 1"), "got: {out}");
+}
+
+#[test]
+fn test_no_opt_build_some_over_empty_array_literal() {
+    // #350: the `__cls_wrapb_` wrapper passed a boxed `ptr` for a `Never`-typed (i8 placeholder)
+    // callback param, which the LLVM verifier rejects in unoptimised builds.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_noopt_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_noopt_{}", id));
+    fs::write(
+        &src_path,
+        "import { print } from \"std/io\"\nimport { some, every } from \"std/iter\"\n\
+         print(\"${some([], x => true)}\")\nprint(\"${every([], x => false)}\")\n",
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "LIN_NO_OPT build failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), vec!["false", "true"]);
+}

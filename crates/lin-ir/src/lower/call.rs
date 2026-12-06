@@ -177,6 +177,18 @@ pub(crate) fn lower_call(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
+    // The checker enforces arity for every non-partial call (#347). A call supplying fewer
+    // arguments than the callee's required count would read garbage (or crash codegen) — fail
+    // loudly here instead of emitting an invalid call.
+    if let Type::Function { required, .. } = func.ty() {
+        if !partial && args.len() < required {
+            panic!(
+                "internal compiler error: call supplies {} argument(s) but the callee requires {} (arity should have been rejected by the type checker)",
+                args.len(),
+                required
+            );
+        }
+    }
     // Check if this is an intrinsic call.
     if let TypedExpr::LocalGet { slot, .. } = func {
         if let Some(name) = builder.intrinsic_slots.get(slot).cloned() {

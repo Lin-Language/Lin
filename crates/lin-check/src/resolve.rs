@@ -612,10 +612,7 @@ fn resolve_named_cycle(
         "Error" => Ok(error_type()),
         // Function is an opaque type annotation — any arity is acceptable.
         // Params and ret use TypeVar(u32::MAX) so compat check treats it as accepting any function.
-        "Function" => Ok(Type::func(
-            vec![Type::TypeVar(u32::MAX)],
-            Type::TypeVar(u32::MAX),
-        )),
+        "Function" => Ok(Type::opaque_function()),
         // Iterator without type argument: use Json wildcard element type
         "Iterator" => Ok(Type::Iterator(Box::new(any_val_type()))),
         // Shared without a type argument: Shared<Json>. The opaque shared-mutable-state box

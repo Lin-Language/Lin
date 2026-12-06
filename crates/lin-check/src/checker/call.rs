@@ -645,11 +645,32 @@ impl Checker {
                 // such functions take Json IN and the freshen-return behaviour was only ever
                 // intended for the bare `Function` annotation). We therefore require a non-empty
                 // param list whose params are ALL TypeVar(MAX) AND a TypeVar(MAX) return.
-                let all_params_json = !params.is_empty()
-                    && params.iter().all(|p| matches!(p, Type::TypeVar(n) if *n == u32::MAX));
-                let ret_is_typevar_max = matches!(ret.as_ref(), Type::TypeVar(n) if *n == u32::MAX);
-                let is_opaque = all_params_json && ret_is_typevar_max;
-                if is_opaque {
+                // The legacy shape (all params + ret are the AnyVal wildcard) also covers a WRITTEN
+                // `(a: AnyVal, ...) => AnyVal` signature: that keeps the freshened return (callers
+                // rely on it flowing into concrete types) but its arity is still enforced (#347).
+                // Only the bare `Function` annotation (`is_opaque_function`) accepts any arity.
+                let legacy_all_anyval = !params.is_empty()
+                    && params.iter().all(|p| matches!(p, Type::TypeVar(n) if *n == u32::MAX))
+                    && matches!(ret.as_ref(), Type::TypeVar(n) if *n == u32::MAX);
+                if legacy_all_anyval {
+                    if !func_ty.is_opaque_function() {
+                        if args.len() > params.len() {
+                            return Err(Diagnostic::error(
+                                span,
+                                format!("Too many arguments: expected {}, got {}", params.len(), args.len()),
+                            ));
+                        }
+                        if !partial && args.len() < *required {
+                            return Err(Diagnostic::error(
+                                span,
+                                format!("Too few arguments: expected at least {}, got {}", required, args.len()),
+                            ).with_help(format!(
+                                "this function takes {} argument{} — to partially apply, add a trailing comma: f(x,)",
+                                params.len(),
+                                if params.len() == 1 { "" } else { "s" },
+                            )));
+                        }
+                    }
                     let mut typed_args = Vec::new();
                     for arg in args {
                         typed_args.push(self.infer_expr(arg)?);

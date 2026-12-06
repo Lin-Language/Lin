@@ -303,6 +303,26 @@ impl Type {
     /// Construct a function type with no default arguments (`required == params.len()`).
     /// The lambda set defaults to `Top` (unknown inhabitants) — populated lazily by the checker
     /// for actual lambda values.
+    /// The bare `Function` annotation: "any function, any arity". Distinguished from a written
+    /// `(a: AnyVal) => AnyVal` signature by `required == 0` on its single wildcard param (a real
+    /// one-param signature has `required == 1`), so call sites enforce arity on the latter (#347).
+    pub fn opaque_function() -> Type {
+        Type::Function {
+            params: vec![Type::TypeVar(u32::MAX)],
+            ret: Box::new(Type::TypeVar(u32::MAX)),
+            required: 0,
+            lset: LambdaSet::Top,
+        }
+    }
+
+    /// True for the type built by [`Type::opaque_function`].
+    pub fn is_opaque_function(&self) -> bool {
+        matches!(self, Type::Function { params, ret, required: 0, .. }
+            if params.len() == 1
+                && matches!(params[0], Type::TypeVar(u32::MAX))
+                && matches!(ret.as_ref(), Type::TypeVar(u32::MAX)))
+    }
+
     pub fn func(params: Vec<Type>, ret: Type) -> Type {
         let required = params.len();
         Type::Function { params, ret: Box::new(ret), required, lset: LambdaSet::Top }

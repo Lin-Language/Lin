@@ -956,3 +956,50 @@ fn test_has_named_type_does_not_narrow_anyval_in_match() {
     );
     assert!(result.is_err(), "a `has P` match arm must not narrow `x` to the exact record P");
 }
+
+fn arity_err(source: &str) -> String {
+    let errs = parse_and_check(source).expect_err("expected a type error");
+    errs.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn test_anyval_function_too_few_arguments_zero_of_one() {
+    // #347: a function whose params AND return are all AnyVal was mistaken for the opaque bare
+    // `Function` annotation, so its arity was never checked.
+    let msg = arity_err("val id = (a: AnyVal): AnyVal => a\nval r = id()\n");
+    assert!(msg.contains("Too few arguments: expected at least 1, got 0"), "got: {msg}");
+}
+
+#[test]
+fn test_anyval_function_too_few_arguments_two_params() {
+    let msg = arity_err("val g = (a: AnyVal, b: AnyVal): AnyVal => b\nval r = g(1)\n");
+    assert!(msg.contains("Too few arguments: expected at least 2, got 1"), "got: {msg}");
+}
+
+#[test]
+fn test_anyval_function_too_few_arguments_three_params() {
+    let msg = arity_err("val h = (a: AnyVal, b: AnyVal, c: AnyVal): AnyVal => c\nval r = h(1)\n");
+    assert!(msg.contains("Too few arguments: expected at least 3, got 1"), "got: {msg}");
+}
+
+#[test]
+fn test_anyval_function_too_many_arguments() {
+    let msg = arity_err("val id = (a: AnyVal): AnyVal => a\nval r = id(1, 2)\n");
+    assert!(msg.contains("Too many arguments: expected 1, got 2"), "got: {msg}");
+}
+
+#[test]
+fn test_anyval_function_full_arity_and_partial_still_ok() {
+    let r = parse_and_check(
+        "val g = (a: AnyVal, b: AnyVal): AnyVal => b\nval x = g(1, 2)\nval p = g(1,)\nval y = p(2)\n",
+    );
+    assert!(r.is_ok(), "{:?}", r.err());
+}
+
+#[test]
+fn test_opaque_function_annotation_still_accepts_any_arity() {
+    let r = parse_and_check(
+        "val g = (a: AnyVal, b: AnyVal): AnyVal => b\nval f: Function = g\nval x = f(1, 2)\nval y = f(1)\nval z = f()\n",
+    );
+    assert!(r.is_ok(), "{:?}", r.err());
+}
