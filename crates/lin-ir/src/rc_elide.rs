@@ -1006,7 +1006,7 @@ fn slot_read_clobbered(temp: Temp, instr: &Instruction) -> bool {
 /// invalidates the borrowed source after the clone's last real read cannot make the elided read dangle, which
 /// is exactly the shape of `val cur = m[k]; match cur ... m[k] = cur + 1` (the write comes after the last use
 /// of `cur`; the Release in the join block is not a use).
-fn blocks_needing(func: &LinFunction, dst: Temp) -> HashSet<usize> {
+fn blocks_needing(func: &LinFunction, dst: Temp, def_block: usize) -> HashSet<usize> {
     let index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let mut need: Vec<bool> = func
         .blocks
@@ -1016,6 +1016,7 @@ fn blocks_needing(func: &LinFunction, dst: Temp) -> HashSet<usize> {
                 || terminator_uses(&b.terminator, dst)
         })
         .collect();
+    need[def_block] = false;
     let succs: Vec<Vec<usize>> = func
         .blocks
         .iter()
@@ -1024,7 +1025,8 @@ fn blocks_needing(func: &LinFunction, dst: Temp) -> HashSet<usize> {
     loop {
         let mut changed = false;
         for b in 0..need.len() {
-            if !need[b] && succs[b].iter().any(|&s| need[s]) {
+            // the defining block kills the value: a read in a later iteration is of a new clone
+            if b != def_block && !need[b] && succs[b].iter().any(|&s| need[s]) {
                 need[b] = true;
                 changed = true;
             }
@@ -1152,7 +1154,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                 }
             }).collect();
 
-            let need_out = blocks_needing(func, dst);
+            let need_out = blocks_needing(func, dst, clone_block_idx);
             // STEP 3: Check all blocks for sound elision.
             // For each block where dst is live, verify:
             //   (a) all uses of dst are at Borrow positions (no interference),
