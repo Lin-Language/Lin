@@ -8,7 +8,7 @@ import { testConfig as config, makeReq } from "./fixtures"
 // Router dispatch tests. `render` is mocked so the / route is tested
 // without the on-disk view path; `solve` is mocked so the /route endpoint's
 // success and no-path branches are exercised deterministically without disk.
-replace render = (path: String, data: {  }): AnyVal =>
+replace render = (path: String, data: {}): AnyVal =>
   renderWith("<!DOCTYPE html><title>{{ title }}</title>", data)
 
 replace solve = (graphPath: String, from: String, to: String): AnyVal =>

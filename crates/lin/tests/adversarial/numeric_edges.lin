@@ -54,6 +54,12 @@ val run = (z: Int32): Null =>
 
 run(k)
 print("--- consts")
+// `2147483648` does not fit Int32, so the untyped literals below are Int64 and `-2147483648 / -1` is
+// the exact Int64 value `2147483648`. The Int32 wrap (`MIN / -1 = MIN`) is the typed pair that follows.
+val i32min: Int32 = -2147483648
+val i32m1: Int32 = -1
+val i32fold: Int32 = -2147483648 / -1
+print("i32 typed consts ${i32min / i32m1} ${i32min % i32m1} ${i32fold}")
 print("i32c ${-2147483648 / -1} ${-2147483648 % -1} ${5 << 33} ${5 << -1} ${-8 >> 33}")
 val b8: UInt8 = 200
 print("u8c ${b8 + b8} ${b8 * 2} ${b8 << 1}")

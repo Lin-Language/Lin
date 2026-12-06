@@ -1593,6 +1593,10 @@ fn escape_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            // Any other control character has no short escape in spec 2.5.1: write `\u{HH}` so it
+            // survives a reformat instead of landing raw in the source.
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\u{{{:X}}}", c as u32)),
             '$' if i + 1 < chars.len() && chars[i + 1] == '{' => {
                 // Escape ${ to prevent it being interpreted as string interpolation.
                 out.push_str("\\$");
@@ -1661,7 +1665,7 @@ pub fn fmt_type(ty: &TypeExpr) -> String {
                 .iter()
                 .map(|(k, v)| format!("\"{}\": {}", k, fmt_type(v)))
                 .collect();
-            format!("{{ {} }}", fs.join(", "))
+            if fs.is_empty() { "{}".to_string() } else { format!("{{ {} }}", fs.join(", ")) }
         }
         TypeExpr::IndexSig(key, value, _) => format!("{{ {}: {} }}", fmt_type(key), fmt_type(value)),
         TypeExpr::StringLit(s, _) => format!("\"{}\"", s),
@@ -1708,7 +1712,7 @@ fn fmt_pattern(pat: &Pattern) -> String {
             if let Some(r) = rest {
                 parts.push(format!("...{}", r));
             }
-            format!("{{ {} }}", parts.join(", "))
+            if parts.is_empty() { "{}".to_string() } else { format!("{{ {} }}", parts.join(", ")) }
         }
         Pattern::Array(pats, rest, _) => {
             let mut parts: Vec<String> = pats.iter().map(fmt_pattern).collect();
@@ -3267,5 +3271,15 @@ mod tests {
     fn interpolated_empty_object_is_compact() {
         let src = "val s = \"a ${f({})} b\"\n";
         assert_eq!(format(src), src);
+    }
+    /// Control characters in a string literal are re-escaped (`\0`, `\u{1}`, ...) rather than written
+    /// raw into the source, and an empty object type / pattern prints as `{}`.
+    #[test]
+    fn control_characters_are_escaped_and_empty_objects_compact() {
+        let src = "val s = \"a\\0b\\u{1}c\\u{7F}d\"\n";
+        let out = format(src);
+        assert_eq!(out, src, "control characters were not re-escaped:\n{out:?}");
+        let src2 = "val f = (x: {}) => 1\nval {} = f({})\n";
+        assert_eq!(format(src2), src2);
     }
 }

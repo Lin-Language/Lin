@@ -58,7 +58,7 @@ fn build_and_run(name: &str, tag: &str, envs: &[(&str, &str)]) -> Result<String,
     fs::create_dir_all(bin.parent().unwrap()).unwrap();
     let mut cmd = Command::new(ws.join("target/debug/lin"));
     cmd.args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws);
-    if std::env::var_os("LIN_SANITIZE").is_none() {
+    if std::env::var_os("LIN_SANITIZE").is_none() && std::env::var_os("LIN_RUNTIME_LIB").is_none() {
         if let Some(rt) = stripped_runtime_lib() {
             cmd.env("LIN_RUNTIME_LIB", rt);
         }

@@ -16,6 +16,7 @@ mod -1 1 -3 1.5 -1.5
 cmp true true true false
 fcmp false true
 --- consts
+i32 typed consts -2147483648 0 -2147483648
 i32c 2147483648 0 10 -2147483648 -4
 u8c 144 144 144
 fc inf -inf NaN 100000000000000000000 0.0000001 123456789.0 -1 1 -1.5
