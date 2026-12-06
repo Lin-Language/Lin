@@ -47,7 +47,10 @@ const RUNTIME_FRESH_RESULT: &[&str] = &[
 /// Can a value of this type BE a `TaggedVal` shell? Only a boxed union / `AnyVal` can; a string, array, record or
 /// scalar result is never the caller's argument shell, whatever the callee does.
 fn can_be_shell(ty: &lin_check::types::Type) -> bool {
-    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Boxed(_))
+    // Everything but a scalar or a plain heap pointer: a boxed union / `AnyVal`, a sum, a named nullable
+    // (`Named | Null` is a boxed `TaggedVal*`), and the raw nullable forms (physically boxed in places).
+    use lin_check::classify::{classify, TypeClass};
+    !matches!(classify(ty), TypeClass::Scalar | TypeClass::Heap(_))
 }
 
 /// Is `t` held as a `TaggedVal*` box according to the representation table? Anything not proven boxed (a packed
@@ -314,6 +317,31 @@ mod tests {
         let mut c = caller(CallTarget::Direct(FuncId(1)));
         c.repr[2] = Repr::Bottom;
         let mut m = module(vec![c, callee]);
+        resolve_guarded_shell_frees(&mut m, &HashMap::new());
+        assert_eq!(guarded(&m), 1);
+    }
+
+    /// Review of #342: a non-sealable `Named | Null` (and a sum, and a union of records) is a boxed `TaggedVal*`
+    /// too, so a call returning one keeps its guard; a string, an array or a scalar result does not.
+    #[test]
+    fn union_shaped_results_can_be_shells_and_plain_heap_values_cannot() {
+        use lin_check::types::Type;
+        let named_nullable = Type::Union(vec![Type::Named("Thing".into()), Type::Null]);
+        let sum = Type::Union(vec![Type::Str, Type::Int32]);
+        assert!(can_be_shell(&named_nullable));
+        assert!(can_be_shell(&sum));
+        assert!(can_be_shell(&Type::TypeVar(u32::MAX)));
+        assert!(!can_be_shell(&Type::Str));
+        assert!(!can_be_shell(&Type::Int32));
+        assert!(!can_be_shell(&Type::Array(Box::new(Type::Int32))));
+        // and end to end: the callee returns the argument, the call result is a named nullable
+        let u = Type::TypeVar(u32::MAX);
+        let ident = func(1, "ident", vec![(Temp(0), u.clone())], vec![], Terminator::Return(Some(Temp(0))), named_nullable.clone());
+        let mut c = caller(CallTarget::Direct(FuncId(1)));
+        if let Instruction::Call { ret_ty, .. } = &mut c.blocks[0].instructions[2] {
+            *ret_ty = named_nullable;
+        }
+        let mut m = module(vec![c, ident]);
         resolve_guarded_shell_frees(&mut m, &HashMap::new());
         assert_eq!(guarded(&m), 1);
     }
