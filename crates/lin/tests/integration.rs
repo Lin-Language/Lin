@@ -44588,3 +44588,32 @@ forward2({ "name": "n", "addr": { "street": "main" } })
         assert_eq!(got, want, "asan={asan} insert={insert}");
     }
 }
+
+#[test]
+fn lin_version_without_argument_prints_the_version() {
+    let out = Command::new(lin_bin()).arg("version").output().expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = format!("lin {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want);
+    let flag = Command::new(lin_bin()).arg("--version").output().expect("failed to invoke lin");
+    assert_eq!(String::from_utf8_lossy(&flag.stdout).trim(), want);
+}
+
+#[test]
+fn lin_update_refuses_a_dev_build() {
+    // target/debug/lin is a cargo build: both self-update entry points must refuse before any
+    // network access, and must not touch the binary.
+    for args in [&["update"][..], &["version", "latest"], &["version", "1.2.1"]] {
+        let out = Command::new(lin_bin()).args(args).output().expect("failed to invoke lin");
+        assert!(!out.status.success(), "{args:?} should fail on a dev build");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("development build") && err.contains("cargo build"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn lin_version_rejects_a_malformed_version() {
+    let out = Command::new(lin_bin()).args(["version", "1.3"]).output().expect("failed to invoke lin");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a version"));
+}

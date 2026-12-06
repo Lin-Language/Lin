@@ -25,6 +25,10 @@ enum Commands {
     Clean(cmd::clean::CleanArgs),
     /// Format .lin source files
     Fmt(cmd::fmt::FmtArgs),
+    /// Update this lin install to the newest stable release
+    Update(cmd::update::UpdateArgs),
+    /// Print the lin version, or switch this install to another release (`X.Y.Z` or `latest`)
+    Version(cmd::update::VersionArgs),
 }
 
 fn main() {
@@ -53,5 +57,7 @@ fn main() {
         Commands::Watch(args) => cmd::watch::run(&args),
         Commands::Clean(args) => cmd::clean::run(&args),
         Commands::Fmt(args) => cmd::fmt::run(&args),
+        Commands::Update(args) => cmd::update::run_update(&args),
+        Commands::Version(args) => cmd::update::run_version(&args),
     }
 }
