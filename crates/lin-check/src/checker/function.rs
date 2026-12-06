@@ -40,15 +40,14 @@ impl Checker {
             return guard;
         }
         // Prefer the forward-declared assignment for this binding name — the one recorded for THIS
-        // function literal (by span), so each member of a generic overload set keeps its own ids;
-        // fall back to the most recent declaration of the name.
+        // function literal (by span), so each member of a generic overload set keeps its own ids.
+        // No entry for this span means the literal was not forward-declared: mint fresh ids rather
+        // than borrow another same-named function's (which would cross-wire their type params).
         let recorded = fn_name.and_then(|n| {
-            let decls = self.generic_fn_params.get(n)?;
-            decls
+            self.generic_fn_params
+                .get(n)?
                 .iter()
-                .rev()
                 .find(|(sp, _)| *sp == fn_span)
-                .or_else(|| decls.last())
                 .map(|(_, assign)| assign.clone())
         });
         match recorded {

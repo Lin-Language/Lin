@@ -205,12 +205,15 @@ val genModule = (modName: String, source: String): String =>
   // An undocumented export that repeats the previous export's name is another member of the same
   // overload set: its signature joins the previous entry's code block instead of getting an empty
   // entry of its own. So each entry is held in `cur*` and only emitted (`flush`) once the next
-  // documented/different export, or the end of the module, shows it is complete.
+  // documented/different export, or the end of the module, shows it is complete. Only an
+  // ADJACENT member merges: `interrupted` records a top-level non-export line (e.g. a private
+  // `val`) since the last export — indented lines are that export's own body.
   var pending: String[] = []
   var pendingSection = ""
   var curName = ""
   var curSigs: String[] = []
   var curDoc: String[] = []
+  var interrupted = false
   val flush = (): Null =>
     if curName != "" then
       push(out, "#### `${curName}`")
@@ -240,7 +243,7 @@ val genModule = (modName: String, source: String): String =>
     else if isExport(line) then
       val nm = exportName(line)
       val sig = signature(line)
-      if nm == curName && length(pending) == 0 && pendingSection == "" then
+      if nm == curName && length(pending) == 0 && pendingSection == "" && !interrupted then
         push(curSigs, sig)
       else
         flush()
@@ -253,12 +256,16 @@ val genModule = (modName: String, source: String): String =>
         curSigs = [sig]
         curDoc = pending
       pending = []
+      interrupted = false
     else if isBlank(line) then
       // Blank line breaks a pending doc block from a non-doc'd export below it.
       pending = []
     else
-      // Any other code line (a private `val`, a continuation) clears pending docs.
+      // Any other code line (a private `val`, a continuation) clears pending docs; a top-level
+      // one (not an indented export body) also stops the next export merging into this entry.
       pending = []
+      if !startsWith(line, " ") && !startsWith(line, "\t") then
+        interrupted = true
   )
   flush()
 

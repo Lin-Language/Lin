@@ -120,8 +120,8 @@ val invertMap = <K, V>(obj: { K: V }): { V: K } =>
 // values are anything else (`{ String: Int32[] }`, `{ String: Float64 }`, …) is a compile error
 // (`no matching overload`). Both halves keep their native types, so an integer-keyed map
 // round-trips: `m.invert().invert()` rebuilds `m` when its values are distinct. When several keys
-// share a value, the key visited LAST in key order wins (insertion order for a record, hash order
-// for a typed map) — so with duplicate values, which key survives is not something to rely on.
+// share a value, the key visited LAST in the map's (hash) key order wins — so with duplicate
+// values, which key survives is not something to rely on.
 // Pass a typed map (`{ K: String }` etc.), not a plain record or an `AnyVal` value.
 // @param obj  a typed map whose values are `String` or an integer type.
 // @returns a `{ V: K }` map from each value to its key (`{ String: K }` for string values).

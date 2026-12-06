@@ -968,10 +968,13 @@ impl Checker {
                             (scratch, assign)
                         };
                         if !param_assign.is_empty() {
-                            self.generic_fn_params
-                                .entry(name.clone())
-                                .or_default()
-                                .push((*fn_span, param_assign));
+                            // Re-declaring the same literal (a block checked again) replaces its
+                            // entry rather than piling up duplicates.
+                            let decls = self.generic_fn_params.entry(name.clone()).or_default();
+                            match decls.iter_mut().find(|(sp, _)| sp == fn_span) {
+                                Some(entry) => entry.1 = param_assign,
+                                None => decls.push((*fn_span, param_assign)),
+                            }
                         }
                         let mut param_types: Vec<Type> = Vec::with_capacity(params.len());
                         for p in params {

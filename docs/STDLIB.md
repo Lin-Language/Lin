@@ -2673,7 +2673,7 @@ val invert: <K>(obj: { K: UInt64 }) -> { UInt64: K }
 
 Swaps the keys and values of a typed map: each value becomes a key that maps back to its original key. A map key can only be a `String` or an integer type (SPECIFICATION.md §5.1.1), so `invert` is an overload set over the **value** type, one overload per valid key type. Inverting a map whose values are anything else (`{ String: Int32[] }`, `{ String: Float64 }`, `{ String: Boolean }`, …) is a compile-time error (`no matching overload`), not a runtime one. Both halves keep their native types, so integer keys come back as integers and `m.invert().invert()` rebuilds `m` when its values are distinct.
 
-**Duplicate values:** when several keys share a value, the key visited last in key order wins. That is hash order for a typed map, so don't rely on which key survives. Pass a typed map, not a plain record or an `AnyVal` value (annotate the binding, e.g. `{ String: Int32 }`).
+**Duplicate values:** when several keys share a value, the key visited last in the map's (hash) key order wins, so don't rely on which key survives. Pass a typed map, not a plain record or an `AnyVal` value (annotate the binding, e.g. `{ String: Int32 }`).
 
 ```txt
 { 0: "r", 1: "o" }.invert()               // { "r": 0, "o": 1 } : { String: Int32 }
