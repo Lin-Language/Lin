@@ -330,7 +330,9 @@ each key is computed once per element (decorate-sort-undecorate) rather than on 
 Stable; ascending only. Keys compare with Lin's natural ordering: numbers numerically (Int and
 Float mix by value), strings by byte (so "Z" < "a" and "10" < "9"). Booleans, arrays and objects
 are **not** ordered as keys: every such key compares equal, so the input order is kept unchanged —
-map them to a number or string first, or use `sort`. Mixed key types order by type, null first.
+map them to a number or string first, or use `sort`. Keys of different types are ordered by an
+unspecified internal rule, so use a single key type. A NaN key compares equal to every key, so the
+order is undefined when NaN keys are present.
 Descending numbers: negate the key. Descending strings or multi-field: use `sort` (`.reverse()`
 also flips the order of ties). Does not mutate `arr`. See also: `sort`, `minBy`/`maxBy`, `searchBy`.
 - **`arr`** — the array to sort.

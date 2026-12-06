@@ -1827,7 +1827,8 @@ people.sort((a, b) => a["age"] - b["age"])     // comparator: two elements
 - **Numbers** (`Int32`, `Int64`, `Float64`, …) compare numerically; integers and floats mix by value.
 - **Strings** compare byte by byte, so uppercase sorts before lowercase (`"Z"` before `"a"`) and digit strings sort as text (`"10"` before `"9"`).
 - **Booleans, arrays and objects are not ordered** as keys: every such key compares equal, so the array comes back in its input order, with no error. Map them to a number or string first (`b => if b then 1 else 0`), or use `sort`. A key of `[last, first]` does **not** give a multi-key sort.
-- Keys of different types (e.g. an `AnyVal` key) are ordered by type: `null`, then booleans, then numbers, then strings.
+- Keys of different types (e.g. an `AnyVal` key that is sometimes a number and sometimes a string) are ordered by an unspecified internal rule. Use a single key type.
+- A `NaN` key compares equal to every key, so the order is undefined when `NaN` keys are present.
 
 **Descending.** `sortBy` is ascending only. For numeric keys, negate the key: `people.sortBy(p => -p["age"])` (stable, so equal ages keep input order). For strings or anything else, use `sort` with the arguments swapped. Appending `.reverse()` also gives descending order, but it puts ties in reverse input order too, so the result is no longer stable.
 
