@@ -74,6 +74,9 @@ pub struct Stats {
     pub releases: usize,
     pub stripped: usize,
     pub reasons: BTreeMap<String, usize>,
+    /// Boxed-union classes (a subset of `classes` / `taken`).
+    pub union_classes: usize,
+    pub union_taken: usize,
     /// `LIN_BOX_AUDIT=1`: how the boxes made by `Coerce` are ended (kind | the categories of their uses).
     pub boxes: BTreeMap<String, usize>,
 }
@@ -132,11 +135,16 @@ pub fn run(module: &mut LinModule) -> Stats {
     }
     if k.stats {
         eprintln!(
-            "[rc-insert] classes {} taken {} (inserted {} retain / {} release, stripped {}); untaken: {:?}",
-            stats.classes, stats.taken, stats.retains, stats.releases, stats.stripped, stats.reasons
+            "[rc-insert] classes {} taken {} (unions {} taken {}) (inserted {} retain / {} release, stripped {}); untaken: {:?}",
+            stats.classes, stats.taken, stats.union_classes, stats.union_taken, stats.retains, stats.releases, stats.stripped, stats.reasons
         );
     }
     stats
+}
+
+fn why_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIN_RC_INSERT_WHY").is_some())
 }
 
 fn box_audit_on() -> bool {
@@ -217,12 +225,76 @@ fn box_audit(func: &LinFunction, out: &mut BTreeMap<String, usize>) {
     }
 }
 
+fn is_boxed_union_ty(ty: &Type) -> bool {
+    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Boxed(_) | lin_check::classify::TypeClass::NamedNullable)
+}
+
+/// `LIN_BOX_AUDIT=1`: every temp of a boxed-union type (`TaggedVal*`): how it is defined and how its uses end.
+fn union_audit(func: &LinFunction, out: &mut BTreeMap<String, usize>) {
+    use std::collections::BTreeSet;
+    let is_u = |t: &Temp| func.temp_types.get(t).is_some_and(is_boxed_union_ty);
+    let mut defs: HashMap<Temp, &'static str> = HashMap::new();
+    let mut uses: HashMap<Temp, BTreeSet<String>> = HashMap::new();
+    for (p, _) in &func.params {
+        if is_u(p) {
+            defs.insert(*p, "param");
+        }
+    }
+    for b in &func.blocks {
+        for i in &b.instructions {
+            let name: String = format!("{i:?}").split(|c: char| !c.is_alphanumeric()).next().unwrap_or("?").to_string();
+            let (u, d) = crate::liveness::instr_use_def(i);
+            for t in d {
+                if is_u(&t) {
+                    defs.insert(t, match i {
+                        Instruction::Call { callee: CallTarget::Indirect(_), .. } => "call-indirect",
+                        Instruction::Call { .. } => "call",
+                        Instruction::CallIntrinsic { .. } => "intrinsic",
+                        Instruction::Coerce { .. } => "coerce",
+                        Instruction::CloneBox { .. } => "clonebox",
+                        Instruction::Index { .. } | Instruction::FieldGet { .. } | Instruction::SealedArrayFieldGet { .. } | Instruction::BoxedArrayFieldGet { .. } => "read",
+                        Instruction::Phi { .. } => "phi",
+                        Instruction::Copy { .. } | Instruction::Bind { .. } => "alias",
+                        Instruction::Box { .. } => "box",
+                        Instruction::Unbox { .. } => "unbox",
+                        Instruction::CellGet { .. } | Instruction::GlobalValGet { .. } | Instruction::EnvCapture { .. } => "slot-read",
+                        _ => "other",
+                    });
+                }
+            }
+            for t in u {
+                if is_u(&t) {
+                    uses.entry(t).or_default().insert(name.clone());
+                }
+            }
+        }
+        match &b.terminator {
+            Terminator::Return(Some(t)) if is_u(t) => {
+                uses.entry(*t).or_default().insert("Return".into());
+            }
+            Terminator::TailCall { args, .. } => {
+                for a in args.iter().filter(|a| is_u(a)) {
+                    uses.entry(*a).or_default().insert("TailCall".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    for (t, d) in defs {
+        let u = uses.remove(&t).map(|s| s.into_iter().collect::<Vec<_>>().join("+")).unwrap_or_else(|| "(none)".into());
+        *out.entry(format!("UNION {d} | {u}")).or_insert(0) += 1;
+    }
+}
+
 // ---- facts -------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Use {
     Borrow,
     Consume,
+    /// A boxed union whose PAYLOAD reference is taken by the instruction while the 16-byte shell stays with the
+    /// function (an array element store: `lin_array_set` / a literal copy the tag + payload and move the payload).
+    ConsumeP,
     Unknown(&'static str),
 }
 
@@ -248,6 +320,10 @@ enum Def {
     Immortal,
     /// Same value as another temp (`Copy` / `Bind` / identity `Coerce`); handled by the class.
     Alias,
+    /// A boxed union that is an ALIAS of a payload the function owns elsewhere (`lin_box_str` / `lin_box_array` /
+    /// `lin_box_map` take no reference): the function holds the 16-byte shell only. The payload's class must
+    /// outlive every use of the box (see `Cx::ubox_payload`).
+    AliasBox,
     Unknown(&'static str),
 }
 
@@ -264,6 +340,17 @@ fn ty_of(func: &LinFunction, t: Temp) -> Type {
 
 fn is_rc(func: &LinFunction, t: Temp) -> bool {
     func.temp_types.get(&t).map(managed_ty).unwrap_or(false)
+}
+
+/// A temp that is a boxed union (`TaggedVal*`) with a heap-capable payload: the same temps `rc_exact` gives a count.
+/// The pass models its ownership as two tokens, the 16-byte SHELL and the PAYLOAD reference (see [`Class::ukind`]).
+fn is_union(func: &LinFunction, t: Temp) -> bool {
+    func.temp_types.get(&t).is_some_and(|ty| !crate::ir::is_concrete_rc_ty(ty)) && crate::rc_exact::is_tracked_temp(func, t)
+}
+
+/// A temp the pass can make a class of: a plain managed heap pointer or a boxed union.
+fn is_class_temp(func: &LinFunction, t: Temp) -> bool {
+    is_rc(func, t) || is_union(func, t)
 }
 
 /// A type whose values are copied out of a read (no pointer into the container). Only plain scalars:
@@ -292,6 +379,10 @@ pub(crate) struct Cx<'a> {
     alias_root: HashMap<Temp, Temp>,
     /// Boxes proven to OWN their payload (see [`owner_boxes`]): a positive property, not "no shell free seen".
     owner_boxes: HashSet<Temp>,
+    /// Boxed unions that are class members of their own (`Def::AliasBox`): a `Box` of a string / array / map
+    /// whose every use is in the union use table. `box temp -> the payload temp`; every use of the box is also
+    /// a borrow of the payload, which therefore outlives it.
+    ubox_payload: HashMap<Temp, Temp>,
 }
 
 impl Cx<'_> {
@@ -338,6 +429,13 @@ fn conv_def(cx: &Cx, src: Temp, from: &Type, to: &Type) -> Option<Def> {
         (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
         _ => None,
     }
+}
+
+/// Payload types whose boxing by codegen wraps the raw pointer in a fresh 16-byte shell WITHOUT taking a reference
+/// (`box_arg_for_closure_abi`'s borrowing boxes): a string, array, map, closure, or an unsealed record. A sealed
+/// record is boxed by `lin_box_record` (retains) or materialised (fresh), so it is an OWNER.
+fn borrowing_box(ty: &Type) -> bool {
+    alias_boxed(ty) || matches!(ty, Type::Function { .. }) || (matches!(ty, Type::Object { .. }) && !crate::lower::is_sealed_scalar_repr(ty))
 }
 
 /// Payload types a `Box` conversion takes no reference to (`lin_box_str` / `lin_box_array` / `lin_box_map`).
@@ -503,7 +601,45 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
     }
     let temps: Vec<Temp> = uf.parent.keys().copied().collect();
     let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
-    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new() };
+    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new() };
+    // Union boxes of a string / array / map that are classes of their own: every use is in the union use table
+    // (borrowing calls, a payload store, a return, a phi, ...), none is a guarded or unaudited one.
+    let mut ubox_payload: HashMap<Temp, Temp> = HashMap::new();
+    let mut ubox_candidates = candidates.clone();
+    for b in &func.blocks {
+        for i in &b.instructions {
+            if let Instruction::Coerce { dst, src, from_ty, to_ty } = i {
+                if borrowing_box(from_ty) && !alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) {
+                    ubox_candidates.push((*dst, *src));
+                }
+            }
+        }
+    }
+    'ubox: for &(dst, src) in &ubox_candidates {
+        if def_count.get(&dst) != Some(&1) || !is_union(func, dst) || !is_rc(func, src) {
+            continue;
+        }
+        for b in &func.blocks {
+            for i in &b.instructions {
+                if !crate::liveness::instr_use_def(i).0.contains(&dst) {
+                    continue;
+                }
+                if matches!(i, Instruction::Phi { .. }) {
+                    continue;
+                }
+                if uses_of(func, i, &cx0).iter().any(|(t, u)| *t == dst && matches!(u, Use::Unknown(_))) {
+                    continue 'ubox;
+                }
+            }
+            match &b.terminator {
+                Terminator::CondJump { cond: t, .. } | Terminator::Switch { val: t, .. } if *t == dst => continue 'ubox,
+                Terminator::TailCall { args, .. } if args.contains(&dst) => continue 'ubox,
+                _ => {}
+            }
+        }
+        ubox_payload.insert(dst, src);
+    }
+    let candidates: Vec<(Temp, Temp)> = candidates.into_iter().filter(|(d, _)| !ubox_payload.contains_key(d)).collect();
     let mut box_parent = HashMap::new();
     'cand: for (dst, src) in candidates {
         if def_count.get(&dst) != Some(&1) {
@@ -629,13 +765,88 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
     for (c, p) in clones {
         box_parent.entry(c).or_insert(p);
     }
-    let owner_boxes = owner_boxes(func, &box_parent);
-    Cx { arity, box_parent, shelled, alias_root, owner_boxes }
+    let mut owner_boxes = owner_boxes(func, &box_parent);
+    owner_boxes.retain(|b| !ubox_payload.contains_key(b));
+    Cx { arity, box_parent, shelled, alias_root, owner_boxes, ubox_payload }
+}
+
+/// What the definition of a boxed-union temp gives the function.
+fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
+    use Instruction::*;
+    match instr {
+        Copy { .. } | Bind { .. } => Def::Alias,
+        Phi { .. } => Def::Phi,
+        Coerce { dst, src, from_ty, to_ty } => match conv::plan(from_ty, to_ty) {
+            None if is_union(func, *src) => Def::Alias,
+            Some(conv::ConvKind::Box) => {
+                if cx.ubox_payload.contains_key(dst) {
+                    Def::AliasBox
+                } else if borrowing_box(from_ty) {
+                    Def::Unknown("alias box with an unaudited use")
+                } else if matches!(lin_check::classify::classify(from_ty), lin_check::classify::TypeClass::Scalar) || (matches!(from_ty, Type::Object { .. }) && crate::lower::is_sealed_scalar_repr(from_ty)) {
+                    // a scalar box has no payload to release; `lin_box_record` retains its sealed record
+                    Def::Owned
+                } else {
+                    Def::Unknown("box of a heap value")
+                }
+            }
+            _ => Def::Unknown("union conversion"),
+        },
+        Call { callee, args, .. } => match callee {
+            CallTarget::Named(n) if n.ends_with("__valref") => Def::Stable,
+            CallTarget::Named(n) if n.starts_with("lin_") => {
+                if crate::box_shell::RUNTIME_FRESH_RESULT.contains(&n.as_str()) || !args.iter().any(|a| is_union(func, *a)) {
+                    Def::Owned
+                } else {
+                    Def::Unknown("runtime call that may return its union argument")
+                }
+            }
+            // a Lin function (direct, imported or through a closure) returns an OWNED union: a returned union
+            // parameter is `CloneBox`ed, never handed back as the caller's shell
+            _ => Def::Owned,
+        },
+        CallIntrinsic { intrinsic, args, .. } => {
+            if matches!(intrinsic, Intrinsic::Freeze) {
+                return Def::Unknown("freeze");
+            }
+            match intrinsic_conventions(intrinsic).map(|c| c.ret) {
+                // `BoxStr` / `BoxArray` / `BoxObject` / `BoxFunction` wrap their argument in a new shell WITHOUT taking a
+                // reference (the result is an alias box, not an owner)
+                Some(Convention::Own)
+                    if !matches!(intrinsic, Intrinsic::BoxStr | Intrinsic::BoxArray | Intrinsic::BoxObject | Intrinsic::BoxFunction)
+                        && (crate::box_shell::allocates_fresh_result(intrinsic) || !args.iter().any(|a| is_union(func, *a))) =>
+                {
+                    Def::Owned
+                }
+                _ => Def::Unknown("union intrinsic result"),
+            }
+        }
+        CloneBox { src, .. } => {
+            if is_union(func, *src) && matches!(func.repr_of(*src), crate::repr::Repr::Boxed(_)) {
+                Def::Owned
+            } else {
+                Def::Unknown("clone of a non-box")
+            }
+        }
+        Index { obj_ty, key_ty, result_ty, .. } => {
+            if crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty) {
+                Def::Owned
+            } else {
+                Def::Unknown("union view")
+            }
+        }
+        EnvCapture { .. } => Def::Stable,
+        GlobalValGet { immutable: true, .. } => Def::Stable,
+        _ => Def::Unknown("union read"),
+    }
 }
 
 fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)> {
     use Instruction::*;
     let one = |t: Temp, d: Def| vec![(t, d)];
+    if let Some(d) = crate::liveness::instr_use_def(instr).1.into_iter().find(|d| is_union(func, *d)) {
+        return one(d, union_def(func, instr, cx));
+    }
     match instr {
         Const { dst, val } => match val {
             crate::ir::Const::Str(_) => one(*dst, Def::Immortal),
@@ -736,7 +947,72 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
     }
 }
 
+/// The uses of `instr`, with the boxed-union operands re-read under the union model: a plain class's
+/// `Consume` takes a reference, a union's takes (at most) the payload reference, and many things a plain value
+/// does freely (stored in a record, captured, handed to a runtime symbol) are not yet audited for a box.
 fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)> {
+    let mut v = uses_of_base(func, instr, cx);
+    for (t, u) in v.iter_mut() {
+        if is_union(func, *t) {
+            *u = union_use(func, instr, *t, *u);
+        }
+    }
+    // every use of a union box that is a class of its own is also a borrow of its payload
+    let extra: Vec<(Temp, Use)> = v.iter().filter_map(|(t, _)| cx.ubox_payload.get(t).map(|p| (*p, Use::Borrow))).collect();
+    v.extend(extra);
+    v
+}
+
+/// Runtime symbols audited against their definitions (`lin-runtime/src/array.rs`) to only READ their boxed-union
+/// arguments: `lin_iterable_length` reads the tag and the array length; `lin_array_concat_dyn`,
+/// `lin_array_append_dyn` and `lin_array_prepend_dyn` build a new array, copying and RETAINING the elements of
+/// their operands (`copy_all_retaining`, `lin_push_dyn`).
+const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &["lin_iterable_length", "lin_array_concat_dyn", "lin_array_append_dyn", "lin_array_prepend_dyn"];
+
+fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use {
+    use Instruction::*;
+    if let Use::Unknown(_) = base {
+        // a few the base table leaves open that the union model decides itself
+        match instr {
+            CloneBox { src, .. } if *src == t => return Use::Borrow,
+            FreeBoxShell { val } if *val == t => return Use::Borrow,
+            Coerce { src, from_ty, to_ty, .. } if *src == t => {
+                return match conv::convert(from_ty, to_ty) {
+                    Some(p) if p.result == conv::Ownership::Value => Use::Borrow,
+                    _ => base,
+                };
+            }
+            _ => return base,
+        }
+    }
+    match instr {
+        MakeArray { spreads, .. } if spreads.iter().any(|(_, s)| *s == t) => Use::Borrow,
+        MakeArray { .. } => if base == Use::Consume { Use::ConsumeP } else { base },
+        // A record / map literal retains the payload of each value it stores (`lin_map_set` retains the inner), and
+        // the creator releases its own
+        MakeObject { .. } => Use::Borrow,
+        // A cell, a closure environment and a mutable module slot take over the WHOLE box (a union cell holds its
+        // own, `CloneBox`ed, box and releases it on reassignment / at the end), which `base` already says
+        MakeCell { .. } | CellSet { .. } | MakeClosure { .. } | GlobalValSet { .. } => base,
+        // `Push` of a union element goes through the retaining `lin_push_dyn`: the caller keeps its box
+        CallIntrinsic { intrinsic: Intrinsic::Push, args, .. } if args.get(1) == Some(&t) && args.first() != Some(&t) => Use::Borrow,
+        IndexSet { value, obj_ty, .. } if *value == t => {
+            if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) && base == Use::Consume {
+                Use::ConsumeP
+            } else {
+                Use::Unknown("union stored by an element store")
+            }
+        }
+        FieldSet { .. } => Use::Unknown("union stored by a field store"),
+        // runtime symbols audited to only read their (union) arguments
+        Call { callee: CallTarget::Named(n), .. } if RUNTIME_BORROWS_UNION_ARGS.contains(&n.as_str()) => Use::Borrow,
+        Call { callee: CallTarget::Named(n), .. } if n.starts_with("lin_") => Use::Unknown("union argument of a runtime symbol"),
+        CallIntrinsic { .. } => if base == Use::Borrow { base } else { Use::Unknown("union to an owning intrinsic") },
+        _ => if base == Use::Consume { Use::Unknown("union consumed") } else { base },
+    }
+}
+
+fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)> {
     use Instruction::*;
     let mut v: Vec<(Temp, Use)> = Vec::new();
     match instr {
@@ -750,7 +1026,7 @@ fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)>
         }
         Coerce { dst, src, from_ty, to_ty } => {
             if !is_alias_coerce(from_ty, to_ty) {
-                let modelled = cx.box_parent.contains_key(dst) || conv_def(cx, *src, from_ty, to_ty).is_some();
+                let modelled = cx.box_parent.contains_key(dst) || cx.ubox_payload.contains_key(dst) || conv_def(cx, *src, from_ty, to_ty).is_some();
                 if modelled {
                     v.push((*src, Use::Borrow));
                 } else if cx.owning_box(dst, from_ty, to_ty) {
@@ -1025,6 +1301,10 @@ struct Class {
     rep: Option<Temp>,
     /// For a `Root` read: the module slot it was read from.
     root_slot: Option<usize>,
+    /// A boxed union (`TaggedVal*`): two tokens, the 16-byte shell and the payload reference.
+    is_union: bool,
+    /// For an alias box: the class of the payload it borrows.
+    payload: Option<usize>,
 }
 
 impl Class {
@@ -1034,7 +1314,7 @@ impl Class {
     /// Does the function hold a reference to this class while it is live?
     fn token(&self) -> bool {
         match self.def {
-            Some(Def::Owned) | Some(Def::Phi) | Some(Def::RetainAtDef) => true,
+            Some(Def::Owned) | Some(Def::Phi) | Some(Def::RetainAtDef) | Some(Def::AliasBox) => true,
             Some(Def::Stable) => self.param_owned,
             Some(Def::View(_)) | Some(Def::Root) => self.pinned,
             _ => false,
@@ -1047,6 +1327,10 @@ impl Class {
     fn immortal(&self) -> bool {
         matches!(self.def, Some(Def::Immortal))
     }
+    /// A union class that holds the shell but no payload reference.
+    fn alias_box(&self) -> bool {
+        self.is_union && matches!(self.def, Some(Def::AliasBox))
+    }
 }
 
 /// What one instruction (or terminator) does to the taken classes.
@@ -1054,6 +1338,8 @@ impl Class {
 struct Eff {
     /// (class, number of consuming uses, a temp of that class named by the use)
     cons: Vec<(usize, u32, Temp)>,
+    /// (class, count, temp) of boxed unions whose PAYLOAD reference is taken while the shell stays
+    consp: Vec<(usize, u32, Temp)>,
     /// classes read (borrowed) or kept alive by this instruction
     borrow: Vec<(usize, Temp)>,
     /// classes defined here
@@ -1062,7 +1348,7 @@ struct Eff {
 
 impl Eff {
     fn used(&self) -> impl Iterator<Item = usize> + '_ {
-        self.cons.iter().map(|(c, _, _)| *c).chain(self.borrow.iter().map(|(c, _)| *c))
+        self.cons.iter().map(|(c, _, _)| *c).chain(self.consp.iter().map(|(c, _, _)| *c)).chain(self.borrow.iter().map(|(c, _)| *c))
     }
 }
 
@@ -1073,6 +1359,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     }
     if box_audit_on() {
         box_audit(func, &mut stats.boxes);
+        union_audit(func, &mut stats.boxes);
     }
     // A self tail call is a back edge into the parameter slots (codegen's TCO). Its protocol, which the
     // pass relies on: the entry values of the parameters are borrowed; every `TailCall` argument is stored
@@ -1096,12 +1383,23 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
         for i in &b.instructions {
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
-                Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(from_ty, to_ty) => uf.union(*dst, *src),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(from_ty, to_ty) || (conv::plan(from_ty, to_ty).is_none() && is_union(func, *dst) && is_union(func, *src)) => uf.union(*dst, *src),
                 _ => {}
             }
         }
     }
-    let mut rc_temps: Vec<Temp> = func.temp_types.iter().filter(|(_, ty)| managed_ty(ty)).map(|(t, _)| *t).collect();
+    // A cell pointer carries the type of the value it holds, but it is not a value of that type
+    let cell_temps: HashSet<Temp> = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            Instruction::MakeCell { dst, .. } => Some(*dst),
+            Instruction::CellGet { cell, .. } | Instruction::CellSet { cell, .. } | Instruction::FreeCell { cell, .. } => Some(*cell),
+            _ => None,
+        })
+        .collect();
+    let mut rc_temps: Vec<Temp> = func.temp_types.keys().copied().filter(|t| is_class_temp(func, *t) && !cell_temps.contains(t)).collect();
     rc_temps.sort_by_key(|t| t.0);
     if rc_temps.is_empty() {
         return;
@@ -1116,8 +1414,13 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     }
     let n = root_id.len();
     let mut classes: Vec<Class> = (0..n)
-        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None })
+        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None })
         .collect();
+    for &t in &rc_temps {
+        if is_union(func, t) {
+            classes[cls_of[&t]].is_union = true;
+        }
+    }
     let cls = |t: Temp| cls_of.get(&t).copied();
 
     fn mark(c: &mut Class, why: &'static str) {
@@ -1140,13 +1443,26 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                 let Some(c) = cls(t) else { continue };
                 match d {
                     Def::Alias => {}
-                    Def::Unknown(why) => mark(&mut classes[c], why),
+                    Def::Unknown(why) => {
+                        if why_on() && classes[c].is_union && classes[c].bad.is_none() {
+                            let d = format!("{i:?}");
+                            let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
+                            eprintln!("[rc-why] def {why} :: {head}");
+                        }
+                        mark(&mut classes[c], why)
+                    }
                     d => {
                         classes[c].ndefs += 1;
                         classes[c].def = Some(d);
                         classes[c].rep = Some(t);
                         if let (Def::Root, Instruction::GlobalValGet { slot, .. }) = (d, i) {
                             classes[c].root_slot = Some(*slot);
+                        }
+                        if d == Def::AliasBox {
+                            classes[c].payload = cx.ubox_payload.get(&t).and_then(|p| cls(*p));
+                            if classes[c].payload.is_none() {
+                                mark(&mut classes[c], "alias box without a payload class");
+                            }
                         }
                         if let Def::View(p) = d {
                             match cls(p) {
@@ -1160,7 +1476,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             // A borrowed read whose result is a pointer the pass does not manage (a boxed union
             // element, say) points into its container: the container must outlive it, and only the
             // lowerer's scope-exit release knows how long that is.
-            let borrowed_from: Vec<Temp> = match i {
+            let fresh_union_result = crate::liveness::instr_use_def(i).1.iter().any(|d| is_union(func, *d)) && matches!(defs_of(func, i, cx).first(), Some((_, Def::Owned | Def::Phi | Def::Stable | Def::Alias | Def::AliasBox)));
+            let borrowed_from: Vec<Temp> = if fresh_union_result { vec![] } else { match i {
                 Instruction::Index { dst, .. } | Instruction::FieldGet { dst, .. } | Instruction::SealedArrayFieldGet { dst, .. } | Instruction::BoxedArrayFieldGet { dst, .. }
                     if cx.box_parent.contains_key(dst) =>
                 {
@@ -1174,7 +1491,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                     args.clone()
                 }
                 _ => vec![],
-            };
+            } };
             for t in borrowed_from {
                 if let Some(c) = cls(t) {
                     mark(&mut classes[c], "container of an unmanaged borrowed read");
@@ -1192,6 +1509,16 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             }
             for (t, u) in uses_of(func, i, cx) {
                 if let (Some(c), Use::Unknown(why)) = (cls(t), u) {
+                    if why_on() && classes[c].is_union && classes[c].bad.is_none() {
+                        let d = format!("{i:?}");
+                        let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
+                        let extra = match i {
+                            Instruction::Call { callee: CallTarget::Named(n), .. } => format!(" {n}"),
+                            Instruction::CallIntrinsic { intrinsic, .. } => format!(" {intrinsic:?}").chars().take_while(|c| *c != ' ' || true).take(30).collect::<String>(),
+                            _ => String::new(),
+                        };
+                        eprintln!("[rc-why] use {why} :: {head}{extra}");
+                    }
                     mark(&mut classes[c], why);
                 }
             }
@@ -1208,6 +1535,11 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     for c in classes.iter_mut() {
         if c.ndefs != 1 {
             mark(c, "not single-def");
+        }
+        // a self tail call stores into parameter slots by the back edge's own protocol, which models plain
+        // classes only
+        if c.is_union && has_tail_call {
+            mark(c, "boxed union in a tail-call function");
         }
     }
     if let Some(k) = knobs().classes {
@@ -1228,6 +1560,18 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                     for x in std::iter::once(c).chain(incs) {
                         if classes[x].bad.is_none() {
                             classes[x].bad = Some("phi-linked");
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if let Some(p) = classes[c].payload {
+                // an alias box and its payload are taken together: the payload's count is only right if the pass
+                // also ends the box, and the box only stays valid if the pass keeps the payload
+                if classes[c].bad.is_some() != classes[p].bad.is_some() {
+                    for x in [c, p] {
+                        if classes[x].bad.is_none() {
+                            classes[x].bad = Some("alias-box-linked");
                             changed = true;
                         }
                     }
@@ -1289,6 +1633,12 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     }
     stats.classes += n;
     for c in &classes {
+        if c.is_union {
+            stats.union_classes += 1;
+            if c.bad.is_none() {
+                stats.union_taken += 1;
+            }
+        }
         match c.bad {
             Some(why) => *stats.reasons.entry(why.to_string()).or_insert(0) += 1,
             None => stats.taken += 1,
@@ -1349,7 +1699,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
         let mut out_i = Vec::with_capacity(b.instructions.len());
         let mut out_s = Vec::new();
         for (k, ins) in std::mem::take(&mut b.instructions).into_iter().enumerate() {
-            let drop_it = matches!(&ins, Instruction::Retain { val, .. } | Instruction::Release { val, .. } if taken(*val));
+            let drop_it = matches!(&ins, Instruction::Retain { val, .. } | Instruction::Release { val, .. } | Instruction::FreeBoxShell { val } if taken(*val));
             if drop_it {
                 stats.stripped += 1;
             } else {
@@ -1405,6 +1755,10 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                     Use::Consume => match e.cons.iter_mut().find(|(x, _, _)| *x == c) {
                         Some(x) => x.1 += 1,
                         None => e.cons.push((c, 1, t)),
+                    },
+                    Use::ConsumeP => match e.consp.iter_mut().find(|(x, _, _)| *x == c) {
+                        Some(x) => x.1 += 1,
+                        None => e.consp.push((c, 1, t)),
                     },
                     _ => {
                         if !e.borrow.iter().any(|(x, _)| *x == c) {
@@ -1466,6 +1820,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                 }
             }
             _ => {}
+        }
+        // a consumed alias box keeps its payload alive up to the terminator (the payload class only borrows it)
+        let pls: Vec<usize> = te.cons.iter().filter_map(|(c, _, _)| classes[*c].payload).collect();
+        for pl in pls {
+            if let Some(r) = classes[pl].rep {
+                if !te.borrow.iter().any(|(x, _)| *x == pl) && classes[pl].ok() && !classes[pl].immortal() {
+                    te.borrow.push((pl, r));
+                }
+            }
         }
         effs.push(be);
         term_effs.push(te);
@@ -1568,14 +1931,22 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             let used: Vec<usize> = e.used().collect();
             for c in used {
                 let mut cur = c;
-                while !classes[cur].pinned {
+                loop {
+                    if let Some(pl) = classes[cur].payload {
+                        extra.push((pl, rep_of(pl, &classes)));
+                        cur = pl;
+                        continue;
+                    }
+                    if classes[cur].pinned {
+                        break;
+                    }
                     let Some(p) = classes[cur].parent else { break };
                     extra.push((p, rep_of(p, &classes)));
                     cur = p;
                 }
             }
             for (p, t) in extra {
-                if !e.cons.iter().any(|(x, _, _)| *x == p) && !e.borrow.iter().any(|(x, _)| *x == p) {
+                if !e.cons.iter().any(|(x, _, _)| *x == p) && !e.consp.iter().any(|(x, _, _)| *x == p) && !e.borrow.iter().any(|(x, _)| *x == p) {
                     e.borrow.push((p, t));
                 }
             }
@@ -1590,6 +1961,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     let mut n_rel = 0usize;
     let mk_retain = |t: Temp| Instruction::Retain { val: t, ty: ty_of(func, t) };
     let mk_release = |t: Temp| Instruction::Release { val: t, ty: ty_of(func, t) };
+    // The end of a class's life: a full release, or (an alias box, which holds the shell only) a shell free.
+    let mk_end = |c: usize, t: Temp| if classes[c].alias_box() { Instruction::FreeBoxShell { val: t } } else { mk_release(t) };
+    // Boxed unions a consumer needs its OWN box of (`CloneBox`), and where the clone replaces the operand.
+    let mut next_temp = func.temp_count;
+    let mut new_temps: Vec<(Temp, Temp)> = Vec::new(); // (new, source)
+    // (block ending in a `Return` / `Jump`, the class, how many consumers keep the original, the clones the others take)
+    let mut rewrites: Vec<(BlockId, usize, usize, Vec<Temp>)> = Vec::new();
+    // the same for instructions that consume a union whole: (block index, instruction index) -> (operand, kept, clones)
+    let mut instr_rw: HashMap<(usize, usize), Vec<(Temp, usize, Vec<Temp>)>> = HashMap::new();
     for bi in 0..nb {
         let b = &func.blocks[bi];
         let ni = b.instructions.len();
@@ -1601,7 +1981,35 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             let mut live = live_out[bi].clone();
             // terminator: consumes only
             for (c, k, t) in &term_effs[bi].cons {
-                let retains = if classes[*c].token() && !live.get(*c) { k.saturating_sub(1) } else { *k };
+                let last = classes[*c].token() && !live.get(*c);
+                if classes[*c].is_union {
+                    // a union is consumed whole (shell and payload): the last use of an owning class moves both, the
+                    // last use of an alias box takes the payload reference it lacks, every other consumer needs a box
+                    // of its own
+                    let (retains, keep) = match (last, classes[*c].alias_box()) {
+                        (true, false) => (0, 1),
+                        (true, true) => (1, 1),
+                        _ => (0, 0),
+                    };
+                    for _ in 0..retains {
+                        before[ni].push(mk_retain(*t));
+                        n_ret += 1;
+                    }
+                    let mut clones = Vec::new();
+                    for _ in keep.min(*k as usize)..(*k as usize) {
+                        let nt = Temp(next_temp);
+                        next_temp += 1;
+                        new_temps.push((nt, *t));
+                        before[ni].push(Instruction::CloneBox { dst: nt, src: *t, ty: ty_of(func, *t) });
+                        n_ret += 1;
+                        clones.push(nt);
+                    }
+                    if !clones.is_empty() {
+                        rewrites.push((b.id, *c, keep.min(*k as usize), clones));
+                    }
+                    continue;
+                }
+                let retains = if last { k.saturating_sub(1) } else { *k };
                 for _ in 0..retains {
                     before[ni].push(mk_retain(*t));
                     n_ret += 1;
@@ -1611,7 +2019,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             // handed to a phi): released after the retains above took their own reference
             for (c, t) in &term_effs[bi].borrow {
                 if !term_effs[bi].cons.iter().any(|(x, _, _)| x == c) && classes[*c].token() && !live.get(*c) {
-                    before[ni].push(mk_release(*t));
+                    before[ni].push(mk_end(*c, *t));
                     n_rel += 1;
                 }
             }
@@ -1623,15 +2031,62 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                 let e = &effs[bi][k];
                 // `live` = set live after instruction k.
                 let mixed = |c: usize| e.borrow.iter().any(|(x, _)| *x == c) && e.cons.iter().any(|(x, _, _)| *x == c);
+                // a boxed union whose payload reference is taken by the instruction while the shell stays
+                for (c, cnt, t) in &e.consp {
+                    let cl = &classes[*c];
+                    let last = cl.token() && !live.get(*c);
+                    let other = e.borrow.iter().any(|(x, _)| x == c) || e.cons.iter().any(|(x, _, _)| x == c);
+                    // an owning class at its last use hands its payload reference to the store; only the shell is left
+                    let moves = last && !cl.alias_box() && !other;
+                    let retains = if moves { cnt.saturating_sub(1) } else { *cnt };
+                    for _ in 0..retains {
+                        before[k].push(mk_retain(*t));
+                        n_ret += 1;
+                    }
+                    if last && !other {
+                        after[k].push(Instruction::FreeBoxShell { val: *t });
+                        n_rel += 1;
+                    }
+                }
                 for (c, cnt, t) in &e.cons {
                     let last = classes[*c].token() && !live.get(*c);
+                    if classes[*c].is_union {
+                        // consumed whole by a cell, a closure environment or a module slot (see the terminator case)
+                        let (retains, keep) = match (last && !mixed(*c), classes[*c].alias_box()) {
+                            (true, false) => (0, 1),
+                            (true, true) => (1, 1),
+                            _ => (0, 0),
+                        };
+                        for _ in 0..retains {
+                            before[k].push(mk_retain(*t));
+                            n_ret += 1;
+                        }
+                        let keep = keep.min(*cnt as usize);
+                        let mut clones = Vec::new();
+                        for _ in keep..(*cnt as usize) {
+                            let nt = Temp(next_temp);
+                            next_temp += 1;
+                            new_temps.push((nt, *t));
+                            before[k].push(Instruction::CloneBox { dst: nt, src: *t, ty: ty_of(func, *t) });
+                            n_ret += 1;
+                            clones.push(nt);
+                        }
+                        if !clones.is_empty() {
+                            instr_rw.entry((bi, k)).or_default().push((*t, keep, clones));
+                        }
+                        if last && mixed(*c) {
+                            after[k].push(mk_end(*c, *t));
+                            n_rel += 1;
+                        }
+                        continue;
+                    }
                     let retains = if last && !mixed(*c) { cnt.saturating_sub(1) } else { *cnt };
                     for _ in 0..retains {
                         before[k].push(mk_retain(*t));
                         n_ret += 1;
                     }
                     if last && mixed(*c) {
-                        after[k].push(mk_release(*t));
+                        after[k].push(mk_end(*c, *t));
                         n_rel += 1;
                     }
                 }
@@ -1640,7 +2095,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                         continue;
                     }
                     if classes[*c].token() && !live.get(*c) {
-                        after[k].push(mk_release(*t));
+                        after[k].push(mk_end(*c, *t));
                         n_rel += 1;
                     }
                 }
@@ -1651,7 +2106,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                         n_ret += 1;
                     }
                     if !is_phi && classes[*d].token() && !live.get(*d) {
-                        after[k].push(mk_release(*t));
+                        after[k].push(mk_end(*d, *t));
                         n_rel += 1;
                     }
                 }
@@ -1671,7 +2126,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                 for k in 0..nphi {
                     for (d, t) in &effs[bi][k].defs {
                         if classes[*d].token() && !l.get(*d) {
-                            after[nphi - 1].push(mk_release(*t));
+                            after[nphi - 1].push(mk_end(*d, *t));
                             n_rel += 1;
                         }
                     }
@@ -1708,7 +2163,13 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                     sp_out.push(None);
                 }
             }
-            ins_out.push(b.instructions[k].clone());
+            let mut ins = b.instructions[k].clone();
+            if let Some(rws) = instr_rw.get(&(bi, k)) {
+                for (old, keep, clones) in rws {
+                    redirect_consumers(&mut ins, *old, *keep, clones);
+                }
+            }
+            ins_out.push(ins);
             if sync {
                 sp_out.push(b.instr_spans[k]);
             }
@@ -1740,7 +2201,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             .map(|c| {
                 let t = rep_of(*c, &classes);
                 n_rel += 1;
-                Instruction::Release { val: t, ty: ty_of(func, t) }
+                if classes[*c].alias_box() { Instruction::FreeBoxShell { val: t } } else { Instruction::Release { val: t, ty: ty_of(func, t) } }
             })
             .collect();
         if npreds[si] == 1 {
@@ -1768,6 +2229,45 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             });
         }
     }
+    // Boxed unions a consumer needed its own box of: register the clones and point the consumer at them.
+    if !new_temps.is_empty() {
+        func.temp_count = next_temp;
+        if func.repr.len() < next_temp as usize {
+            func.repr.resize(next_temp as usize, crate::repr::Repr::boxed_opaque());
+        }
+        for (t, src) in &new_temps {
+            let ty = ty_of(func, *src);
+            func.temp_types.insert(*t, ty);
+            func.repr[t.0 as usize] = func.repr_of(*src);
+        }
+    }
+    for (bid, c, keep, clones) in rewrites {
+        let succ_phis: Option<BlockId> = match &func.block(bid).unwrap().terminator {
+            Terminator::Jump(s) => Some(*s),
+            _ => None,
+        };
+        if let Some(sid) = succ_phis {
+            let mut n = 0usize;
+            let sb = func.blocks.iter_mut().find(|b| b.id == sid).unwrap();
+            for i in sb.instructions.iter_mut() {
+                let Instruction::Phi { incomings, .. } = i else { break };
+                for (t, p) in incomings.iter_mut() {
+                    if *p == bid && cls(*t) == Some(c) {
+                        if n >= keep {
+                            *t = clones[n - keep];
+                        }
+                        n += 1;
+                    }
+                }
+            }
+        } else if let Some(b) = func.blocks.iter_mut().find(|b| b.id == bid) {
+            if let Terminator::Return(Some(t)) = &mut b.terminator {
+                if cls(*t) == Some(c) && keep == 0 {
+                    *t = clones[0];
+                }
+            }
+        }
+    }
     // Exact back-edge protocol for every slot whose parameter class is taken (`tco_exact_slots`): a parameter
     // passed straight through is the parameter temp itself (codegen recognises it by temp), every consumed
     // argument carries its own reference and is `fresh` (the slot's old loop-owned value is always dropped),
@@ -1776,7 +2276,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
         .user_params()
         .iter()
         .enumerate()
-        .filter(|(_, (p, _))| cls(*p).is_some_and(|c| classes[c].ok() && !classes[c].immortal()))
+        .filter(|(_, (p, _))| cls(*p).is_some_and(|c| classes[c].ok() && !classes[c].immortal() && !classes[c].is_union))
         .map(|(i, _)| i)
         .collect();
     let params: Vec<Temp> = func.user_params().iter().map(|(p, _)| *p).collect();
@@ -1800,6 +2300,33 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     stats.releases += n_rel;
     func.rc_inserted = true;
     func.read_parent = cx.box_parent.clone();
+    func.alias_boxes = cx.ubox_payload.iter().filter(|(b, _)| cls(**b).is_some_and(|c| classes[c].ok())).map(|(b, p)| (*b, *p)).collect();
+}
+
+/// Point the consuming operands of `instr` that name `old` at `clones`, leaving the first `keep` of them alone.
+/// Only the instructions that consume a boxed union whole (a cell, a closure environment, a mutable module slot).
+fn redirect_consumers(instr: &mut Instruction, old: Temp, keep: usize, clones: &[Temp]) {
+    let mut n = 0usize;
+    let mut take = |slot: &mut Temp| {
+        if *slot == old {
+            if n >= keep {
+                *slot = clones[n - keep];
+            }
+            n += 1;
+        }
+    };
+    match instr {
+        Instruction::MakeCell { init, .. } => take(init),
+        Instruction::CellSet { value, .. } | Instruction::GlobalValSet { value, .. } => take(value),
+        Instruction::MakeClosure { captures, capture_kinds, .. } => {
+            for (i, c) in captures.iter_mut().enumerate() {
+                if capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None) != CaptureRelease::None {
+                    take(c);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Redirect the edge `pred -> old` to `new`, fixing the phis of `old`.

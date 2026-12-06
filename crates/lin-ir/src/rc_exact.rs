@@ -157,7 +157,7 @@ fn is_tracked_ty(ty: &Type) -> bool {
 /// A temp the model gives a count: its type is tracked and, for a union-shaped type, the temp really is
 /// a boxed `TaggedVal*` (a union of literals or a flat `Scalar | Null` is a plain scalar in the IR, and
 /// a sum is a `*SumNode`, neither of which is a count the lowerer manages as a box).
-fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
+pub(crate) fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
     let ty = ty_of(func, t);
     if is_concrete_rc_ty(&ty) {
         return true;
@@ -757,6 +757,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     Some(Acct::Alias(b, n)) => {
                         st.insert(r, Acct::Alias(b, n + 1));
                     }
+                    // an alias box holds the shell only; retaining it takes the payload reference too
+                    Some(Acct::Shell) => {
+                        st.insert(r, Acct::Held(1));
+                    }
                     Some(Acct::Dead) => sink.push(func, block.id, *val, ExactKind::UseAfterRelease, format!("t{} is retained after it was fully released", val.0)),
                     _ => {}
                 }
@@ -916,6 +920,12 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // (box released in full later) or aliases it (box freed as a shell later): which one
                 // is only decided by what the lowerer does with the box afterwards, so the payload is
                 // not tracked past the box (the box removal of stage 9 makes this a fact).
+                // (`rc_insert` marks the boxes it takes as classes of their own: the box holds the shell only, the
+                // payload stays the function's, and a `Retain` of the box takes the payload reference it lacks.)
+                if func.alias_boxes.contains_key(dst) {
+                    define(cx, &mut st, *dst, Acct::Shell, block, sink);
+                    continue;
+                }
                 if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box | conv::ConvKind::SealedArrayBox)) && is_concrete_rc_ty(from_ty) {
                     st.remove(&cx.rep(*src));
                 }
@@ -1100,6 +1110,7 @@ mod tests {
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
+            alias_boxes: Default::default(),
         }
     }
 

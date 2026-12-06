@@ -43191,3 +43191,226 @@ f()
         }
     }
 }
+
+/// Stage 9d (boxed unions as classes): runs `source` as the default build, and again with the insertion pass, the
+/// exact verifier, ASan and the leak detector; the output must be identical and the run clean. The ASan half is
+/// skipped when the ASan runtime has not been built.
+fn assert_union_case(source: &str) {
+    let base = run_asan_case(source, false, false, false).expect("default build");
+    if let Some(ins) = run_asan_case(source, true, true, true) {
+        assert_eq!(base, ins);
+    }
+    // and the pass on its own (the exact verifier is on), without ASan
+    assert_eq!(base, run_asan_case(source, false, true, false).expect("insert build"));
+}
+
+/// Boxed unions as classes: a union parameter returned / stored / passed on, alias boxes of heap payloads returned and
+/// phi'd, owned call results, a union accumulator written from a loop callback.
+#[test]
+fn test_rc_insert_union_boxes_borrows_phis_and_returns() {
+    assert_union_case(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { range, for, map, filter, reduce } from "std/iter"
+
+type V = Int32 | String
+
+val id = (x: V): V => x
+val first = (a: V, b: V): V => a
+val second = (a: V, b: V): V => b
+val mk = (n: Int32): V => if n > 0 then "pos${n}" else n
+val pick = (a: V, b: V, c: Boolean): V => if c then a else b
+val twice = (x: V): V[] => [x, x]
+val three = (n: Int32): V[] =>
+  val v = mk(n)
+  [v, v, id(v)]
+val boxThenReturn = (s: String): V => s
+val boxLater = (s: String): V =>
+  val t = "${s}!"
+  val v: V = t
+  print(t)
+  v
+val phiBox = (c: Boolean, s: String): V => if c then s else "lit"
+val passBox = (s: String): String => toString(id(s))
+val loopAcc = (n: Int32): V =>
+  var acc: V = "start"
+  range(0, n).for(i => acc = if i % 2 == 0 then first(acc, i) else second(acc, "x${i}"))
+  acc
+
+print(toString(id(mk(3))))
+print(toString(pick(mk(1), mk(-1), true)))
+print(toString(pick(mk(1), mk(-1), false)))
+print(toString(length(twice(mk(2)))))
+print(toString(length(three(5))))
+print(toString(boxThenReturn("heap${length([1,2])}")))
+print(toString(boxLater("abc")))
+print(toString(phiBox(true, "q${length([1])}")))
+print(toString(phiBox(false, "q")))
+print(passBox("zz${length([1,2,3])}"))
+print(toString(loopAcc(5)))
+print(toString(loopAcc(0)))
+"#);
+}
+
+/// Boxed unions as classes: closures returning their union parameters (indirect calls), `reduce` with identity / element /
+/// mixed reducers over a union accumulator, captured union `var`s written by closures, partial application, pushes.
+#[test]
+fn test_rc_insert_union_indirect_calls_combinators_and_closures() {
+    assert_union_case(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push, sort } from "std/array"
+import { range, for, map, filter, reduce } from "std/iter"
+
+type V = Int32 | String
+
+val id = (x: V): V => x
+val second = (a: V, b: V): V => b
+val first = (a: V, b: V): V => a
+val show = (x: V): String => toString(x)
+val twiceV = (f: (V) => V, x: V): V => f(f(x))
+val applyBoth = (f: (V, V) => V, a: V, b: V): V => f(a, b)
+val addOne = (a: V): V => if a == 0 then 1 else a
+
+// closures returning their union params, called indirectly
+val viaIndirect = (xs: V[]): V[] =>
+  val keep = (x: V): V => x
+  xs.map(keep)
+
+// reduce with identity / element-returning reducers over unions
+val reduceIdentity = (xs: V[]): V =>
+  val init: V = "init"
+  xs.reduce(init, (acc, x) => acc)
+val reduceElem = (xs: V[]): V =>
+  val init: V = "init"
+  xs.reduce(init, (acc, x) => x)
+val reduceMix = (xs: V[]): V =>
+  val init: V = 0
+  xs.reduce(init, (acc, x) => if acc == 0 then x else acc)
+
+// a closure capturing and writing a union var
+val capturedWrite = (n: Int32): V =>
+  var cur: V = "a"
+  val set = (v: V) => cur = v
+  range(0, n).for(i => set("s${i}"))
+  set(n)
+  cur
+
+// union var used by two closures
+val twoClosures = (n: Int32): String =>
+  var cur: V = "x"
+  val bump = (k: Int32) => cur = "b${k}"
+  val read = (): String => toString(cur)
+  bump(n)
+  read()
+
+// partial application of a union function
+val partial = (n: Int32): V =>
+  val f = applyBoth(first,)
+  f("p${n}", 7)
+
+// a union array built from owned and borrowed boxes, read back
+val build = (n: Int32): V[] =>
+  var out: V[] = []
+  range(0, n).for(i => push(out, if i % 2 == 0 then "e${i}" else i))
+  push(out, id("tail"))
+  out
+
+val sorted = (xs: String[]): String[] => xs.sort((a, b) => if a < b then -1 else 1)
+
+print(toString(length(viaIndirect(["a", 1, "b"]))))
+print(toString(reduceIdentity(["a", 1, "b"])))
+print(toString(reduceElem(["a", 1, "b"])))
+print(toString(reduceMix([0, "m", 3])))
+print(toString(capturedWrite(3)))
+print(twoClosures(4))
+print(toString(partial(9)))
+print(toString(length(build(5))))
+print(toString(twiceV(addOne, 0)))
+print(toString(twiceV(id, "w${length([1])}")))
+print(toString(applyBoth(second, "l", "r${length([1,2])}")))
+print(toString(applyBoth(first, "l${length([1,2])}", 2)))
+print(show(build(3)[0]))
+print(toString(length(sorted(["b", "a"]))))
+"#);
+}
+
+/// Boxed unions as classes: a mutable union global, a self tail call over union parameters, union record fields, `match`
+/// on a union, `find` / `some` / `every` over union arrays, nested combinators with union rows.
+#[test]
+fn test_rc_insert_union_globals_records_matches_and_tail_calls() {
+    assert_union_case(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { range, for, map, filter, reduce, find, some, every } from "std/iter"
+import { keys } from "std/object"
+
+type V = Int32 | String
+type Rec = { "name": String, "tag": V }
+
+var gv: V = "g0"
+var gcount = 0
+
+val setG = (v: V) =>
+  gv = v
+  gcount = gcount + 1
+val getG = (): V => gv
+
+// self tail call with union params, swap + pass through + replace
+val mkS = (n: Int32): V => if n > 100 then n else "t${n}"
+val tc = (a: V, b: V, n: Int32): V =>
+  if n == 0 then a
+  else if n % 3 == 0 then tc(b, a, n - 1)
+  else if n % 3 == 1 then tc(a, mkS(n), n - 1)
+  else tc(a, b, n - 1)
+
+val mkRec = (s: String, v: V): Rec => { "name": s, "tag": v }
+val recTag = (r: Rec): V => r["tag"]
+
+val classify = (v: V): String =>
+  match v
+    is String => "str:${v}"
+    is Int32 => "int"
+
+val firstOf = (xs: V[]): V => xs[0]
+val lastOf = (xs: V[]): V => xs[length(xs) - 1]
+
+val sameTwice = (x: V, y: String): String => "${toString(x)}${toString(x)}${y}"
+
+val findS = (xs: V[]): V | Null => find(xs, x => x == "needle")
+val anyInt = (xs: V[]): Boolean => some(xs, x => x == 7)
+val allStr = (xs: V[]): Boolean => every(xs, x => x != 0)
+
+val nested = (n: Int32): Int32 =>
+  var total = 0
+  range(0, n).for(i =>
+    val row: V[] = [i, "r${i}", i]
+    total = total + length(row) + length(map(row, x => x))
+  )
+  total
+
+val mapOfV = (n: Int32): Boolean =>
+  val m: { String: V } = { "a": "x${n}", "b": n }
+  m["a"] == null
+
+setG("set1")
+setG(5)
+print(toString(getG()))
+setG("heap${length([1,2,3])}")
+print(toString(getG()))
+print(toString(gcount))
+print(toString(tc("A", 2, 7)))
+print(toString(tc("A${length([1])}", "B", 10)))
+print(toString(recTag(mkRec("n", "tg${length([1])}"))))
+print(toString(recTag(mkRec("n", 4))))
+print(classify("z"))
+print(classify(3))
+print(toString(firstOf(["q", 1])))
+print(toString(lastOf(["q", 1, "end${length([1])}"])))
+print(sameTwice("rep${length([1])}", "!"))
+print(toString(findS(["a", "needle", 3])))
+print(toString(anyInt(["a", 7])))
+print(toString(allStr(["a", 7])))
+print(toString(nested(4)))
+print(toString(length(keys({ "a": 1, "b": 2 }))))
+"#);
+}

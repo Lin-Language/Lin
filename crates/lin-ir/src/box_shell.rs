@@ -1,5 +1,10 @@
 //! Return aliasing of Lin functions, and the shell frees it lets the lowerer's guards drop.
 //!
+//! THE CONVENTION. Every Lin function (a named function, a lambda, a boxed-ABI wrapper) returns an OWNED union:
+//! a returned union parameter is `CloneBox`ed by the lowerer, never handed back as the caller's shell. A callee
+//! reached through a closure value is therefore treated like a resolved one ([`INDIRECT_RESULT_IS_FRESH`]); the
+//! guarded frees against an indirect call's result are plain frees.
+//!
 //! A caller that boxes a concrete value into a union / `AnyVal` parameter owns the 16-byte shell: the callee
 //! only borrows it. The lowerer frees that shell with `FreeBoxShellIfDistinct { val: shell, other: result }`
 //! because a callee that returns its borrowed parameter could hand back the very same shell, which the
@@ -17,10 +22,16 @@ use std::collections::{HashMap, HashSet};
 use crate::ir::*;
 use crate::repr::Repr;
 
+/// An indirect call (through a closure value) returns a result that is never an argument's shell: closures are Lin
+/// functions, and Lin functions return an owned value (a returned union parameter is `CloneBox`ed by the lowerer).
+/// The ASan indirect-call tests and the leak matrix guard it.
+#[allow(dead_code)]
+const INDIRECT_RESULT_IS_FRESH: bool = true;
+
 /// Intrinsics whose result is a NEW box (or a new heap value), never one of their arguments. `Own` in the
 /// convention table only says the caller receives a +1, not that the pointer is distinct (a retaining forward of
 /// an argument is also +1), so this is an explicit allowlist.
-fn allocates_fresh_result(i: &Intrinsic) -> bool {
+pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
     use Intrinsic::*;
     matches!(
         i,
@@ -33,7 +44,7 @@ fn allocates_fresh_result(i: &Intrinsic) -> bool {
 /// Runtime symbols audited in `lin-runtime` to return a FRESH value on every path (a new `alloc_tagged` box, a
 /// new array or stream), never one of their arguments. Everything else named `lin_*` is unknown. Each entry was
 /// read against its definition; add a symbol only after doing the same.
-const RUNTIME_FRESH_RESULT: &[&str] = &[
+pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_array_slice_dyn",
     "lin_array_concat_dyn",
     "lin_array_append_dyn",
@@ -108,7 +119,8 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
                             Some(g) => !ret.get(g).copied().unwrap_or(true),
                             None => RUNTIME_FRESH_RESULT.contains(&n.as_str()) || imported.get(n.as_str()).is_some_and(|r| !*r),
                         },
-                        CallTarget::Indirect(_) => false,
+                        // a closure is a Lin function: it returns an owned value (see `INDIRECT_RESULT_IS_FRESH`)
+                        CallTarget::Indirect(_) => true,
                     };
                     if !known_fresh && args.iter().any(|a| set.contains(a)) {
                         set.insert(*dst);
@@ -158,7 +170,7 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
                         Some(g) => ret.get(g).is_some_and(|r| !*r),
                         None => RUNTIME_FRESH_RESULT.contains(&name.as_str()) || imported.get(name.as_str()).is_some_and(|r| !*r),
                     },
-                    CallTarget::Indirect(_) => false,
+                    CallTarget::Indirect(_) => true,
                 };
                 if fresh {
                     owned_result.insert(*dst);
@@ -168,15 +180,30 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
         let tagged: HashSet<Temp> = f.temp_types.keys().copied().filter(|t| is_tagged_box(f, *t)).collect();
         for b in &mut f.blocks {
             for i in &mut b.instructions {
-                if let Instruction::FreeBoxShellIfDistinct { val, other } = i {
-                    if owned_result.contains(other) && def_count.get(other) == Some(&1) && tagged.contains(val) {
-                        *i = Instruction::FreeBoxShell { val: *val };
+                match i {
+                    Instruction::FreeBoxShellIfDistinct { val, other } => {
+                        if owned_result.contains(other) && def_count.get(other) == Some(&1) && tagged.contains(val) {
+                            *i = Instruction::FreeBoxShell { val: *val };
+                        }
                     }
+                    // the full-release twin (a combinator's per-iteration element box against the callback's result)
+                    Instruction::ReleaseIfDistinct { val, other } => {
+                        if owned_result.contains(other) && def_count.get(other) == Some(&1) && tagged.contains(val) {
+                            let ty = f.temp_types.get(val).cloned().unwrap_or(lin_check::types::Type::Null);
+                            *i = Instruction::Release { val: *val, ty };
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
     if std::env::var_os("LIN_BOX_SHELL_REPORT").is_some() {
+        for f in &module.functions {
+            if ret.get(&f.id).copied().unwrap_or(true) {
+                eprintln!("[box-shell] function may return an alias: {}", f.name.clone().unwrap_or_default());
+            }
+        }
         // the guards that stay, by what produced the result
         for f in &module.functions {
             let mut defs: HashMap<Temp, String> = HashMap::new();
@@ -186,6 +213,11 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
                     Instruction::Call { dst, callee: CallTarget::Direct(g), .. } => Some((*dst, format!("call direct fn#{} (may return an arg: {})", g.0, ret.get(g).copied().unwrap_or(true)))),
                     Instruction::Call { dst, callee: CallTarget::Indirect(_), .. } => Some((*dst, "call indirect".to_string())),
                     Instruction::CallIntrinsic { dst, intrinsic, .. } => Some((*dst, format!("intrinsic {intrinsic:?}"))),
+                    Instruction::Phi { dst, .. } => Some((*dst, "phi".to_string())),
+                    Instruction::Index { dst, .. } => Some((*dst, "index".to_string())),
+                    Instruction::Coerce { dst, .. } => Some((*dst, "coerce".to_string())),
+                    Instruction::CloneBox { dst, .. } => Some((*dst, "clonebox".to_string())),
+                    Instruction::Copy { dst, .. } | Instruction::Bind { dst, .. } => Some((*dst, "alias".to_string())),
                     _ => None,
                 };
                 if let Some((t, d)) = d {
@@ -193,9 +225,13 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
                 }
             }
             for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
-                if let Instruction::FreeBoxShellIfDistinct { other, .. } = i {
-                    eprintln!("[box-shell] guard stays: {}", defs.get(other).cloned().unwrap_or_else(|| "not a call result".into()));
-                }
+                let (kind, other) = match i {
+                    Instruction::FreeBoxShellIfDistinct { other, .. } => ("shell", other),
+                    Instruction::ReleaseIfDistinct { other, .. } => ("release", other),
+                    Instruction::ReleaseRawIfDistinct { other, .. } => ("release-raw", other),
+                    _ => continue,
+                };
+                eprintln!("[box-shell] {kind} guard stays: {}", defs.get(other).cloned().unwrap_or_else(|| "param / other".into()));
             }
         }
     }
@@ -232,6 +268,7 @@ mod tests {
             rc_inserted: false,
             read_parent: HashMap::new(),
             tco_exact_slots: Vec::new(),
+            alias_boxes: Default::default(),
         }
     }
 
