@@ -644,7 +644,7 @@ impl Parser {
                     let mut sub_parser = Parser::new(tokens);
                     sub_parser.source = self.source.clone();
                     let expr = sub_parser.parse_expr();
-                    if !sub_parser.is_at_end() {
+                    if sub_parser.diagnostics.is_empty() && !sub_parser.is_at_end() {
                         let span = sub_parser.current_span();
                         sub_parser.diagnostics.push(Diagnostic::error(
                             span,

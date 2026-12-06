@@ -9,7 +9,7 @@ import { testConfig as config, makeReq } from "./fixtures"
 // index handler is tested without the on-disk view path (the real index.jinja
 // render is covered in template.test.lin). `solve` is mocked so the /route
 // handler's ok / no-path / error branches are deterministic and disk-free.
-replace render = (path: String, data: {  }): AnyVal =>
+replace render = (path: String, data: {}): AnyVal =>
   if data["title"] == "Broken" then
     { "type": "error", "message": "template missing" }
   else

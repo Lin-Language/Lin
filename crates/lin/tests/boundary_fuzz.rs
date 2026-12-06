@@ -139,8 +139,26 @@ const KINDS: &[Kind] = &[
 ];
 
 /// (type, crossing) pairs that break and are therefore not generated unless `LIN_FUZZ_KNOWN_CRASHES=1`.
-/// Empty: stage 7 step 2 (decision 2) closed #289 and #291 (the anonymous-record `rec` crossing).
-const KNOWN_CRASHES: &[(&str, &str)] = &[];
+/// The base crossings have no known crash (stage 7 step 2 closed #289 and #291). Every entry below is
+/// for a crossing in `EXTRA_CROSSINGS`, which is itself only generated with `LIN_FUZZ_EXTRA=1`:
+/// `wrap` (generic record `{ "v": T }`) copies instead of aliasing packed records (#372) and frees an
+/// invalid pointer for nullable ones (#371); `widen` over a nullable record whose merge feeds the same
+/// value on both arms is #367.
+const KNOWN_CRASHES: &[(&str, &str)] = &[
+    ("P", "wrap"),
+    ("N", "wrap"),
+    ("W", "wrap"),
+    ("{ \"x\": Int32, \"name\": String }", "wrap"),
+    ("{ \"x\": Int32, \"in\": { \"y\": Int32, \"s\": String | Null } }", "wrap"),
+    ("P | Null", "wrap"),
+    ("W | Null", "wrap"),
+    ("{ \"x\": Int32, \"name\": String } | Null", "wrap"),
+    // #367: `match u is Null => v else => u` with `v` and `u` the same nullable record (debug-build
+    // repr assertion; a garbage value and a crash in release).
+    ("P | Null", "widen"),
+    ("W | Null", "widen"),
+    ("{ \"x\": Int32, \"name\": String } | Null", "widen"),
+];
 
 const CROSSINGS: &[&str] = &[
     "id", "gid", "closure", "arr", "map", "rec", "var", "capvar", "if", "tail", "mapiter", "filter", "reduce",
@@ -461,6 +479,25 @@ fn growth_env(src: &str, rt: &Path, envs: &[(&str, &str)]) -> Result<i64, String
 /// to include them. Regenerate the table with the ignored `boundary_fuzz_leak_matrix` test.
 const KNOWN_LEAKS: &[(&str, &[&str])] = &[
     // LEAK_MATRIX_BEGIN
+    ("E", &["sort"]),
+    ("E | Null", &["pair", "sort"]),
+    ("E[]", &["sort", "widen"]),
+    ("Int32[]", &["widen"]),
+    ("N", &["pair"]),
+    ("N[]", &["sort"]),
+    ("P", &["pair"]),
+    ("P | Null", &["match", "pair", "sort", "widen"]),
+    ("P[]", &["sort"]),
+    ("String | Null", &["match", "widen"]),
+    ("String[]", &["widen"]),
+    ("W", &["pair"]),
+    ("W | Null", &["match", "pair", "sort", "widen"]),
+    ("{ \"x\": Int32, \"in\": { \"y\": Int32, \"s\": String | Null } }", &["pair"]),
+    ("{ \"x\": Int32, \"name\": String }", &["pair"]),
+    ("{ \"x\": Int32, \"name\": String } | Null", &["match", "pair", "sort", "widen"]),
+    ("{ \"x\": Int32, \"name\": String }[]", &["sort"]),
+    ("{ String: Int32 }", &["flatmap", "sort", "widen"]),
+    ("{ String: P }", &["flatmap", "sort", "widen"]),
     // LEAK_MATRIX_END
 ];
 
@@ -640,7 +677,7 @@ fn boundary_fuzz_leak_matrix() {
     let rt = leak_runtime().expect("build the leak-count runtime first: scripts/build-leakcount-runtime.sh");
     let mut found: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> = Default::default();
     let jobs: Vec<(usize, usize, &str)> = (0..KINDS.len())
-        .flat_map(|k| (0..KINDS[k].builds.len()).flat_map(move |b| CROSSINGS.iter().map(move |c| (k, b, *c))))
+        .flat_map(|k| (0..KINDS[k].builds.len()).flat_map(move |b| crossing_pool().into_iter().map(move |c| (k, b, c))))
         .filter(|(k, _, c)| !(*c == "map" && KINDS[*k].nullable))
         .filter(|(k, _, c)| !KNOWN_CRASHES.iter().any(|(t, kc)| *t == KINDS[*k].ty && kc == c))
         .collect();

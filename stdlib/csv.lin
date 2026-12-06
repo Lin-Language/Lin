@@ -241,7 +241,7 @@ val scanRows = (rows: String[][], s: String, n: Int32, pos: Int32, delim: Int32,
 // @returns the parsed rows, or an Error on an invalid delimiter option or malformed input (an
 //          unterminated quoted field or a stray quote).
 // @example parse("a,b\n1,2")  // [["a", "b"], ["1", "2"]]
-export val parse = (s: String, opts: CsvOptions = {  }): String[][] | Error =>
+export val parse = (s: String, opts: CsvOptions = {}): String[][] | Error =>
   if optDelimInvalid(opts) then
     {
       "type": "error",
@@ -289,7 +289,7 @@ val mapRecords = (records: { String: String }[], parsed: String[][], header: Str
 // @param opts  optional options, as for `parse`.
 // @returns the data rows as keyed records (empty if there is only a header / no rows), or an Error
 //          if the underlying parse fails.
-export val parseWithHeader = (s: String, opts: CsvOptions = {  }): { String: String }[] | Error =>
+export val parseWithHeader = (s: String, opts: CsvOptions = {}): { String: String }[] | Error =>
   val parsed = parse(s, opts)
   match parsed
     is Error =>
@@ -349,7 +349,7 @@ val renderRow = (row: String[], delim: Int32, sep: String): String =>
 // @param csvRows  the rows to render (each a list of String fields).
 // @param opts  accepts `{ delimiter }`; the delimiter defaults to `,`.
 // @returns the CSV text, or "" for no rows.
-export val stringify = (csvRows: String[][], opts: CsvOptions = {  }): String =>
+export val stringify = (csvRows: String[][], opts: CsvOptions = {}): String =>
   val delim = optDelimByte(opts)
   val sep = delimString(opts)
   if length(csvRows) == 0 then
@@ -405,7 +405,7 @@ val appendRecordRows = (records: { String: String }[], header: String[], csvRows
 // @param opts     accepts `{ delimiter }`; the delimiter defaults to `,`.
 // @returns the CSV text (header line first), or "" for no records. Column order follows the
 //          record map's key-iteration order — deterministic, but not necessarily first-seen.
-export val stringifyRecords = (records: { String: String }[], opts: CsvOptions = {  }): String =>
+export val stringifyRecords = (records: { String: String }[], opts: CsvOptions = {}): String =>
   val total = length(records)
   if total == 0 then
     ""
@@ -434,7 +434,7 @@ import foreign "lin-runtime"
 // @param src  the source byte stream (e.g. from `readStream`).
 // @param opts  accepts `{ delimiter, trim }`; the delimiter defaults to ",".
 // @returns a `Stream<String[]>` of rows.
-export val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {  }): Stream<String[]> =>
+export val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<String[]> =>
   lin_stream_csv_rows(src, optDelimByte(opts))
 
 import foreign "lin-runtime"
@@ -451,7 +451,7 @@ import foreign "lin-runtime"
 //              `columns` is provided, only those header columns are materialized per row (others
 //              are never allocated), which reduces memory for files with many unused columns.
 // @returns a `Stream` yielding `{ String: String }` records.
-export val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {  }): Stream<{ String: String }> =>
+export val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<{ String: String }> =>
   val cols = opts["columns"]
   if cols != null && length(cols) > 0 then
     lin_stream_csv_records_projected(src, optDelimByte(opts), cols)

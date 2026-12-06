@@ -1,0 +1,43 @@
+import { print, args } from "std/io"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { map, filter, reduce, range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+type Box<T> = { "v": T, "tag": String }
+type Opt<T> = { "some": T } | { "none": Boolean }
+
+val mkBox = <T>(v: T, tag: String = "t"): Box<T> => { "v": v, "tag": tag }
+val unbox = <T>(b: Box<T>): T => b["v"]
+val mapBox = <T, U>(b: Box<T>, f: (T) => U): Box<U> => { "v": f(b["v"]), "tag": b["tag"] }
+val pairUp = <A, B>(a: A, b: B): [A, B] => [a, b]
+val firstOr = <T>(xs: T[], d: T): T => if length(xs) == 0 then d else xs[0]
+val addN = (n: Int32, m: Int32): Int32 => n + m
+val withDef = (a: Int32, b: Int32 = 10, c: Int32 = a + b): Int32 => a + b + c
+
+val body = (i: Int32): Null =>
+  val b = mkBox({ "x": 1, "name": "n" })
+  val c = mapBox(b, p => p["x"] + 1)
+  print("box ${toString(b)} ${toString(c)} ${unbox(c)} ${toString(unbox(b))}")
+  val bb = mkBox(mkBox("deep", "inner"), "outer")
+  print("nested ${toString(bb)} ${unbox(unbox(bb))}")
+  val pr = pairUp({ "x": 2, "name": "m" }, [1, 2])
+  pr[0]["x"] = 5
+  print("pair ${toString(pr)}")
+  print(
+    "firstOr ${toString(firstOr([], { "x": 0, "name": "d" }))} ${firstOr([3], 9)} ${firstOr(["q"], "z")}"
+  )
+  val add5 = addN(5,)
+  print("partial ${add5(3)} ${[1, 2, 3].map(add5)}")
+  print("defaults ${withDef(1)} ${withDef(1, 2)} ${withDef(1, 2, 3)}")
+  val o: Opt<Int32> = { "some": 4 }
+  val d = match o
+    has { "some": s } => s
+    else => -1
+  print("opt ${d}")
+  val fs = [1, 2, 3].map(k => (x: Int32) => x * k)
+  print("fs ${toString(fs.map(f => f(10)))}")
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))

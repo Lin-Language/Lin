@@ -84,7 +84,7 @@ val getJourneys = (query: GroupStationDepartAfterQuery, originTimes: StopTimes, 
 val getJourneysFromConnections = (query: GroupStationDepartAfterQuery, kConnections: ConnectionIndex, prevConnections: ConnectionIndex[], destinations: StopIndex[]): Journey[] =>
   val tt = query["raptor"]["timetable"]
   val initialResults = destinations
-    .filter(d => (kConnections[d] ?? {  }).keys().length() > 0)
+    .filter(d => (kConnections[d] ?? {}).keys().length() > 0)
     .flatMap(d => query["resultsFactory"](tt, kConnections, d))
 
   // reverse the previous connections and then work back through each day pre-pending journeys
@@ -124,7 +124,7 @@ val getFoundStations = (kConnections: ConnectionIndex, bestArrivals: Arrivals): 
   kConnections
     .keys()
     .for(s =>
-      if (kConnections[s] ?? {  }).keys().length() > 0 then
+      if (kConnections[s] ?? {}).keys().length() > 0 then
         val best = bestArrivals[s]
         result[s] = if best > 86400 then best - 86400 else 1u32
     )
