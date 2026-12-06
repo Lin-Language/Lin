@@ -74,7 +74,7 @@ fn is_tagged_box(f: &LinFunction, t: Temp) -> bool {
 
 /// Per function: may a `Return` operand alias one of its parameters (or the result of a call that may hand
 /// one back)? Conservative: anything unknown says yes.
-pub fn ret_may_alias_param(module: &LinModule, imported: &HashMap<String, bool>) -> HashMap<FuncId, bool> {
+pub fn ret_may_alias_param(module: &LinModule, imported: &HashMap<String, bool>, closed_world: bool) -> HashMap<FuncId, bool> {
     let by_name: HashMap<&str, FuncId> = module.functions.iter().filter_map(|f| f.name.as_deref().map(|n| (n, f.id))).collect();
     let mut ret: HashMap<FuncId, bool> = module.functions.iter().map(|f| (f.id, false)).collect();
     loop {
@@ -83,7 +83,7 @@ pub fn ret_may_alias_param(module: &LinModule, imported: &HashMap<String, bool>)
             if ret[&f.id] {
                 continue;
             }
-            let indirect_may_alias = imported.get(ANY_ALIAS_KEY).copied().unwrap_or(false) || ret.values().any(|v| *v);
+            let indirect_may_alias = !closed_world || imported.get(ANY_ALIAS_KEY).copied().unwrap_or(false) || ret.values().any(|v| *v);
             if returns_alias(f, &ret, &by_name, imported, indirect_may_alias) {
                 ret.insert(f.id, true);
                 changed = true;
@@ -157,9 +157,13 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
 /// exclusions: a sum node or nullable record is not boxed, and `FreeBoxShell` of one is a no-op while the guard
 /// path is not). Must run AFTER `repr::run`. Returns the module's exported return-alias facts, by symbol name,
 /// for its importers; they are computed once.
-pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<String, bool>) -> HashMap<String, bool> {
-    let ret = ret_may_alias_param(module, imported);
-    let any_alias = imported.get(ANY_ALIAS_KEY).copied().unwrap_or(false) || ret.values().any(|v| *v);
+pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<String, bool>, closed_world: bool) -> HashMap<String, bool> {
+    let ret = ret_may_alias_param(module, imported, closed_world);
+    // the exported fact is the honest one (this module's functions and its imports'); the REWRITE additionally needs the
+    // whole program: an import is compiled before the modules that import it, and an indirect call in it can reach a
+    // closure of any of them, so it is only resolved in the last module (`closed_world`)
+    let honest_any = imported.get(ANY_ALIAS_KEY).copied().unwrap_or(false) || ret.values().any(|v| *v);
+    let any_alias = !closed_world || honest_any;
     let by_name: HashMap<String, FuncId> = module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.id))).collect();
     for f in &mut module.functions {
         // temps defined exactly once, by a call to a callee that does not return an argument
@@ -244,7 +248,7 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
         }
     }
     let mut out: HashMap<String, bool> = module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, ret[&f.id]))).collect();
-    out.insert(ANY_ALIAS_KEY.to_string(), any_alias);
+    out.insert(ANY_ALIAS_KEY.to_string(), honest_any);
     for f in &mut module.functions {
         f.ret_may_alias = ret[&f.id];
     }
@@ -331,14 +335,14 @@ mod tests {
         for (callee, kept) in [(clone, 0), (ident, 1), (via_copy, 1), (via_ext, 1)] {
             let name = callee.name.clone().unwrap();
             let mut m = module(vec![caller(CallTarget::Direct(FuncId(1))), callee]);
-            resolve_guarded_shell_frees(&mut m, &HashMap::new());
+            resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
             assert_eq!(guarded(&m), kept, "{name}");
         }
         // an import known not to return an argument resolves the guard; an unknown one does not
         let mut m = module(vec![caller(CallTarget::Named("lib_f".into()))]);
-        resolve_guarded_shell_frees(&mut m, &HashMap::new());
+        resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
         assert_eq!(guarded(&m), 1);
-        resolve_guarded_shell_frees(&mut m, &HashMap::from([("lib_f".to_string(), false)]));
+        resolve_guarded_shell_frees(&mut m, &HashMap::from([("lib_f".to_string(), false)]), true);
         assert_eq!(guarded(&m), 0);
     }
 
@@ -355,7 +359,7 @@ mod tests {
                 callee.repr[0] = Repr::Unknown;
             }
             let mut m = module(vec![caller(CallTarget::Direct(FuncId(1))), callee]);
-            resolve_guarded_shell_frees(&mut m, &HashMap::new());
+            resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
             assert_eq!(guarded(&m), kept, "boxed={boxed}");
         }
     }
@@ -369,7 +373,7 @@ mod tests {
         let mut c = caller(CallTarget::Direct(FuncId(1)));
         c.repr[2] = Repr::Bottom;
         let mut m = module(vec![c, callee]);
-        resolve_guarded_shell_frees(&mut m, &HashMap::new());
+        resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
         assert_eq!(guarded(&m), 1);
     }
 
@@ -394,7 +398,7 @@ mod tests {
             *ret_ty = named_nullable;
         }
         let mut m = module(vec![c, ident]);
-        resolve_guarded_shell_frees(&mut m, &HashMap::new());
+        resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
         assert_eq!(guarded(&m), 1);
     }
 
@@ -417,17 +421,17 @@ mod tests {
             module(vec![c, other])
         };
         let mut m = mk(false);
-        let facts = resolve_guarded_shell_frees(&mut m, &HashMap::new());
+        let facts = resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
         assert_eq!(guarded(&m), 0);
         assert_eq!(facts.get(ANY_ALIAS_KEY), Some(&false));
         let mut m = mk(true);
-        let facts = resolve_guarded_shell_frees(&mut m, &HashMap::new());
+        let facts = resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
         assert_eq!(guarded(&m), 1);
         assert_eq!(facts.get(ANY_ALIAS_KEY), Some(&true));
         assert!(m.functions[1].ret_may_alias);
         // an import that reports an aliasing function keeps the guard even if this module has none
         let mut m = mk(false);
-        resolve_guarded_shell_frees(&mut m, &HashMap::from([(ANY_ALIAS_KEY.to_string(), true)]));
+        resolve_guarded_shell_frees(&mut m, &HashMap::from([(ANY_ALIAS_KEY.to_string(), true)]), true);
         assert_eq!(guarded(&m), 1);
     }
 
@@ -438,6 +442,28 @@ mod tests {
         let u = Type::TypeVar(u32::MAX);
         let f = func(1, "read", vec![(Temp(0), Type::Str)], vec![Instruction::Call { dst: Temp(1), callee: CallTarget::Named("ext_read".into()), args: vec![Temp(0)], ret_ty: u.clone() }], Terminator::Return(Some(Temp(1))), u);
         let m = module(vec![f]);
-        assert_eq!(ret_may_alias_param(&m, &HashMap::new()).get(&FuncId(1)), Some(&false));
+        assert_eq!(ret_may_alias_param(&m, &HashMap::new(), true).get(&FuncId(1)), Some(&false));
+    }
+
+    /// Review of #346: an import is compiled before the modules that import it, so its indirect calls may reach a closure of a
+    /// LATER module. Only the last module (closed world) may resolve an indirect guard; an import keeps it even when nothing
+    /// known aliases, while its exported fact stays honest.
+    #[test]
+    fn an_import_keeps_its_indirect_guards_until_the_whole_program_is_known() {
+        let u = Type::TypeVar(u32::MAX);
+        let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top };
+        let mk = || {
+            let mut c = caller(CallTarget::Indirect(Temp(7)));
+            c.params.push((Temp(7), fn_ty.clone()));
+            c.temp_types.insert(Temp(7), fn_ty.clone());
+            module(vec![c])
+        };
+        let mut m = mk();
+        let facts = resolve_guarded_shell_frees(&mut m, &HashMap::new(), false);
+        assert_eq!(guarded(&m), 1, "an import's indirect guard stays");
+        assert_eq!(facts.get(ANY_ALIAS_KEY), Some(&false), "the exported fact is honest");
+        let mut m = mk();
+        resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
+        assert_eq!(guarded(&m), 0, "the entry module resolves it");
     }
 }

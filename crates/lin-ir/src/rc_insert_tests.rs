@@ -1105,7 +1105,7 @@ fn guarded_frees_against_an_indirect_call_result_are_resolved() {
     );
     f.repr = vec![crate::repr::Repr::boxed_opaque(); 8];
     let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
-    crate::box_shell::resolve_guarded_shell_frees(&mut m, &HashMap::new());
+    crate::box_shell::resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
     let ins = &m.functions[0].blocks[0].instructions;
     assert!(matches!(ins[3], Instruction::FreeBoxShell { val: Temp(2) }), "{ins:?}");
     assert!(matches!(ins[4], Instruction::Release { val: Temp(2), .. }), "{ins:?}");
