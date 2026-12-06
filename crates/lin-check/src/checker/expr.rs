@@ -1833,9 +1833,11 @@ impl Checker {
         // whichever branch the structural collapse picks (PartialEq ignores `lset`).
         let then_lset = top_level_lambda_set(&then_ty);
         let else_lset = top_level_lambda_set(&else_ty);
+        let any_opaque = then_ty.is_opaque_function() || else_ty.is_opaque_function();
         let result_type = self.join_branch_types(then_ty, else_ty);
         // Path-11: stamp the result with the join of the branch lambda sets (inert metadata).
         let result_type = with_joined_lambda_set(result_type, &then_lset, &else_lset);
+        let result_type = or_opaque_marker(result_type, any_opaque);
         Ok(TypedExpr::If {
             cond: Box::new(typed_cond),
             then_br: Box::new(typed_then),
@@ -2264,6 +2266,7 @@ impl Checker {
         };
         // Path-11: join arm inhabitant sets onto a function-typed result (see `infer_match`).
         let result_type = join_arm_lambda_sets(result_type, &arm_types);
+        let result_type = or_opaque_marker(result_type, arm_types.iter().any(|t| t.is_opaque_function()));
 
         let exhaustiveness_diags =
             crate::exhaustiveness::check_exhaustiveness(&scrutinee_ty, &typed_arms, span);
@@ -2309,6 +2312,7 @@ impl Checker {
         // Path-11: a function-typed match (arms returning distinct lambdas) carries the JOIN of the
         // arms' inhabitant sets, since `unify_types`/PartialEq ignore `lset`.
         let result_type = join_arm_lambda_sets(result_type, &arm_types);
+        let result_type = or_opaque_marker(result_type, arm_types.iter().any(|t| t.is_opaque_function()));
 
         // Exhaustiveness check: emit diagnostics but don't fail — warnings stay as warnings,
         // errors are collected alongside other diagnostics and reported together.
@@ -3742,6 +3746,18 @@ fn with_joined_lambda_set(
         Type::Function { params, ret, required, lset: a.join(&b), opaque }
     } else {
         ty
+    }
+}
+
+/// A merge of function types that are equal apart from the `opaque` marker (bare `Function` vs a
+/// written `(AnyVal) => AnyVal`; `PartialEq` ignores the marker) must not depend on which branch
+/// comes first: opaque (any arity) wins, so `if c then g else h` and `if c then h else g` agree.
+fn or_opaque_marker(result: Type, any_opaque: bool) -> Type {
+    match result {
+        Type::Function { params, ret, required, lset, .. } if any_opaque => {
+            Type::Function { params, ret, required, lset, opaque: true }
+        }
+        other => other,
     }
 }
 

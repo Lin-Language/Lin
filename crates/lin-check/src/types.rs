@@ -377,12 +377,12 @@ impl Type {
                 sealed: *sealed,
                 name: None,  // STRIP name from mono keys — inert display metadata is not part of the key
             },
-            Type::Function { params, ret, required, opaque, .. } => Type::Function {
+            Type::Function { params, ret, required, .. } => Type::Function {
                 params: params.iter().map(|t| t.erase_lambda_sets()).collect(),
                 ret: Box::new(ret.erase_lambda_sets()),
                 required: *required,
                 lset: LambdaSet::Top,
-                opaque: *opaque,
+                opaque: false, // not part of a mono key: `Function` and `(AnyVal) => AnyVal` must not fork duplicate specs
             },
             other => other.clone(),
         }
@@ -629,6 +629,19 @@ impl Type {
         None
     }
 
+    /// Order-preserving set insert for `flatten_union`. When an equal member is already present and
+    /// both are function types, OR their `opaque` marker (`PartialEq` ignores it) so the result does
+    /// not depend on member order: the bare `Function` annotation (any arity) wins.
+    fn push_union_member(flat: &mut Vec<Type>, m: Type) {
+        if let Some(existing) = flat.iter_mut().find(|e| **e == m) {
+            if let (Type::Function { opaque: eo, .. }, Type::Function { opaque: mo, .. }) = (existing, &m) {
+                *eo = *eo || *mo;
+            }
+        } else {
+            flat.push(m);
+        }
+    }
+
     pub fn flatten_union(types: Vec<Type>) -> Type {
         let mut flat: Vec<Type> = Vec::new();
         for t in types {
@@ -641,16 +654,10 @@ impl Type {
                     // consecutive-only `Vec::dedup()` would leave that duplicate in place and leak
                     // malformed types like `Null | Null` into diagnostics.
                     for m in inner {
-                        if !flat.contains(&m) {
-                            flat.push(m);
-                        }
+                        Self::push_union_member(&mut flat, m);
                     }
                 }
-                other => {
-                    if !flat.contains(&other) {
-                        flat.push(other);
-                    }
-                }
+                other => Self::push_union_member(&mut flat, other),
             }
         }
         if flat.len() == 1 {

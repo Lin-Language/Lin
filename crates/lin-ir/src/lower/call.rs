@@ -181,7 +181,8 @@ pub(crate) fn lower_call(
     // Arity of a non-partial call. The checker enforces it for every callee with a KNOWN function
     // type (#347), but a callee whose type is a type variable at check time (`val call1 = (f) =>
     // f(1)`) is only resolved after monomorphization, so a mismatch can surface here. Report it as
-    // a normal user-facing error (the build aborts on lowering diagnostics) instead of emitting a
+    // a normal user-facing error (BUILD-ONLY: `lin check` and the LSP stop before lowering and
+    // never see it; the build aborts on lowering diagnostics) instead of emitting a
     // call that reads garbage arguments. The bare `Function` annotation accepts any arity.
     if let Type::Function { required, opaque: false, .. } = func.ty() {
         if !partial && args.len() < required {

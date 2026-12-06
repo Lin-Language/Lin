@@ -139,8 +139,11 @@ impl<'ctx> Codegen<'ctx> {
             // (types.rs), but `unbox_value` passes the boxed `ptr` through for `Never` — an invalid
             // `ptr`-for-`i8` call that only an optimising build happens to erase (#350). A `Never`
             // value can never exist, so this wrapper is unreachable in a correct program: make the
-            // whole wrapper body `unreachable` rather than forwarding a made-up value.
+            // whole wrapper body an abort with a message rather than forwarding a made-up value.
             if matches!(lin_ty, Type::Never) {
+                let msg = self.compile_string_lit("internal error: callback invoked with a value of type Never (its element type was never inferred)");
+                let zero_i32 = self.context.i32_type().const_zero();
+                self.builder.call(self.rt.panic, &[msg.into(), zero_i32.into(), zero_i32.into()], "");
                 self.builder.unreachable();
                 if let Some(sb) = saved_block {
                     self.builder.position_at_end(sb);

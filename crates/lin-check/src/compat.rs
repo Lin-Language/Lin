@@ -293,16 +293,27 @@ pub fn is_compatible_env(
 
         // Function compatibility: contravariant params, covariant return
         (
-            Type::Function { params: vp, ret: vr, .. },
-            Type::Function { params: tp, ret: tr, .. },
+            Type::Function { params: vp, ret: vr, opaque: vo, .. },
+            Type::Function { params: tp, ret: tr, opaque: to, .. },
         ) => {
-            // Opaque `Function` annotation: all params are TypeVar(MAX) and ret is TypeVar(MAX).
-            // Treat as accepting any function regardless of arity.
-            let is_opaque_target = tp.iter().all(|p| matches!(p, Type::TypeVar(_)))
-                && matches!(tr.as_ref(), Type::TypeVar(_));
-            let is_opaque_value = vp.iter().all(|p| matches!(p, Type::TypeVar(_)))
-                && matches!(vr.as_ref(), Type::TypeVar(_));
-            if is_opaque_target || is_opaque_value {
+            // The bare `Function` annotation (the explicit `opaque` marker, NOT the signature
+            // shape) accepts / is accepted by any function regardless of arity. A shape test here
+            // also matched any all-TypeVar signature, so a 2-param `(AnyVal, AnyVal) => AnyVal` or
+            // a generic function passed where `(Int32) => Int32` is expected type-checked and then
+            // read garbage arguments.
+            if *vo || *to {
+                return true;
+            }
+            // Dynamic (AnyVal / generic-variable) signatures: a function whose params and return
+            // are all type variables is compatible with any function type of the SAME arity (the
+            // variables unify with whatever concrete types the other side has; `AnyVal` is the
+            // dynamic top type). The arity MUST match: this used to ignore arity, so a 2-param
+            // `(AnyVal, AnyVal) => AnyVal` or a generic 2-param function passed where
+            // `(Int32) => Int32` is expected type-checked and then read garbage arguments.
+            let dynamic_sig = |ps: &Vec<Type>, r: &Type| {
+                ps.iter().all(|p| matches!(p, Type::TypeVar(_))) && matches!(r, Type::TypeVar(_))
+            };
+            if vp.len() == tp.len() && (dynamic_sig(tp, tr) || dynamic_sig(vp, vr)) {
                 return true;
             }
             // ARITY-WIDTH SUBTYPING (iterator-callback index param). A callback that declares

@@ -1037,3 +1037,53 @@ fn test_function_annotation_in_union_and_if_still_checks() {
     );
     assert!(r.is_ok(), "{:?}", r.err());
 }
+
+#[test]
+fn test_opaque_marker_survives_if_join_in_either_order() {
+    // `Function` (opaque, any arity) joined with a written `(AnyVal) => AnyVal` must not depend on
+    // which branch comes first (PartialEq ignores the marker, so the join used to keep the first).
+    for (a, b) in [("h", "g"), ("g", "h")] {
+        let r = parse_and_check(&format!(
+            "val g = (a: AnyVal): AnyVal => a\nval h: Function = g\nval c = true\nval k = if c then {a} else {b}\nval x = k(1, 2)\nval y = k()\n"
+        ));
+        assert!(r.is_ok(), "if {a} else {b}: {:?}", r.err());
+    }
+}
+
+#[test]
+fn test_opaque_marker_survives_match_join_in_either_order() {
+    for (a, b) in [("h", "g"), ("g", "h")] {
+        let r = parse_and_check(&format!(
+            "val g = (a: AnyVal): AnyVal => a\nval h: Function = g\nval n = 1\nval k = match n\n  1 => {a}\n  else => {b}\nval x = k(1, 2)\n"
+        ));
+        assert!(r.is_ok(), "match {a}/{b}: {:?}", r.err());
+    }
+}
+
+#[test]
+fn test_function_value_arity_mismatch_is_not_accepted_as_opaque_by_shape() {
+    // A 2-param all-AnyVal function is NOT the bare `Function`: it must not be
+    // accepted where a different-arity function type is expected.
+    let two_for_one = parse_and_check(
+        "val two = (a: AnyVal, b: AnyVal): AnyVal => b\nval takes = (f: (Int32) => Int32): Int32 => f(1)\nval r = takes(two)\n",
+    );
+    assert!(two_for_one.is_err(), "(AnyVal, AnyVal) => AnyVal must not match (Int32) => Int32");
+    let generic_two = parse_and_check(
+        "val two = <A, B>(a: A, b: B): A => a\nval takes = (f: (Int32) => Int32): Int32 => f(1)\nval r = takes(two)\n",
+    );
+    assert!(generic_two.is_err(), "a generic 2-param function must not match (Int32) => Int32");
+}
+
+#[test]
+fn test_function_annotation_still_accepts_any_function() {
+    let r = parse_and_check(
+        "val two = (a: AnyVal, b: AnyVal): AnyVal => b\nval z = (): Int32 => 1\nval takes = (f: Function): AnyVal => f(1)\nval a = takes(two)\nval b = takes(z)\nval c = takes((x: Int32): Int32 => x)\n",
+    );
+    assert!(r.is_ok(), "{:?}", r.err());
+}
+
+#[test]
+fn test_erase_lambda_sets_resets_opaque_marker() {
+    use lin_check::Type;
+    assert!(!Type::opaque_function().erase_lambda_sets().is_opaque_function());
+}
