@@ -219,15 +219,15 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         }
         (Type::Union(pts), actual) => {
             // `T | Null` against an `X | Null` actual: the shared `Null` arm cancels, so the bare
-            // variable binds `X`, not the whole `X | Null` (#195).
+            // variable binds `X`, not the whole `X | Null` (#195). Generalised (ADR-128): every
+            // CONCRETE pattern member (one mentioning no type variable) that is also an actual
+            // member cancels — `T | Error` vs `Int32 | Error` binds `T = Int32`, `T | String` vs
+            // `Int32 | String` binds `T = Int32`. Mirrors lin-ir's `collect_subs` leftover rule.
             let stripped: Option<Type> = match actual {
-                Type::Union(ats)
-                    if pts.iter().any(|p| matches!(p, Type::Null))
-                        && ats.iter().any(|a| matches!(a, Type::Null)) =>
-                {
-                    let rest: Vec<Type> =
-                        ats.iter().filter(|a| !matches!(a, Type::Null)).cloned().collect();
-                    if rest.is_empty() { None } else { Some(Type::flatten_union(rest)) }
+                Type::Union(ats) => {
+                    let cancels = |a: &Type| pts.iter().any(|p| !p.contains_type_var() && p == a);
+                    let rest: Vec<Type> = ats.iter().filter(|a| !cancels(a)).cloned().collect();
+                    if rest.is_empty() || rest.len() == ats.len() { None } else { Some(Type::flatten_union(rest)) }
                 }
                 _ => None,
             };
@@ -649,4 +649,42 @@ pub(crate) fn unify_types(types: &[Type]) -> Type {
     }
 
     Type::flatten_union(types.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn bind(pattern: &Type, actual: &Type) -> Option<Type> {
+        let mut subs = HashMap::new();
+        collect_type_subs(pattern, actual, &mut subs);
+        subs.get(&9001).cloned()
+    }
+
+    /// ADR-128: concrete pattern members shared with the actual union cancel before `T` binds.
+    #[test]
+    fn union_pattern_cancels_shared_concrete_members() {
+        let t = Type::TypeVar(9001);
+        let u = |ms: Vec<Type>| Type::Union(ms);
+        assert_eq!(bind(&u(vec![t.clone(), Type::Null]), &u(vec![Type::Int32, Type::Null])), Some(Type::Int32));
+        assert_eq!(bind(&u(vec![t.clone(), Type::Str]), &u(vec![Type::Int32, Type::Str])), Some(Type::Int32));
+        let err = crate::resolve::error_type();
+        assert_eq!(bind(&u(vec![t.clone(), err.clone()]), &u(vec![Type::Bool, err])), Some(Type::Bool));
+        // Several members left over: `T` takes all of them.
+        assert_eq!(
+            bind(&u(vec![t.clone(), Type::Null]), &u(vec![Type::Int32, Type::Str, Type::Null])),
+            Some(u(vec![Type::Int32, Type::Str]))
+        );
+        // Nested in an array (`compact`'s `(T | Null)[]`).
+        assert_eq!(
+            bind(
+                &Type::Array(Box::new(u(vec![t.clone(), Type::Null]))),
+                &Type::Array(Box::new(u(vec![Type::Int32, Type::Null])))
+            ),
+            Some(Type::Int32)
+        );
+        // Nothing shared: `T` binds the whole actual.
+        assert_eq!(bind(&u(vec![t, Type::Null]), &u(vec![Type::Int32, Type::Str])), Some(u(vec![Type::Int32, Type::Str])));
+    }
 }

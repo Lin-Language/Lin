@@ -44772,3 +44772,31 @@ fn test_from_json_array_type_receiver_errors_and_fmt() {
     let src = "val a = StopId[].fromJson(x)\nval b = (Int32 | Null)[].fromJson(x)\nval c = fromJson(S[][], x)\n";
     assert_eq!(fmt(src), src);
 }
+
+// ADR-128: a generic `T | X` parameter unified with a `Y | X` argument binds `T = Y` for any
+// concrete shared member `X` (not only `Null`), in the checker and the monomorphizer alike.
+#[test]
+fn test_generic_union_param_strips_shared_concrete_member() {
+    let out = run(r#"
+import { print } from "std/io"
+import { compact } from "std/array"
+val pick = <T>(x: T | String): T[] => []
+val orElse = <T>(x: T | String, d: T): T =>
+  match x
+    is String => d
+    else => x
+val v: Int32 | String = 1
+val r: Int32[] = pick(v)
+print(r)
+val w: Int32 | String = "no"
+val o: Int32 = orElse(w, 7)
+print(o)
+val w2: Int32 | String = 5
+val o2: Int32 = orElse(w2, 7)
+print(o2 + 1)
+val src: (Int32 | Null)[] = [1, null, 3]
+val b: Int32[] = src.compact()
+print(b)
+"#);
+    assert_eq!(out, vec!["[]", "7", "6", "[1, 3]"]);
+}
