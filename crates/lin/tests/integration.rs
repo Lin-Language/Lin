@@ -43086,3 +43086,54 @@ use(2)
         assert!(reference.is_some_and(|r| !r.is_empty()));
     }
 }
+
+/// Stage 9c: the word-count loop over a module-level `var` map (the `micro_map_rmw` shape) and the same read
+/// with the variable reassigned by a closure while the old map is still in use. Flag off/on x ASan off/on,
+/// leak detector on: every run prints the same lines.
+#[test]
+fn test_rc_insert_mutable_global_map_reads_across_writes_and_reassignment() {
+    let rmw = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+val keys: String[] = []
+range(0, 20).for(i =>
+  push(keys, "key-${toString(i)}")
+)
+var m: { String: Int64 } = {}
+range(0, 50).for(r =>
+  range(0, 20).for(j =>
+    val k = keys[j]
+    val cur = m[k]
+    match cur
+      is Int64 => m[k] = cur + 1
+      else => m[k] = 1
+  )
+)
+print(toString(m["key-7"]))
+"#;
+    let reassign = r#"import { print } from "std/io"
+import { toString } from "std/string"
+var m: { String: Int64 } = { "a": 1 }
+val swap = (): Int64 =>
+  m = { "a": 5 }
+  0
+val f = (): Int32 =>
+  val old = m
+  val before = old["a"]
+  swap()
+  print(toString(before))
+  print(toString(old["a"]))
+  0
+f()
+"#;
+    for (src, want) in [(rmw, vec!["50"]), (reassign, vec!["1", "1"])] {
+        for asan in [false, true] {
+            for insert in [false, true] {
+                if let Some(output) = run_asan_case(src, asan, insert, asan) {
+                    assert_eq!(output, want, "insert={insert} asan={asan}\n{src}");
+                }
+            }
+        }
+    }
+}

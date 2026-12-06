@@ -3071,4 +3071,35 @@ mod tests {
             assert_eq!(retains, kept, "callee {callee:?}");
         }
     }
+
+    /// Stage 9c: under the insertion pass a write into the read's container AFTER the clone's last real read
+    /// does not block the elision (`val cur = m[k]; ... m[k] = cur + 1`); the clone's own Release is not a read.
+    /// A write BEFORE the last read still does.
+    #[test]
+    fn a_write_after_the_last_read_of_the_clone_does_not_block_its_elision() {
+        let union_ty = Type::Union(vec![Type::Int32, Type::Null]);
+        let rec = Type::object(std::iter::once(("a".to_string(), union_ty.clone())).collect());
+        for (write_first, elided) in [(false, true), (true, false)] {
+            let read = Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::UnboxInt32, args: vec![Temp(1)], ret_ty: Type::Int32 };
+            let write = Instruction::FieldSet { object: Temp(5), field: "a".into(), value: Temp(7), obj_ty: rec.clone(), val_ty: union_ty.clone() };
+            let mut instrs = vec![
+                Instruction::FieldGet { dst: Temp(0), object: Temp(5), field: "a".into(), obj_ty: rec.clone(), result_ty: union_ty.clone() },
+                Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: union_ty.clone() },
+            ];
+            if write_first {
+                instrs.extend([write, read]);
+            } else {
+                instrs.extend([read, write]);
+            }
+            instrs.push(Instruction::Release { val: Temp(1), ty: union_ty.clone() });
+            let mut f = make_clonebox_fn(FuncId(0), instrs);
+            f.temp_types.insert(Temp(5), rec.clone());
+            f.temp_types.insert(Temp(7), union_ty.clone());
+            f.rc_inserted = true;
+            f.read_parent.insert(Temp(0), Temp(5));
+            let mut module = make_module(f);
+            elide_rc(&mut module, &HashMap::new());
+            assert_eq!(count_clonebox(&module.functions[0], Temp(1)) == 0, elided, "write_first={write_first}");
+        }
+    }
 }
