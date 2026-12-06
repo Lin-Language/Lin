@@ -43634,3 +43634,36 @@ print(toString(run(1)))
     }
     assert_eq!(base, run_asan_case(src, false, true, false).expect("insert build"));
 }
+
+/// Review of #346: an import's indirect calls (`apply(f, x)`, a combinator over a callback) can reach a closure defined in the
+/// entry module or in a later import, so their guarded frees must survive until the whole program is known. Two modules, the
+/// callbacks forward their union argument through `frozen`; ASan, default path and pass on (output must match).
+#[test]
+fn test_union_indirect_calls_in_an_import_reach_closures_of_later_modules() {
+    let lib = r#"import { map, filter } from "std/iter"
+type V = Int32 | String
+export val apply = (f: (V) => V, x: V): V => f(x)
+export val applyAll = (f: (V) => V, xs: V[]): V[] => xs.map(f)
+export val keep = (xs: V[], p: (V) => Boolean): V[] => xs.filter(p)
+"#;
+    let main = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { frozen } from "std/async"
+import { apply, applyAll, keep } from "./{LIB}"
+type V = Int32 | String
+val run = (n: Int32): Int32 =>
+  print(toString(apply((x: V): V => frozen(x), "ap${n}")))
+  val ws = applyAll((x: V): V => frozen(x), ["p${n}", 2, "q${n}"])
+  val ks = keep(["k${n}", 3, "m${n}"], (x: V): Boolean => x != 3)
+  length(ws) + length(ks)
+print(toString(run(1)))
+"#;
+    let base = run_asan_case_lib(main, Some(lib), false, false, false).expect("default build");
+    for insert in [false, true] {
+        if let Some(out) = run_asan_case_lib(main, Some(lib), true, insert, false) {
+            assert_eq!(base, out, "insert={insert}");
+        }
+    }
+    assert_eq!(base, run_asan_case_lib(main, Some(lib), false, true, false).expect("insert build"));
+}

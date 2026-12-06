@@ -105,14 +105,16 @@ fn knobs() -> &'static Knobs {
     })
 }
 
-pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>) -> Stats {
+/// `closed_world`: this is the last module compiled (the entry module), so every function an indirect call can reach is known;
+/// an import's indirect calls may reach a closure of a module compiled after it.
+pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_world: bool) -> Stats {
     let k = knobs();
     let mut stats = Stats::default();
     let arity = Env {
         arity: module.functions.iter().map(|f| (f.id, f.user_params().len())).collect(),
         ret_alias: module.functions.iter().map(|f| (f.id, f.ret_may_alias)).collect(),
         named_alias: module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.ret_may_alias))).chain(imported.iter().map(|(k, v)| (k.clone(), *v))).collect(),
-        any_alias: imported.get(crate::box_shell::ANY_ALIAS_KEY).copied().unwrap_or(false) || module.functions.iter().any(|f| f.ret_may_alias),
+        any_alias: !closed_world || imported.get(crate::box_shell::ANY_ALIAS_KEY).copied().unwrap_or(false) || module.functions.iter().any(|f| f.ret_may_alias),
     };
     let writes = crate::rc_elide::Writes::build(module);
     for f in &mut module.functions {
@@ -853,11 +855,14 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
             CallTarget::Named(n) if n.starts_with("lin_") => {
                 // ... or when it cannot have derived its result from an argument at all: every argument is a scalar or a
                 // string (neither is a `TaggedVal` box, and a string has no boxed children to point into)
+                // (a temp with no recorded type is not known to be a leaf)
                 let args_are_leaves = args.iter().all(|a| {
-                    matches!(
-                        lin_check::classify::classify(&ty_of(func, *a)),
-                        lin_check::classify::TypeClass::Scalar | lin_check::classify::TypeClass::Heap(lin_check::classify::HeapKind::Str)
-                    )
+                    func.temp_types.get(a).is_some_and(|ty| {
+                        matches!(
+                            lin_check::classify::classify(ty),
+                            lin_check::classify::TypeClass::Scalar | lin_check::classify::TypeClass::Heap(lin_check::classify::HeapKind::Str)
+                        )
+                    })
                 });
                 if crate::box_shell::RUNTIME_FRESH_RESULT.contains(&n.as_str()) || RUNTIME_FRESH_UNION_RESULT.contains(&n.as_str()) || args_are_leaves {
                     Def::Owned
