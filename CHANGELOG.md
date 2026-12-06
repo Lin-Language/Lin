@@ -1,6 +1,621 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [1.4.0](https://github.com/Lin-Language/Lin/compare/v1.3.0...v1.4.0) - 2026-12-06
+
+### Bug Fixes
+
+- Nullable-sum param leak and fromJson narrowing into S | Null
+- Three ASan findings (double free in recursive record array literal, CSE'd fresh nullable-record map read, sumnode_null test misuse)
+- Address #162 review — NS captures, merge ownership, layout identity, #163 guard
+- Tail-call arg leak: drop old slot +1 for fresh args and returned loop-owned params
+- Mark tail-call args fresh only when they carry their own +1; add nullable param tests
+- Exclude fresh sealed-record dynamic-key reads from the scalar|Null CSE shortcut
+- Crash cluster (#194 #182 #183 #177 #181)
+- PR #203 review follow-ups
+- Leaks in reduce heap seeds, recursive-record array index, local closures
+- Address #199 review - RC regressions in the leak fixes
+- **check**: Exhaustiveness, generic nullable inference, empty-array elements, string escapes
+- Numeric representation cluster (fromJson floats, union literals, wide literal arithmetic)
+- Address #198 review (sum arm/slot/map ownership, alias registry identity, iterative drops)
+- Address #205 review (narrow-int flat decode, wide negative literals, float-union literal, suffix carve-out, bounds_elide)
+- **check**: Address #209 review (name-scoped coverage, binding policy, escapes, spread slot)
+- **ir**: Keep union-leftover bindings first-wins; restrict widening to X | Null
+- Nullable sealed record (P | Null) raw-vs-boxed mismatches at boundaries
+- PR #200 review - recursive Named|Null stores, tag-checked projection, boxed-repr clone, array literal ownership
+- Unsealable recursive record self-field read (#208); is <Record> requires exact numeric tags (#207)
+- Address #217 review (keep-packed return only for sum-declared closures, single field evaluation, dynamic readers)
+- Leak cluster 2 (#201, #202, #204; pins #185 and #170 map)
+- Recursive sub-unions use the full sum's children (#163)
+- Address #215 review (closure captures, Named-param resolution)
+- Box sum args of indirect closure calls; keep same-named local closures distinct
+- Nested sum literal crash (#216), narrowed-sum match leak (#213), papp/call_body_closure leaks (#214)
+- Reduce with a fresh sealed-record seed leaks one struct per call
+- **check**: Don't let a same-named local recursive type cover an imported one in match exhaustiveness
+- Six sum/record edge cases (Fixes #224)
+- Address #223 review (layout-keyed record aliases, no double shell free, sub-union reads, no name lookup for record slots)
+- Key the union-alias registry structurally, not by bare name (#224)
+- Refcount promises so async() no longer leaks (async half of #170)
+- Wrap signed MIN / -1 and mask shift amounts (no LLVM UB)
+- Make mutable containers invariant in numeric element type (ADR-102)
+- Make record fields invariant in numeric type (ADR-104)
+- Release Shared/Stream array elements; own union results of closure calls
+- Crash/UAF cluster (sort, chunk/zip/partition, reduce, frozen, int-keyed fromJson)
+- Address #255 review (reduce alias, int-key sets, nested sum coerce, frozen N|Null)
+- Checker false rejections (round 3 invariance regressions and others)
+- Review follow-ups for checker false-rejection fixes
+- Deep-validate 'is' on int-keyed maps; clear error for inline int-literal map keys
+- Leak cluster r3 (#250 #240 #242 #243 #237 #238) and dense-map OOB read (#256)
+- Zip/mapValues over record collections and cross-kind equality
+- Leak cluster round 4 (indirect sealed closure args, readStream stream node, sealed-record iter/object helpers)
+- Nullable-record (R | Null) raw-vs-boxed boundary bugs
+- Review follow-ups for nullable-record boundaries
+- Push/concat over packed record arrays through AnyVal[] / generic params
+- Stream capture double free, promise on failed-open stream, stale promise unregister
+- Alias-import identity for colliding recursive sums, structural is-arm coverage, lines() CRLF, Error path
+- Address #282 review - revert Error path field and import rename
+- Split("") splits into code points instead of yielding boundary empties
+- **raptor**: Make the typed port compile, test and format cleanly; gate it in CI
+- Append/prepend/unique over a frozen record array yield a mutable 0xFD array; restore RAPTOR comments; docs
+- Declaration tag from resolved identity, no global decl table, LSP identity model, display names in diagnostics
+- Key imports by canonical module identity, not the importer's spelling (#296)
+- Collision-free module symbol prefixes, real-directory resolution, root-relative keys for bare entry names (#296 review)
+- Re-project a boxed branch value merging into a sum type (#302)
+- Box a sum-typed return in the boxed-ABI wrapper; docs
+- Refcounted var cells and leaked closure captures / merges (#290, simplification stage 6a)
+- Review follow-ups for refcounted cells (#306)
+- Remaining #290 leaks, #292 double free, callback-parameter convention analysis (simplification stage 6b)
+- Release a moved map result only for retaining boxes, not in push_output (stage 6b)
+- M | Null -> M narrowing unboxes only a TAG_MAP box (review of #307)
+- Over-releases in the leak fixes (review of #308)
+- **fmt**: Keep comments inside multi-line type bodies and object literals (#288)
+- **fmt**: Review fixes for #288 (inline paths, second trailing comment, generic commas)
+- Frozen() of a boxed union returns its own box; map callback R | Null literal leak (#281)
+- Restrict owned-box Coerce rule to sealed/fresh sources; document frozen box ownership (#311 review)
+- AnyVal-to-flat-array coercion ownership (#309)
+- Own AnyVal unbox results to map params; no escape alias for Fresh unbox (#309 follow-up)
+- Convert a tagged AnyVal array to flat in place so callee writes reach the caller (#313)
+- Revert in-place AnyVal array conversion; document copy semantics (#313)
+- Second review of #314 (tagged by-name reads, descriptor identity, closure transfer, anon-object slots, yaml stringifyAll)
+- Explicit numeric cast for mixed-width range bounds; drop declared-repr exemption (#299)
+- An entry module imported back by a dependency is compiled once (#298)
+- Lazy once-guarded init for entry globals; thread-private copies from entry val wrappers (#298 review)
+- Thread-safe once-init, lazy destructuring, borrowed importer reads of entry vals (#298 review 2)
+- Acquire load / release store for once-init done flags (arm64 ordering, #298)
+- Fix merge: restore closing brace
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- #320 review (layout-eq carry, same-field-set join, compile errors for absent/runtime-key writes, runtime-key box by repr and kind check, fromJson at every level, CSE escapes, rc_exact)
+- A packed record boxed into a union holding its own layout escapes (stack-use-after-return)
+- #320 second review (escape gate shared with codegen, nested descriptor key, closed key sets, open params, CSE through Coerce, runtime-key write kinds)
+- Store_field_slot ownership from the conversion table, project boxed into nullable-record slots, guard map_force on raw nullable, release owned box in intlit paths (#325 review)
+- Fix #326: records with int-literal-union or sum-typed fields are array-packable; field writes through a boxed array element reach the element
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- By-name projection of a sum field is a fresh +1 (leak), nested-record slot assert, ByName coverage in the projection test (#327 review)
+- Fix #329 review: pack sum fields from boxed sources (projector in the named descriptor), boxed-element writes through the dynamic path (TAG_RECORD, nested chains, key/value first)
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Fix #330: fused boxed-array field read handles TAG_RECORD elements and only fires for scalar/String/Array fields
+
+A nullable-record field read from a boxed array of mutually recursive records returned the raw map-slot box where a sealed pointer was expected, and a TAG_RECORD element read back as Null/0.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Fix #331 review: null-safe scalar unbox in the fused boxed-array read, record_read_i64 for TAG_RECORD scalars, re-allow Map/FixedArray/Function/Object fields
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- TCO heuristic frees borrowed entry values (#337); exact-verifier findings over RAPTOR (#338)
+- Redundant_read reused reads of a mutable module slot / cell across assigning calls (#344)
+- Redundant_read drops all cached reads at any call that can run code or mutate (#344 review)
+- Report diagnostics from string interpolation expressions instead of compiling them to null
+- **fmt**: Keep a string interpolation on one line
+- **std/string**: PadStart/padEnd with an empty pad returned a division-by-zero error
+- **fmt**: Empty object types/patterns as {}, re-escape control characters; docs regenerated; review follow-ups
+- Enforce arity for all-AnyVal functions (#347); fix NO_OPT verifier error for Never-typed callback params (#350)
+- Explicit opaque marker for bare Function type; user-facing arity error after specialisation; trap Never-param wrapper
+- OR opaque marker in joins, same-arity dynamic fn compat, erase marker in mono keys, abort message for Never wrapper
+- **check**: Roll back stream consumption when a speculative argument check is discarded
+- **check**: Roll back index narrowings, type-var bindings, span records and captures of a discarded attempt
+
+### Documentation
+
+- Renumber promise-ownership ADR to ADR-103 (ADR-102 taken by #229)
+- Perf re-audit of cd9182bd..b0cc138f (PERFORMANCE.md 5.24)
+- ADR-117 review fixes
+- ADR-122 record-slot classifier, stage 7 items examined
+- ADR-123
+
+### Features
+
+- Module-qualified declaration identity (DeclId) replaces bare type names
+- Exact ownership verifier (LIN_VERIFY_RC=exact) and the leaks it found (simplification stage 6c)
+- Total sealing, records alias through dynamic slots, containers are invariant (simplification stage 7, step 1)
+- Anonymous and un-annotated record types are packed structs (stage 7 step 2, decision 2)
+
+### Other
+
+- Merge pull request #161 from Lin-Language/fix/nullable-sum-param-leak
+
+fix: nullable-sum param leak + fromJson narrowing (#159)
+- Merge pull request #169 from Lin-Language/ci/cancel-superseded-runs
+
+ci: cancel superseded CI, Docs and rolling-release runs
+- Merge pull request #164 from Lin-Language/fix/tail-call-arg-leak
+
+fix: 40-byte leak per tail call with projected/sealed arg (#158)
+- Merge origin/master
+- Merge pull request #162 from Lin-Language/perf/nullable-sumnode-layout
+
+perf: represent `S | Null` sums as a raw nullable *SumNode (#87 stage 1)
+- Merge pull request #168 from Lin-Language/ci/asan-generated-code
+
+ci: LIN_SANITIZE=address - ASan-instrument generated code, use in CI
+- Origin/master into fix/asan-findings (keep #165 Named-slot rule + #162 nullable-sum rule; drop fixed CI skips)
+- Merge pull request #171 from Lin-Language/fix/asan-findings
+
+fix: three ASan findings (#165, #166, #167)
+- Merge pull request #193 from Lin-Language/perf/audit-2026-12-02
+
+perf: 2026-12-02 audit; restore CSE of scalar-nullable map reads (cse_field_reads +70%)
+- Merge remote-tracking branch 'origin/master' into fix/leaks-reduce-tree-closure
+- Merge pull request #199 from Lin-Language/fix/leaks-reduce-tree-closure
+
+fix: leaks in reduce heap seeds, recursive-record array index, local closures
+- Origin/master into fix/crash-cluster
+- Merge pull request #203 from Lin-Language/fix/crash-cluster
+
+fix: crash cluster (#194 #182 #183 #177 #181)
+- Merge origin/master into perf/nullable-sum-child-slots
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge remote-tracking branch 'origin/master' into perf/nullable-sum-child-slots
+- Merge origin/master into perf/nullable-sum-child-slots
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #198 from Lin-Language/perf/nullable-sum-child-slots
+
+perf: nullable sum children as inline *SumNode slots (#87 stage 2)
+- Origin/master into fix/numeric-repr-cluster
+- Merge pull request #205 from Lin-Language/fix/numeric-repr-cluster
+
+fix: numeric representation cluster (#174 #176 #190)
+- Merge remote-tracking branch 'origin/master' into fix/checker-cluster
+
+# Conflicts:
+#	crates/lin/tests/integration.rs
+- Merge remote-tracking branch 'origin/master' into fix/nullable-record-boundaries
+- Merge origin/master into fix/nullable-record-boundaries
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #210 from Lin-Language/fix/record-nullable-field-and-is-float
+
+fix: unsealable recursive record self-field (#208), is <Record> exact numeric tags (#207)
+- Origin/master into fix/nullable-record-boundaries
+- Merge pull request #200 from Lin-Language/fix/nullable-record-boundaries
+
+fix: nullable sealed record (P | Null) raw-vs-boxed boundary mismatches
+- Origin/master into fix/checker-cluster
+- Merge pull request #209 from Lin-Language/fix/checker-cluster
+
+fix(check): cluster of checker bugs (#175 #180 #184 #195 #196 #197)
+- Merge origin/master into fix/leak-cluster-2
+
+Resolve call.rs (keep both the sealed-arg/return releases and master's nullable-record arg/return handling); re-append regression tests on master's integration.rs; refresh stale filter comments and drop unused free_combinator_sum_elem.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #212 from Lin-Language/fix/leak-cluster-2
+
+fix: leak cluster 2 (#201, #202, #204)
+- Origin/master into fix/recursive-sub-union
+- Merge pull request #215 from Lin-Language/fix/recursive-sub-union
+
+fix: recursive sub-unions use the full sum's children (#163)
+- Origin/master into perf/cluster-206-186-188 (PERFORMANCE.md §5.21 → §5.22)
+- Merge pull request #217 from Lin-Language/perf/cluster-206-186-188
+
+perf: linear sum-list build (#206), faster fromJson map values (#188)
+- Origin/master into fix/crash-216-leaks-213-214
+- Merge pull request #219 from Lin-Language/fix/crash-216-leaks-213-214
+
+fix: nested sum literal crash (#216), narrowed-sum match leak (#213), papp + call_body_closure leaks (#214)
+- Origin/master into fix/closure-sum-param-single-variant
+- Merge pull request #221 from Lin-Language/fix/closure-sum-param-single-variant
+
+fix: sum args through local closures; distinct local closure symbols (#218)
+- Merge pull request #222 from Lin-Language/fix/reduce-sealed-acc-leak
+
+fix: reduce with sealed-record seed leaks one struct per call (#220)
+- Merge pull request #225 from Lin-Language/fix/exhaustiveness-module-names
+
+fix(check): exhaustiveness must not equate same-named recursive types across modules (#211)
+- Merge remote-tracking branch 'origin/master' into perf/nullable-sum-stage3
+- Merge remote-tracking branch 'origin/master' into perf/nullable-sum-stage3
+- Merge pull request #223 from Lin-Language/perf/nullable-sum-stage3
+
+perf: unbox nullable record fields, variant self-aliases and un-narrowed reads in sums (#87 stage 3)
+- Merge pull request #226 from Lin-Language/ci/macos-stability
+
+ci: stabilise macOS test job (timeout + flaky timing test)
+- Origin/master into fix/sum-record-edge-cases
+- Merge pull request #227 from Lin-Language/fix/sum-record-edge-cases
+
+fix: six sum/record edge cases (#224)
+- Origin/master into fix/wrapping-div-shift
+- Merge pull request #228 from Lin-Language/fix/wrapping-div-shift
+
+fix: wrap signed MIN / -1 and mask shift amounts (#112, #178)
+- Merge pull request #229 from Lin-Language/fix/invariant-mutable-containers
+
+fix: mutable containers are invariant in numeric element type (#110)
+- Origin/master into fix/refcounted-promises
+- Merge pull request #231 from Lin-Language/fix/refcounted-promises
+
+fix: refcount promises so async() stops leaking (#170)
+- Merge pull request #233 from Lin-Language/fix/invariant-record-numeric-fields
+
+fix: make record fields invariant in numeric type (ADR-104)
+- Merge pull request #234 from Lin-Language/fix/shared-stream-array-and-match-error-leaks
+
+fix: Shared/Stream array element leak and closure-call union result leak (#232)
+- Merge pull request #254 from Lin-Language/fix/checker-false-rejections-r3
+
+fix: checker false rejections (#241 #244 #235 #252 #239 #246 #248 #245)
+- Origin/master into fix/crash-cluster-r3
+- Merge pull request #255 from Lin-Language/fix/crash-cluster-r3
+
+fix: crash/UAF cluster (#236 #247 #249 #251 #253)
+- Origin/master into fix/leak-cluster-r3
+- Merge pull request #258 from Lin-Language/fix/leak-cluster-r3
+
+fix: leak cluster r3 (#250 #240 #242 #243 #237 #238) + dense-map OOB (#256)
+- Origin/master into fix/int-keyed-map-is-and-literal-keys
+- Merge pull request #259 from Lin-Language/fix/int-keyed-map-is-and-literal-keys
+
+fix: deep-validate is on int-keyed maps; error for inline int-literal map keys (#257)
+- Merge pull request #261 from Lin-Language/perf/reaudit-2026-12-03
+
+docs: perf re-audit of the 2026-12-02/03 correctness merges
+- Merge pull request #278 from Lin-Language/perf/bounded-recursive-release
+
+perf: bounded-recursion drop of recursive children (fixes #260)
+- Merge pull request #280 from Lin-Language/fix/zip-mapvalues-equality
+
+fix: zip/mapValues over records, cross-kind equality
+- Origin/master into fix/nullable-record-boundaries-r4
+- Merge pull request #279 from Lin-Language/fix/nullable-record-boundaries-r4
+
+fix: nullable-record boundary bugs (#265 #266 #267 #269 #270 #271)
+- Merge remote-tracking branch 'origin/master' into fix/leak-cluster-r4
+
+# Conflicts:
+#	crates/lin/tests/integration.rs
+- Merge pull request #282 from Lin-Language/fix/checker-stdlib-r4
+
+fix: #268 #274 #276 #277 (checker + stdlib round 4)
+- Origin/master into fix/leak-cluster-r4
+- Merge pull request #283 from Lin-Language/fix/leak-cluster-r4
+
+fix: leak cluster round 4 (#262, #272, #273)
+- Merge pull request #286 from Lin-Language/fix/split-empty-delimiter
+
+fix: split("") splits into code points instead of yielding boundary empties
+- Merge pull request #287 from Lin-Language/simplify/stage-0
+
+simplify stage 0: RAPTOR in CI, delete columnar/inline arrays, has-T tests
+- Merge pull request #293 from Lin-Language/simplify/stage-0b
+
+simplify stage 0b: boundary fuzzer, leak-count oracle, IR snapshot gate
+- Merge pull request #294 from Lin-Language/simplify/stage-1
+
+simplify stage 1: one type classification (classify) replaces the class predicates
+- Merge pull request #295 from Lin-Language/simplify/stage-3
+
+simplify stage 3: module-qualified declaration identity (closes #211, #268)
+- Merge pull request #297 from Lin-Language/simplify/fix-296
+
+fix: key imports by canonical module identity, not the importer's spelling (#296)
+- Wip stage 4
+- Merge pull request #300 from Lin-Language/simplify/stage-4
+
+refactor: declared-repr checker, and a closure tail-call carry bug it found (stage 4)
+- Merge pull request #301 from Lin-Language/simplify/stage-5a
+
+refactor: named conversion table in the lowerer (stage 5, step 1)
+- Merge pull request #303 from Lin-Language/simplify/stage-5b
+
+refactor: conversion table states ownership and codegen consults it (stage 5, step 2); fixes a sum re-projection leak
+- Merge pull request #304 from Lin-Language/simplify/stage-5c
+
+refactor: repr-aware conversion list drives codegen; own Fresh conversion results (fixes 4 leaks) (stage 5c)
+- Merge pull request #305 from Lin-Language/simplify/stage-5d
+
+fix: re-project a boxed branch value merging into a sum type (#302); box a sum-typed return in the boxed-ABI wrapper
+- Merge pull request #306 from Lin-Language/simplify/stage-6a
+
+Stage 6a: refcounted var cells, leaked closure captures and merges (#290)
+- Merge pull request #307 from Lin-Language/simplify/stage-6b
+
+Stage 6b: remaining #290 leaks, #292 double free, callback-parameter convention analysis
+- Merge pull request #308 from Lin-Language/simplify/stage-6c
+
+Stage 6c: exact ownership verifier (ADR-116) and the leaks it found
+- Merge pull request #310 from Lin-Language/fix/288-298
+
+fix(fmt): keep comments inside multi-line type bodies and object literals
+- Merge pull request #311 from Lin-Language/fix/281-284
+
+fix: frozen() boxed-union double owner and map R | Null callback leak (#281)
+- Merge pull request #312 from Lin-Language/fix/309
+
+fix: AnyVal to flat-array coercion ownership (#309)
+- Merge origin/master into simplify/stage-7a
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- IR snapshots gain lin_named_desc_same on the projector slow path
+- Merge pull request #315 from Lin-Language/fix/309-followup
+
+fix: AnyVal unbox ownership follow-ups to #312 (#309)
+- Merge pull request #316 from Lin-Language/fix/313
+
+docs: AnyVal narrowing to a flat-array param is a converted copy (#313)
+- Merge origin/master into simplify/stage-7a; renumber our ADR to 118
+
+#316 took ADR-117. Update ADR-116's open findings (the flat-array argument leak was fixed by
+#312 and #315).
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #314 from Lin-Language/simplify/stage-7a
+
+Simplification stage 7, step 1: total sealing (tagged record slots), record identity through dynamic slots, invariant containers
+- Cross-layout scalar record equality, resolve unit tests, docs
+- Merge pull request #317 from Lin-Language/fix/299
+
+fix: explicit numeric cast for mixed-width range bounds; drop declared-repr exemption (#299)
+- Merge pull request #318 from Lin-Language/fix/298
+
+fix: an entry module imported back by a dependency is compiled once (#298)
+- Merge pull request #319 from Lin-Language/fix/asan-stale-runtime
+
+ci: fix ASan job stale lin-runtime staticlib (lin_cell_alloc undefined)
+- Merge origin/master into simplify/stage-7b; number our ADR 121
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- IR snapshots for packed anonymous records
+- Keep sealed.rs additions out of the packer; no fmt machinery in the record-write faults
+- Merge pull request #320 from Lin-Language/simplify/stage-7b
+
+simplify: stage 7 step 2 - anonymous and un-annotated record types are packed (ADR-121)
+- Layout-check robustness, reject help/version/print-* LIN_LAYOUT_FLAGS, lock LLVM option parsing (#322)
+- Merge pull request #322 from Lin-Language/perf/runtime-layout-321
+
+perf: 64-byte function alignment removes runtime-layout variance (dijkstra)
+- Merge pull request #323 from Lin-Language/ci/macos-hang-guard
+
+ci: per-step timeouts for hang attribution (#68)
+- Merge remote-tracking branch 'origin/master' into simplify/stage-7c
+- Merge pull request #324 from Lin-Language/simplify/stage-7c
+
+refactor: one record-slot classifier (stage 8 step 1, ADR-122)
+- One descriptor walk (sealed::for_each_slot, sumnode::for_each_variant_slot) with exhaustive slot enums
+- FieldSlot::is_tagged, drop redundant parentheses
+- Stage 8b: unified slot store, NKind enum, delete conv_legacy/classify_drift, tests
+- Merge pull request #325 from Lin-Language/simplify/stage-8b
+
+refactor: one descriptor walk, one slot store, delete migration twins (stage 8 steps 2-3, ADR-123)
+- Stage 8c: one projection load (FieldSource, load_projected_field), ADR-124, adversarial test
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #327 from Lin-Language/simplify/stage-8c
+
+refactor: one projection load (stage 8 step 3, ADR-124)
+- Merge pull request #328 from Lin-Language/fix/ci-timeouts
+
+ci: size the test job timeouts for the Linux runner
+- Merge origin/master into fix/326-array-packable
+- Merge pull request #329 from Lin-Language/fix/326-array-packable
+
+fix #326: array-packable records with int-literal-union/sum fields; element writes never dropped
+- Stage 9a: ownership insertion pass (lin_ir::rc_insert, LIN_RC_INSERT=1), ADR-126
+
+Derives retains/releases from per-instruction def/use facts with Perceus placement (liveness, edge
+splitting, views kept alive through their parent or pinned across a clobber) instead of the
+lowerer's scope frames. A class is taken only when every def and use is in the tables; the pass
+strips the lowerer's RC for taken classes and re-derives it. rc_elide gains the interference
+rules the insertion output needs (under the flag only: IR with the flag off is byte-identical to
+master). Gated behind LIN_RC_INSERT=1; CI runs the corpus through it with the exact verifier.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #331 from Lin-Language/fix/330-boxed-array-nullable-record
+
+fix #330: nullable-record field read from a boxed array of mutually recursive records
+- Merge master into stage-9a
+- Merge pull request #332 from Lin-Language/simplify/stage-9a
+
+stage 9a: ownership insertion pass (rc_insert, LIN_RC_INSERT=1), ADR-126
+- Stage 9b-1: soundness fixes to the insertion pass from the #332 review
+
+Callback intrinsics (any argument that can hold code) are clobbers; phi edge splitting decides by
+terminator kind; arguments of intrinsics with unmanaged results and ObjectRest sources are not taken;
+env knobs read once, bisection knobs trimmed to ONLY/SKIP/CLASSES/DUMP. A test for each.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #333 from Lin-Language/simplify/stage-9b
+
+stage 9b-1: soundness fixes to the insertion pass (#332 review)
+- Stage 9b-2: conversion classes (Unbox, projections, alias Box) from conv::convert; #333 review fixes
+
+Fresh unbox/projection = owned result; borrowed unbox pinned; alias Box of string/array/map with only
+borrowing uses keeps its payload alive until the shell is freed. rc_elide's strict interference only
+for rc_inserted functions (nbody 7x regression otherwise). can_hold_code recursive; ASan e2e repro on
+a taken parent. Takes 74% -> 87% of classes on examples/calc.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #334 from Lin-Language/simplify/stage-9b2
+
+stage 9b-2: conversion classes for the insertion pass (+ #333 review fixes)
+- Wip 9b-3: tail calls, union reads, clonebox strictness
+- Stage 9b-3: tail calls, borrowed union reads as containers' lifetime, #334 review fixes
+
+Self tail calls are modelled (consume + fresh, pass-through free); borrowed union reads keep their
+container alive via read_parent (also read by rc_elide to decide which writes invalidate a clone
+elision); map unbox follows codegen (+1 unless exactly M|Null); Instruction::Unbox not modelled;
+shell-freed by alias root; ASan e2e test really links the ASan runtime, plus the captured-var case.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #335 from Lin-Language/simplify/stage-9b3
+
+stage 9b-3: tail calls and borrowed union reads (+ #334 review fixes)
+- Stage 9b-3b: #335 review fixes (exact tail-call slots, union-read whitelist, alias-root write interference, default-path clone elision across assigning calls)
+
+- tail calls: LinFunction::tco_exact_slots; codegen back edge/exit follow the pass's protocol for taken slots
+  (fixes the swap leak and the pass-through-then-replace use-after-free), param/arg class coupling,
+  pass-through args rewritten to the param temp, fresh rebuilt
+- union reads: bare Unbox / unmanaged alias-returning Borrow intrinsics no longer count as instant uses
+- rc_elide: write interference compares alias roots; CloneBox of a mutable global/cell read is kept across
+  calls that may assign it (module-wide Writes analysis, default build too)
+- conv::map_narrowing_is_bare_unbox shared by codegen and the pass
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Stage 9b-3b: #336 review fixes (slot-read soundness for imports, aliases, plain rc globals/cells; unbox alias re-check)
+
+- Writes summary: unresolved non-lin_ Named calls are writes once a writer closure exists; non-local keys use clobbers purity
+- slot reads resolved through alias roots; Retain/Release pair elision uses the same may-write test (plain String globals/cells)
+- rc_insert: a modelled unbox read whose result class is not taken leaves the container alone
+- ASan tests for each repro; ADR addendum describes the Writes summary and its limits
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #336 from Lin-Language/simplify/stage-9b3b
+
+stage 9b-3b: #335 review fixes (exact tail-call slots, union reads, default-path clone elision)
+- Stage 9b-4a: box lifecycle audit and owner boxes in the insertion pass
+
+- LIN_BOX_AUDIT=1: kind (alias / owner / scalar) and end-of-life categories of every Coerce box
+- an alias box (string / array / map) that is not a transient borrow and never shelled owns its payload:
+  the Coerce consumes the payload, so returned / phi'd / stored boxes no longer leave their payload class to the lowerer
+- ADR-126 addendum with the measured lifecycle and the decision not to add box instructions
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #339 from Lin-Language/simplify/stage-9b4a
+
+stage 9b-4a: box lifecycle audit and owner boxes in the insertion pass
+- Stage 9b-4b: callee-owned returns (box_shell), positive box ownership, #339 review fixes
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Stage 9b-4b: ADR + snapshots
+- Stage 9b-4b: box_shell hardening from the #341 review (repr-aware CloneBox, intrinsic allowlist, fixpoint taint, single computation)
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Stage 9b-4b: snapshots (4 benchmarks keep one guarded shell free whose shell repr is not proven boxed)
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Stage 9b-4c: runtime symbols and non-shell results resolve the guarded shell free
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Review of #340: definite-owner flag for TCO slots, Map-only fresh index read, shared IndexSet carve-out predicate
+
+- TCO: a heuristic slot whose value arrived as a fresh argument is definitely owned and skips the entry-pointer guard
+  (a fresh +1 equal to an entry pointer leaked one reference per iteration).
+- Index lowering drops the retain only for a string-keyed Map receiver (the codegen Map arm).
+- Tail-call pre-release: captured-var assignment results are registered twice (tracked); Map temps stay per-registration
+  (shown balanced for merge and narrowing shapes under ASan).
+- One predicate (index_set_source_stays_owned) for the lowering, rc_exact and rc_insert.
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Origin/master into fix/tco-uaf-337-338
+- Merge pull request #340 from Lin-Language/fix/tco-uaf-337-338
+
+Fix TCO use-after-free (#337) and exact-verifier findings over RAPTOR (#338)
+- Origin/master into simplify/stage-9b4b
+- Merge pull request #341 from Lin-Language/simplify/stage-9b4b
+
+stage 9b-4b: callee-owned returns made checkable, positive box ownership
+- Merge remote-tracking branch 'origin/master' into simplify/stage-9b4c
+- Any non-scalar, non-heap result type can be a shell (named nullable, sum, nullable forms)
+- Merge pull request #342 from Lin-Language/simplify/stage-9b4c
+
+stage 9b-4c: runtime symbols and non-shell results resolve the guarded shell free
+- Wip 9c: root reads of mutable globals pin only across an assigning instruction; clone elision window ends at the last real read
+- Merge branch 'simplify/stage-9b4c' into simplify/stage-9c
+- Stage 9c: mutable-global reads pin only across an assigning instruction; clone elision window ends at the last real read (micro_map_rmw)
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Stage 9c: tests and ADR for the micro_map_rmw fix
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Stage 9c: clone elision keeps the conservative window for aliased clones, refuses chains; per-function block index
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge pull request #343 from Lin-Language/simplify/stage-9c
+
+stage 9c: micro_map_rmw (mutable-global reads pin only across an assigning instruction; clone elision window)
+- Origin/master into fix/issue-344-stale-global-read
+- Merge pull request #345 from Lin-Language/fix/issue-344-stale-global-read
+
+fix: stale reads of a mutable module var/cell across an assigning call (#344)
+- Merge pull request #365 from Lin-Language/perf/align-nofallthru
+
+perf: align non-fallthrough blocks to 64 bytes (layout stability, #321)
+- Merge pull request #359 from Lin-Language/perf/string-ascii-index
+
+perf(runtime): ASCII fast path for charAt/charCode
+- Merge pull request #360 from Lin-Language/perf/string-no-pool
+
+perf(runtime): drop the Mutex-guarded small-string freelist
+- Merge pull request #361 from Lin-Language/perf/fast-mimalloc
+
+perf(runtime): call mi_malloc/mi_zalloc directly for <=8-byte-aligned layouts
+- Merge pull request #362 from Lin-Language/perf/release-fastpath
+
+perf(runtime): leaf fast path for lin_array_release / lin_map_release
+- Merge pull request #364 from Lin-Language/perf/zeroed-sealed-alloc
+
+perf(runtime): alloc_zeroed for sealed/sumnode blocks
+- Merge pull request #363 from Lin-Language/perf/inline-unbox
+
+perf(codegen): module-local inlinable lin_get_tag / lin_unbox_* bodies
+- Merge pull request #366 from Lin-Language/bughunt-fuzz
+
+Fix interpolation diagnostics, fmt of interpolations, padStart empty pad; adversarial regression suite and extra fuzz crossings
+- Merge pull request #374 from Lin-Language/followups
+
+Review follow-ups for #366: fmt escapes, per-program adversarial tests, more programs, fuzz tables
+- Merge pull request #373 from Lin-Language/fix/347-350
+
+fix: arity check for all-AnyVal functions; NO_OPT callback wrapper over empty array
+- Merge pull request #381 from Lin-Language/fix/fmt-markdown
+
+style: re-escape control characters in docs-site markdown builder
+- Merge pull request #376 from Lin-Language/fix/stream-double-consume
+
+fix(check): single-use Stream inside toString/length argument rejected as consumed twice
+
+### Performance
+
+- Represent `S | Null` sums as a raw nullable *SumNode (#87 stage 1)
+- Restore CSE of scalar-nullable map reads; add 2026-12-02 perf audit and micro-benchmarks
+- Nullable sum children as inline *SumNode slots (#87 stage 2)
+- Linear sum-list build via tail call/reduce; faster fromJson map values
+- Unbox nullable record fields, variant self-aliases and un-narrowed reads in sums (#87 stage 3)
+- Bound-recursive release of sealed/sum children, iterative only beyond depth 64
+- Avoid boxed iterator in lin_string_split
+- Align all emitted functions to 64 bytes so benchmark timings do not depend on runtime layout (#321)
+- Align non-fallthrough blocks to 64 bytes so loop position is independent of preceding code in the function
+- **runtime**: ASCII fast path for charAt/charCode
+- **runtime**: Drop the Mutex-guarded small-string freelist
+- **runtime**: Call mi_malloc/mi_zalloc directly for <=8-byte-aligned layouts
+- **runtime**: Split lin_array_release / lin_map_release into leaf fast path + out-of-line drop
+- **runtime**: Zero sealed/sumnode blocks via alloc_zeroed instead of alloc + memset
+- **codegen**: Give lin_get_tag / lin_unbox_* a module-local inlinable body
+
+### Refactor
+
+- Delete columnar (0xFC) and compile-time inline (0xFE) record arrays
+- One type classification (lin_check::classify) replaces the hand-written class predicates
+- Declared-repr checker; closure tail calls map to user params (stage 4)
+- Named conversion table in the lowerer (stage 5, step 1)
+- Conversion table states ownership; codegen consults it (stage 5, step 2); fix sum re-projection leak
+- Repr-aware conversion list drives codegen; own Fresh conversion results (fixes 4 leaks) (stage 5c)
+- One record-slot classifier (Codegen::field_slot) drives descriptor kinds, slot sizes and field dispatch (stage 8a)
 ## [1.3.0](https://github.com/Lin-Language/Lin/compare/v1.2.1...v1.3.0) - 2026-12-02
 
 ### Bug Fixes
@@ -72,20 +687,22 @@ All notable changes to Lin are documented here.
 - **vscode**: Address review of platform fallback and stale-folder handling
 - **check**: Propagate contextual int widening through roots, branches, Mod, generics
 - **check**: Limit ADR-096 cast exemption to std/number casts; consistent fall-through; widen generic declared returns
-- **codegen**: Read stored null / missing key from { K: T | Null } maps without deref (#103)
 - **check**: Report an argument's own error instead of 'no matching overload' (#85)
+- **check,codegen**: Nested recursive/sum literals in containers behave like bind-first
 - **check**: Type string-map object-pattern bindings (V | Null; V in match arms)
 - **check**: String-map pattern review fixes (alias/nullable peeling, owned match bindings, docs)
-- **codegen**: Fix T | Null push/map-read leaks and route union/generic-key reads (#103 review)
-- **check,codegen**: Nested recursive/sum literals in containers behave like bind-first
 - **codegen,check**: Resolve Named|Null fields by record name; keep debug info valid
+- **codegen**: Box nullable sealed-record fields when materializing a record to a map
+- **codegen**: Box raw inline nullable sealed records at dynamic boundaries; copy nested T|Null on materialize
+- **check**: Only inherit tail position through if/match/block, never into constructions
+- **check**: Keep ?? rhs in tail position; clear tail for match scrutinee, guards and fromJson value
 - **check**: No dead-literal warning on undeclared keys or float-on-int; reword
 - **ir**: Re-apply contextual int widening to annotated vals/vars in generic bodies (#83)
 - **ir**: Widen compound targets and decide annotation concreteness at check time (#83)
-- **codegen**: Box nullable sealed-record fields when materializing a record to a map
+- **codegen**: Correct ownership of a raw nullable record stored into a dynamic slot
+- **codegen**: Read stored null / missing key from { K: T | Null } maps without deref (#103)
+- **codegen**: Fix T | Null push/map-read leaks and route union/generic-key reads (#103 review)
 - **compile**: Add compiler build fingerprint to module cache key
-- **check**: Only inherit tail position through if/match/block, never into constructions
-- **check**: Keep ?? rhs in tail position; clear tail for match scrutinee, guards and fromJson value
 - **compile**: Hash only source files in the compiler fingerprint
 - **ir**: Build array-destructure rest as a flat array for flat-scalar element types
 - **ir**: Runtime-checked rest slice for array destructure and match-arm rest
@@ -112,6 +729,25 @@ All notable changes to Lin are documented here.
 - **ir**: Own lazily-initialised destructured globals in imported modules
 - **check**: Exhaustiveness for discriminant-literal, Boolean and tuple-arity arms
 - **check**: Sound discriminant coverage (variant keys, nullable fields, has downgrade)
+- **codegen**: Runtime-decided ownership for a raw nullable record stored into a dynamic slot
+- **runtime,codegen,check**: Decoded { String: T } maps narrow and assign correctly
+- **ir**: Reclaim field fetch and literal boxes in object-pattern tests; free projected nullable-record call args
+- **ir**: Own nullable-record param reads; don't re-retain projected match binding
+- **tests**: Repair integration.rs tests mangled by merge
+- **ir**: Nullable-record RC fixes (WIP)
+- Nested writes through map reads write through; widen flat AnyVal arrays; balanced int-key sets on dynamic containers
+- **test**: Allow replace of std/iter intersperse/dedup/zipWith for non-stream receivers
+- **test**: Extend stream-only replace to take/drop/etc; reject Stream-receiver calls of mocked exports
+- **check**: Reject writes through a possibly-null record; stop place-narrowing nullable record fields
+- Restore nullable record place narrowing; fix the runtime mis-read at its source (#141)
+- Review of #152 - fault instead of widening flat arrays; confine to dynamic entry point
+- **runtime**: FromJson/is on { String: T } validate and convert values
+- **runtime**: Address #148 review (fused decode, strict is, int range, Error-shape)
+- Groundwork for nullable sum children (#87, stage 0)
+- Address #156 review — per-slot tail retain, borrowed tracking, projector
+- Build array literals expected as AnyVal tagged, not flat (#154)
+- Retag fresh scalar array literals bound to AnyVal at lowering (#154)
+- Convert tagged AnyVal arrays when read back as typed flat arrays; retag more AnyVal sites (#154)
 
 ### Documentation
 
@@ -342,20 +978,19 @@ fix(check): report an argument's own error instead of 'no matching overload'
 - Merge pull request #93 from Lin-Language/fix/string-map-pattern-types
 
 fix: type string-map object-pattern bindings (V | Null in destructuring, V in match arms)
-- Merge origin/master
-- Merge pull request #100 from Lin-Language/perf/lsp-analysis-typeenv
-
-perf(lsp): keep only type_decls in Analysis; single receiver walk; retry failed Suite lookup
 - Merge remote-tracking branch 'origin/master' into fix/nested-recursive-literals
 
 # Conflicts:
 #	crates/lin/tests/integration.rs
+- Merge pull request #100 from Lin-Language/perf/lsp-analysis-typeenv
+
+perf(lsp): keep only type_decls in Analysis; single receiver walk; retry failed Suite lookup
+- Merge master into fix/tco-nested-calls
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
 - Merge pull request #122 from Lin-Language/fix/nested-recursive-literals
 
 fix: nested literals of recursive/sum types inside arrays and map literals
-- Merge origin/master into fix/nullable-record-map-values
-
-Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
 - Merge origin/master; dead-literal warning covers string-map fields
 
 Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
@@ -369,14 +1004,16 @@ fix: contextual widening applies to annotated vals/vars inside generic bodies
 - Merge pull request #129 from Lin-Language/fix/mutually-recursive-records
 
 fix(codegen): box nullable sealed-record fields correctly when materialising a record to a map
-- Origin/master into fix/nullable-record-map-values (append-only test conflicts)
-- Merge master into fix/tco-nested-calls
-
-Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
 - Origin/master into fix/tco-nested-calls (append-only test conflicts)
 - Merge pull request #115 from Lin-Language/fix/tco-nested-calls
 
 fix(check): only inherit tail position where it's genuine (fixes nested-call TCO miscompile)
+- Merge origin/master
+- Merge origin/master
+- Merge origin/master into fix/nullable-record-map-values
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Origin/master into fix/nullable-record-map-values (append-only test conflicts)
 - Merge remote-tracking branch 'origin/master' into fix/cache-compiler-fingerprint
 - Merge remote-tracking branch 'origin/master' into fix/rest-binding-interpolation
 - Merge origin/master
@@ -482,6 +1119,57 @@ fix(compile): add compiler build fingerprint to module cache key
 - Merge pull request #119 from Lin-Language/fix/nullable-record-map-values
 
 fix(codegen): stored null in a { K: T | Null } map reads as null instead of crashing
+- Merge pull request #147 from Lin-Language/fix/restore-corrupted-tests
+
+test: restore two integration tests corrupted by a merge resolution
+- Merge origin/master
+- Cheap structural is-map check
+- Merge origin/master (test file: keep both)
+- Merge remote-tracking branch 'origin/master' into fix/decoded-value-narrowing
+- Merge fix/small-leaks
+- Merge origin/master into fix/object-pattern-leak
+
+Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
+- Merge remote-tracking branch 'origin/fix/object-pattern-leak' into fix/object-pattern-leak
+- Merge fix/object-pattern-leak
+- Merge origin/master
+- Merge remote-tracking branch 'origin/master' into fix/nullable-record-call-match
+- Merge pull request #144 from Lin-Language/fix/nullable-record-call-match
+
+fix(ir): retain T | Null sealed-record local reads; don't double-retain fresh match projections
+- Origin/master into fix/decoded-value-narrowing
+- Merge pull request #145 from Lin-Language/fix/decoded-value-narrowing
+
+fix: decoded { String: T } maps narrow and assign correctly
+- Origin/master into fix/box-inline-nullable-record
+- Merge pull request #140 from Lin-Language/fix/box-inline-nullable-record
+
+fix(codegen): box raw nullable sealed records at dynamic sinks; copy nested T | Null on materialise
+- Merge pull request #150 from Lin-Language/fix/mock-iter-combinators
+
+Allow mocking std/iter intersperse/dedup/zipWith with replace
+- Merge pull request #151 from Lin-Language/fix/nullable-field-mutation
+
+fix: writes through a nullable record field no longer panic the compiler (#141)
+- Merge pull request #152 from Lin-Language/fix/container-nested-writes
+
+fix: container nested writes (#146, #149)
+- Merge remote-tracking branch 'origin/master' into fix/fromjson-map-validation
+- Merge pull request #153 from Lin-Language/fix/fromjson-map-validation
+
+fix: fromJson/is on { String: T } validate and convert values
+- Merge pull request #22 from Lin-Language/release/next
+
+chore: release v1.3.0
+- Merge origin/master
+- Merge remote-tracking branch 'origin/master' into fix/anyval-literal-tagged
+- Merge pull request #155 from Lin-Language/fix/anyval-literal-tagged
+
+fix: build AnyVal-expected array literals tagged (#154)
+- Merge origin/master
+- Merge pull request #156 from Lin-Language/perf/nullable-recursive-sums-stage1
+
+fix: groundwork for nullable sum children (#87, stage 0)
 
 ### Performance
 
