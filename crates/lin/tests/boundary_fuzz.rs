@@ -640,7 +640,7 @@ fn boundary_fuzz_leak_matrix() {
     let rt = leak_runtime().expect("build the leak-count runtime first: scripts/build-leakcount-runtime.sh");
     let mut found: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> = Default::default();
     let jobs: Vec<(usize, usize, &str)> = (0..KINDS.len())
-        .flat_map(|k| (0..KINDS[k].builds.len()).flat_map(move |b| CROSSINGS.iter().map(move |c| (k, b, *c))))
+        .flat_map(|k| (0..KINDS[k].builds.len()).flat_map(move |b| crossing_pool().into_iter().map(move |c| (k, b, c))))
         .filter(|(k, _, c)| !(*c == "map" && KINDS[*k].nullable))
         .filter(|(k, _, c)| !KNOWN_CRASHES.iter().any(|(t, kc)| *t == KINDS[*k].ty && kc == c))
         .collect();

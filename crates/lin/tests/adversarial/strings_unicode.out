@@ -1,0 +1,16 @@
+len 18 bytes 29
+sub éll | 日本語 | 🎉! |  | 
+case HÉLLO WÖRLD 日本語 🎉! àéî ß
+at é 日 🎉 233 127881 26085
+cp hé日🎉 é
+pad 日日日é| abxyx| abcdef|
+repl baa bbbbbb éé
+repeat ééé  
+trim [a b] [a ] [ a] true true
+split ["a", "b", ""] ["日", "本", "語"] ["abc"] ["a", "b", "c"]
+starts true true true true true true false
+cmp true true true true true true
+eq true false true
+interp 2xnulltrue1.5[1, 2]{"a": 1}
+join é→日
+big 2000 6000 日本 1501

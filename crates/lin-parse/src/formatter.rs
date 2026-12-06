@@ -1878,6 +1878,7 @@ fn fmt_inline(expr: &Expr) -> String {
             }).collect();
             format!("[{}]", ss.join(", "))
         }
+        Expr::Object(fields, _, _) if fields.is_empty() => "{}".to_string(),
         Expr::Object(fields, _, _) => {
             let fs: Vec<String> = fields
                 .iter()
@@ -2004,18 +2005,7 @@ fn fmt_interp(parts: &[StringPart]) -> String {
     let mut out = String::from('"');
     for p in parts {
         match p {
-            StringPart::Literal(s) => {
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        _ => out.push(ch),
-                    }
-                }
-            }
+            StringPart::Literal(s) => out.push_str(&escape_string(s)),
             StringPart::Expr(e) => {
                 // Inner expression uses fmt_expr at no particular indent. An interpolation must
                 // stay on one source line (the lexer does not continue a `${ ... }` across a
@@ -3259,7 +3249,23 @@ mod tests {
     fn interpolated_long_array_stays_on_one_line() {
         let src = "val s = \"a ${toString([1, 2, 3, 4, 5])} b ${f([1, 1, 2, 2, 1], [3, 1, 3, 2, 1])}\"\n";
         let out = format(src);
-        assert!(!out.contains("\n  1,"), "interpolation was broken across lines:\n{out}");
+        assert_eq!(out.trim_end().lines().count(), 1, "interpolation was broken across lines:\n{out}");
+        // `format` asserts the re-parse is free of diagnostics, including those of the `${ }` parts.
         assert_eq!(out, format(&out), "formatter not idempotent:\n{out}");
+    }
+
+    /// An escaped `\${` in a literal part must stay escaped, or the reformatted program interpolates.
+    #[test]
+    fn interpolation_keeps_escaped_dollar_brace() {
+        let src = "val s = \"\\${a} ${b}\"\n";
+        let out = format(src);
+        assert_eq!(out, src, "formatter changed the escape:\n{out}");
+    }
+
+    /// An empty object inside an interpolation prints as `{}`, not `{  }`.
+    #[test]
+    fn interpolated_empty_object_is_compact() {
+        let src = "val s = \"a ${f({})} b\"\n";
+        assert_eq!(format(src), src);
     }
 }

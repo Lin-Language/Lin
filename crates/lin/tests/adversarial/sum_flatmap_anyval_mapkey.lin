@@ -20,7 +20,11 @@ val swapLoop = (a: E, b: E, n: Int32): E =>
 
 val t1 = (): Null =>
   val a: E = { "k": "num", "v": 1 }
-  val b: E = { "k": "add", "l": a, "r": a }
+  val b: E = {
+    "k": "add",
+    "l": a,
+    "r": a
+  }
   val r = swapLoop(a, b, 3)
   print("t1 ${toString(r)} ${ev(r)}")
   null

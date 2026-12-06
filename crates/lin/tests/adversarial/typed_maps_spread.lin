@@ -33,10 +33,18 @@ val body = (i: Int32): Null =>
   inner["r"] = 2
   print("m3 ${toString(m3)}")
   val cnt: { String: Int32 } = {}
-  ["a", "b", "a", "c", "a"].for(w =>
+  [
+    "a",
+    "b",
+    "a",
+    "c",
+    "a"
+  ].for(w =>
     cnt[w] = (cnt[w] ?? 0) + 1
   )
-  print("cnt ${toString(cnt["a"])} ${toString(cnt["b"])} ${toString(cnt["z"])} ${length(cnt)}")
+  print(
+    "cnt ${toString(cnt["a"])} ${toString(cnt["b"])} ${toString(cnt["z"])} ${length(cnt)}"
+  )
   val vs = mapValues(m, n => n["x"])
   print("vs ${toString(vs["a"])} ${toString(vs["b"])}")
   val mm = merge(vs, { "a": 100 })
@@ -47,8 +55,16 @@ val body = (i: Int32): Null =>
     null
   )
   print("total ${total}")
-  val ob = { "a": 1, "b": "s", "c": null }
-  val ob2 = { ...ob, "b": 2, "d": [1] }
+  val ob = {
+    "a": 1,
+    "b": "s",
+    "c": null
+  }
+  val ob2 = {
+    ...ob,
+    "b": 2,
+    "d": [1]
+  }
   print("spread ${toString(ob2)} ${toString(ob)}")
   val rec: P = { "x": 1, "name": "n" }
   val upd = { ...rec, "x": 5 }

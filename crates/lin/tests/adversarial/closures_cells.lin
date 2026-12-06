@@ -43,7 +43,9 @@ val body = (i: Int32): Null =>
   a["x"] = 99
   print("ctr2 ${toString(c())} ${toString(a)}")
   val acc = mkAcc(null)
-  print("acc ${toString(acc({ "x": 1, "tag": null }))} ${toString(acc({ "x": 2, "tag": "s" }))} ${toString(acc({ "x": 3, "tag": "u" }))}")
+  print(
+    "acc ${toString(acc({ "x": 1, "tag": null }))} ${toString(acc({ "x": 2, "tag": "s" }))} ${toString(acc({ "x": 3, "tag": "u" }))}"
+  )
   val inc = (p: P): P => { "x": p["x"] + 1, "name": p["name"] }
   val dbl = (p: P): String => "${p["name"]}${p["x"]}"
   val h = compose(inc, dbl)

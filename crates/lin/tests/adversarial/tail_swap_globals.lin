@@ -21,7 +21,14 @@ val ev = (e: E): Int32 =>
     is Add => ev(e["l"]) + ev(e["r"])
 
 val build = (n: Int32): E =>
-  if n == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(n - 1), "r": { "k": "num", "v": n } }
+  if n == 0 then
+    { "k": "num", "v": 1 }
+  else
+    {
+      "k": "add",
+      "l": build(n - 1),
+      "r": { "k": "num", "v": n }
+    }
 
 // tail-recursive with several owned params, swapping
 val swap = (a: P, b: P, n: Int32): P =>
@@ -78,7 +85,9 @@ val body = (i: Int32): Null =>
   val l = accumList(5, null)
   print("list ${sumList(l, 0)}")
   val old = mutateViaCallee()
-  print("old ${toString(old)} gp ${toString(gp)} gn ${toString(gn)} ev ${ev(ge)} count ${gcount}")
+  print(
+    "old ${toString(old)} gp ${toString(gp)} gn ${toString(gn)} ev ${ev(ge)} count ${gcount}"
+  )
   val gnn = gn
   gn = null
   print("gnn ${toString(gnn)} gn ${toString(gn)}")
