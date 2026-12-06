@@ -1641,10 +1641,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // function entry) is dead at the block's end, but the function-exit `FreeCell` cannot
             // reach it: the branch block does not dominate the merge/exit block, so it was left
             // leaking (#356: `sort`'s `var i` captured by the `.for` callback, in the `else` arm).
-            // The start block dominates the block end, so free it here; the creator's reference is
-            // all that is dropped (a surviving closure holds its own, `CaptureRelease::Cell`).
-            // Entry-block cells stay with the function-exit pass.
-            if block_start != BlockId(0) && !builder.is_current_block_terminated() {
+            // The start block dominates the block end, so free it here. Cells are refcounted: this
+            // only drops the CREATOR's reference. A closure that outlives the block took its own
+            // (`lower_function_expr` records `CaptureRelease::Cell` unless the closure is a
+            // synchronous combinator callback), so `if b then (var n = 0; () => n) else ...` is
+            // sound. Entry-block cells stay with the function-exit pass. A function containing a
+            // self tail call is skipped: its blocks re-run and a free after the `TailCall` would sit
+            // in a dead block (the same exclusion `block_dominates_exit_acyclic` makes).
+            let has_tail_call = builder.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
+            if block_start != BlockId(0) && !has_tail_call && !builder.is_current_block_terminated() {
                 let to_free: Vec<(Temp, Type)> = builder.created_cells[cells_before..]
                     .iter()
                     .filter(|(c, _, blk)| *blk == block_start && *c != result)
