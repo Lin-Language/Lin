@@ -37,6 +37,8 @@ fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Ty
         rc_inserted: false,
         read_parent: std::collections::HashMap::new(),
         tco_exact_slots: Vec::new(),
+        alias_boxes: Default::default(),
+        ret_may_alias: false,
     }
 }
 
@@ -54,7 +56,7 @@ fn len(dst: u32, a: u32) -> Instruction {
 
 fn run_one(mut f: LinFunction) -> LinFunction {
     let mut stats = Stats::default();
-    run_fn(&mut f, &mut stats, &HashMap::new(), &crate::rc_elide::Writes::default());
+    run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
     f
 }
 
@@ -613,7 +615,8 @@ fn an_alias_box_keeps_its_payload_alive_until_the_shell_is_freed() {
     assert_exact_clean(&f);
 }
 
-/// A box that is returned (or otherwise moved) owns the payload from then on (stage 9b-4: the pass supplies it).
+/// A box that is returned (or otherwise moved) owns the payload from then on: the pass retains the BOX (a tagged
+/// retain takes the payload reference the alias lacks) and moves it; the payload class releases its own.
 #[test]
 fn an_alias_box_that_escapes_takes_its_payloads_reference() {
     let mut t = temps(1, Type::Str);
@@ -632,7 +635,8 @@ fn an_alias_box_that_escapes_takes_its_payloads_reference() {
         t,
         any_val(),
     ));
-    assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "{f:#?}");
+    assert_exact_clean(&f);
 }
 
 /// An unbox that projects (`Fresh`) is an owned value; one that aliases the box's payload (`Borrowed`) is
@@ -655,8 +659,9 @@ fn an_unbox_to_a_managed_value_is_owned_or_pinned_from_the_conversion_table() {
         t,
         Type::Int64,
     ));
-    // the unboxed array is an alias of the box's payload: one retain at the read, one release after its use
-    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "{f:#?}");
+    // the unboxed array is an alias of the box's payload: one retain at the read, one release after its use,
+    // and the owned box (the call result) is released after the read
+    assert_eq!((count(&f, true), count(&f, false)), (1, 2), "{f:#?}");
 }
 
 fn map_ty() -> Type {
@@ -670,6 +675,7 @@ fn a_map_unbox_is_owned_unless_the_source_is_exactly_map_or_null() {
     let wider = Type::Union(vec![map_ty(), Type::Int32, Type::Null]);
     let exact = Type::Union(vec![map_ty(), Type::Null]);
     for (from, retains) in [(wider, 0), (exact, 1)] {
+        // (the owned union the map is read out of is released after the read too)
         let t = vec![(Temp(0), from.clone()), (Temp(1), map_ty()), (Temp(2), Type::Int64)];
         let f = run_one(func(
             vec![blk(
@@ -685,7 +691,7 @@ fn a_map_unbox_is_owned_unless_the_source_is_exactly_map_or_null() {
             t,
             Type::Int64,
         ));
-        assert_eq!((count(&f, true), count(&f, false)), (retains, 1), "{from:?}\n{f:#?}");
+        assert_eq!((count(&f, true), count(&f, false)), (retains, 2), "{from:?}\n{f:#?}");
     }
 }
 
@@ -722,15 +728,15 @@ fn union_elem() -> Type {
 /// read's last use (before the alias's), so the container is left to the lowerer.
 #[test]
 fn a_union_read_used_only_by_a_bare_unbox_leaves_its_container_to_the_lowerer() {
-    let ct = Type::Array(Box::new(union_elem()));
-    let t = vec![(Temp(0), ct.clone()), (Temp(1), union_elem()), (Temp(2), Type::Str), (Temp(3), Type::Int64), (Temp(4), Type::Int64)];
+    let ct = Type::Map { key: Box::new(Type::Str), value: Box::new(union_elem()), name: None };
+    let t = vec![(Temp(0), ct.clone()), (Temp(1), union_elem()), (Temp(2), Type::Str), (Temp(3), Type::Int64), (Temp(4), Type::Str)];
     let f = run_one(func(
         vec![blk(
             0,
             vec![
                 Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: union_elem() },
-                Instruction::Const { dst: Temp(4), val: Const::Int(0, Type::Int64) },
-                Instruction::Index { dst: Temp(1), object: Temp(0), key: Temp(4), obj_ty: ct.clone(), key_ty: Type::Int64, result_ty: union_elem(), nonneg: false, proven_inbounds: false },
+                Instruction::Const { dst: Temp(4), val: Const::Str("k".into()) },
+                Instruction::Index { dst: Temp(1), object: Temp(0), key: Temp(4), obj_ty: ct.clone(), key_ty: Type::Str, result_ty: union_elem(), nonneg: false, proven_inbounds: false },
                 Instruction::Unbox { dst: Temp(2), val: Temp(1), result_ty: Type::Str },
                 Instruction::CallIntrinsic { dst: Temp(3), intrinsic: Intrinsic::StringLength, args: vec![Temp(2)], ret_ty: Type::Int64 },
                 Instruction::Release { val: Temp(0), ty: ct },
@@ -750,15 +756,15 @@ fn a_union_read_used_only_by_a_bare_unbox_leaves_its_container_to_the_lowerer() 
 /// argument (`UnboxPtr` handing back a box-typed pointer).
 #[test]
 fn a_union_read_feeding_an_alias_returning_intrinsic_leaves_its_container_to_the_lowerer() {
-    let ct = Type::Array(Box::new(union_elem()));
-    let t = vec![(Temp(0), ct.clone()), (Temp(1), union_elem()), (Temp(2), union_elem()), (Temp(3), Type::Int64), (Temp(4), Type::Int64)];
+    let ct = Type::Map { key: Box::new(Type::Str), value: Box::new(union_elem()), name: None };
+    let t = vec![(Temp(0), ct.clone()), (Temp(1), union_elem()), (Temp(2), union_elem()), (Temp(3), Type::Int64), (Temp(4), Type::Str)];
     let f = run_one(func(
         vec![blk(
             0,
             vec![
                 Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: union_elem() },
-                Instruction::Const { dst: Temp(4), val: Const::Int(0, Type::Int64) },
-                Instruction::Index { dst: Temp(1), object: Temp(0), key: Temp(4), obj_ty: ct.clone(), key_ty: Type::Int64, result_ty: union_elem(), nonneg: false, proven_inbounds: false },
+                Instruction::Const { dst: Temp(4), val: Const::Str("k".into()) },
+                Instruction::Index { dst: Temp(1), object: Temp(0), key: Temp(4), obj_ty: ct.clone(), key_ty: Type::Str, result_ty: union_elem(), nonneg: false, proven_inbounds: false },
                 Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::UnboxPtr, args: vec![Temp(1)], ret_ty: union_elem() },
                 Instruction::CallIntrinsic { dst: Temp(3), intrinsic: Intrinsic::GetTag, args: vec![Temp(2)], ret_ty: Type::Int64 },
                 Instruction::Release { val: Temp(0), ty: ct },
@@ -801,9 +807,9 @@ fn a_modelled_unbox_whose_result_class_is_not_taken_leaves_the_container_alone()
     assert!(matches!(f.blocks[0].instructions.last(), Some(Instruction::Release { val: Temp(0), .. })), "{f:#?}");
 }
 
-/// Stage 9b-4 (owner box): a string boxed to `AnyVal` that is returned (not a transient argument box) owns
-/// its payload; `lin_box_str` takes no reference, so the pass hands the payload's reference to the box as a
-/// consume. The payload's last use is the box: it moves, no RC. A payload used again afterwards is retained.
+/// Stage 9b-4 / 9d (escaping alias box): a string boxed to `AnyVal` that is returned holds the shell only
+/// (`lin_box_str` takes no reference), so the return first retains the BOX, which takes the payload reference
+/// the alias lacks; the payload class keeps its own reference until its last use (the box's), then releases it.
 #[test]
 fn an_escaping_box_owns_its_payload() {
     for (later_use, retains) in [(false, 0), (true, 1)] {
@@ -819,7 +825,9 @@ fn an_escaping_box_owns_its_payload() {
         }
         instrs.push(Instruction::Release { val: Temp(0), ty: Type::Str });
         let f = run_one(func(vec![blk(0, instrs, Terminator::Return(Some(Temp(1))))], vec![], t, any_val()));
-        assert_eq!((count(&f, true), count(&f, false)), (retains, retains), "later_use={later_use}\n{f:#?}");
+        let _ = retains;
+        assert_eq!((count(&f, true), count(&f, false)), (1, 1), "later_use={later_use}\n{f:#?}");
+        assert_exact_clean(&f);
     }
 }
 
@@ -855,18 +863,20 @@ fn a_box_is_an_owner_only_when_it_reaches_an_ending_and_is_never_shelled() {
         let rets = if end == "return" { any_val() } else if end == "read" { Type::Int64 } else { any_val() };
         run_one(func(vec![blk(0, instrs, term)], vec![], t, rets))
     };
-    // returned: payload moves into the box, no RC
+    // returned: the box is retained (taking the payload reference), the payload class releases its own
     let f = build("return");
-    assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
-    // read only / shelled: untouched (the lowerer's retain and release stay)
-    for (end, releases) in [("read", 1), ("call-shelled", 2)] {
-        let f = build(end);
-        assert_eq!((count(&f, true), count(&f, false)), (1, releases), "{end}\n{f:#?}");
-    }
+    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "{f:#?}");
+    // read only: the box is a class of its own whose shell the pass frees; the payload is released after it
+    let f = build("read");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 1), "read\n{f:#?}");
+    assert!(f.blocks[0].instructions.iter().any(|i| matches!(i, Instruction::FreeBoxShell { .. })));
+    // a guarded shell free keeps the box (and so its payload) with the lowerer: untouched
+    let f = build("call-shelled");
+    assert_eq!((count(&f, true), count(&f, false)), (1, 2), "call-shelled\n{f:#?}");
 }
 
-/// Review of #341 (3): the taint of a shell-freed call result walks back through a chain of calls: `a = f(b)`,
-/// then `g(a)` whose result is shell-freed, so neither `a` nor `b` may be an owner box.
+/// Review of #341 (3), restated for the box lifecycle: a Lin callee never hands its argument's shell back, so a
+/// chain of calls on a box does not taint it; the box ends with a shell free after its last use.
 #[test]
 fn a_shelled_call_result_taints_boxes_through_a_call_chain() {
     let t = vec![
@@ -888,8 +898,10 @@ fn a_shelled_call_result_taints_boxes_through_a_call_chain() {
         Instruction::Release { val: Temp(0), ty: Type::Str },
     ];
     let f = run_one(func(vec![blk(0, instrs, Terminator::Return(Some(Temp(3))))], vec![], t, any_val()));
-    // the payload's hand-placed retain and release are untouched (the box is not an owner)
-    assert_eq!((count(&f, true), count(&f, false)), (1, 2), "{f:#?}");
+    // A Lin callee returns an OWNED union, never its argument's shell, so the box is a class of its own: its
+    // shell is freed by the pass, the payload released after it, and the call results are released.
+    assert_eq!(count(&f, true), 0, "{f:#?}");
+    assert!(f.blocks[0].instructions.iter().any(|i| matches!(i, Instruction::FreeBoxShell { val: Temp(1) })), "{f:#?}");
 }
 
 fn map_str_ty() -> Type {
@@ -913,4 +925,278 @@ fn a_mutable_global_read_pins_only_across_an_instruction_that_may_assign_the_slo
     // read, a call that may assign the slot, store through it: pinned
     let f = run_one(func(vec![blk(0, vec![read, call, set], Terminator::Return(None))], params, t, Type::Null));
     assert_eq!((count(&f, true), count(&f, false)), (1, 1), "{f:#?}");
+}
+
+// ---- boxed unions as classes (stage 9d) --------------------------------------------------------------
+//
+// A union is two tokens, the 16-byte shell and the payload reference. Alias boxes (a `Box` of a string / array /
+// map) hold the shell only; call results, clones and scalar boxes hold both; parameters and slot reads hold none.
+
+fn union_call(dst: u32) -> Instruction {
+    Instruction::Call { dst: Temp(dst), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: any_val() }
+}
+
+fn count_of(f: &LinFunction, pred: impl Fn(&Instruction) -> bool) -> usize {
+    f.blocks.iter().flat_map(|b| b.instructions.iter()).filter(|i| pred(i)).count()
+}
+
+/// An owned union that is only read is fully released after its last read; one that is returned moves.
+#[test]
+fn an_owned_union_is_released_after_its_last_borrow_and_moves_into_a_return() {
+    let tag = |d: u32, v: u32| Instruction::CallIntrinsic { dst: Temp(d), intrinsic: Intrinsic::GetTag, args: vec![Temp(v)], ret_ty: Type::Int64 };
+    let t = vec![(Temp(0), any_val()), (Temp(1), Type::Int64)];
+    let f = run_one(func(vec![blk(0, vec![union_call(0), tag(1, 0)], Terminator::Return(Some(Temp(1))))], vec![], t.clone(), Type::Int64));
+    assert_eq!(names(&f), vec!["call", "-", "release"], "{f:#?}");
+    assert_exact_clean(&f);
+    let f = run_one(func(vec![blk(0, vec![union_call(0), tag(1, 0)], Terminator::Return(Some(Temp(0))))], vec![], t, any_val()));
+    assert_eq!((count(&f, true), count(&f, false)), (0, 0), "moved into the return: {f:#?}");
+}
+
+/// A returned union PARAMETER is not the function's: the return needs its own box, so the pass clones it and
+/// points the `Return` at the clone.
+#[test]
+fn a_returned_union_parameter_is_cloned_and_the_return_points_at_the_clone() {
+    let f = run_one(func(vec![blk(0, vec![], Terminator::Return(Some(Temp(0))))], vec![(Temp(0), any_val())], vec![], any_val()));
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(0), .. })), 1, "{f:#?}");
+    let Terminator::Return(Some(r)) = f.blocks[0].terminator else { panic!() };
+    assert_ne!(r, Temp(0));
+    assert_eq!(f.temp_types.get(&r), Some(&any_val()));
+    assert_exact_clean(&f);
+}
+
+/// A parameter feeding a phi is cloned on its own edge, and the owned call result that the other arm does not
+/// hand on is released.
+#[test]
+fn a_union_phi_operand_that_is_a_parameter_is_cloned_on_its_edge() {
+    let tag = Instruction::CallIntrinsic { dst: Temp(5), intrinsic: Intrinsic::GetTag, args: vec![Temp(0)], ret_ty: Type::Int64 };
+    let t = vec![(Temp(0), any_val()), (Temp(1), Type::Bool), (Temp(2), any_val()), (Temp(3), any_val()), (Temp(4), any_val()), (Temp(5), Type::Int64)];
+    let f = run_one(func(
+        vec![
+            blk(0, vec![union_call(2)], Terminator::CondJump { cond: Temp(1), then_block: BlockId(1), else_block: BlockId(2) }),
+            blk(1, vec![tag.clone()], Terminator::Jump(BlockId(3))),
+            blk(2, vec![], Terminator::Jump(BlockId(3))),
+            blk(3, vec![Instruction::Phi { dst: Temp(4), ty: any_val(), incomings: vec![(Temp(0), BlockId(1)), (Temp(2), BlockId(2))] }], Terminator::Return(Some(Temp(4)))),
+        ],
+        vec![(Temp(0), any_val()), (Temp(1), Type::Bool)],
+        t,
+        any_val(),
+    ));
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(0), .. })), 1, "{f:#?}");
+    let b1 = f.blocks.iter().find(|b| b.id == BlockId(1)).unwrap();
+    let Instruction::Phi { incomings, .. } = &f.blocks.iter().find(|b| b.id == BlockId(3)).unwrap().instructions[0] else { panic!() };
+    let from_b1 = incomings.iter().find(|(_, p)| *p == BlockId(1)).unwrap().0;
+    assert_ne!(from_b1, Temp(0), "the phi operand is the clone: {f:#?}");
+    assert!(b1.instructions.iter().any(|i| matches!(i, Instruction::CloneBox { dst, .. } if *dst == from_b1)));
+    assert!(count(&f, false) >= 1, "the unused owned result is released: {f:#?}");
+}
+
+/// A union stored twice in an array literal: only the payload reference is consumed per element slot. A
+/// parameter is not owned so both stores retain; an owned class moves the last one and frees only the shell.
+#[test]
+fn union_array_elements_take_the_payload_reference_only() {
+    let mk = |a: u32, b: u32, dst: u32| Instruction::MakeArray { dst: Temp(dst), elements: vec![Temp(a), Temp(b)], spreads: vec![], elem_ty: any_val() };
+    let arr_ty = Type::Array(Box::new(any_val()));
+    let f = run_one(func(vec![blk(0, vec![mk(0, 0, 1)], Terminator::Return(Some(Temp(1))))], vec![(Temp(0), any_val())], vec![(Temp(1), arr_ty.clone())], arr_ty.clone()));
+    assert_eq!((count(&f, true), count(&f, false)), (2, 0), "{f:#?}");
+    let t = vec![(Temp(0), any_val()), (Temp(1), arr_ty.clone())];
+    let f = run_one(func(vec![blk(0, vec![union_call(0), mk(0, 0, 1)], Terminator::Return(Some(Temp(1))))], vec![], t, arr_ty));
+    assert_eq!((count(&f, true), count(&f, false)), (1, 0), "{f:#?}");
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::FreeBoxShell { .. })), 1, "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// An alias box (a string boxed for a call) is a class of its own: it ends with a shell free after its last
+/// use and keeps its payload alive until then; consumed whole (returned) it first retains the BOX, which takes
+/// the payload reference it lacks. Both are checked by the exact verifier.
+#[test]
+fn an_alias_box_class_ends_with_a_shell_free_and_a_retain_when_it_escapes() {
+    let tag = |d: u32, v: u32| Instruction::CallIntrinsic { dst: Temp(d), intrinsic: Intrinsic::GetTag, args: vec![Temp(v)], ret_ty: Type::Int64 };
+    let t = vec![(Temp(0), Type::Str), (Temp(1), any_val()), (Temp(2), Type::Int64)];
+    let mut instrs = vec![
+        Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: Type::Str },
+        Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: Type::Str, to_ty: any_val() },
+        tag(2, 1),
+    ];
+    let f = run_one(func(vec![blk(0, instrs.clone(), Terminator::Return(Some(Temp(2))))], vec![], t.clone(), Type::Int64));
+    assert_eq!(names(&f), vec!["call", "coerce", "-", "shell", "release"], "{f:#?}");
+    assert_exact_clean(&f);
+    instrs.pop();
+    let f = run_one(func(vec![blk(0, instrs, Terminator::Return(Some(Temp(1))))], vec![], t, any_val()));
+    assert_eq!(names(&f), vec!["call", "coerce", "retain", "release"], "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// A closure environment that captures a union by `Tagged` takes the whole box; a union that is still read
+/// afterwards hands the closure a clone.
+#[test]
+fn a_union_captured_by_a_closure_and_read_afterwards_is_cloned() {
+    let tag = Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::GetTag, args: vec![Temp(0)], ret_ty: Type::Int64 };
+    let clo = Instruction::MakeClosure { dst: Temp(1), func: FuncId(9), captures: vec![Temp(0)], capture_kinds: vec![CaptureRelease::Tagged], ret_ty: Type::Null };
+    let fn_ty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top };
+    let t = vec![(Temp(0), any_val()), (Temp(1), fn_ty), (Temp(2), Type::Int64)];
+    let f = run_one(func(vec![blk(0, vec![union_call(0), clo, tag], Terminator::Return(Some(Temp(2))))], vec![], t, Type::Int64));
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(0), .. })), 1, "{f:#?}");
+    let Some(Instruction::MakeClosure { captures, .. }) = f.blocks[0].instructions.iter().find(|i| matches!(i, Instruction::MakeClosure { .. })) else { panic!() };
+    assert_ne!(captures[0], Temp(0), "the closure captures the clone: {f:#?}");
+}
+
+/// An owned union defined in a loop body is released every iteration (the back edge never carries it).
+#[test]
+fn an_owned_union_defined_in_a_loop_body_is_released_each_iteration() {
+    let tag = Instruction::CallIntrinsic { dst: Temp(3), intrinsic: Intrinsic::GetTag, args: vec![Temp(0)], ret_ty: Type::Int64 };
+    let t = vec![(Temp(0), any_val()), (Temp(1), Type::Bool), (Temp(3), Type::Int64)];
+    let f = run_one(func(
+        vec![
+            blk(0, vec![Instruction::Const { dst: Temp(1), val: Const::Bool(true) }], Terminator::Jump(BlockId(1))),
+            blk(1, vec![union_call(0), tag], Terminator::CondJump { cond: Temp(1), then_block: BlockId(1), else_block: BlockId(2) }),
+            blk(2, vec![], Terminator::Return(None)),
+        ],
+        vec![],
+        t,
+        Type::Null,
+    ));
+    let body = f.blocks.iter().find(|b| b.id == BlockId(1)).unwrap();
+    assert!(body.instructions.iter().any(|i| matches!(i, Instruction::Release { val: Temp(0), .. })), "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// A union argument of an unaudited runtime symbol keeps the class with the lowerer: nothing is stripped or inserted.
+#[test]
+fn unaudited_union_uses_leave_the_class_to_the_lowerer() {
+    let t = vec![(Temp(0), any_val()), (Temp(1), any_val())];
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                union_call(0),
+                Instruction::Call { dst: Temp(1), callee: CallTarget::Named("lin_unknown_sym".into()), args: vec![Temp(0)], ret_ty: any_val() },
+                Instruction::Release { val: Temp(0), ty: any_val() },
+                Instruction::Release { val: Temp(1), ty: any_val() },
+            ],
+            Terminator::Return(None),
+        )],
+        vec![],
+        t,
+        Type::Null,
+    ));
+    assert_eq!(names(&f), vec!["call", "call", "release", "release"], "{f:#?}");
+}
+
+/// A guarded free against an INDIRECT call's result is a plain free: Lin closures return owned unions.
+#[test]
+fn guarded_frees_against_an_indirect_call_result_are_resolved() {
+    let u = any_val();
+    let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top };
+    let mut f = func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Const { dst: Temp(1), val: Const::Int(1, Type::Int32) },
+                Instruction::Coerce { dst: Temp(2), src: Temp(1), from_ty: Type::Int32, to_ty: u.clone() },
+                Instruction::Call { dst: Temp(3), callee: CallTarget::Indirect(Temp(0)), args: vec![Temp(2)], ret_ty: u.clone() },
+                Instruction::FreeBoxShellIfDistinct { val: Temp(2), other: Temp(3) },
+                Instruction::ReleaseIfDistinct { val: Temp(2), other: Temp(3) },
+            ],
+            Terminator::Return(None),
+        )],
+        vec![(Temp(0), fn_ty)],
+        vec![(Temp(1), Type::Int32), (Temp(2), u.clone()), (Temp(3), u)],
+        Type::Null,
+    );
+    f.repr = vec![crate::repr::Repr::boxed_opaque(); 8];
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    crate::box_shell::resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
+    let ins = &m.functions[0].blocks[0].instructions;
+    assert!(matches!(ins[3], Instruction::FreeBoxShell { val: Temp(2) }), "{ins:?}");
+    assert!(matches!(ins[4], Instruction::Release { val: Temp(2), .. }), "{ins:?}");
+}
+
+/// A `CloneBox` of a borrowed union read that is only read (every use a borrow) is a view of the container: when
+/// nothing may mutate or free the container while it is live the clone is just an alias of the read (what
+/// `rc_elide`'s clone elision gives the lowerer's single release); when a call intervenes the clone is kept and
+/// released on its own.
+#[test]
+fn a_clone_of_a_borrowed_union_read_that_is_only_read_is_an_alias_unless_a_call_intervenes() {
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    let mp = Type::Map { key: Box::new(Type::Str), value: Box::new(u.clone()), name: None };
+    let tag = |d: u32, v: u32| Instruction::CallIntrinsic { dst: Temp(d), intrinsic: Intrinsic::GetTag, args: vec![Temp(v)], ret_ty: Type::Int64 };
+    let build = |with_call: bool| {
+        let mut instrs = vec![
+            Instruction::MakeObject { dst: Temp(0), fields: vec![], spreads: vec![], computed_fields: vec![], order: vec![], ty: mp.clone(), stack: false },
+            Instruction::Const { dst: Temp(1), val: Const::Str("k".into()) },
+            Instruction::Index { dst: Temp(2), object: Temp(0), key: Temp(1), obj_ty: mp.clone(), key_ty: Type::Str, result_ty: u.clone(), nonneg: false, proven_inbounds: false },
+            Instruction::CloneBox { dst: Temp(3), src: Temp(2), ty: u.clone() },
+        ];
+        if with_call {
+            instrs.push(Instruction::Call { dst: Temp(5), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: Type::Null });
+        }
+        instrs.push(tag(4, 3));
+        instrs.push(Instruction::Release { val: Temp(3), ty: u.clone() });
+        let t = vec![(Temp(0), mp.clone()), (Temp(1), Type::Str), (Temp(2), u.clone()), (Temp(3), u.clone()), (Temp(4), Type::Int64), (Temp(5), Type::Null)];
+        run_one(func(vec![blk(0, instrs, Terminator::Return(Some(Temp(4))))], vec![], t, Type::Int64))
+    };
+    let f = build(false);
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { .. })), 0, "{f:#?}");
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::Copy { dst: Temp(3), src: Temp(2) })), 1, "{f:#?}");
+    // the container outlives the aliased read: it is released after the last read, not before
+    let rel_map = f.blocks[0].instructions.iter().position(|i| matches!(i, Instruction::Release { val: Temp(0), .. })).unwrap();
+    let read = f.blocks[0].instructions.iter().position(|i| matches!(i, Instruction::CallIntrinsic { .. })).unwrap();
+    assert!(rel_map > read, "{f:#?}");
+    let f = build(true);
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { dst: Temp(3), .. })), 1, "{f:#?}");
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::Release { val: Temp(3), .. })), 1, "{f:#?}");
+}
+
+/// Review of #346: an indirect call can reach any Lin function, so its union result is owned only when NO function of
+/// the program may return an alias of a union parameter (`Env::any_alias`); a direct call only when its callee does not.
+#[test]
+fn a_union_call_result_is_owned_only_when_the_callee_cannot_alias_its_argument() {
+    let tag = |d: u32, v: u32| Instruction::CallIntrinsic { dst: Temp(d), intrinsic: Intrinsic::GetTag, args: vec![Temp(v)], ret_ty: Type::Int64 };
+    let fn_ty = Type::Function { params: vec![any_val()], ret: Box::new(any_val()), required: 1, lset: lin_check::types::LambdaSet::Top };
+    let build = |callee: CallTarget| {
+        let mut ps = vec![(Temp(2), any_val())];
+        if matches!(callee, CallTarget::Indirect(_)) {
+            ps.push((Temp(3), fn_ty.clone()));
+        }
+        let tt = vec![(Temp(0), any_val()), (Temp(1), Type::Int64), (Temp(2), any_val()), (Temp(3), fn_ty.clone())];
+        func(
+            vec![blk(0, vec![Instruction::Call { dst: Temp(0), callee, args: vec![Temp(2)], ret_ty: any_val() }, tag(1, 0), Instruction::Release { val: Temp(0), ty: any_val() }], Terminator::Return(Some(Temp(1))))],
+            ps,
+            tt,
+            Type::Int64,
+        )
+    };
+    let run_env = |mut f: LinFunction, env: &crate::rc_insert::Env| {
+        let mut stats = Stats::default();
+        run_fn(&mut f, &mut stats, env, &crate::rc_elide::Writes::default());
+        f.name = Some(format!("{}", stats.union_taken));
+        f
+    };
+    let taken = |f: &LinFunction| f.name.as_deref() == Some("2");
+    // a callee that may alias: the class stays with the lowerer (its release is untouched, nothing inserted)
+    let mut env = crate::rc_insert::Env::default();
+    env.ret_alias.insert(FuncId(5), true);
+    let f = run_env(build(CallTarget::Direct(FuncId(5))), &env);
+    assert_eq!(names(&f), vec!["call", "-", "release"], "{f:#?}");
+    // a callee that cannot: taken, and the exact verifier agrees
+    env.ret_alias.insert(FuncId(5), false);
+    let f = run_env(build(CallTarget::Direct(FuncId(5))), &env);
+    assert!(taken(&f), "{f:#?}");
+    assert_exact_clean(&f);
+    // an indirect call with some aliasing function in the program is not owned; without one it is
+    let mut env = crate::rc_insert::Env::default();
+    env.any_alias = true;
+    let f = run_env(build(CallTarget::Indirect(Temp(3))), &env);
+    assert!(!taken(&f), "{f:#?}");
+    let f = run_env(build(CallTarget::Indirect(Temp(3))), &crate::rc_insert::Env::default());
+    assert!(taken(&f));
+    assert_exact_clean(&f);
+    // a named non-runtime symbol that is unknown is not owned; one known not to alias is
+    let f = run_env(build(CallTarget::Named("some_import".into())), &crate::rc_insert::Env::default());
+    assert!(!taken(&f), "{f:#?}");
+    let mut env = crate::rc_insert::Env::default();
+    env.named_alias.insert("some_import".into(), false);
+    let f = run_env(build(CallTarget::Named("some_import".into())), &env);
+    assert!(taken(&f));
+    assert_exact_clean(&f);
 }

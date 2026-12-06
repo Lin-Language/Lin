@@ -768,6 +768,14 @@ pub struct LinFunction {
     /// loop-owned), any other argument is not owned (the previous value is released, the slot becomes
     /// borrowed). At loop exit a loop-owned slot is released with no entry-pointer guard.
     pub tco_exact_slots: Vec<usize>,
+    /// Set by `rc_insert`: boxes of a string / array / map taken as classes of their own, `box -> payload`. Such a
+    /// box holds the 16-byte shell only (`lin_box_str` and friends take no reference to the payload, which stays
+    /// the function's own class); consuming it whole first takes the payload reference with a `Retain` of the box.
+    /// The exact verifier follows this model instead of the lowerer's "the box owns its payload".
+    pub alias_boxes: HashMap<Temp, Temp>,
+    /// Set by `box_shell`: a `Return` operand of this function may be (an alias of) one of its union parameters, so
+    /// a caller must not assume the result is a box distinct from its arguments.
+    pub ret_may_alias: bool,
 }
 
 impl LinFunction {
