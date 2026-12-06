@@ -1091,6 +1091,7 @@ dependencies = [
  "jaq-json",
  "jaq-std",
  "libc",
+ "libmimalloc-sys",
  "lin-common",
  "md-5",
  "mimalloc",
