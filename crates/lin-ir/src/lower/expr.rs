@@ -1633,8 +1633,28 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         TypedExpr::Block { stmts, expr, .. } => {
             let outer_slots = builder.slots.clone();
             builder.push_scope();
+            let cells_before = builder.created_cells.len();
+            let block_start = builder.current_block;
             let view_slots = lower_block_stmts(stmts, Some(expr), builder, ctx);
             let result = lower_expr(expr, builder, ctx);
+            // A `var` cell created in this block's START block (a branch of an `if`/`match`, not the
+            // function entry) is dead at the block's end, but the function-exit `FreeCell` cannot
+            // reach it: the branch block does not dominate the merge/exit block, so it was left
+            // leaking (#356: `sort`'s `var i` captured by the `.for` callback, in the `else` arm).
+            // The start block dominates the block end, so free it here; the creator's reference is
+            // all that is dropped (a surviving closure holds its own, `CaptureRelease::Cell`).
+            // Entry-block cells stay with the function-exit pass.
+            if block_start != BlockId(0) && !builder.is_current_block_terminated() {
+                let to_free: Vec<(Temp, Type)> = builder.created_cells[cells_before..]
+                    .iter()
+                    .filter(|(c, _, blk)| *blk == block_start && *c != result)
+                    .map(|(c, ty, _)| (*c, ty.clone()))
+                    .collect();
+                for (cell, ty) in to_free {
+                    builder.created_cells.retain(|(c, _, _)| *c != cell);
+                    builder.emit(Instruction::FreeCell { cell, ty, stack: false });
+                }
+            }
             // Remove packed-elem-view entries NOW (after block_expr is lowered) so sibling/outer
             // blocks don't mis-resolve them. They must stay live through block_expr lowering so
             // that field reads on those slots can go through try_lower_packed_elem_field.

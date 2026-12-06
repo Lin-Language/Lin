@@ -657,6 +657,31 @@ fn boundary_fuzz_long() {
     run_range(env_u64("LIN_FUZZ_START", 1000), env_u64("LIN_FUZZ_COUNT", 200), env_u64("LIN_FUZZ_CHAINS", 5) as usize);
 }
 
+/// #356: sorting an array of nullable records leaked the `var i` cell of the stdlib `sort` (the cell
+/// is created in the `else` arm, which does not dominate the function exit, so the exit-time
+/// `FreeCell` skipped it). Per-repetition growth must be zero, with the ownership pass off and on.
+#[test]
+fn sort_of_nullable_records_does_not_leak() {
+    let Some(rt) = leak_runtime() else {
+        eprintln!("skipped: leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    let src = r#"import { args } from "std/io"
+import { length, sort } from "std/array"
+import { range, for } from "std/iter"
+type P = { "x": Int32, "name": String }
+val body = (i: Int32): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val so: (P | Null)[] = [v0, v0].sort((a, b) => 0)
+  null
+val reps = length(args())
+range(0, reps).for(i => body(i))
+"#;
+    for envs in [&[][..], RC_INSERT_ON] {
+        assert_eq!(growth_env(src, &rt, envs).unwrap(), 0, "leak per call (env {envs:?})");
+    }
+}
+
 /// Generator self-check: the programs we emit must be deterministic per seed.
 #[test]
 fn boundary_fuzz_generator_is_deterministic() {
