@@ -44486,10 +44486,8 @@ print(sumTo(10, 0))
     }
 }
 
-/// #377: the same shapes under the exact ownership verifier and the leak detector. Ignored until the
-/// retain/release imbalance on a phi whose two arms are one value is fixed.
+/// #377: the same shapes under the exact ownership verifier and the leak detector.
 #[test]
-#[ignore = "#377: leak / exact-verifier finding on a phi whose arms are the same nullable record"]
 fn test_nullable_record_same_value_on_both_arms_of_null_join_exact_and_leaks() {
     let src = r#"import { print } from "std/io"
 type P = { "x": Int32, "name": String }
@@ -44505,6 +44503,32 @@ viaMatch()
     for (asan, insert) in [(true, false), (true, true)] {
         if let Some(out) = run_asan_case(src, asan, insert, true) {
             assert_eq!(out, vec!["3".to_string()], "asan={asan} insert={insert}");
+        }
+    }
+}
+
+/// #393 review: codegen's union-arm projection and the IR share one predicate (`union_nullable_record_read`). A nested map
+/// union (`{ String: P | Null } | Null`) is projected raw by codegen, so the IR must seed, register and chain it the same
+/// way (a use-after-free before). Literal-union / `AnyVal` keys are covered by the predicate too, but the checker types
+/// those reads `T | Null`, so no source program reaches the projection with them today.
+#[test]
+fn test_union_nullable_record_read_agrees_across_map_unions() {
+    let src = r#"import { print } from "std/io"
+type Addr = { "street": String }
+val nested = (o: { String: { String: Addr | Null } | Null }): Null =>
+  val x = o["a"]["b"]
+  match x
+    is Null => print("null")
+    else => print(x["street"])
+  print(o["a"]["b"]["street"])
+  null
+val m: { String: { String: Addr | Null } | Null } = { "a": { "b": { "street": "s1" } } }
+nested(m)
+"#;
+    let want: Vec<String> = ["s1", "s1"].iter().map(|s| s.to_string()).collect();
+    for (asan, insert) in [(true, false), (true, true)] {
+        if let Some(out) = run_asan_case(src, asan, insert, true) {
+            assert_eq!(out, want, "asan={asan} insert={insert}");
         }
     }
 }
@@ -44542,14 +44566,42 @@ val forward2 = (person: NP | Err): Null =>
     is Null => print("null")
     else => print(w["street"])
   null
+// #384: the packed literal is on the narrowed-to-Null arm, the boxed union-receiver read on the other.
+val viaIf = (person: NP | Err): Null =>
+  val a: Addr | Null = { "street": "s" }
+  val w: Addr | Null = if a == null then a else person["addr"]
+  match w
+    is Null => print("null")
+    else => print(w["street"])
+  null
+// The read as a call argument and through a binding (it used to be a box read as a raw pointer).
+val show = (a: Addr | Null): Null =>
+  match a
+    is Null => print("null")
+    else => print(a["street"])
+  null
+val asArg = (person: NP | Err): Null =>
+  show(person["addr"])
+  val w: Addr | Null = person["addr"]
+  show(w)
+  null
+// A chained read off the raw nullable struct (the offset path, not a box read as a raw pointer).
+val chain = (person: NP | Err): Null =>
+  print(person["addr"]["street"])
+  null
 reverse({ "name": "n", "addr": { "street": "main" } })
 forward({ "name": "n", "addr": { "street": "main" } })
 forward2({ "name": "n", "addr": { "street": "main" } })
+viaIf({ "name": "n", "addr": { "street": "main" } })
+viaIf({ "name": "n", "addr": null })
+asArg({ "name": "n", "addr": { "street": "main" } })
+asArg({ "name": "n", "addr": null })
+chain({ "name": "n", "addr": { "street": "main" } })
+chain({ "name": "n", "addr": null })
 "#;
-    let want: Vec<String> = ["main", "a", "main"].iter().map(|s| s.to_string()).collect();
+    let want: Vec<String> = ["main", "a", "main", "main", "null", "main", "main", "null", "null", "main", "null"].iter().map(|s| s.to_string()).collect();
     for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
-        // No exact verifier / leak detector: the exact verifier reports a leak on these shapes (a boxed union-receiver
-        // `Index` result coerced to the nullable form; same family as #377).
+        // Exact ownership verifier and (under ASan) the leak detector: the union-receiver read is a fresh +1 raw nullable struct.
         let ws = workspace_root();
         if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
             continue;
@@ -44559,6 +44611,7 @@ forward2({ "name": "n", "addr": { "street": "main" } })
         let bin_path = ws.join(format!("target/lin_test_{}", id));
         fs::write(&src_path, src).unwrap();
         let mut cmd = lin_cmd();
+        cmd.env("LIN_VERIFY_RC", "exact");
         cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
         if asan {
             cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
@@ -44571,7 +44624,7 @@ forward2({ "name": "n", "addr": { "street": "main" } })
         let _ = fs::remove_file(&src_path);
         assert!(compile.status.success(), "build failed (asan={asan} insert={insert}): {}", String::from_utf8_lossy(&compile.stderr));
         let out = std::process::Command::new(&bin_path)
-            .env("ASAN_OPTIONS", "detect_leaks=0")
+            .env("ASAN_OPTIONS", if asan { "detect_leaks=1" } else { "detect_leaks=0" })
             .output()
             .expect("failed to run binary");
         let _ = fs::remove_file(&bin_path);
