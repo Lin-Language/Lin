@@ -44874,3 +44874,35 @@ print(hits)
     let body = &body[..body.find("\n}").map(|e| e + 2).unwrap_or(body.len())];
     assert!(!body.contains("lin_tagged_clone"), "the narrowed read's box must move, not be cloned:\n{body}");
 }
+
+// ADR-127: `is <int literal type>` on an `Int64` / `UInt8` / `AnyVal` place tests by value but
+// does not narrow (the literal is an `Int32` at runtime); the matched arm keeps the place's own
+// type, as `if` does, instead of retyping a raw scalar slot as a boxed union.
+#[test]
+fn test_is_int_literal_type_on_non_int32_place_keeps_its_type() {
+    let out = run(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+type Port = 80 | 443
+type Mode = "a" | "b"
+val show64 = (a: Int64): String => match a
+  is Port => "port ${toString(a + 1)}"
+  else => "other ${a}"
+val show8 = (b: UInt8): String => match b
+  is Port => "port ${toString(b)}"
+  else => "other ${b}"
+val showAny = (v: AnyVal): String => match v
+  is Port => "port ${toString(v)}"
+  is Mode => "mode ${toString(v)}"
+  else => "other ${toString(v)}"
+print(show64(80))
+print(show64(81))
+print(show8(80))
+print(show8(7))
+print(showAny(443))
+print(showAny("b"))
+print(showAny(7))
+print(showAny("c"))
+"#);
+    assert_eq!(out, vec!["port 81", "other 81", "port 80", "other 7", "port 443", "mode b", "other 7", "other c"]);
+}

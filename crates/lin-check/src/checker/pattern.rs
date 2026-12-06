@@ -170,7 +170,10 @@ impl Checker {
         match tp {
             TypedPattern::TypeCheck(ty, _) | TypedPattern::TypeCheckDeep(ty, _, _) => {
                 if self.literal_members(ty).is_some() {
-                    literal_then(ty).or_else(|| Some(ty.clone()))
+                    // No literal member survives (an `Int64`/`UInt8`/`AnyVal` place tested against
+                    // an integer literal type): keep the place's type, as the `if` path does. The
+                    // written type would retype a raw scalar slot as a boxed union.
+                    literal_then(ty).or_else(|| narrow_to.cloned())
                 } else {
                     Some(ty.clone())
                 }
