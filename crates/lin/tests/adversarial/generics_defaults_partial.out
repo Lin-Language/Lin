@@ -1,0 +1,8 @@
+box {"v": {"x": 1, "name": "n"}, "tag": "t"} {"v": 2, "tag": "t"} 2 {"x": 1, "name": "n"}
+nested {"v": {"v": "deep", "tag": "inner"}, "tag": "outer"} deep
+pair [{"x": 5, "name": "m"}, [1, 2]]
+firstOr {"x": 0, "name": "d"} 3 q
+partial 8 [6, 7, 8]
+defaults 22 6 6
+opt 4
+fs [10, 20, 30]

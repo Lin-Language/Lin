@@ -45,7 +45,7 @@
 //!   - Thread transfer: `clone_sealed` (in transfer.rs) deep-copies each heap field per the
 //!     descriptor (share-nothing); release frees them via the same descriptor walk.
 
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -215,13 +215,13 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
     let size = size.max(SEALED_HEADER);
     unsafe {
         let layout = Layout::from_size_align_unchecked(size, 8);
-        let ptr = alloc(layout);
+        // Zeroed so any unwritten padding/field/payload bytes (incl. heap-field ptr slots that codegen
+        // has not yet stored) are deterministic NULL; the allocator zeroes small blocks inline and skips
+        // fresh pages, which beats a separate out-of-line memset call.
+        let ptr = alloc_zeroed(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        // Zero the whole block so any unwritten padding/field bytes (incl. heap-field ptr slots
-        // that codegen has not yet stored) are deterministic NULL.
-        std::ptr::write_bytes(ptr, 0, size);
         let words = ptr as *mut u32;
         *words = 1; // refcount @ 0
         *words.add(1) = size as u32; // size @ 4

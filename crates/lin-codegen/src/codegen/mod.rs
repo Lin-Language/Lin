@@ -2275,7 +2275,11 @@ impl<'ctx> Codegen<'ctx> {
                                                 Type::Function { required, .. } => *required,
                                                 _ => args.len(),
                                             };
-                                            if args.len() < callee_total && args.len() >= callee_required {
+                                            // The bare `Function` annotation never default-fills: its
+                                            // params/required are placeholders, and the closure's
+                                            // descriptor is null for a function without defaults.
+                                            let callee_opaque = matches!(&callee_ty, Type::Function { opaque: true, .. });
+                                            if !callee_opaque && args.len() < callee_total && args.len() >= callee_required {
                                                 let desc_gep = unsafe { self.builder.gep(
                                                     self.context.i8_type(), cls_ptr_v,
                                                     &[i64_ty.const_int(32, false)], "ir_desc_p"
@@ -3908,14 +3912,14 @@ fn type_mentions_typevar(ty: &Type) -> bool {
 /// inside a 64-byte fetch line, and ANY change to code laid out before it (a runtime edit, an
 /// unrelated function) moves it: `compare/dijkstra` swung 0.17 s to 0.24 s on identical generated
 /// code. `--align-loops` does not help here (the loop was already fall-through-aligned inside
-/// the function); function alignment pins the whole function's position. Override or disable with
+/// the function); function alignment pins the whole function's position. `--align-all-nofallthru-blocks=6` additionally puts blocks reached only by a jump (loop headers after a `jmp`) on a 64-byte line, so a loop's position no longer depends on how much code precedes it inside its function (dijkstra `step`, #346 investigation). Override or disable with
 /// `LIN_LAYOUT_FLAGS` (whitespace-separated LLVM options, e.g. `--align-all-functions=4`).
 fn set_layout_options() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let argv0 = CString::new("lin").unwrap();
-        let default = "--align-all-functions=6";
+        let default = "--align-all-functions=6 --align-all-nofallthru-blocks=6";
         let raw = std::env::var("LIN_LAYOUT_FLAGS").unwrap_or_else(|_| default.to_string());
         // Only codegen options are supported. `-help`/`-version`/`-print-*` make LLVM's option
         // parser call exit(0), so refuse them (and fall back to the default).

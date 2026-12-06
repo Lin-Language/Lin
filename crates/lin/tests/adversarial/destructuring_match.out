@@ -1,0 +1,8 @@
+destr 3 nm
+rest 1 [2, 3]
+areas 12.0 8.0 0.0
+first 7
+swap {"x": 20, "name": "b"} {"x": 1, "name": "a"} {"x": 1, "name": "a"} {"x": 20, "name": "b"}
+pairs ["a1", "b2"]
+has x1
+when str

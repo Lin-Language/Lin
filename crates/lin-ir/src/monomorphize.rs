@@ -235,11 +235,12 @@ fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
             sealed: *sealed,
             name: None,
         },
-        Type::Function { params, ret, required, lset } => Type::Function {
+        Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(|p| subst_type(p, subs)).collect(),
             ret: Box::new(subst_type(ret, subs)),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         },
         _ => ty.clone(),
     }
@@ -291,11 +292,12 @@ fn erase_nonconcrete_typevars(ty: &Type) -> Type {
             sealed: *sealed,
             name: None,
         },
-        Type::Function { params, ret, required, lset } => Type::Function {
+        Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(erase_nonconcrete_typevars).collect(),
             ret: Box::new(erase_nonconcrete_typevars(ret)),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         },
         _ => ty.clone(),
     }
@@ -637,11 +639,12 @@ fn subst_anon_type(ty: &Type, anon_subs: &HashMap<String, Type>) -> Type {
             sealed: *sealed,
             name: None,
         },
-        Type::Function { params, ret, required, lset } => Type::Function {
+        Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(|p| subst_anon_type(p, anon_subs)).collect(),
             ret: Box::new(subst_anon_type(ret, anon_subs)),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         },
         _ => ty.clone(),
     }
@@ -2691,6 +2694,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         ret: Box::new(ret_type.clone()),
                         required,
                         lset: lin_check::types::LambdaSet::Top,
+                        opaque: false,
                     };
                     if let TypedExpr::LocalGet { slot: fslot, ty, .. } = func.as_mut() {
                         *fslot = spec_slot;
@@ -3068,6 +3072,7 @@ fn repoint_call_native(
         ret: Box::new(concrete_ret.clone()),
         required,
         lset: lin_check::types::LambdaSet::Top,
+        opaque: false,
     };
     let TypedExpr::Call { func, result_type, .. } = expr else { return };
     if let TypedExpr::LocalGet { slot: fslot, ty, .. } = func.as_mut() {
@@ -3135,6 +3140,7 @@ fn boxed_fallback_call(
         ret: Box::new(ret_type.clone()),
         required,
         lset: lin_check::types::LambdaSet::Top,
+        opaque: false,
     };
     if let TypedExpr::LocalGet { slot: fslot, ty, .. } = func.as_mut() {
         *fslot = gslot;

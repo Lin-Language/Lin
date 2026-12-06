@@ -644,6 +644,16 @@ impl Parser {
                     let mut sub_parser = Parser::new(tokens);
                     sub_parser.source = self.source.clone();
                     let expr = sub_parser.parse_expr();
+                    if sub_parser.diagnostics.is_empty() && !sub_parser.is_at_end() {
+                        let span = sub_parser.current_span();
+                        sub_parser.diagnostics.push(Diagnostic::error(
+                            span,
+                            "unexpected token in string interpolation: `${ ... }` holds exactly one expression".to_string(),
+                        ));
+                    }
+                    // The sub-parser's diagnostics (a bad escape in a nested string, a malformed
+                    // expression) must reach the caller; dropping them compiled the expression to `null`.
+                    self.diagnostics.append(&mut sub_parser.diagnostics);
                     string_parts.push(StringPart::Expr(expr));
                 }
             }

@@ -1249,7 +1249,7 @@ mod tests {
 
     #[test]
     fn a_function_typed_parameter_must_be_released_by_the_callee() {
-        let fty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top };
+        let fty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
         let leaky = func(vec![blk(0, vec![], Terminator::Return(None))], vec![(Temp(0), fty.clone())], vec![], Type::Null);
         assert_eq!(kinds(&run(&leaky)), vec![ExactKind::Leak]);
         let clean = func(

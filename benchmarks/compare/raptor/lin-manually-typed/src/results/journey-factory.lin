@@ -14,7 +14,7 @@ import { toUInt8 } from "std/number"
 // for the backwards reconstruction walk.
 //
 export val getResults = (tt: Timetable, kConnections: ConnectionIndex, destination: StopIndex): Journey[] =>
-  val rounds = (kConnections[destination] ?? {  }).keys()
+  val rounds = (kConnections[destination] ?? {}).keys()
 
   rounds.map(k =>
     val legs = getJourneyLegs(tt, kConnections, k, destination)

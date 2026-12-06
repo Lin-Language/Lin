@@ -1593,6 +1593,10 @@ fn escape_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            // Any other control character has no short escape in spec 2.5.1: write `\u{HH}` so it
+            // survives a reformat instead of landing raw in the source.
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\u{{{:X}}}", c as u32)),
             '$' if i + 1 < chars.len() && chars[i + 1] == '{' => {
                 // Escape ${ to prevent it being interpreted as string interpolation.
                 out.push_str("\\$");
@@ -1661,7 +1665,7 @@ pub fn fmt_type(ty: &TypeExpr) -> String {
                 .iter()
                 .map(|(k, v)| format!("\"{}\": {}", k, fmt_type(v)))
                 .collect();
-            format!("{{ {} }}", fs.join(", "))
+            if fs.is_empty() { "{}".to_string() } else { format!("{{ {} }}", fs.join(", ")) }
         }
         TypeExpr::IndexSig(key, value, _) => format!("{{ {}: {} }}", fmt_type(key), fmt_type(value)),
         TypeExpr::StringLit(s, _) => format!("\"{}\"", s),
@@ -1708,7 +1712,7 @@ fn fmt_pattern(pat: &Pattern) -> String {
             if let Some(r) = rest {
                 parts.push(format!("...{}", r));
             }
-            format!("{{ {} }}", parts.join(", "))
+            if parts.is_empty() { "{}".to_string() } else { format!("{{ {} }}", parts.join(", ")) }
         }
         Pattern::Array(pats, rest, _) => {
             let mut parts: Vec<String> = pats.iter().map(fmt_pattern).collect();
@@ -1878,6 +1882,7 @@ fn fmt_inline(expr: &Expr) -> String {
             }).collect();
             format!("[{}]", ss.join(", "))
         }
+        Expr::Object(fields, _, _) if fields.is_empty() => "{}".to_string(),
         Expr::Object(fields, _, _) => {
             let fs: Vec<String> = fields
                 .iter()
@@ -2004,21 +2009,20 @@ fn fmt_interp(parts: &[StringPart]) -> String {
     let mut out = String::from('"');
     for p in parts {
         match p {
-            StringPart::Literal(s) => {
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        _ => out.push(ch),
+            StringPart::Literal(s) => out.push_str(&escape_string(s)),
+            StringPart::Expr(e) => {
+                // Inner expression uses fmt_expr at no particular indent. An interpolation must
+                // stay on one source line (the lexer does not continue a `${ ... }` across a
+                // newline), so when the width/author-driven layout would break a literal inside
+                // it (an array of more than 4 atoms, say) fall back to the single-line rendering.
+                let mut inner = fmt_expr(e, false, "");
+                if inner.contains('\n') {
+                    let inline = fmt_inline(e);
+                    if !inline.contains('\n') {
+                        inner = inline;
                     }
                 }
-            }
-            StringPart::Expr(e) => {
-                // Inner expression uses fmt_expr at no particular indent.
-                out.push_str(&format!("${{{}}}", fmt_expr(e, false, "")));
+                out.push_str(&format!("${{{}}}", inner));
             }
         }
     }
@@ -3241,5 +3245,41 @@ mod tests {
             assert_eq!(out, src, "formatter changed {src:?}");
             assert_eq!(out, format(&out), "formatter not idempotent for {src:?}");
         }
+    }
+    /// An array literal of more than four atoms is laid out one element per line; inside a
+    /// `${ ... }` that produced a newline the lexer cannot continue across (the formatted file no
+    /// longer compiled, and a second pass corrupted it further). An interpolation stays on one line.
+    #[test]
+    fn interpolated_long_array_stays_on_one_line() {
+        let src = "val s = \"a ${toString([1, 2, 3, 4, 5])} b ${f([1, 1, 2, 2, 1], [3, 1, 3, 2, 1])}\"\n";
+        let out = format(src);
+        assert_eq!(out.trim_end().lines().count(), 1, "interpolation was broken across lines:\n{out}");
+        // `format` asserts the re-parse is free of diagnostics, including those of the `${ }` parts.
+        assert_eq!(out, format(&out), "formatter not idempotent:\n{out}");
+    }
+
+    /// An escaped `\${` in a literal part must stay escaped, or the reformatted program interpolates.
+    #[test]
+    fn interpolation_keeps_escaped_dollar_brace() {
+        let src = "val s = \"\\${a} ${b}\"\n";
+        let out = format(src);
+        assert_eq!(out, src, "formatter changed the escape:\n{out}");
+    }
+
+    /// An empty object inside an interpolation prints as `{}`, not `{  }`.
+    #[test]
+    fn interpolated_empty_object_is_compact() {
+        let src = "val s = \"a ${f({})} b\"\n";
+        assert_eq!(format(src), src);
+    }
+    /// Control characters in a string literal are re-escaped (`\0`, `\u{1}`, ...) rather than written
+    /// raw into the source, and an empty object type / pattern prints as `{}`.
+    #[test]
+    fn control_characters_are_escaped_and_empty_objects_compact() {
+        let src = "val s = \"a\\0b\\u{1}c\\u{7F}d\"\n";
+        let out = format(src);
+        assert_eq!(out, src, "control characters were not re-escaped:\n{out:?}");
+        let src2 = "val f = (x: {}) => 1\nval {} = f({})\n";
+        assert_eq!(format(src2), src2);
     }
 }

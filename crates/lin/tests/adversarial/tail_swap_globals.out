@@ -1,0 +1,8 @@
+swap {"x": 2, "name": "b"} {"x": 1, "name": "a"}
+alias {"x": 1, "name": "a"} {"x": 50, "name": "b"}
+swapN null {"x": 1, "tag": "q"}
+swapArr [{"x": 50, "name": "b"}]
+swapE 2 7 7 2
+list 15
+old {"x": 0, "name": "g"} gp {"x": 5, "name": "five"} gn {"x": 1, "tag": "t"} ev 4 count 1
+gnn {"x": 1, "tag": "t"} gn null

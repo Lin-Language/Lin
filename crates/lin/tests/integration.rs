@@ -36679,6 +36679,23 @@ fn test_invalid_string_escapes_rejected() {
     }
 }
 
+/// Diagnostics from inside a `${ ... }` interpolation (a bad escape in a nested string, a malformed
+/// expression, a second expression) used to be dropped with the sub-parser: the expression compiled
+/// to `null` and the program printed `null` instead of failing.
+#[test]
+fn test_interpolation_errors_are_reported() {
+    for (interp, msg) in [
+        (r#""A ${"a\u0001b"} B""#, "invalid unicode escape"),
+        (r#""A ${"x\qy"} B""#, "unknown escape sequence `\\q`"),
+        (r#""A ${1 +} B""#, "unexpected token"),
+        (r#""A ${} B""#, "unexpected token"),
+        (r#""A ${1 2} B""#, "holds exactly one expression"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nprint({interp})\n"));
+        assert!(err.contains(msg), "interpolation {interp}: expected `{msg}`, got:\n{err}");
+    }
+}
+
 #[test]
 fn test_valid_string_escapes_accepted() {
     let output = run(r#"import { print } from "std/io"
@@ -43707,4 +43724,133 @@ print(toString(ap((x: AnyVal): AnyVal => frozen(x), "via${length([1,2])}")))
         }
     }
     assert_eq!(base, run_asan_case(SRC, false, true, false).expect("insert build"));
+}
+
+#[test]
+fn test_anyval_function_too_few_args_is_a_checker_error() {
+    // #347: params + return all AnyVal used to bypass the arity check (garbage read / segfault).
+    for call in ["id()", "h3(1)", "h3(1, 2)"] {
+        let out = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\n\
+             val id = (a: AnyVal): AnyVal => a\n\
+             val h3 = (a: AnyVal, b: AnyVal, c: AnyVal): AnyVal => c\n\
+             print(\"${{{call}}}\")\n"
+        ));
+        assert!(out.contains("Too few arguments"), "{call}: got: {out}");
+    }
+}
+
+#[test]
+fn test_from_json_missing_target_type_is_a_checker_error() {
+    let out = run_expect_err(
+        "import { print } from \"std/io\"\nimport { fromJson } from \"std/json\"\nprint(\"${fromJson(\"1\")}\")\n",
+    );
+    assert!(out.contains("Too few arguments: expected at least 2, got 1"), "got: {out}");
+}
+
+#[test]
+fn test_no_opt_build_some_over_empty_array_literal() {
+    // #350: the `__cls_wrapb_` wrapper passed a boxed `ptr` for a `Never`-typed (i8 placeholder)
+    // callback param, which the LLVM verifier rejects in unoptimised builds.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_noopt_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_noopt_{}", id));
+    fs::write(
+        &src_path,
+        "import { print } from \"std/io\"\nimport { some, every } from \"std/iter\"\n\
+         print(\"${some([], x => true)}\")\nprint(\"${every([], x => false)}\")\n",
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "LIN_NO_OPT build failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), vec!["false", "true"]);
+}
+
+#[test]
+fn test_zero_arg_call_through_function_typed_value() {
+    // The bare `Function` annotation accepts any arity; `f()` on a zero-param lambda must call it
+    // directly, not take the default-fill descriptor path (null descriptor => crash).
+    let out = run(r#"
+import { print } from "std/io"
+val run = (f: Function): AnyVal => f()
+print("${run(() => 42)}")
+val run2 = (f: Function): AnyVal => f(1, 2)
+print("${run2((a: Int32, b: Int32) => a + b)}")
+"#);
+    assert_eq!(out, vec!["42".to_string(), "3".to_string()]);
+}
+
+#[test]
+fn test_type_variable_callee_arity_mismatch_is_a_user_error() {
+    // `f` is a type variable at check time; the 2-param argument is only seen after
+    // specialisation. That must be a normal diagnostic, not a panic or a garbage read.
+    let out = run_expect_err(
+        r#"
+import { print } from "std/io"
+val call1 = (f) => f(1)
+val two = (a: Int32, b: Int32): Int32 => a + b
+print("${call1(two)}")
+"#,
+    );
+    assert!(out.contains("Too few arguments: expected at least 2, got 1"), "got: {out}");
+    assert!(!out.contains("panicked"), "got: {out}");
+}
+
+#[test]
+fn test_defaulted_anyval_function_too_many_args_is_a_checker_error() {
+    let out = run_expect_err(
+        "import { print } from \"std/io\"\nval d = (a: AnyVal = null): AnyVal => a\nprint(\"${d(1, 2)}\")\n",
+    );
+    assert!(out.contains("Too many arguments"), "got: {out}");
+}
+
+// #369: a Stream used ONCE inside the argument of an overloaded AnyVal wrapper (`toString`,
+// `length`) must not be counted as consumed twice (the retried argument inference used to leave
+// the first attempt's consumption behind).
+#[test]
+fn test_stream_single_use_in_tostring_length_arg_accepted() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { take, repeat } from "std/iter"
+val a = repeat("cd", 2)
+print(toString(a.take(5)))
+val b = repeat("cd", 2)
+print(length(b.take(5)))
+val d = repeat("cd", 2)
+print("${toString(d.take(5))}")
+"#;
+    let (ok, out) = check_source(src);
+    assert!(ok, "single use inside toString/length arg must type-check:\n{}", out);
+}
+
+#[test]
+fn test_stream_reuse_after_tostring_arg_still_rejected() {
+    // Real reuse stays rejected through every wrapper shape that used to double-count.
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { take, repeat } from "std/iter"
+val a = repeat("cd", 2)
+"#;
+    for use_twice in [
+        "print(toString(a.take(5)))\nprint(toString(a.take(5)))\n",
+        "print(length(a.take(5)))\nprint(length(a.take(5)))\n",
+        "print(\"${toString(a.take(5))}\")\nprint(\"${toString(a.take(5))}\")\n",
+    ] {
+        let src = format!("{prelude}{use_twice}");
+        let (ok, out) = check_source(&src);
+        assert!(!ok, "real reuse must still be rejected:\n{src}\n{out}");
+        assert!(out.contains("used after it was consumed"), "{src}\n{out}");
+    }
+
 }

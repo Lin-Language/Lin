@@ -507,7 +507,7 @@ Left-pad `s` with `pad` until it is at least `width` characters wide.
 - **`s`** — the string to pad.
 - **`width`** — the minimum target width.
 - **`pad`** — the padding string repeated on the left (default a single space).
-- **Returns** `s` padded on the left, or `s` unchanged if it is already at least `width` wide.
+- **Returns** `s` padded on the left, or `s` unchanged if it is already at least `width` wide (or `pad` is empty).
 
 **Example:**
 
@@ -531,7 +531,7 @@ Right-pad `s` with `pad` until it is at least `width` characters wide.
 - **`s`** — the string to pad.
 - **`width`** — the minimum target width.
 - **`pad`** — the padding string repeated on the right (default a single space).
-- **Returns** `s` padded on the right, or `s` unchanged if it is already at least `width` wide.
+- **Returns** `s` padded on the right, or `s` unchanged if it is already at least `width` wide (or `pad` is empty).
 
 **Example:**
 

@@ -365,6 +365,7 @@ impl TypedExpr {
                 } else {
                     crate::types::LambdaSet::singleton(*lambda_id)
                 },
+                opaque: false,
             },
             TypedExpr::MakeObject { ty, .. } => ty.clone(),
             TypedExpr::MakeArray { ty, .. } => ty.clone(),

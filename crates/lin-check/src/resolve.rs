@@ -612,10 +612,7 @@ fn resolve_named_cycle(
         "Error" => Ok(error_type()),
         // Function is an opaque type annotation — any arity is acceptable.
         // Params and ret use TypeVar(u32::MAX) so compat check treats it as accepting any function.
-        "Function" => Ok(Type::func(
-            vec![Type::TypeVar(u32::MAX)],
-            Type::TypeVar(u32::MAX),
-        )),
+        "Function" => Ok(Type::opaque_function()),
         // Iterator without type argument: use Json wildcard element type
         "Iterator" => Ok(Type::Iterator(Box::new(any_val_type()))),
         // Shared without a type argument: Shared<Json>. The opaque shared-mutable-state box
@@ -714,11 +711,12 @@ pub(crate) fn expand_named_body(
             }
             Ok(Type::sealed_object(out))
         }
-        Type::Function { params, ret, required, lset } => Ok(Type::Function {
+        Type::Function { params, ret, required, lset, opaque } => Ok(Type::Function {
             params: params.iter().map(|p| expand_named_body(p, env, visiting)).collect::<Result<_, _>>()?,
             ret: Box::new(expand_named_body(ret, env, visiting)?),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         }),
         Type::Iterator(inner) => Ok(Type::Iterator(Box::new(expand_named_body(inner, env, visiting)?))),
         Type::Stream(inner) => Ok(Type::Stream(Box::new(expand_named_body(inner, env, visiting)?))),
@@ -824,6 +822,7 @@ fn substitute(
             ret,
             required,
             lset,
+            opaque,
         } => Ok(Type::Function {
             params: fn_params
                 .iter()
@@ -832,6 +831,7 @@ fn substitute(
             ret: Box::new(substitute(ret, params, args, env, visiting)?),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         }),
         Type::Iterator(inner) => Ok(Type::Iterator(Box::new(substitute(inner, params, args, env, visiting)?))),
         Type::Stream(inner) => Ok(Type::Stream(Box::new(substitute(inner, params, args, env, visiting)?))),
