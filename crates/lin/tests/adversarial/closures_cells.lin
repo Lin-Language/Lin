@@ -1,0 +1,79 @@
+import { print, args } from "std/io"
+import { toString } from "std/string"
+import { push, length, sort, slice, reverse } from "std/array"
+import { map, filter, reduce, range, for, flatMap, find, while } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+type N = { "x": Int32, "tag": String | Null }
+
+val mkCounter = (): () => P =>
+  var c: P = { "x": 0, "name": "ctr" }
+  () =>
+    c = { "x": c["x"] + 1, "name": c["name"] }
+    c
+
+val mkAcc = (init: N | Null): (N) => N | Null =>
+  var cur: N | Null = init
+  (n: N) =>
+    val prev = cur
+    cur = n
+    prev
+
+val compose = <A, B, C>(f: (A) => B, g: (B) => C): (A) => C =>
+  (a: A) => g(f(a))
+
+val twice = <T>(f: (T) => T): (T) => T =>
+  (t: T) => f(f(t))
+
+val mkAdders = (): ((P) => P)[] =>
+  [1, 2, 3].map(k => (p: P) => { "x": p["x"] + k, "name": p["name"] })
+
+val capArr = (): () => P[] =>
+  val xs: P[] = [{ "x": 1, "name": "a" }]
+  () =>
+    xs.push({ "x": length(xs) + 1, "name": "z" })
+    xs
+
+val body = (i: Int32): Null =>
+  val c = mkCounter()
+  val a = c()
+  val b = c()
+  val d = c()
+  print("ctr ${toString(a)} ${toString(b)} ${toString(d)}")
+  a["x"] = 99
+  print("ctr2 ${toString(c())} ${toString(a)}")
+  val acc = mkAcc(null)
+  print("acc ${toString(acc({ "x": 1, "tag": null }))} ${toString(acc({ "x": 2, "tag": "s" }))} ${toString(acc({ "x": 3, "tag": "u" }))}")
+  val inc = (p: P): P => { "x": p["x"] + 1, "name": p["name"] }
+  val dbl = (p: P): String => "${p["name"]}${p["x"]}"
+  val h = compose(inc, dbl)
+  print("compose ${h({ "x": 1, "name": "n" })}")
+  val t4 = twice(twice(inc))
+  print("twice ${toString(t4({ "x": 0, "name": "t" }))}")
+  val adders = mkAdders()
+  val res = adders.map(f => f({ "x": 10, "name": "ad" }))
+  print("adders ${toString(res)}")
+  val fold = adders.reduce({ "x": 0, "name": "f" }, (ac2, f) => f(ac2))
+  print("fold ${toString(fold)}")
+  val ca = capArr()
+  val r1 = ca()
+  val r2 = ca()
+  print("capArr ${toString(r1)} ${toString(r2)} ${length(r1)}")
+  var i2 = 0
+  var parts: N[] = []
+  while(() =>
+    parts.push({ "x": i2, "tag": if i2 % 2 == 0 then "e" else null })
+    i2 = i2 + 1
+    i2 < 4
+  )
+  print("while ${toString(parts)}")
+  val nested = (n: Int32): () => () => N =>
+    val base: N = { "x": n, "tag": "n${n}" }
+    () => () => base
+  val nn = nested(5)()()
+  nn["x"] = 6
+  print("nested ${toString(nn)}")
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))

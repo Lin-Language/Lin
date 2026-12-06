@@ -1,0 +1,55 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length, sort } from "std/array"
+import { map, filter, reduce, range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+
+var counter: P = { "x": 0, "name": "c" }
+var items: P[] = []
+
+val bump = (): Null =>
+  counter = { "x": counter["x"] + 1, "name": "${counter["name"]}!" }
+  null
+
+val addItem = (p: P): Null =>
+  items.push(p)
+  null
+
+val t1 = (): Null =>
+  val before = counter
+  bump()
+  bump()
+  print("before ${toString(before)} after ${toString(counter)}")
+  val f = () => counter
+  val snap = f()
+  bump()
+  print("snap ${toString(snap)} now ${toString(counter)}")
+  null
+
+val t2 = (): Null =>
+  var local: P = { "x": 10, "name": "l" }
+  val inc = () =>
+    local = { "x": local["x"] + 1, "name": "l2" }
+    null
+  val r = local
+  inc()
+  inc()
+  print("r ${toString(r)} local ${toString(local)}")
+  null
+
+val t3 = (): Null =>
+  val xs: P[] = [{ "x": 3, "name": "c" }, { "x": 1, "name": "a" }, { "x": 2, "name": "b" }]
+  val s = xs.sort((a, b) => a["x"] - b["x"])
+  print("sorted ${toString(s)} orig ${toString(xs)}")
+  val m = xs.map(p => { "x": p["x"] * 2, "name": p["name"] })
+  m[0]["x"] = 100
+  print("m ${toString(m)} xs ${toString(xs)}")
+  null
+
+t1()
+t2()
+t3()
+addItem({ "x": 1, "name": "z" })
+addItem({ "x": 2, "name": "y" })
+print(toString(items))
