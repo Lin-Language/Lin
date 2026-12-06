@@ -890,6 +890,22 @@ pub(crate) fn lower_match(
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
     let mut sum_mat_arms = 0usize;
     let mut other_arms = 0usize;
+    // `T | Null` sealed-record scrutinee: arms that merely re-read it (each re-read took its own owning retain) and arms that
+    // are `Null`; any other arm shape is left to the existing ownership rules
+    let mut nullable_reread_arms = 0usize;
+    // A boxed-union result with a `T | Null` sealed-record arm: that arm is boxed by the RETAINING `lin_box_record` (its own +1,
+    // independent of the arm's own read), a scalar arm by a fresh box, a `Null` arm by the immortal null box, so every
+    // such arm gives the merge an owned box and the arm's own raw read is released with the arm (#348: `get<T, D>` leaked the
+    // read and the box per call).
+    let nr_boxed_result = is_union_ty(result_type)
+        && !is_nullable_sealed_record(result_type)
+        && !crate::repr::sum_type_eligible(result_type)
+        && !is_nullable_sum(result_type)
+        // a self-recursive `Node | Null` result is boxed without a retain (`NullableRecordBox` returns the same raw pointer), so its
+        // arm does not own an independent +1 the way `lin_box_record` gives one
+        && !crate::repr::is_named_nullable_union(result_type)
+        && arms.iter().any(|a| is_nullable_sealed_record(&a.body.ty()));
+    let mut nullable_other_arms = 0usize;
     // True while EVERY arm that reached the merge was a CONCRETE (non-union) heap/scalar value boxed
     // into the union result by `coerce_to_slot_type`: such an arm box wraps the arm's own +1 (the
     // read-retained inner is kept with it), so the merged box is solely owned here (#272: the generic
@@ -1030,6 +1046,27 @@ pub(crate) fn lower_match(
                 || is_nullable_sealed_record(&scrut_ty)
                 || is_nullable_sum(&scrut_ty)
                 || branch_owned;
+            if is_nullable_sealed_record(&scrut_ty) {
+                if arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut {
+                    nullable_reread_arms += 1;
+                    if matches!(arm_ty, Type::Null) && !builder.is_const_def(arm_val) && !builder.is_owned_in_current_scope(arm_val) {
+                        // the `is Null => u` arm: null at runtime, but it takes the same null-safe reference as the others
+                        builder.emit(Instruction::Retain { val: arm_val, ty: result_type.clone() });
+                    }
+                } else if matches!(arm_ty, Type::Null) {
+                    // a `Null`-narrowed read of the scrutinee: null at runtime, but it takes the same null-safe reference as the
+                    // other arms so every merge operand holds one (see `coerce_if_branch`)
+                    if !builder.is_const_def(arm_val) && !builder.is_owned_in_current_scope(arm_val) {
+                        builder.emit(Instruction::Retain { val: arm_val, ty: result_type.clone() });
+                    }
+                } else if builder.is_owned_in_current_scope(arm_val) || builder.is_owned_in_current_scope(arm_raw) {
+                    // a value this arm owns (a narrowed re-read with its own retain, a fresh literal): its +1 is kept across the
+                    // arm's scope pop, so the merge must own it
+                    nullable_reread_arms += 1;
+                } else {
+                    nullable_other_arms += 1;
+                }
+            }
             if !retaining_box
                 && (arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut)
             {
@@ -1058,7 +1095,12 @@ pub(crate) fn lower_match(
                 && matches!(arm_ty,
                     Type::Null | Type::Str | Type::Array(_) | Type::Map { .. }
                     | Type::Object { sealed: false, .. });
-            if !concrete_boxed_arm {
+            let nr_box_arm = nr_boxed_result && !branch_owned && arm_val != arm_raw && is_nullable_sealed_record(&arm_ty);
+            let nr_fresh_scalar_arm = nr_boxed_result
+                && !branch_owned
+                && arm_val != arm_raw
+                && matches!(lin_check::classify::classify(&arm_ty), lin_check::classify::TypeClass::Scalar);
+            if !(concrete_boxed_arm || nr_box_arm || nr_fresh_scalar_arm || (nr_boxed_result && matches!(arm_ty, Type::Null))) {
                 all_arms_fresh_concrete_box = false;
             }
             // Slots this arm rebound survive the arm scope pop (their +1 transfers up to the
@@ -1071,6 +1113,11 @@ pub(crate) fn lower_match(
                 ns_keep.extend(reassigned_keep);
                 builder.pop_scope_releasing_keep(&ns_keep);
             } else if sum_materialized {
+                let mut k = vec![arm_val];
+                k.extend(reassigned_keep);
+                builder.pop_scope_releasing_keep(&k);
+            } else if nr_box_arm {
+                // the box owns its own +1: release the arm's raw read with the arm
                 let mut k = vec![arm_val];
                 k.extend(reassigned_keep);
                 builder.pop_scope_releasing_keep(&k);
@@ -1109,9 +1156,13 @@ pub(crate) fn lower_match(
     // ADR-099: every `S | Null` arm value carries its own +1 (or is null), so the merge owns it.
     if is_rc_type(result_type) || branch_owned {
         builder.register_owned(result_dst, result_type.clone());
+    } else if is_nullable_sealed_record(result_type) && is_nullable_sealed_record(&scrut_ty) && nullable_reread_arms > 0 && nullable_other_arms == 0 {
+        // every arm is `null` or a re-read of the `T | Null` scrutinee, which took its own owning retain: the merge owns it
+        // (a match with only `else => v0` leaked that reference per evaluation)
+        builder.register_owned(result_dst, result_type.clone());
     } else if is_union_ty(result_type)
         && !crate::repr::sum_type_eligible(result_type)
-        && other_arms > 0
+        && (other_arms > 0 || nr_boxed_result)
         && sum_mat_arms == 0
         && all_arms_fresh_concrete_box
     {
