@@ -36,7 +36,7 @@ Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and search for "Lin":
 |---|---|
 | **Lin: Build** | Compile the active `.lin` file to a native binary. |
 | **Lin: Run** | Compile and run the active `.lin` file. |
-| **Lin: Test** (beaker button) | On a `*.test.lin` file, run that file; on any other `.lin` file, run the `*.test.lin` suites under its directory. |
+| **Lin: Test** (beaker button) | On a `*.test.lin` file, run that file; on any other `.lin` file, run the same `*.test.lin` files `lin test <dir>` would for its directory (recursively, including dot-dirs, `node_modules` and `target`). |
 | **Lin: Test File** / **Lin: Test Project** | Run the active test file, or every suite in the project, via the Test Explorer. |
 | **Lin: Format** | Format the active `.lin` file. |
 | **Lin: Install `lin` on PATH** | Symlink the bundled `lin` into `~/.local/bin` for use in any terminal. |
@@ -53,11 +53,11 @@ These are VS Code's built-in Testing shortcuts (`Cmd` instead of `Ctrl` on macOS
 |---|---|
 | `Ctrl+;` `L` | **Test: Rerun Last Run** — repeat the last run, however it was started (CodeLens, beaker, gutter, palette). |
 | `Ctrl+;` `F` | **Test: Run Tests in Current File**. |
-| `Ctrl+;` `C` | **Test: Run Test at Cursor** — the test or suite the cursor is in. |
+| `Ctrl+;` `C` | **Test: Run Test at Cursor** — the `test(...)` or `suite(...)` call the cursor is in (anywhere inside it). |
 | `Ctrl+;` `A` | **Test: Run All Tests** (every test controller, not only Lin's). |
 | `Ctrl+;` `E` | **Test: Rerun Failed Tests**. |
 
-Starting a run of the same tests again while one is still in flight stops the earlier one first.
+Starting a run of the same tests again while one is still in flight stops the earlier one first (its unfinished tests show as skipped). Tests whose names are only known at run time (e.g. `test("case ${n}")`) keep their Testing-view entries across saves, so a rerun still finds them.
 
 A **Get Started with Lin** walkthrough (Help → Welcome) guides you through installing `lin`, writing a first program, and running it.
 

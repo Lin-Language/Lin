@@ -55,12 +55,20 @@ function makeController(id) {
     },
     createTestRun(request) {
       const run = {
-        request, states: new Map(), output: "", ended: false,
-        enqueued(i) { this.states.set(i.id, "enqueued"); },
-        started(i) { this.states.set(i.id, "started"); },
-        passed(i) { this.states.set(i.id, "passed"); },
-        failed(i) { this.states.set(i.id, "failed"); },
-        errored(i) { this.states.set(i.id, "errored"); },
+        request, states: new Map(), history: [], output: "", ended: false,
+        // Reports after end() are recorded (not thrown: the handler swallows errors from its
+        // record parsing) so tests can assert there are none.
+        set(i, st) {
+          if (this.ended) this.lateReports.push([i.id, st]);
+          this.states.set(i.id, st); this.history.push([i.id, st]);
+        },
+        lateReports: [],
+        enqueued(i) { this.set(i, "enqueued"); },
+        started(i) { this.set(i, "started"); },
+        passed(i) { this.set(i, "passed"); },
+        failed(i) { this.set(i, "failed"); },
+        errored(i) { this.set(i, "errored"); },
+        skipped(i) { this.set(i, "skipped"); },
         appendOutput(t) { this.output += t; },
         end() { this.ended = true; if (this.onEnd) this.onEnd(); },
       };
@@ -99,8 +107,12 @@ function resolveWorkbenchId(id) {
 const serviceCalls = [];
 let lastRunIds;
 const tokens = [];
+// How many upcoming service calls to "drop": resolve without running anything, as the real
+// service does when an id isn't in its collection yet.
+let serviceDrops = 0;
 function serviceRunById(group, ...ids) {
   serviceCalls.push({ group, ids });
+  if (serviceDrops > 0) { serviceDrops--; return Promise.resolve(undefined); }
   lastRunIds = ids;
   const resolved = ids.map(resolveWorkbenchId);
   const profile = profiles.find((p) => p.isDefault && p.kind === vscode.TestRunProfileKind.Run);
@@ -143,8 +155,12 @@ vscode.commands.executeCommand = async (id, ...args) => {
 vscode.window.showWarningMessage = (m) => warnings.push(m);
 vscode.window.showErrorMessage = (m) => errors.push(m);
 vscode.window.setStatusBarMessage = () => {};
+const watcherHandlers = {};
 vscode.workspace.createFileSystemWatcher = () => ({
-  onDidCreate() {}, onDidChange() {}, onDidDelete() {}, dispose() {},
+  onDidCreate(fn) { watcherHandlers.create = fn; },
+  onDidChange(fn) { watcherHandlers.change = fn; },
+  onDidDelete(fn) { watcherHandlers.delete = fn; },
+  dispose() {},
 });
 vscode.workspace.onDidOpenTextDocument = () => ({ dispose() {} });
 vscode.workspace.openTextDocument = async (uri) => {
@@ -152,8 +168,21 @@ vscode.workspace.openTextDocument = async (uri) => {
   return { getText: () => text };
 };
 
+// The run handler spawns `linBin`. Rather than making the fake `lin` script executable (a
+// shebang breaks with spaces in the node path, and isn't portable), we hand the handler a sentinel
+// linBin and route it to `node <script>` here.
+const cp = require("child_process");
+const FAKE_LIN = "fake-lin-sentinel";
+const realSpawn = cp.spawn;
+cp.spawn = (cmd, args, opts) => cmd === FAKE_LIN
+  ? realSpawn(process.execPath, [fakeLinScript, ...args], opts)
+  : realSpawn(cmd, args, opts);
+
 const { _test } = require(path.join(__dirname, "..", "client.js"));
-const { setupTestController, registerTestCommands, workbenchTestId, runScopeKey, testTreeSyncDelay, TEST_GROUP_RUN } = _test;
+const {
+  setupTestController, registerTestCommands, workbenchTestId, runScopeKey, testTreeSyncDelay,
+  TEST_GROUP_RUN, collectLinTestFiles,
+} = _test;
 
 // --- Fixtures --------------------------------------------------------------------------------
 
@@ -167,6 +196,7 @@ fs.writeFileSync(fileA, [
   '  test("subs", () => [ expect(1 - 1).toBe(0) ]),',
   "])",
   'test("loose", () => [ expect(true).toBe(true) ])',
+  '[1, 2].map(n => test("case ${n}", () => [ expect(n > 0).toBe(true) ]))',
   "",
 ].join("\n"));
 const fileB = path.join(proj, "sub", "b.test.lin");
@@ -177,8 +207,8 @@ fs.writeFileSync(mainLin, 'print("hi")\n');
 // A fake `lin test`: records its argv, optionally sleeps, then reports a passing test record for
 // every `--filter-test` name (or, unfiltered, every `test("…")` in the files it was given).
 const argvLog = path.join(tmp, "argv.log");
-const fakeLin = path.join(tmp, "fake-lin");
-fs.writeFileSync(fakeLin, `#!${process.execPath}
+const fakeLinScript = path.join(tmp, "fake lin.js"); // a space on purpose
+fs.writeFileSync(fakeLinScript, `
 const fs = require("fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args) + "\\n");
@@ -190,18 +220,21 @@ for (let i = 1; i < args.length; i++) {
 }
 const emit = () => {
   for (const f of files) {
+    // Interpolated names expand like the real runner would: case \${n} -> case 1, case 2.
     const names = filters.length ? filters
-      : [...fs.readFileSync(f, "utf8").matchAll(/test\\("([^"]*)"/g)].map((m) => m[1]);
+      : [...fs.readFileSync(f, "utf8").matchAll(/test\\("([^"]*)"/g)].flatMap((m) =>
+          m[1].includes("\${n}") ? [1, 2].map((n) => m[1].replace("\${n}", n)) : [m[1]]);
     for (const name of names) {
       console.log(JSON.stringify({ event: "test", file: f, name, status: "pass", durationMs: 1 }));
     }
     console.log(JSON.stringify({ event: "file", file: f, status: "pass" }));
   }
 };
+// FAKE_LIN_FLUSH_ON_TERM: like a dying runner, flush (passing) results when killed.
+if (process.env.FAKE_LIN_FLUSH_ON_TERM) process.on("SIGTERM", () => { emit(); process.exit(0); });
 const delay = Number(process.env.FAKE_LIN_DELAY_MS || 0);
 if (delay) setTimeout(emit, delay); else emit();
 `);
-fs.chmodSync(fakeLin, 0o755);
 const readArgv = () => fs.existsSync(argvLog)
   ? fs.readFileSync(argvLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
   : [];
@@ -209,7 +242,7 @@ const readArgv = () => fs.existsSync(argvLog)
 // --- Harness ---------------------------------------------------------------------------------
 
 const context = { subscriptions: [] };
-setupTestController(context, fakeLin);
+setupTestController(context, FAKE_LIN);
 registerTestCommands(context, controller);
 
 const tests = [];
@@ -220,6 +253,8 @@ function reset() {
   warnings.length = 0; errors.length = 0;
   if (fs.existsSync(argvLog)) fs.unlinkSync(argvLog);
   delete process.env.FAKE_LIN_DELAY_MS;
+  delete process.env.FAKE_LIN_FLUSH_ON_TERM;
+  serviceDrops = 0;
 }
 const cmd = (id) => {
   const fn = registered.get(id);
@@ -255,7 +290,9 @@ test("lin.testFile runs the active file through the test service", async () => {
   assert.deepStrictEqual(serviceCalls, [{ group: 2, ids: [`lin\0${fileA}`] }]);
   assert.strictEqual(runs.length, 1);
   assert.deepStrictEqual(readArgv(), [["test", fileA, "--reporter", "json"]]);
-  assert.deepStrictEqual(passedIds(runs[0]), [idOf(fileA, "adds"), idOf(fileA, "loose"), idOf(fileA, "subs")]);
+  assert.deepStrictEqual(passedIds(runs[0]), [
+    idOf(fileA, "adds"), idOf(fileA, "case 1"), idOf(fileA, "case 2"), idOf(fileA, "loose"), idOf(fileA, "subs"),
+  ]);
   assert.ok(runs[0].ended);
 });
 
@@ -354,8 +391,28 @@ test("starting the same scope again supersedes (kills) the earlier run", async (
   assert.strictEqual(runs.length, 2);
   assert.ok(runs[0].ended && runs[1].ended);
   assert.deepStrictEqual(passedIds(runs[0]), []);
+  assert.strictEqual(runs[0].states.get(idOf(fileA, "loose")), "skipped");
   assert.deepStrictEqual(passedIds(runs[1]), [idOf(fileA, "loose")]);
   assert.deepStrictEqual(errors, [], "a superseded run must not report 'no tests ran'");
+});
+
+test("a superseded run ends at once and ignores what its dying child still flushes", async () => {
+  process.env.FAKE_LIN_DELAY_MS = "5000";
+  process.env.FAKE_LIN_FLUSH_ON_TERM = "1";
+  const first = cmd("lin.runTest")(fileUriString(fileA), "adds");
+  while (runs.length < 1) await new Promise((r) => setTimeout(r, 10));
+  await new Promise((r) => setTimeout(r, 150)); // let the child install its SIGTERM handler
+  process.env.FAKE_LIN_DELAY_MS = "0";
+  const second = cmd("lin.runTest")(fileUriString(fileA), "adds");
+  while (runs.length < 2) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(runs[0].ended, "the superseded run is ended when superseded, not when its child exits");
+  await Promise.all([first, second]);
+  await new Promise((r) => setTimeout(r, 200)); // the killed child's flush has arrived by now
+  const id = idOf(fileA, "adds");
+  assert.deepStrictEqual(runs[0].history.filter(([i]) => i === id).map(([, st]) => st), ["enqueued", "skipped"]);
+  assert.strictEqual(runs[1].states.get(id), "passed");
+  assert.ok(/Superseded/.test(runs[0].output));
+  for (const r of runs) assert.deepStrictEqual(r.lateReports, [], "nothing is reported after a run ends");
 });
 
 test("a different scope does not cancel an in-flight run", async () => {
@@ -368,7 +425,7 @@ test("a different scope does not cancel an in-flight run", async () => {
   assert.deepStrictEqual(passedIds(runs[1]), [idOf(fileB, "bee")]);
 });
 
-test("Stop (the service's token) kills the run without a 'no tests ran' error", async () => {
+test("Stop (the service's token) ends the run with its tests skipped, no 'no tests ran' error", async () => {
   process.env.FAKE_LIN_DELAY_MS = "5000";
   const t0 = Date.now();
   const p = cmd("lin.testFile")(vscode.Uri.file(fileB));
@@ -378,7 +435,105 @@ test("Stop (the service's token) kills the run without a 'no tests ran' error", 
   await p;
   assert.ok(Date.now() - t0 < 4000);
   assert.ok(runs[0].ended);
+  assert.strictEqual(runs[0].states.get(idOf(fileB, "bee")), "skipped");
   assert.deepStrictEqual(errors, []);
+});
+
+test("an on-demand item (interpolated name) survives a save, so Rerun Last Run still runs it", async () => {
+  await cmd("lin.runTest")(fileUriString(fileA), "case 1");
+  assert.deepStrictEqual(passedIds(runs[0]), [idOf(fileA, "case 1")]);
+  // Save: the watcher re-reads the file and rebuilds its children from the text.
+  watcherHandlers.change(vscode.Uri.file(fileA));
+  await new Promise((r) => setTimeout(r, 20));
+  await rerunLastRun(); // asserts every replayed id still names an item
+  assert.strictEqual(runs.length, 2);
+  assert.deepStrictEqual(passedIds(runs[1]), [idOf(fileA, "case 1")]);
+  assert.deepStrictEqual(readArgv()[1], ["test", fileA, "--reporter", "json", "--filter-test", "case 1"]);
+});
+
+test("on-demand suite members also survive a save", async () => {
+  await cmd("lin.runSuite")(fileUriString(fileA), "ghost", ["ghost member"]);
+  watcherHandlers.change(vscode.Uri.file(fileA));
+  await new Promise((r) => setTimeout(r, 20));
+  await rerunLastRun();
+  assert.strictEqual(runs.length, 2);
+  assert.deepStrictEqual(readArgv()[1], ["test", fileA, "--reporter", "json", "--filter-test", "ghost member"]);
+});
+
+test("a whole-file run prunes on-demand names the file no longer reports", async () => {
+  await cmd("lin.runTest")(fileUriString(fileA), "renamed away");
+  const fileItem = controller.items.get(fileA);
+  const has = (name) => {
+    let f = false;
+    const walk = (it) => it.children.forEach((c) => { if (c.id === idOf(fileA, name)) f = true; walk(c); });
+    walk(fileItem);
+    return f;
+  };
+  assert.ok(has("renamed away"));
+  await cmd("lin.testFile")(vscode.Uri.file(fileA));
+  assert.ok(!has("renamed away"), "stale on-demand item is dropped");
+  assert.ok(has("case 1"), "a name the run did report is kept");
+  watcherHandlers.change(vscode.Uri.file(fileA));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(!has("renamed away"), "and is not re-attached on the next refresh");
+});
+
+test("if the service doesn't start the run, retry once", async () => {
+  serviceDrops = 1;
+  await cmd("lin.runTest")(fileUriString(fileA), "adds");
+  assert.strictEqual(serviceCalls.length, 2);
+  assert.deepStrictEqual(passedIds(runs[0]), [idOf(fileA, "adds")]);
+  assert.deepStrictEqual(warnings, []);
+});
+
+test("if the service still doesn't start the run, warn instead of doing nothing", async () => {
+  serviceDrops = 2;
+  await cmd("lin.runTest")(fileUriString(fileA), "adds");
+  assert.strictEqual(serviceCalls.length, 2);
+  assert.strictEqual(runs.length, 0);
+  assert.strictEqual(warnings.length, 1);
+  assert.ok(/did not start/.test(warnings[0]));
+});
+
+test("test and suite items span their whole call (Run Test at Cursor)", () => {
+  const fileItem = controller.items.get(fileA);
+  const suite = fileItem.children.get(idOf(fileA, "suite::math"));
+  assert.deepStrictEqual([suite.range.start.line, suite.range.end.line], [0, 3]);
+  const adds = suite.children.get(idOf(fileA, "adds"));
+  assert.deepStrictEqual([adds.range.start.line, adds.range.start.character, adds.range.end.line], [1, 2, 1]);
+  assert.strictEqual(adds.range.end.character, '  test("adds", () => [ expect(1 + 1).toBe(2) ]),'.length);
+});
+
+test("beaker on a non-test file resolves each file into the suite-grouped tree first", async () => {
+  const dir = path.join(tmp, "fresh");
+  fs.mkdirSync(dir);
+  const f = path.join(dir, "c.test.lin");
+  fs.writeFileSync(f, 'suite("grp", [\n  test("one", () => [ x ]),\n])\n');
+  fs.writeFileSync(path.join(dir, "app.lin"), "");
+  vscode.window.activeTextEditor = { document: { uri: vscode.Uri.file(path.join(dir, "app.lin")) } };
+  await cmd("lin.test")();
+  const fileItem = controller.items.get(f);
+  assert.strictEqual(fileItem.canResolveChildren, false);
+  const grp = fileItem.children.get(idOf(f, "suite::grp"));
+  assert.ok(grp && grp.children.get(idOf(f, "one")), "test is under its suite");
+  assert.strictEqual(runs[0].states.get(idOf(f, "one")), "passed");
+  assert.strictEqual(fileItem.children.get(idOf(f, "one")), undefined, "no flat duplicate");
+});
+
+test("beaker selects the same files as `lin test <dir>` (dot-dirs, node_modules, target, symlinks)", async () => {
+  const dir = path.join(tmp, "sel");
+  for (const d of [".hidden", "node_modules/pkg", "target/x", "real"]) fs.mkdirSync(path.join(dir, d), { recursive: true });
+  const want = [".hidden/h.test.lin", "node_modules/pkg/n.test.lin", "target/x/t.test.lin", "real/r.test.lin", "top.test.lin"]
+    .map((r) => path.join(dir, r));
+  for (const f of want) fs.writeFileSync(f, 'test("t", () => [ x ])\n');
+  fs.writeFileSync(path.join(dir, "not-a-test.lin"), "");
+  fs.symlinkSync(path.join(dir, "real"), path.join(dir, "link"));
+  fs.symlinkSync(dir, path.join(dir, "real", "loop")); // a cycle must terminate
+  const got = await collectLinTestFiles(dir);
+  for (const f of want) assert.ok(got.includes(f), `missing ${f}`);
+  assert.ok(got.includes(path.join(dir, "link", "r.test.lin")), "follows a symlinked dir like the CLI");
+  assert.ok(!got.some((f) => f.endsWith("not-a-test.lin")));
+  assert.deepStrictEqual(got, [...got].sort());
 });
 
 test("every entry point is a registered command and none bypasses the service", () => {
