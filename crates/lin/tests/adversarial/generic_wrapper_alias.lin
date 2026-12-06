@@ -1,0 +1,17 @@
+import { print } from "std/io"
+
+// #372: a packed record stored in a generic wrapper record `{ "v": T }` is the SAME record
+// (reference semantics): a write through the unwrapped value is visible through the original.
+type P = { "x": Int32, "name": String }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val aliasing = (): Null =>
+  val a: P = { "x": 1, "name": "p" }
+  val orig: P = a
+  val w = wrap(a)
+  val b: P = w["v"]
+  b["x"] = 99
+  print("alias ${orig["x"]} ${a["x"]} ${w["v"]["x"]}")
+  null
+
+aliasing()

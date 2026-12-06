@@ -292,6 +292,20 @@ impl Type {
         }
     }
 
+    /// True when an anonymous record whose generic fields were substituted (`orig` -> `new`) should
+    /// now be SEALED: `object_sealing` deferred sealing because a field mentioned a type parameter,
+    /// and every such field is a BARE type parameter (`{ "v": T }`) that is now a sealed-eligible
+    /// concrete type. Fields that merely CONTAIN a parameter (`Entry<T>[]`, a function type) keep the
+    /// deferred form: the named-generic world (`Bus<T>`) resolves them elsewhere and must agree.
+    pub fn seals_after_subst(orig: &IndexMap<String, Type>, new: &IndexMap<String, Type>) -> bool {
+        !orig.is_empty()
+            && orig.values().any(|f| f.mentions_generic_or_named())
+            && orig
+                .values()
+                .all(|f| !f.mentions_generic_or_named() || matches!(f, Type::TypeVar(n) if *n != u32::MAX))
+            && new.values().all(|f| f.is_sealed_field() && !f.mentions_generic_or_named())
+    }
+
     /// Construct a SEALED (packed) object type: the unfolding of a named record-type declaration in
     /// `resolve.rs`, and (via `object_sealing`) an anonymous record type.
     pub fn sealed_object(fields: IndexMap<String, Type>) -> Type {

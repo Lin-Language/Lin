@@ -230,11 +230,22 @@ fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
                 Type::Union(flat)
             }
         }
-        Type::Object { fields, sealed, .. } => Type::Object {
-            fields: fields.iter().map(|(k, v)| (k.clone(), subst_type(v, subs))).collect(),
-            sealed: *sealed,
-            name: None,
-        },
+        Type::Object { fields, sealed, .. } => {
+            let new_fields: indexmap::IndexMap<String, Type> =
+                fields.iter().map(|(k, v)| (k.clone(), subst_type(v, subs))).collect();
+            // `Type::object_sealing` leaves an anonymous record whose field mentions a generic
+            // parameter UNSEALED (`{ "v": T }`) and defers sealing to the point where the parameter
+            // becomes concrete. This is that point: once `T` is substituted, seal exactly when the
+            // checker would have for the concrete annotation (`{ "v": P }`), or the specialised
+            // body builds / returns a different representation than its callers (a sealed arg is
+            // coerced to the unsealed field form here and projected back there: two copies, #372).
+            let seal_now = !*sealed && Type::seals_after_subst(fields, &new_fields);
+            if seal_now {
+                Type::sealed_object(new_fields)
+            } else {
+                Type::Object { fields: new_fields, sealed: *sealed, name: None }
+            }
+        }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(|p| subst_type(p, subs)).collect(),
             ret: Box::new(subst_type(ret, subs)),
@@ -3374,6 +3385,17 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             }
             *ret_type = subst_type(ret_type, subs);
             for c in captures.iter_mut() { c.ty = subst_type(&c.ty, subs); }
+        }
+        // A literal with spreads / computed keys is a BOXED object even when every field is
+        // concrete (`Type::object`, never `object_sealing`, in the checker): keep it unsealed.
+        TypedExpr::MakeObject { ty, spreads, computed_fields, .. } if !spreads.is_empty() || !computed_fields.is_empty() => {
+            let was_sealed = matches!(ty, Type::Object { sealed: true, .. });
+            *ty = subst_type(ty, subs);
+            if !was_sealed {
+                if let Type::Object { fields, sealed: true, .. } = ty {
+                    *ty = Type::object(std::mem::take(fields));
+                }
+            }
         }
         TypedExpr::MakeObject { ty, .. } | TypedExpr::MakeArray { ty, .. } => {
             *ty = subst_type(ty, subs);
