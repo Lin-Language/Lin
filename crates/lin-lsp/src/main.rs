@@ -367,373 +367,8 @@ impl LanguageServer for Backend {
             Some(s) => s,
             None => return Ok(None),
         };
-        let base_dir = file_dir(uri);
-        let analysis = analyse_cached(&source, base_dir.as_deref());
-        let offset = position_to_offset(&source, pos);
-
-        // Import-path completion: inside a `from "…"` / `import foreign "…"` string, complete
-        // module paths (stdlib ids + sibling `.lin` files) and short-circuit the rest.
-        if let Some(typed) = import_string_prefix(&source, offset) {
-            let base_dir = file_dir(uri);
-            let items = import_path_completions(&typed, base_dir.as_deref());
-            return Ok(Some(CompletionResponse::Array(items)));
-        }
-
-        // Suppress completion inside a NORMAL string literal or a line comment. Import strings were
-        // already handled above (they have their own path-completion), so any string we detect here
-        // is an ordinary string where identifier/keyword completion would be noise. We return an
-        // empty list rather than `None` so the client doesn't fall back to its own word-based list.
-        if in_string_or_comment(&source, offset) {
-            return Ok(Some(CompletionResponse::Array(Vec::new())));
-        }
-
-        let prefix = word_before(&source, offset);
-
-        // Detect whether cursor is in a dot-completion context and resolve the receiver's type
-        // category (e.g. "array", "string", "object") AND, when the receiver type-checked, its
-        // PRECISE cleaned type-string — used by the type-accurate `first_param_accepts` dot gate.
-        let (in_dot_context, mut receiver_category, mut receiver_precise) =
-            dot_receiver_category(
-                &source,
-                offset,
-                &analysis.module,
-                &analysis.span_type_map,
-                &analysis.expr_types,
-            );
-        // The receiver's callee name when it is itself a call (`expect(x)` -> `expect`,
-        // `expect(x).toBe(1)` -> `toBe`) — used to keep std/test matchers off non-asserters.
-        let receiver_node = if in_dot_context {
-            dot_receiver_node(&analysis.module, &source, offset)
-        } else {
-            None
-        };
-        let mut receiver_canonical: Option<String> =
-            receiver_node.as_ref().and_then(|n| receiver_strict_name(&analysis, n));
-        let receiver_callee: Option<String> = receiver_node.as_ref().and_then(callee_name);
-        // std/test dot candidates are only offered in a test context — see `std_test_dot_allowed`.
-        let in_test_context = is_runnable_test_file(uri)
-            || analysis.imported_names.iter().any(|i| i.module == "std/test");
-
-        // A half-typed member access (`xs.len`, `(a / b).to`) does not type-check, and a statement
-        // that fails to check contributes NOTHING to `span_type_map` — including the receiver's own
-        // type. That is the state the file is in for essentially every completion request, so
-        // without this the receiver type was almost never known and the dot gate fell open, offering
-        // the whole candidate set regardless of the receiver. Retry against a REPAIRED copy of the
-        // source with the incomplete `.member` deleted, which restores a checkable statement.
-        // Offsets before the dot are unchanged by the deletion, so the receiver lookup is unaffected.
-        if in_dot_context && receiver_precise.is_none() {
-            if let Some((ty, canon)) = repaired_receiver(&source, offset, base_dir.as_deref()) {
-                receiver_category = Some(type_to_category(&ty).to_string());
-                receiver_precise = Some(clean_type_string(&ty));
-                receiver_canonical = canon;
-            }
-        }
-
-        // TUPLE-ARGS receiver (`(a, b).f`): Lin spreads the N elements over the candidate's leading N
-        // params (`f(a, b, ...)`, spec §1310). `receiver_elems` is `Some` only when EVERY element
-        // type is recoverable (else we degrade to the single-receiver gate). `dot_receiver_arity` is
-        // how many leading params the receiver fills: N for a typed tuple, else 1 for an ordinary
-        // single receiver (used for the smart-paren args-to-fill = arity − arity_filled rule).
-        let receiver_elems: Option<Vec<String>> = if in_dot_context {
-            dot_receiver_elem_types(&source, offset, &analysis.module, &analysis.span_type_map)
-        } else {
-            None
-        };
-        let dot_receiver_arity = receiver_elems.as_ref().map(|e| e.len()).unwrap_or(1);
-
-        // Smart-parens inputs: does the client support snippet inserts, and is the char immediately
-        // after the cursor already a `(` (the user is editing an existing call — don't double the
-        // parens)? `next_char_is_paren` checks the very next source char at the cursor offset.
         let snippet_support = self.snippet_support.load(Ordering::Relaxed);
-        let next_char_is_paren = source[offset..].chars().next() == Some('(');
-
-        let mut items: Vec<CompletionItem> = Vec::new();
-
-        // Classify the cursor's position so each completion source is offered only where it makes
-        // sense (the user's report: bindings in expression position, no `import`/`from`/`as` there,
-        // types only in type-annotation position). Dot context is its own path (handled below).
-        let ctx = classify_completion_context(&analysis.module, &source, offset);
-
-        // Binding-NAME position (`val ▮` / `var ▮`): the user is typing a fresh name — there is
-        // nothing to complete. Return an empty list (not `None`, so the client doesn't fall back to
-        // its own word list), gating off EVERY source below (bindings/keywords/types/imports). A dot
-        // context can't co-occur with this (a `val name` line has no receiver), so this is safe.
-        if ctx == CompletionContext::BindingName {
-            return Ok(Some(CompletionResponse::Array(Vec::new())));
-        }
-
-        // In dot context only show applicable stdlib functions — no keywords/types/bindings.
-        if !in_dot_context {
-            // 1. In-scope bindings — offered in Expression / StatementStart, NOT in a type position.
-            //    Two sources, deduped by name: (a) referenced bindings with an inferred type from
-            //    `span_type_map`, and (b) ALL binders structurally in lexical scope at the cursor
-            //    (so a defined-but-unreferenced lambda param like `item` is offered — the report's
-            //    core fix). (a) is preferred for its richer inferred type detail.
-            if matches!(ctx, CompletionContext::Expression | CompletionContext::StatementStart) {
-                let mut seen: HashSet<String> = HashSet::new();
-                // (a) referenced bindings (rich inferred type).
-                for (_, ty_str, def_span) in &analysis.span_type_map {
-                    if let Some(ds) = def_span {
-                        // `.get` (not raw index) so a stale/multi-byte-misaligned def_span can't panic.
-                        let name = source.get(ds.start as usize..ds.end as usize).unwrap_or("");
-                        if name.is_empty() || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
-                            continue;
-                        }
-                        if !name.starts_with(prefix) || !seen.insert(name.to_string()) {
-                            continue;
-                        }
-                        let kind = if ty_str.contains("=>") {
-                            CompletionItemKind::FUNCTION
-                        } else {
-                            CompletionItemKind::VARIABLE
-                        };
-                        let mut ci = CompletionItem {
-                            label: name.to_string(),
-                            kind: Some(kind),
-                            detail: Some(clean_type_string(ty_str)),
-                            // Stash a resolve key so `completion_resolve` can fill the doc
-                            // (lazily, for the selected item only) from this file's own decl.
-                            data: completion_resolve_data(uri, name),
-                            ..Default::default()
-                        };
-                        // Plain (non-dot) call: a function-typed binding inserts `name()` with the
-                        // cursor placed by its full arity.
-                        apply_function_parens(&mut ci, ty_str, 0, snippet_support, next_char_is_paren);
-                        items.push(ci);
-                    }
-                }
-                // (b) structural scope binders (covers unreferenced names absent from span_type_map).
-                for b in collect_scope_bindings(&analysis.module, offset) {
-                    if b.name.is_empty() || !b.name.starts_with(prefix) || !seen.insert(b.name.clone()) {
-                        continue;
-                    }
-                    // Prefer the inferred type recorded for this binder's def_span (if it WAS used
-                    // somewhere); else fall back to its AST annotation; else offer with no detail.
-                    let detail = b
-                        .def_span
-                        .and_then(|ds| {
-                            analysis
-                                .span_type_map
-                                .iter()
-                                .find(|(_, _, d)| *d == Some(ds))
-                                .map(|(_, ty, _)| clean_type_string(ty))
-                        })
-                        .or(b.annotated_ty.clone());
-                    let kind = if b.is_function {
-                        CompletionItemKind::FUNCTION
-                    } else {
-                        CompletionItemKind::VARIABLE
-                    };
-                    let mut ci = CompletionItem {
-                        label: b.name.clone(),
-                        kind: Some(kind),
-                        detail: detail.clone(),
-                        data: completion_resolve_data(uri, &b.name),
-                        ..Default::default()
-                    };
-                    // Plain (non-dot) call. Only function-typed binders get parens — drive arity off
-                    // the binder's type-string (its inferred/annotated detail).
-                    if let Some(sig) = detail.as_deref() {
-                        apply_function_parens(&mut ci, sig, 0, snippet_support, next_char_is_paren);
-                    }
-                    items.push(ci);
-                }
-            }
-
-            // 2. Keywords, gated by context (the report: NO `import`/`from`/`as`/`export` in an
-            //    expression). Selection delegated to `keywords_for_context` so it's unit-testable.
-            for kw in keywords_for_context(ctx) {
-                if kw.starts_with(prefix) {
-                    items.push(CompletionItem {
-                        label: kw.to_string(),
-                        kind: Some(CompletionItemKind::KEYWORD),
-                        ..Default::default()
-                    });
-                }
-            }
-
-            // 3. Types — built-ins + user-defined `type` names + in-scope generic params. Offered
-            //    ONLY in a type-annotation position (`val x: ▮`, param/return types, `type T = ▮`).
-            if ctx == CompletionContext::TypeAnnotation {
-                let builtin_types = [
-                    "String", "Boolean", "Null", "Number", "Json", "Error",
-                    "Int8", "Int16", "Int32", "Int64",
-                    "UInt8", "UInt16", "UInt32", "UInt64",
-                    "Float32", "Float64",
-                    "Iterator", "Iterable", "Function",
-                ];
-                let mut seen_types: HashSet<String> = HashSet::new();
-                for ty in builtin_types {
-                    if ty.starts_with(prefix) && seen_types.insert(ty.to_string()) {
-                        items.push(CompletionItem {
-                            label: ty.to_string(),
-                            kind: Some(CompletionItemKind::CLASS),
-                            ..Default::default()
-                        });
-                    }
-                }
-                // User-defined type names + generic type params in scope.
-                for ty in collect_type_names(&analysis.module, offset) {
-                    if ty.starts_with(prefix) && seen_types.insert(ty.clone()) {
-                        items.push(CompletionItem {
-                            label: ty.clone(),
-                            kind: Some(CompletionItemKind::CLASS),
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-        }
-
-        // 4. Imported symbols — derived from THIS file's `import` statements (never a hardcoded
-        // list). In dot context, filter to functions whose first parameter matches the receiver
-        // category; otherwise offer every imported name. Keywords/types/bindings are suppressed in
-        // dot context (handled above). Imported VALUES are not offered in a TypeAnnotation position
-        // (a type is expected there, not a value), but the dot-context path is unconditional.
-        let filter_cat = if in_dot_context {
-            Some(receiver_category.as_deref().unwrap_or("any"))
-        } else {
-            None
-        };
-        let suppress_imports_for_type = !in_dot_context && ctx == CompletionContext::TypeAnnotation;
-        for imp in &analysis.imported_names {
-            if suppress_imports_for_type {
-                break;
-            }
-            if !imp.name.starts_with(prefix) {
-                continue;
-            }
-            // Dot-context filtering: only show items applicable to the receiver type, via the SHARED
-            // `dot_first_param_gate`. When the receiver's PRECISE type is known, the gate requires it
-            // to be assignable to the candidate's first parameter (`first_param_accepts`); otherwise
-            // it falls back to the coarse receiver category. Receiver-polymorphic combinators
-            // (`map`/`filter`/`for`, first param `T[] | Iterator | Stream` / generic) stay offered on
-            // every receiver — the whole point of `xs.map(...)`.
-            if in_dot_context
-                && imp.module == "std/test"
-                && !std_test_dot_allowed(&imp.name, true, receiver_callee.as_deref())
-            {
-                continue;
-            }
-            if let Some(cat) = filter_cat {
-                // SHARED gate over the candidate's full cleaned signature: a tuple receiver matches
-                // its N elements against the leading N params (`dot_candidate_gate`); a single
-                // receiver falls back to the first-param check. A value (no signature) is kept under
-                // the single path (can't prove inapplicable) but dropped under a tuple receiver.
-                let cleaned = imp.ty.as_deref().map(clean_type_string);
-                let applies = match cleaned.as_deref() {
-                    Some(sig) => dot_candidate_gate(
-                        cat,
-                        receiver_precise.as_deref(),
-                        receiver_elems.as_deref(),
-                        sig,
-                    ),
-                    // No type info: a tuple receiver has nothing to match against → drop; a single
-                    // receiver keeps it (mirrors the prior `first_param = None` keep behaviour).
-                    None => receiver_elems.is_none(),
-                };
-                if !applies {
-                    continue;
-                }
-            }
-            let kind = match imp.ty.as_deref() {
-                Some(t) if t.contains("=>") => CompletionItemKind::FUNCTION,
-                _ => CompletionItemKind::VALUE,
-            };
-            let mut ci = CompletionItem {
-                label: imp.name.clone(),
-                kind: Some(kind),
-                detail: imp.ty.as_deref().map(clean_type_string),
-                // Fallback documentation (the source module) shown until — and if — `completion_resolve`
-                // upgrades it to the symbol's rendered doc comment. The resolve key is the importing
-                // file + the local name, so the resolver walks the SAME cross-file path as hover.
-                documentation: Some(Documentation::String(format!("from {}", imp.module))),
-                data: completion_resolve_data(uri, &imp.name),
-                ..Default::default()
-            };
-            // Smart-parens for an imported FUNCTION. Dot context uses the receiver-fills-first-param
-            // arity rule (arity − 1); plain expression position uses the full arity.
-            if let Some(sig) = imp.ty.as_deref() {
-                // Dot context: the receiver fills `dot_receiver_arity` leading params (N for a tuple,
-                // 1 for a single receiver); plain expression position fills none (arity 0).
-                let receiver_arity = if in_dot_context { dot_receiver_arity } else { 0 };
-                apply_function_parens(&mut ci, sig, receiver_arity, snippet_support, next_char_is_paren);
-            }
-            items.push(ci);
-        }
-
-        // 5. UNIMPORTED stdlib combinators/methods in dot-context (FIX B). In addition to the
-        // already-imported symbols above, offer applicable stdlib exports the file hasn't imported
-        // yet — so `xs.map`/`xs.for`/`xs.filter` complete and inserting one ALSO adds its import.
-        // Gated by `dot_item_applies` against the receiver category (so a `.` doesn't dump the whole
-        // stdlib), deduped against names already offered (imported symbols + earlier candidates), and
-        // resolved lazily: the import `additionalTextEdits` + doc are filled in `completion_resolve`
-        // from the `{ module, name }` stash, keeping the offered list cheap.
-        if in_dot_context {
-            let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
-            items.extend(filter_std_test_dot_items(
-                stdlib_dot_completion_items_with(
-                    STDLIB_DOT_CANDIDATES.iter(),
-                    receiver_category.as_deref().unwrap_or("any"),
-                    receiver_precise.as_deref(),
-                    receiver_canonical.as_deref(),
-                    receiver_elems.as_deref(),
-                    prefix,
-                    &already,
-                    uri,
-                    snippet_support,
-                    next_char_is_paren,
-                ),
-                in_test_context,
-                receiver_callee.as_deref(),
-            ));
-        }
-
-        // 5b. UNIMPORTED stdlib exports in IDENTIFIER position. The dot path above only fires after
-        // a `.`, so before this a stdlib name the file hadn't imported yet (`toInt32`) completed to
-        // nothing. Requires a typed prefix — see `stdlib_identifier_completion_items`.
-        if !in_dot_context
-            && matches!(ctx, CompletionContext::Expression | CompletionContext::StatementStart)
-        {
-            let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
-            items.extend(stdlib_identifier_completion_items(
-                STDLIB_ALL_CANDIDATES.iter(),
-                prefix,
-                &already,
-                uri,
-                snippet_support,
-                next_char_is_paren,
-            ));
-        }
-
-        // 6. UNIMPORTED USERLAND exports (cross-file). Like the stdlib path above, but sourced from
-        // the WorkspaceIndex's user files (NOT this file, NOT stdlib). Offered in BOTH dot context
-        // (gated by the shared first-param gate against the receiver) and identifier position (gated
-        // by the typed prefix). Deduped against everything already offered + this file's existing
-        // imports. The import edit + doc are attached lazily in `completion_resolve` from the
-        // `{ module, name }` stash, where `module` is the importing-file-relative specifier.
-        if ctx != CompletionContext::TypeAnnotation {
-            let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
-            let index = WORKSPACE_INDEX.read().unwrap_or_else(|e| e.into_inner());
-            items.extend(userland_completion_items(
-                &index,
-                uri,
-                base_dir.as_deref(),
-                receiver_category.as_deref().unwrap_or("any"),
-                receiver_precise.as_deref(),
-                receiver_elems.as_deref(),
-                in_dot_context,
-                prefix,
-                &already,
-                snippet_support,
-                next_char_is_paren,
-            ));
-        }
-
-        items.dedup_by(|a, b| a.label == b.label && a.detail == b.detail);
-        drop_unnamed_completions(&mut items);
-
-        Ok(Some(CompletionResponse::Array(items)))
+        Ok(Some(CompletionResponse::Array(completion_items(&source, uri, pos, snippet_support))))
     }
 
     /// Lazily fill a completion item's `documentation` with the symbol's rendered doc comment, for
@@ -4041,7 +3676,10 @@ fn occurrences_at(
 fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<DocumentSymbol> {
     let mut symbols = Vec::new();
     for stmt in &module.statements {
-        let (name, name_span, kind) = match stmt {
+        // `extent_end`: where the declaration's text ends (value / type body). Statement spans
+        // cover only the leading keyword, so the symbol range is widened to include the name and
+        // body — otherwise the name's selection range could never be contained in it.
+        let (name, name_span, kind, extent_end) = match stmt {
             Stmt::Val { pattern, value, span: _, .. } => {
                 let Some((name, name_span)) = pattern_ident(pattern) else { continue };
                 let kind = if matches!(value, lin_parse::ast::Expr::Function { .. }) {
@@ -4049,13 +3687,13 @@ fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<Docume
                 } else {
                     SymbolKind::VARIABLE
                 };
-                (name, name_span, kind)
+                (name, name_span, kind, value.full_span().end)
             }
-            Stmt::Var { name, name_span, .. } => {
-                (name.clone(), *name_span, SymbolKind::VARIABLE)
+            Stmt::Var { name, name_span, value, .. } => {
+                (name.clone(), *name_span, SymbolKind::VARIABLE, value.full_span().end)
             }
-            Stmt::TypeDecl { name, span, .. } => {
-                (name.clone(), *span, SymbolKind::CLASS)
+            Stmt::TypeDecl { name, name_span, body, .. } => {
+                (name.clone(), *name_span, SymbolKind::CLASS, body.span().end)
             }
             _ => continue,
         };
@@ -4065,7 +3703,13 @@ fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<Docume
         if is_blank_name(&name) {
             continue;
         }
-        let range = span_to_range(source, stmt.span());
+        let stmt_span = stmt.span();
+        let full = lin_common::Span::new(
+            stmt_span.file_id,
+            stmt_span.start,
+            stmt_span.end.max(name_span.end).max(extent_end),
+        );
+        let range = span_to_range(source, full);
         let selection_range = span_to_range(source, name_span);
         #[allow(deprecated)]
         symbols.push(DocumentSymbol {
@@ -4076,9 +3720,7 @@ fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<Docume
             deprecated: None,
             range,
             // The selection range must be contained within `range`; clamp defensively.
-            selection_range: if name_span.start >= stmt.span().start
-                && name_span.end <= stmt.span().end
-            {
+            selection_range: if name_span.start >= full.start && name_span.end <= full.end {
                 selection_range
             } else {
                 range
@@ -4087,6 +3729,387 @@ fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<Docume
         });
     }
     symbols
+}
+
+/// The `completion` handler's item list for `source` at `pos`. Every path of
+/// `raw_completion_items` (import-path, early-empty, full) is filtered here: VS Code rejects a
+/// blank `CompletionItem.label`, and recovered nameless decls (`type = …`) produce one.
+fn completion_items(source: &str, uri: &Url, pos: Position, snippet_support: bool) -> Vec<CompletionItem> {
+    let mut items = raw_completion_items(source, uri, pos, snippet_support);
+    drop_unnamed_completions(&mut items);
+    items
+}
+
+/// Unfiltered completion list (the handler body, lifted out of the async trait method). Callers
+/// go through `completion_items`, which drops blank labels.
+fn raw_completion_items(source: &str, uri: &Url, pos: Position, snippet_support: bool) -> Vec<CompletionItem> {
+    let source = source.to_string();
+    let base_dir = file_dir(uri);
+    let analysis = analyse_cached(&source, base_dir.as_deref());
+    let offset = position_to_offset(&source, pos);
+
+    // Import-path completion: inside a `from "…"` / `import foreign "…"` string, complete
+    // module paths (stdlib ids + sibling `.lin` files) and short-circuit the rest.
+    if let Some(typed) = import_string_prefix(&source, offset) {
+        let base_dir = file_dir(uri);
+        let items = import_path_completions(&typed, base_dir.as_deref());
+        return items;
+    }
+
+    // Suppress completion inside a NORMAL string literal or a line comment. Import strings were
+    // already handled above (they have their own path-completion), so any string we detect here
+    // is an ordinary string where identifier/keyword completion would be noise. We return an
+    // empty list rather than `None` so the client doesn't fall back to its own word-based list.
+    if in_string_or_comment(&source, offset) {
+        return Vec::new();
+    }
+
+    let prefix = word_before(&source, offset);
+
+    // Detect whether cursor is in a dot-completion context and resolve the receiver's type
+    // category (e.g. "array", "string", "object") AND, when the receiver type-checked, its
+    // PRECISE cleaned type-string — used by the type-accurate `first_param_accepts` dot gate.
+    let (in_dot_context, mut receiver_category, mut receiver_precise) =
+        dot_receiver_category(
+            &source,
+            offset,
+            &analysis.module,
+            &analysis.span_type_map,
+            &analysis.expr_types,
+        );
+    // The receiver's callee name when it is itself a call (`expect(x)` -> `expect`,
+    // `expect(x).toBe(1)` -> `toBe`) — used to keep std/test matchers off non-asserters.
+    let receiver_node = if in_dot_context {
+        dot_receiver_node(&analysis.module, &source, offset)
+    } else {
+        None
+    };
+    let mut receiver_canonical: Option<String> =
+        receiver_node.as_ref().and_then(|n| receiver_strict_name(&analysis, n));
+    let receiver_callee: Option<String> = receiver_node.as_ref().and_then(callee_name);
+    // std/test dot candidates are only offered in a test context — see `std_test_dot_allowed`.
+    let in_test_context = is_runnable_test_file(uri)
+        || analysis.imported_names.iter().any(|i| i.module == "std/test");
+
+    // A half-typed member access (`xs.len`, `(a / b).to`) does not type-check, and a statement
+    // that fails to check contributes NOTHING to `span_type_map` — including the receiver's own
+    // type. That is the state the file is in for essentially every completion request, so
+    // without this the receiver type was almost never known and the dot gate fell open, offering
+    // the whole candidate set regardless of the receiver. Retry against a REPAIRED copy of the
+    // source with the incomplete `.member` deleted, which restores a checkable statement.
+    // Offsets before the dot are unchanged by the deletion, so the receiver lookup is unaffected.
+    if in_dot_context && receiver_precise.is_none() {
+        if let Some((ty, canon)) = repaired_receiver(&source, offset, base_dir.as_deref()) {
+            receiver_category = Some(type_to_category(&ty).to_string());
+            receiver_precise = Some(clean_type_string(&ty));
+            receiver_canonical = canon;
+        }
+    }
+
+    // TUPLE-ARGS receiver (`(a, b).f`): Lin spreads the N elements over the candidate's leading N
+    // params (`f(a, b, ...)`, spec §1310). `receiver_elems` is `Some` only when EVERY element
+    // type is recoverable (else we degrade to the single-receiver gate). `dot_receiver_arity` is
+    // how many leading params the receiver fills: N for a typed tuple, else 1 for an ordinary
+    // single receiver (used for the smart-paren args-to-fill = arity − arity_filled rule).
+    let receiver_elems: Option<Vec<String>> = if in_dot_context {
+        dot_receiver_elem_types(&source, offset, &analysis.module, &analysis.span_type_map)
+    } else {
+        None
+    };
+    let dot_receiver_arity = receiver_elems.as_ref().map(|e| e.len()).unwrap_or(1);
+
+    // Smart-parens inputs: does the client support snippet inserts, and is the char immediately
+    // after the cursor already a `(` (the user is editing an existing call — don't double the
+    // parens)? `next_char_is_paren` checks the very next source char at the cursor offset.
+    let next_char_is_paren = source[offset..].chars().next() == Some('(');
+
+    let mut items: Vec<CompletionItem> = Vec::new();
+
+    // Classify the cursor's position so each completion source is offered only where it makes
+    // sense (the user's report: bindings in expression position, no `import`/`from`/`as` there,
+    // types only in type-annotation position). Dot context is its own path (handled below).
+    let ctx = classify_completion_context(&analysis.module, &source, offset);
+
+    // Binding-NAME position (`val ▮` / `var ▮`): the user is typing a fresh name — there is
+    // nothing to complete. Return an empty list (not `None`, so the client doesn't fall back to
+    // its own word list), gating off EVERY source below (bindings/keywords/types/imports). A dot
+    // context can't co-occur with this (a `val name` line has no receiver), so this is safe.
+    if ctx == CompletionContext::BindingName {
+        return Vec::new();
+    }
+
+    // In dot context only show applicable stdlib functions — no keywords/types/bindings.
+    if !in_dot_context {
+        // 1. In-scope bindings — offered in Expression / StatementStart, NOT in a type position.
+        //    Two sources, deduped by name: (a) referenced bindings with an inferred type from
+        //    `span_type_map`, and (b) ALL binders structurally in lexical scope at the cursor
+        //    (so a defined-but-unreferenced lambda param like `item` is offered — the report's
+        //    core fix). (a) is preferred for its richer inferred type detail.
+        if matches!(ctx, CompletionContext::Expression | CompletionContext::StatementStart) {
+            let mut seen: HashSet<String> = HashSet::new();
+            // (a) referenced bindings (rich inferred type).
+            for (_, ty_str, def_span) in &analysis.span_type_map {
+                if let Some(ds) = def_span {
+                    // `.get` (not raw index) so a stale/multi-byte-misaligned def_span can't panic.
+                    let name = source.get(ds.start as usize..ds.end as usize).unwrap_or("");
+                    if name.is_empty() || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                        continue;
+                    }
+                    if !name.starts_with(prefix) || !seen.insert(name.to_string()) {
+                        continue;
+                    }
+                    let kind = if ty_str.contains("=>") {
+                        CompletionItemKind::FUNCTION
+                    } else {
+                        CompletionItemKind::VARIABLE
+                    };
+                    let mut ci = CompletionItem {
+                        label: name.to_string(),
+                        kind: Some(kind),
+                        detail: Some(clean_type_string(ty_str)),
+                        // Stash a resolve key so `completion_resolve` can fill the doc
+                        // (lazily, for the selected item only) from this file's own decl.
+                        data: completion_resolve_data(uri, name),
+                        ..Default::default()
+                    };
+                    // Plain (non-dot) call: a function-typed binding inserts `name()` with the
+                    // cursor placed by its full arity.
+                    apply_function_parens(&mut ci, ty_str, 0, snippet_support, next_char_is_paren);
+                    items.push(ci);
+                }
+            }
+            // (b) structural scope binders (covers unreferenced names absent from span_type_map).
+            for b in collect_scope_bindings(&analysis.module, offset) {
+                if b.name.is_empty() || !b.name.starts_with(prefix) || !seen.insert(b.name.clone()) {
+                    continue;
+                }
+                // Prefer the inferred type recorded for this binder's def_span (if it WAS used
+                // somewhere); else fall back to its AST annotation; else offer with no detail.
+                let detail = b
+                    .def_span
+                    .and_then(|ds| {
+                        analysis
+                            .span_type_map
+                            .iter()
+                            .find(|(_, _, d)| *d == Some(ds))
+                            .map(|(_, ty, _)| clean_type_string(ty))
+                    })
+                    .or(b.annotated_ty.clone());
+                let kind = if b.is_function {
+                    CompletionItemKind::FUNCTION
+                } else {
+                    CompletionItemKind::VARIABLE
+                };
+                let mut ci = CompletionItem {
+                    label: b.name.clone(),
+                    kind: Some(kind),
+                    detail: detail.clone(),
+                    data: completion_resolve_data(uri, &b.name),
+                    ..Default::default()
+                };
+                // Plain (non-dot) call. Only function-typed binders get parens — drive arity off
+                // the binder's type-string (its inferred/annotated detail).
+                if let Some(sig) = detail.as_deref() {
+                    apply_function_parens(&mut ci, sig, 0, snippet_support, next_char_is_paren);
+                }
+                items.push(ci);
+            }
+        }
+
+        // 2. Keywords, gated by context (the report: NO `import`/`from`/`as`/`export` in an
+        //    expression). Selection delegated to `keywords_for_context` so it's unit-testable.
+        for kw in keywords_for_context(ctx) {
+            if kw.starts_with(prefix) {
+                items.push(CompletionItem {
+                    label: kw.to_string(),
+                    kind: Some(CompletionItemKind::KEYWORD),
+                    ..Default::default()
+                });
+            }
+        }
+
+        // 3. Types — built-ins + user-defined `type` names + in-scope generic params. Offered
+        //    ONLY in a type-annotation position (`val x: ▮`, param/return types, `type T = ▮`).
+        if ctx == CompletionContext::TypeAnnotation {
+            let builtin_types = [
+                "String", "Boolean", "Null", "Number", "Json", "Error",
+                "Int8", "Int16", "Int32", "Int64",
+                "UInt8", "UInt16", "UInt32", "UInt64",
+                "Float32", "Float64",
+                "Iterator", "Iterable", "Function",
+            ];
+            let mut seen_types: HashSet<String> = HashSet::new();
+            for ty in builtin_types {
+                if ty.starts_with(prefix) && seen_types.insert(ty.to_string()) {
+                    items.push(CompletionItem {
+                        label: ty.to_string(),
+                        kind: Some(CompletionItemKind::CLASS),
+                        ..Default::default()
+                    });
+                }
+            }
+            // User-defined type names + generic type params in scope.
+            for ty in collect_type_names(&analysis.module, offset) {
+                if ty.starts_with(prefix) && seen_types.insert(ty.clone()) {
+                    items.push(CompletionItem {
+                        label: ty.clone(),
+                        kind: Some(CompletionItemKind::CLASS),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Imported symbols — derived from THIS file's `import` statements (never a hardcoded
+    // list). In dot context, filter to functions whose first parameter matches the receiver
+    // category; otherwise offer every imported name. Keywords/types/bindings are suppressed in
+    // dot context (handled above). Imported VALUES are not offered in a TypeAnnotation position
+    // (a type is expected there, not a value), but the dot-context path is unconditional.
+    let filter_cat = if in_dot_context {
+        Some(receiver_category.as_deref().unwrap_or("any"))
+    } else {
+        None
+    };
+    let suppress_imports_for_type = !in_dot_context && ctx == CompletionContext::TypeAnnotation;
+    for imp in &analysis.imported_names {
+        if suppress_imports_for_type {
+            break;
+        }
+        if !imp.name.starts_with(prefix) {
+            continue;
+        }
+        // Dot-context filtering: only show items applicable to the receiver type, via the SHARED
+        // `dot_first_param_gate`. When the receiver's PRECISE type is known, the gate requires it
+        // to be assignable to the candidate's first parameter (`first_param_accepts`); otherwise
+        // it falls back to the coarse receiver category. Receiver-polymorphic combinators
+        // (`map`/`filter`/`for`, first param `T[] | Iterator | Stream` / generic) stay offered on
+        // every receiver — the whole point of `xs.map(...)`.
+        if in_dot_context
+            && imp.module == "std/test"
+            && !std_test_dot_allowed(&imp.name, true, receiver_callee.as_deref())
+        {
+            continue;
+        }
+        if let Some(cat) = filter_cat {
+            // SHARED gate over the candidate's full cleaned signature: a tuple receiver matches
+            // its N elements against the leading N params (`dot_candidate_gate`); a single
+            // receiver falls back to the first-param check. A value (no signature) is kept under
+            // the single path (can't prove inapplicable) but dropped under a tuple receiver.
+            let cleaned = imp.ty.as_deref().map(clean_type_string);
+            let applies = match cleaned.as_deref() {
+                Some(sig) => dot_candidate_gate(
+                    cat,
+                    receiver_precise.as_deref(),
+                    receiver_elems.as_deref(),
+                    sig,
+                ),
+                // No type info: a tuple receiver has nothing to match against → drop; a single
+                // receiver keeps it (mirrors the prior `first_param = None` keep behaviour).
+                None => receiver_elems.is_none(),
+            };
+            if !applies {
+                continue;
+            }
+        }
+        let kind = match imp.ty.as_deref() {
+            Some(t) if t.contains("=>") => CompletionItemKind::FUNCTION,
+            _ => CompletionItemKind::VALUE,
+        };
+        let mut ci = CompletionItem {
+            label: imp.name.clone(),
+            kind: Some(kind),
+            detail: imp.ty.as_deref().map(clean_type_string),
+            // Fallback documentation (the source module) shown until — and if — `completion_resolve`
+            // upgrades it to the symbol's rendered doc comment. The resolve key is the importing
+            // file + the local name, so the resolver walks the SAME cross-file path as hover.
+            documentation: Some(Documentation::String(format!("from {}", imp.module))),
+            data: completion_resolve_data(uri, &imp.name),
+            ..Default::default()
+        };
+        // Smart-parens for an imported FUNCTION. Dot context uses the receiver-fills-first-param
+        // arity rule (arity − 1); plain expression position uses the full arity.
+        if let Some(sig) = imp.ty.as_deref() {
+            // Dot context: the receiver fills `dot_receiver_arity` leading params (N for a tuple,
+            // 1 for a single receiver); plain expression position fills none (arity 0).
+            let receiver_arity = if in_dot_context { dot_receiver_arity } else { 0 };
+            apply_function_parens(&mut ci, sig, receiver_arity, snippet_support, next_char_is_paren);
+        }
+        items.push(ci);
+    }
+
+    // 5. UNIMPORTED stdlib combinators/methods in dot-context (FIX B). In addition to the
+    // already-imported symbols above, offer applicable stdlib exports the file hasn't imported
+    // yet — so `xs.map`/`xs.for`/`xs.filter` complete and inserting one ALSO adds its import.
+    // Gated by `dot_item_applies` against the receiver category (so a `.` doesn't dump the whole
+    // stdlib), deduped against names already offered (imported symbols + earlier candidates), and
+    // resolved lazily: the import `additionalTextEdits` + doc are filled in `completion_resolve`
+    // from the `{ module, name }` stash, keeping the offered list cheap.
+    if in_dot_context {
+        let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
+        items.extend(filter_std_test_dot_items(
+            stdlib_dot_completion_items_with(
+                STDLIB_DOT_CANDIDATES.iter(),
+                receiver_category.as_deref().unwrap_or("any"),
+                receiver_precise.as_deref(),
+                receiver_canonical.as_deref(),
+                receiver_elems.as_deref(),
+                prefix,
+                &already,
+                uri,
+                snippet_support,
+                next_char_is_paren,
+            ),
+            in_test_context,
+            receiver_callee.as_deref(),
+        ));
+    }
+
+    // 5b. UNIMPORTED stdlib exports in IDENTIFIER position. The dot path above only fires after
+    // a `.`, so before this a stdlib name the file hadn't imported yet (`toInt32`) completed to
+    // nothing. Requires a typed prefix — see `stdlib_identifier_completion_items`.
+    if !in_dot_context
+        && matches!(ctx, CompletionContext::Expression | CompletionContext::StatementStart)
+    {
+        let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
+        items.extend(stdlib_identifier_completion_items(
+            STDLIB_ALL_CANDIDATES.iter(),
+            prefix,
+            &already,
+            uri,
+            snippet_support,
+            next_char_is_paren,
+        ));
+    }
+
+    // 6. UNIMPORTED USERLAND exports (cross-file). Like the stdlib path above, but sourced from
+    // the WorkspaceIndex's user files (NOT this file, NOT stdlib). Offered in BOTH dot context
+    // (gated by the shared first-param gate against the receiver) and identifier position (gated
+    // by the typed prefix). Deduped against everything already offered + this file's existing
+    // imports. The import edit + doc are attached lazily in `completion_resolve` from the
+    // `{ module, name }` stash, where `module` is the importing-file-relative specifier.
+    if ctx != CompletionContext::TypeAnnotation {
+        let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
+        let index = WORKSPACE_INDEX.read().unwrap_or_else(|e| e.into_inner());
+        items.extend(userland_completion_items(
+            &index,
+            uri,
+            base_dir.as_deref(),
+            receiver_category.as_deref().unwrap_or("any"),
+            receiver_precise.as_deref(),
+            receiver_elems.as_deref(),
+            in_dot_context,
+            prefix,
+            &already,
+            snippet_support,
+            next_char_is_paren,
+        ));
+    }
+
+    items.dedup_by(|a, b| a.label == b.label && a.detail == b.detail);
+
+
+    items
 }
 
 /// True when `name` is unusable as a client-visible symbol/item name: parser error recovery
@@ -11020,21 +11043,31 @@ export val thingCount = 7
     }
 
     /// A recovered `type = …` contributes an empty type name to type-position completion;
-    /// blank labels are dropped before the response (VS Code rejects them).
+    /// the handler's item list (`completion_items`) must drop it (VS Code rejects blank labels).
     #[test]
     fn completions_drop_blank_labels() {
-        let src = "type = Int32\ntype Point = { x: Int32 }\n";
-        let module = parse(src);
-        let type_names = collect_type_names(&module, src.len());
-        let mut items: Vec<CompletionItem> = type_names
-            .iter()
-            .map(|n| CompletionItem { label: n.clone(), ..Default::default() })
-            .collect();
-        items.push(CompletionItem { label: "  ".to_string(), ..Default::default() });
-        drop_unnamed_completions(&mut items);
+        let src = "type = Int32\ntype Point = { x: Int32 }\nval v: ";
+        let pos = Position { line: 2, character: 7 }; // after `val v: ` — a type position
+        let uri = Url::parse("file:///tmp/blank_label_completion.lin").unwrap();
+        // Precondition: the unfiltered list really carries the blank label, so the test bites.
+        let raw = raw_completion_items(src, &uri, pos, false);
+        assert!(raw.iter().any(|i| i.label.is_empty()), "fixture no longer yields a blank label");
+        let items = completion_items(src, &uri, pos, false);
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(labels.contains(&"Point"), "{:?}", labels);
         assert!(labels.iter().all(|l| !l.trim().is_empty()), "{:?}", labels);
+    }
+
+    /// The outline selection range of a `type` is its name, contained within the symbol range.
+    #[test]
+    fn document_symbols_type_selection_is_the_name() {
+        let src = "type Point = { x: Int32 }\n";
+        let module = parse(src);
+        let syms = document_symbols(src, &module);
+        let p = syms.iter().find(|s| s.name == "Point").expect("Point symbol");
+        assert_eq!(p.selection_range.start, Position { line: 0, character: 5 });
+        assert_eq!(p.selection_range.end, Position { line: 0, character: 10 });
+        assert!(p.range.start <= p.selection_range.start && p.selection_range.end <= p.range.end);
     }
 
     #[test]
