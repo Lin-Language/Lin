@@ -138,6 +138,19 @@ fn run_fn(func: &mut LinFunction) {
         let mut gvget_canon: HashMap<usize, Temp> = HashMap::new();
 
         for (ii, instr) in block.instructions.iter().enumerate() {
+            // Any call may run arbitrary code (a callee, a stored closure, an import) that assigns a mutable
+            // module slot / cell or mutates a shared map / record in place, so every cached read (of the
+            // slot itself or of anything loaded from it) is stale after it. Only an intrinsic that cannot
+            // run code or mutate (`rc_insert::clobbers`) keeps them. CSE therefore pays off between calls.
+            let kills_reads = match instr {
+                Instruction::Call { .. } | Instruction::CellSet { .. } => true,
+                Instruction::CallIntrinsic { intrinsic, .. } => intrinsic_may_mutate(intrinsic) || crate::rc_insert::clobbers(&func.temp_types, instr),
+                _ => false,
+            };
+            if kills_reads {
+                avail.clear();
+                gvget_canon.clear();
+            }
             match instr {
                 Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, .. } => {
                     let obj_root = alias_root(*object, &alias_map);
