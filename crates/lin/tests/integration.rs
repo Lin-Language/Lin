@@ -43191,3 +43191,164 @@ f()
         }
     }
 }
+
+/// #344: a read of a map / record held in a mutable module slot or a captured cell must not be reused
+/// across a call that assigns the variable (`redundant_read` aliased the two `GlobalValGet`s and kept the
+/// first `Index` / `FieldGet` available). Covers global map + record, a cell, an import that runs a stored
+/// closure which assigns the variable, and a loop. Run with the pass off and on, with and without ASan.
+#[test]
+fn test_issue_344_repeated_read_of_a_mutable_variable_is_not_reused_across_an_assigning_call() {
+    let global = r#"import { print } from "std/io"
+var m: { String: Int64 } = {"a": 1}
+type P = { "x": Int64, "y": Int64 }
+var p: P = { "x": 1, "y": 2 }
+val swap = () =>
+  m = {"a": 5}
+  p = { "x": 10, "y": 20 }
+val f = () =>
+  val a = m["a"]
+  val b = p["x"]
+  swap()
+  print(a)
+  print(m["a"])
+  print(b)
+  print(p["x"])
+f()
+"#;
+    let cell = r#"import { print } from "std/io"
+val run = (n: Int64): Int64 =>
+  var c: { String: Int64 } = {"a": n}
+  val set = () => c = {"a": n + 4}
+  val a = c["a"]
+  set()
+  print(a)
+  print(c["a"])
+  0
+run(1)
+"#;
+    let lib = r#"export var cb: () => Int64 = () => 0
+export val on = (f: () => Int64): Null =>
+  cb = f
+  null
+export val fire = (): Int64 => cb()
+"#;
+    let imported = r#"import { print } from "std/io"
+import { on, fire } from "./{LIB}"
+var m: { String: Int64 } = {"a": 1}
+on(() =>
+  m = {"a": 5}
+  0
+)
+val f = () =>
+  val a = m["a"]
+  fire()
+  print(a)
+  print(m["a"])
+f()
+"#;
+    let looped = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+var m: { String: Int64 } = {"a": 1}
+var n: Int64 = 1
+val bump = () =>
+  n = n + 1
+  m = {"a": n}
+val f = () =>
+  range(0, 3).for(i =>
+    val before = m["a"]
+    bump()
+    print(before)
+    print(m["a"])
+  )
+f()
+"#;
+    let cases: [(&str, Option<&str>, Vec<&str>); 4] = [
+        (global, None, vec!["1", "5", "1", "10"]),
+        (cell, None, vec!["1", "5"]),
+        (imported, Some(lib), vec!["1", "5"]),
+        (looped, None, vec!["1", "2", "2", "3", "3", "4"]),
+    ];
+    for (src, l, want) in cases {
+        for insert in [false, true] {
+            for asan in [false, true] {
+                if let Some(output) = run_asan_case_lib(src, l, asan, insert, false) {
+                    assert_eq!(output, want, "insert={insert} asan={asan}\n{src}");
+                }
+            }
+        }
+    }
+}
+
+/// #344 (review of #345): the stale read must not survive (1) a local wrapper around an imported closure
+/// runner, (2) a read of a sub-object loaded from the slot, or (3) a callee that mutates the shared map /
+/// record in place with no slot store. Printed values, RC-insert off/on, ASan off/on.
+#[test]
+fn test_issue_344_reads_do_not_survive_wrappers_derived_reads_or_in_place_mutation() {
+    let lib = r#"export var cb: () => Int64 = () => 0
+export val on = (f: () => Int64): Null =>
+  cb = f
+  null
+export val fire = (): Int64 => cb()
+"#;
+    let wrapper = r#"import { print } from "std/io"
+import { on, fire } from "./{LIB}"
+var m: { String: Int64 } = {"a": 1}
+on(() =>
+  m = {"a": 5}
+  0
+)
+val doFire = () => fire()
+val f = () =>
+  val a = m["a"]
+  doFire()
+  print(a)
+  print(m["a"])
+f()
+"#;
+    let derived = r#"import { print } from "std/io"
+var m: { String: { String: Int64 } } = {"inner": {"f": 1}}
+val poke = () =>
+  m["inner"]["f"] = 5
+  0
+val f = () =>
+  val x = m["inner"]
+  val a = x["f"]
+  poke()
+  print(a)
+  print(x["f"])
+  print(m["inner"]["f"])
+f()
+"#;
+    let in_place = r#"import { print } from "std/io"
+var m: { String: Int64 } = {"a": 1}
+type P = { "x": Int64, "y": Int64 }
+var p: P = { "x": 1, "y": 2 }
+val poke = () =>
+  m["a"] = 5
+  p["x"] = 10
+  0
+val f = () =>
+  val a = m["a"]
+  val b = p["x"]
+  poke()
+  print(a)
+  print(m["a"])
+  print(b)
+  print(p["x"])
+f()
+"#;
+    let cases: [(&str, Option<&str>, Vec<&str>); 3] = [
+        (wrapper, Some(lib), vec!["1", "5"]),
+        (derived, None, vec!["1", "5", "5"]),
+        (in_place, None, vec!["1", "5", "1", "10"]),
+    ];
+    for (src, l, want) in cases {
+        for insert in [false, true] {
+            for asan in [false, true] {
+                if let Some(output) = run_asan_case_lib(src, l, asan, insert, false) {
+                    assert_eq!(output, want, "insert={insert} asan={asan}\n{src}");
+                }
+            }
+        }
+    }
+}
