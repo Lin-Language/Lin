@@ -44977,3 +44977,11 @@ print(c)
 "#);
     assert_eq!(out, vec!["[\"l\", \"r\"]", "[[\"l\", \"r\"]]", "[null]"]);
 }
+
+// An unknown name in an inline `fromJson` array type is reported at that name, not at the `|`.
+#[test]
+fn test_from_json_array_type_unknown_member_span() {
+    let err = run_expect_err("val v: AnyVal = [1]\nval t = (Nope | Int32)[].fromJson(v)\n");
+    assert!(err.contains("Unknown type 'Nope'"), "{err}");
+    assert!(err.contains(":2:10"), "error should point at `Nope` (col 10): {err}");
+}

@@ -429,8 +429,10 @@ impl Parser {
                         expr = Expr::Index { object: Box::new(expr), key: Box::new(key), span, full_span };
                         continue;
                     };
-                    let open = expr.span();
-                    let start = expr.full_span();
+                    // Both spans start at the element type, so a diagnostic on `(Nope | Int32)[]`
+                    // points at the type rather than at its `|` operator.
+                    let start = type_operand_extent(&expr);
+                    let open = start;
                     self.advance(); // [
                     self.advance(); // ]
                     let full = start.to(self.prev_span());
@@ -998,7 +1000,7 @@ fn expr_as_type(expr: &Expr) -> Option<TypeExpr> {
         Expr::IntLit(v, None, s) => Some(TypeExpr::IntLit(*v, *s)),
         Expr::NullLit(s) => Some(TypeExpr::Named("Null".to_string(), *s)),
         Expr::TypeRef(t, _, _) => Some(t.clone()),
-        Expr::BinaryOp { left, op: op @ (BinOp::BOr | BinOp::BAnd), right, span } => {
+        Expr::BinaryOp { left, op: op @ (BinOp::BOr | BinOp::BAnd), right, .. } => {
             let is_union = matches!(op, BinOp::BOr);
             let flatten = |t: TypeExpr, out: &mut Vec<TypeExpr>| match t {
                 TypeExpr::Union(ms, _) if is_union => out.extend(ms),
@@ -1008,8 +1010,18 @@ fn expr_as_type(expr: &Expr) -> Option<TypeExpr> {
             let mut members = Vec::new();
             flatten(expr_as_type(left)?, &mut members);
             flatten(expr_as_type(right)?, &mut members);
-            Some(if is_union { TypeExpr::Union(members, *span) } else { TypeExpr::Intersection(members, *span) })
+            let span = type_operand_extent(expr);
+            Some(if is_union { TypeExpr::Union(members, span) } else { TypeExpr::Intersection(members, span) })
         }
         _ => None,
+    }
+}
+
+/// The source extent of an expression read as a type by `expr_as_type`. A `BinaryOp`'s own span
+/// is just its operator, so a `|` / `&` combination spans its leftmost to its rightmost operand.
+fn type_operand_extent(expr: &Expr) -> lin_common::Span {
+    match expr {
+        Expr::BinaryOp { left, right, .. } => type_operand_extent(left).to(type_operand_extent(right)),
+        e => e.full_span(),
     }
 }

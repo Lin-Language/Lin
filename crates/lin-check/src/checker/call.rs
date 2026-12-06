@@ -206,9 +206,16 @@ impl Checker {
                 Err(_) => return None,
             },
             // A written type expression IS the target: an unknown name in it is an error here.
-            Expr::TypeRef(te, sp, _) => match crate::resolve::resolve_type(te, &self.env) {
+            // The error points at the offending leaf (`Nope` in `(Nope | Int32)[]`).
+            Expr::TypeRef(te, _, _) => match crate::resolve::resolve_type_spanned(te, &self.env) {
                 Ok(t) => t,
-                Err(e) => return Some(Err(Diagnostic::error(*sp, e))),
+                Err((sp, e, help)) => {
+                    let d = Diagnostic::error(sp, e);
+                    return Some(Err(match help {
+                        Some(h) => d.with_help(h),
+                        None => d,
+                    }));
+                }
             },
             _ => return None,
         };
