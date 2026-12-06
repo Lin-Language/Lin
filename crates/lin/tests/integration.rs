@@ -44283,3 +44283,38 @@ val a = repeat("cd", 2)
     }
 
 }
+
+/// Review of #358: an open-record `P | Null` field read through an `AnyVal` key (the checker accepts any non-numeric key on an open
+/// record; codegen projects the same way for every one). One shared predicate (`rc_exact::open_object_key_ty`) gates the lowering,
+/// the repr seed and the exact model: `w[k]` used to leak the record and `w[k]["x"]` misread the struct. Output checked,
+/// ASan + leak detector, default path and the pass.
+#[test]
+fn test_open_record_nullable_field_read_with_an_anyval_key() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val body = (i: Int32): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val w = wrap(v0)
+  val k: AnyVal = "v"
+  val r = w[k]
+  val r2 = w[k]["x"]
+  print(toString(r2))
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    let want = vec!["2".to_string()];
+    for insert in [false, true] {
+        assert_eq!(run_asan_case(SRC, false, insert, false).expect("build"), want, "insert={insert}");
+        if let Some(out) = run_asan_case(SRC, true, insert, true) {
+            assert_eq!(out, want, "asan insert={insert}");
+        }
+    }
+}
