@@ -142,8 +142,7 @@ const KINDS: &[Kind] = &[
 /// The base crossings have no known crash (stage 7 step 2 closed #289 and #291). Every entry below is
 /// for a crossing in `EXTRA_CROSSINGS`, which is itself only generated with `LIN_FUZZ_EXTRA=1`:
 /// `wrap` (generic record `{ "v": T }`) copies instead of aliasing packed records (#372) and frees an
-/// invalid pointer for nullable ones (#371); `widen` over a nullable record whose merge feeds the same
-/// value on both arms is #367.
+/// invalid pointer for nullable ones (#371).
 const KNOWN_CRASHES: &[(&str, &str)] = &[
     ("P", "wrap"),
     ("N", "wrap"),
@@ -153,11 +152,6 @@ const KNOWN_CRASHES: &[(&str, &str)] = &[
     ("P | Null", "wrap"),
     ("W | Null", "wrap"),
     ("{ \"x\": Int32, \"name\": String } | Null", "wrap"),
-    // #367: `match u is Null => v else => u` with `v` and `u` the same nullable record (debug-build
-    // repr assertion; a garbage value and a crash in release).
-    ("P | Null", "widen"),
-    ("W | Null", "widen"),
-    ("{ \"x\": Int32, \"name\": String } | Null", "widen"),
 ];
 
 const CROSSINGS: &[&str] = &[
