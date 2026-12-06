@@ -408,7 +408,7 @@ val s = suite("std/string", [
   ]),
 
   test("padStart and padEnd with an empty pad return the input unchanged", () => [
-    expect("a".padStart(3, "")).toBe("a")
+    expect("a".padStart(3, "")).toBe("a"),
     expect("a".padEnd(3, "")).toBe("a")
   ]),
 
