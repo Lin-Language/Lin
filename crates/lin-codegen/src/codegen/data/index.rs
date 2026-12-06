@@ -845,7 +845,11 @@ impl<'ctx> Codegen<'ctx> {
             // A `T | Null` sealed-record result is PROJECTED below into the raw nullable struct (a fresh +1 or
             // null) on every arm, like every other nullable-record read (#384): the borrowed map slot is
             // projected directly, so it is not cloned into a box first.
-            let nr_result_fields = Self::nullable_sealed_record_type(result_ty).cloned();
+            let nr_result_fields = if lin_ir::repr::union_nullable_record_read(obj_ty, key_ty, result_ty) {
+                Self::nullable_sealed_record_type(result_ty).cloned()
+            } else {
+                None
+            };
             let map_result = if nr_result_fields.is_none() && Self::is_union_type(result_ty) {
                 let clone_fn = self.get_or_declare_fn(
                     "lin_tagged_clone",

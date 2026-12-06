@@ -44513,6 +44513,32 @@ viaMatch()
     }
 }
 
+/// #393 review: codegen's union-arm projection and the IR share one predicate (`union_nullable_record_read`). A nested map
+/// union (`{ String: P | Null } | Null`) is projected raw by codegen, so the IR must seed, register and chain it the same
+/// way (a use-after-free before). Literal-union / `AnyVal` keys are covered by the predicate too, but the checker types
+/// those reads `T | Null`, so no source program reaches the projection with them today.
+#[test]
+fn test_union_nullable_record_read_agrees_across_map_unions() {
+    let src = r#"import { print } from "std/io"
+type Addr = { "street": String }
+val nested = (o: { String: { String: Addr | Null } | Null }): Null =>
+  val x = o["a"]["b"]
+  match x
+    is Null => print("null")
+    else => print(x["street"])
+  print(o["a"]["b"]["street"])
+  null
+val m: { String: { String: Addr | Null } | Null } = { "a": { "b": { "street": "s1" } } }
+nested(m)
+"#;
+    let want: Vec<String> = ["s1", "s1"].iter().map(|s| s.to_string()).collect();
+    for (asan, insert) in [(true, false), (true, true)] {
+        if let Some(out) = run_asan_case(src, asan, insert, true) {
+            assert_eq!(out, want, "asan={asan} insert={insert}");
+        }
+    }
+}
+
 /// #375 review: the record split must only fire when BOTH sides are confirmed after seeding. A boxed
 /// union-receiver `Index` result (`person["addr"]`) meeting a packed record across a phi, in either
 /// direction, must be converted, never read as a raw pointer.

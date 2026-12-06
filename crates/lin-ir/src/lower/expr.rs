@@ -423,7 +423,7 @@ pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
                 // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`): codegen's tag-dispatch union read
                 // projects the field into a raw nullable struct (#384), so a chained `person["addr"]["street"]` takes the
                 // null-guarded offset path rather than reading the raw pointer as a `TaggedVal`.
-                || crate::repr::union_receiver_string_key(&container.ty(), &key.ty())
+                || crate::repr::union_nullable_record_read(&container.ty(), &key.ty(), &expr.ty())
                 // A string-keyed read of an OPEN (unsealed) record field whose type is `R | Null` (a generic wrapper `{ "v": T }`
                 // instantiated with `P | Null`): codegen's concrete open-object arm projects the slot into a raw nullable struct
                 // (#371), so a chained `w["v"]["x"]` takes the null-guarded offset path and is not registered a second time as a box.
@@ -2553,7 +2553,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let recv_is_open_obj = matches!(&obj_ty_for_nr, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(&key_ty_for_open);
             // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is the same: the tag-dispatch union
             // read projects the field into a fresh +1 raw nullable struct on every arm (#384).
-            let recv_is_union_str = crate::repr::union_receiver_string_key(&obj_ty_for_nr, &key_ty_for_open);
+            let recv_is_union_str = crate::repr::union_nullable_record_read(&obj_ty_for_nr, &key_ty_for_open, result_type);
             if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array || recv_is_open_obj || recv_is_union_str))
                 || (recv_is_array && crate::repr::is_named_nullable_union(result_type))
             {
