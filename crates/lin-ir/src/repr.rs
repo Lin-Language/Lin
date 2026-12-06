@@ -550,7 +550,23 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
         }
     };
     let mut split_sum_defs: Vec<Temp> = Vec::new();
-    let mut split_record_defs: Vec<Temp> = Vec::new();
+    // Candidate packed/nullable record edges (see `record_edge_split`), decided after seeding.
+    let mut pending_record_edges: Vec<(Temp, Temp)> = Vec::new();
+    // Defs that are pure carries (never a producer): Phi / Copy / Bind / carry Coerce.
+    let mut carry_defs: HashSet<Temp> = HashSet::new();
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            match instr {
+                Instruction::Phi { dst, .. } | Instruction::Copy { dst, .. } | Instruction::Bind { dst, .. } => {
+                    carry_defs.insert(*dst);
+                }
+                Instruction::Coerce { dst, from_ty, to_ty, .. } if carry::coerce_is_carry(from_ty, to_ty) => {
+                    carry_defs.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
     for block in &func.blocks {
         for instr in &block.instructions {
             match instr {
@@ -568,13 +584,16 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
                 // A packed `P` flowing into a `P | Null` phi (or the reverse) — typically the narrowed
                 // arm of `if v == null then v else ...`, which reuses the packed `val` temp while the
                 // other arm Coerces it — is the same pointer under two reprs (see `record_edge_split`).
-                // Leave those edges out of the phi's class like the TailCall edge below.
+                // Whether to leave such an edge out of the class is decided after seeding (STEP 2b), once the
+                // packed side's ACTUAL repr is known: a `MakeObject` with a spread or a missing field is
+                // boxed, not packed.
                 Instruction::Phi { dst, incomings, .. }
                     if incomings.iter().any(|(t, _)| record_edge_split(func, *dst, *t)) =>
                 {
-                    split_record_defs.push(*dst);
                     for (t, _) in incomings {
-                        if !record_edge_split(func, *dst, *t) {
+                        if record_edge_split(func, *dst, *t) {
+                            pending_record_edges.push((*dst, *t));
+                        } else {
                             uf.union(*dst, *t);
                         }
                     }
@@ -584,7 +603,7 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. }
                     if record_edge_split(func, *dst, *src) =>
                 {
-                    split_record_defs.push(*dst);
+                    pending_record_edges.push((*dst, *src));
                 }
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } if ns_vs_sum(*dst, *src) => {
                     split_sum_defs.push(*dst);
@@ -637,19 +656,60 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
             seeds[t.0 as usize] = Repr::Packed(Layout::SumNode { sum_ty: ty });
         }
     }
-    // A def whose record edge was split off (see `record_edge_split`) may be left with no seeded
-    // class member (`match u is Null => u else => u`: both arms are the one packed temp): its repr is
-    // then its type's. A class that already has a seeded member keeps that one — seeding the def too
-    // could disagree with it (an empty-field Named alias vs a full-field record) and trip the
-    // declared-vs-resolved check.
+    // STEP 2b — decide the candidate packed/nullable record edges. An edge is split (left out of the
+    // carry class) only when the packed side's class really is a PackedStruct; a boxed producer (a
+    // `MakeObject` with a spread or a missing field) keeps the old behaviour and is unified, since
+    // treating a boxed object as a raw sealed struct would be a miscompile.
+    let mut split_record_defs: Vec<Temp> = Vec::new();
+    if !pending_record_edges.is_empty() {
+        let mut class_seed: HashMap<u32, Repr> = HashMap::new();
+        for t in 0..func.temp_count {
+            if !matches!(seeds[t as usize], Repr::Unknown) {
+                let e = class_seed.entry(uf.find_raw(t)).or_insert(Repr::Unknown);
+                *e = join(e, &seeds[t as usize]);
+            }
+        }
+        let mut to_union: Vec<(Temp, Temp)> = Vec::new();
+        for &(a, b) in &pending_record_edges {
+            let a_packed = func.temp_types.get(&a).and_then(record_shape).is_some_and(|(nullable, _)| !nullable);
+            let packed_side = if a_packed { a } else { b };
+            let is_packed = matches!(
+                class_seed.get(&uf.find_raw(packed_side.0)),
+                Some(Repr::Packed(Layout::PackedStruct { .. }))
+            );
+            if is_packed {
+                split_record_defs.push(a);
+            } else {
+                to_union.push((a, b));
+            }
+        }
+        for (a, b) in to_union {
+            uf.union(a, b);
+        }
+    }
+    // A def whose record edge was split off may be left with no seeded class member (`match u is Null
+    // => u else => u`: both arms are the one packed temp): its repr is then its type's. Only when
+    // every OTHER member of its class is a pure carry def, though: an unseeded non-carry member (a
+    // union-receiver `Index` returning `Addr | Null`, a call) is a boxed producer that must not be
+    // pulled into NullableRecord. A class that already has a seeded member keeps that one — seeding
+    // the def too could disagree with it and trip the declared-vs-resolved check.
     if !split_record_defs.is_empty() {
-        let mut seeded_roots: HashSet<u32> = (0..func.temp_count)
-            .filter(|t| !matches!(seeds[*t as usize], Repr::Unknown))
-            .map(|t| uf.find_raw(t))
-            .collect();
+        let mut seeded_roots: HashSet<u32> = HashSet::new();
+        let mut bad_roots: HashSet<u32> = HashSet::new();
+        for t in 0..func.temp_count {
+            let root = uf.find_raw(t);
+            if !matches!(seeds[t as usize], Repr::Unknown) {
+                seeded_roots.insert(root);
+            } else if !carry_defs.contains(&Temp(t)) {
+                bad_roots.insert(root);
+            }
+        }
         for t in split_record_defs {
             let root = uf.find_raw(t.0);
-            if matches!(seeds[t.0 as usize], Repr::Unknown) && !seeded_roots.contains(&root) {
+            if matches!(seeds[t.0 as usize], Repr::Unknown)
+                && !seeded_roots.contains(&root)
+                && !bad_roots.contains(&root)
+            {
                 if let Some(ty) = func.temp_types.get(&t) {
                     seeds[t.0 as usize] = type_seed(ty);
                     seeded_roots.insert(root);
@@ -1837,6 +1897,61 @@ mod tests {
         assert!(!record_edge_split(&f, Temp(0), Temp(2)), "named alias is unverifiable");
         assert!(!record_edge_split(&f, Temp(1), Temp(3)), "different fields");
         assert!(!record_edge_split(&f, Temp(0), Temp(0)), "same form");
+    }
+
+    /// A `P`-typed `MakeObject` that is NOT packed (a missing field here, as a spread would be) is
+    /// boxed: its edge to the nullable form must keep the old unified behaviour, never become a raw
+    /// NullableRecord read of a boxed object.
+    #[test]
+    fn boxed_make_object_is_not_split_from_its_nullable_phi() {
+        let (p, pn) = rec_pn();
+        let instrs = vec![
+            Instruction::Const { dst: Temp(0), val: Const::Int(1, Type::Int32) },
+            Instruction::MakeObject {
+                dst: Temp(1),
+                fields: vec![("x".into(), Temp(0))], // `y` missing -> boxed object
+                spreads: vec![],
+                computed_fields: vec![],
+                order: vec![],
+                ty: p.clone(),
+                stack: false,
+            },
+            Instruction::Phi { dst: Temp(2), ty: pn.clone(), incomings: vec![(Temp(1), BlockId(0)), (Temp(1), BlockId(1))] },
+        ];
+        let f = with_types(func_of(instrs, Some(Temp(2)), 3, vec![]), &[(0, Type::Int32), (1, p), (2, pn)]);
+        let a = analyze_detailed(&f);
+        assert!(matches!(a.declared[1], Repr::Boxed(_)), "{:?}", a.declared);
+        assert_eq!(a.result[1], a.result[2], "boxed producer and phi stay one class");
+        assert!(!matches!(a.result[2], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
+    }
+
+    /// An unseeded non-carry member (a union-receiver `Index` returning `P | Null`, boxed) must not be
+    /// pulled into NullableRecord by type-seeding a split phi.
+    #[test]
+    fn split_phi_is_not_type_seeded_over_a_boxed_producer() {
+        let (p, pn) = rec_pn();
+        let err = Type::Str;
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Const { dst: Temp(3), val: Const::Str("addr".into()) });
+        instrs.push(Instruction::Index {
+            dst: Temp(5),
+            object: Temp(4),
+            key: Temp(3),
+            obj_ty: Type::Union(vec![p.clone(), err.clone()]),
+            key_ty: Type::Str,
+            result_ty: pn.clone(),
+            nonneg: false,
+            proven_inbounds: false,
+        });
+        instrs.push(Instruction::Phi { dst: Temp(6), ty: pn.clone(), incomings: vec![(Temp(2), BlockId(0)), (Temp(5), BlockId(1))] });
+        let f = with_types(
+            func_of(instrs, Some(Temp(6)), 7, vec![(Temp(4), Type::Union(vec![p.clone(), err]))]),
+            &[(0, Type::Int32), (1, Type::Int32), (2, p), (3, Type::Str), (5, pn.clone()), (6, pn)],
+        );
+        let a = analyze_detailed(&f);
+        assert!(declared_violations(&f, &a).is_empty(), "{:?}", declared_violations(&f, &a));
+        assert!(!matches!(a.result[6], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
+        assert!(!matches!(a.result[5], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
     }
 
     #[test]

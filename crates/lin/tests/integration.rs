@@ -44329,45 +44329,79 @@ reverse()
     // separate lowering-level retain/release imbalance on a phi whose two arms are one value
     // (#377; see the `#[ignore]`d `_exact_and_leaks` variant below).
     let ws = workspace_root();
-    for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
-        if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
-            eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
-            continue;
+    // A boxed producer (a `MakeObject` with a spread) must not be split off as a packed record, and a
+    // boxed union-receiver `Index` returning `Addr | Null` must not be pulled into NullableRecord.
+    let src2 = r#"import { print } from "std/io"
+type P = { "x": Int32, "name": String }
+type Addr = { "street": String }
+type NP = { "name": String, "addr": Addr | Null }
+type Err = { "error": String }
+val spread = (): Null =>
+  val base: P = { "x": 1, "name": "b" }
+  val u: P | Null = { ...base, "x": 2 }
+  val v: P | Null = match u
+    is Null => u
+    else => u
+  print(v["x"])
+  null
+val viaIndex = (person: NP | Err): Null =>
+  val v: Addr | Null = null
+  val w: Addr | Null = if v == null then v else person["addr"]
+  print(w == null)
+  null
+val viaIndex2 = (person: NP | Err): Null =>
+  val a: Addr | Null = { "street": "s" }
+  val w: Addr | Null = if a == null then a else person["addr"]
+  match w
+    is Null => print("null")
+    else => print(w["street"])
+  null
+spread()
+viaIndex({ "name": "n", "addr": { "street": "main" } })
+viaIndex2({ "name": "n", "addr": { "street": "main" } })
+"#;
+    let want2: Vec<String> = ["2", "true", "main"].iter().map(|s| s.to_string()).collect();
+    for (src, want) in [(src, want), (src2, want2)] {
+        for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
+            if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+                eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
+                continue;
+            }
+            let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+            let bin_path = ws.join(format!("target/lin_test_{}", id));
+            fs::write(&src_path, src).unwrap();
+            let mut cmd = lin_cmd();
+            if insert {
+                cmd.env("LIN_RC_INSERT", "1");
+            }
+            if asan {
+                cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
+            }
+            let compile = cmd
+                .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+                .current_dir(&ws)
+                .output()
+                .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+            let _ = fs::remove_file(&src_path);
+            assert!(
+                compile.status.success(),
+                "build failed (asan={asan} insert={insert}):\nstderr: {}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            let out = std::process::Command::new(&bin_path)
+                .env("ASAN_OPTIONS", "detect_leaks=0")
+                .output()
+                .expect("failed to run binary");
+            let _ = fs::remove_file(&bin_path);
+            assert!(
+                out.status.success(),
+                "binary failed (asan={asan} insert={insert}): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+            assert_eq!(got, want, "asan={asan} insert={insert}");
         }
-        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-        let bin_path = ws.join(format!("target/lin_test_{}", id));
-        fs::write(&src_path, src).unwrap();
-        let mut cmd = lin_cmd();
-        if insert {
-            cmd.env("LIN_RC_INSERT", "1");
-        }
-        if asan {
-            cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
-        }
-        let compile = cmd
-            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-            .current_dir(&ws)
-            .output()
-            .expect("failed to invoke lin binary — run `cargo build -p lin` first");
-        let _ = fs::remove_file(&src_path);
-        assert!(
-            compile.status.success(),
-            "build failed (asan={asan} insert={insert}):\nstderr: {}",
-            String::from_utf8_lossy(&compile.stderr)
-        );
-        let out = std::process::Command::new(&bin_path)
-            .env("ASAN_OPTIONS", "detect_leaks=0")
-            .output()
-            .expect("failed to run binary");
-        let _ = fs::remove_file(&bin_path);
-        assert!(
-            out.status.success(),
-            "binary failed (asan={asan} insert={insert}): {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
-        assert_eq!(got, want, "asan={asan} insert={insert}");
     }
 
 }
