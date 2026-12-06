@@ -44521,3 +44521,77 @@ viaMatch()
         }
     }
 }
+
+/// #375 review: the record split must only fire when BOTH sides are confirmed after seeding. A boxed
+/// union-receiver `Index` result (`person["addr"]`) meeting a packed record across a phi, in either
+/// direction, must be converted, never read as a raw pointer.
+#[test]
+fn test_packed_record_meets_boxed_nullable_record_across_phi() {
+    let src = r#"import { print } from "std/io"
+type Addr = { "street": String }
+type NP = { "name": String, "addr": Addr | Null }
+type Err = { "error": String }
+val reverse = (person: NP | Err): Null =>
+  val prev: Addr = { "street": "prev" }
+  val u: Addr | Null = person["addr"]
+  val next: Addr = if u == null then prev else u
+  print(next["street"])
+  null
+val forward = (person: NP | Err): Null =>
+  val a: Addr | Null = { "street": "a" }
+  val w: Addr | Null = match a
+    is Null => person["addr"]
+    else => a
+  match w
+    is Null => print("null")
+    else => print(w["street"])
+  null
+val forward2 = (person: NP | Err): Null =>
+  val a: Addr | Null = null
+  val w: Addr | Null = match a
+    is Null => person["addr"]
+    else => a
+  match w
+    is Null => print("null")
+    else => print(w["street"])
+  null
+reverse({ "name": "n", "addr": { "street": "main" } })
+forward({ "name": "n", "addr": { "street": "main" } })
+forward2({ "name": "n", "addr": { "street": "main" } })
+"#;
+    let want: Vec<String> = ["main", "a", "main"].iter().map(|s| s.to_string()).collect();
+    for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
+        // No exact verifier / leak detector: the exact verifier reports a leak on these shapes (a boxed union-receiver
+        // `Index` result coerced to the nullable form; same family as #377).
+        let ws = workspace_root();
+        if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+            continue;
+        }
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+        let bin_path = ws.join(format!("target/lin_test_{}", id));
+        fs::write(&src_path, src).unwrap();
+        let mut cmd = lin_cmd();
+        if insert {
+            cmd.env("LIN_RC_INSERT", "1");
+        }
+        if asan {
+            cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
+        }
+        let compile = cmd
+            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&src_path);
+        assert!(compile.status.success(), "build failed (asan={asan} insert={insert}): {}", String::from_utf8_lossy(&compile.stderr));
+        let out = std::process::Command::new(&bin_path)
+            .env("ASAN_OPTIONS", "detect_leaks=0")
+            .output()
+            .expect("failed to run binary");
+        let _ = fs::remove_file(&bin_path);
+        assert!(out.status.success(), "binary failed (asan={asan} insert={insert}): {}", String::from_utf8_lossy(&out.stderr));
+        let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+        assert_eq!(got, want, "asan={asan} insert={insert}");
+    }
+}

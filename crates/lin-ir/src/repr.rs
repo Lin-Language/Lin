@@ -500,7 +500,7 @@ fn record_shape(ty: &Type) -> Option<(bool, &IndexMap<String, Type>)> {
 fn record_edge_split(func: &LinFunction, a: Temp, b: Temp) -> bool {
     let (Some(ta), Some(tb)) = (func.temp_types.get(&a), func.temp_types.get(&b)) else { return false };
     match (record_shape(ta), record_shape(tb)) {
-        (Some((na, fa)), Some((nb, fb))) => na != nb && fa == fb,
+        (Some((na, fa)), Some((nb, fb))) => na != nb && Type::same_layout(fa, fb),
         _ => false,
     }
 }
@@ -660,29 +660,42 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
             seeds[t.0 as usize] = Repr::Packed(Layout::SumNode { sum_ty: ty });
         }
     }
-    // STEP 2b — decide the candidate packed/nullable record edges. An edge is split (left out of the
-    // carry class) only when the packed side's class really is a PackedStruct; a boxed producer (a
-    // `MakeObject` with a spread or a missing field) keeps the old behaviour and is unified, since
-    // treating a boxed object as a raw sealed struct would be a miscompile.
+    // STEP 2b — decide the candidate packed/nullable record edges. The rule is deliberately strict:
+    // an edge is split (left out of the carry class) only when BOTH sides are confirmed after
+    // seeding — the packed side's class resolves to PackedStruct, and the nullable side's class
+    // resolves to a NullableRecord of the same layout, or is wholly unseeded with only pure carry
+    // defs (incl. `null`), so it will be type-seeded NullableRecord. Anything else unifies, as it
+    // did before: a boxed producer on either side must never meet a raw pointer without a conversion.
     let mut split_record_defs: Vec<Temp> = Vec::new();
     if !pending_record_edges.is_empty() {
         let mut class_seed: HashMap<u32, Repr> = HashMap::new();
+        let mut bad_roots: HashSet<u32> = HashSet::new();
         for t in 0..func.temp_count {
+            let root = uf.find_raw(t);
             if !matches!(seeds[t as usize], Repr::Unknown) {
-                let e = class_seed.entry(uf.find_raw(t)).or_insert(Repr::Unknown);
+                let e = class_seed.entry(root).or_insert(Repr::Unknown);
                 *e = join(e, &seeds[t as usize]);
+            } else if !carry_defs.contains(&Temp(t)) {
+                bad_roots.insert(root);
             }
         }
         let mut to_union: Vec<(Temp, Temp)> = Vec::new();
         for &(a, b) in &pending_record_edges {
             let a_packed = func.temp_types.get(&a).and_then(record_shape).is_some_and(|(nullable, _)| !nullable);
-            let packed_side = if a_packed { a } else { b };
-            let is_packed = matches!(
-                class_seed.get(&uf.find_raw(packed_side.0)),
-                Some(Repr::Packed(Layout::PackedStruct { .. }))
-            );
-            if is_packed {
-                split_record_defs.push(a);
+            let (packed_side, null_side) = if a_packed { (a, b) } else { (b, a) };
+            let (pr, nr) = (uf.find_raw(packed_side.0), uf.find_raw(null_side.0));
+            let packed_ok = matches!(class_seed.get(&pr), Some(Repr::Packed(Layout::PackedStruct { .. })));
+            let null_ok = match class_seed.get(&nr) {
+                Some(Repr::Packed(Layout::NullableRecord { fields })) => func
+                    .temp_types
+                    .get(&packed_side)
+                    .and_then(record_shape)
+                    .is_some_and(|(_, pf)| Type::same_layout(fields, pf)),
+                Some(_) => false,
+                None => !bad_roots.contains(&nr),
+            };
+            if packed_ok && null_ok {
+                split_record_defs.push(null_side);
             } else {
                 to_union.push((a, b));
             }
@@ -1867,8 +1880,8 @@ mod tests {
         }
     }
 
-    /// A split phi that shares its class with an empty-field (Named-alias) nullable member must not be
-    /// type-seeded on its own: its full-field seed would disagree with the class's resolved repr.
+    /// A nullable side whose class is seeded with an EMPTY-field (Named-alias) NullableRecord cannot be
+    /// confirmed to share the packed record's layout, so the edge is not split (unified, as before).
     #[test]
     fn split_phi_is_not_seeded_when_its_class_already_has_a_seed() {
         let (p, pn) = rec_pn();
@@ -1880,7 +1893,7 @@ mod tests {
             &[(0, Type::Int32), (1, Type::Int32), (2, p), (4, rec_pn().1)],
         );
         let a = analyze_detailed(&f);
-        assert!(declared_violations(&f, &a).is_empty(), "{:?}", declared_violations(&f, &a));
+        assert_eq!(a.class_root[2], a.class_root[4], "not split: unified as before");
     }
 
     /// The Named-alias nullable form (empty fields) is not provably the same layout as an arbitrary
@@ -1956,6 +1969,28 @@ mod tests {
         assert!(declared_violations(&f, &a).is_empty(), "{:?}", declared_violations(&f, &a));
         assert!(!matches!(a.result[6], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
         assert!(!matches!(a.result[5], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
+    }
+
+    /// Reverse direction with a BOXED nullable side (a union-receiver `Index` returning `P | Null`):
+    /// the packed-typed phi must unify with it, never split.
+    #[test]
+    fn packed_phi_over_a_boxed_nullable_producer_is_not_split() {
+        let (p, pn) = rec_pn();
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Const { dst: Temp(3), val: Const::Str("addr".into()) });
+        instrs.push(Instruction::Index {
+            dst: Temp(5), object: Temp(4), key: Temp(3),
+            obj_ty: Type::Union(vec![p.clone(), Type::Str]), key_ty: Type::Str,
+            result_ty: pn.clone(), nonneg: false, proven_inbounds: false,
+        });
+        instrs.push(Instruction::Phi { dst: Temp(6), ty: p.clone(), incomings: vec![(Temp(5), BlockId(0)), (Temp(2), BlockId(1))] });
+        let f = with_types(
+            func_of(instrs, Some(Temp(6)), 7, vec![(Temp(4), Type::Union(vec![p.clone(), Type::Str]))]),
+            &[(0, Type::Int32), (1, Type::Int32), (2, p.clone()), (3, Type::Str), (5, pn), (6, p)],
+        );
+        let a = analyze_detailed(&f);
+        assert_eq!(a.class_root[5], a.class_root[6], "boxed nullable and packed phi stay one class");
+        assert_eq!(a.class_root[2], a.class_root[6]);
     }
 
     #[test]
