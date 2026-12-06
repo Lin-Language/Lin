@@ -563,6 +563,10 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
                 Instruction::Coerce { dst, from_ty, to_ty, .. } if carry::coerce_is_carry(from_ty, to_ty) => {
                     carry_defs.insert(*dst);
                 }
+                // A `null` constant is a valid nullable-record value, not a boxed producer.
+                Instruction::Const { dst, val: Const::Null } => {
+                    carry_defs.insert(*dst);
+                }
                 _ => {}
             }
         }
