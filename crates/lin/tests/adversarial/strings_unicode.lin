@@ -1,0 +1,40 @@
+import { print, args } from "std/io"
+import { toString, split, join, substring, indexOf, lastIndexOf, toUpper, toLower, trim, padStart, padEnd, replace, replaceAll, repeat, at, charCode, lengthBytes, startsWith, endsWith, contains, lines, codePointAt, fromCodePoints, fromCharCode, isBlank, trimStart, trimEnd } from "std/string"
+import { length } from "std/array"
+
+val s = "héllo wörld 日本語 🎉!"
+print("len ${length(s)} bytes ${lengthBytes(s)}")
+print(
+  "sub ${substring(s, 1, 4)} | ${substring(s, 12, 15)} | ${substring(s, 16)} | ${substring(s, 5, 2)} | ${substring(s, 100)}"
+)
+print("case ${toUpper(s)} ${toLower("ÀÉÎ ß")}")
+print(
+  "at ${at(s, 1)} ${at(s, 12)} ${at(s, 16)} ${charCode(s, 1)} ${codePointAt(s, 16)} ${codePointAt(s, 12)}"
+)
+print("cp ${fromCodePoints([104, 233, 26085, 127881])} ${fromCharCode(233)}")
+print(
+  "pad ${padStart("é", 4, "日")}| ${padEnd("ab", 5, "xy")}| ${padStart("abcdef", 3)}|"
+)
+print(
+  "repl ${replace("aaa", "a", "b")} ${replaceAll("aaa", "a", "bb")} ${replaceAll("日日", "日", "é")}"
+)
+print("repeat ${repeat("é", 3)} ${repeat("x", 0)} ${repeat("", 5)}")
+print(
+  "trim [${trim("  a b \t\n")}] [${trimStart("  a ")}] [${trimEnd(" a  ")}] ${isBlank(" \t")} ${isBlank("")}"
+)
+print(
+  "split ${toString(split("a--b--", "--"))} ${toString(split("日,本,語", ","))} ${toString(split("abc", "abcd"))} ${toString(split("aXbXc", "X"))}"
+)
+print(
+  "starts ${startsWith(s, "hé")} ${endsWith(s, "!")} ${contains(s, "日本")} ${startsWith("a", "")} ${endsWith("", "")} ${contains("", "")} ${startsWith("a", "ab")}"
+)
+print(
+  "cmp ${"a" < "b"} ${"é" > "z"} ${"" < "a"} ${"abc" < "abd"} ${"Z" < "a"} ${"日" > "é"}"
+)
+print("eq ${"é" == "é"} ${"a" == "a "} ${"" == ""}")
+print("interp ${1 + 1}${"x"}${null}${true}${1.5}${[1, 2]}${{ "a": 1 }}")
+print("join ${join(["é", "日"], "→")}")
+val big = repeat("日本", 1000)
+print(
+  "big ${length(big)} ${lengthBytes(big)} ${substring(big, 1998, 2005)} ${indexOf(big, "本日", 1500)}"
+)

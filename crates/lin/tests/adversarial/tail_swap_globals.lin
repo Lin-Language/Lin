@@ -1,0 +1,97 @@
+import { print, args } from "std/io"
+import { toString } from "std/string"
+import { push, length, sort, slice, reverse } from "std/array"
+import { map, filter, reduce, range, for, flatMap, find } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+type N = { "x": Int32, "tag": String | Null }
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": E, "r": E }
+type E = Num | Add
+type T = { "v": Int32, "next": T | Null }
+
+var gcount: Int32 = 0
+var gp: P = { "x": 0, "name": "g" }
+var gn: N | Null = null
+var ge: E = { "k": "num", "v": 0 }
+
+val ev = (e: E): Int32 =>
+  match e
+    is Num => e["v"]
+    is Add => ev(e["l"]) + ev(e["r"])
+
+val build = (n: Int32): E =>
+  if n == 0 then
+    { "k": "num", "v": 1 }
+  else
+    {
+      "k": "add",
+      "l": build(n - 1),
+      "r": { "k": "num", "v": n }
+    }
+
+// tail-recursive with several owned params, swapping
+val swap = (a: P, b: P, n: Int32): P =>
+  if n == 0 then a else swap(b, a, n - 1)
+
+val swapN = (a: N | Null, b: N | Null, n: Int32): N | Null =>
+  if n == 0 then a else swapN(b, a, n - 1)
+
+val swapArr = (a: P[], b: P[], n: Int32): P[] =>
+  if n == 0 then a else swapArr(b, a, n - 1)
+
+val swapE = (a: E, b: E, n: Int32): E =>
+  if n == 0 then a else swapE(b, a, n - 1)
+
+val accumList = (n: Int32, acc: T | Null): T | Null =>
+  if n == 0 then acc else accumList(n - 1, { "v": n, "next": acc })
+
+val sumList = (l: T | Null, s: Int32): Int32 =>
+  match l
+    is Null => s
+    else => sumList(l["next"], s + l["v"])
+
+val setGlobals = (p: P, n: N, e: E): Null =>
+  gp = p
+  gn = n
+  ge = e
+  gcount = gcount + 1
+  null
+
+val mutateViaCallee = (): P =>
+  val before = gp
+  setGlobals({ "x": 5, "name": "five" }, { "x": 1, "tag": "t" }, build(2))
+  before
+
+val body = (i: Int32): Null =>
+  val a: P = { "x": 1, "name": "a" }
+  val b: P = { "x": 2, "name": "b" }
+  val s1 = swap(a, b, 3)
+  val s2 = swap(a, b, 4)
+  print("swap ${toString(s1)} ${toString(s2)}")
+  s1["x"] = 50
+  print("alias ${toString(a)} ${toString(b)}")
+  val n1: N | Null = { "x": 1, "tag": "q" }
+  val r = swapN(n1, null, 3)
+  val r2 = swapN(n1, null, 2)
+  print("swapN ${toString(r)} ${toString(r2)}")
+  val xs = [a, b]
+  val ys = [b]
+  val sa = swapArr(xs, ys, 3)
+  print("swapArr ${toString(sa)}")
+  val e1 = build(3)
+  val e2 = build(1)
+  print("swapE ${ev(swapE(e1, e2, 3))} ${ev(swapE(e1, e2, 2))} ${ev(e1)} ${ev(e2)}")
+  val l = accumList(5, null)
+  print("list ${sumList(l, 0)}")
+  val old = mutateViaCallee()
+  print(
+    "old ${toString(old)} gp ${toString(gp)} gn ${toString(gn)} ev ${ev(ge)} count ${gcount}"
+  )
+  val gnn = gn
+  gn = null
+  print("gnn ${toString(gnn)} gn ${toString(gn)}")
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))

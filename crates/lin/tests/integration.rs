@@ -36679,6 +36679,23 @@ fn test_invalid_string_escapes_rejected() {
     }
 }
 
+/// Diagnostics from inside a `${ ... }` interpolation (a bad escape in a nested string, a malformed
+/// expression, a second expression) used to be dropped with the sub-parser: the expression compiled
+/// to `null` and the program printed `null` instead of failing.
+#[test]
+fn test_interpolation_errors_are_reported() {
+    for (interp, msg) in [
+        (r#""A ${"a\u0001b"} B""#, "invalid unicode escape"),
+        (r#""A ${"x\qy"} B""#, "unknown escape sequence `\\q`"),
+        (r#""A ${1 +} B""#, "unexpected token"),
+        (r#""A ${} B""#, "unexpected token"),
+        (r#""A ${1 2} B""#, "holds exactly one expression"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nprint({interp})\n"));
+        assert!(err.contains(msg), "interpolation {interp}: expected `{msg}`, got:\n{err}");
+    }
+}
+
 #[test]
 fn test_valid_string_escapes_accepted() {
     let output = run(r#"import { print } from "std/io"

@@ -1,0 +1,47 @@
+import { print, args } from "std/io"
+import { toString } from "std/string"
+import { length, push, sort } from "std/array"
+import { map, filter, reduce, range, for, take, iterOf, concat, while } from "std/iter"
+import { error, isError } from "std/object"
+
+type P = { "x": Int32, "name": String }
+
+val safeDiv = (a: Int32, b: Int32): Int32 | Error =>
+  if b == 0 then error("div0") else a / b
+
+val chain = (a: Int32): Int32 | Error =>
+  val r = safeDiv(100, a)
+  match r
+    is Error => r
+    else => safeDiv(r, 2)
+
+val body = (i: Int32): Null =>
+  print("div ${toString(chain(5))} ${toString(chain(0))} ${toString(chain(200))}")
+  val ps: P[] = [
+    { "x": 3, "name": "c" },
+    { "x": 1, "name": "a" },
+    { "x": 3, "name": "b" },
+    { "x": 1, "name": "z" }
+  ]
+  val st = ps.sort((a, b) => a["x"] - b["x"])
+  print("stable ${toString(st.map(p => p["name"]))}")
+  val it = iterOf([1, 2, 3]).map(x => x + 1)
+  print("iter ${toString(it)}")
+  val ct = concat([1, 2], [3])
+  print("concat ${toString(ct)}")
+  var n = 0
+  while(() =>
+    n = n + 3
+    n < 10
+  )
+  print("while ${n}")
+  val rg = range(0, 10, 3)
+  print(
+    "range ${toString(rg)} ${toString(range(5, 0, -2))} ${toString(range(3, 3))} ${toString(range(4, 2))}"
+  )
+  val big = range(0, 5).reduce(0, (a, x) => a + x)
+  print("reduce ${big}")
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))

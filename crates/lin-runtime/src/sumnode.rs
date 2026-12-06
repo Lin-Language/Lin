@@ -34,7 +34,7 @@
 //! Drop reads `tag@16`, indexes into `SumDesc` to get that variant's heap-field list, releases each,
 //! then frees. For Stage 1 (scalar-only) every per-variant list is empty.
 
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 
 /// Header size in bytes: `u32 rc | u32 size | u64 desc_ptr | u32 tag | u32 _pad`. Payload begins at
 /// offset 24. Kept in lockstep with `Codegen::SUMNODE_HEADER`.
@@ -114,12 +114,13 @@ pub extern "C" fn lin_sumnode_alloc(size: usize, desc: *const u8) -> *mut u8 {
     let size = size.max(SUMNODE_HEADER);
     unsafe {
         let layout = Layout::from_size_align_unchecked(size, 8);
-        let ptr = alloc(layout);
+        // Zeroed so any unwritten padding/field/payload bytes (incl. heap-field ptr slots that codegen
+        // has not yet stored) are deterministic NULL; the allocator zeroes small blocks inline and skips
+        // fresh pages, which beats a separate out-of-line memset call.
+        let ptr = alloc_zeroed(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        // Zero the whole block so any unwritten padding/payload bytes are deterministic NULL.
-        std::ptr::write_bytes(ptr, 0, size);
         let words = ptr as *mut u32;
         *words = 1; // refcount @ 0
         *words.add(1) = size as u32; // size @ 4

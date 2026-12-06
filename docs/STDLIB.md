@@ -705,7 +705,7 @@ lines("")            // [""]
 val padEnd: (s: String, width: Int32, pad: String = " ") -> String
 ```
 
-Returns `s` padded on the right with repetitions of `pad` until the total codepoint length reaches `width`. If `s` is already at least `width` codepoints long, returns `s` unchanged. `pad` is optional and defaults to a single space `" "`.
+Returns `s` padded on the right with repetitions of `pad` until the total codepoint length reaches `width`. If `s` is already at least `width` codepoints long, or `pad` is empty, returns `s` unchanged. `pad` is optional and defaults to a single space `" "`.
 
 ```txt
 padEnd("hi", 5, ".")    // "hi..."
@@ -722,7 +722,7 @@ padEnd("hi", 4)          // "hi  "
 val padStart: (s: String, width: Int32, pad: String = " ") -> String
 ```
 
-Returns `s` padded on the left with repetitions of `pad` until the total codepoint length reaches `width`. If `s` is already at least `width` codepoints long, returns `s` unchanged. `pad` is optional and defaults to a single space `" "`.
+Returns `s` padded on the left with repetitions of `pad` until the total codepoint length reaches `width`. If `s` is already at least `width` codepoints long, or `pad` is empty, returns `s` unchanged. `pad` is optional and defaults to a single space `" "`.
 
 ```txt
 padStart("42", 5, "0")    // "00042"

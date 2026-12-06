@@ -521,6 +521,17 @@ impl<'ctx> RuntimeFns<'ctx> {
             None,
         );
 
+        define_inline_unbox_bodies(
+            context,
+            get_tag,
+            unbox_int32,
+            unbox_int64,
+            unbox_uint64,
+            unbox_float64,
+            unbox_bool,
+            unbox_ptr,
+        );
+
         Self {
             string_length,
             string_eq,
@@ -580,5 +591,118 @@ impl<'ctx> RuntimeFns<'ctx> {
             record_read_i64,
             record_read_ptr_retain,
         }
+    }
+}
+
+/// Give the trivial `lin_get_tag` / `lin_unbox_*` accessors a module-local body.
+///
+/// They are one-load functions living in the runtime staticlib, which is linked without LTO, so
+/// every boxed read in generated code was a real call that LLVM could neither inline nor see
+/// through. Defining them here (internal linkage, `alwaysinline`, so no symbol clashes with the
+/// runtime's own export) lets the optimiser fold the loads into the surrounding code. The layouts
+/// mirror `TaggedVal` (`#[repr(C)] { tag: u8, payload: u64 }` -> tag @ 0, payload @ 8) and the
+/// matching functions in `lin-runtime/src/tagged.rs`; keep them in sync.
+#[allow(clippy::too_many_arguments)]
+fn define_inline_unbox_bodies<'ctx>(
+    context: &'ctx Context,
+    get_tag: FunctionValue<'ctx>,
+    unbox_int32: FunctionValue<'ctx>,
+    unbox_int64: FunctionValue<'ctx>,
+    unbox_uint64: FunctionValue<'ctx>,
+    unbox_float64: FunctionValue<'ctx>,
+    unbox_bool: FunctionValue<'ctx>,
+    unbox_ptr: FunctionValue<'ctx>,
+) {
+    use inkwell::module::Linkage;
+    use inkwell::IntPredicate;
+    const PAYLOAD_OFF: u64 = 8;
+    let b = context.create_builder();
+    let ptr_ty = context.ptr_type(AddressSpace::default());
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let i64_ty = context.i64_type();
+    let always_inline = inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline");
+
+    let start = |f: FunctionValue<'ctx>| {
+        f.set_linkage(Linkage::Internal);
+        if always_inline != 0 {
+            f.add_attribute(AttributeLoc::Function, context.create_enum_attribute(always_inline, 0));
+        }
+        let entry = context.append_basic_block(f, "entry");
+        b.position_at_end(entry);
+        f.get_nth_param(0).unwrap().into_pointer_value()
+    };
+    let payload_ptr = |p: inkwell::values::PointerValue<'ctx>| unsafe {
+        b.build_gep(i8_ty, p, &[i64_ty.const_int(PAYLOAD_OFF, false)], "payload_p").unwrap()
+    };
+
+    // lin_get_tag: null -> TAG_NULL (0), else the tag byte.
+    {
+        let p = start(get_tag);
+        let is_null = b.build_is_null(p, "isnull").unwrap();
+        let notnull = context.append_basic_block(get_tag, "notnull");
+        let done = context.append_basic_block(get_tag, "done");
+        let entry = b.get_insert_block().unwrap();
+        b.build_conditional_branch(is_null, done, notnull).unwrap();
+        b.position_at_end(notnull);
+        let t = b.build_load(i8_ty, p, "tag").unwrap();
+        b.build_unconditional_branch(done).unwrap();
+        b.position_at_end(done);
+        let phi = b.build_phi(i8_ty, "tagphi").unwrap();
+        phi.add_incoming(&[(&i8_ty.const_zero(), entry), (&t, notnull)]);
+        b.build_return(Some(&phi.as_basic_value())).unwrap();
+    }
+    // lin_unbox_int32: low 32 bits of the payload word.
+    {
+        let p = start(unbox_int32);
+        let v = b.build_load(i32_ty, payload_ptr(p), "v").unwrap();
+        b.build_return(Some(&v)).unwrap();
+    }
+    // lin_unbox_int64 / lin_unbox_uint64: the payload word.
+    for f in [unbox_int64, unbox_uint64] {
+        let p = start(f);
+        let v = b.build_load(i64_ty, payload_ptr(p), "v").unwrap();
+        b.build_return(Some(&v)).unwrap();
+    }
+    // lin_unbox_bool: low byte of the payload word.
+    {
+        let p = start(unbox_bool);
+        let v = b.build_load(i8_ty, payload_ptr(p), "v").unwrap();
+        b.build_return(Some(&v)).unwrap();
+    }
+    // lin_unbox_ptr: null -> null, else the payload word as a pointer.
+    {
+        let p = start(unbox_ptr);
+        let is_null = b.build_is_null(p, "isnull").unwrap();
+        let notnull = context.append_basic_block(unbox_ptr, "notnull");
+        let done = context.append_basic_block(unbox_ptr, "done");
+        let entry = b.get_insert_block().unwrap();
+        b.build_conditional_branch(is_null, done, notnull).unwrap();
+        b.position_at_end(notnull);
+        let v = b.build_load(ptr_ty, payload_ptr(p), "v").unwrap();
+        b.build_unconditional_branch(done).unwrap();
+        b.position_at_end(done);
+        let phi = b.build_phi(ptr_ty, "pphi").unwrap();
+        phi.add_incoming(&[(&ptr_ty.const_null(), entry), (&v, notnull)]);
+        b.build_return(Some(&phi.as_basic_value())).unwrap();
+    }
+    // lin_unbox_float64: TAG_FLOAT32 boxes hold f32 bits (widened exactly); anything else is f64 bits.
+    {
+        let f64_ty = context.f64_type();
+        let f32_ty = context.f32_type();
+        let p = start(unbox_float64);
+        let tag = b.build_load(i8_ty, p, "tag").unwrap().into_int_value();
+        let is_f32 = b
+            .build_int_compare(IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_FLOAT32 as u64, false), "isf32")
+            .unwrap();
+        let pp = payload_ptr(p);
+        let bits32 = b.build_load(i32_ty, pp, "bits32").unwrap();
+        let wide = b
+            .build_float_ext(b.build_bit_cast(bits32, f32_ty, "f32").unwrap().into_float_value(), f64_ty, "wide")
+            .unwrap();
+        let bits64 = b.build_load(i64_ty, pp, "bits64").unwrap();
+        let d = b.build_bit_cast(bits64, f64_ty, "f64").unwrap();
+        let r = b.build_select(is_f32, wide, d.into_float_value(), "r").unwrap();
+        b.build_return(Some(&r)).unwrap();
     }
 }

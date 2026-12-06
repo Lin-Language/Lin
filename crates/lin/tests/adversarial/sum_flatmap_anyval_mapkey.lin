@@ -1,0 +1,88 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length, sort, slice } from "std/array"
+import { map, filter, reduce, range, for, flatMap } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+type N = { "x": Int32, "tag": String | Null }
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": E, "r": E }
+type E = Num | Add
+
+val ev = (e: E): Int32 =>
+  match e
+    is Num => e["v"]
+    is Add => ev(e["l"]) + ev(e["r"])
+
+// tail call with swap of sum nodes
+val swapLoop = (a: E, b: E, n: Int32): E =>
+  if n == 0 then a else swapLoop(b, a, n - 1)
+
+val t1 = (): Null =>
+  val a: E = { "k": "num", "v": 1 }
+  val b: E = {
+    "k": "add",
+    "l": a,
+    "r": a
+  }
+  val r = swapLoop(a, b, 3)
+  print("t1 ${toString(r)} ${ev(r)}")
+  null
+
+// flatMap over nullable records
+val t2 = (): Null =>
+  val xs: N[] = [{ "x": 1, "tag": "a" }, { "x": 2, "tag": null }]
+  val ys = xs.flatMap(n => [n, n])
+  ys[0]["x"] = 50
+  print("t2 ${toString(ys)} ${toString(xs)}")
+  null
+
+// AnyVal round trip
+val t3 = (): Null =>
+  val p: P = { "x": 5, "name": "five" }
+  val a: AnyVal = p
+  val ps: AnyVal = [p, p]
+  print("t3 ${toString(a)} ${toString(ps)}")
+  val q = [a, a]
+  print("t3 ${toString(q)}")
+  null
+
+// runtime key writes
+val t4 = (k: String): Null =>
+  val m: { String: P } = { "a": { "x": 1, "name": "a" } }
+  val p = m["a"] ?? { "x": 0, "name": "none" }
+  m[k] = p
+  p["x"] = 77
+  print("t4 ${toString(m)}")
+  null
+
+// var cell captured by closure array
+val t5 = (): Null =>
+  var acc: N[] = []
+  val add = (n: N): Null =>
+    acc.push(n)
+    null
+  [1, 2, 3].for(i => add({ "x": i, "tag": if i == 2 then null else "t${i}" }))
+  val snap = acc
+  acc = []
+  print("t5 ${toString(snap)} ${toString(acc)}")
+  null
+
+// reduce into record
+val t6 = (): Null =>
+  val xs: P[] = [{ "x": 1, "name": "a" }, { "x": 2, "name": "b" }]
+  val r = xs.reduce({ "x": 0, "name": "" }, (acc, p) => { "x": acc["x"] + p["x"], "name": "${acc["name"]}${p["name"]}" })
+  print("t6 ${toString(r)}")
+  val best = xs.reduce(xs[0], (acc, p) => if p["x"] > acc["x"] then p else acc)
+  best["x"] = 9
+  print("t6 ${toString(xs)}")
+  null
+
+range(0, 3).for(i =>
+  t1()
+  t2()
+  t3()
+  t4("b")
+  t5()
+  t6()
+)
