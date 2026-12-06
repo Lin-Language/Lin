@@ -276,12 +276,12 @@ export val fromCodePoints = (codes: Int32[]): String =>
 // @param s      the string to pad.
 // @param width  the minimum target width.
 // @param pad    the padding string repeated on the left (default a single space).
-// @returns `s` padded on the left, or `s` unchanged if it is already at least `width` wide.
+// @returns `s` padded on the left, or `s` unchanged if it is already at least `width` wide (or `pad` is empty).
 // @example padStart("42", 5, "0")   // "00042"
 // @example padStart("5", 3)         // "  5"    (pad defaults to a space)
 export val padStart = (s: String, width: Int32, pad: String = " "): String =>
   val len = _length(s)
-  if len >= width then
+  if len >= width || _length(pad) == 0 then
     s
   else
     val needed = width - len
@@ -293,11 +293,11 @@ export val padStart = (s: String, width: Int32, pad: String = " "): String =>
 // @param s      the string to pad.
 // @param width  the minimum target width.
 // @param pad    the padding string repeated on the right (default a single space).
-// @returns `s` padded on the right, or `s` unchanged if it is already at least `width` wide.
+// @returns `s` padded on the right, or `s` unchanged if it is already at least `width` wide (or `pad` is empty).
 // @example padEnd("hi", 5, ".")   // "hi..."
 export val padEnd = (s: String, width: Int32, pad: String = " "): String =>
   val len = _length(s)
-  if len >= width then
+  if len >= width || _length(pad) == 0 then
     s
   else
     val needed = width - len
