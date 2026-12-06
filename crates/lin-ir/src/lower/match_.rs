@@ -1381,6 +1381,14 @@ pub(crate) fn lower_literal_type_test(
     let null_body = TypedExpr::NullLit(span);
     let mut acc: Option<Temp> = None;
     for m in members {
+        // A record/map member would need a field-type check, not this tag check (`{ "k": "s" }`
+        // is not a `{ "k": Int32 }`). It never gets here: the checker types a union with such a
+        // member as `TypeCheckDeep` (`check_pattern`'s `needs_deep`), which lowers to a
+        // whole-union `MatchesSchema` whose descriptor checks string literals by value.
+        debug_assert!(
+            !matches!(&m, Type::Object { fields, .. } if !fields.is_empty()) && !matches!(&m, Type::Map { .. }),
+            "lower_literal_type_test: structural member {m} must go through TypeCheckDeep"
+        );
         let pat = match m {
             Type::StrLit(s) => TypedPattern::Literal(Box::new(TypedExpr::StringLit(s, Type::Str, span))),
             Type::IntLit(v) => TypedPattern::Literal(Box::new(TypedExpr::IntLit(v, Type::Int32, span))),

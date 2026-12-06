@@ -44934,3 +44934,25 @@ print(ids)
 "#);
     assert_eq!(out, vec!["B", "null", "A", "null", "true", "false", "B", "[\"A\", \"B\"]"]);
 }
+
+// ADR-127: a union mixing a literal and a record (`"none" | { "k": Int32 }`) deep-checks the
+// record member's field types: `{ "k": "str" }` is not a `T`, through `if` and `match`.
+#[test]
+fn test_is_mixed_literal_record_union_checks_field_types() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = "none" | { "k": Int32 }
+val viaIf = (v: AnyVal): String => if v is T then "T" else "not T"
+val viaMatch = (v: AnyVal): String => match v
+  is T => "T"
+  else => "not T"
+print(viaIf("none"))
+print(viaIf({ "k": 1 }))
+print(viaIf({ "k": "str" }))
+print(viaIf("other"))
+print(viaMatch({ "k": "str" }))
+print(viaMatch({ "k": 2 }))
+print(viaMatch("nope"))
+"#);
+    assert_eq!(out, vec!["T", "T", "not T", "not T", "not T", "T", "not T"]);
+}
