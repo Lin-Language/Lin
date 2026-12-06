@@ -44956,3 +44956,24 @@ print(viaMatch("nope"))
 "#);
     assert_eq!(out, vec!["T", "T", "not T", "not T", "not T", "T", "not T"]);
 }
+
+// ADR-127: callbacks keep their literal tails through a block, `??` and an array literal when
+// the expected return mentions a literal type; other tails infer as before.
+#[test]
+fn test_callback_literal_tail_shapes() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type Side = "l" | "r"
+val a: Side[] = [1, 2].map(n =>
+  val big = n > 1
+  if big then "r" else "l"
+)
+val b: Side[][] = [1].map(n => ["l", "r"])
+val c: (Side | Null)[] = ["x"].map(s => null)
+print(a)
+print(b)
+print(c)
+"#);
+    assert_eq!(out, vec!["[\"l\", \"r\"]", "[[\"l\", \"r\"]]", "[null]"]);
+}
