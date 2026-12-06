@@ -30,7 +30,7 @@ val s = suite("std/fs", [
   ),
 
   test("exists false before write, true after", () =>
-    tmpExists.rm({  })
+    tmpExists.rm({})
     val before = tmpExists.exists()
     tmpExists.writeFile("x")
     val after = tmpExists.exists()
@@ -66,7 +66,7 @@ val s = suite("std/fs", [
 
   test("writeJson then readJson round-trips", () =>
     val data = { "name": "lin", "version": 1 }
-    tmpJson.writeJson(data, {  })
+    tmpJson.writeJson(data, {})
     val loaded = tmpJson.readJson()
     [
       expect(loaded["name"]).toBe("lin")
@@ -75,7 +75,7 @@ val s = suite("std/fs", [
 
   test("writeJson default is pretty (multiline)", () =>
     val data = { "name": "lin" }
-    tmpJson.writeJson(data, {  })
+    tmpJson.writeJson(data, {})
     val content = tmpJson.readFile()
     [
       expect(tmpJson.isFile()).toBe(true)
@@ -93,7 +93,7 @@ val s = suite("std/fs", [
 
   test("isFile false before write, true after", () =>
     val tmpIsFile = "/tmp/lin_test_fs_isfile.txt"
-    tmpIsFile.rm({  })
+    tmpIsFile.rm({})
     val before = tmpIsFile.isFile()
     tmpIsFile.writeFile("hello")
     val after = tmpIsFile.isFile()
@@ -139,7 +139,7 @@ val s = suite("std/fs", [
 
   test("mkdir creates directory", () =>
     val mkdirPath = "/tmp/lin_test_fs_mkdir_once"
-    mkdirPath.mkdir({  })
+    mkdirPath.mkdir({})
     [
       expect(mkdirPath.isDir()).toBe(true)
     ]
@@ -158,14 +158,14 @@ val s = suite("std/fs", [
     listTmpDir.mkdir({ "parents": true })
     "/tmp/lin_test_fs_listdir/x.txt".writeFile("x")
     "/tmp/lin_test_fs_listdir/y.txt".writeFile("y")
-    val entries = listTmpDir.ls({  })
+    val entries = listTmpDir.ls({})
     [
       expect(entries.length()).toBe(2)
     ]
   ),
 
   test("ls returns error for missing directory", () =>
-    val result = "/nonexistent/path/that/does/not/exist".ls({  })
+    val result = "/nonexistent/path/that/does/not/exist".ls({})
     [
       expect(result["type"]).toBe("error")
     ]
@@ -186,7 +186,7 @@ val s = suite("std/fs", [
   test("rm removes a file", () =>
     tmpRename.writeFile("to delete")
     val before = tmpRename.exists()
-    tmpRename.rm({  })
+    tmpRename.rm({})
     val after = tmpRename.exists()
     [
       expect(before).toBe(true),
@@ -195,7 +195,7 @@ val s = suite("std/fs", [
   ),
 
   test("rm returns error for missing file", () =>
-    val result = "/nonexistent/path/that/does/not/exist.txt".rm({  })
+    val result = "/nonexistent/path/that/does/not/exist.txt".rm({})
     [
       expect(result["type"]).toBe("error")
     ]
@@ -225,7 +225,7 @@ val s = suite("std/fs", [
     val cpSrc = "/tmp/lin_test_fs_cp_src.txt"
     val cpDst = "/tmp/lin_test_fs_cp_dst.txt"
     cpSrc.writeFile("copy me")
-    cpDst.rm({  })
+    cpDst.rm({})
     cpSrc.cp(cpDst)
     [
       expect(cpSrc.exists()).toBe(true),
@@ -439,7 +439,7 @@ val s = suite("std/fs", [
       is Error => [expect(false).toBe(true)]
       else =>
         val created = path.isFile()
-        path.rm({  })
+        path.rm({})
         [
           expect(created).toBe(true),
           expect(path.exists()).toBe(false)
@@ -452,7 +452,7 @@ val s = suite("std/fs", [
       is Error => [expect(false).toBe(true)]
       else =>
         val created = path.isFile()
-        path.rm({  })
+        path.rm({})
         [
           expect(created).toBe(true)
         ]
