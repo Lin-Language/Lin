@@ -731,6 +731,7 @@ impl LanguageServer for Backend {
         }
 
         items.dedup_by(|a, b| a.label == b.label && a.detail == b.detail);
+        drop_unnamed_completions(&mut items);
 
         Ok(Some(CompletionResponse::Array(items)))
     }
@@ -4058,6 +4059,12 @@ fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<Docume
             }
             _ => continue,
         };
+        // Parser error recovery leaves an empty name on half-typed declarations (`var `,
+        // `type = …`). The LSP spec requires a non-empty name and VS Code's `DocumentSymbol`
+        // constructor throws on one, failing the whole outline request.
+        if is_blank_name(&name) {
+            continue;
+        }
         let range = span_to_range(source, stmt.span());
         let selection_range = span_to_range(source, name_span);
         #[allow(deprecated)]
@@ -4080,6 +4087,18 @@ fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<Docume
         });
     }
     symbols
+}
+
+/// True when `name` is unusable as a client-visible symbol/item name: parser error recovery
+/// produces empty names for half-typed declarations, and VS Code rejects falsy names.
+fn is_blank_name(name: &str) -> bool {
+    name.trim().is_empty()
+}
+
+/// Drop completion items whose label is blank (e.g. a recovered `type = …` with no name):
+/// VS Code requires a non-empty `CompletionItem.label`.
+fn drop_unnamed_completions(items: &mut Vec<CompletionItem>) {
+    items.retain(|i| !is_blank_name(&i.label));
 }
 
 /// Extract the bound name + its span from a `val` pattern when it's a simple identifier binding.
@@ -7758,7 +7777,9 @@ impl WorkspaceIndex {
         let mut out = Vec::new();
         for (mod_id, file) in &self.files {
             for (name, span) in &file.exports {
-                if fuzzy_match(query, name) {
+                // A half-typed `export type = …` recovers with an empty name; a
+                // `SymbolInformation` must have a non-empty one.
+                if !is_blank_name(name) && fuzzy_match(query, name) {
                     out.push((mod_id.clone(), name.clone(), *span));
                 }
             }
@@ -10939,6 +10960,81 @@ export val thingCount = 7
                 id
             );
         }
+    }
+
+    #[test]
+    /// Half-typed declarations recover with an empty name (`var `, `type = …`); VS Code's
+    /// `DocumentSymbol` throws "name must not be falsy" on one, failing the whole outline. They
+    /// must be skipped while the well-formed declarations around them are still reported.
+    fn document_symbols_skip_declarations_with_empty_names() {
+        let broken = [
+            "val ",
+            "val = 1",
+            "val : Int32 = 1",
+            "var ",
+            "var = 1",
+            "var : Int32 = 1",
+            "var 1 = 2",
+            "type ",
+            "type = Int32",
+            "type <T> = T",
+            "type 1 = Int32",
+            "export type = Int32",
+        ];
+        for b in broken {
+            // Alone (incomplete line at EOF), after a good decl, and sandwiched between two.
+            for src in [
+                b.to_string(),
+                format!("val before = 1\n{}", b),
+                format!("val before = 1\n{}\nval after = 2\n", b),
+            ] {
+                let module = parse(&src);
+                let syms = document_symbols(&src, &module);
+                for s in &syms {
+                    assert!(!s.name.trim().is_empty(), "empty symbol name for {:?}: {:?}", src, syms);
+                }
+                if src.contains("before") {
+                    assert!(syms.iter().any(|s| s.name == "before"), "lost `before` in {:?}", src);
+                }
+            }
+        }
+        // Well-formed declarations in the same file as broken ones are all reported. (Recovery
+        // after a nameless `var ` may swallow the following line, so the broken ones trail.)
+        let src = "val answer = 42\ntype Point = { x: Int32 }\nvar counter = 0\ntype = Int32\nvar \n";
+        let module = parse(src);
+        let names: Vec<String> = document_symbols(src, &module).into_iter().map(|s| s.name).collect();
+        for want in ["answer", "Point", "counter"] {
+            assert!(names.iter().any(|n| n == want), "missing {} in {:?}", want, names);
+        }
+        assert!(names.iter().all(|n| !n.trim().is_empty()), "{:?}", names);
+    }
+
+    /// A recovered `export type = …` must not surface as an empty-named workspace symbol.
+    #[test]
+    fn workspace_symbols_skip_empty_names() {
+        let a = "export type = Int32\nexport val good = 1\nexport var = 2\n";
+        let index = index_from(&[("/ws/a.lin", a)]);
+        let names: Vec<String> = index.workspace_symbols("").into_iter().map(|(_, n, _)| n).collect();
+        assert!(names.iter().any(|n| n == "good"), "{:?}", names);
+        assert!(names.iter().all(|n| !n.trim().is_empty()), "{:?}", names);
+    }
+
+    /// A recovered `type = …` contributes an empty type name to type-position completion;
+    /// blank labels are dropped before the response (VS Code rejects them).
+    #[test]
+    fn completions_drop_blank_labels() {
+        let src = "type = Int32\ntype Point = { x: Int32 }\n";
+        let module = parse(src);
+        let type_names = collect_type_names(&module, src.len());
+        let mut items: Vec<CompletionItem> = type_names
+            .iter()
+            .map(|n| CompletionItem { label: n.clone(), ..Default::default() })
+            .collect();
+        items.push(CompletionItem { label: "  ".to_string(), ..Default::default() });
+        drop_unnamed_completions(&mut items);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"Point"), "{:?}", labels);
+        assert!(labels.iter().all(|l| !l.trim().is_empty()), "{:?}", labels);
     }
 
     #[test]
