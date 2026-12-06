@@ -649,6 +649,9 @@ fn consume_if_heap(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &
 /// string-key read (`lower::expr`, the `Index` arm: `union_str_key_owned`, `result_is_fresh_owned`).
 pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
     use crate::lower::{is_nullable_sealed_record, is_nullable_sum, is_sealed_scalar_array, is_sealed_scalar_repr};
+    if open_object_sealed_read(obj_ty, key_ty, result_ty) {
+        return true;
+    }
     if lin_check::classify::classify(result_ty).is_boxed_union() {
         return index_result_convention(obj_ty, key_ty) == Convention::Own;
     }
@@ -661,6 +664,15 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         || crate::repr::sum_type_eligible(result_ty)
         || (lin_check::classify::classify(obj_ty).is_boxed_union()
             && matches!(key_ty, Type::Str | Type::StrLit(_)))
+}
+
+/// A string-keyed read of a record field of an OPEN (unsealed) object whose result type is a sealed record: the slot holds the
+/// boxed map, and codegen's `unbox_tagged_val_to_type` PROJECTS it into a fresh +1 sealed struct (a generic wrapper `{ "v": T }`
+/// instantiated with a record, #354). It is not a borrowed interior pointer, whatever the object/map convention says.
+pub(crate) fn open_object_sealed_read(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
+    matches!(obj_ty, Type::Object { sealed: false, .. })
+        && matches!(key_ty, Type::Str | Type::StrLit(_))
+        && (crate::lower::is_sealed_scalar_repr(result_ty) || crate::lower::is_nullable_sealed_record(result_ty))
 }
 
 /// Like [`consume_if_heap`] but also for boxed-union values: an array slot takes the box's payload by a

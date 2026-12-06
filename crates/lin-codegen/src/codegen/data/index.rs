@@ -920,6 +920,13 @@ impl<'ctx> Codegen<'ctx> {
         if Self::sealed_array_elem(result_ty).is_some() {
             return self.read_sealed_array_slot_owned(tagged, result_ty);
         }
+        // `T | Null` sealed-record result (a generic wrapper `{ "v": T }` instantiated with a nullable record): the slot holds
+        // the boxed value; project it into the raw nullable struct (a fresh +1, or null) exactly as the typed-map arm does. Without
+        // this the borrowed slot box itself was handed on as the raw pointer and released as a struct (#371).
+        if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
+            let fields = fields.clone();
+            return self.nullable_record_from_borrowed_tagged(tagged, &fields);
+        }
         self.unbox_tagged_val_to_type(tagged, result_ty)
     }
 

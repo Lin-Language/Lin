@@ -2373,6 +2373,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let obj_ty_is_sealed = is_sealed_scalar_repr(&obj_ty);
             let recv_is_map = index_receiver_is_map(&obj_ty);
             let obj_ty_for_nr = obj_ty.clone();
+            let key_ty_for_open = key_ty.clone();
             // Whether codegen's array path (`lin_array_get_tagged`) produces a FRESH +1 box for
             // this index — if so, the union relocation below must NOT clone it again (that leaks
             // the original box, once per evaluation). Read the ownership fact from the ownership
@@ -2396,7 +2397,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 && matches!(key.as_ref(), TypedExpr::StringLit(..))
                 && matches!(key_ty, Type::Str | Type::StrLit(_))
                 && !is_raw_nullable_ptr_expr(object);
-            let result_is_fresh_owned = boxed_nr_recv || matches!(
+            let result_is_fresh_owned = boxed_nr_recv
+                || crate::rc_exact::open_object_sealed_read(&obj_ty, &key_ty, result_type)
+                || matches!(
                 crate::ownership_verify::index_result_convention(&obj_ty, &key_ty),
                 crate::ir::Convention::Own
             );
@@ -2512,7 +2515,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // A `(T | Null)[]` read is the same: codegen's array arm reads the owned element box and
             // PROJECTS it to the raw nullable struct (`finish_owned_box_result`), a fresh +1 (#187).
             let recv_is_array = matches!(&obj_ty_for_nr, Type::Array(_) | Type::FixedArray(_));
-            if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array))
+            let recv_is_open_obj = matches!(&obj_ty_for_nr, Type::Object { sealed: false, .. }) && matches!(&key_ty_for_open, Type::Str | Type::StrLit(_));
+            if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array || recv_is_open_obj))
                 || (recv_is_array && crate::repr::is_named_nullable_union(result_type))
             {
                 builder.register_owned(dst, result_type.clone());

@@ -1840,6 +1840,13 @@ pub(crate) fn coerce_if_branch(
         // Concrete value boxed to union: the fresh box owns its inner (the kept raw transfers
         // its +1 into the box). The merge owns the box.
         let boxed = coerce_to_slot_type(raw, value_ty, result_type, builder);
+        // A SEALED record is boxed by `lin_box_record` (which RETAINS the struct) or materialised into a fresh map: either way the
+        // box owns an independent reference and the branch's own reference to the record stays the branch scope's to release
+        // (keeping `raw` leaked one record per evaluation, #370 `Int32 | Error`). The borrowing boxers (`lin_box_str`, ...) take
+        // no reference, so there the raw's +1 is what the box carries.
+        if is_sealed_scalar_repr(value_ty) {
+            return (boxed, vec![boxed], true);
+        }
         return (boxed, vec![boxed, raw], true);
     }
     // Concrete merge, concrete branch (or scalar unbox): the existing coercion, no extra

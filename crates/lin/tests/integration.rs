@@ -43873,3 +43873,175 @@ print(toString(retArr(2)[1]))
 print(toString(retLoop(5)))
 "#);
 }
+
+/// #354: a generic wrapper `{ "v": T }` instantiated with a packed record: the read of `w["v"]` projects a fresh +1 sealed struct out of the boxed map field. ASan with the leak detector (reps = 1: one leaked record is a failure).
+#[test]
+fn test_leak_generic_wrapper_of_a_record_is_released() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val body = (i: Int32): Null =>
+  val v0: P = { "x": 1, "name": "p" }
+  val w = wrap(v0)
+  val v1: P = w["v"]
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    for insert in [false, true] {
+        if let Some(out) = run_asan_case(SRC, true, insert, true) {
+            let _ = out;
+        }
+    }
+}
+
+/// #355: `match v0 else => v0` over a `P | Null` re-reads the scrutinee with its own owning retain, which the match result must own. ASan with the leak detector (reps = 1: one leaked record is a failure).
+#[test]
+fn test_leak_catch_all_match_over_nullable_record_is_released() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+
+val body = (i: Int32): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val v1: P | Null = match v0
+    else => v0
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    for insert in [false, true] {
+        if let Some(out) = run_asan_case(SRC, true, insert, true) {
+            let _ = out;
+        }
+    }
+}
+
+/// #348: `get<T, D>` over a map of records (the second `m[key]` read is boxed into the `T | D` result by the retaining `lin_box_record`). ASan with the leak detector (reps = 1: one leaked record is a failure).
+#[test]
+fn test_leak_object_get_with_a_present_record_is_released() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+import { get } from "std/object"
+
+type P = { "x": Int32, "name": String }
+
+val o: { String: P } = { "a": { "x": 1, "name": "a" } }
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i =>
+  val r = get(o, "a", 5)
+  null
+)
+"#;
+    for insert in [false, true] {
+        if let Some(out) = run_asan_case(SRC, true, insert, true) {
+            let _ = out;
+        }
+    }
+}
+
+/// #349: `map` over an array of closures (default path still leaks, fixed with the pass on). ASan with the leak detector (reps = 1: one leaked record is a failure).
+#[test]
+fn test_leak_map_over_an_array_of_closures_is_released_with_the_pass() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { map, filter, range, for } from "std/iter"
+
+val body = (i: Int32): Null =>
+  val k = 3 + i
+  val f = (p: Int32) => p + k
+  val fs = [1, 2].map(j => f)
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    if let Some(out) = run_asan_case(SRC, true, true, true) {
+        let _ = out;
+    }
+}
+
+/// #370: an `Error` (a sealed record) boxed into the `Int32 | Error` result of an `if`: the box owns its own +1 (`lin_box_record` retains), the branch's own reference is released with the branch. ASan with the leak detector, default path and the pass.
+#[test]
+fn test_leak_error_returned_through_int_or_error_is_released() {
+    const SRC: &str = r#"import { args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+import { error } from "std/object"
+
+val safeDiv = (a: Int32, b: Int32): Int32 | Error =>
+  if b == 0 then error("div0") else a / b
+
+val body = (i: Int32): Null =>
+  val r = safeDiv(100, 0)
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    for insert in [false, true] {
+        let _ = run_asan_case(SRC, true, insert, true);
+    }
+}
+
+/// #368: `([a, b]: [P, P])`: the sealed-record elements of a boxed tuple are projected into fresh +1 structs the bindings own. ASan with the leak detector, default path and the pass.
+#[test]
+fn test_leak_tuple_destructuring_parameter_of_records_is_released() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+
+val swap = ([a, b]: [P, P]): [P, P] => [b, a]
+
+val body = (i: Int32): Null =>
+  val p1: P = { "x": 1, "name": "a" }
+  val p2: P = { "x": 2, "name": "b" }
+  val r = swap([p1, p2])
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    for insert in [false, true] {
+        let _ = run_asan_case(SRC, true, insert, true);
+    }
+}
+
+/// #371: a generic wrapper `{ "v": T }` instantiated with `P | Null`: the read `w["v"]` of an open record field is projected into
+/// the raw nullable struct (a fresh +1, or null) like a typed-map read, and the result's representation says so. It used to hand the
+/// slot's own box on as the raw pointer and crash on release. Output checked, ASan + leak detector, default path and the pass.
+#[test]
+fn test_generic_wrapper_of_a_nullable_record_round_trips() {
+    const SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "name": String }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val f = (): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val w = wrap(v0)
+  val v1: P | Null = w["v"]
+  print("v1 ${toString(v1)}")
+  null
+f()
+"#;
+    let want = vec![r#"v1 {"x": 2, "name": "q"}"#.to_string()];
+    for insert in [false, true] {
+        assert_eq!(run_asan_case(SRC, false, insert, false).expect("build"), want, "insert={insert}");
+        if let Some(out) = run_asan_case(SRC, true, insert, true) {
+            assert_eq!(out, want, "asan insert={insert}");
+        }
+    }
+}
