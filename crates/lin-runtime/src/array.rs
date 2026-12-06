@@ -225,6 +225,16 @@ pub unsafe extern "C" fn lin_array_release(arr: *mut LinArray) {
     debug_assert!((*arr).refcount > 0, "lin_array_release: refcount underflow (double free)");
     (*arr).refcount -= 1;
     if (*arr).refcount == 0 {
+        lin_array_drop(arr);
+    }
+}
+
+/// The refcount-hit-zero half of `lin_array_release`, kept out of line so the common
+/// "decrement, still shared" path above is a prologue-free leaf (the combined function pushed and
+/// popped all six callee-saved registers on every call, ~36 instructions for a one-instruction job).
+#[inline(never)]
+unsafe fn lin_array_drop(arr: *mut LinArray) {
+    {
         // For tagged arrays (elem_tag == 0xFF), release any heap-typed elements before
         // freeing the backing buffer.  Flat scalar arrays hold no pointers.
         if (*arr).elem_tag == 0xFF {

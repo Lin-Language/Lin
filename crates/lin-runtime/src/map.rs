@@ -1580,6 +1580,13 @@ pub unsafe extern "C" fn lin_map_release(map: *mut LinMap) {
     if (*map).refcount != 0 {
         return;
     }
+    lin_map_drop(map);
+}
+
+/// The refcount-hit-zero half of `lin_map_release`, out of line so the common "still shared"
+/// decrement is a prologue-free leaf.
+#[inline(never)]
+unsafe fn lin_map_drop(map: *mut LinMap) {
     let cap = (*map).cap;
     if (*map).key_kind == KEY_KIND_DENSE {
         // Dense map: release values via bitmap-guided walk, free flat arrays.
