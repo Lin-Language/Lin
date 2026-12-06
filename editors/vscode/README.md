@@ -21,7 +21,7 @@ The extension bundles the `lin` compiler and `lin-lsp` language server, so there
 - **Find references, rename, and workspace symbols** — cross-file navigation across your project.
 - **Dot-completion with auto-import** — type `myArr.` and the completion list shows only functions that accept an array as their first argument (`map`, `filter`, `reduce`, …). Selecting one automatically inserts the `import` at the top of the file if it isn't already there.
 - **Snippets** — idiomatic scaffolds for `import`, `val`/`var`, function literals, `type`/union declarations, `match`, dot-chained `map`/`filter`/`reduce`, and `test`/`suite` blocks. Type the prefix and press `Tab`.
-- **Test Explorer & CodeLens** — `*.test.lin` suites are discovered into the Testing view with per-test gutter ▶ and a **Run Test** CodeLens; runs and code coverage are reported inline.
+- **Test Explorer & CodeLens** — `*.test.lin` suites are discovered into the Testing view with per-test gutter ▶ and **Run Test** / **Run Suite** CodeLenses; runs and code coverage are reported inline. Every way of starting a run (gutter, CodeLens, the beaker button, the **Lin: Test…** commands) goes through VS Code's test service, so it appears in Test Results history, can be stopped from the Testing UI, and **Test: Rerun Last Run** repeats it. See [Testing keyboard shortcuts](#testing-keyboard-shortcuts).
 - **Tasks & Problems** — a `lin` task type (`build`/`run`/`test`) with a problem matcher that turns compiler diagnostics into clickable entries in the Problems panel.
 - **Editor & explorer commands** — a ▶ Run button in the editor title bar plus a **Lin** submenu (Build / Run / Test / Format) on `.lin` files in the editor and explorer context menus.
 - **`lin` on your PATH, no install step** — when the extension is active, the bundled `lin` is automatically added to the PATH of VS Code's integrated terminal, so `lin run foo.lin` just works. To use `lin` in any shell, run **Lin: Install `lin` on PATH** from the Command Palette.
@@ -36,7 +36,7 @@ Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and search for "Lin":
 |---|---|
 | **Lin: Build** | Compile the active `.lin` file to a native binary. |
 | **Lin: Run** | Compile and run the active `.lin` file. |
-| **Lin: Test** | Run the `*.test.lin` suites in the active file's directory. |
+| **Lin: Test** (beaker button) | On a `*.test.lin` file, run that file; on any other `.lin` file, run the `*.test.lin` suites under its directory. |
 | **Lin: Test File** / **Lin: Test Project** | Run the active test file, or every suite in the project, via the Test Explorer. |
 | **Lin: Format** | Format the active `.lin` file. |
 | **Lin: Install `lin` on PATH** | Symlink the bundled `lin` into `~/.local/bin` for use in any terminal. |
@@ -44,6 +44,20 @@ Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and search for "Lin":
 | **Lin: Toggle All Inlay Hints** | Flip `editor.inlayHints.enabled` for Lin files only: the default `onUnlessPressed` ↔ `offUnlessPressed` (hold `Ctrl`+`Alt` to peek while off), or `on` ↔ `off` if you use those. |
 
 Settings are written to your user settings, unless a workspace (or folder) value currently overrides them — then that scope is updated so the change takes effect. The hover's **Undo** button restores exactly what was there before.
+
+### Testing keyboard shortcuts
+
+These are VS Code's built-in Testing shortcuts (`Cmd` instead of `Ctrl` on macOS); they work on Lin tests because the extension registers them with the Test Explorer:
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+;` `L` | **Test: Rerun Last Run** — repeat the last run, however it was started (CodeLens, beaker, gutter, palette). |
+| `Ctrl+;` `F` | **Test: Run Tests in Current File**. |
+| `Ctrl+;` `C` | **Test: Run Test at Cursor** — the test or suite the cursor is in. |
+| `Ctrl+;` `A` | **Test: Run All Tests** (every test controller, not only Lin's). |
+| `Ctrl+;` `E` | **Test: Rerun Failed Tests**. |
+
+Starting a run of the same tests again while one is still in flight stops the earlier one first.
 
 A **Get Started with Lin** walkthrough (Help → Welcome) guides you through installing `lin`, writing a first program, and running it.
 
