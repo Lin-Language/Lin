@@ -43086,3 +43086,108 @@ use(2)
         assert!(reference.is_some_and(|r| !r.is_empty()));
     }
 }
+
+/// Stage 9c: the word-count loop over a module-level `var` map (the `micro_map_rmw` shape) and the same read
+/// with the variable reassigned by a closure while the old map is still in use. Flag off/on x ASan off/on,
+/// leak detector on: every run prints the same lines.
+#[test]
+fn test_rc_insert_mutable_global_map_reads_across_writes_and_reassignment() {
+    let rmw = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+val keys: String[] = []
+range(0, 20).for(i =>
+  push(keys, "key-${toString(i)}")
+)
+var m: { String: Int64 } = {}
+range(0, 50).for(r =>
+  range(0, 20).for(j =>
+    val k = keys[j]
+    val cur = m[k]
+    match cur
+      is Int64 => m[k] = cur + 1
+      else => m[k] = 1
+  )
+)
+print(toString(m["key-7"]))
+"#;
+    let reassign = r#"import { print } from "std/io"
+import { toString } from "std/string"
+var m: { String: Int64 } = { "a": 1 }
+val swap = (): Int64 =>
+  m = { "a": 5 }
+  0
+val f = (): Int32 =>
+  val old = m
+  val before = old["a"]
+  swap()
+  print(toString(before))
+  print(toString(old["a"]))
+  0
+f()
+"#;
+    for (src, want) in [(rmw, vec!["50"]), (reassign, vec!["1", "1"])] {
+        for asan in [false, true] {
+            for insert in [false, true] {
+                if let Some(output) = run_asan_case(src, asan, insert, asan) {
+                    assert_eq!(output, want, "insert={insert} asan={asan}\n{src}");
+                }
+            }
+        }
+    }
+}
+
+/// Review of #343 (1-3), DEFAULT build and flag on: a clone of a mutable-global union read that is read through
+/// an alias (`val y = x`) after the global is reassigned; the same read carried through a loop; and a
+/// clone of a clone. Flag off/on x ASan off/on: every run prints the same lines.
+#[test]
+fn test_clone_elision_sees_aliases_loops_and_chains() {
+    let alias = r#"import { print } from "std/io"
+var g: String | Int32 = "a${1}"
+val reset = () => g = 5
+val f = (): Int32 =>
+  val x = g
+  val y = x
+  reset()
+  print(y)
+  0
+f()
+"#;
+    let looped = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+var g: String | Int32 = "b${1}"
+val reset = () => g = 5
+val f = (): Int32 =>
+  var acc: String | Int32 = 0
+  range(0, 3).for(i =>
+    acc = g
+    reset()
+    print(acc)
+  )
+  0
+f()
+"#;
+    let chain = r#"import { print } from "std/io"
+var g: (String | Int32)[] = ["c${1}", 2]
+val reset = () => g = [7, 8]
+val f = (): Int32 =>
+  val a = g[0]
+  val b = [a]
+  val c = b[0]
+  reset()
+  print(c)
+  print(b)
+  0
+f()
+"#;
+    for (src, want) in [(alias, vec!["a1"]), (looped, vec!["b1", "5", "5"]), (chain, vec!["c1", "[\"c1\"]"])] {
+        for asan in [false, true] {
+            for insert in [false, true] {
+                if let Some(output) = run_asan_case(src, asan, insert, false) {
+                    assert_eq!(output, want, "insert={insert} asan={asan}\n{src}");
+                }
+            }
+        }
+    }
+}

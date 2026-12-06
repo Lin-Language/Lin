@@ -106,13 +106,14 @@ pub fn run(module: &mut LinModule) -> Stats {
     let k = knobs();
     let mut stats = Stats::default();
     let arity: HashMap<FuncId, usize> = module.functions.iter().map(|f| (f.id, f.user_params().len())).collect();
+    let writes = crate::rc_elide::Writes::build(module);
     for f in &mut module.functions {
         let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
         let go = k.only.as_ref().is_none_or(|o| nm.contains(o.as_str())) && k.skip.as_ref().is_none_or(|o| !nm.contains(o.as_str()));
         if !go {
             continue;
         }
-        run_fn(f, &mut stats, &arity);
+        run_fn(f, &mut stats, &arity, &writes);
         if k.dump.as_ref().is_some_and(|w| nm.contains(w.as_str())) {
             eprintln!("=== rc_insert fn {nm} ===");
             for b in &f.blocks {
@@ -235,9 +236,12 @@ enum Def {
     /// Borrowed from something that outlives the function body (an immutable global, a capture, a
     /// parameter).
     Stable,
-    /// A borrowed read the function must pin with its own reference (a cell / mutable global read, a
-    /// borrowing intrinsic result).
+    /// A borrowed read the function must pin with its own reference (a cell read, a borrowing intrinsic result).
     RetainAtDef,
+    /// A read of a MUTABLE module slot: valid until something assigns the slot, so it takes its own reference
+    /// only when its live range crosses an instruction that may assign that slot (see `Writes`); a read that is
+    /// just indexed or stored through (`m[k] = v` on a module-level `var m`) needs none.
+    Root,
     /// A `Phi`: takes one reference from each incoming edge.
     Phi,
     /// A string literal: immortal, no count to manage.
@@ -714,7 +718,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             } else if *immutable {
                 one(*dst, Def::Stable)
             } else {
-                one(*dst, Def::RetainAtDef)
+                one(*dst, Def::Root)
             }
         }
         MakeCell { dst, .. } => one(*dst, Def::Unknown("cell")),
@@ -1019,6 +1023,8 @@ struct Class {
     pinned: bool,
     /// A temp of the class that is defined at the class's definition point.
     rep: Option<Temp>,
+    /// For a `Root` read: the module slot it was read from.
+    root_slot: Option<usize>,
 }
 
 impl Class {
@@ -1030,13 +1036,13 @@ impl Class {
         match self.def {
             Some(Def::Owned) | Some(Def::Phi) | Some(Def::RetainAtDef) => true,
             Some(Def::Stable) => self.param_owned,
-            Some(Def::View(_)) => self.pinned,
+            Some(Def::View(_)) | Some(Def::Root) => self.pinned,
             _ => false,
         }
     }
     /// The definition takes a reference right after the read.
     fn pin_at_def(&self) -> bool {
-        matches!(self.def, Some(Def::RetainAtDef)) || (self.parent.is_some() && self.pinned)
+        matches!(self.def, Some(Def::RetainAtDef)) || ((self.parent.is_some() || matches!(self.def, Some(Def::Root))) && self.pinned)
     }
     fn immortal(&self) -> bool {
         matches!(self.def, Some(Def::Immortal))
@@ -1060,7 +1066,7 @@ impl Eff {
     }
 }
 
-pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<FuncId, usize>) {
+pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<FuncId, usize>, writes: &crate::rc_elide::Writes) {
     let cx = &build_cx(func, arity);
     if func.blocks.is_empty() {
         return;
@@ -1110,7 +1116,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     }
     let n = root_id.len();
     let mut classes: Vec<Class> = (0..n)
-        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None })
+        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None })
         .collect();
     let cls = |t: Temp| cls_of.get(&t).copied();
 
@@ -1139,6 +1145,9 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                         classes[c].ndefs += 1;
                         classes[c].def = Some(d);
                         classes[c].rep = Some(t);
+                        if let (Def::Root, Instruction::GlobalValGet { slot, .. }) = (d, i) {
+                            classes[c].root_slot = Some(*slot);
+                        }
                         if let Def::View(p) = d {
                             match cls(p) {
                                 Some(pc) if pc != c => classes[c].parent = Some(pc),
@@ -1502,6 +1511,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     // Pass 1 (no view extension): which views must pin their own reference because an instruction
     // that may mutate or free runs while they are live (or uses them).
     {
+        let any_root = classes.iter().any(|c| c.root_slot.is_some());
         let (_, live_out) = compute_live(&effs, &term_effs);
         for b in 0..nb {
             if !reach[b] {
@@ -1521,6 +1531,22 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                     for c in across.iter() {
                         if classes[c].parent.is_some() {
                             classes[c].pinned = true;
+                        }
+                    }
+                }
+                // a read of a mutable module slot is only invalidated by something that may assign THAT slot
+                // (not by a write into the container it points to, which the instruction using it does itself)
+                if any_root {
+                    let instr = &func.blocks[b].instructions[k];
+                    let mut across = live.clone();
+                    for c in e.used() {
+                        across.set(c);
+                    }
+                    for c in across.iter() {
+                        if let Some(slot) = classes[c].root_slot {
+                            if writes.may_write(&func.temp_types, instr, slot) {
+                                classes[c].pinned = true;
+                            }
                         }
                     }
                 }

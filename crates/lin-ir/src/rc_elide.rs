@@ -1001,6 +1001,91 @@ fn slot_read_clobbered(temp: Temp, instr: &Instruction) -> bool {
     })
 }
 
+/// Blocks (by index) from which a REAL read of `dst` is still reachable after the block: a use other than the
+/// clone's own `Release`, which is removed when the clone is elided and so reads nothing. An instruction that
+/// invalidates the borrowed source after the clone's last real read cannot make the elided read dangle, which
+/// is exactly the shape of `val cur = m[k]; match cur ... m[k] = cur + 1` (the write comes after the last use
+/// of `cur`; the Release in the join block is not a use).
+fn blocks_needing(func: &LinFunction, succs: &[Vec<usize>], dst: Temp, def_block: usize) -> HashSet<usize> {
+    let mut need: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|b| {
+            b.instructions.iter().any(|i| !matches!(i, Instruction::Release { val, .. } if *val == dst) && instr_uses_temp(i, dst))
+                || terminator_uses(&b.terminator, dst)
+        })
+        .collect();
+    need[def_block] = false;
+    loop {
+        let mut changed = false;
+        for b in 0..need.len() {
+            // the defining block kills the value: a read in a later iteration is of a new clone
+            if b != def_block && !need[b] && succs[b].iter().any(|&s| need[s]) {
+                need[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (0..need.len()).filter(|&b| succs[b].iter().any(|&s| need[s])).collect()
+}
+
+/// Temps that flow into another name: the source of a `Copy` / `Bind` / identity `Coerce`, or an incoming of a
+/// `Phi`. A read through such an alias (`val y = x; ...; print(y)`) is a read of the clone that the direct-use
+/// window cannot see, and a phi in the defining block can carry the clone around a loop back edge, so a clone
+/// that has any alias keeps the conservative window (the Release counts as a use up to the Release).
+fn aliased_temps(func: &LinFunction) -> HashSet<Temp> {
+    let mut out = HashSet::new();
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        match i {
+            Instruction::Copy { src, .. } | Instruction::Bind { src, .. } => {
+                out.insert(*src);
+            }
+            Instruction::Coerce { src, from_ty, to_ty, .. } if crate::lower::plan(from_ty, to_ty).is_none() => {
+                out.insert(*src);
+            }
+            Instruction::Phi { incomings, .. } => {
+                out.extend(incomings.iter().map(|(t, _)| *t));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn block_successors(t: &Terminator) -> Vec<BlockId> {
+    match t {
+        Terminator::Jump(b) => vec![*b],
+        Terminator::CondJump { then_block, else_block, .. } => vec![*then_block, *else_block],
+        Terminator::Switch { cases, default, .. } => cases.iter().map(|(_, b)| *b).chain(std::iter::once(*default)).collect(),
+        _ => vec![],
+    }
+}
+
+/// Can the clone still be really read at or after instruction `i` of block `bi` (within `i..end`, or later)?
+fn dst_read_from(func: &LinFunction, tight: bool, need_out: &HashSet<usize>, bi: usize, i: usize, end: usize, dst: Temp) -> bool {
+    if !tight {
+        return true;
+    }
+    let b = &func.blocks[bi];
+    if need_out.contains(&bi) || terminator_uses(&b.terminator, dst) {
+        return true;
+    }
+    b.instructions[i..end.max(i)].iter().any(|ins| !matches!(ins, Instruction::Release { val, .. } if *val == dst) && instr_uses_temp(ins, dst))
+}
+
+fn terminator_uses(t: &Terminator, temp: Temp) -> bool {
+    match t {
+        Terminator::Return(Some(x)) => *x == temp,
+        Terminator::CondJump { cond, .. } => *cond == temp,
+        Terminator::Switch { val, .. } => *val == temp,
+        Terminator::TailCall { args, .. } => args.contains(&temp),
+        _ => false,
+    }
+}
+
 /// Alias root of every temp joined by a `Copy` / `Bind` / identity `Coerce` (the temps then name one
 /// object whatever their static types say).
 fn alias_roots(func: &LinFunction) -> HashMap<Temp, Temp> {
@@ -1032,6 +1117,16 @@ fn alias_roots(func: &LinFunction) -> HashMap<Temp, Temp> {
 
 fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
     let roots = alias_roots(func);
+    let aliased = aliased_temps(func);
+    let succs: Vec<Vec<usize>> = {
+        let index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        func.blocks.iter().map(|b| block_successors(&b.terminator).iter().filter_map(|s| index.get(s).copied()).collect()).collect()
+    };
+    // clones already elided in this function: a chain (`t2 = CloneBox t1; t1 = CloneBox t0`) would substitute
+    // through an elided clone, and the outer window never saw the reads of the inner source, so a clone whose
+    // source is another elided clone (or whose result is the source of one) keeps its box
+    let mut elided_dsts: HashSet<Temp> = HashSet::new();
+    let mut elided_srcs: HashSet<Temp> = HashSet::new();
     // Compute liveness and post-dominators once.
     let liveness = Liveness::compute(func);
     let postdom = PostDom::compute(func);
@@ -1089,6 +1184,8 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                 }
             }).collect();
 
+            let tight = !aliased.contains(&dst);
+            let need_out = if tight { blocks_needing(func, &succs, dst, clone_block_idx) } else { HashSet::new() };
             // STEP 3: Check all blocks for sound elision.
             // For each block where dst is live, verify:
             //   (a) all uses of dst are at Borrow positions (no interference),
@@ -1114,7 +1211,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((clone_block_idx, i));
                     }
-                    if clonebox_src_invalidates(func, &roots, src, instr) {
+                    if dst_read_from(func, tight, &need_out, clone_block_idx, i, end, dst) && clonebox_src_invalidates(func, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1136,7 +1233,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((bi, i));
                     }
-                    if clonebox_src_invalidates(func, &roots, src, instr) {
+                    if dst_read_from(func, tight, &need_out, bi, i, end, dst) && clonebox_src_invalidates(func, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1157,7 +1254,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                         }
                         substitutions.push((release_block_idx, i));
                     }
-                    if clonebox_src_invalidates(func, &roots, src, instr) {
+                    if dst_read_from(func, tight, &need_out, release_block_idx, i, release_instr_idx, dst) && clonebox_src_invalidates(func, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1172,6 +1269,11 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                 continue;
             }
 
+            if elided_dsts.contains(&src) || elided_srcs.contains(&dst) {
+                continue;
+            }
+            elided_dsts.insert(dst);
+            elided_srcs.insert(src);
             elisions.push(CloneBoxElision {
                 clone_block_idx,
                 clone_instr_idx,
@@ -3003,6 +3105,99 @@ mod tests {
             elide_rc(&mut m, &HashMap::new());
             let retains = m.functions[0].blocks[0].instructions.iter().filter(|i| matches!(i, Instruction::Retain { .. })).count();
             assert_eq!(retains, kept, "callee {callee:?}");
+        }
+    }
+
+    /// Stage 9c: under the insertion pass a write into the read's container AFTER the clone's last real read
+    /// does not block the elision (`val cur = m[k]; ... m[k] = cur + 1`); the clone's own Release is not a read.
+    /// A write BEFORE the last read still does.
+    #[test]
+    fn a_write_after_the_last_read_of_the_clone_does_not_block_its_elision() {
+        let union_ty = Type::Union(vec![Type::Int32, Type::Null]);
+        let rec = Type::object(std::iter::once(("a".to_string(), union_ty.clone())).collect());
+        for (write_first, elided) in [(false, true), (true, false)] {
+            let read = Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::UnboxInt32, args: vec![Temp(1)], ret_ty: Type::Int32 };
+            let write = Instruction::FieldSet { object: Temp(5), field: "a".into(), value: Temp(7), obj_ty: rec.clone(), val_ty: union_ty.clone() };
+            let mut instrs = vec![
+                Instruction::FieldGet { dst: Temp(0), object: Temp(5), field: "a".into(), obj_ty: rec.clone(), result_ty: union_ty.clone() },
+                Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: union_ty.clone() },
+            ];
+            if write_first {
+                instrs.extend([write, read]);
+            } else {
+                instrs.extend([read, write]);
+            }
+            instrs.push(Instruction::Release { val: Temp(1), ty: union_ty.clone() });
+            let mut f = make_clonebox_fn(FuncId(0), instrs);
+            f.temp_types.insert(Temp(5), rec.clone());
+            f.temp_types.insert(Temp(7), union_ty.clone());
+            f.rc_inserted = true;
+            f.read_parent.insert(Temp(0), Temp(5));
+            let mut module = make_module(f);
+            elide_rc(&mut module, &HashMap::new());
+            assert_eq!(count_clonebox(&module.functions[0], Temp(1)) == 0, elided, "write_first={write_first}");
+        }
+    }
+
+    /// Review of #343 (1, 2): a clone that flows into another name (a `Copy`, or a phi, which can carry it round a
+    /// loop back edge) is read through that name after its last direct read; such a clone keeps the
+    /// conservative window, so a write between the direct read and the aliased read still blocks the elision.
+    #[test]
+    fn a_clone_with_an_alias_keeps_the_conservative_window() {
+        let union_ty = Type::Union(vec![Type::Int32, Type::Null]);
+        let rec = Type::object(std::iter::once(("a".to_string(), union_ty.clone())).collect());
+        for alias in ["copy", "phi", "none"] {
+            let mut instrs = vec![
+                Instruction::FieldGet { dst: Temp(0), object: Temp(5), field: "a".into(), obj_ty: rec.clone(), result_ty: union_ty.clone() },
+                Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: union_ty.clone() },
+                Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::UnboxInt32, args: vec![Temp(1)], ret_ty: Type::Int32 },
+            ];
+            match alias {
+                "copy" => instrs.push(Instruction::Copy { dst: Temp(8), src: Temp(1) }),
+                "phi" => instrs.push(Instruction::Phi { dst: Temp(8), ty: union_ty.clone(), incomings: vec![(Temp(1), BlockId(0))] }),
+                _ => {}
+            }
+            instrs.push(Instruction::FieldSet { object: Temp(5), field: "a".into(), value: Temp(7), obj_ty: rec.clone(), val_ty: union_ty.clone() });
+            if alias != "none" {
+                instrs.push(Instruction::CallIntrinsic { dst: Temp(9), intrinsic: Intrinsic::UnboxInt32, args: vec![Temp(8)], ret_ty: Type::Int32 });
+            }
+            instrs.push(Instruction::Release { val: Temp(1), ty: union_ty.clone() });
+            let mut f = make_clonebox_fn(FuncId(0), instrs);
+            for (t, ty) in [(5, rec.clone()), (7, union_ty.clone()), (8, union_ty.clone())] {
+                f.temp_types.insert(Temp(t), ty);
+            }
+            f.temp_types.insert(Temp(9), Type::Int32);
+            f.rc_inserted = true;
+            f.read_parent.insert(Temp(0), Temp(5));
+            let mut module = make_module(f);
+            elide_rc(&mut module, &HashMap::new());
+            assert_eq!(count_clonebox(&module.functions[0], Temp(1)) == 0, alias == "none", "alias={alias}");
+        }
+    }
+
+    /// Review of #343 (3): `t2 = CloneBox t1; t1 = CloneBox t0` must not leave `t1` undefined.
+    #[test]
+    fn a_chain_of_clones_never_leaves_an_undefined_temp() {
+        let union_ty = Type::Union(vec![Type::Int32, Type::Null]);
+        let instrs = vec![
+            Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: union_ty.clone() },
+            Instruction::CloneBox { dst: Temp(3), src: Temp(1), ty: union_ty.clone() },
+            Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::UnboxInt32, args: vec![Temp(3)], ret_ty: Type::Int32 },
+            Instruction::Release { val: Temp(3), ty: union_ty.clone() },
+            Instruction::Release { val: Temp(1), ty: union_ty.clone() },
+        ];
+        let mut f = make_clonebox_fn(FuncId(0), instrs);
+        f.temp_types.insert(Temp(3), union_ty);
+        let mut module = make_module(f);
+        elide_rc(&mut module, &HashMap::new());
+        let f = &module.functions[0];
+        let mut defined: HashSet<Temp> = std::iter::once(Temp(0)).collect();
+        for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            let (uses, defs) = crate::liveness::instr_use_def(i);
+            for u in uses {
+                assert!(defined.contains(&u), "{u:?} used but not defined:\n{f:#?}");
+            }
+            defined.extend(defs);
         }
     }
 }
