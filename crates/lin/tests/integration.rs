@@ -44280,6 +44280,86 @@ val a = repeat("cd", 2)
         let (ok, out) = check_source(&src);
         assert!(!ok, "real reuse must still be rejected:\n{src}\n{out}");
         assert!(out.contains("used after it was consumed"), "{src}\n{out}");
+
+/// #367: a nullable-record `val` initialised from a literal and used on BOTH arms of
+/// `if v == null then v else v` (or the equivalent `match`), and the boundary fuzzer's `widen`
+/// shape (seeds 5010 / 5025: `match u is Null => prev else => u` where `prev` and `u` are the same
+/// value). The packed `MakeObject` temp feeds the join as the narrowed-to-Null arm while the other
+/// arm Coerces it to the nullable form; the carry-class join used to widen the MakeObject's repr
+/// (debug: declared-vs-resolved panic; release: garbage + SEGV in `drop_rec`).
+#[test]
+fn test_nullable_record_same_value_on_both_arms_of_null_join() {
+    let src = r#"import { print } from "std/io"
+type P = { "x": Int32, "name": String }
+val viaIf = (): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val v3: P | Null = if v0 == null then v0 else v0
+  print(v3["x"])
+  null
+val viaMatch = (): Null =>
+  val u: P | Null = { "x": 3, "name": "r" }
+  val v: P | Null = match u
+    is Null => u
+    else => u
+  print(v["x"])
+  null
+val widen = (): Null =>
+  val prev: P = { "x": 4, "name": "s" }
+  val u: P | Null = prev
+  val next: P = match u
+    is Null => prev
+    else => u
+  print(next["x"])
+  print(prev["name"])
+  null
+viaIf()
+viaMatch()
+widen()
+"#;
+    let want: Vec<String> = ["2", "3", "4", "s"].iter().map(|s| s.to_string()).collect();
+    // No `LIN_VERIFY_RC=exact` and no leak detector: the exact verifier and LeakSanitizer both
+    // report these shapes (also in their parameter form, which this fix does not touch) for a
+    // separate lowering-level retain/release imbalance on a phi whose two arms are one value.
+    let ws = workspace_root();
+    for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
+        if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+            eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
+            continue;
+        }
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+        let bin_path = ws.join(format!("target/lin_test_{}", id));
+        fs::write(&src_path, src).unwrap();
+        let mut cmd = lin_cmd();
+        if insert {
+            cmd.env("LIN_RC_INSERT", "1");
+        }
+        if asan {
+            cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
+        }
+        let compile = cmd
+            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+        let _ = fs::remove_file(&src_path);
+        assert!(
+            compile.status.success(),
+            "build failed (asan={asan} insert={insert}):\nstderr: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let out = std::process::Command::new(&bin_path)
+            .env("ASAN_OPTIONS", "detect_leaks=0")
+            .output()
+            .expect("failed to run binary");
+        let _ = fs::remove_file(&bin_path);
+        assert!(
+            out.status.success(),
+            "binary failed (asan={asan} insert={insert}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+        assert_eq!(got, want, "asan={asan} insert={insert}");
     }
 
 }

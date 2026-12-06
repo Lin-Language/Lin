@@ -460,6 +460,37 @@ fn make_array_repr(elem_ty: &Type) -> Repr {
 // The analysis
 // ---------------------------------------------------------------------------
 
+/// Two type-determined seeds that name the SAME physical pointer under different reprs (a packed
+/// record vs its nullable form, a `*SumNode` vs its nullable form). Such an edge must not be
+/// unified into one carry class: each side keeps its own repr and codegen needs no conversion.
+fn seeds_same_pointer(a: &Repr, b: &Repr) -> bool {
+    match (a, b) {
+        (Repr::Packed(Layout::PackedStruct { fields: f1 }),
+         Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f2.is_empty(),
+        (Repr::Packed(Layout::NullableRecord { fields: f1 }),
+         Repr::Packed(Layout::PackedStruct { fields: f2 })) => f1 == f2 || f1.is_empty(),
+        // Two NullableRecord reprs: compatible if either has empty fields (Named alias).
+        (Repr::Packed(Layout::NullableRecord { fields: f1 }),
+         Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f1.is_empty() || f2.is_empty(),
+        // ADR-099: a `*SumNode` arg into a `S | Null` param is the same pointer.
+        (Repr::Packed(Layout::SumNode { sum_ty: s1 }),
+         Repr::Packed(Layout::NullableSumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
+        (Repr::Packed(Layout::NullableSumNode { sum_ty: s1 }),
+         Repr::Packed(Layout::SumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
+        _ => false,
+    }
+}
+
+/// `true` iff phi incoming `t` is a packed record flowing into a nullable-record phi `dst` (see
+/// `seeds_same_pointer`): the edge is a representation-compatible identity, not a carry edge.
+fn phi_incoming_split(func: &LinFunction, dst: Temp, t: Temp) -> bool {
+    let (Some(dt), Some(it)) = (func.temp_types.get(&dst), func.temp_types.get(&t)) else { return false };
+    matches!(
+        (type_seed(it), type_seed(dt)),
+        (Repr::Packed(Layout::PackedStruct { .. }), Repr::Packed(Layout::NullableRecord { .. }))
+    ) && seeds_same_pointer(&type_seed(it), &type_seed(dt))
+}
+
 /// Compute the per-temp representation table for one function. Single-pass union-find over carry
 /// classes (shared `carry.rs`), seed each temp at its definite producer / param / type, fold per
 /// class via the lattice join, then write the class repr back to every member.
@@ -505,6 +536,7 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
         }
     };
     let mut split_sum_defs: Vec<Temp> = Vec::new();
+    let mut split_record_phis: Vec<Temp> = Vec::new();
     for block in &func.blocks {
         for instr in &block.instructions {
             match instr {
@@ -515,6 +547,22 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
                         if ns_vs_sum(*dst, *t) {
                             split_sum_defs.push(*dst);
                         } else {
+                            uf.union(*dst, *t);
+                        }
+                    }
+                }
+                // A `P` (PackedStruct) incoming into a `P | Null` (NullableRecord) phi — typically the
+                // narrowed-to-Null arm of `if v == null then v else ...`, which reuses the packed
+                // `val` temp while the other arm Coerces it — is the same pointer under two reprs.
+                // Unifying would widen that producer's MakeObject to NullableRecord (declared-vs-
+                // resolved violation; #367), so leave it out of the phi's class like the TailCall
+                // edge below.
+                Instruction::Phi { dst, incomings, .. }
+                    if incomings.iter().any(|(t, _)| phi_incoming_split(func, *dst, *t)) =>
+                {
+                    split_record_phis.push(*dst);
+                    for (t, _) in incomings {
+                        if !phi_incoming_split(func, *dst, *t) {
                             uf.union(*dst, *t);
                         }
                     }
@@ -539,21 +587,7 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
                     let arg_ty = func.temp_types.get(a);
                     let arg_seed = arg_ty.map(type_seed).unwrap_or(Repr::boxed_opaque());
                     let param_seed = type_seed(param_ty);
-                    let repr_compat = match (&arg_seed, &param_seed) {
-                        (Repr::Packed(Layout::PackedStruct { fields: f1 }),
-                         Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f2.is_empty(),
-                        (Repr::Packed(Layout::NullableRecord { fields: f1 }),
-                         Repr::Packed(Layout::PackedStruct { fields: f2 })) => f1 == f2 || f1.is_empty(),
-                        // Two NullableRecord reprs: compatible if either has empty fields (Named alias).
-                        (Repr::Packed(Layout::NullableRecord { fields: f1 }),
-                         Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f1.is_empty() || f2.is_empty(),
-                        // ADR-099: a `*SumNode` arg into a `S | Null` param is the same pointer.
-                        (Repr::Packed(Layout::SumNode { sum_ty: s1 }),
-                         Repr::Packed(Layout::NullableSumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
-                        (Repr::Packed(Layout::NullableSumNode { sum_ty: s1 }),
-                         Repr::Packed(Layout::SumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
-                        _ => false,
-                    };
+                    let repr_compat = seeds_same_pointer(&arg_seed, &param_seed);
                     if !repr_compat {
                         uf.union(*a, *p);
                     }
@@ -582,6 +616,15 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
         let ty = func.temp_types.get(&t).cloned().unwrap_or(Type::Null);
         if sum_type_eligible(&ty) && matches!(seeds[t.0 as usize], Repr::Unknown) {
             seeds[t.0 as usize] = Repr::Packed(Layout::SumNode { sum_ty: ty });
+        }
+    }
+    // A phi whose every incoming was split off (both arms the same packed temp: `match u is Null
+    // => u else => u`) has no seeded class member: its repr is its type's (NullableRecord).
+    for t in split_record_phis {
+        if matches!(seeds[t.0 as usize], Repr::Unknown) {
+            if let Some(ty) = func.temp_types.get(&t) {
+                seeds[t.0 as usize] = type_seed(ty);
+            }
         }
     }
     // ADR-099: a `S | Null` value's representation is TYPE-DETERMINED. Seed the unseeded carry defs
