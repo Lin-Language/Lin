@@ -234,7 +234,7 @@ val s = suite("std/encoding", [
     [
       expect(buildQuery({ "a": ["1", "3"], "b": ["2"] })).toBe("a=1&a=3&b=2"),
       expect(buildQuery({ "q": ["hello world"] })).toBe("q=hello+world"),
-      expect(buildQuery({  })).toBe(""),
+      expect(buildQuery({})).toBe(""),
       expect(buildQuery({ "x": ["a/b=c"] })).toBe("x=a%2Fb%3Dc")
     ]
   ),

@@ -333,6 +333,10 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     && crate::ownership_verify::index_result_convention(&arr_obj_ty, &Type::Int64) == Convention::Own
                 {
                     builder.register_owned(dst, field_ty.clone());
+                } else if is_sealed_scalar_repr(field_ty) && crate::rc_exact::index_result_fresh(&arr_obj_ty, &Type::Int64, field_ty) {
+                    // a sealed-record element of a boxed array / tuple is projected into a fresh +1 struct by codegen: the
+                    // binding owns it (#368: `([a, b]: [P, P]) =>` leaked both records)
+                    builder.register_owned(dst, field_ty.clone());
                 }
                 builder.slots.insert(*binding_slot, dst);
                 publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);

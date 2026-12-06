@@ -657,13 +657,22 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
                 if matches!(i, Instruction::Phi { .. }) {
                     continue;
                 }
-                if uses_of(func, i, &cx0).iter().any(|(t, u)| *t == dst && matches!(u, Use::Unknown(_))) {
+                if let Some((_, Use::Unknown(why))) = uses_of(func, i, &cx0).iter().find(|(t, u)| *t == dst && matches!(u, Use::Unknown(_))) {
+                    if why_on() {
+                        let d = format!("{i:?}");
+                        let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
+                        let extra = match i {
+                            Instruction::Call { callee: CallTarget::Named(n), .. } => format!(" {n}"),
+                            Instruction::CallIntrinsic { intrinsic, .. } => format!(" {intrinsic:?}"),
+                            _ => String::new(),
+                        };
+                        eprintln!("[rc-why] alias-box blocked by {why} :: {head}{extra}");
+                    }
                     continue 'ubox;
                 }
             }
             match &b.terminator {
                 Terminator::CondJump { cond: t, .. } | Terminator::Switch { val: t, .. } if *t == dst => continue 'ubox,
-                Terminator::TailCall { args, .. } if args.contains(&dst) => continue 'ubox,
                 _ => {}
             }
         }
@@ -918,6 +927,10 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
         }
         EnvCapture { .. } => Def::Stable,
         GlobalValGet { immutable: true, .. } => Def::Stable,
+        // A union cell holds its own box: a read is a borrowed view of it, valid until the cell is assigned or freed. The
+        // lowerer clones it before anything that could do so (the clone is a class of its own); a read that is only
+        // compared or tested needs nothing held.
+        CellGet { .. } => Def::Stable,
         _ => Def::Unknown("union read"),
     }
 }
@@ -1048,7 +1061,22 @@ fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)>
 /// arguments: `lin_iterable_length` reads the tag and the array length; `lin_array_concat_dyn`,
 /// `lin_array_append_dyn` and `lin_array_prepend_dyn` build a new array, copying and RETAINING the elements of
 /// their operands (`copy_all_retaining`, `lin_push_dyn`).
-const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &["lin_iterable_length", "lin_array_concat_dyn", "lin_array_append_dyn", "lin_array_prepend_dyn"];
+///
+/// Also (each read in `lin-runtime`): `lin_array_slice_dyn`, `lin_array_unique` and `lin_keys_any` only read their operand
+/// and build a new value; `lin_map_get_or_insert_array` reads its map (a missing entry is stored by `lin_map_set`, which
+/// retains) and the key; `lin_stream_cycle` and `lin_stream_repeat` take their own reference with `lin_tagged_clone`.
+const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
+    "lin_iterable_length",
+    "lin_array_concat_dyn",
+    "lin_array_append_dyn",
+    "lin_array_prepend_dyn",
+    "lin_array_slice_dyn",
+    "lin_array_unique",
+    "lin_keys_any",
+    "lin_map_get_or_insert_array",
+    "lin_stream_cycle",
+    "lin_stream_repeat",
+];
 
 fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use {
     use Instruction::*;
@@ -1388,6 +1416,8 @@ struct Class {
     payload: Option<usize>,
     /// A `CloneBox` that is only read (see `Cx::clone_views`): a view that keeps its clone only when pinned.
     clone_view: bool,
+    /// A union read out of a cell (`CellGet`): a borrowed view of the cell's own box, valid until the cell is assigned or freed.
+    cell_view: bool,
 }
 
 impl Class {
@@ -1497,7 +1527,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     }
     let n = root_id.len();
     let mut classes: Vec<Class> = (0..n)
-        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None, clone_view: false })
+        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None, clone_view: false, cell_view: false })
         .collect();
     for &t in &rc_temps {
         if is_union(func, t) {
@@ -1547,6 +1577,9 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                         classes[c].rep = Some(t);
                         if let (Def::Root, Instruction::GlobalValGet { slot, .. }) = (d, i) {
                             classes[c].root_slot = Some(*slot);
+                        }
+                        if matches!(i, Instruction::CellGet { .. }) && classes[c].is_union {
+                            classes[c].cell_view = true;
                         }
                         if matches!(i, Instruction::CloneBox { .. }) && classes[c].is_union && matches!(d, Def::View(_)) {
                             classes[c].clone_view = true;
@@ -1625,14 +1658,39 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             _ => {}
         }
     }
+    // A cell view is never pinned: it is valid only while the cell is neither assigned nor freed, and the scope-exit `FreeCell`
+    // is not a use of it. A CONSUME of it (a return, a phi edge, a store, a capture, a tail argument) would take its clone
+    // after that `FreeCell`, so the class stays with the lowerer, which clones at the read. Borrowing uses happen in the
+    // lowerer's own order, before the free.
+    let mut consumed: Vec<usize> = Vec::new();
+    for b in &func.blocks {
+        for i in &b.instructions {
+            for (t, u) in uses_of(func, i, cx) {
+                if matches!(u, Use::Consume | Use::ConsumeP) {
+                    consumed.extend(cls(t));
+                }
+            }
+        }
+        match &b.terminator {
+            Terminator::Return(Some(t)) => consumed.extend(cls(*t)),
+            Terminator::TailCall { args, .. } => consumed.extend(args.iter().filter_map(|a| cls(*a))),
+            _ => {}
+        }
+    }
+    for c in 0..n {
+        // a phi takes one reference from each incoming edge: a consume of every incoming class
+        if classes[c].def == Some(Def::Phi) {
+            consumed.extend(classes[c].incomings.iter().copied());
+        }
+    }
+    for c in consumed {
+        if classes[c].cell_view {
+            mark(&mut classes[c], "cell read that is consumed");
+        }
+    }
     for c in classes.iter_mut() {
         if c.ndefs != 1 {
             mark(c, "not single-def");
-        }
-        // a self tail call stores into parameter slots by the back edge's own protocol, which models plain
-        // classes only
-        if c.is_union && has_tail_call {
-            mark(c, "boxed union in a tail-call function");
         }
     }
     if let Some(k) = knobs().classes {
@@ -2078,7 +2136,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     // Boxed unions a consumer needs its OWN box of (`CloneBox`), and where the clone replaces the operand.
     let mut next_temp = func.temp_count;
     let mut new_temps: Vec<(Temp, Temp)> = Vec::new(); // (new, source)
-    // (block ending in a `Return` / `Jump`, the class, how many consumers keep the original, the clones the others take)
+    // (block ending in a `Return`, a `Jump` into phis or a `TailCall`; the class; how many consumers keep the original; the clones
+    // the others take)
     let mut rewrites: Vec<(BlockId, usize, usize, Vec<Temp>)> = Vec::new();
     // the same for instructions that consume a union whole: (block index, instruction index) -> (operand, kept, clones)
     let mut instr_rw: HashMap<(usize, usize), Vec<(Temp, usize, Vec<Temp>)>> = HashMap::new();
@@ -2353,6 +2412,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             func.repr[t.0 as usize] = func.repr_of(*src);
         }
     }
+    let func_params_cls: Vec<Temp> = func.user_params().iter().map(|(p, _)| *p).collect();
     for (bid, c, keep, clones) in rewrites {
         let succ_phis: Option<BlockId> = match &func.block(bid).unwrap().terminator {
             Terminator::Jump(s) => Some(*s),
@@ -2373,10 +2433,28 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 }
             }
         } else if let Some(b) = func.blocks.iter_mut().find(|b| b.id == bid) {
-            if let Terminator::Return(Some(t)) = &mut b.terminator {
-                if cls(*t) == Some(c) && keep == 0 {
-                    *t = clones[0];
+            match &mut b.terminator {
+                Terminator::Return(Some(t)) => {
+                    if cls(*t) == Some(c) && keep == 0 {
+                        *t = clones[0];
+                    }
                 }
+                // a consumed tail argument is stored into its slot, which then owns the whole box: every consumer but the
+                // first `keep` gets its own clone (a pass-through parameter is not a consumer)
+                Terminator::TailCall { args, .. } => {
+                    let mut n = 0usize;
+                    for (i, a) in args.iter_mut().enumerate() {
+                        let pass_through = cls(*a).is_some() && func_params_cls.get(i).is_some_and(|p| cls(*p) == cls(*a));
+                        if pass_through || cls(*a) != Some(c) {
+                            continue;
+                        }
+                        if n >= keep {
+                            *a = clones[n - keep];
+                        }
+                        n += 1;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2388,9 +2466,10 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         .user_params()
         .iter()
         .enumerate()
-        .filter(|(_, (p, _))| cls(*p).is_some_and(|c| classes[c].ok() && !classes[c].immortal() && !classes[c].is_union))
+        .filter(|(_, (p, _))| cls(*p).is_some_and(|c| classes[c].ok() && !classes[c].immortal() ))
         .map(|(i, _)| i)
         .collect();
+    let new_temp_set: HashSet<Temp> = new_temps.iter().map(|(t, _)| *t).collect();
     let params: Vec<Temp> = func.user_params().iter().map(|(p, _)| *p).collect();
     for b in func.blocks.iter_mut() {
         if let Terminator::TailCall { args, fresh } = &mut b.terminator {
@@ -2400,7 +2479,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 let pass_through = cls(a).is_some() && cls(a) == cls(params[i]);
                 if pass_through {
                     args[i] = params[i];
-                } else if cls(a).is_some_and(|c| classes[c].ok() && !classes[c].immortal()) {
+                } else if cls(a).is_some_and(|c| classes[c].ok() && !classes[c].immortal()) || new_temp_set.contains(&a) {
                     fresh.push(i);
                 }
             }

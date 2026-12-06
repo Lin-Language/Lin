@@ -19,6 +19,10 @@
 // Oracle 2 (typed vs `AnyVal`) is not implemented: the `AnyVal -> typed` direction needs `fromJson`
 // per type, which would make the chains type-specific.
 //
+// Oracle 7 (opt-in, `LIN_FUZZ_RC_INSERT=1`): the build under `LIN_RC_INSERT=1` prints the same and
+// leaks the same as the default build. Extra crossings (opt-in, `LIN_FUZZ_EXTRA=1`) add module-level
+// `var`, `match`, `T | Null` widening, destructured pairs, `sort`/`flatMap`, generic wrappers, ...
+//
 // Smoke run (CI): a fixed seed range, `cargo test -p lin --test boundary_fuzz`.
 // Long run:       `LIN_FUZZ_COUNT=300 LIN_FUZZ_START=1000 cargo test -p lin --test boundary_fuzz \
 //                   boundary_fuzz_long -- --ignored --nocapture`
@@ -135,12 +139,48 @@ const KINDS: &[Kind] = &[
 ];
 
 /// (type, crossing) pairs that break and are therefore not generated unless `LIN_FUZZ_KNOWN_CRASHES=1`.
-/// Empty: stage 7 step 2 (decision 2) closed #289 and #291 (the anonymous-record `rec` crossing).
-const KNOWN_CRASHES: &[(&str, &str)] = &[];
+/// The base crossings have no known crash (stage 7 step 2 closed #289 and #291). Every entry below is
+/// for a crossing in `EXTRA_CROSSINGS`, which is itself only generated with `LIN_FUZZ_EXTRA=1`:
+/// `wrap` (generic record `{ "v": T }`) copies instead of aliasing packed records (#372) and frees an
+/// invalid pointer for nullable ones (#371); `widen` over a nullable record whose merge feeds the same
+/// value on both arms is #367.
+const KNOWN_CRASHES: &[(&str, &str)] = &[
+    ("P", "wrap"),
+    ("N", "wrap"),
+    ("W", "wrap"),
+    ("{ \"x\": Int32, \"name\": String }", "wrap"),
+    ("{ \"x\": Int32, \"in\": { \"y\": Int32, \"s\": String | Null } }", "wrap"),
+    ("P | Null", "wrap"),
+    ("W | Null", "wrap"),
+    ("{ \"x\": Int32, \"name\": String } | Null", "wrap"),
+    // #367: `match u is Null => v else => u` with `v` and `u` the same nullable record (debug-build
+    // repr assertion; a garbage value and a crash in release).
+    ("P | Null", "widen"),
+    ("W | Null", "widen"),
+    ("{ \"x\": Int32, \"name\": String } | Null", "widen"),
+];
 
 const CROSSINGS: &[&str] = &[
     "id", "gid", "closure", "arr", "map", "rec", "var", "capvar", "if", "tail", "mapiter", "filter", "reduce",
 ];
+
+/// Extra crossings, enabled with `LIN_FUZZ_EXTRA=1`. They currently find open leaks (the
+/// `rc_insert:` / `default-path only` issues from the adversarial bug hunt), so they are not part of
+/// the CI smoke run: module-level `var`, `match` with a catch-all, a widening to `T | Null` and
+/// back, a destructured pair, `sort`/`flatMap`, a generic wrapper record, a closure returning a
+/// closure, a closure assigning a captured `var`, a tail call swapping two aliasing owned
+/// parameters, and a nested record-of-array.
+const EXTRA_CROSSINGS: &[&str] = &[
+    "gvar", "match", "widen", "pair", "sort", "flatmap", "wrap", "closure2", "capset", "swaptail", "nest",
+];
+
+fn crossing_pool() -> Vec<&'static str> {
+    let mut v = CROSSINGS.to_vec();
+    if std::env::var_os("LIN_FUZZ_EXTRA").is_some() {
+        v.extend_from_slice(EXTRA_CROSSINGS);
+    }
+    v
+}
 
 #[derive(Clone)]
 struct Chain {
@@ -154,9 +194,10 @@ fn gen_chain(rng: &mut Rng) -> Chain {
     let build = rng.below(KINDS[kind].builds.len());
     let len = 1 + rng.below(4);
     let mut crossings = Vec::new();
+    let pool = crossing_pool();
     for _ in 0..len {
         loop {
-            let c = CROSSINGS[rng.below(CROSSINGS.len())];
+            let c = pool[rng.below(pool.len())];
             if c == "map" && KINDS[kind].nullable {
                 continue;
             }
@@ -245,6 +286,56 @@ fn emit_chain(idx: usize, ch: &Chain, with_chain: bool, out: &mut String) {
                 "reduce" => {
                     body.push_str(&format!("  val {next}: {t} = [{prev}].reduce({prev}, (acc, x) => x)\n"));
                 }
+                "gvar" => {
+                    // A module-level `var` of the kind's type, assigned and read back.
+                    out.push_str(&format!("var gv{idx}_{n}: {t} = {}\n", k.builds[ch.build]));
+                    body.push_str(&format!("  gv{idx}_{n} = {prev}\n"));
+                    body.push_str(&format!("  val {next}: {t} = gv{idx}_{n}\n"));
+                }
+                "match" => {
+                    body.push_str(&format!("  val {next}: {t} = match {prev}\n    else => {prev}\n"));
+                }
+                "widen" => {
+                    body.push_str(&format!("  val u{n}: {t} | Null = {prev}\n"));
+                    body.push_str(&format!("  val {next}: {t} = match u{n}\n    is Null => {prev}\n    else => u{n}\n"));
+                }
+                "pair" => {
+                    body.push_str(&format!("  val pr{n}: [{t}, {t}] = [{prev}, {prev}]\n"));
+                    body.push_str(&format!("  val [q{n}a, q{n}b] = pr{n}\n"));
+                    body.push_str(&format!("  val {next}: {t} = q{n}b\n"));
+                }
+                "sort" => {
+                    body.push_str(&format!("  val so{n}: ({t})[] = [{prev}, {prev}].sort((a, b) => 0)\n"));
+                    body.push_str(&format!("  val {next}: {t} = so{n}[1]\n"));
+                }
+                "flatmap" => {
+                    body.push_str(&format!("  val fm{n}: ({t})[] = [{prev}].flatMap(x => [x, x])\n"));
+                    body.push_str(&format!("  val {next}: {t} = fm{n}[1]\n"));
+                }
+                "wrap" => {
+                    body.push_str(&format!("  val wr{n} = wrap({prev})\n"));
+                    body.push_str(&format!("  val {next}: {t} = wr{n}[\"v\"]\n"));
+                }
+                "closure2" => {
+                    body.push_str(&format!("  val h{n} = () => () => {prev}\n"));
+                    body.push_str(&format!("  val {next}: {t} = h{n}()()\n"));
+                }
+                "capset" => {
+                    body.push_str(&format!("  var cs{n}: {t} = {prev}\n"));
+                    body.push_str(&format!("  val st{n} = () =>\n    cs{n} = {prev}\n    null\n"));
+                    body.push_str(&format!("  st{n}()\n"));
+                    body.push_str(&format!("  val {next}: {t} = cs{n}\n"));
+                }
+                "swaptail" => {
+                    out.push_str(&format!(
+                        "val swp{idx}_{n} = (x: {t}, y: {t}, n: Int32): {t} => if n == 0 then x else swp{idx}_{n}(y, x, n - 1)\n"
+                    ));
+                    body.push_str(&format!("  val {next}: {t} = swp{idx}_{n}({prev}, {prev}, 3)\n"));
+                }
+                "nest" => {
+                    body.push_str(&format!("  val ne{n}: {{ \"a\": ({t})[] }} = {{ \"a\": [{prev}] }}\n"));
+                    body.push_str(&format!("  val {next}: {t} = ne{n}[\"a\"][0]\n"));
+                }
                 other => panic!("unknown crossing {other}"),
             }
             cur = next;
@@ -267,8 +358,8 @@ fn emit_program(chains: &[Chain], with_chain: bool) -> String {
     let mut s = String::new();
     s.push_str("import { print, args } from \"std/io\"\n");
     s.push_str("import { toString } from \"std/string\"\n");
-    s.push_str("import { push, length } from \"std/array\"\n");
-    s.push_str("import { map, filter, reduce, range, for } from \"std/iter\"\n");
+    s.push_str("import { push, length, sort } from \"std/array\"\n");
+    s.push_str("import { map, filter, reduce, range, for, flatMap } from \"std/iter\"\n");
     s.push_str("type P = { \"x\": Int32, \"name\": String }\n");
     s.push_str("type N = { \"x\": Int32, \"tag\": String | Null }\n");
     s.push_str("type W = { \"x\": Int32, \"f\": (Int32) => Int32, \"a\": AnyVal, \"n\": Int32 | Null }\n");
@@ -277,6 +368,7 @@ fn emit_program(chains: &[Chain], with_chain: bool) -> String {
     s.push_str("type Add = { \"k\": \"add\", \"l\": E, \"r\": E }\n");
     s.push_str("type E = Num | Add\n");
     s.push_str("val gid = <T>(x: T): T => x\n");
+    s.push_str("val wrap = <T>(x: T): { \"v\": T } => { \"v\": x }\n");
     for (i, ch) in chains.iter().enumerate() {
         emit_chain(i, ch, with_chain, &mut s);
     }
@@ -364,10 +456,17 @@ fn build_and_run_multi(
 const REPS_1: &[&str] = &[];
 const REPS_4: &[&str] = &["a", "b", "c", "d"];
 
+/// Build env for the default RC path vs the `LIN_RC_INSERT=1` path (oracle 7).
+const RC_INSERT_ON: &[(&str, &str)] = &[("LIN_RC_INSERT", "1")];
+
 /// Per-repetition leak of `src` relative to its own single-repetition run: the difference of live
 /// allocations between 4 repetitions and 1, so one-time initialisation cancels.
 fn growth(src: &str, rt: &Path) -> Result<i64, String> {
-    let r = build_and_run_multi(src, &[], Some(rt), &[REPS_1, REPS_4])?;
+    growth_env(src, rt, &[])
+}
+
+fn growth_env(src: &str, rt: &Path, envs: &[(&str, &str)]) -> Result<i64, String> {
+    let r = build_and_run_multi(src, envs, Some(rt), &[REPS_1, REPS_4])?;
     match (r[0].live_allocs, r[1].live_allocs) {
         (Some(a), Some(b)) => Ok(b - a),
         _ => Err("LEAK_COUNT line missing (is LIN_FUZZ_LEAK_RUNTIME the leak-count runtime?)".to_string()),
@@ -380,6 +479,25 @@ fn growth(src: &str, rt: &Path) -> Result<i64, String> {
 /// to include them. Regenerate the table with the ignored `boundary_fuzz_leak_matrix` test.
 const KNOWN_LEAKS: &[(&str, &[&str])] = &[
     // LEAK_MATRIX_BEGIN
+    ("E", &["sort"]),
+    ("E | Null", &["pair", "sort"]),
+    ("E[]", &["sort", "widen"]),
+    ("Int32[]", &["widen"]),
+    ("N", &["pair"]),
+    ("N[]", &["sort"]),
+    ("P", &["pair"]),
+    ("P | Null", &["match", "pair", "sort", "widen"]),
+    ("P[]", &["sort"]),
+    ("String | Null", &["match", "widen"]),
+    ("String[]", &["widen"]),
+    ("W", &["pair"]),
+    ("W | Null", &["match", "pair", "sort", "widen"]),
+    ("{ \"x\": Int32, \"in\": { \"y\": Int32, \"s\": String | Null } }", &["pair"]),
+    ("{ \"x\": Int32, \"name\": String }", &["pair"]),
+    ("{ \"x\": Int32, \"name\": String } | Null", &["match", "pair", "sort", "widen"]),
+    ("{ \"x\": Int32, \"name\": String }[]", &["sort"]),
+    ("{ String: Int32 }", &["flatmap", "sort", "widen"]),
+    ("{ String: P }", &["flatmap", "sort", "widen"]),
     // LEAK_MATRIX_END
 ];
 
@@ -417,6 +535,19 @@ fn check(chains: &[Chain]) -> Result<(), String> {
         return Err(format!("oracle 3 (opt levels): outputs differ\n--- default ---\n{}\n--- no-opt ---\n{}", chain.stdout, noopt.stdout));
     }
 
+    // Oracle 7 (`LIN_RC_INSERT=1`): the RC-insertion path must agree with the default path, and its
+    // own chain-free baseline, on output and (below) on per-repetition leaks.
+    if std::env::var_os("LIN_FUZZ_RC_INSERT").is_some() {
+        let on = build_and_run(&chain_src, RC_INSERT_ON, None)
+            .map_err(|e| format!("oracle 7 (LIN_RC_INSERT=1 build/run): {e}"))?;
+        if on.stdout != chain.stdout {
+            return Err(format!(
+                "oracle 7 (rc_insert): outputs differ\n--- default ---\n{}\n--- LIN_RC_INSERT=1 ---\n{}",
+                chain.stdout, on.stdout
+            ));
+        }
+    }
+
     // Oracle 5: per-repetition leak. A chain must not leave MORE live allocations per repetition
     // than the chain-free program does (one-time lazy initialisation cancels in `growth`).
     if let (Some(rt), false) = (leak_rt.as_deref(), chains.iter().any(is_known_leak)) {
@@ -427,6 +558,18 @@ fn check(chains: &[Chain]) -> Result<(), String> {
                 "oracle 5 (leak count): chain leaks {} live allocations per 3 extra repetitions, chain-free {}",
                 g_chain, g_base
             ));
+        }
+        if std::env::var_os("LIN_FUZZ_RC_INSERT").is_some() {
+            let g_chain = growth_env(&chain_src, rt, RC_INSERT_ON)
+                .map_err(|e| format!("oracle 7 (rc_insert leak-count build/run): {e}"))?;
+            let g_base = growth_env(&base_src, rt, RC_INSERT_ON)
+                .map_err(|e| format!("GENERATOR: baseline rc_insert leak-count run: {e}"))?;
+            if g_chain != g_base {
+                return Err(format!(
+                    "oracle 7 (rc_insert leak count): chain leaks {} live allocations per 3 extra repetitions, chain-free {}",
+                    g_chain, g_base
+                ));
+            }
         }
     }
     Ok(())
@@ -534,7 +677,7 @@ fn boundary_fuzz_leak_matrix() {
     let rt = leak_runtime().expect("build the leak-count runtime first: scripts/build-leakcount-runtime.sh");
     let mut found: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> = Default::default();
     let jobs: Vec<(usize, usize, &str)> = (0..KINDS.len())
-        .flat_map(|k| (0..KINDS[k].builds.len()).flat_map(move |b| CROSSINGS.iter().map(move |c| (k, b, *c))))
+        .flat_map(|k| (0..KINDS[k].builds.len()).flat_map(move |b| crossing_pool().into_iter().map(move |c| (k, b, c))))
         .filter(|(k, _, c)| !(*c == "map" && KINDS[*k].nullable))
         .filter(|(k, _, c)| !KNOWN_CRASHES.iter().any(|(t, kc)| *t == KINDS[*k].ty && kc == c))
         .collect();

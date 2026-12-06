@@ -285,6 +285,19 @@ val s = suite("std/string", [
     expect("hi".charCode(-3)).toBe(-1)
   ]),
 
+  test("charCode / at on mixed ASCII and multi-byte strings", () => [
+    expect("aé!".charCode(0)).toBe(97),
+    expect("aé!".charCode(1)).toBe(233),
+    expect("aé!".charCode(2)).toBe(33),
+    expect("aé!".charCode(-1)).toBe(33),
+    expect("aé!".charCode(3)).toBe(-1),
+    expect("aé!".at(0)).toBe("a"),
+    expect("aé!".at(1)).toBe("é"),
+    expect("aé!".at(-1)).toBe("!"),
+    expect("abc".at(3)).toBe(""),
+    expect("abc".at(-4)).toBe("")
+  ]),
+
   test("byteAt returns the UTF-8 byte at index", () => [
     expect("ABC".byteAt(0)).toBe(65),
     expect("ABC".byteAt(2)).toBe(67)
@@ -405,6 +418,11 @@ val s = suite("std/string", [
 
   test("padStart defaults pad to a space", () => [
     expect("5".padStart(3)).toBe("  5")
+  ]),
+
+  test("padStart and padEnd with an empty pad return the input unchanged", () => [
+    expect("a".padStart(3, "")).toBe("a"),
+    expect("a".padEnd(3, "")).toBe("a")
   ]),
 
   test("padEnd pads right with character", () => [

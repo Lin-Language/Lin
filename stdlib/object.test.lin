@@ -363,7 +363,7 @@ val s = suite("std/object", [
   ),
 
   test("isEmpty returns true for empty object", () => [
-    expect(isEmpty({  })).toBe(true)
+    expect(isEmpty({})).toBe(true)
   ]),
 
   test("isEmpty returns true for empty array", () => [

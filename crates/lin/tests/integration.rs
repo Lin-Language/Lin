@@ -36679,6 +36679,23 @@ fn test_invalid_string_escapes_rejected() {
     }
 }
 
+/// Diagnostics from inside a `${ ... }` interpolation (a bad escape in a nested string, a malformed
+/// expression, a second expression) used to be dropped with the sub-parser: the expression compiled
+/// to `null` and the program printed `null` instead of failing.
+#[test]
+fn test_interpolation_errors_are_reported() {
+    for (interp, msg) in [
+        (r#""A ${"a\u0001b"} B""#, "invalid unicode escape"),
+        (r#""A ${"x\qy"} B""#, "unknown escape sequence `\\q`"),
+        (r#""A ${1 +} B""#, "unexpected token"),
+        (r#""A ${} B""#, "unexpected token"),
+        (r#""A ${1 2} B""#, "holds exactly one expression"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nprint({interp})\n"));
+        assert!(err.contains(msg), "interpolation {interp}: expected `{msg}`, got:\n{err}");
+    }
+}
+
 #[test]
 fn test_valid_string_escapes_accepted() {
     let output = run(r#"import { print } from "std/io"
@@ -43635,6 +43652,153 @@ print(toString(run(1)))
     assert_eq!(base, run_asan_case(src, false, true, false).expect("insert build"));
 }
 
+/// Boxed unions as classes in self-tail-calling functions: swapped parameters, a parameter passed through then
+/// replaced, an alias box of a fresh string as an argument (this leaked its shell on the default path), scalar boxes and
+/// owned call results as arguments, a read-and-pass-on loop. Differential against the default build under ASan + leaks.
+#[test]
+fn test_rc_insert_union_tail_calls() {
+    assert_union_case(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+type V = Int32 | String
+
+val mk = (n: Int32): V => if n > 100 then n else "m${n}"
+
+// swap two union params
+val swap = (a: V, b: V, n: Int32): V =>
+  if n == 0 then a else swap(b, a, n - 1)
+
+// pass one through, replace the other with an alias box of a fresh string
+val replB = (a: V, b: V, n: Int32): V =>
+  if n == 0 then b else replB(a, "t${n}", n - 1)
+
+// pass through then replace later
+val late = (a: V, n: Int32): V =>
+  if n == 0 then a
+  else if n == 1 then late("x${length([n])}", n - 1)
+  else late(a, n - 1)
+
+// scalar boxes and owned call results as arguments
+val mix = (a: V, b: V, n: Int32): V =>
+  if n == 0 then b
+  else if n % 3 == 0 then mix(mk(n), a, n - 1)
+  else if n % 3 == 1 then mix(a, n, n - 1)
+  else mix(b, mk(200 + n), n - 1)
+
+// union param used by a read and then passed on
+val reads = (a: V, acc: Int32, n: Int32): Int32 =>
+  if n == 0 then acc
+  else reads(if a == "q" then "r" else "q", acc + (if a == "q" then 1 else 2), n - 1)
+
+print(toString(swap("A", mk(3), 5)))
+print(toString(swap("A", mk(3), 4)))
+print(toString(replB("keep", "init", 6)))
+print(toString(late("start", 4)))
+print(toString(mix("a", "b", 7)))
+print(toString(reads("q", 0, 5)))
+"#);
+}
+
+/// The same alias box passed to two tail-call slots: on the default path the loop-back double-frees / hangs, so only the
+/// insertion pass is run (with the exact verifier, ASan and the leak detector).
+#[test]
+fn test_rc_insert_union_tail_call_same_alias_box_in_two_slots() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type V = Int32 | String
+
+// the same alias box passed to two slots
+val dup = (a: V, b: V, n: Int32): V =>
+  if n == 0 then b
+  else
+    val s: V = "d${n}"
+    dup(s, s, n - 1)
+
+print(toString(dup("p", "q", 3)))
+print(toString(dup("p", "q", 0)))
+"#;
+    if let Some(out) = run_asan_case(src, true, true, true) {
+        assert_eq!(out, vec!["d1", "q"]);
+    }
+    assert_eq!(run_asan_case(src, false, true, false).expect("insert build"), vec!["d1", "q"]);
+}
+
+/// Union `var` cells and a mutable union global: a cell read before and after a write through a closure, a read in a
+/// loop that overwrites the cell, a value read from the cell and stored after the cell is overwritten, a global read
+/// across a call that assigns it, and two closures sharing a cell.
+#[test]
+fn test_rc_insert_union_cells_and_mutable_globals() {
+    assert_union_case(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { range, for, map } from "std/iter"
+
+type V = Int32 | String
+
+var gv: V = "g0"
+val setG = (v: V) => gv = v
+val getG = (): V => gv
+val mk = (n: Int32): V => if n % 2 == 0 then "s${n}" else n
+
+// read a union cell, write it (through a closure), then use the value read before the write
+val readThenWrite = (n: Int32): String =>
+  var cur: V = "start"
+  val bump = (k: Int32) => cur = mk(k)
+  val before = cur
+  bump(n)
+  val after = cur
+  "${toString(before)}|${toString(after)}"
+
+// a union var read in a loop body, compared, and overwritten by the loop
+val loopCell = (n: Int32): V =>
+  var cur: V = "init"
+  range(0, n).for(i =>
+    if cur == "init" then cur = mk(i + 1)
+    else cur = mk(i)
+  )
+  cur
+
+// the value read from the cell escapes (returned / stored in an array) after the cell is overwritten
+val escapes = (n: Int32): V[] =>
+  var cur: V = mk(n)
+  var out: V[] = []
+  range(0, 3).for(i =>
+    push(out, cur)
+    cur = mk(n + i + 1)
+  )
+  push(out, cur)
+  out
+
+// mutable global union read across a call that assigns it
+val globalAcross = (n: Int32): String =>
+  setG(mk(n))
+  val seen = getG()
+  setG(mk(n + 1))
+  "${toString(seen)}|${toString(getG())}"
+
+// two closures sharing a union cell, one reads and returns, one writes
+val shared = (n: Int32): V =>
+  var cur: V = "a"
+  val w = (v: V) => cur = v
+  val r = (): V => cur
+  w("w${n}")
+  val x = r()
+  w(n)
+  x
+
+print(readThenWrite(3))
+print(readThenWrite(4))
+print(toString(loopCell(4)))
+print(toString(length(escapes(2))))
+print(toString(escapes(2)[0]))
+print(toString(escapes(2)[3]))
+print(globalAcross(5))
+print(toString(shared(7)))
+"#);
+}
+
 /// Review of #346: an import's indirect calls (`apply(f, x)`, a combinator over a callback) can reach a closure defined in the
 /// entry module or in a later import, so their guarded frees must survive until the whole program is known. Two modules, the
 /// callbacks forward their union argument through `frozen`; ASan, default path and pass on (output must match).
@@ -43666,6 +43830,237 @@ print(toString(run(1)))
         }
     }
     assert_eq!(base, run_asan_case_lib(main, Some(lib), false, true, false).expect("insert build"));
+}
+
+/// Review of #358: a union cell read that is RETURNED (directly, through a narrowing `match` arm, through a phi, or inside an
+/// array) must not take its clone after the scope-exit `FreeCell` released the cell's box. Differential under ASan + leaks.
+#[test]
+fn test_rc_insert_union_cell_read_returned_after_the_cell_is_freed() {
+    assert_union_case(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+type V = Int32 | String
+
+val mk = (n: Int32): V => if n % 2 == 0 then "s${n}" else n
+
+// the cell's value is the function's result: read, then the cell is freed at scope exit
+val retCell = (n: Int32): V =>
+  var cur: V = mk(n)
+  val w = (v: V) => cur = v
+  w(mk(n + 1))
+  cur
+
+// the same through a narrowing match (the arm returns the narrowed alias of the read)
+val retNarrow = (n: Int32): V =>
+  var cur: V = mk(n)
+  val w = (v: V) => cur = v
+  w(mk(n + 2))
+  match cur
+    is String => cur
+    else => cur
+
+// the read feeds a phi that is returned
+val retPhi = (n: Int32): V =>
+  var cur: V = mk(n)
+  val w = (v: V) => cur = v
+  w(mk(n + 3))
+  if n > 2 then cur else mk(n)
+
+// the read is stored into an array that escapes, then the cell goes away
+val retArr = (n: Int32): V[] =>
+  var cur: V = mk(n)
+  val w = (v: V) => cur = v
+  w(mk(n + 1))
+  [cur, cur]
+
+// a loop overwrites the cell; the last read is returned
+val retLoop = (n: Int32): V =>
+  var cur: V = "init"
+  range(0, n).for(i => cur = mk(i))
+  cur
+
+print(toString(retCell(4)))
+print(toString(retCell(5)))
+print(toString(retNarrow(4)))
+print(toString(retNarrow(5)))
+print(toString(retPhi(4)))
+print(toString(retPhi(1)))
+print(toString(retArr(2)[1]))
+print(toString(retLoop(5)))
+"#);
+}
+
+/// #354: a generic wrapper `{ "v": T }` instantiated with a packed record: the read of `w["v"]` projects a fresh +1 sealed struct out of the boxed map field. ASan with the leak detector (reps = 1: one leaked record is a failure).
+#[test]
+fn test_leak_generic_wrapper_of_a_record_is_released() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val body = (i: Int32): Null =>
+  val v0: P = { "x": 1, "name": "p" }
+  val w = wrap(v0)
+  val v1: P = w["v"]
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    for insert in [false, true] {
+        if let Some(out) = run_asan_case(SRC, true, insert, true) {
+            let _ = out;
+        }
+    }
+}
+
+/// #355: `match v0 else => v0` over a `P | Null` re-reads the scrutinee with its own owning retain, which the match result must own. ASan with the leak detector (reps = 1: one leaked record is a failure).
+#[test]
+fn test_leak_catch_all_match_over_nullable_record_is_released() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+
+val body = (i: Int32): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val v1: P | Null = match v0
+    else => v0
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    for insert in [false, true] {
+        if let Some(out) = run_asan_case(SRC, true, insert, true) {
+            let _ = out;
+        }
+    }
+}
+
+/// #348: `get<T, D>` over a map of records (the second `m[key]` read is boxed into the `T | D` result by the retaining `lin_box_record`). ASan with the leak detector (reps = 1: one leaked record is a failure).
+#[test]
+fn test_leak_object_get_with_a_present_record_is_released() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+import { get } from "std/object"
+
+type P = { "x": Int32, "name": String }
+
+val o: { String: P } = { "a": { "x": 1, "name": "a" } }
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i =>
+  val r = get(o, "a", 5)
+  null
+)
+"#;
+    for insert in [false, true] {
+        if let Some(out) = run_asan_case(SRC, true, insert, true) {
+            let _ = out;
+        }
+    }
+}
+
+/// #349: `map` over an array of closures (default path still leaks, fixed with the pass on). ASan with the leak detector (reps = 1: one leaked record is a failure).
+#[test]
+fn test_leak_map_over_an_array_of_closures_is_released_with_the_pass() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { map, filter, range, for } from "std/iter"
+
+val body = (i: Int32): Null =>
+  val k = 3 + i
+  val f = (p: Int32) => p + k
+  val fs = [1, 2].map(j => f)
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    if let Some(out) = run_asan_case(SRC, true, true, true) {
+        let _ = out;
+    }
+}
+
+/// #370: an `Error` (a sealed record) boxed into the `Int32 | Error` result of an `if`: the box owns its own +1 (`lin_box_record` retains), the branch's own reference is released with the branch. ASan with the leak detector, default path and the pass.
+#[test]
+fn test_leak_error_returned_through_int_or_error_is_released() {
+    const SRC: &str = r#"import { args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+import { error } from "std/object"
+
+val safeDiv = (a: Int32, b: Int32): Int32 | Error =>
+  if b == 0 then error("div0") else a / b
+
+val body = (i: Int32): Null =>
+  val r = safeDiv(100, 0)
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    for insert in [false, true] {
+        let _ = run_asan_case(SRC, true, insert, true);
+    }
+}
+
+/// #368: `([a, b]: [P, P])`: the sealed-record elements of a boxed tuple are projected into fresh +1 structs the bindings own. ASan with the leak detector, default path and the pass.
+#[test]
+fn test_leak_tuple_destructuring_parameter_of_records_is_released() {
+    const SRC: &str = r#"import { print, args } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+
+val swap = ([a, b]: [P, P]): [P, P] => [b, a]
+
+val body = (i: Int32): Null =>
+  val p1: P = { "x": 1, "name": "a" }
+  val p2: P = { "x": 2, "name": "b" }
+  val r = swap([p1, p2])
+  null
+
+val reps = if length(args()) == 0 then 1 else length(args()[0])
+range(0, reps).for(i => body(i))
+"#;
+    for insert in [false, true] {
+        let _ = run_asan_case(SRC, true, insert, true);
+    }
+}
+
+/// #371: a generic wrapper `{ "v": T }` instantiated with `P | Null`: the read `w["v"]` of an open record field is projected into
+/// the raw nullable struct (a fresh +1, or null) like a typed-map read, and the result's representation says so. It used to hand the
+/// slot's own box on as the raw pointer and crash on release. Output checked, ASan + leak detector, default path and the pass.
+#[test]
+fn test_generic_wrapper_of_a_nullable_record_round_trips() {
+    const SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type P = { "x": Int32, "name": String }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val f = (): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val w = wrap(v0)
+  val v1: P | Null = w["v"]
+  print("v1 ${toString(v1)}")
+  null
+f()
+"#;
+    let want = vec![r#"v1 {"x": 2, "name": "q"}"#.to_string()];
+    for insert in [false, true] {
+        assert_eq!(run_asan_case(SRC, false, insert, false).expect("build"), want, "insert={insert}");
+        if let Some(out) = run_asan_case(SRC, true, insert, true) {
+            assert_eq!(out, want, "asan insert={insert}");
+        }
+    }
 }
 
 /// Review of #346: `frozen` over an `AnyVal`, a union, a sum type, a `P | Null` and a record, called directly and through a
@@ -43707,4 +44102,5 @@ print(toString(ap((x: AnyVal): AnyVal => frozen(x), "via${length([1,2])}")))
         }
     }
     assert_eq!(base, run_asan_case(SRC, false, true, false).expect("insert build"));
+
 }
