@@ -44280,6 +44280,8 @@ val a = repeat("cd", 2)
         let (ok, out) = check_source(&src);
         assert!(!ok, "real reuse must still be rejected:\n{src}\n{out}");
         assert!(out.contains("used after it was consumed"), "{src}\n{out}");
+    }
+}
 
 /// #367: a nullable-record `val` initialised from a literal and used on BOTH arms of
 /// `if v == null then v else v` (or the equivalent `match`), and the boundary fuzzer's `widen`
