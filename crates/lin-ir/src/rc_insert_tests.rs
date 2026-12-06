@@ -54,7 +54,7 @@ fn len(dst: u32, a: u32) -> Instruction {
 
 fn run_one(mut f: LinFunction) -> LinFunction {
     let mut stats = Stats::default();
-    run_fn(&mut f, &mut stats, &HashMap::new());
+    run_fn(&mut f, &mut stats, &HashMap::new(), &crate::rc_elide::Writes::default());
     f
 }
 
@@ -890,4 +890,27 @@ fn a_shelled_call_result_taints_boxes_through_a_call_chain() {
     let f = run_one(func(vec![blk(0, instrs, Terminator::Return(Some(Temp(3))))], vec![], t, any_val()));
     // the payload's hand-placed retain and release are untouched (the box is not an owner)
     assert_eq!((count(&f, true), count(&f, false)), (1, 2), "{f:#?}");
+}
+
+fn map_str_ty() -> Type {
+    Type::Map { key: Box::new(Type::Str), value: Box::new(Type::Int64), name: None }
+}
+
+/// Stage 9c: a read of a MUTABLE module slot that is only indexed or stored through needs no reference
+/// (`m[k] = v` on a module-level `var m`: the IndexSet writes into the map, it does not assign the slot); the
+/// same read kept live across a call that may assign the slot pins its own reference.
+#[test]
+fn a_mutable_global_read_pins_only_across_an_instruction_that_may_assign_the_slot() {
+    let m = map_str_ty();
+    let t = vec![(Temp(0), m.clone()), (Temp(1), Type::Str), (Temp(2), Type::Int64), (Temp(3), Type::Null)];
+    let read = Instruction::GlobalValGet { dst: Temp(0), slot: 7, ty: m.clone(), immutable: false };
+    let set = Instruction::IndexSet { object: Temp(0), key: Temp(1), value: Temp(2), obj_ty: m.clone(), key_ty: Type::Str, val_ty: Type::Int64, nonneg: false, proven_inbounds: false };
+    let call = Instruction::Call { dst: Temp(3), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: Type::Null };
+    let params = vec![(Temp(1), Type::Str), (Temp(2), Type::Int64)];
+    // read, store through it, done: borrowed all the way
+    let f = run_one(func(vec![blk(0, vec![read.clone(), set.clone()], Terminator::Return(None))], params.clone(), t.clone(), Type::Null));
+    assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
+    // read, a call that may assign the slot, store through it: pinned
+    let f = run_one(func(vec![blk(0, vec![read, call, set], Terminator::Return(None))], params, t, Type::Null));
+    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "{f:#?}");
 }
