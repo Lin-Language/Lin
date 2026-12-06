@@ -25,7 +25,7 @@ Verify the installation:
 lin --version
 ```
 
-To update later, run `lin update` (newest stable release) or `lin version 1.2.1` to switch to an exact release. Both replace the whole install, including `lin-lsp`, the runtime library and the bundled toolchain. Use `sudo lin update` if the install directory needs root, as the default `/usr/local/lib/lin` does. The `lin` bundled with the VS Code extension updates with the extension instead.
+To update later, run `lin update` (newest stable release) or `lin version 1.2.1` to switch to an exact release. Both replace the whole install, including `lin-lsp`, the runtime library and the bundled toolchain. Use `sudo lin update` if the install directory needs root, as the default `/usr/local/lib/lin` does. Add `--force` to reinstall a version you already have. The `lin` bundled with the VS Code extension updates with the extension instead.
 
 ### VS Code extension
 
@@ -88,7 +88,7 @@ Lin ships a single `lin` binary with a few subcommands:
 - `lin check src/main.lin` — type-check only
 - `lin test src/` — run `*.test.lin` suites
 - `lin fmt src/` — format source files in place
-- `lin update` — update to the newest stable release
+- `lin update [--force]` — update to the newest stable release
 - `lin version [X.Y.Z|latest]` — print the version, or switch to another release
 
 ## What's next?

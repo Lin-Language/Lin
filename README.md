@@ -79,7 +79,10 @@ anything fails. "Latest" means the newest *stable* release, the same one
 `install.sh` installs by default, never the rolling bleeding-edge prerelease.
 If the install directory needs root (the default `/usr/local/lib/lin`), run
 `sudo lin update`. The `lin` bundled with the VS Code extension updates with the
-extension, so `lin update` refuses to touch it.
+extension, so `lin update` refuses to touch it. If you are already on the
+requested version it does nothing; add `--force` to reinstall anyway (e.g. to
+move from the rolling prerelease, which reports the same version, to the stable
+release).
 
 ---
 
