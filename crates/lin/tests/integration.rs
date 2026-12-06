@@ -43667,3 +43667,44 @@ print(toString(run(1)))
     }
     assert_eq!(base, run_asan_case_lib(main, Some(lib), false, true, false).expect("insert build"));
 }
+
+/// Review of #346: `frozen` over an `AnyVal`, a union, a sum type, a `P | Null` and a record, called directly and through a
+/// function-typed parameter. `Freeze` hands back a clone of a boxed union but the SAME pointer for the other shapes, so the
+/// alias analysis must not call it fresh; any callee that returns its argument's shell would be double-freed under ASan.
+/// (`frozen` seals its graph immortal, so the leak detector is off.) Default path and the pass.
+#[test]
+fn test_frozen_over_union_sum_nullable_and_record_arguments() {
+    const SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { frozen } from "std/async"
+
+type V = Int32 | String
+type S = { "k": "a", "v": Int32 } | { "k": "b", "w": String }
+type P = { "x": Int32, "name": String }
+
+val g = (v: AnyVal): AnyVal => frozen(v)
+val h = (v: V): V => frozen(v)
+val ap = (f: (AnyVal) => AnyVal, x: AnyVal): AnyVal => f(x)
+
+val gs = (s: S): S => frozen(s)
+val gp = (p: P | Null): P | Null => frozen(p)
+val gr = (p: P): P => frozen(p)
+
+print(toString(gs({ "k": "a", "v": 3 })))
+print(toString(gp({ "x": 1, "name": "n" })))
+print(toString(gr({ "x": 2, "name": "m" })))
+print(toString(g("hello${length([1])}")))
+print(toString(h("world${length([1])}")))
+print(toString(h(7)))
+print(toString(ap((x: AnyVal): AnyVal => frozen(x), "via${length([1,2])}")))
+"#;
+    let base = run_asan_case(SRC, false, false, false).expect("default build");
+    assert_eq!(base.len(), 7, "{base:?}");
+    for insert in [false, true] {
+        if let Some(out) = run_asan_case(SRC, true, insert, false) {
+            assert_eq!(base, out, "insert={insert}");
+        }
+    }
+    assert_eq!(base, run_asan_case(SRC, false, true, false).expect("insert build"));
+}

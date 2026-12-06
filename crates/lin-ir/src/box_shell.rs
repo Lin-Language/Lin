@@ -37,7 +37,7 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
         i,
         BoxNull | BoxBool | BoxInt32 | BoxInt64 | BoxFloat64 | BoxStr | BoxObject | BoxArray | BoxFunction | ToJson | Keys | ValueKey | ArrayAlloc
             | ArrayAllocate | ArrayAllocateFilled | FlatArrayAlloc(_) | ObjectAlloc | Alloc | ToString | TaggedToString | IntToString | FloatToString
-            | BoolToString | NullToString | StringConcat | StringBuildN | Concat | Freeze
+            | BoolToString | NullToString | StringConcat | StringBuildN | Concat
     )
 }
 
@@ -63,6 +63,16 @@ fn can_be_shell(ty: &lin_check::types::Type) -> bool {
     // (`Named | Null` is a boxed `TaggedVal*`), and the raw nullable forms (physically boxed in places).
     use lin_check::classify::{classify, TypeClass};
     !matches!(classify(ty), TypeClass::Scalar | TypeClass::Heap(_))
+}
+
+/// What `Intrinsic::Freeze` hands back, by the argument it is given (codegen, `intrinsics.rs`): an argument that is a boxed
+/// `TaggedVal` union / `AnyVal` is frozen in place and an INDEPENDENT clone of the box is returned (#281); a sum node (a raw
+/// `*SumNode`, also when nullable), a raw nullable record, a packed record and every concrete heap value come back as the SAME
+/// pointer. So the result is a new box only when the argument is a boxed union held in a boxed representation; anything else may
+/// hand back its argument (for a sum type that is physically boxed, the caller's shell).
+fn freeze_clones_box(f: &LinFunction, args: &[Temp]) -> bool {
+    use lin_check::classify::{classify, TypeClass};
+    args.first().is_some_and(|a| f.temp_types.get(a).is_some_and(|ty| matches!(classify(ty), TypeClass::Boxed(_))) && is_tagged_box(f, *a))
 }
 
 /// Is `t` held as a `TaggedVal*` box according to the representation table? Anything not proven boxed (a packed
@@ -132,7 +142,7 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
                     }
                 }
                 Instruction::CallIntrinsic { dst, intrinsic, args, .. } => {
-                    if !allocates_fresh_result(intrinsic) && args.iter().any(|a| set.contains(a)) {
+                    if !allocates_fresh_result(intrinsic) && !(matches!(intrinsic, Intrinsic::Freeze) && freeze_clones_box(f, args)) && args.iter().any(|a| set.contains(a)) {
                         set.insert(*dst);
                     }
                 }
@@ -465,5 +475,33 @@ mod tests {
         let mut m = mk();
         resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
         assert_eq!(guarded(&m), 0, "the entry module resolves it");
+    }
+
+    /// Review of #346: `Freeze` returns a fresh clone only for a boxed union held in a boxed representation; for a sum type, a
+    /// raw nullable record, a packed or concrete value it returns the SAME pointer (for a sum type that is physically boxed, the
+    /// caller's own shell), so such a function may return an alias and its callers keep their guards.
+    #[test]
+    fn freeze_is_fresh_only_for_a_boxed_union_argument() {
+        let u = Type::TypeVar(u32::MAX);
+        let sum = Type::Union(vec![
+            Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]), sealed: true, name: None },
+            Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("b".into()))]), sealed: true, name: None },
+        ]);
+        let mk = |arg_ty: Type, repr: Repr| {
+            let mut f = func(
+                1,
+                "fz",
+                vec![(Temp(0), arg_ty.clone())],
+                vec![Instruction::CallIntrinsic { dst: Temp(1), intrinsic: Intrinsic::Freeze, args: vec![Temp(0)], ret_ty: arg_ty.clone() }],
+                Terminator::Return(Some(Temp(1))),
+                arg_ty,
+            );
+            f.repr[0] = repr;
+            ret_may_alias_param(&module(vec![f]), &HashMap::new(), true)[&FuncId(1)]
+        };
+        assert!(!mk(u.clone(), Repr::boxed_opaque()), "AnyVal in a boxed repr: cloned");
+        assert!(!mk(Type::Union(vec![Type::Int32, Type::Str]), Repr::boxed_opaque()), "a union in a boxed repr: cloned");
+        assert!(mk(u.clone(), Repr::Unknown), "a boxed type whose repr is not proven boxed may come back as is");
+        assert!(mk(sum.clone(), Repr::boxed_opaque()), "a sum type: the same pointer, even when physically boxed");
     }
 }
