@@ -411,6 +411,31 @@ impl Parser {
                 // literal returned from an inline lambda body). Inside `()`/`[]`/`{}` the line
                 // break is invisible as a token (ADR-003), so we rely on `at_line_start`. This
                 // mirrors the post-Dedent suppression for top-level blocks (ADR-010).
+                // `T[]` — an expression followed by an EMPTY `[]` is never an index (an index
+                // needs a key), so when the expression spells a type (`StopId`, `(A | B)`, `T[]`)
+                // it is an array TYPE in expression position: the `fromJson` receiver form
+                // `StopId[].fromJson(v)` / `fromJson(StopId[], v)`.
+                TokenKind::LBracket
+                    if !after_block && !self.at_line_start() && self.check_ahead(TokenKind::RBracket, 1) =>
+                {
+                    let Some(elem) = expr_as_type(&expr) else {
+                        // Not a type: keep the old (index) path and its diagnostic.
+                        let span = self.current_span();
+                        let obj_start = expr.full_span();
+                        self.advance(); // [
+                        let key = self.parse_expr();
+                        self.expect(TokenKind::RBracket);
+                        let full_span = obj_start.to(self.prev_span());
+                        expr = Expr::Index { object: Box::new(expr), key: Box::new(key), span, full_span };
+                        continue;
+                    };
+                    let open = expr.span();
+                    let start = expr.full_span();
+                    self.advance(); // [
+                    self.advance(); // ]
+                    let full = start.to(self.prev_span());
+                    expr = Expr::TypeRef(TypeExpr::Array(Box::new(elem), full), open, full);
+                }
                 TokenKind::LBracket if !after_block && !self.at_line_start() => {
                     let span = self.current_span();
                     let obj_start = expr.full_span();
@@ -958,5 +983,33 @@ impl Parser {
             self.peek_kind(),
             TokenKind::Is | TokenKind::Has | TokenKind::Else | TokenKind::When
         )
+    }
+}
+
+/// Re-read an expression as the TYPE it spells, for the `T[]` type-in-expression form (see the
+/// postfix `[]` case): an identifier (`StopId`, `Int32`), a literal (`"r"`, `3`), `null`, an
+/// earlier `T[]`, and `|` / `&` combinations of those (`(A | B)[]` parses its parenthesised
+/// operand as a bitwise-or expression). `None` for anything else, which keeps the ordinary index
+/// parse (and its diagnostic).
+fn expr_as_type(expr: &Expr) -> Option<TypeExpr> {
+    match expr {
+        Expr::Ident(n, s) => Some(TypeExpr::Named(n.clone(), *s)),
+        Expr::StringLit(v, s) => Some(TypeExpr::StringLit(v.clone(), *s)),
+        Expr::IntLit(v, None, s) => Some(TypeExpr::IntLit(*v, *s)),
+        Expr::NullLit(s) => Some(TypeExpr::Named("Null".to_string(), *s)),
+        Expr::TypeRef(t, _, _) => Some(t.clone()),
+        Expr::BinaryOp { left, op: op @ (BinOp::BOr | BinOp::BAnd), right, span } => {
+            let is_union = matches!(op, BinOp::BOr);
+            let flatten = |t: TypeExpr, out: &mut Vec<TypeExpr>| match t {
+                TypeExpr::Union(ms, _) if is_union => out.extend(ms),
+                TypeExpr::Intersection(ms, _) if !is_union => out.extend(ms),
+                t => out.push(t),
+            };
+            let mut members = Vec::new();
+            flatten(expr_as_type(left)?, &mut members);
+            flatten(expr_as_type(right)?, &mut members);
+            Some(if is_union { TypeExpr::Union(members, *span) } else { TypeExpr::Intersection(members, *span) })
+        }
+        _ => None,
     }
 }

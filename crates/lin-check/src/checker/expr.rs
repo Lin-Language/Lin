@@ -872,6 +872,15 @@ impl Checker {
                     Ok(TypedExpr::MakeArray { elements: typed, spreads: vec![], ty: Type::FixedArray(types), span: *span })
                 }
             }
+            // `StopId[]` outside a `fromJson` receiver / first argument (which intercept it).
+            Expr::TypeRef(te, span, _) => Err(Diagnostic::error(
+                *span,
+                format!(
+                    "`{}` is an array type, not a value (an index needs a key); a type expression is only valid as the target of `fromJson`, e.g. `{}.fromJson(value)`",
+                    lin_parse::formatter::fmt_type(te),
+                    lin_parse::formatter::fmt_type(te),
+                ),
+            )),
         }
     }
 

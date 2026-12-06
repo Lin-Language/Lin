@@ -44735,3 +44735,40 @@ val f = (c: String): StopId | Null =>
 "#);
     assert!(err.contains("Expected type"), "{err}");
 }
+
+// `T[].fromJson(v)` / `fromJson(T[], v)`: an array type expression as the fromJson target.
+#[test]
+fn test_from_json_array_type_receiver() {
+    let out = run(r#"
+import { print } from "std/io"
+import { split } from "std/string"
+type StopId = "r" | "o" | "y"
+type Pt = { "x": Int32 }
+print(StopId[].fromJson("roy".split("")))
+print(StopId[].fromJson(["r", "x"]) is Error)
+print(fromJson(StopId[], ["o"]))
+print((Int32 | Null)[].fromJson([1, null]))
+print(Int32[][].fromJson([[1], [2, 3]]))
+print(("a" | "b")[].fromJson(["b"]))
+print(Pt[].fromJson([{ "x": 1 }]))
+val xs = [10, 20]
+print(xs[1])
+val e: Int32[] = []
+print(e)
+"#);
+    assert_eq!(
+        out,
+        vec!["[\"r\", \"o\", \"y\"]", "true", "[\"o\"]", "[1, null]", "[[1], [2, 3]]", "[\"b\"]", "[{\"x\": 1}]", "20", "[]"]
+    );
+}
+
+#[test]
+fn test_from_json_array_type_receiver_errors_and_fmt() {
+    let err = run_expect_err("type S = \"a\"\nval t = S[]\n");
+    assert!(err.contains("is an array type, not a value"), "{err}");
+    let err = run_expect_err("val t = Nope[].fromJson([1])\n");
+    assert!(err.contains("Nope"), "{err}");
+    // The formatter round-trips the type-receiver form, incl. a parenthesised union element.
+    let src = "val a = StopId[].fromJson(x)\nval b = (Int32 | Null)[].fromJson(x)\nval c = fromJson(S[][], x)\n";
+    assert_eq!(fmt(src), src);
+}

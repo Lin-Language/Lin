@@ -204,6 +204,11 @@ pub enum Expr {
         span: Span,
     },
     TupleArgs(Vec<Expr>, Span),
+    /// A TYPE in expression position — `StopId[]`, `(A | B)[]` — only meaningful as the
+    /// receiver / first argument of the `fromJson` special form (`StopId[].fromJson(v)`). The
+    /// parser forms it from an expression followed by an empty `[]`, which is never a valid
+    /// index. Spans: opening token, full extent.
+    TypeRef(TypeExpr, Span, Span),
 }
 
 impl Expr {
@@ -236,6 +241,7 @@ impl Expr {
             Expr::Is { span, .. } => *span,
             Expr::Has { span, .. } => *span,
             Expr::TupleArgs(_, s) => *s,
+            Expr::TypeRef(_, s, _) => *s,
         }
     }
 
@@ -257,6 +263,7 @@ impl Expr {
             Expr::Object(_, _, full_span) => *full_span,
             Expr::Array(_, _, full_span) => *full_span,
             Expr::IndexAssign { full_span, .. } => *full_span,
+            Expr::TypeRef(_, _, full_span) => *full_span,
             _ => self.span(),
         }
     }

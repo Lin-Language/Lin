@@ -192,20 +192,25 @@ impl Checker {
                 return None;
             }
         }
-        // arg0 must be a bare identifier naming a type.
-        let type_name = match type_arg {
-            Expr::Ident(n, _) => n.as_str(),
+        // arg0 must be a bare identifier naming a type, or a type expression in value position
+        // (`StopId[]`, `(A | B)[]` — `Expr::TypeRef`).
+        let target = match type_arg {
+            // Resolve in the type namespace. If it is not a known type, this is not a fromJson
+            // special form — defer (the normal path will report whatever is appropriate). Built-in
+            // type names (String, Int32, Json, ...) resolve here even without a user `type` decl.
+            Expr::Ident(type_name, _) => match crate::resolve::resolve_type(
+                &lin_parse::ast::TypeExpr::Named(type_name.to_string(), span),
+                &self.env,
+            ) {
+                Ok(t) => t,
+                Err(_) => return None,
+            },
+            // A written type expression IS the target: an unknown name in it is an error here.
+            Expr::TypeRef(te, sp, _) => match crate::resolve::resolve_type(te, &self.env) {
+                Ok(t) => t,
+                Err(e) => return Some(Err(Diagnostic::error(*sp, e))),
+            },
             _ => return None,
-        };
-        // Resolve in the type namespace. If it is not a known type, this is not a fromJson
-        // special form — defer (the normal path will report whatever is appropriate). Built-in
-        // type names (String, Int32, Json, ...) resolve here even without a user `type` decl.
-        let target = match crate::resolve::resolve_type(
-            &lin_parse::ast::TypeExpr::Named(type_name.to_string(), span),
-            &self.env,
-        ) {
-            Ok(t) => t,
-            Err(_) => return None,
         };
 
         // Infer the value argument as a value; it must be Json-compatible.
