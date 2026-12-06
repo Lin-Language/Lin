@@ -552,12 +552,34 @@ pub unsafe extern "C" fn lin_string_byte_slice(
     ptr
 }
 
+/// The byte at codepoint index `index` when the string is ASCII up to that point (so codepoint
+/// and byte indices coincide); `None` if the caller must take the general UTF-8 walk (or the
+/// index is out of range, which the slow path also handles).
+#[inline]
+unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
+    let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
+    if index >= 0 {
+        let i = index as usize;
+        if i < bytes.len() && bytes[..=i].is_ascii() { Some(bytes[i]) } else { None }
+    } else if bytes.is_ascii() {
+        let i = bytes.len() as i64 + index as i64;
+        if i >= 0 { Some(bytes[i as usize]) } else { None }
+    } else {
+        None
+    }
+}
+
 /// Return the single-character string at Unicode code-point index `index`.
 /// A negative `index` counts from the end (codepoint-wise): -1 is the last codepoint.
 /// Returns "" for out-of-range indices. O(n) — walks the UTF-8 string from the start.
 /// Matches the codepoint indexing of `lin_string_char_code` / `std/string.charCode`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> *mut LinString {
+    // ASCII fast path: codepoint index == byte index when the prefix through `index` is ASCII
+    // (a SIMD-width `is_ascii` scan instead of a per-codepoint `chars().nth` walk).
+    if let Some(b) = ascii_byte_at(s, index) {
+        return lin_string_from_bytes(&b as *const u8, 1);
+    }
     let st = (*s).as_str();
     let idx = if index < 0 { index + st.chars().count() as i32 } else { index };
     if idx < 0 { return lin_string_alloc(0); }
@@ -577,6 +599,9 @@ pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> 
 /// scanning use `lin_string_byte_at` (exposed as `std/string.byteAt`).
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_char_code(s: *const LinString, index: i32) -> i32 {
+    if let Some(b) = ascii_byte_at(s, index) {
+        return b as i32;
+    }
     let st = (*s).as_str();
     let idx = if index < 0 { index + st.chars().count() as i32 } else { index };
     if idx < 0 { return -1; }
