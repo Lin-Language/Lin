@@ -430,6 +430,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         }
     }
 

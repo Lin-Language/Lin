@@ -38,6 +38,7 @@ fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Ty
         read_parent: std::collections::HashMap::new(),
         tco_exact_slots: Vec::new(),
         alias_boxes: Default::default(),
+        ret_may_alias: false,
     }
 }
 
@@ -55,7 +56,7 @@ fn len(dst: u32, a: u32) -> Instruction {
 
 fn run_one(mut f: LinFunction) -> LinFunction {
     let mut stats = Stats::default();
-    run_fn(&mut f, &mut stats, &HashMap::new(), &crate::rc_elide::Writes::default());
+    run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
     f
 }
 
@@ -1144,4 +1145,58 @@ fn a_clone_of_a_borrowed_union_read_that_is_only_read_is_an_alias_unless_a_call_
     let f = build(true);
     assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { dst: Temp(3), .. })), 1, "{f:#?}");
     assert_eq!(count_of(&f, |i| matches!(i, Instruction::Release { val: Temp(3), .. })), 1, "{f:#?}");
+}
+
+/// Review of #346: an indirect call can reach any Lin function, so its union result is owned only when NO function of
+/// the program may return an alias of a union parameter (`Env::any_alias`); a direct call only when its callee does not.
+#[test]
+fn a_union_call_result_is_owned_only_when_the_callee_cannot_alias_its_argument() {
+    let tag = |d: u32, v: u32| Instruction::CallIntrinsic { dst: Temp(d), intrinsic: Intrinsic::GetTag, args: vec![Temp(v)], ret_ty: Type::Int64 };
+    let fn_ty = Type::Function { params: vec![any_val()], ret: Box::new(any_val()), required: 1, lset: lin_check::types::LambdaSet::Top };
+    let build = |callee: CallTarget| {
+        let mut ps = vec![(Temp(2), any_val())];
+        if matches!(callee, CallTarget::Indirect(_)) {
+            ps.push((Temp(3), fn_ty.clone()));
+        }
+        let tt = vec![(Temp(0), any_val()), (Temp(1), Type::Int64), (Temp(2), any_val()), (Temp(3), fn_ty.clone())];
+        func(
+            vec![blk(0, vec![Instruction::Call { dst: Temp(0), callee, args: vec![Temp(2)], ret_ty: any_val() }, tag(1, 0), Instruction::Release { val: Temp(0), ty: any_val() }], Terminator::Return(Some(Temp(1))))],
+            ps,
+            tt,
+            Type::Int64,
+        )
+    };
+    let run_env = |mut f: LinFunction, env: &crate::rc_insert::Env| {
+        let mut stats = Stats::default();
+        run_fn(&mut f, &mut stats, env, &crate::rc_elide::Writes::default());
+        f.name = Some(format!("{}", stats.union_taken));
+        f
+    };
+    let taken = |f: &LinFunction| f.name.as_deref() == Some("2");
+    // a callee that may alias: the class stays with the lowerer (its release is untouched, nothing inserted)
+    let mut env = crate::rc_insert::Env::default();
+    env.ret_alias.insert(FuncId(5), true);
+    let f = run_env(build(CallTarget::Direct(FuncId(5))), &env);
+    assert_eq!(names(&f), vec!["call", "-", "release"], "{f:#?}");
+    // a callee that cannot: taken, and the exact verifier agrees
+    env.ret_alias.insert(FuncId(5), false);
+    let f = run_env(build(CallTarget::Direct(FuncId(5))), &env);
+    assert!(taken(&f), "{f:#?}");
+    assert_exact_clean(&f);
+    // an indirect call with some aliasing function in the program is not owned; without one it is
+    let mut env = crate::rc_insert::Env::default();
+    env.any_alias = true;
+    let f = run_env(build(CallTarget::Indirect(Temp(3))), &env);
+    assert!(!taken(&f), "{f:#?}");
+    let f = run_env(build(CallTarget::Indirect(Temp(3))), &crate::rc_insert::Env::default());
+    assert!(taken(&f));
+    assert_exact_clean(&f);
+    // a named non-runtime symbol that is unknown is not owned; one known not to alias is
+    let f = run_env(build(CallTarget::Named("some_import".into())), &crate::rc_insert::Env::default());
+    assert!(!taken(&f), "{f:#?}");
+    let mut env = crate::rc_insert::Env::default();
+    env.named_alias.insert("some_import".into(), false);
+    let f = run_env(build(CallTarget::Named("some_import".into())), &env);
+    assert!(taken(&f));
+    assert_exact_clean(&f);
 }

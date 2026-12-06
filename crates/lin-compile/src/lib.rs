@@ -444,7 +444,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         lin_ir::repr::run(&mut ir_module);
         lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &cg.import_ret_alias);
         if lin_ir::rc_insert::enabled() {
-            lin_ir::rc_insert::run(&mut ir_module);
+            lin_ir::rc_insert::run(&mut ir_module, &cg.import_ret_alias);
         }
         rc_elide::elide_rc(&mut ir_module, &cg.import_named_convs);
         // Sealed-records Stage 4: mark non-escaping all-scalar sealed-record constructions for

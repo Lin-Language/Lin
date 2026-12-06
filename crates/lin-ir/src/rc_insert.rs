@@ -105,10 +105,15 @@ fn knobs() -> &'static Knobs {
     })
 }
 
-pub fn run(module: &mut LinModule) -> Stats {
+pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>) -> Stats {
     let k = knobs();
     let mut stats = Stats::default();
-    let arity: HashMap<FuncId, usize> = module.functions.iter().map(|f| (f.id, f.user_params().len())).collect();
+    let arity = Env {
+        arity: module.functions.iter().map(|f| (f.id, f.user_params().len())).collect(),
+        ret_alias: module.functions.iter().map(|f| (f.id, f.ret_may_alias)).collect(),
+        named_alias: module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.ret_may_alias))).chain(imported.iter().map(|(k, v)| (k.clone(), *v))).collect(),
+        any_alias: imported.get(crate::box_shell::ANY_ALIAS_KEY).copied().unwrap_or(false) || module.functions.iter().any(|f| f.ret_may_alias),
+    };
     let writes = crate::rc_elide::Writes::build(module);
     for f in &mut module.functions {
         let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
@@ -364,9 +369,27 @@ fn is_alias_coerce(from_ty: &Type, to_ty: &Type) -> bool {
     conv::plan(from_ty, to_ty).is_none() && managed_ty(from_ty) && managed_ty(to_ty)
 }
 
+/// Module-wide facts the tables need besides the instruction itself.
+#[derive(Default)]
+pub(crate) struct Env {
+    /// Number of user parameters per function (a call with fewer arguments is a partial application).
+    pub arity: HashMap<FuncId, usize>,
+    /// `box_shell`'s fact per function: a `Return` operand may be an alias of a union parameter.
+    pub ret_alias: HashMap<FuncId, bool>,
+    /// The same by symbol name, this module's functions and its imports'.
+    pub named_alias: HashMap<String, bool>,
+    /// Some function of the program may return such an alias (an indirect call can reach any of them).
+    pub any_alias: bool,
+}
+
+/// Runtime symbols audited against their definitions to return a fresh, independently owned box when they return a
+/// union at all, never one of their arguments' boxes or a pointer into an argument: each was read in `lin-runtime`.
+/// (A symbol whose every argument is a scalar or a string needs no entry: see `args_are_leaves`.)
+const RUNTIME_FRESH_UNION_RESULT: &[&str] = &[];
+
 /// Per-function facts the tables need besides the instruction itself.
 pub(crate) struct Cx<'a> {
-    arity: &'a HashMap<FuncId, usize>,
+    arity: &'a Env,
     /// Boxes of a managed, alias-boxed payload (a string / array / map: `lin_box_str` etc. take NO
     /// reference) whose every use is a borrow: `box temp -> the payload temp`. The shell is freed by
     /// the lowerer's `FreeBoxShell*`; the payload's count is the pass's, and it must stay alive until the
@@ -557,7 +580,7 @@ fn owner_boxes(func: &LinFunction, box_parent: &HashMap<Temp, Temp>) -> HashSet<
     boxes.into_iter().filter(|b| !box_parent.contains_key(b) && ended.contains(&g(*b)) && !tainted.contains(&g(*b))).collect()
 }
 
-fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a> {
+fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
     let mut shelled = HashSet::new();
     let mut candidates: Vec<(Temp, Temp)> = Vec::new();
     let mut read_candidates: Vec<(Temp, Temp)> = Vec::new();
@@ -826,16 +849,34 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
         },
         Call { callee, args, .. } => match callee {
             CallTarget::Named(n) if n.ends_with("__valref") => Def::Stable,
+            // a runtime symbol is owned only when audited (a symbol may return its argument's box or a pointer into it)
             CallTarget::Named(n) if n.starts_with("lin_") => {
-                if crate::box_shell::RUNTIME_FRESH_RESULT.contains(&n.as_str()) || !args.iter().any(|a| is_union(func, *a)) {
+                // ... or when it cannot have derived its result from an argument at all: every argument is a scalar or a
+                // string (neither is a `TaggedVal` box, and a string has no boxed children to point into)
+                let args_are_leaves = args.iter().all(|a| {
+                    matches!(
+                        lin_check::classify::classify(&ty_of(func, *a)),
+                        lin_check::classify::TypeClass::Scalar | lin_check::classify::TypeClass::Heap(lin_check::classify::HeapKind::Str)
+                    )
+                });
+                if crate::box_shell::RUNTIME_FRESH_RESULT.contains(&n.as_str()) || RUNTIME_FRESH_UNION_RESULT.contains(&n.as_str()) || args_are_leaves {
                     Def::Owned
                 } else {
                     Def::Unknown("runtime call that may return its union argument")
                 }
             }
-            // a Lin function (direct, imported or through a closure) returns an OWNED union: a returned union
-            // parameter is `CloneBox`ed, never handed back as the caller's shell
-            _ => Def::Owned,
+            // a Lin function returns an owned union unless `box_shell` found a return that may alias a union parameter
+            CallTarget::Direct(g) => {
+                if cx.arity.ret_alias.get(g).copied().unwrap_or(false) { Def::Unknown("call that may return its union argument") } else { Def::Owned }
+            }
+            CallTarget::Named(n) => match cx.arity.named_alias.get(n.as_str()) {
+                Some(false) => Def::Owned,
+                _ => Def::Unknown("call that may return its union argument"),
+            },
+            // a closure is any Lin function of the program
+            CallTarget::Indirect(_) => {
+                if cx.arity.any_alias { Def::Unknown("call that may return its union argument") } else { Def::Owned }
+            }
         },
         CallIntrinsic { intrinsic, args, .. } => {
             if matches!(intrinsic, Intrinsic::Freeze) {
@@ -1079,7 +1120,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             // only the lowerer's scope end knows. A direct call that supplies every parameter is not one.
             let may_capture = matches!(ret_ty, Type::Function { .. })
                 && match callee {
-                    CallTarget::Direct(f) => cx.arity.get(f).is_none_or(|n| args.len() < *n),
+                    CallTarget::Direct(f) => cx.arity.arity.get(f).is_none_or(|n| args.len() < *n),
                     _ => !runtime,
                 };
             let consumed: &[usize] = match callee {
@@ -1389,7 +1430,7 @@ impl Eff {
     }
 }
 
-pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<FuncId, usize>, writes: &crate::rc_elide::Writes) {
+pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, writes: &crate::rc_elide::Writes) {
     let cx = &build_cx(func, arity);
     if func.blocks.is_empty() {
         return;
@@ -1484,7 +1525,14 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                         if why_on() && classes[c].is_union && classes[c].bad.is_none() {
                             let d = format!("{i:?}");
                             let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
-                            eprintln!("[rc-why] def {why} :: {head}");
+                            let extra = match i {
+                                Instruction::Call { callee: CallTarget::Named(n), .. } => format!(" {n}"),
+                                Instruction::Call { callee: CallTarget::Direct(g), .. } => format!(" direct#{}", g.0),
+                                Instruction::Call { callee: CallTarget::Indirect(_), .. } => " indirect".to_string(),
+                                Instruction::CallIntrinsic { intrinsic, .. } => format!(" {intrinsic:?}"),
+                                _ => String::new(),
+                            };
+                            eprintln!("[rc-why] def {why} :: {head}{extra}");
                         }
                         mark(&mut classes[c], why)
                     }

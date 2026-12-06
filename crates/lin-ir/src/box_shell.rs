@@ -1,9 +1,11 @@
 //! Return aliasing of Lin functions, and the shell frees it lets the lowerer's guards drop.
 //!
-//! THE CONVENTION. Every Lin function (a named function, a lambda, a boxed-ABI wrapper) returns an OWNED union:
-//! a returned union parameter is `CloneBox`ed by the lowerer, never handed back as the caller's shell. A callee
-//! reached through a closure value is therefore treated like a resolved one ([`INDIRECT_RESULT_IS_FRESH`]); the
-//! guarded frees against an indirect call's result are plain frees.
+//! THE CONVENTION, AS A CHECKED FACT. A Lin function returns an owned union unless something it returns may be
+//! (an alias of) a union parameter: the lowerer `CloneBox`es a returned parameter itself, but a call that forwards
+//! its union argument (a runtime symbol or intrinsic that is not known to allocate) can still hand the caller's
+//! shell back. [`ret_may_alias_param`] decides this per function. A callee reached through a closure value is any
+//! Lin function of the program, so an indirect call's result is fresh only when NO function of the program (this
+//! module's, and every import's: [`ANY_ALIAS_KEY`]) may return an alias; otherwise the guard stays.
 //!
 //! A caller that boxes a concrete value into a union / `AnyVal` parameter owns the 16-byte shell: the callee
 //! only borrows it. The lowerer frees that shell with `FreeBoxShellIfDistinct { val: shell, other: result }`
@@ -22,11 +24,9 @@ use std::collections::{HashMap, HashSet};
 use crate::ir::*;
 use crate::repr::Repr;
 
-/// An indirect call (through a closure value) returns a result that is never an argument's shell: closures are Lin
-/// functions, and Lin functions return an owned value (a returned union parameter is `CloneBox`ed by the lowerer).
-/// The ASan indirect-call tests and the leak matrix guard it.
-#[allow(dead_code)]
-const INDIRECT_RESULT_IS_FRESH: bool = true;
+/// Key in the exported / imported facts map: true when some function of that module (or of one of its imports) may
+/// return an alias of a union parameter. An indirect call can reach any function, so it needs the whole program.
+pub const ANY_ALIAS_KEY: &str = "\0any-alias";
 
 /// Intrinsics whose result is a NEW box (or a new heap value), never one of their arguments. `Own` in the
 /// convention table only says the caller receives a +1, not that the pointer is distinct (a retaining forward of
@@ -37,7 +37,7 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
         i,
         BoxNull | BoxBool | BoxInt32 | BoxInt64 | BoxFloat64 | BoxStr | BoxObject | BoxArray | BoxFunction | ToJson | Keys | ValueKey | ArrayAlloc
             | ArrayAllocate | ArrayAllocateFilled | FlatArrayAlloc(_) | ObjectAlloc | Alloc | ToString | TaggedToString | IntToString | FloatToString
-            | BoolToString | NullToString | StringConcat | StringBuildN | Concat
+            | BoolToString | NullToString | StringConcat | StringBuildN | Concat | Freeze
     )
 }
 
@@ -52,6 +52,7 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_array_unique",
     "lin_map_get_or_insert_array",
     "lin_stream_cycle",
+    "lin_stream_repeat",
     "lin_keys_any",
 ];
 
@@ -82,7 +83,8 @@ pub fn ret_may_alias_param(module: &LinModule, imported: &HashMap<String, bool>)
             if ret[&f.id] {
                 continue;
             }
-            if returns_alias(f, &ret, &by_name, imported) {
+            let indirect_may_alias = imported.get(ANY_ALIAS_KEY).copied().unwrap_or(false) || ret.values().any(|v| *v);
+            if returns_alias(f, &ret, &by_name, imported, indirect_may_alias) {
                 ret.insert(f.id, true);
                 changed = true;
             }
@@ -93,11 +95,13 @@ pub fn ret_may_alias_param(module: &LinModule, imported: &HashMap<String, bool>)
     }
 }
 
-fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap<&str, FuncId>, imported: &HashMap<String, bool>) -> bool {
+fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap<&str, FuncId>, imported: &HashMap<String, bool>, indirect_may_alias: bool) -> bool {
     if !can_be_shell(&f.ret_ty) {
         return false;
     }
-    let mut set: HashSet<Temp> = f.params.iter().map(|(t, _)| *t).collect();
+    // only a parameter that can BE a caller's shell: a string / array / scalar parameter, or a packed one (a sum node, a
+    // nullable record), is never the TaggedVal box a callee hands back
+    let mut set: HashSet<Temp> = f.params.iter().filter(|(t, ty)| can_be_shell(ty) && !matches!(f.repr.get(t.0 as usize), Some(Repr::Packed(_) | Repr::FlatScalar(_) | Repr::FlatNullable { .. } | Repr::Bottom))).map(|(t, _)| *t).collect();
     loop {
         let before = set.len();
         for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
@@ -119,8 +123,9 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
                             Some(g) => !ret.get(g).copied().unwrap_or(true),
                             None => RUNTIME_FRESH_RESULT.contains(&n.as_str()) || imported.get(n.as_str()).is_some_and(|r| !*r),
                         },
-                        // a closure is a Lin function: it returns an owned value (see `INDIRECT_RESULT_IS_FRESH`)
-                        CallTarget::Indirect(_) => true,
+                        // a closure is a Lin function of this program: fresh when no function of the program may return an
+                        // alias (`any_alias`, below)
+                        CallTarget::Indirect(_) => !indirect_may_alias,
                     };
                     if !known_fresh && args.iter().any(|a| set.contains(a)) {
                         set.insert(*dst);
@@ -154,6 +159,7 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
 /// for its importers; they are computed once.
 pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<String, bool>) -> HashMap<String, bool> {
     let ret = ret_may_alias_param(module, imported);
+    let any_alias = imported.get(ANY_ALIAS_KEY).copied().unwrap_or(false) || ret.values().any(|v| *v);
     let by_name: HashMap<String, FuncId> = module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.id))).collect();
     for f in &mut module.functions {
         // temps defined exactly once, by a call to a callee that does not return an argument
@@ -170,7 +176,7 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
                         Some(g) => ret.get(g).is_some_and(|r| !*r),
                         None => RUNTIME_FRESH_RESULT.contains(&name.as_str()) || imported.get(name.as_str()).is_some_and(|r| !*r),
                     },
-                    CallTarget::Indirect(_) => true,
+                    CallTarget::Indirect(_) => !any_alias,
                 };
                 if fresh {
                     owned_result.insert(*dst);
@@ -189,8 +195,10 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
                     // the full-release twin (a combinator's per-iteration element box against the callback's result)
                     Instruction::ReleaseIfDistinct { val, other } => {
                         if owned_result.contains(other) && def_count.get(other) == Some(&1) && tagged.contains(val) {
-                            let ty = f.temp_types.get(val).cloned().unwrap_or(lin_check::types::Type::Null);
-                            *i = Instruction::Release { val: *val, ty };
+                            // without the box's type the release cannot be emitted: keep the guard
+                            if let Some(ty) = f.temp_types.get(val).cloned() {
+                                *i = Instruction::Release { val: *val, ty };
+                            }
                         }
                     }
                     _ => {}
@@ -235,7 +243,12 @@ pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<St
             }
         }
     }
-    module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, ret[&f.id]))).collect()
+    let mut out: HashMap<String, bool> = module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, ret[&f.id]))).collect();
+    out.insert(ANY_ALIAS_KEY.to_string(), any_alias);
+    for f in &mut module.functions {
+        f.ret_may_alias = ret[&f.id];
+    }
+    out
 }
 
 #[cfg(test)]
@@ -269,6 +282,7 @@ mod tests {
             read_parent: HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         }
     }
 
@@ -337,7 +351,8 @@ mod tests {
         for (boxed, kept) in [(true, 0), (false, 1)] {
             let mut callee = func(1, "clone", vec![(Temp(0), u.clone())], vec![Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: u.clone() }], Terminator::Return(Some(Temp(1))), u.clone());
             if !boxed {
-                callee.repr[0] = Repr::Bottom;
+                // not PROVEN boxed (a packed repr is never a caller's shell, so it would not even be seeded)
+                callee.repr[0] = Repr::Unknown;
             }
             let mut m = module(vec![caller(CallTarget::Direct(FuncId(1))), callee]);
             resolve_guarded_shell_frees(&mut m, &HashMap::new());
@@ -381,5 +396,48 @@ mod tests {
         let mut m = module(vec![c, ident]);
         resolve_guarded_shell_frees(&mut m, &HashMap::new());
         assert_eq!(guarded(&m), 1);
+    }
+
+    /// Review of #346: an indirect call's guard is resolved only when no function of the program may return an alias
+    /// of a union parameter; one that forwards its argument through an unaudited symbol (`via_ext`) keeps every indirect
+    /// guard, and the fact is exported for importers under `ANY_ALIAS_KEY`.
+    #[test]
+    fn indirect_guards_resolve_only_when_no_function_may_return_an_alias() {
+        let u = Type::TypeVar(u32::MAX);
+        let fn_ty = Type::Function { params: vec![u.clone()], ret: Box::new(u.clone()), required: 1, lset: lin_check::types::LambdaSet::Top };
+        let mk = |forwarder: bool| {
+            let mut c = caller(CallTarget::Indirect(Temp(7)));
+            c.params.push((Temp(7), fn_ty.clone()));
+            c.temp_types.insert(Temp(7), fn_ty.clone());
+            let other = if forwarder {
+                func(1, "via_ext", vec![(Temp(0), u.clone())], vec![Instruction::Call { dst: Temp(1), callee: CallTarget::Named("ext".into()), args: vec![Temp(0)], ret_ty: u.clone() }], Terminator::Return(Some(Temp(1))), u.clone())
+            } else {
+                func(1, "clone", vec![(Temp(0), u.clone())], vec![Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: u.clone() }], Terminator::Return(Some(Temp(1))), u.clone())
+            };
+            module(vec![c, other])
+        };
+        let mut m = mk(false);
+        let facts = resolve_guarded_shell_frees(&mut m, &HashMap::new());
+        assert_eq!(guarded(&m), 0);
+        assert_eq!(facts.get(ANY_ALIAS_KEY), Some(&false));
+        let mut m = mk(true);
+        let facts = resolve_guarded_shell_frees(&mut m, &HashMap::new());
+        assert_eq!(guarded(&m), 1);
+        assert_eq!(facts.get(ANY_ALIAS_KEY), Some(&true));
+        assert!(m.functions[1].ret_may_alias);
+        // an import that reports an aliasing function keeps the guard even if this module has none
+        let mut m = mk(false);
+        resolve_guarded_shell_frees(&mut m, &HashMap::from([(ANY_ALIAS_KEY.to_string(), true)]));
+        assert_eq!(guarded(&m), 1);
+    }
+
+    /// Review of #346: a String parameter is never the box a callee hands back, so forwarding it through an unaudited
+    /// symbol does not make the function an aliaser.
+    #[test]
+    fn a_non_union_parameter_forwarded_through_a_symbol_is_not_an_alias() {
+        let u = Type::TypeVar(u32::MAX);
+        let f = func(1, "read", vec![(Temp(0), Type::Str)], vec![Instruction::Call { dst: Temp(1), callee: CallTarget::Named("ext_read".into()), args: vec![Temp(0)], ret_ty: u.clone() }], Terminator::Return(Some(Temp(1))), u);
+        let m = module(vec![f]);
+        assert_eq!(ret_may_alias_param(&m, &HashMap::new()).get(&FuncId(1)), Some(&false));
     }
 }
