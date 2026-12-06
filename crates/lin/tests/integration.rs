@@ -43518,12 +43518,8 @@ print(mk(null)())
         (
             r#"import { print } from "std/io"
 val f = (a: Int32 | String, b: Float64 | Null): Int32 =>
-  val x = match a
-    Int32 as i => i
-    String => 1
-  match b
-    Null => x
-    Float64 => x + 1
+  val x = if a is Int32 then a else 1
+  if b == null then x else x + 1
 print(f(3, null))
 print(f("s", 2.5))
 "#,
