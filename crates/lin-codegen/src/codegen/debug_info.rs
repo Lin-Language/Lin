@@ -58,6 +58,8 @@ pub struct DebugInfoState<'ctx> {
     /// Per-IR-function `DISubprogram` scope, keyed by `FuncId`. Used as the scope of every
     /// `DILocation` emitted while compiling that function's body.
     pub subprograms: HashMap<lir::FuncId, DISubprogram<'ctx>>,
+    /// Declared line of each subprogram (for the function-level fallback `DILocation`).
+    pub subprogram_lines: HashMap<lir::FuncId, u32>,
     /// Cache of `DIType`s by a small key string, so identical types reuse one metadata node
     /// (LLVM also dedups, but this avoids rebuilding the named runtime-struct pointer types per
     /// variable). Phase 3 only.
@@ -120,6 +122,7 @@ impl<'ctx> DebugInfoState<'ctx> {
             file,
             main_source: source_text.to_string(),
             subprograms: HashMap::new(),
+            subprogram_lines: HashMap::new(),
             ditype_cache: HashMap::new(),
         }
     }
@@ -304,6 +307,7 @@ impl<'ctx> DebugInfoState<'ctx> {
         );
         llvm_fn.set_subprogram(subprogram);
         self.subprograms.insert(func_id, subprogram);
+        self.subprogram_lines.insert(func_id, line);
         let _ = context;
     }
 
@@ -321,6 +325,25 @@ impl<'ctx> DebugInfoState<'ctx> {
             context,
             line,
             col,
+            subprogram.as_debug_info_scope(),
+            /* inlined_at */ None,
+        ))
+    }
+
+    /// A function-level fallback `DILocation` (the subprogram's declared line, column 0). Set as the
+    /// current location at function entry so every emitted instruction has a `!dbg` scoped to this
+    /// function: the verifier requires one on calls to inlinable functions (the `alwaysinline`
+    /// `lin_get_tag`/`lin_unbox_*` definitions) made from a function with a `DISubprogram`.
+    pub fn fallback_location(
+        &self,
+        context: &'ctx inkwell::context::Context,
+        func_id: lir::FuncId,
+    ) -> Option<inkwell::debug_info::DILocation<'ctx>> {
+        let subprogram = self.subprograms.get(&func_id)?;
+        Some(self.builder.create_debug_location(
+            context,
+            self.subprogram_lines.get(&func_id).copied().unwrap_or(0),
+            0,
             subprogram.as_debug_info_scope(),
             /* inlined_at */ None,
         ))

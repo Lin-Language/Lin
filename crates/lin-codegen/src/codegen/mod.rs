@@ -1296,6 +1296,16 @@ impl<'ctx> Codegen<'ctx> {
         // ---- Pass 2: compile each function body ----
         for func in &module.functions {
             let llvm_fn = ir_fn_to_llvm[&func.id];
+            // Rather than leave it unset, install a function-level fallback location (the
+            // subprogram's line) before ANY instruction of this function is emitted (incl. the TCO
+            // entry allocas): calls to the inlinable `alwaysinline` `lin_get_tag`/`lin_unbox_*`
+            // definitions must carry a `!dbg` when the caller has a subprogram.
+            if let Some(di) = &self.debug_info {
+                match di.fallback_location(self.context, func.id) {
+                    Some(loc) => self.builder.set_current_debug_location(loc),
+                    None => self.builder.unset_current_debug_location(),
+                }
+            }
             // VA.1 CPR: true when this function was declared with a flat `{ i1, i64 }` return type.
             let is_flat_union_fn = self.flat_union_return_fns.contains(&func.id);
 
@@ -1465,12 +1475,8 @@ impl<'ctx> Codegen<'ctx> {
             }
 
             // Compile each block
-            // A function's first instructions may carry no span; without this they inherit the
-            // previous function's `DILocation` (a `!dbg` scoped to another subprogram, which the
-            // verifier rejects under `--debug`: e.g. the `EnvCapture` GEPs of a closure body).
-            if self.debug_info.is_some() {
-                self.builder.unset_current_debug_location();
-            }
+            // (The fallback location set above also stops a function's span-less first
+            // instructions inheriting the previous function's `DILocation`.)
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
