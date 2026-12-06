@@ -44638,6 +44638,47 @@ print(intLit(4))
     );
 }
 
+// ADR-127: a `String` read at the literal union it was narrowed to is boxed with its own reference
+// to the string. Stored into arrays (borrowed param, split elements, flatMap) it must not alias the
+// caller's string: this double-freed ("refcount underflow") before the read took a reference.
+#[test]
+fn test_is_literal_narrowed_string_stored_in_arrays() {
+    let out = run(r#"
+import { print } from "std/io"
+import { split } from "std/string"
+import { map, flatMap } from "std/iter"
+import { compact } from "std/array"
+type StopId = "r" | "o" | "y" | "g" | "b" | "v"
+val one = (c: String): StopId[] =>
+  match c
+    is StopId => [c]
+    else => []
+val viaFlat = (s: String): StopId[] => s.split("").flatMap(one)
+val viaLambda = (s: String): StopId[] =>
+  s.split("").flatMap(c =>
+    match c
+      is StopId => [c]
+      else => []
+  )
+val viaCompact = (s: String): StopId[] =>
+  s.split("").map(c =>
+    match c
+      is StopId => c
+      else => null
+  ).compact()
+val target: StopId[] = "roygbx".split("").map(c =>
+  match c
+    is StopId => c
+    else => null
+).compact()
+print(viaFlat("rox"))
+print(viaLambda("goxv"))
+print(viaCompact("byx"))
+print(target)
+"#);
+    assert_eq!(out, vec!["[\"r\", \"o\"]", "[\"g\", \"o\", \"v\"]", "[\"b\", \"y\"]", "[\"r\", \"o\", \"y\", \"g\", \"b\"]"]);
+}
+
 // ADR-127: over a literal-union scrutinee, a literal test narrows the else branch / later arms to
 // the remaining members.
 #[test]
