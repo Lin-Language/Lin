@@ -44906,3 +44906,31 @@ print(showAny("c"))
 "#);
     assert_eq!(out, vec!["port 81", "other 81", "port 80", "other 7", "port 443", "mode b", "other 7", "other c"]);
 }
+
+// ADR-127: a literal union reached through aliases (`Wrapped = StopId`) narrows and checks the
+// same as the direct alias: aliases resolve to their structural type before either test runs.
+#[test]
+fn test_literal_union_alias_of_alias_narrows_everywhere() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type StopId = "A" | "B"
+type Wrapped = StopId
+val viaIf = (s: String): Wrapped | Null => if s is Wrapped then s else null
+val viaMatch = (s: String): Wrapped | Null => match s
+  is Wrapped => s
+  else => null
+val viaAnd = (s: String): Boolean => s is Wrapped && s == "A"
+val branch = (n: Int32): Wrapped => if n > 0 then "A" else "B"
+val ids: Wrapped[] = [1, 0].map(n => if n > 0 then "A" else "B")
+print(viaIf("B"))
+print(viaIf("C"))
+print(viaMatch("A"))
+print(viaMatch("Z"))
+print(viaAnd("A"))
+print(viaAnd("B"))
+print(branch(0))
+print(ids)
+"#);
+    assert_eq!(out, vec!["B", "null", "A", "null", "true", "false", "B", "[\"A\", \"B\"]"]);
+}
