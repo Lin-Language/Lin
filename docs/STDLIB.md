@@ -1824,13 +1824,13 @@ people.sort((a, b) => a["age"] - b["age"])     // comparator: two elements
 
 **Supported keys.** Keys are compared with Lin's natural ordering:
 
-- **Numbers** (`Int32`, `Int64`, `Float64`, …) compare numerically; integers and floats mix by value.
+- **Numbers** (`Int32`, `Int64`, `Float64`, …) compare numerically; integers and floats mix exactly by value (an `Int64` of `2^53 + 1` sorts after the float `2^53`). `BigInt` and `Decimal` keys compare by value with others of their own kind.
 - **Strings** compare byte by byte, so uppercase sorts before lowercase (`"Z"` before `"a"`) and digit strings sort as text (`"10"` before `"9"`).
 - **Booleans**: `false` sorts before `true`.
 - **Arrays** compare **lexicographically**: element by element with these same rules, the first difference deciding; an array that is a prefix of a longer one sorts first (`[]` < `[1]` < `[1, 0]` < `[2]`). So a **tuple key** like `p => [p["last"], p["first"]]` sorts by several fields.
-- **Objects** have no ordering. An object key, or an array of objects, is a **compile-time error**: `sortBy key must be a number, string, boolean or array; got { "age": Int32 }`. Return one of the object's fields instead, or use `sort`. An `AnyVal` key can't be checked when compiling; if it holds an object at runtime, that key compares equal to every other object, so those elements keep their input order.
-- Keys of different kinds (e.g. an `AnyVal` key that is sometimes a number and sometimes a string) order `null` < booleans < numbers < strings < arrays < objects. Prefer a single key type.
-- A `NaN` key compares equal to every key, so the order is undefined when `NaN` keys are present.
+- **Objects** have no ordering. An object key, or an array of objects, is a **compile-time error**: `sortBy key must be a number, string, boolean or array; got { "age": Int32 }`. Return one of the object's fields instead, or use `sort`. A union key is accepted when any member is orderable, so a `T | Error` key such as `s => parse(s, "%Y")` compiles. The check applies to direct calls of the imported `sortBy`. An `AnyVal` key, a call through an alias (`val sb = sortBy`) or a namespace import, or a generic wrapper around `sortBy` is not checked when compiling; an object key that reaches the sort that way compares equal to every other object, so those elements keep their input order.
+- Keys of different kinds (e.g. an `AnyVal` key that is sometimes a number and sometimes a string) order `null` < booleans < numbers < `BigInt`s < `Decimal`s < strings < arrays < objects. Prefer a single key type.
+- A `NaN` key sorts after every other number (all `NaN`s are equal), so the order is well defined.
 
 **Descending.** `sortBy` is ascending only. For numeric keys, negate the key: `people.sortBy(p => -p["age"])` (stable, so equal ages keep input order). For strings or anything else, use `sort` with the arguments swapped. Appending `.reverse()` also gives descending order, but it puts ties in reverse input order too, so the result is no longer stable.
 

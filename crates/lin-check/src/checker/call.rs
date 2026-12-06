@@ -404,8 +404,9 @@ impl Checker {
 
     /// Can a `sortBy` key of type `ty` be ordered by the runtime key comparison
     /// (`lin_tagged_sort_cmp`, ADR-127)? False only for types that DEFINITELY hold an
-    /// unorderable value somewhere: objects/maps, functions, iterators, streams, promises and
-    /// opaque handles, including inside an array element or a union member. Type variables
+    /// unorderable value: objects/maps, functions, iterators, streams, promises and opaque
+    /// handles, including as an array element, or a union none of whose members is orderable.
+    /// Type variables
     /// (`AnyVal`, an unsolved generic) and unresolvable aliases are accepted.
     fn is_orderable_sort_key(&self, ty: &Type, depth: u32) -> bool {
         if depth > 32 {
@@ -415,9 +416,10 @@ impl Checker {
             Type::Object { .. } | Type::Map { .. } | Type::Function { .. } | Type::Iterator(_)
             | Type::Stream(_) | Type::Promise(_) | Type::Shared(_) | Type::Opaque(_) => false,
             Type::Array(elem) => self.is_orderable_sort_key(elem, depth + 1),
-            Type::FixedArray(elems) | Type::Union(elems) => {
-                elems.iter().all(|e| self.is_orderable_sort_key(e, depth + 1))
-            }
+            Type::FixedArray(elems) => elems.iter().all(|e| self.is_orderable_sort_key(e, depth + 1)),
+            // A union is rejected only when NO member is orderable: `Int64 | Error` (a parse
+            // result) is a legitimate key whose numbers sort, and the error arm compares equal.
+            Type::Union(members) => members.iter().any(|m| self.is_orderable_sort_key(m, depth + 1)),
             Type::Named(_) => match self.resolve_named_body(ty) {
                 Some(body) => self.is_orderable_sort_key(&body, depth + 1),
                 None => true,
@@ -1596,8 +1598,11 @@ impl Checker {
         // booleans and arrays of those; an object (or other non-orderable) key would compare equal
         // to every other key and silently leave the input order unchanged, so reject it here. Keyed
         // on the import binding's slot, so a user function named `sortBy` is unaffected. A dynamic
-        // (`AnyVal`) or still-generic key cannot be checked statically and is accepted.
-        if !partial && typed_args.len() >= 2 {
+        // (`AnyVal`) or still-generic key cannot be checked statically and is accepted. Applies to
+        // any call with both arguments present, including a trailing-comma full call `sortBy(a, f,)`.
+        // Not checked (runtime fallback: objects compare equal): a call through an alias value
+        // (`val sb = sortBy`), a namespace import, or a user generic wrapper around `sortBy`.
+        if typed_args.len() >= 2 {
             if let TypedExpr::LocalGet { slot, .. } = &typed_func {
                 if self.sort_key_slots.contains(slot) {
                     let key_fn_ty = crate::zonk::zonk_type(&typed_args[1].ty(), &self.solved_type_vars);

@@ -328,14 +328,15 @@ Sort ascending by a **key function** of one element, `(item) => key` (vs `sort`,
 comparator of two elements). The best fit for "sort by a field": shorter than a comparator, and
 each key is computed once per element (decorate-sort-undecorate) rather than on every comparison.
 Stable; ascending only. Keys compare with Lin's natural ordering: numbers numerically (Int and
-Float mix by value), strings by byte (so "Z" < "a" and "10" < "9"), booleans `false` before
+Float mix exactly by value, NaN after every other number), strings by byte (so "Z" < "a" and "10" < "9"), booleans `false` before
 `true`, and arrays lexicographically — element by element with the same rules, a shorter array
 that is a prefix of a longer one first — so a tuple key `p => [p["last"], p["first"]]` sorts by
 several fields. An object key (or an array of objects) is a compile-time error; an object
-reaching the comparison through an `AnyVal` key compares equal to every other object (input
-order kept). Keys of different kinds order null < boolean < number < string < array < object, but
-prefer a single key type. A NaN key compares equal to every key, so the order is undefined when
-NaN keys are present.
+reaching the comparison through an `AnyVal` key, an alias of `sortBy`, a namespace import or a
+generic wrapper (none of which are checked when compiling) compares equal to every other object
+(input order kept). `BigInt` and `Decimal` keys order by value among their own kind. Keys of
+different kinds order null < boolean < number < BigInt < Decimal < string < array < object, but
+prefer a single key type.
 Descending numbers: negate the key. Descending strings or mixed directions: use `sort`
 (`.reverse()` also flips the order of ties). Does not mutate `arr`. See also: `sort`,
 `minBy`/`maxBy`, `searchBy`.

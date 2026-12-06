@@ -6,6 +6,9 @@ import { map, filter, reduce, find, some, every, flatMap, concat, range, for, ta
 type UniqueRec = { "name": String, "score": Int32 }
 type SortPerson = { "first": String, "last": String, "active": Boolean, "scores": Int32[] }
 
+val sortKeyOrError = (s: String): Int32 | Error =>
+  if s == "bad" then { "type": "Bad", "message": "bad" } else length(s)
+
 val s = suite("std/array", [
   test("length of array", () => [
     expect([1, 2, 3].length()).toBe(3)
@@ -1866,6 +1869,33 @@ val s = suite("std/array", [
     val sorted = sortBy(rows, r => r["k"])
     [
       expect(sorted.map(r => r["i"]).toString()).toBe("[0, 1, 2]")
+    ]
+  ),
+
+  test("sortBy accepts a `T | Error` key and orders its numbers", () =>
+    val result = ["ccc", "a", "bb"].sortBy(sortKeyOrError)
+    [
+      expect(result.toString()).toBe("[\"a\", \"bb\", \"ccc\"]")
+    ]
+  ),
+
+  test("sortBy puts NaN keys after every other number", () =>
+    val nan = 0.0 / 0.0
+    val result = [2.0, nan, -1.0, 1.0].sortBy(x => x)
+    [
+      expect(result[0]).toBe(-1.0),
+      expect(result[1]).toBe(1.0),
+      expect(result[2]).toBe(2.0),
+      expect(result[3] == result[3]).toBe(false)
+    ]
+  ),
+
+  test("sortBy compares Int64 and Float64 keys exactly beyond 2^53", () =>
+    val big: Int64 = 9007199254740993
+    val rows: AnyVal = [{ "k": big, "i": 0 }, { "k": 9007199254740992.0, "i": 1 }]
+    val sorted = sortBy(rows, r => r["k"])
+    [
+      expect(sorted.map(r => r["i"]).toString()).toBe("[1, 0]")
     ]
   ),
 

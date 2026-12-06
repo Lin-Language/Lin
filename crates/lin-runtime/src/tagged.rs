@@ -477,19 +477,82 @@ pub unsafe extern "C" fn lin_tagged_cmp(a: *const u8, b: *const u8) -> i32 {
 }
 
 /// Rank of a runtime tag in the `sortBy` key order (`lin_tagged_sort_cmp`): keys of different
-/// kinds order by rank, so the comparison is a total order even across kinds. Every numeric tag
-/// shares one rank (numbers compare by value with each other); every object representation
+/// kinds order by rank, so the comparison is a total order even across kinds. Every primitive
+/// numeric tag shares one rank (numbers compare exactly by value with each other); `BigInt` and
+/// `Decimal` handles each have their own rank right after it (ordered by value only among their own
+/// kind: the runtime has no exact cross-kind comparison for them); every object representation
 /// (map / sealed record / kept-packed sum node) shares one rank and compares equal.
 fn sort_rank(tag: u8) -> u32 {
     match tag {
         TAG_NULL => 0,
         TAG_BOOL => 1,
         TAG_INT32 | TAG_INT64 | TAG_FLOAT32 | TAG_FLOAT64 | TAG_UINT64 => 2,
-        TAG_STR => 3,
-        TAG_ARRAY => 4,
-        TAG_MAP | TAG_RECORD | TAG_SUMNODE | TAG_OBJECT => 5,
+        TAG_BIGNUM => 3,
+        TAG_DECIMAL => 4,
+        TAG_STR => 5,
+        TAG_ARRAY => 6,
+        TAG_MAP | TAG_RECORD | TAG_SUMNODE | TAG_OBJECT => 7,
         // Opaque values (functions, handles, streams, ...): grouped by tag, equal within a tag.
-        t => 6 + t as u32,
+        t => 8 + t as u32,
+    }
+}
+
+/// A primitive numeric key, read exactly: every integer tag fits an `i128`; floats widen to `f64`
+/// exactly (Float32 → Float64 is lossless).
+enum SortNum {
+    Int(i128),
+    Float(f64),
+}
+
+unsafe fn sort_num(tag: u8, payload: u64) -> SortNum {
+    match tag {
+        TAG_INT32 => SortNum::Int((payload as i32) as i128),
+        TAG_INT64 => SortNum::Int((payload as i64) as i128),
+        TAG_UINT64 => SortNum::Int(payload as i128),
+        TAG_FLOAT32 => SortNum::Float(f32::from_bits(payload as u32) as f64),
+        _ => SortNum::Float(f64::from_bits(payload)),
+    }
+}
+
+/// Exact comparison of an integer with a non-NaN float (no `i128 → f64` rounding).
+fn cmp_int_float(i: i128, f: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    // 2^127: every |f| at or above it is beyond any i128 (and covers ±inf).
+    const LIMIT: f64 = 170141183460469231731687303715884105728.0;
+    if f >= LIMIT {
+        return Less;
+    }
+    if f < -LIMIT {
+        return Greater;
+    }
+    let t = f.trunc();
+    match i.cmp(&(t as i128)) {
+        Equal => {
+            if f > t { Less } else if f < t { Greater } else { Equal }
+        }
+        o => o,
+    }
+}
+
+/// Exact total order on primitive numbers for `sortBy` keys: integers and floats compare by
+/// mathematical value with no lossy conversion (so `2^53 + 1` sorts after the float `2^53`), and
+/// NaN sorts after every other number (all NaNs equal). `-0.0` equals `0.0`.
+unsafe fn sort_cmp_numbers(at: u8, ap: u64, bt: u8, bp: u64) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (sort_num(at, ap), sort_num(bt, bp)) {
+        (SortNum::Int(x), SortNum::Int(y)) => x.cmp(&y),
+        (SortNum::Float(x), SortNum::Float(y)) => match (x.is_nan(), y.is_nan()) {
+            (true, true) => Equal,
+            (true, false) => Greater,
+            (false, true) => Less,
+            (false, false) => x.partial_cmp(&y).unwrap_or(Equal),
+        },
+        (SortNum::Int(x), SortNum::Float(y)) => {
+            if y.is_nan() { Less } else { cmp_int_float(x, y) }
+        }
+        (SortNum::Float(x), SortNum::Int(y)) => {
+            if x.is_nan() { Greater } else { cmp_int_float(y, x).reverse() }
+        }
     }
 }
 
@@ -505,17 +568,21 @@ unsafe fn sort_elem(arr: *const crate::array::LinArray, i: usize) -> TaggedVal {
 }
 
 /// The `sortBy` key comparison (std/array, via a `lin-runtime` FFI import). Returns -1, 0 or 1.
-/// A consistent total order over every runtime value (ADR-127):
-///   - numbers by value (Int/Float mix by value, exactly as `lin_tagged_cmp`; NaN compares equal),
+/// Only READS its operands (no retain/release; both are borrowed). A consistent total order over
+/// every runtime value (ADR-127):
+///   - primitive numbers exactly by value (Int/Float mix with no f64 rounding); NaN after every
+///     other number,
+///   - `BigInt`s by value among themselves, `Decimal`s by value among themselves,
 ///   - strings by byte (`lin_tagged_cmp`),
 ///   - booleans `false` < `true`,
 ///   - arrays lexicographically, element by element with this same comparison; a proper prefix
 ///     sorts first (`[] < [1] < [1, 0] < [2]`),
 ///   - objects all compare equal (statically rejected as a `sortBy` key; reachable only via `AnyVal`),
-///   - different kinds by `sort_rank`: null < bool < number < string < array < object < other.
+///   - different kinds by `sort_rank`: null < bool < number < BigInt < Decimal < string < array
+///     < object < other.
 /// Deliberately SEPARATE from `lin_tagged_cmp`, which backs `<`/`>` on boxed operands: the
-/// spec (§28.10) only defines ordering operators on numbers and strings, so the bool/array order
-/// is scoped to sorting and does not leak into the operators.
+/// spec (§28.10) only defines ordering operators on numbers and strings, so this order is scoped
+/// to sorting and does not leak into the operators.
 #[no_mangle]
 pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 {
     let av = a as *const TaggedVal;
@@ -527,10 +594,12 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
         return ar.cmp(&br) as i32;
     }
     match ar {
-        // Both numbers, or both strings: the operator comparison already orders these.
-        2 | 3 => lin_tagged_cmp(a, b),
+        2 => sort_cmp_numbers(at, (*av).payload, bt, (*bv).payload) as i32,
+        3 => crate::bignum::lin_bignum_cmp(a, b),
+        4 => crate::decimal::lin_decimal_cmp(a, b),
+        5 => lin_tagged_cmp(a, b),
         1 => (((*av).payload & 0xFF) != 0).cmp(&(((*bv).payload & 0xFF) != 0)) as i32,
-        4 => {
+        6 => {
             let aa = (*av).payload as *const crate::array::LinArray;
             let ba = (*bv).payload as *const crate::array::LinArray;
             if aa == ba {
@@ -1207,7 +1276,7 @@ mod cache_tests {
         unsafe {
             let vals = [
                 lin_box_int32(-3), lin_box_int32(7), lin_box_int64(1 << 40), lin_box_float64(2.5),
-                lin_box_float32(-0.5), lin_box_uint64(u64::MAX), lin_box_float64(f64::NAN),
+                lin_box_float32(-0.5), lin_box_uint64(1 << 63),
             ];
             for a in vals {
                 for b in vals {
@@ -1219,6 +1288,58 @@ mod cache_tests {
             assert_eq!(lin_tagged_sort_cmp(s1, s2), -1, "byte order: Z < a");
             assert_eq!(lin_tagged_sort_cmp(s2, s1), 1);
             assert_eq!(lin_tagged_sort_cmp(s1, s1), 0);
+        }
+    }
+
+    #[test]
+    fn sort_cmp_mixed_numbers_are_exact_beyond_2_pow_53() {
+        unsafe {
+            let p53 = 1i64 << 53;
+            let f = lin_box_float64(p53 as f64);
+            let i_eq = lin_box_int64(p53);
+            let i_next = lin_box_int64(p53 + 1);
+            let u_next = lin_box_uint64(p53 as u64 + 1);
+            // The lossy f64 widening in lin_tagged_cmp sees 2^53 + 1 == 2^53.
+            assert_eq!(lin_tagged_cmp(i_next, f), 0);
+            assert_eq!(lin_tagged_sort_cmp(i_next, f), 1, "2^53 + 1 > 2^53 (float)");
+            assert_eq!(lin_tagged_sort_cmp(f, i_next), -1);
+            assert_eq!(lin_tagged_sort_cmp(u_next, f), 1);
+            assert_eq!(lin_tagged_sort_cmp(i_eq, f), 0);
+            // Fractions and large magnitudes against integers.
+            let half = lin_box_float64(2.5);
+            assert_eq!(lin_tagged_sort_cmp(lin_box_int32(2), half), -1);
+            assert_eq!(lin_tagged_sort_cmp(lin_box_int32(3), half), 1);
+            let neg_half = lin_box_float64(-2.5);
+            assert_eq!(lin_tagged_sort_cmp(lin_box_int32(-2), neg_half), 1);
+            assert_eq!(lin_tagged_sort_cmp(lin_box_int32(-3), neg_half), -1);
+            let huge = lin_box_float64(1e300);
+            assert_eq!(lin_tagged_sort_cmp(lin_box_uint64(u64::MAX), huge), -1);
+            assert_eq!(lin_tagged_sort_cmp(lin_box_int64(i64::MIN), lin_box_float64(f64::NEG_INFINITY)), 1);
+            // UInt64 above i64::MAX vs Int64: exact.
+            assert_eq!(lin_tagged_sort_cmp(lin_box_uint64(u64::MAX), lin_box_int64(i64::MAX)), 1);
+            for p in [f, i_eq, i_next, u_next, half, neg_half, huge] {
+                lin_tagged_release(p);
+            }
+        }
+    }
+
+    #[test]
+    fn sort_cmp_nan_sorts_after_every_number() {
+        unsafe {
+            let nan = lin_box_float64(f64::NAN);
+            let nan32 = lin_box_float32(f32::NAN);
+            let inf = lin_box_float64(f64::INFINITY);
+            let big = lin_box_uint64(u64::MAX);
+            let s = lin_box_str(crate::string::lin_string_from_bytes(b"".as_ptr(), 0) as *mut u8);
+            for n in [inf, big, lin_box_int32(0), lin_box_float32(1.0)] {
+                assert_eq!(lin_tagged_sort_cmp(n, nan), -1);
+                assert_eq!(lin_tagged_sort_cmp(nan, n), 1);
+            }
+            assert_eq!(lin_tagged_sort_cmp(nan, nan32), 0, "NaNs are equal");
+            assert_eq!(lin_tagged_sort_cmp(nan, s), -1, "NaN is still a number: before strings");
+            for p in [nan, nan32, inf, big, s] {
+                lin_tagged_release(p);
+            }
         }
     }
 
