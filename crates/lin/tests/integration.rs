@@ -42390,8 +42390,10 @@ fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, insert: bool, 
     }
     fs::write(&src_path, source.replace("{LIB}", &lib_name)).unwrap();
     let mut cmd = lin_cmd();
+    // `insert: false` is the legacy hand-placed path (`LIN_RC_INSERT=0`), the default being the insertion pass
+    cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
     if insert {
-        cmd.env("LIN_RC_INSERT", "1").env("LIN_VERIFY_RC", "exact");
+        cmd.env("LIN_VERIFY_RC", "exact");
     }
     if asan {
         // `lin_cmd()` points `LIN_RUNTIME_LIB` at the mimalloc runtime, which `lin build` prefers over the
@@ -42862,9 +42864,7 @@ print("${run(1)}")
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
             cmd.env("LIN_VERIFY_RC", "exact");
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             let compile = cmd
                 .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
                 .current_dir(&ws)
@@ -43005,9 +43005,7 @@ print("done")
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
             cmd.env("LIN_VERIFY_RC", "exact");
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             let out = cmd
                 .args(["check", src_path.to_str().unwrap()])
                 .current_dir(&ws)
@@ -43025,9 +43023,7 @@ print("done")
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
             cmd.env("LIN_VERIFY_RC", "exact");
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             let out = cmd
                 .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
                 .current_dir(&ws)
@@ -44367,9 +44363,7 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
             let bin_path = ws.join(format!("target/lin_test_{}", id));
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             if asan {
                 cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
             }
@@ -44618,9 +44612,7 @@ chain({ "name": "n", "addr": null })
         fs::write(&src_path, src).unwrap();
         let mut cmd = lin_cmd();
         cmd.env("LIN_VERIFY_RC", "exact");
-        if insert {
-            cmd.env("LIN_RC_INSERT", "1");
-        }
+        cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
         if asan {
             cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
         }
