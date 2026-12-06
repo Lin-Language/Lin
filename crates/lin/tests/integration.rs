@@ -43401,3 +43401,41 @@ fn test_no_opt_build_some_over_empty_array_literal() {
     let _ = fs::remove_file(&bin_path);
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), vec!["false", "true"]);
 }
+
+#[test]
+fn test_zero_arg_call_through_function_typed_value() {
+    // The bare `Function` annotation accepts any arity; `f()` on a zero-param lambda must call it
+    // directly, not take the default-fill descriptor path (null descriptor => crash).
+    let out = run(r#"
+import { print } from "std/io"
+val run = (f: Function): AnyVal => f()
+print("${run(() => 42)}")
+val run2 = (f: Function): AnyVal => f(1, 2)
+print("${run2((a: Int32, b: Int32) => a + b)}")
+"#);
+    assert_eq!(out, vec!["42".to_string(), "3".to_string()]);
+}
+
+#[test]
+fn test_type_variable_callee_arity_mismatch_is_a_user_error() {
+    // `f` is a type variable at check time; the 2-param argument is only seen after
+    // specialisation. That must be a normal diagnostic, not a panic or a garbage read.
+    let out = run_expect_err(
+        r#"
+import { print } from "std/io"
+val call1 = (f) => f(1)
+val two = (a: Int32, b: Int32): Int32 => a + b
+print("${call1(two)}")
+"#,
+    );
+    assert!(out.contains("Too few arguments: expected at least 2, got 1"), "got: {out}");
+    assert!(!out.contains("panicked"), "got: {out}");
+}
+
+#[test]
+fn test_defaulted_anyval_function_too_many_args_is_a_checker_error() {
+    let out = run_expect_err(
+        "import { print } from \"std/io\"\nval d = (a: AnyVal = null): AnyVal => a\nprint(\"${d(1, 2)}\")\n",
+    );
+    assert!(out.contains("Too many arguments"), "got: {out}");
+}

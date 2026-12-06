@@ -174,19 +174,28 @@ pub(crate) fn lower_call(
     result_type: &Type,
     is_tail: bool,
     partial: bool,
+    span: lin_common::Span,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
-    // The checker enforces arity for every non-partial call (#347). A call supplying fewer
-    // arguments than the callee's required count would read garbage (or crash codegen) — fail
-    // loudly here instead of emitting an invalid call.
-    if let Type::Function { required, .. } = func.ty() {
+    // Arity of a non-partial call. The checker enforces it for every callee with a KNOWN function
+    // type (#347), but a callee whose type is a type variable at check time (`val call1 = (f) =>
+    // f(1)`) is only resolved after monomorphization, so a mismatch can surface here. Report it as
+    // a normal user-facing error (the build aborts on lowering diagnostics) instead of emitting a
+    // call that reads garbage arguments. The bare `Function` annotation accepts any arity.
+    if let Type::Function { required, opaque: false, .. } = func.ty() {
         if !partial && args.len() < required {
-            panic!(
-                "internal compiler error: call supplies {} argument(s) but the callee requires {} (arity should have been rejected by the type checker)",
-                args.len(),
-                required
+            crate::lower::push_lowering_error(
+                lin_common::Diagnostic::error(
+                    span,
+                    format!("Too few arguments: expected at least {}, got {}", required, args.len()),
+                )
+                .with_help(
+                    "the callee's type was only known after specialisation; pass every argument, or partially apply with a trailing comma: f(x,)"
+                        .to_string(),
+                ),
             );
+            return builder.alloc_temp(result_type.clone());
         }
     }
     // Check if this is an intrinsic call.

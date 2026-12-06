@@ -387,7 +387,7 @@ fn a_slot_is_exact_only_when_parameter_and_argument_are_both_taken() {
 #[test]
 fn a_tail_call_function_with_a_function_parameter_is_left_alone() {
     use lin_check::types::LambdaSet;
-    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top };
+    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top, opaque: false };
     let mut t = temps(1, arr());
     t.push((Temp(1), Type::Int64));
     let f = run_one(func(
@@ -407,7 +407,7 @@ fn rec_ty() -> Type {
 /// parameters are `Borrow` is a clobber; a view live across it must pin its own reference.
 #[test]
 fn a_view_live_across_a_callback_intrinsic_is_pinned() {
-    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top };
+    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
     let mut t = temps(1, Type::Array(Box::new(arr())));
     t.push((Temp(1), arr()));
     t.push((Temp(2), Type::Int64));
@@ -427,7 +427,7 @@ fn a_view_live_across_a_callback_intrinsic_is_pinned() {
             ],
             Terminator::Return(Some(Temp(2))),
         )],
-        vec![(Temp(4), Type::Stream(Box::new(Type::Int64))), (Temp(5), Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top })],
+        vec![(Temp(4), Type::Stream(Box::new(Type::Int64))), (Temp(5), Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false })],
         t,
         Type::Int64,
     ));
@@ -547,7 +547,7 @@ fn a_view_that_feeds_a_loop_phi_and_crosses_a_call_is_pinned() {
 #[test]
 fn code_reachable_through_containers_counts() {
     use lin_check::types::LambdaSet;
-    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top };
+    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top, opaque: false };
     let rec = Type::object(std::iter::once(("handler".to_string(), fun.clone())).collect());
     for ty in [
         Type::Array(Box::new(fun.clone())),

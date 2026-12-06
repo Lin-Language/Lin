@@ -3736,10 +3736,10 @@ fn with_joined_lambda_set(
     else_lset: &Option<crate::types::LambdaSet>,
 ) -> Type {
     use crate::types::LambdaSet;
-    if let Type::Function { params, ret, required, .. } = ty {
+    if let Type::Function { params, ret, required, opaque, .. } = ty {
         let a = then_lset.clone().unwrap_or(LambdaSet::Top);
         let b = else_lset.clone().unwrap_or(LambdaSet::Top);
-        Type::Function { params, ret, required, lset: a.join(&b) }
+        Type::Function { params, ret, required, lset: a.join(&b), opaque }
     } else {
         ty
     }
@@ -3749,13 +3749,13 @@ fn with_joined_lambda_set(
 /// set. A non-function arm (or an arm with no set) contributes `Top`. Inert metadata only.
 fn join_arm_lambda_sets(result: Type, arm_types: &[Type]) -> Type {
     use crate::types::LambdaSet;
-    if let Type::Function { params, ret, required, .. } = result {
+    if let Type::Function { params, ret, required, opaque, .. } = result {
         let mut joined = LambdaSet::Known(vec![]);
         for at in arm_types {
             let s = top_level_lambda_set(at).unwrap_or(LambdaSet::Top);
             joined = joined.join(&s);
         }
-        Type::Function { params, ret, required, lset: joined }
+        Type::Function { params, ret, required, lset: joined, opaque }
     } else {
         result
     }
@@ -3782,11 +3782,12 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
             sealed: *sealed,
             name: name.clone(),
         },
-        Type::Function { params, ret, required, lset } => Type::Function {
+        Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(erase_generic_type_vars).collect(),
             ret: Box::new(erase_generic_type_vars(ret)),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         },
         _ => ty.clone(),
     }

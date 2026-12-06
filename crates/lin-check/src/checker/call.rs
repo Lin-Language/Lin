@@ -1493,6 +1493,7 @@ impl Checker {
                             ret: Box::new(concrete_ret),
                             required: remaining_required,
                             lset: crate::types::LambdaSet::Top,
+                            opaque: false,
                         }
                     } else {
                         concrete_ret

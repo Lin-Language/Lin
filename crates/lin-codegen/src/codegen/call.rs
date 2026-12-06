@@ -137,12 +137,15 @@ impl<'ctx> Codegen<'ctx> {
             // A `Never`-typed param (e.g. the element param of a callback over an empty `[]`
             // literal, whose element type has no binding) is lowered as an `i8` placeholder
             // (types.rs), but `unbox_value` passes the boxed `ptr` through for `Never` — an invalid
-            // `ptr`-for-`i8` call that only an optimising build happens to erase (#350). The value
-            // is unreachable, so forward a zero of the body's declared param type instead.
+            // `ptr`-for-`i8` call that only an optimising build happens to erase (#350). A `Never`
+            // value can never exist, so this wrapper is unreachable in a correct program: make the
+            // whole wrapper body `unreachable` rather than forwarding a made-up value.
             if matches!(lin_ty, Type::Never) {
-                let pt = named_fn.get_nth_param(llvm_param_index as u32).unwrap().get_type();
-                fwd_args.push(pt.const_zero().into());
-                continue;
+                self.builder.unreachable();
+                if let Some(sb) = saved_block {
+                    self.builder.position_at_end(sb);
+                }
+                return wf;
             }
             let unboxed = self.unbox_value(boxed_arg, &lin_ty);
             // A sum-typed arg is projected into a FRESH `*SumNode` the wrapper owns; the body only

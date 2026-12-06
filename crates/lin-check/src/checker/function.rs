@@ -719,6 +719,7 @@ impl Checker {
                                 ret: Box::new(promoted_ret.clone()),
                                 required,
                                 lset,
+                                opaque: false,
                             });
                         }
                     }
@@ -732,7 +733,7 @@ impl Checker {
         if let (Some(name), None) = (fn_name, &declared_ret) {
             if let Some(binding) = self.env.lookup(name) {
                 if self.forward_declared.contains(&binding.slot) {
-                    if let Type::Function { params, ret, required, lset } = binding.ty.clone() {
+                    if let Type::Function { params, ret, required, lset, opaque } = binding.ty.clone() {
                         let promoted_params: Vec<Type> = params.iter()
                             .zip(typed_params.iter())
                             .map(|(old, tp)| {
@@ -748,6 +749,7 @@ impl Checker {
                             ret,
                             required,
                             lset,
+                            opaque,
                         });
                     }
                 }

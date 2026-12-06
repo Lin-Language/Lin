@@ -1003,3 +1003,37 @@ fn test_opaque_function_annotation_still_accepts_any_arity() {
     );
     assert!(r.is_ok(), "{:?}", r.err());
 }
+
+#[test]
+fn test_defaulted_anyval_param_function_is_not_opaque() {
+    // A written `(a: AnyVal = null): AnyVal` has the same params/ret as the bare `Function`
+    // annotation but a definite arity: the explicit `opaque` marker (not the shape) decides.
+    let src = "val d = (a: AnyVal = null): AnyVal => a\n";
+    let msg = arity_err(&format!("{src}val r = d(1, 2)\n"));
+    assert!(msg.contains("Too many arguments: expected 1, got 2"), "got: {msg}");
+    let ok = parse_and_check(&format!("{src}val a = d()\nval b = d(1)\n"));
+    assert!(ok.is_ok(), "{:?}", ok.err());
+}
+
+#[test]
+fn test_opaque_function_type_equality_and_display() {
+    use lin_check::Type;
+    let opaque = Type::opaque_function();
+    let written = Type::func(vec![Type::TypeVar(u32::MAX)], Type::TypeVar(u32::MAX));
+    // Equality deliberately ignores the marker (like `lset`), so unions/generics/dedup treat the
+    // bare `Function` annotation and `(AnyVal) => AnyVal` exactly as they did before the marker.
+    assert_eq!(opaque, written);
+    assert_eq!(Type::Union(vec![opaque.clone(), Type::Null]), Type::Union(vec![written.clone(), Type::Null]));
+    assert!(opaque.is_opaque_function());
+    assert!(!written.is_opaque_function());
+    assert_eq!(opaque.to_string(), "Function");
+    assert_eq!(written.to_string(), "(AnyVal) => AnyVal");
+}
+
+#[test]
+fn test_function_annotation_in_union_and_if_still_checks() {
+    let r = parse_and_check(
+        "val g = (a: AnyVal): AnyVal => a\nval h: Function = g\nval pick = (b: Boolean): Function => if b then h else g\nval x = pick(true)(1)\n",
+    );
+    assert!(r.is_ok(), "{:?}", r.err());
+}

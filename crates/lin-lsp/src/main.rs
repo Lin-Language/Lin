@@ -8538,6 +8538,7 @@ mod tests {
             ret: Box::new(Type::Array(Box::new(Type::TypeVar(9004)))),
             required: 2,
             lset: lin_check::types::LambdaSet::Top,
+            opaque: false,
         };
         assert_eq!(clean_type_string(&ty.to_string()), "(T, U) => T[]");
     }

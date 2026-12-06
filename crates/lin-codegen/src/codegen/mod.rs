@@ -2275,7 +2275,11 @@ impl<'ctx> Codegen<'ctx> {
                                                 Type::Function { required, .. } => *required,
                                                 _ => args.len(),
                                             };
-                                            if args.len() < callee_total && args.len() >= callee_required {
+                                            // The bare `Function` annotation never default-fills: its
+                                            // params/required are placeholders, and the closure's
+                                            // descriptor is null for a function without defaults.
+                                            let callee_opaque = matches!(&callee_ty, Type::Function { opaque: true, .. });
+                                            if !callee_opaque && args.len() < callee_total && args.len() >= callee_required {
                                                 let desc_gep = unsafe { self.builder.gep(
                                                     self.context.i8_type(), cls_ptr_v,
                                                     &[i64_ty.const_int(32, false)], "ir_desc_p"
