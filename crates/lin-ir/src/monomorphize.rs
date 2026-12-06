@@ -187,15 +187,67 @@ struct GenericFn {
 
 /// Substitute quantified TypeVars throughout a type.
 fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
+    subst_type_impl(ty, subs, true)
+}
+
+thread_local! {
+    /// Pre-substitution OBJECT types that occur in a generic function's parameter positions (its own
+    /// params and every nested lambda's). A parameter annotation is an open structural type and the
+    /// checker never reseals it, so the specialisation must not either, nor the types derived from it
+    /// inside the body (`b["v"]`'s object type).
+    static FROZEN_OPEN: std::cell::RefCell<Vec<Type>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn collect_object_types(ty: &Type, out: &mut Vec<Type>) {
+    match ty {
+        Type::Object { fields, .. } => {
+            out.push(ty.clone());
+            for f in fields.values() { collect_object_types(f, out); }
+        }
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => collect_object_types(t, out),
+        Type::Map { key, value, .. } => { collect_object_types(key, out); collect_object_types(value, out); }
+        Type::FixedArray(ts) | Type::Union(ts) => for t in ts { collect_object_types(t, out) },
+        Type::Function { params, ret, .. } => { for p in params { collect_object_types(p, out); } collect_object_types(ret, out); }
+        _ => {}
+    }
+}
+
+fn collect_open_param_types(expr: &mut TypedExpr, out: &mut Vec<Type>) {
+    if let TypedExpr::Function { params, .. } = expr {
+        for p in params.iter() { collect_object_types(&p.ty, out); }
+    }
+    for_each_child_mut(expr, &mut |c| collect_open_param_types(c, out));
+}
+
+/// Scope guard: while alive, `types` are the frozen open-parameter object types (see `FROZEN_OPEN`).
+struct FrozenOpenGuard(Vec<Type>);
+impl FrozenOpenGuard {
+    fn new(types: Vec<Type>) -> Self {
+        FrozenOpenGuard(FROZEN_OPEN.with(|c| std::mem::replace(&mut *c.borrow_mut(), types)))
+    }
+}
+impl Drop for FrozenOpenGuard {
+    fn drop(&mut self) {
+        FROZEN_OPEN.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+fn is_frozen_open(ty: &Type) -> bool {
+    FROZEN_OPEN.with(|c| c.borrow().iter().any(|t| t == ty))
+}
+
+/// `seal`: reseal deferred anonymous records once their parameters are concrete (`Type::reseal_after_subst`,
+/// the rule shared with the checker). Function-type PARAMETERS recurse with `seal = false`.
+fn subst_type_impl(ty: &Type, subs: &HashMap<u32, Type>, seal: bool) -> Type {
     match ty {
         Type::TypeVar(id) => subs.get(id).cloned().unwrap_or_else(|| ty.clone()),
-        Type::Array(t) => Type::Array(Box::new(subst_type(t, subs))),
-        Type::Iterator(t) => Type::Iterator(Box::new(subst_type(t, subs))),
-        Type::Shared(t) => Type::Shared(Box::new(subst_type(t, subs))),
-        Type::Stream(t) => Type::Stream(Box::new(subst_type(t, subs))),
-        Type::Promise(t) => Type::Promise(Box::new(subst_type(t, subs))),
-        Type::Map { key, value, .. } => Type::Map { key: Box::new(subst_type(key, subs)), value: Box::new(subst_type(value, subs)), name: None },
-        Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(|t| subst_type(t, subs)).collect()),
+        Type::Array(t) => Type::Array(Box::new(subst_type_impl(t, subs, seal))),
+        Type::Iterator(t) => Type::Iterator(Box::new(subst_type_impl(t, subs, seal))),
+        Type::Shared(t) => Type::Shared(Box::new(subst_type_impl(t, subs, seal))),
+        Type::Stream(t) => Type::Stream(Box::new(subst_type_impl(t, subs, seal))),
+        Type::Promise(t) => Type::Promise(Box::new(subst_type_impl(t, subs, seal))),
+        Type::Map { key, value, .. } => Type::Map { key: Box::new(subst_type_impl(key, subs, seal)), value: Box::new(subst_type_impl(value, subs, seal)), name: None },
+        Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(|t| subst_type_impl(t, subs, seal)).collect()),
         Type::Union(ts) => {
             // Substituting a union's members can produce DUPLICATES or collapse to a single type.
             // The canonical case is `<T, D>(…): T | D` instantiated with `T = D` (e.g. `at(ints, i,
@@ -208,7 +260,7 @@ fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
             // would produce). Mirrors `Type::flatten_union` in lin-check.
             let mut flat: Vec<Type> = Vec::new();
             for t in ts {
-                let st = subst_type(t, subs);
+                let st = subst_type_impl(t, subs, seal);
                 match st {
                     Type::Union(inner) => {
                         for m in inner {
@@ -230,14 +282,20 @@ fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
                 Type::Union(flat)
             }
         }
-        Type::Object { fields, sealed, .. } => Type::Object {
-            fields: fields.iter().map(|(k, v)| (k.clone(), subst_type(v, subs))).collect(),
-            sealed: *sealed,
-            name: None,
-        },
+        Type::Object { fields, sealed, .. } => {
+            let new_fields: indexmap::IndexMap<String, Type> =
+                fields.iter().map(|(k, v)| (k.clone(), subst_type_impl(v, subs, seal))).collect();
+            // Reseal a deferred anonymous record (`{ "v": T }` -> `{ "v": P }`) with the rule shared
+            // with the checker, except where the checker keeps the record open: a parameter position.
+            if seal && !is_frozen_open(ty) {
+                Type::reseal_after_subst(*sealed, None, fields, new_fields)
+            } else {
+                Type::Object { fields: new_fields, sealed: *sealed, name: None }
+            }
+        }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
-            params: params.iter().map(|p| subst_type(p, subs)).collect(),
-            ret: Box::new(subst_type(ret, subs)),
+            params: params.iter().map(|p| subst_type_impl(p, subs, false)).collect(),
+            ret: Box::new(subst_type_impl(ret, subs, seal)),
             required: *required,
             lset: lset.clone(),
             opaque: *opaque,
@@ -1119,7 +1177,12 @@ fn monomorphize_inner(
         let origin = state.generics[&generic_slot].origin.clone();
         let mut func = state.generics[&generic_slot].func.clone();
         let span = func.span();
-        subst_expr(&mut func, &subs);
+        {
+            let mut frozen = Vec::new();
+            collect_open_param_types(&mut func, &mut frozen);
+            let _guard = FrozenOpenGuard::new(frozen);
+            subst_expr(&mut func, &subs);
+        }
         if let TypedExpr::Function { name, body, .. } = &mut func {
             *name = Some(spec_name.clone());
             // Rename inner named closures (e.g. `val inner = () => …` inside the generic body) so
@@ -3044,6 +3107,11 @@ fn repoint_call_native(
     spec_slot: usize,
     is_partial_app: bool,
 ) {
+    let mut frozen = Vec::new();
+    for p in params {
+        collect_object_types(&p.ty, &mut frozen);
+    }
+    let _frozen_guard = FrozenOpenGuard::new(frozen);
     let concrete_params: Vec<Type> = params.iter().map(|p| subst_type(&p.ty, subs)).collect();
     let mut concrete_ret = subst_type(ret_type, subs);
     // ADR-014 (reversed) mixed-family fix: a bare `Number` return whose value comes from arithmetic
@@ -3374,6 +3442,17 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             }
             *ret_type = subst_type(ret_type, subs);
             for c in captures.iter_mut() { c.ty = subst_type(&c.ty, subs); }
+        }
+        // A literal with spreads / computed keys is a BOXED object even when every field is
+        // concrete (`Type::object`, never `object_sealing`, in the checker): keep it unsealed.
+        TypedExpr::MakeObject { ty, spreads, computed_fields, .. } if !spreads.is_empty() || !computed_fields.is_empty() => {
+            let was_sealed = matches!(ty, Type::Object { sealed: true, .. });
+            *ty = subst_type(ty, subs);
+            if !was_sealed {
+                if let Type::Object { fields, sealed: true, .. } = ty {
+                    *ty = Type::object(std::mem::take(fields));
+                }
+            }
         }
         TypedExpr::MakeObject { ty, .. } | TypedExpr::MakeArray { ty, .. } => {
             *ty = subst_type(ty, subs);

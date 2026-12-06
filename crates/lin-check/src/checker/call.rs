@@ -2,7 +2,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::Expr;
 
 use super::Checker;
-use super::helpers::{apply_type_subs, empty_literal_kind, first_mutable_capture, first_non_transferable_capture, integer_range, is_definitely_non_transferable};
+use super::helpers::{apply_type_subs, apply_type_subs_sealing, empty_literal_kind, first_mutable_capture, first_non_transferable_capture, integer_range, is_definitely_non_transferable};
 use crate::resolve::{error_type, any_val_type};
 use crate::typed_ir::*;
 use crate::types::Type;
@@ -1474,9 +1474,9 @@ impl Checker {
                 let is_self_tail_call = prev_tail
                     && matches!(func, Expr::Ident(n, _) if Some(n.as_str()) == self.current_function.as_deref());
                 let concrete_ret = if is_self_tail_call {
-                    apply_type_subs(ret, &subs)
+                    apply_type_subs_sealing(ret, &subs)
                 } else {
-                    self.expand_named_aliases(&apply_type_subs(ret, &subs))
+                    self.expand_named_aliases(&apply_type_subs_sealing(ret, &subs))
                 };
                 let required = *required;
 

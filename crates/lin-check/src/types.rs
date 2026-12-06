@@ -292,6 +292,45 @@ impl Type {
         }
     }
 
+    /// THE single sealing rule applied after a substitution, shared by the checker (call RETURN types)
+    /// and the monomorphizer (`subst_type`), so the two cannot disagree about a record's
+    /// representation (#372).
+    ///
+    /// `Type::object_sealing` leaves a record UNSEALED when a field mentions a type parameter and
+    /// defers sealing to the point where the parameters become concrete. This is that point: `orig`
+    /// is the pre-substitution object and `new_fields` its already-substituted fields (inner records
+    /// were resealed first). It is sealed exactly when `object_sealing` would seal the concrete
+    /// annotation, but ONLY for records whose deferred fields are plain wrappers of a parameter
+    /// (`T`, `T[]`, or a nested such record): `{ "v": T }`, `{ "v": T[] }`, `{ "v": { "w": T } }`.
+    /// A record whose field merely CONTAINS a parameter inside a named generic's structure
+    /// (`Bus<T>`'s `Entry<T>[]`, a function type over `T`) keeps its deferred, unsealed form: named
+    /// generic values are passed to boxed (type-erased) fallbacks and to open parameters that expect
+    /// that layout, and the checker cannot tell such a record from an anonymous one by type alone.
+    pub fn reseal_after_subst(sealed: bool, name: Option<String>, orig: &IndexMap<String, Type>, new_fields: IndexMap<String, Type>) -> Type {
+        fn plain_wrapper(t: &Type) -> bool {
+            match t {
+                _ if !t.mentions_generic_or_named() => true,
+                Type::TypeVar(n) => *n != u32::MAX,
+                Type::Array(inner) => plain_wrapper(inner),
+                Type::Object { fields, .. } => fields.values().all(plain_wrapper),
+                _ => false,
+            }
+        }
+        let deferred = !sealed && !orig.is_empty() && orig.values().any(|f| f.mentions_generic_or_named());
+        if deferred
+            && orig.values().all(plain_wrapper)
+            && new_fields.values().all(|f| f.is_sealed_field() && !f.mentions_generic_or_named())
+        {
+            let t = Type::sealed_object(new_fields);
+            match name {
+                Some(n) => t.with_type_name(&n),
+                None => t,
+            }
+        } else {
+            Type::Object { fields: new_fields, sealed, name }
+        }
+    }
+
     /// Construct a SEALED (packed) object type: the unfolding of a named record-type declaration in
     /// `resolve.rs`, and (via `object_sealing`) an anonymous record type.
     pub fn sealed_object(fields: IndexMap<String, Type>) -> Type {

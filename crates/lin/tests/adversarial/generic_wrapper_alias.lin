@@ -1,0 +1,79 @@
+import { print } from "std/io"
+
+// #372: a packed record stored in a generic wrapper record `{ "v": T }` is the SAME record
+// (reference semantics): a write through the unwrapped value is visible through the original.
+type P = { "x": Int32, "name": String }
+type Box<T> = { "v": T }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+val wrapNamed = <T>(x: T): Box<T> => { "v": x }
+val wrapDeep = <T>(x: T): { "v": { "w": T } } => { "v": { "w": x } }
+val wrapArr = <T>(x: T): { "v": T[] } => { "v": [x] }
+val wrapFn = <T>(x: T): { "v": T, "f": (Int32) => Int32 } => { "v": x, "f": (n: Int32): Int32 => n + 7 }
+val wrapSpread = <T>(x: T, base: { "k": Int32 }): { "k": Int32, "v": T } => { ...base, "v": x }
+// A parameter `{ "v": T }` is an open structural type; a wider argument must keep its layout
+// (these two cases and the spread literal copy on master too: only read-correctness is asserted).
+val unwrap = <T>(b: { "v": T }): T => b["v"]
+val touch = <T>(b: { "v": T, "n": Int32 }): Int32 =>
+  b["n"] = 5
+  1
+
+val mk = (): P => { "x": 1, "name": "p" }
+
+val plain = (): Null =>
+  val a: P = mk()
+  val w = wrap(a)
+  val b: P = w["v"]
+  b["x"] = 99
+  print("plain ${a["x"]} ${w["v"]["x"]}")
+  null
+
+val named = (): Null =>
+  val a: P = mk()
+  val w = wrapNamed(a)
+  val b: P = w["v"]
+  b["x"] = 98
+  print("named ${a["x"]} ${w["v"]["x"]}")
+  null
+
+val deep = (): Null =>
+  val a: P = mk()
+  val w = wrapDeep(a)
+  w["v"]["w"]["x"] = 95
+  print("deep ${a["x"]}")
+  val z = wrapArr(a)
+  z["v"][0]["x"] = 94
+  print("arr ${a["x"]}")
+  null
+
+val fnField = (): Null =>
+  val a: P = mk()
+  val w = wrapFn(a)
+  w["v"]["x"] = 93
+  print("fn ${a["x"]} ${w["f"](1)}")
+  null
+
+val spread = (): Null =>
+  val a: P = mk()
+  val w = wrapSpread(a, { "k": 3 })
+  w["v"]["x"] = 92
+  print("spread ${w["v"]["x"]} ${w["k"]}")
+  null
+
+val params = (): Null =>
+  val a: P = mk()
+  val wide = {
+    "v": a,
+    "extra": 1,
+    "n": 0
+  }
+  val b: P = unwrap(wide)
+  b["x"] = 89
+  print("param ${b["x"]} ${touch(wide)}")
+  null
+
+plain()
+named()
+deep()
+fnField()
+spread()
+params()
