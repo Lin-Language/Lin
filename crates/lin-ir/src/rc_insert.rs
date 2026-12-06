@@ -638,7 +638,6 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
             }
             match &b.terminator {
                 Terminator::CondJump { cond: t, .. } | Terminator::Switch { val: t, .. } if *t == dst => continue 'ubox,
-                Terminator::TailCall { args, .. } if args.contains(&dst) => continue 'ubox,
                 _ => {}
             }
         }
@@ -1578,7 +1577,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
         }
         // a self tail call stores into parameter slots by the back edge's own protocol, which models plain
         // classes only
-        if c.is_union && has_tail_call {
+        if false && c.is_union && has_tail_call {
             mark(c, "boxed union in a tail-call function");
         }
     }
@@ -2300,6 +2299,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
             func.repr[t.0 as usize] = func.repr_of(*src);
         }
     }
+    let func_params_cls: Vec<Temp> = func.user_params().iter().map(|(p, _)| *p).collect();
     for (bid, c, keep, clones) in rewrites {
         let succ_phis: Option<BlockId> = match &func.block(bid).unwrap().terminator {
             Terminator::Jump(s) => Some(*s),
@@ -2320,10 +2320,29 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                 }
             }
         } else if let Some(b) = func.blocks.iter_mut().find(|b| b.id == bid) {
-            if let Terminator::Return(Some(t)) = &mut b.terminator {
-                if cls(*t) == Some(c) && keep == 0 {
-                    *t = clones[0];
+            let params_now: Vec<Temp> = func_params_cls.clone();
+            match &mut b.terminator {
+                Terminator::Return(Some(t)) => {
+                    if cls(*t) == Some(c) && keep == 0 {
+                        *t = clones[0];
+                    }
                 }
+                // a consumed tail argument is stored into its slot, which then owns the whole box: every consumer but the
+                // first `keep` gets its own clone (a pass-through parameter is not a consumer)
+                Terminator::TailCall { args, .. } => {
+                    let mut n = 0usize;
+                    for (i, a) in args.iter_mut().enumerate() {
+                        let pass_through = cls(*a).is_some() && params_now.get(i).is_some_and(|p| cls(*p) == cls(*a));
+                        if pass_through || cls(*a) != Some(c) {
+                            continue;
+                        }
+                        if n >= keep {
+                            *a = clones[n - keep];
+                        }
+                        n += 1;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2335,9 +2354,10 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
         .user_params()
         .iter()
         .enumerate()
-        .filter(|(_, (p, _))| cls(*p).is_some_and(|c| classes[c].ok() && !classes[c].immortal() && !classes[c].is_union))
+        .filter(|(_, (p, _))| cls(*p).is_some_and(|c| classes[c].ok() && !classes[c].immortal() ))
         .map(|(i, _)| i)
         .collect();
+    let new_temp_set: HashSet<Temp> = new_temps.iter().map(|(t, _)| *t).collect();
     let params: Vec<Temp> = func.user_params().iter().map(|(p, _)| *p).collect();
     for b in func.blocks.iter_mut() {
         if let Terminator::TailCall { args, fresh } = &mut b.terminator {
@@ -2347,7 +2367,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                 let pass_through = cls(a).is_some() && cls(a) == cls(params[i]);
                 if pass_through {
                     args[i] = params[i];
-                } else if cls(a).is_some_and(|c| classes[c].ok() && !classes[c].immortal()) {
+                } else if cls(a).is_some_and(|c| classes[c].ok() && !classes[c].immortal()) || new_temp_set.contains(&a) {
                     fresh.push(i);
                 }
             }
