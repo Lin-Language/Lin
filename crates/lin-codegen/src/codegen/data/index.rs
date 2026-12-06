@@ -842,7 +842,11 @@ impl<'ctx> Codegen<'ctx> {
             // slice pointer into the container, not heap-allocated separately. Net: both live paths
             // (TAG_MAP and TAG_RECORD) exit `inner_mrg` / the phi with exactly +1 owned reference.
             // For concrete result_ty the borrow unbox path is fine (scalar extracted before inner_mrg).
-            let map_result = if Self::is_union_type(result_ty) {
+            // A `T | Null` sealed-record result is PROJECTED below into the raw nullable struct (a fresh +1 or
+            // null) on every arm, like every other nullable-record read (#384): the borrowed map slot is
+            // projected directly, so it is not cloned into a box first.
+            let nr_result_fields = Self::nullable_sealed_record_type(result_ty).cloned();
+            let map_result = if nr_result_fields.is_none() && Self::is_union_type(result_ty) {
                 let clone_fn = self.get_or_declare_fn(
                     "lin_tagged_clone",
                     ptr_ty.fn_type(&[ptr_ty.into()], false),
@@ -865,7 +869,10 @@ impl<'ctx> Codegen<'ctx> {
             let inner_phi = self.builder.phi(ptr_ty, "ir_idx_inner_phi");
             inner_phi.add_incoming(&[(&map_result, map_exit), (&null_res, no)]);
             let inner_result_ptr = inner_phi.as_basic_value();
-            let inner_unboxed = self.unbox_tagged_val_to_type(inner_result_ptr, result_ty);
+            let inner_unboxed = match &nr_result_fields {
+                Some(fields) => self.nullable_record_from_borrowed_tagged(inner_result_ptr, fields),
+                None => self.unbox_tagged_val_to_type(inner_result_ptr, result_ty),
+            };
             // Uniform +1: the TAG_RECORD arm below returns an OWNED concrete heap result, so retain the
             // borrowed map interior here too (null-safe), keeping every arm at +1 (see (B) below).
             if !Self::is_union_type(result_ty) && Self::index_heap_result_needs_retain(result_ty) && inner_unboxed.is_pointer_value() {
@@ -897,7 +904,12 @@ impl<'ctx> Codegen<'ctx> {
             //     LinMap for a sum-node field — so it must NOT be returned borrowed). The TAG_MAP arm
             //     retains its borrowed interior the same way, so both arms hand back +1 and the IR
             //     lowering registers the result owned WITHOUT a second retain (#173).
-            let rec_unboxed = self.unbox_tagged_val_to_type(rec_box, result_ty);
+            let rec_unboxed = if nr_result_fields.is_some() {
+                // Owned box (or null) -> raw `T | Null`: project (fresh +1 struct / null) and drop the box.
+                self.finish_owned_box_result(rec_box, result_ty)
+            } else {
+                self.unbox_tagged_val_to_type(rec_box, result_ty)
+            };
             if !Self::is_union_type(result_ty) {
                 if Self::index_heap_result_needs_retain(result_ty) && rec_unboxed.is_pointer_value() {
                     self.emit_rc_retain_inline(rec_unboxed.into_pointer_value());

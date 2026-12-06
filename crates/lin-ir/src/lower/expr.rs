@@ -2547,7 +2547,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // PROJECTS it to the raw nullable struct (`finish_owned_box_result`), a fresh +1 (#187).
             let recv_is_array = matches!(&obj_ty_for_nr, Type::Array(_) | Type::FixedArray(_));
             let recv_is_open_obj = matches!(&obj_ty_for_nr, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(&key_ty_for_open);
-            if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array || recv_is_open_obj))
+            // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is the same: the tag-dispatch union
+            // read projects the field into a fresh +1 raw nullable struct on every arm (#384).
+            let recv_is_union_str = crate::repr::union_receiver_string_key(&obj_ty_for_nr, &key_ty_for_open);
+            if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array || recv_is_open_obj || recv_is_union_str))
                 || (recv_is_array && crate::repr::is_named_nullable_union(result_type))
             {
                 builder.register_owned(dst, result_type.clone());

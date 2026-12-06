@@ -826,7 +826,10 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // (codegen's array arm, #187), so it is a NullableRecord as well.
                 // A string-keyed read of an OPEN (unsealed) record field (a generic wrapper `{ "v": T }` with `T = P | Null`) is
                 // projected the same way (the concrete open-object arm of `compile_ir_index`).
-                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) {
+                // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is projected the same way
+                // (codegen's tag-dispatch union read finishes with the raw nullable struct, #384), so it is a
+                // NullableRecord too — never a boxed value that a packed record could meet at a phi unconverted.
+                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_receiver_string_key(obj_ty, key_ty) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
             } else if is_named_nullable_union(result_ty) && matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
@@ -2605,6 +2608,11 @@ mod tests {
         f.repr[0] = Repr::FlatNullable { scalar: Type::Int32 };
         assert_eq!(verify_flat_nullable(&f).len(), 1);
     }
+}
+
+/// A string-keyed read of a (non-map) union receiver: codegen's tag-dispatch union read (TAG_MAP / TAG_RECORD).
+pub fn union_receiver_string_key(obj_ty: &Type, key_ty: &Type) -> bool {
+    matches!(obj_ty, Type::Union(_)) && !index_receiver_is_map(obj_ty) && matches!(key_ty, Type::Str | Type::StrLit(_))
 }
 
 /// True when an `Index` receiver of this static type is a typed `{ K: V }` map, or a union made only
