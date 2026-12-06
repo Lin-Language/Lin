@@ -1770,6 +1770,12 @@ pub(crate) fn coerce_if_branch(
     if is_nullable_sealed_record(result_type) {
         if matches!(value_ty, Type::Null) {
             let v = coerce_to_slot_type(raw, value_ty, result_type, builder);
+            // A `Null`-narrowed READ of a nullable record (`if v == null then v else v`) is null at runtime, but the other arm
+            // carries a +1: take the same (null-safe, no-op) reference here so both phi operands hold one and the merge's single
+            // release is balanced on every path (the exact verifier saw a borrowed parameter against an owned value)
+            if !builder.is_const_def(v) && !builder.is_owned_in_current_scope(v) {
+                builder.emit(Instruction::Retain { val: v, ty: result_type.clone() });
+            }
             return (v, vec![v, raw], true);
         }
         if !type_repr_differs(value_ty, result_type) {

@@ -1546,6 +1546,12 @@ impl FuncBuilder {
         false
     }
 
+    /// Is `t` a freshly materialised constant (a `Null` literal)? A value that is not (a parameter, a slot read) carries its
+    /// own count in the exact ownership model.
+    fn is_const_def(&self, t: Temp) -> bool {
+        self.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == t))
+    }
+
     fn is_owned_in_current_scope(&self, t: Temp) -> bool {
         self.scope_owned
             .last()

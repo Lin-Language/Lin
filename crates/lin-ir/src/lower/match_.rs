@@ -1046,7 +1046,21 @@ pub(crate) fn lower_match(
             if is_nullable_sealed_record(&scrut_ty) {
                 if arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut {
                     nullable_reread_arms += 1;
-                } else if !matches!(arm_ty, Type::Null) {
+                    if matches!(arm_ty, Type::Null) && !builder.is_const_def(arm_val) && !builder.is_owned_in_current_scope(arm_val) {
+                        // the `is Null => u` arm: null at runtime, but it takes the same null-safe reference as the others
+                        builder.emit(Instruction::Retain { val: arm_val, ty: result_type.clone() });
+                    }
+                } else if matches!(arm_ty, Type::Null) {
+                    // a `Null`-narrowed read of the scrutinee: null at runtime, but it takes the same null-safe reference as the
+                    // other arms so every merge operand holds one (see `coerce_if_branch`)
+                    if !builder.is_const_def(arm_val) && !builder.is_owned_in_current_scope(arm_val) {
+                        builder.emit(Instruction::Retain { val: arm_val, ty: result_type.clone() });
+                    }
+                } else if builder.is_owned_in_current_scope(arm_val) || builder.is_owned_in_current_scope(arm_raw) {
+                    // a value this arm owns (a narrowed re-read with its own retain, a fresh literal): its +1 is kept across the
+                    // arm's scope pop, so the merge must own it
+                    nullable_reread_arms += 1;
+                } else {
                     nullable_other_arms += 1;
                 }
             }
