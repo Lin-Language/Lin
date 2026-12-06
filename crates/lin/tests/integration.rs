@@ -43598,3 +43598,39 @@ f()
         }
     }
 }
+
+/// Review of #346: a closure / lambda whose body ends in a call that forwards its union argument (`frozen(x)`), called
+/// directly, through a function-typed parameter (`apply(f, x)`) and as a `map` callback. The indirect-call guard must
+/// not be stripped where a function of the program may hand back its argument's shell (a double free under ASan). `frozen`
+/// seals its graph immortal, so the leak detector is off; every other error is fatal. Default path and insertion pass.
+#[test]
+fn test_union_forwarding_callee_through_indirect_calls_is_not_double_freed() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { frozen } from "std/async"
+import { map } from "std/iter"
+
+type V = Int32 | String
+
+val apply = (f: (V) => V, x: V): V => f(x)
+val viaApply = (n: Int32): V => apply((x: V): V => frozen(x), "ap${n}")
+
+val run = (n: Int32): Int32 =>
+  val g: (V) => V = (x: V): V => frozen(x)
+  print(toString(g("a${length([1])}")))
+  val vs: V[] = ["p${n}", 2, "q${n}"]
+  val ws = vs.map((x: V): V => frozen(x))
+  print(toString(viaApply(n)))
+  length(ws)
+
+print(toString(run(1)))
+"#;
+    let base = run_asan_case(src, false, false, false).expect("default build");
+    for insert in [false, true] {
+        if let Some(out) = run_asan_case(src, true, insert, false) {
+            assert_eq!(base, out, "insert={insert}");
+        }
+    }
+    assert_eq!(base, run_asan_case(src, false, true, false).expect("insert build"));
+}

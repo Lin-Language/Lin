@@ -773,6 +773,9 @@ pub struct LinFunction {
     /// the function's own class); consuming it whole first takes the payload reference with a `Retain` of the box.
     /// The exact verifier follows this model instead of the lowerer's "the box owns its payload".
     pub alias_boxes: HashMap<Temp, Temp>,
+    /// Set by `box_shell`: a `Return` operand of this function may be (an alias of) one of its union parameters, so
+    /// a caller must not assume the result is a box distinct from its arguments.
+    pub ret_may_alias: bool,
 }
 
 impl LinFunction {

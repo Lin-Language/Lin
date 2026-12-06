@@ -1817,6 +1817,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         }
     }
 
@@ -1868,6 +1869,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         }
     }
 
@@ -1929,6 +1931,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         }
     }
 
@@ -2290,6 +2293,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -2368,6 +2372,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         }
     }
 
@@ -2445,6 +2450,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -2518,6 +2524,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         }
     }
 
@@ -2567,6 +2574,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         }
     }
 
@@ -2818,6 +2826,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         };
 
         // Verify that t0 IS live_out of block 1 (the liveness gate would block without
@@ -2899,6 +2908,7 @@ mod tests {
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
+            ret_may_alias: false,
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &named_conv_map);
