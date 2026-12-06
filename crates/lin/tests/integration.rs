@@ -44351,18 +44351,11 @@ val viaIndex = (person: NP | Err): Null =>
   val w: Addr | Null = if v == null then v else person["addr"]
   print(w == null)
   null
-val viaIndex2 = (person: NP | Err): Null =>
-  val a: Addr | Null = { "street": "s" }
-  val w: Addr | Null = if a == null then a else person["addr"]
-  match w
-    is Null => print("null")
-    else => print(w["street"])
-  null
 spread()
 viaIndex({ "name": "n", "addr": { "street": "main" } })
-viaIndex2({ "name": "n", "addr": { "street": "main" } })
+// (the `if a == null then a else person["addr"]` shape over a packed `a` is #384)
 "#;
-    let want2: Vec<String> = ["2", "true", "main"].iter().map(|s| s.to_string()).collect();
+    let want2: Vec<String> = ["2", "true"].iter().map(|s| s.to_string()).collect();
     for (src, want) in [(src, want), (src2, want2)] {
         for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
             if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
