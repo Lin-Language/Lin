@@ -43401,14 +43401,22 @@ val widen = (): Null =>
   print(next["x"])
   print(prev["name"])
   null
+val reverse = (): Null =>
+  val prev: P = { "x": 5, "name": "t" }
+  val u: P | Null = prev
+  val next: P = if u == null then prev else u
+  print(next["x"])
+  null
 viaIf()
 viaMatch()
 widen()
+reverse()
 "#;
-    let want: Vec<String> = ["2", "3", "4", "s"].iter().map(|s| s.to_string()).collect();
+    let want: Vec<String> = ["2", "3", "4", "s", "5"].iter().map(|s| s.to_string()).collect();
     // No `LIN_VERIFY_RC=exact` and no leak detector: the exact verifier and LeakSanitizer both
     // report these shapes (also in their parameter form, which this fix does not touch) for a
-    // separate lowering-level retain/release imbalance on a phi whose two arms are one value.
+    // separate lowering-level retain/release imbalance on a phi whose two arms are one value
+    // (#377; see the `#[ignore]`d `_exact_and_leaks` variant below).
     let ws = workspace_root();
     for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
         if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
@@ -43449,5 +43457,28 @@ widen()
         );
         let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
         assert_eq!(got, want, "asan={asan} insert={insert}");
+    }
+}
+
+/// #377: the same shapes under the exact ownership verifier and the leak detector. Ignored until the
+/// retain/release imbalance on a phi whose two arms are one value is fixed.
+#[test]
+#[ignore = "#377: leak / exact-verifier finding on a phi whose arms are the same nullable record"]
+fn test_nullable_record_same_value_on_both_arms_of_null_join_exact_and_leaks() {
+    let src = r#"import { print } from "std/io"
+type P = { "x": Int32, "name": String }
+val viaMatch = (): Null =>
+  val u: P | Null = { "x": 3, "name": "r" }
+  val v: P | Null = match u
+    is Null => u
+    else => u
+  print(v["x"])
+  null
+viaMatch()
+"#;
+    for (asan, insert) in [(true, false), (true, true)] {
+        if let Some(out) = run_asan_case(src, asan, insert, true) {
+            assert_eq!(out, vec!["3".to_string()], "asan={asan} insert={insert}");
+        }
     }
 }

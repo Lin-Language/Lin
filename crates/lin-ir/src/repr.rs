@@ -481,14 +481,28 @@ fn seeds_same_pointer(a: &Repr, b: &Repr) -> bool {
     }
 }
 
-/// `true` iff phi incoming `t` is a packed record flowing into a nullable-record phi `dst` (see
-/// `seeds_same_pointer`): the edge is a representation-compatible identity, not a carry edge.
-fn phi_incoming_split(func: &LinFunction, dst: Temp, t: Temp) -> bool {
-    let (Some(dt), Some(it)) = (func.temp_types.get(&dst), func.temp_types.get(&t)) else { return false };
-    matches!(
-        (type_seed(it), type_seed(dt)),
-        (Repr::Packed(Layout::PackedStruct { .. }), Repr::Packed(Layout::NullableRecord { .. }))
-    ) && seeds_same_pointer(&type_seed(it), &type_seed(dt))
+/// The sealed-record shape a type is seeded with, without building a `Repr`: `(nullable, fields)`
+/// for a full-field `P | Null` (NullableRecord) or a sealed `P` (PackedStruct). The Named-alias
+/// nullable form (`Tree | Null`, empty fields) is deliberately NOT a shape: it cannot be checked
+/// against a packed record's fields here.
+fn record_shape(ty: &Type) -> Option<(bool, &IndexMap<String, Type>)> {
+    if let Some(f) = nullable_sealed_record(ty) {
+        return Some((true, f));
+    }
+    sealed_fields(ty).map(|f| (false, f))
+}
+
+/// `true` iff a carry edge between temps `a` and `b` joins a packed record `P` with its nullable form
+/// `P | Null` (in EITHER direction) over the very same fields — the same pointer under two reprs
+/// (PackedStruct vs NullableRecord). Such an edge must not be a carry edge: unifying would widen the
+/// packed producer's `MakeObject` to NullableRecord (#367), or narrow a nullable value to a packed
+/// one. Each side keeps its own repr; codegen needs no conversion (both are the raw pointer).
+fn record_edge_split(func: &LinFunction, a: Temp, b: Temp) -> bool {
+    let (Some(ta), Some(tb)) = (func.temp_types.get(&a), func.temp_types.get(&b)) else { return false };
+    match (record_shape(ta), record_shape(tb)) {
+        (Some((na, fa)), Some((nb, fb))) => na != nb && fa == fb,
+        _ => false,
+    }
 }
 
 /// Compute the per-temp representation table for one function. Single-pass union-find over carry
@@ -536,7 +550,7 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
         }
     };
     let mut split_sum_defs: Vec<Temp> = Vec::new();
-    let mut split_record_phis: Vec<Temp> = Vec::new();
+    let mut split_record_defs: Vec<Temp> = Vec::new();
     for block in &func.blocks {
         for instr in &block.instructions {
             match instr {
@@ -551,21 +565,26 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
                         }
                     }
                 }
-                // A `P` (PackedStruct) incoming into a `P | Null` (NullableRecord) phi — typically the
-                // narrowed-to-Null arm of `if v == null then v else ...`, which reuses the packed
-                // `val` temp while the other arm Coerces it — is the same pointer under two reprs.
-                // Unifying would widen that producer's MakeObject to NullableRecord (declared-vs-
-                // resolved violation; #367), so leave it out of the phi's class like the TailCall
-                // edge below.
+                // A packed `P` flowing into a `P | Null` phi (or the reverse) — typically the narrowed
+                // arm of `if v == null then v else ...`, which reuses the packed `val` temp while the
+                // other arm Coerces it — is the same pointer under two reprs (see `record_edge_split`).
+                // Leave those edges out of the phi's class like the TailCall edge below.
                 Instruction::Phi { dst, incomings, .. }
-                    if incomings.iter().any(|(t, _)| phi_incoming_split(func, *dst, *t)) =>
+                    if incomings.iter().any(|(t, _)| record_edge_split(func, *dst, *t)) =>
                 {
-                    split_record_phis.push(*dst);
+                    split_record_defs.push(*dst);
                     for (t, _) in incomings {
-                        if !phi_incoming_split(func, *dst, *t) {
+                        if !record_edge_split(func, *dst, *t) {
                             uf.union(*dst, *t);
                         }
                     }
+                }
+                // The same for a `Copy`/`Bind` between the two forms, so the packed producer is not
+                // pulled back into the nullable class one hop away.
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. }
+                    if record_edge_split(func, *dst, *src) =>
+                {
+                    split_record_defs.push(*dst);
                 }
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } if ns_vs_sum(*dst, *src) => {
                     split_sum_defs.push(*dst);
@@ -618,12 +637,23 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
             seeds[t.0 as usize] = Repr::Packed(Layout::SumNode { sum_ty: ty });
         }
     }
-    // A phi whose every incoming was split off (both arms the same packed temp: `match u is Null
-    // => u else => u`) has no seeded class member: its repr is its type's (NullableRecord).
-    for t in split_record_phis {
-        if matches!(seeds[t.0 as usize], Repr::Unknown) {
-            if let Some(ty) = func.temp_types.get(&t) {
-                seeds[t.0 as usize] = type_seed(ty);
+    // A def whose record edge was split off (see `record_edge_split`) may be left with no seeded
+    // class member (`match u is Null => u else => u`: both arms are the one packed temp): its repr is
+    // then its type's. A class that already has a seeded member keeps that one — seeding the def too
+    // could disagree with it (an empty-field Named alias vs a full-field record) and trip the
+    // declared-vs-resolved check.
+    if !split_record_defs.is_empty() {
+        let mut seeded_roots: HashSet<u32> = (0..func.temp_count)
+            .filter(|t| !matches!(seeds[*t as usize], Repr::Unknown))
+            .map(|t| uf.find_raw(t))
+            .collect();
+        for t in split_record_defs {
+            let root = uf.find_raw(t.0);
+            if matches!(seeds[t.0 as usize], Repr::Unknown) && !seeded_roots.contains(&root) {
+                if let Some(ty) = func.temp_types.get(&t) {
+                    seeds[t.0 as usize] = type_seed(ty);
+                    seeded_roots.insert(root);
+                }
             }
         }
     }
@@ -1676,6 +1706,133 @@ mod tests {
             }
             assert!(declared_violations(&f, &a).is_empty());
         }
+    }
+
+    // ---- #367: a packed record meeting its nullable form across a carry edge ----
+
+    fn rec_pn() -> (Type, Type) {
+        let p = sealed(pt_fields());
+        (p.clone(), Type::Union(vec![p, Type::Null]))
+    }
+
+    /// Temps 0, 1: Int32 constants; temp 2: the packed `MakeObject` of `p`.
+    fn packed_prologue(p: &Type) -> Vec<Instruction> {
+        vec![
+            Instruction::Const { dst: Temp(0), val: Const::Int(1, Type::Int32) },
+            Instruction::Const { dst: Temp(1), val: Const::Int(2, Type::Int32) },
+            Instruction::MakeObject {
+                dst: Temp(2),
+                fields: vec![("x".into(), Temp(0)), ("y".into(), Temp(1))],
+                spreads: vec![],
+                computed_fields: vec![],
+                order: vec![],
+                ty: p.clone(),
+                stack: false,
+            },
+        ]
+    }
+
+    fn with_types(mut f: LinFunction, types: &[(u32, Type)]) -> LinFunction {
+        for (t, ty) in types {
+            f.temp_types.insert(Temp(*t), ty.clone());
+        }
+        f
+    }
+
+    fn assert_packed_and_nullable(f: &LinFunction, packed: u32, nullable: u32) {
+        let a = analyze_detailed(f);
+        assert!(declared_violations(f, &a).is_empty(), "{:?}", declared_violations(f, &a));
+        assert!(matches!(a.result[packed as usize], Repr::Packed(Layout::PackedStruct { .. })), "{:?}", a.result);
+        assert!(matches!(a.result[nullable as usize], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
+    }
+
+    /// `match u is Null => u else => u`: BOTH incomings of the nullable phi are the one packed temp.
+    #[test]
+    fn nullable_phi_over_the_same_packed_temp_keeps_both_reprs() {
+        let (p, pn) = rec_pn();
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Phi { dst: Temp(3), ty: pn.clone(), incomings: vec![(Temp(2), BlockId(0)), (Temp(2), BlockId(1))] });
+        let f = with_types(func_of(instrs, Some(Temp(3)), 4, vec![]), &[(0, Type::Int32), (1, Type::Int32), (2, p), (3, pn)]);
+        assert_packed_and_nullable(&f, 2, 3);
+    }
+
+    /// `if v == null then v else v`: the packed temp on one arm, its `Coerce` to the nullable form
+    /// on the other.
+    #[test]
+    fn nullable_phi_over_packed_and_its_coerce_keeps_both_reprs() {
+        let (p, pn) = rec_pn();
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Coerce { dst: Temp(3), src: Temp(2), from_ty: p.clone(), to_ty: pn.clone() });
+        instrs.push(Instruction::Phi { dst: Temp(4), ty: pn.clone(), incomings: vec![(Temp(2), BlockId(0)), (Temp(3), BlockId(1))] });
+        let f = with_types(func_of(instrs, Some(Temp(4)), 5, vec![]), &[(0, Type::Int32), (1, Type::Int32), (2, p), (3, pn.clone()), (4, pn)]);
+        assert_packed_and_nullable(&f, 2, 4);
+    }
+
+    /// The reverse direction: a `P | Null` incoming (an uncoerced narrowed arm) into a phi typed `P`.
+    #[test]
+    fn packed_phi_over_a_nullable_incoming_keeps_both_reprs() {
+        let (p, pn) = rec_pn();
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Phi { dst: Temp(4), ty: p.clone(), incomings: vec![(Temp(3), BlockId(0)), (Temp(2), BlockId(1))] });
+        let f = with_types(
+            func_of(instrs, Some(Temp(4)), 5, vec![(Temp(3), pn)]),
+            &[(0, Type::Int32), (1, Type::Int32), (2, p.clone()), (4, p)],
+        );
+        assert_packed_and_nullable(&f, 4, 3);
+        let a = analyze_detailed(&f);
+        assert!(matches!(a.result[2], Repr::Packed(Layout::PackedStruct { .. })));
+    }
+
+    /// A `Copy`/`Bind` between the two forms must not pull the `MakeObject` into the nullable class.
+    #[test]
+    fn copy_and_bind_between_packed_and_nullable_keep_both_reprs() {
+        let (p, pn) = rec_pn();
+        for bind in [false, true] {
+            let mut instrs = packed_prologue(&p);
+            instrs.push(if bind {
+                Instruction::Bind { dst: Temp(3), src: Temp(2), ty: pn.clone() }
+            } else {
+                Instruction::Copy { dst: Temp(3), src: Temp(2) }
+            });
+            let f = with_types(func_of(instrs, Some(Temp(3)), 4, vec![]), &[(0, Type::Int32), (1, Type::Int32), (2, p.clone()), (3, pn.clone())]);
+            assert_packed_and_nullable(&f, 2, 3);
+        }
+    }
+
+    /// A split phi that shares its class with an empty-field (Named-alias) nullable member must not be
+    /// type-seeded on its own: its full-field seed would disagree with the class's resolved repr.
+    #[test]
+    fn split_phi_is_not_seeded_when_its_class_already_has_a_seed() {
+        let (p, pn) = rec_pn();
+        let named_nullable = Type::Union(vec![Type::Named("Tree".into()), Type::Null]);
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Phi { dst: Temp(4), ty: pn, incomings: vec![(Temp(2), BlockId(0)), (Temp(3), BlockId(1))] });
+        let f = with_types(
+            func_of(instrs, Some(Temp(4)), 5, vec![(Temp(3), named_nullable)]),
+            &[(0, Type::Int32), (1, Type::Int32), (2, p), (4, rec_pn().1)],
+        );
+        let a = analyze_detailed(&f);
+        assert!(declared_violations(&f, &a).is_empty(), "{:?}", declared_violations(&f, &a));
+    }
+
+    /// The Named-alias nullable form (empty fields) is not provably the same layout as an arbitrary
+    /// packed record, so it is NOT split off: it keeps its previous carry behaviour.
+    #[test]
+    fn record_edge_split_ignores_the_named_alias_form_and_different_fields() {
+        let (p, pn) = rec_pn();
+        let named_nullable = Type::Union(vec![Type::Named("Tree".into()), Type::Null]);
+        let mut other = IndexMap::new();
+        other.insert("z".to_string(), Type::Int32);
+        let q = sealed(other);
+        let mut f = func_of(vec![], None, 4, vec![]);
+        for (t, ty) in [(0u32, p), (1, pn), (2, named_nullable), (3, q)] {
+            f.temp_types.insert(Temp(t), ty);
+        }
+        assert!(record_edge_split(&f, Temp(0), Temp(1)));
+        assert!(record_edge_split(&f, Temp(1), Temp(0)));
+        assert!(!record_edge_split(&f, Temp(0), Temp(2)), "named alias is unverifiable");
+        assert!(!record_edge_split(&f, Temp(1), Temp(3)), "different fields");
+        assert!(!record_edge_split(&f, Temp(0), Temp(0)), "same form");
     }
 
     #[test]
