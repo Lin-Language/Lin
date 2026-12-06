@@ -43414,3 +43414,26 @@ print(toString(nested(4)))
 print(toString(length(keys({ "a": 1, "b": 2 }))))
 "#);
 }
+
+/// Boxed unions as classes: a `reduce` over an empty-array seed boxes the accumulator; the unboxed result is an alias of
+/// the box's payload that is stored in an immutable global (a class the pass leaves to the lowerer), so the accumulator
+/// box must stay with the lowerer too (it used to be released before the alias's last use).
+#[test]
+fn test_rc_insert_union_unbox_alias_of_an_untaken_result_keeps_the_box() {
+    assert_union_case(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+import { push, length } from "std/array"
+val nums = ["a", "b", "b"]
+val out = nums.reduce([], (acc: String[], x) =>
+  acc.push("${x}!")
+  acc
+)
+print(out)
+val ints = [1, 2, 3].reduce([], (acc: Int64[], x) =>
+  acc.push(x * 2)
+  acc
+)
+print(length(ints))
+print(ints[2])
+"#);
+}

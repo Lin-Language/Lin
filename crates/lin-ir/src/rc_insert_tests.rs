@@ -1109,3 +1109,39 @@ fn guarded_frees_against_an_indirect_call_result_are_resolved() {
     assert!(matches!(ins[3], Instruction::FreeBoxShell { val: Temp(2) }), "{ins:?}");
     assert!(matches!(ins[4], Instruction::Release { val: Temp(2), .. }), "{ins:?}");
 }
+
+/// A `CloneBox` of a borrowed union read that is only read (every use a borrow) is a view of the container: when
+/// nothing may mutate or free the container while it is live the clone is just an alias of the read (what
+/// `rc_elide`'s clone elision gives the lowerer's single release); when a call intervenes the clone is kept and
+/// released on its own.
+#[test]
+fn a_clone_of_a_borrowed_union_read_that_is_only_read_is_an_alias_unless_a_call_intervenes() {
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    let mp = Type::Map { key: Box::new(Type::Str), value: Box::new(u.clone()), name: None };
+    let tag = |d: u32, v: u32| Instruction::CallIntrinsic { dst: Temp(d), intrinsic: Intrinsic::GetTag, args: vec![Temp(v)], ret_ty: Type::Int64 };
+    let build = |with_call: bool| {
+        let mut instrs = vec![
+            Instruction::MakeObject { dst: Temp(0), fields: vec![], spreads: vec![], computed_fields: vec![], order: vec![], ty: mp.clone(), stack: false },
+            Instruction::Const { dst: Temp(1), val: Const::Str("k".into()) },
+            Instruction::Index { dst: Temp(2), object: Temp(0), key: Temp(1), obj_ty: mp.clone(), key_ty: Type::Str, result_ty: u.clone(), nonneg: false, proven_inbounds: false },
+            Instruction::CloneBox { dst: Temp(3), src: Temp(2), ty: u.clone() },
+        ];
+        if with_call {
+            instrs.push(Instruction::Call { dst: Temp(5), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: Type::Null });
+        }
+        instrs.push(tag(4, 3));
+        instrs.push(Instruction::Release { val: Temp(3), ty: u.clone() });
+        let t = vec![(Temp(0), mp.clone()), (Temp(1), Type::Str), (Temp(2), u.clone()), (Temp(3), u.clone()), (Temp(4), Type::Int64), (Temp(5), Type::Null)];
+        run_one(func(vec![blk(0, instrs, Terminator::Return(Some(Temp(4))))], vec![], t, Type::Int64))
+    };
+    let f = build(false);
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { .. })), 0, "{f:#?}");
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::Copy { dst: Temp(3), src: Temp(2) })), 1, "{f:#?}");
+    // the container outlives the aliased read: it is released after the last read, not before
+    let rel_map = f.blocks[0].instructions.iter().position(|i| matches!(i, Instruction::Release { val: Temp(0), .. })).unwrap();
+    let read = f.blocks[0].instructions.iter().position(|i| matches!(i, Instruction::CallIntrinsic { .. })).unwrap();
+    assert!(rel_map > read, "{f:#?}");
+    let f = build(true);
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { dst: Temp(3), .. })), 1, "{f:#?}");
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::Release { val: Temp(3), .. })), 1, "{f:#?}");
+}

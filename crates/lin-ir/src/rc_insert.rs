@@ -383,6 +383,11 @@ pub(crate) struct Cx<'a> {
     /// whose every use is in the union use table. `box temp -> the payload temp`; every use of the box is also
     /// a borrow of the payload, which therefore outlives it.
     ubox_payload: HashMap<Temp, Temp>,
+    /// `CloneBox` results that are only read at an instant (every use is a borrow): `clone temp -> the container
+    /// its source was read out of`. Such a clone is a VIEW of the container: kept as a real clone only if it is live
+    /// across something that may mutate or free the container (it then owns its own box), else turned into a plain
+    /// alias of the read, which is what `rc_elide`'s clone elision would do for the lowerer's single release.
+    clone_views: HashMap<Temp, Temp>,
 }
 
 impl Cx<'_> {
@@ -601,7 +606,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
     }
     let temps: Vec<Temp> = uf.parent.keys().copied().collect();
     let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
-    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new() };
+    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new(), clone_views: HashMap::new() };
     // Union boxes of a string / array / map that are classes of their own: every use is in the union use table
     // (borrowing calls, a payload store, a return, a phi, ...), none is a guarded or unaudited one.
     let mut ubox_payload: HashMap<Temp, Temp> = HashMap::new();
@@ -767,7 +772,34 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a HashMap<FuncId, usize>) -> Cx<'a>
     }
     let mut owner_boxes = owner_boxes(func, &box_parent);
     owner_boxes.retain(|b| !ubox_payload.contains_key(b));
-    Cx { arity, box_parent, shelled, alias_root, owner_boxes, ubox_payload }
+    // clones of a modelled read that are only borrowed
+    let mut clone_views: HashMap<Temp, Temp> = HashMap::new();
+    let cx1 = Cx { arity, box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new() };
+    'cv: for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        let Instruction::CloneBox { dst, src, .. } = i else { continue };
+        let (Some(container), true) = (box_parent.get(dst).copied(), is_union(func, *dst) && is_union(func, *src) && box_parent.contains_key(src)) else { continue };
+        if def_count.get(dst) != Some(&1) || !(is_rc(func, container) || is_union(func, container)) {
+            continue;
+        }
+        for b in &func.blocks {
+            for u in &b.instructions {
+                if !crate::liveness::instr_use_def(u).0.contains(dst) {
+                    continue;
+                }
+                if matches!(u, Instruction::Phi { .. }) || uses_of(func, u, &cx1).iter().any(|(t, k)| t == dst && *k != Use::Borrow) {
+                    continue 'cv;
+                }
+            }
+            match &b.terminator {
+                Terminator::Return(Some(t)) if t == dst => continue 'cv,
+                Terminator::CondJump { cond: t, .. } | Terminator::Switch { val: t, .. } if t == dst => continue 'cv,
+                Terminator::TailCall { args, .. } if args.contains(dst) => continue 'cv,
+                _ => {}
+            }
+        }
+        clone_views.insert(*dst, container);
+    }
+    Cx { arity, box_parent, shelled, alias_root, owner_boxes, ubox_payload, clone_views }
 }
 
 /// What the definition of a boxed-union temp gives the function.
@@ -821,9 +853,12 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
                 _ => Def::Unknown("union intrinsic result"),
             }
         }
-        CloneBox { src, .. } => {
+        CloneBox { dst, src, .. } => {
             if is_union(func, *src) && matches!(func.repr_of(*src), crate::repr::Repr::Boxed(_)) {
-                Def::Owned
+                match cx.clone_views.get(dst) {
+                    Some(container) => Def::View(*container),
+                    None => Def::Owned,
+                }
             } else {
                 Def::Unknown("clone of a non-box")
             }
@@ -1305,6 +1340,8 @@ struct Class {
     is_union: bool,
     /// For an alias box: the class of the payload it borrows.
     payload: Option<usize>,
+    /// A `CloneBox` that is only read (see `Cx::clone_views`): a view that keeps its clone only when pinned.
+    clone_view: bool,
 }
 
 impl Class {
@@ -1322,7 +1359,7 @@ impl Class {
     }
     /// The definition takes a reference right after the read.
     fn pin_at_def(&self) -> bool {
-        matches!(self.def, Some(Def::RetainAtDef)) || ((self.parent.is_some() || matches!(self.def, Some(Def::Root))) && self.pinned)
+        matches!(self.def, Some(Def::RetainAtDef)) || ((self.parent.is_some() || matches!(self.def, Some(Def::Root))) && self.pinned && !self.clone_view)
     }
     fn immortal(&self) -> bool {
         matches!(self.def, Some(Def::Immortal))
@@ -1414,7 +1451,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     }
     let n = root_id.len();
     let mut classes: Vec<Class> = (0..n)
-        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None })
+        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None, clone_view: false })
         .collect();
     for &t in &rc_temps {
         if is_union(func, t) {
@@ -1457,6 +1494,9 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                         classes[c].rep = Some(t);
                         if let (Def::Root, Instruction::GlobalValGet { slot, .. }) = (d, i) {
                             classes[c].root_slot = Some(*slot);
+                        }
+                        if matches!(i, Instruction::CloneBox { .. }) && classes[c].is_union && matches!(d, Def::View(_)) {
+                            classes[c].clone_view = true;
                         }
                         if d == Def::AliasBox {
                             classes[c].payload = cx.ubox_payload.get(&t).and_then(|p| cls(*p));
@@ -1600,6 +1640,25 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
                                 classes[pc].bad = Some("unbox alias of a read is not taken");
                                 changed = true;
                             }
+                        }
+                    }
+                }
+            }
+        }
+        // The same for a union class this pass would release at the last use of a BORROWED result read out of it (an
+        // unbox, a borrowing intrinsic): an alias of its payload that the lowerer frees on its own schedule (its class
+        // is not taken, so the pass does not pin it) may be used after that release, so the box stays with the lowerer.
+        for b in &func.blocks {
+            for i in &b.instructions {
+                let aliased_bad = defs_of(func, i, cx).iter().any(|(t, d)| *d == Def::RetainAtDef && cls(*t).is_some_and(|c| classes[c].bad.is_some()));
+                if !aliased_bad {
+                    continue;
+                }
+                for (u, _) in uses_of(func, i, cx) {
+                    if let Some(sc) = cls(u) {
+                        if classes[sc].is_union && classes[sc].bad.is_none() {
+                            classes[sc].bad = Some("borrowed read of a union is not taken");
+                            changed = true;
                         }
                     }
                 }
@@ -2300,6 +2359,17 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &HashMap<
     stats.releases += n_rel;
     func.rc_inserted = true;
     func.read_parent = cx.box_parent.clone();
+    // A clone that is only read and is not live across a mutation / free of its container is just the read: an alias,
+    // no box of its own (the class holds no token; every use of it is also a use of the container).
+    for b in func.blocks.iter_mut() {
+        for i in b.instructions.iter_mut() {
+            if let Instruction::CloneBox { dst, src, .. } = i {
+                if cls(*dst).is_some_and(|c| classes[c].ok() && classes[c].clone_view && !classes[c].pinned) {
+                    *i = Instruction::Copy { dst: *dst, src: *src };
+                }
+            }
+        }
+    }
     func.alias_boxes = cx.ubox_payload.iter().filter(|(b, _)| cls(**b).is_some_and(|c| classes[c].ok())).map(|(b, p)| (*b, *p)).collect();
 }
 
