@@ -943,6 +943,7 @@ impl Checker {
                             ret: Box::new(ret_type),
                             required,
                             lset: crate::types::LambdaSet::Top,
+                            opaque: false,
                         };
                         // ADR-094: a `val` binding annotated with a (non-opaque) function type is
                         // typed by that ANNOTATION everywhere — callers, self-recursive calls inside
@@ -960,6 +961,7 @@ impl Checker {
                                             ret: ar,
                                             required: areq,
                                             lset: crate::types::LambdaSet::Top,
+                                            opaque: false,
                                         };
                                     }
                                 }

@@ -57,11 +57,12 @@ fn zonk_type_guarded(ty: &Type, subs: &HashMap<u32, Type>, expanding: &mut Vec<u
         Type::Stream(inner) => Type::Stream(Box::new(zonk_type_guarded(inner, subs, expanding))),
         Type::Promise(inner) => Type::Promise(Box::new(zonk_type_guarded(inner, subs, expanding))),
         Type::Union(ts) => Type::flatten_union(ts.iter().map(|t| zonk_type_guarded(t, subs, expanding)).collect()),
-        Type::Function { params, ret, required, lset } => Type::Function {
+        Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(|p| zonk_type_guarded(p, subs, expanding)).collect(),
             ret: Box::new(zonk_type_guarded(ret, subs, expanding)),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         },
         Type::Object { fields, sealed, name } => {
             // Zonking substitutes TypeVars in field types; it must PRESERVE the sealed marker

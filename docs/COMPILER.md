@@ -53,6 +53,10 @@ The parser is a hand-written recursive-descent parser that produces a `Module` (
 
 The type checker validates the surface AST and produces a `TypedModule` containing a typed version of every expression.
 
+### Call arity
+
+Every call whose callee has a known function type is arity-checked here (too few / too many arguments; a trailing comma makes a partial application). The bare `Function` annotation carries an explicit `opaque` marker on `Type::Function` and is the only type that accepts any arity. A callee whose type is still a type variable at check time (a lambda parameter used as `f(1)`) cannot be checked here; if it is later specialised to a function needing more arguments, the same "Too few arguments" error is raised during lowering. That error therefore appears in `lin build` but not in `lin check` or the language server.
+
 ### Input / output
 
 ```rust
