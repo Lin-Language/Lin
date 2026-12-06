@@ -44277,6 +44277,123 @@ val a = repeat("cd", 2)
         assert!(!ok, "real reuse must still be rejected:\n{src}\n{out}");
         assert!(out.contains("used after it was consumed"), "{src}\n{out}");
     }
+}
+
+/// #367: a nullable-record `val` initialised from a literal and used on BOTH arms of
+/// `if v == null then v else v` (or the equivalent `match`), and the boundary fuzzer's `widen`
+/// shape (seeds 5010 / 5025: `match u is Null => prev else => u` where `prev` and `u` are the same
+/// value). The packed `MakeObject` temp feeds the join as the narrowed-to-Null arm while the other
+/// arm Coerces it to the nullable form; the carry-class join used to widen the MakeObject's repr
+/// (debug: declared-vs-resolved panic; release: garbage + SEGV in `drop_rec`).
+#[test]
+fn test_nullable_record_same_value_on_both_arms_of_null_join() {
+    let src = r#"import { print } from "std/io"
+type P = { "x": Int32, "name": String }
+val viaIf = (): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val v3: P | Null = if v0 == null then v0 else v0
+  print(v3["x"])
+  null
+val viaMatch = (): Null =>
+  val u: P | Null = { "x": 3, "name": "r" }
+  val v: P | Null = match u
+    is Null => u
+    else => u
+  print(v["x"])
+  null
+val widen = (): Null =>
+  val prev: P = { "x": 4, "name": "s" }
+  val u: P | Null = prev
+  val next: P = match u
+    is Null => prev
+    else => u
+  print(next["x"])
+  print(prev["name"])
+  null
+val reverse = (): Null =>
+  val prev: P = { "x": 5, "name": "t" }
+  val u: P | Null = prev
+  val next: P = if u == null then prev else u
+  print(next["x"])
+  null
+viaIf()
+viaMatch()
+widen()
+reverse()
+"#;
+    let want: Vec<String> = ["2", "3", "4", "s", "5"].iter().map(|s| s.to_string()).collect();
+    // No `LIN_VERIFY_RC=exact` and no leak detector: the exact verifier and LeakSanitizer both
+    // report these shapes (also in their parameter form, which this fix does not touch) for a
+    // separate lowering-level retain/release imbalance on a phi whose two arms are one value
+    // (#377; see the `#[ignore]`d `_exact_and_leaks` variant below).
+    let ws = workspace_root();
+    // A boxed producer (a `MakeObject` with a spread) must not be split off as a packed record, and a
+    // boxed union-receiver `Index` returning `Addr | Null` must not be pulled into NullableRecord.
+    let src2 = r#"import { print } from "std/io"
+type P = { "x": Int32, "name": String }
+type Addr = { "street": String }
+type NP = { "name": String, "addr": Addr | Null }
+type Err = { "error": String }
+val spread = (): Null =>
+  val base: P = { "x": 1, "name": "b" }
+  val u: P | Null = { ...base, "x": 2 }
+  val v: P | Null = match u
+    is Null => u
+    else => u
+  print(v["x"])
+  null
+val viaIndex = (person: NP | Err): Null =>
+  val v: Addr | Null = null
+  val w: Addr | Null = if v == null then v else person["addr"]
+  print(w == null)
+  null
+spread()
+viaIndex({ "name": "n", "addr": { "street": "main" } })
+// (the `if a == null then a else person["addr"]` shape over a packed `a` is #384)
+"#;
+    let want2: Vec<String> = ["2", "true"].iter().map(|s| s.to_string()).collect();
+    for (src, want) in [(src, want), (src2, want2)] {
+        for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
+            if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+                eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
+                continue;
+            }
+            let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+            let bin_path = ws.join(format!("target/lin_test_{}", id));
+            fs::write(&src_path, src).unwrap();
+            let mut cmd = lin_cmd();
+            if insert {
+                cmd.env("LIN_RC_INSERT", "1");
+            }
+            if asan {
+                cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
+            }
+            let compile = cmd
+                .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+                .current_dir(&ws)
+                .output()
+                .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+            let _ = fs::remove_file(&src_path);
+            assert!(
+                compile.status.success(),
+                "build failed (asan={asan} insert={insert}):\nstderr: {}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            let out = std::process::Command::new(&bin_path)
+                .env("ASAN_OPTIONS", "detect_leaks=0")
+                .output()
+                .expect("failed to run binary");
+            let _ = fs::remove_file(&bin_path);
+            assert!(
+                out.status.success(),
+                "binary failed (asan={asan} insert={insert}): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+            assert_eq!(got, want, "asan={asan} insert={insert}");
+        }
+    }
 
 }
 
@@ -44368,5 +44485,102 @@ print(sumTo(10, 0))
         assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{src}");
 
+    }
+}
+
+/// #377: the same shapes under the exact ownership verifier and the leak detector. Ignored until the
+/// retain/release imbalance on a phi whose two arms are one value is fixed.
+#[test]
+#[ignore = "#377: leak / exact-verifier finding on a phi whose arms are the same nullable record"]
+fn test_nullable_record_same_value_on_both_arms_of_null_join_exact_and_leaks() {
+    let src = r#"import { print } from "std/io"
+type P = { "x": Int32, "name": String }
+val viaMatch = (): Null =>
+  val u: P | Null = { "x": 3, "name": "r" }
+  val v: P | Null = match u
+    is Null => u
+    else => u
+  print(v["x"])
+  null
+viaMatch()
+"#;
+    for (asan, insert) in [(true, false), (true, true)] {
+        if let Some(out) = run_asan_case(src, asan, insert, true) {
+            assert_eq!(out, vec!["3".to_string()], "asan={asan} insert={insert}");
+        }
+    }
+}
+
+/// #375 review: the record split must only fire when BOTH sides are confirmed after seeding. A boxed
+/// union-receiver `Index` result (`person["addr"]`) meeting a packed record across a phi, in either
+/// direction, must be converted, never read as a raw pointer.
+#[test]
+fn test_packed_record_meets_boxed_nullable_record_across_phi() {
+    let src = r#"import { print } from "std/io"
+type Addr = { "street": String }
+type NP = { "name": String, "addr": Addr | Null }
+type Err = { "error": String }
+val reverse = (person: NP | Err): Null =>
+  val prev: Addr = { "street": "prev" }
+  val u: Addr | Null = person["addr"]
+  val next: Addr = if u == null then prev else u
+  print(next["street"])
+  null
+val forward = (person: NP | Err): Null =>
+  val a: Addr | Null = { "street": "a" }
+  val w: Addr | Null = match a
+    is Null => person["addr"]
+    else => a
+  match w
+    is Null => print("null")
+    else => print(w["street"])
+  null
+val forward2 = (person: NP | Err): Null =>
+  val a: Addr | Null = null
+  val w: Addr | Null = match a
+    is Null => person["addr"]
+    else => a
+  match w
+    is Null => print("null")
+    else => print(w["street"])
+  null
+reverse({ "name": "n", "addr": { "street": "main" } })
+forward({ "name": "n", "addr": { "street": "main" } })
+forward2({ "name": "n", "addr": { "street": "main" } })
+"#;
+    let want: Vec<String> = ["main", "a", "main"].iter().map(|s| s.to_string()).collect();
+    for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
+        // No exact verifier / leak detector: the exact verifier reports a leak on these shapes (a boxed union-receiver
+        // `Index` result coerced to the nullable form; same family as #377).
+        let ws = workspace_root();
+        if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+            continue;
+        }
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+        let bin_path = ws.join(format!("target/lin_test_{}", id));
+        fs::write(&src_path, src).unwrap();
+        let mut cmd = lin_cmd();
+        if insert {
+            cmd.env("LIN_RC_INSERT", "1");
+        }
+        if asan {
+            cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
+        }
+        let compile = cmd
+            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&src_path);
+        assert!(compile.status.success(), "build failed (asan={asan} insert={insert}): {}", String::from_utf8_lossy(&compile.stderr));
+        let out = std::process::Command::new(&bin_path)
+            .env("ASAN_OPTIONS", "detect_leaks=0")
+            .output()
+            .expect("failed to run binary");
+        let _ = fs::remove_file(&bin_path);
+        assert!(out.status.success(), "binary failed (asan={asan} insert={insert}): {}", String::from_utf8_lossy(&out.stderr));
+        let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+        assert_eq!(got, want, "asan={asan} insert={insert}");
     }
 }

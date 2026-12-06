@@ -100,7 +100,9 @@ macro_rules! adversarial_programs {
 
 adversarial_programs!(
     closures_cells,
+    arm_var_escaping_closures,
     destructuring_match,
+    sort_nullable_records,
     errors_ranges_iters,
     generics_defaults_partial,
     module_var_alias_sort,
