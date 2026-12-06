@@ -84,6 +84,7 @@ impl<'ctx> Codegen<'ctx> {
         self.mark_user_fn_nounwind(wf);
         self.add_fn_attrs(wf, &["alwaysinline"]);
         let saved_block = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
         let entry = self.context.append_basic_block(wf, "entry");
         self.builder.position_at_end(entry);
         // Forwarded args to the concrete body. For a closure body, pass the env (wrapper param 0)
@@ -148,6 +149,7 @@ impl<'ctx> Codegen<'ctx> {
                 if let Some(sb) = saved_block {
                     self.builder.position_at_end(sb);
                 }
+                self.leave_helper_fn_dbg(saved_dbg);
                 return wf;
             }
             let unboxed = self.unbox_value(boxed_arg, &lin_ty);
@@ -275,6 +277,7 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(sb) = saved_block {
             self.builder.position_at_end(sb);
         }
+        self.leave_helper_fn_dbg(saved_dbg);
         wf
     }
 
@@ -360,6 +363,7 @@ impl<'ctx> Codegen<'ctx> {
         self.store_capture_descriptor(cls_ptr, ptr_ty.const_null());
 
         let current_block = self.builder.get_insert_block().unwrap();
+        let saved_dbg = self.enter_helper_fn_dbg();
         {
             let entry = self.context.append_basic_block(wrapper_fn, "entry");
             self.builder.position_at_end(entry);
@@ -428,6 +432,7 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         self.builder.position_at_end(current_block);
+        self.leave_helper_fn_dbg(saved_dbg);
         cls_ptr.into()
     }
 
@@ -478,6 +483,7 @@ impl<'ctx> Codegen<'ctx> {
         self.add_fn_attrs(wrapper_fn, &["alwaysinline"]);
 
         let saved_block = self.builder.get_insert_block().unwrap();
+        let saved_dbg = self.enter_helper_fn_dbg();
         let wrapper_entry = self.context.append_basic_block(wrapper_fn, "entry");
         self.builder.position_at_end(wrapper_entry);
 
@@ -513,6 +519,7 @@ impl<'ctx> Codegen<'ctx> {
         let inner_result = inner_call.try_as_basic_value().unwrap_basic();
         self.builder.r#return(Some(&inner_result));
         self.builder.position_at_end(saved_block);
+        self.leave_helper_fn_dbg(saved_dbg);
 
         // Build the outer closure struct { rc, _pad, fn_ptr, env_ptr } (CLOSURE_SIZE bytes; the
         // offset-32 default-arg descriptor and offset-40 capture descriptor are both null here —
