@@ -418,6 +418,13 @@ enum Def {
 /// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records,
 /// maps, closures). Raw nullable records / sums have their own null-guarded conventions and stay with
 /// the lowerer for now (they fail the integration suite when taken).
+/// A raw nullable sealed record (`R | Null` as one nullable pointer). A read of one out of a container the pass does not
+/// manage (a sum node, say) is left to the lowerer, as before they were classes: pinning it here would add a retain and
+/// a release the lowerer's borrow never paid.
+fn is_nullable_record(ty: &Type) -> bool {
+    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::NullableRecord)
+}
+
 fn managed_ty(ty: &Type) -> bool {
     let c = lin_check::classify::classify(ty);
     c.is_plain_rc() || matches!(c, lin_check::classify::TypeClass::NullableRecord)
@@ -1083,7 +1090,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
         MakeObject { dst, stack, .. } => one(*dst, if *stack { Def::Unknown("stack object") } else { Def::Owned }),
         MakeArray { dst, .. } => one(*dst, Def::Owned),
         Index { dst, object, obj_ty, key_ty, result_ty, .. } => {
-            if !managed_ty(result_ty) {
+            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) {
                 return vec![];
             }
             if crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty) {
@@ -1095,13 +1102,13 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             }
         }
         FieldGet { dst, object, result_ty, .. } => {
-            if !managed_ty(result_ty) {
+            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) {
                 return vec![];
             }
             if is_rc(func, *object) { one(*dst, Def::View(*object)) } else { one(*dst, Def::RetainAtDef) }
         }
         SealedArrayFieldGet { dst, array, result_ty, .. } | BoxedArrayFieldGet { dst, array, result_ty, .. } => {
-            if !managed_ty(result_ty) {
+            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *array)) {
                 return vec![];
             }
             if is_rc(func, *array) { one(*dst, Def::View(*array)) } else { one(*dst, Def::RetainAtDef) }
@@ -2150,9 +2157,24 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                     for c in e.used() {
                         across.set(c);
                     }
+                    // A call of a function that provably stores nothing and makes no opaque call cannot change what a
+                    // view points at; it still invalidates a view whose container the call itself consumes.
+                    let leaves_heap = writes.call_leaves_heap(&func.blocks[b].instructions[k]);
                     for c in across.iter() {
                         if classes[c].parent.is_some() {
-                            classes[c].pinned = true;
+                            let mut pin = !leaves_heap;
+                            if leaves_heap {
+                                let mut a = classes[c].parent;
+                                while let Some(p) = a {
+                                    if e.cons.iter().any(|(x, _, _)| *x == p) || e.consp.iter().any(|(x, _, _)| *x == p) {
+                                        pin = true;
+                                    }
+                                    a = classes[p].parent;
+                                }
+                            }
+                            if pin {
+                                classes[c].pinned = true;
+                            }
                         }
                     }
                 }
