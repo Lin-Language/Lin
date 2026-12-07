@@ -503,9 +503,10 @@ impl<'ctx> Codegen<'ctx> {
         ir_module
     }
 
-    /// The rest of an import's pipeline (ownership insertion, RC elision, escape analysis, codegen), run once EVERY
-    /// module of the program is lowered: `self.import_ret_alias` then holds the whole program's return-alias facts
-    /// (`box_shell::whole_program_alias_facts`), so an indirect call's result is resolved against the real program.
+    /// The rest of an import's pipeline (shell-free resolution, ownership insertion, RC elision, escape analysis,
+    /// codegen), run once EVERY module of the program is lowered and `self.import_ret_alias` has been set to the whole
+    /// program's return-alias facts (`box_shell::whole_program_alias_facts`); the passes therefore run with
+    /// `closed_world = true`.
     pub fn finish_import_from_ir(
         &mut self,
         path: &str,
@@ -517,11 +518,9 @@ impl<'ctx> Codegen<'ctx> {
         let module_key = lin_ir::mangle_module_key(path);
         // After `repr::run`: the rewrite needs to know which temps are `TaggedVal` boxes.
         lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &self.import_ret_alias, true);
-        // Pass the accumulated import conventions: an import can call functions from other
-        // already-compiled imports (e.g. route_scanner calls timetable.departureTime).
-        // By this point `self.import_named_convs` already contains all previously compiled
-        // imports' conventions (they are extended above, before this call). The compilation
-        // order follows the import graph, so dependencies are compiled before dependents.
+        // Pass the import conventions: an import can call functions from other imports (e.g. route_scanner calls
+        // timetable.departureTime). Every import was lowered in `lower_import_ir` (which extends
+        // `self.import_named_convs`) before any module is finished, so they are all present.
         lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, true);
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress

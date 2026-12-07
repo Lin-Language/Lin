@@ -44,7 +44,7 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
             // new `alloc_tagged`); `lin_worker_request` returns the worker thread's own reply value
             | Async | Await | Timeout | SharedNew | SharedGet | SharedWithLock | Request
             // stream family, read against `stream.rs`: every adapter / sink builds a `StreamBox::new_boxed`; the
-            // terminals return `alloc_tagged` data, `make_error_tagged` or null; `tar_header` is an `alloc_tagged`
+            // terminals return `alloc_tagged` data, `make_error_tagged` or null; `lin_tar_header` builds a new metadata object (never the entry it reads)
             | StreamRead | StreamTake | StreamDrop | StreamMap | StreamFilter | StreamTakeWhile | StreamDropWhile
             | StreamFlatMap | StreamFlatten | StreamConcat | StreamChunks | StreamLines | StreamManifest | StreamFiles
             | StreamGunzip | StreamGzip | StreamInflate | StreamDeflate | StreamWrite | StreamWriteLines | StreamDrain
@@ -264,9 +264,10 @@ pub fn whole_program_alias_facts(modules: &[&LinModule]) -> HashMap<String, bool
 /// for its importers; they are computed once.
 pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<String, bool>, closed_world: bool) -> HashMap<String, bool> {
     let ret = ret_may_alias_param(module, imported, closed_world);
-    // the exported fact is the honest one (this module's functions and its imports'); the REWRITE additionally needs the
-    // whole program: an import is compiled before the modules that import it, and an indirect call in it can reach a
-    // closure of any of them, so it is only resolved in the last module (`closed_world`)
+    // the exported fact is the honest one (this module's functions and its imports'). The REWRITE needs the whole
+    // program: an indirect call can reach a closure of any module, so with `closed_world` the caller promises that
+    // `imported` holds the facts of EVERY module of the program (`whole_program_alias_facts`); without it every indirect
+    // call stays an unknown
     let honest_any = imported.get(ANY_ALIAS_KEY).copied().unwrap_or(false) || ret.values().any(|v| *v);
     let any_alias = !closed_world || honest_any;
     let by_name: HashMap<String, FuncId> = module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.id))).collect();
