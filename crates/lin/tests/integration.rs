@@ -42680,7 +42680,7 @@ val total = (n: Int32): Int32 =>
 total(2)
 total(1)
 "#;
-    let want: Vec<String> = vec!["2", "s2", "[\"w2\", 2]", "[\"x2\", \"y\"]", "2", "1", "[\"w1\", 1]", "1"];
+    let want: Vec<String> = vec!["2", "s2", "[\"w2\", 2]", "[\"x2\", \"y\"]", "2", "1", "[\"w1\", 1]", "1"].iter().map(|s| s.to_string()).collect();
     for asan in [false, true] {
         if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, want, "asan={asan}");
@@ -42883,7 +42883,7 @@ range(0, 200).for(i => run(i))
 print("done")
 "#;
     if let Some(output) = run_asan_case(src, true, true) {
-        assert_eq!(output, vec!["done"], "");
+        assert_eq!(output, vec!["done"]);
     }
 }
 
@@ -43589,7 +43589,7 @@ val run = (n: Int32): Int32 =>
 
 print(toString(run(1)))
 "#;
-    let want: Vec<String> = vec!["a1", "ap1", "3"];
+    let want: Vec<String> = vec!["a1", "ap1", "3"].iter().map(|s| s.to_string()).collect();
     assert_eq!(run_asan_case(src, false, false).expect("build"), want, "plain build");
     if let Some(out) = run_asan_case(src, true, false) {
         assert_eq!(out, want, "ASan");
@@ -43767,7 +43767,7 @@ val run = (n: Int32): Int32 =>
   length(ws) + length(ks)
 print(toString(run(1)))
 "#;
-    let want: Vec<String> = vec!["ap1", "5"];
+    let want: Vec<String> = vec!["ap1", "5"].iter().map(|s| s.to_string()).collect();
     assert_eq!(run_asan_case_lib(main, Some(lib), false, false).expect("build"), want, "plain build");
     if let Some(out) = run_asan_case_lib(main, Some(lib), true, false) {
         assert_eq!(out, want, "ASan");
@@ -43987,7 +43987,7 @@ val f = (): Null =>
 f()
 "#;
     let want = vec![r#"v1 {"x": 2, "name": "q"}"#.to_string()];
-    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want, "");
+    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want);
     if let Some(out) = run_asan_case(SRC, true, true) {
         assert_eq!(out, want, "asan");
     }
@@ -44024,7 +44024,7 @@ print(toString(h("world${length([1])}")))
 print(toString(h(7)))
 print(toString(ap((x: AnyVal): AnyVal => frozen(x), "via${length([1,2])}")))
 "#;
-    let want: Vec<String> = vec!["{\"k\": \"a\", \"v\": 3}", "{\"x\": 1, \"name\": \"n\"}", "{\"x\": 2, \"name\": \"m\"}", "hello1", "world1", "7", "via2"];
+    let want: Vec<String> = vec!["{\"k\": \"a\", \"v\": 3}", "{\"x\": 1, \"name\": \"n\"}", "{\"x\": 2, \"name\": \"m\"}", "hello1", "world1", "7", "via2"].iter().map(|s| s.to_string()).collect();
     assert_eq!(run_asan_case(SRC, false, false).expect("build"), want, "plain build");
     if let Some(out) = run_asan_case(SRC, true, false) {
         assert_eq!(out, want, "ASan");
@@ -44348,7 +44348,7 @@ val reps = if length(args()) == 0 then 1 else length(args()[0])
 range(0, reps).for(i => body(i))
 "#;
     let want = vec!["2".to_string()];
-    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want, "");
+    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want);
     if let Some(out) = run_asan_case(SRC, true, true) {
         assert_eq!(out, want, "asan");
     }
