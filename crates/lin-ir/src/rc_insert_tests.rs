@@ -37,6 +37,7 @@ fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Ty
         rc_inserted: false,
         read_parent: std::collections::HashMap::new(),
         tco_exact_slots: Vec::new(),
+        consumed_global_slots: Vec::new(),
         alias_boxes: Default::default(),
         ret_may_alias: false,
         rc_taken: Default::default(),

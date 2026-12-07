@@ -45963,3 +45963,36 @@ print(toString(total))
         }
     }
 }
+
+/// Stage 9m: a module-level `val` takes over the reference it is given (codegen is a plain store; the entry scope
+/// outlives the program, so it is never released), so the store is a CONSUME for the insertion pass. Top-level
+/// strings, arrays, records and a union, read by functions, closures and the entry code itself; exact verifier, ASan
+/// and the leak detector.
+#[test]
+fn test_rc_insert_module_level_vals_take_over_the_reference_they_are_given() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { for, range } from "std/iter"
+type P = { "x": Int32, "name": String }
+type V = Int32 | String
+val base = "b${length([1, 2])}"
+val xs = [3, 4, 5]
+val p: P = { "x": 7, "name": "p${length(xs)}" }
+val v: V = "v${length(xs)}"
+val ys = xs
+val pick = (n: Int32): String => "${base}${xs[n]}${p["name"]}${toString(v)}${length(ys)}"
+val total = (n: Int32): Int32 => length(xs) + p["x"] + n
+var acc = 0
+range(0, 3).for(i => acc = acc + total(i))
+print(pick(1))
+print(toString(acc))
+print(base)
+"#;
+    let want: Vec<String> = ["b24p3v33", "33", "b2"].iter().map(|s| s.to_string()).collect();
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, want, "asan={asan}");
+        }
+    }
+}

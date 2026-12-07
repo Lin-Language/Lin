@@ -139,8 +139,49 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             "[rc-insert] classes {} taken {} (unions {} taken {}) (inserted {} retain / {} release, stripped {}); untaken: {:?}",
             stats.classes, stats.taken, stats.union_classes, stats.union_taken, stats.retains, stats.releases, stats.stripped, stats.reasons
         );
+        let (pass_rc, lowerer_rc, tco_fns, tco_heuristic) = residual_counts(module);
+        // Counted right after the pass, BEFORE `rc_elide` removes pairs. A parameter slot whose class is taken but
+        // immortal (a literal) is not an exact slot, so codegen does drive it through the heuristic back edge and it
+        // is counted as such.
+        eprintln!("[rc-residual] (before rc_elide) rc instructions on taken classes {pass_rc}, on untaken (the lowerer's hand-placed RC) {lowerer_rc}; self-tail-calling functions {tco_fns}, of which on the heuristic back edge {tco_heuristic}");
     }
     stats
+}
+
+/// What of the lowerer's hand-placed RC survives the pass: (RC instructions on temps of taken classes, RC instructions
+/// on every other temp, functions with a self tail call, of those with a parameter slot the pass does not drive).
+fn residual_counts(module: &LinModule) -> (usize, usize, usize, usize) {
+    let (mut taken, mut left, mut tco, mut heur) = (0, 0, 0, 0);
+    for f in &module.functions {
+        for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            let subject = match i {
+                Instruction::Retain { val, .. }
+                | Instruction::Release { val, .. }
+                | Instruction::ReleaseIfDistinct { val, .. }
+                | Instruction::ReleaseRawIfDistinct { val, .. }
+                | Instruction::FreeBoxShell { val }
+                | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
+                Instruction::CloneBox { src, .. } => *src,
+                _ => continue,
+            };
+            if f.rc_taken.contains(&subject) {
+                taken += 1;
+            } else {
+                left += 1;
+            }
+        }
+        if f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+            tco += 1;
+            let driven = f.user_params().iter().enumerate().all(|(idx, (p, _))| !f.rc_taken.contains(p) && !is_class_temp(f, *p) || f.tco_exact_slots.contains(&idx));
+            if !driven {
+                if why_on() {
+                    eprintln!("[rc-why] heuristic back edge: {}", f.name.as_deref().unwrap_or("?"));
+                }
+                heur += 1;
+            }
+        }
+    }
+    (taken, left, tco, heur)
 }
 
 fn why_on() -> bool {
@@ -1266,10 +1307,12 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         ArrayLenCheck { val, .. } => v.push((*val, Use::Borrow)),
         // Unaudited: the result is an unmanaged object built from `src`'s fields; `src` stays with the lowerer.
         ObjectRest { src, .. } => v.push((*src, Use::Unknown("object rest"))),
-        // An immutable module `val` stores the pointer WITHOUT its own reference (codegen is a plain
-        // store): the producer's reference must stay alive for the whole run, which only the
-        // lowerer's scope end knows. Mutable globals take over the reference they are given.
-        GlobalValSet { value, immutable, .. } => v.push((*value, if *immutable { Use::Unknown("immutable global store") } else { Use::Consume })),
+        // A module-level global takes over the reference it is given, mutable or not (codegen is a plain
+        // store, never a retain; an immutable `val` exists only in the entry module, whose scope never ends before
+        // the program does, so the global's reference is simply never released).
+        // (a boxed union keeps the lowerer's own pairing for an immutable store: its whole-box consume of an alias box
+        // is not modelled by the exact verifier's `Acct::Shell`)
+        GlobalValSet { value, immutable, .. } => v.push((*value, if *immutable && is_union(func, *value) { Use::Unknown("immutable global store of a union") } else { Use::Consume })),
         MakeCell { init, .. } => v.push((*init, Use::Consume)),
         CellGet { cell, .. } => v.push((*cell, Use::Unknown("cell"))),
         CellSet { cell, value, .. } => {
@@ -2486,6 +2529,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         }
     }
     func.tco_exact_slots = exact;
+    func.consumed_global_slots = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            Instruction::GlobalValSet { slot, value, immutable: true, .. } if !is_union(func, *value) && cls(*value).is_some_and(|c| classes[c].ok()) => Some(*slot),
+            _ => None,
+        })
+        .collect();
     stats.retains += n_ret;
     stats.releases += n_rel;
     func.rc_inserted = true;
