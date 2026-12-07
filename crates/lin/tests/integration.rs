@@ -42358,7 +42358,7 @@ print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
     );
 }
 
-/// Compile and run with the ownership insertion pass (ADR-126) and the exact
+/// Compile and run (the ownership insertion pass, ADR-126, always runs) with the exact
 /// verifier checking its output. With `asan`, the program is also instrumented and linked against the
 /// mimalloc-free ASan runtime (so a use-after-free is reported rather than silently reusing memory);
 /// returns `None` (test skipped) when that runtime has not been built (`scripts/build-asan-runtime.sh`).
@@ -42366,8 +42366,7 @@ fn run_rc_insert(source: &str, asan: bool) -> Option<Vec<String>> {
     run_asan_case(source, asan, false)
 }
 
-/// [`run_rc_insert`] with the pass switchable (`insert: false` is the default build) and ASan's leak
-/// detector optional (`leaks`: a leak fails the run).
+/// [`run_rc_insert`] with ASan's leak detector optional (`leaks`: a leak fails the run).
 fn run_asan_case(source: &str, asan: bool, leaks: bool) -> Option<Vec<String>> {
     run_asan_case_lib(source, None, asan, leaks)
 }
@@ -42403,7 +42402,7 @@ fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, leaks: bool) -
         .expect("failed to invoke lin binary — run `cargo build -p lin` first");
     let _ = fs::remove_file(&src_path);
     let _ = fs::remove_file(&lib_path);
-    assert!(compile.status.success(), "insert build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    assert!(compile.status.success(), "build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
     let out = std::process::Command::new(&bin_path)
         .env("ASAN_OPTIONS", if leaks { "detect_leaks=1" } else { "detect_leaks=0" })
         .output()
@@ -42563,7 +42562,7 @@ print(run(7))
 }
 
 /// Review of #336, default build: the borrowed read of a mutable module slot / cell must stay valid across
-/// every way of assigning it. Each case is run with the pass off and on, with and without ASan.
+/// every way of assigning it. Each case is run with and without ASan.
 #[test]
 fn test_borrowed_read_of_a_mutable_variable_survives_every_assigning_call() {
     // (1) an import stores a closure that assigns the variable and runs it from a call with no code argument
@@ -42628,7 +42627,7 @@ run(1)
     }
 }
 
-/// Review of #336 (4), flag on: a union element read narrowed to `s` whose unbox alias is then captured by
+/// Review of #336 (4): a union element read narrowed to `s` whose unbox alias is then captured by
 /// a closure; the container must not be released at the read's last use.
 #[test]
 fn test_rc_insert_narrowed_union_read_captured_by_a_closure() {
@@ -42654,7 +42653,7 @@ g()
 
 /// Stage 9b-4: strings, arrays and maps boxed into a union that then escapes (returned, phi'd, stored in a
 /// container) own their payload; the pass supplies the payload's reference at the box. Under ASan with the
-/// leak detector, flag on and off.
+/// leak detector.
 #[test]
 fn test_rc_insert_escaping_alias_boxes_own_their_payload() {
     let src = r#"import { print } from "std/io"
@@ -42681,21 +42680,17 @@ val total = (n: Int32): Int32 =>
 total(2)
 total(1)
 "#;
-    let mut reference: Option<Vec<String>> = None;
+    let want: Vec<String> = vec!["2", "s2", "[\"w2\", 2]", "[\"x2\", \"y\"]", "2", "1", "[\"w1\", 1]", "1"];
     for asan in [false, true] {
         if let Some(output) = run_asan_case(src, asan, asan) {
-            match &reference {
-                None => reference = Some(output),
-                Some(r) => assert_eq!(&output, r, " asan={asan}"),
-            }
+            assert_eq!(output, want, "asan={asan}");
         }
     }
-    assert!(reference.is_some_and(|r| r.iter().any(|l| l == "s2")));
 }
 
-/// #337, default build and flag on: a self tail call that moves a BORROWED entry value into another slot
+/// #337: a self tail call that moves a BORROWED entry value into another slot
 /// (swap, 3-way rotation, pass-through next to a replaced slot, mixed tail sites; string, record and union
-/// slots) must never release the caller's value on a later back-edge. Run under ASan with the pass off and on.
+/// slots) must never release the caller's value on a later back-edge. Run under ASan.
 #[test]
 fn test_tail_call_slot_permutations_never_free_a_borrowed_entry() {
     let swap_arrays = r#"import { print } from "std/io"
@@ -42754,21 +42749,24 @@ val uu = (a: String | Int32, b: String | Int32, n: Int32): String =>
 print(uu(mkU(2), mkU(4), 5))
 print(uu(mkU(2), mkU(4), 6))
 "#;
-    for src in [swap_arrays, rotate, strings, records_unions] {
-        let mut reference: Option<Vec<String>> = None;
+    let cases: [(&str, &[&str]); 4] = [
+        (swap_arrays, &["202", "202", "103", "301"]),
+        (rotate, &["30102", "30102", "10102"]),
+        (strings, &["s2zz|lit10|lit5", "s1z|s3|s2", "s1zz|s2|lit5"]),
+        (records_unions, &["r2/new1", "r1/new1", "5/3", "5/3"]),
+    ];
+    for (src, want) in cases {
+        let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
         for asan in [false, true] {
             if let Some(output) = run_asan_case(src, asan, false) {
-                match &reference {
-                    None => reference = Some(output),
-                    Some(r) => assert_eq!(&output, r, " asan={asan}\n{src}"),
-                }
+                assert_eq!(output, want, "asan={asan}\n{src}");
             }
         }
     }
 }
 
 /// #338: shapes the exact ownership verifier used to reject on the RAPTOR port, each one either a real leak or a gap
-/// in the verifier's model. Built with `LIN_VERIFY_RC=exact` with the insertion pass off and on (a violation fails
+/// in the verifier's model. Built with `LIN_VERIFY_RC=exact` (a violation fails
 /// the build), then run.
 #[test]
 fn test_exact_verifier_accepts_the_raptor_ownership_shapes() {
@@ -42891,7 +42889,7 @@ print("done")
 
 /// Review of #340 (2) and (3): the other receivers of an `Index` over a record array (object field, sealed record
 /// field, union) keep their own retain, and Map temps with merge / narrowing registrations are not double-released at
-/// a tail-call pre-release. ASan with the leak detector, pass off and on.
+/// a tail-call pre-release. ASan with the leak detector.
 #[test]
 fn test_index_receivers_and_map_temps_at_a_tail_call_stay_balanced() {
     let receivers = r#"import { print } from "std/io"
@@ -42946,7 +42944,7 @@ print("done")
 
 /// Review of #340 (5): every `IndexSet` carve-out that leaves the source owned (packed record into a boxed slot,
 /// raw nullable record into a dynamic slot) is one shared predicate for the lowering, the exact verifier and the
-/// insertion pass. Built under the exact verifier and run under ASan with the leak detector, pass off and on.
+/// insertion pass. Built under the exact verifier and run under ASan with the leak detector.
 #[test]
 fn test_index_set_source_ownership_carve_outs_share_one_model() {
     let nullable_into_dynamic = r#"import { print } from "std/io"
@@ -42995,27 +42993,12 @@ print("done")
         if let Some(output) = run_asan_case(src, true, true) {
             assert_eq!(output, vec!["done"], "\n{src}");
         }
-        // the exact verifier runs on `build`: `run_asan_case` only enables it with the pass on, so build once more
-        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-        let bin_path = ws.join(format!("target/lin_test_{}", id));
-        fs::write(&src_path, src).unwrap();
-        let mut cmd = lin_cmd();
-        cmd.env("LIN_VERIFY_RC", "exact");
-        let out = cmd
-            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-            .current_dir(&ws)
-            .output()
-            .expect("failed to invoke lin binary");
-        let _ = fs::remove_file(&src_path);
-        let _ = fs::remove_file(&bin_path);
-        assert!(out.status.success(), ": the exact verifier rejected it:\n{}", String::from_utf8_lossy(&out.stderr));
     }
 }
 
 /// Review of #339: an alias box is an owner only when it, or an alias of it, positively reaches a full
-/// release, a return or a store, and is never shell-freed. Leak detector on, flag off and on, all four runs
-/// must print the same lines.
+/// release, a return or a store, and is never shell-freed. Leak detector on; each case must print
+/// the expected lines.
 #[test]
 fn test_rc_insert_box_ownership_is_a_positive_property() {
     // (1) a phi of a box and a scalar whose result is shell-freed by the caller (`if c then s else 0`)
@@ -43061,17 +43044,18 @@ val use = (n: Int32): Int32 =>
 use(1)
 use(2)
 "#;
-    for src in [phi, identity, read_only] {
-        let mut reference: Option<Vec<String>> = None;
+    let cases: [(&str, &[&str]); 3] = [
+        (phi, &["p1", "0", "p3"]),
+        (identity, &["i1", "[\"i1\", \"i1\"]", "i1", "i2", "[\"i2\", \"i2\"]", "i2"]),
+        (read_only, &["r1", "a1", "1", "r2", "a2", "2"]),
+    ];
+    for (src, want) in cases {
+        let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
         for asan in [false, true] {
             if let Some(output) = run_asan_case(src, asan, asan) {
-                match &reference {
-                    None => reference = Some(output),
-                    Some(r) => assert_eq!(&output, r, " asan={asan}\n{src}"),
-                }
+                assert_eq!(output, want, "asan={asan}\n{src}");
             }
         }
-        assert!(reference.is_some_and(|r| !r.is_empty()));
     }
 }
 
@@ -43124,7 +43108,7 @@ f()
     }
 }
 
-/// Review of #343 (1-3), DEFAULT build and flag on: a clone of a mutable-global union read that is read through
+/// Review of #343 (1-3): a clone of a mutable-global union read that is read through
 /// an alias (`val y = x`) after the global is reassigned; the same read carried through a loop; and a
 /// clone of a clone. Flag off/on x ASan off/on: every run prints the same lines.
 #[test]
@@ -43176,16 +43160,15 @@ f()
     }
 }
 
-/// Stage 9d (boxed unions as classes): runs `source` as the default build, and again with the insertion pass, the
-/// exact verifier, ASan and the leak detector; the output must be identical and the run clean. The ASan half is
-/// skipped when the ASan runtime has not been built.
-fn assert_union_case(source: &str) {
-    let base = run_asan_case(source, false, false).expect("default build");
+/// Stage 9d (boxed unions as classes): builds `source` (the exact verifier is on) and runs it, then again under ASan
+/// with the leak detector; both runs must print exactly `want` (checked by hand, and against the pre-flip hand-placed
+/// RC path when the cases were written). The ASan half is skipped when the ASan runtime has not been built.
+fn assert_union_case(source: &str, want: &[&str]) {
+    let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+    assert_eq!(run_asan_case(source, false, false).expect("build"), want, "plain build");
     if let Some(ins) = run_asan_case(source, true, true) {
-        assert_eq!(base, ins);
+        assert_eq!(ins, want, "ASan + leak detector");
     }
-    // and the pass on its own (the exact verifier is on), without ASan
-    assert_eq!(base, run_asan_case(source, false, false).expect("insert build"));
 }
 
 /// Boxed unions as classes: a union parameter returned / stored / passed on, alias boxes of heap payloads returned and
@@ -43233,7 +43216,7 @@ print(toString(phiBox(false, "q")))
 print(passBox("zz${length([1,2,3])}"))
 print(toString(loopAcc(5)))
 print(toString(loopAcc(0)))
-"#);
+"#, &["pos3", "pos1", "-1", "2", "3", "heap2", "abc!", "abc!", "q1", "lit", "zz3", "x3", "start"]);
 }
 
 /// Boxed unions as classes: closures returning their union parameters (indirect calls), `reduce` with identity / element /
@@ -43315,7 +43298,7 @@ print(toString(applyBoth(second, "l", "r${length([1,2])}")))
 print(toString(applyBoth(first, "l${length([1,2])}", 2)))
 print(show(build(3)[0]))
 print(toString(length(sorted(["b", "a"]))))
-"#);
+"#, &["3", "init", "b", "m", "3", "b4", "p9", "6", "1", "w1", "r2", "l2", "e0", "2"]);
 }
 
 /// Boxed unions as classes: a mutable union global, a self tail call over union parameters, union record fields, `match`
@@ -43396,7 +43379,7 @@ print(toString(anyInt(["a", 7])))
 print(toString(allStr(["a", 7])))
 print(toString(nested(4)))
 print(toString(length(keys({ "a": 1, "b": 2 }))))
-"#);
+"#, &["5", "heap3", "3", "t4", "t4", "tg1", "4", "str:z", "int", "q", "end1", "rep1rep1!", "needle", "true", "true", "24", "2"]);
 }
 
 /// Boxed unions as classes: a `reduce` over an empty-array seed boxes the accumulator; the unboxed result is an alias of
@@ -43419,13 +43402,13 @@ val ints = [1, 2, 3].reduce([], (acc: Int64[], x) =>
 )
 print(length(ints))
 print(ints[2])
-"#);
+"#, &["[\"a!\", \"b!\", \"b!\"]", "3", "6"]);
 }
 
 /// #344: a read of a map / record held in a mutable module slot or a captured cell must not be reused
 /// across a call that assigns the variable (`redundant_read` aliased the two `GlobalValGet`s and kept the
 /// first `Index` / `FieldGet` available). Covers global map + record, a cell, an import that runs a stored
-/// closure which assigns the variable, and a loop. Run with the pass off and on, with and without ASan.
+/// closure which assigns the variable, and a loop. Run with and without ASan.
 #[test]
 fn test_issue_344_repeated_read_of_a_mutable_variable_is_not_reused_across_an_assigning_call() {
     let global = r#"import { print } from "std/io"
@@ -43509,7 +43492,7 @@ f()
 
 /// #344 (review of #345): the stale read must not survive (1) a local wrapper around an imported closure
 /// runner, (2) a read of a sub-object loaded from the slot, or (3) a callee that mutates the shared map /
-/// record in place with no slot store. Printed values, RC-insert off/on, ASan off/on.
+/// record in place with no slot store. Printed values, ASan off/on.
 #[test]
 fn test_issue_344_reads_do_not_survive_wrappers_derived_reads_or_in_place_mutation() {
     let lib = r#"export var cb: () => Int64 = () => 0
@@ -43606,15 +43589,15 @@ val run = (n: Int32): Int32 =>
 
 print(toString(run(1)))
 "#;
-    let base = run_asan_case(src, false, false).expect("default build");
+    let want: Vec<String> = vec!["a1", "ap1", "3"];
+    assert_eq!(run_asan_case(src, false, false).expect("build"), want, "plain build");
     if let Some(out) = run_asan_case(src, true, false) {
-        assert_eq!(base, out, "");
+        assert_eq!(out, want, "ASan");
     }
-    assert_eq!(base, run_asan_case(src, false, false).expect("insert build"));
 }
 
 /// Boxed unions as classes in self-tail-calling functions: swapped parameters, a parameter passed through then
-/// replaced, an alias box of a fresh string as an argument (this leaked its shell on the default path), scalar boxes and
+/// replaced, an alias box of a fresh string as an argument, scalar boxes and
 /// owned call results as arguments, a read-and-pass-on loop. Differential against the default build under ASan + leaks.
 #[test]
 fn test_rc_insert_union_tail_calls() {
@@ -43658,11 +43641,11 @@ print(toString(replB("keep", "init", 6)))
 print(toString(late("start", 4)))
 print(toString(mix("a", "b", 7)))
 print(toString(reads("q", 0, 5)))
-"#);
+"#, &["m3", "A", "t1", "x1", "1", "7"]);
 }
 
-/// The same alias box passed to two tail-call slots: on the default path the loop-back double-frees / hangs, so only the
-/// insertion pass is run (with the exact verifier, ASan and the leak detector).
+/// The same alias box passed to two tail-call slots: the loop-back used to double-free / hang under the lowerer's hand-placed RC; run with the exact
+/// verifier, ASan and the leak detector.
 #[test]
 fn test_rc_insert_union_tail_call_same_alias_box_in_two_slots() {
     let src = r#"import { print } from "std/io"
@@ -43683,7 +43666,7 @@ print(toString(dup("p", "q", 0)))
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, vec!["d1", "q"]);
     }
-    assert_eq!(run_asan_case(src, false, false).expect("insert build"), vec!["d1", "q"]);
+    assert_eq!(run_asan_case(src, false, false).expect("build"), vec!["d1", "q"]);
 }
 
 /// Union `var` cells and a mutable union global: a cell read before and after a write through a closure, a read in a
@@ -43757,12 +43740,12 @@ print(toString(escapes(2)[0]))
 print(toString(escapes(2)[3]))
 print(globalAcross(5))
 print(toString(shared(7)))
-"#);
+"#, &["start|3", "start|s4", "3", "4", "s2", "5", "5|s6", "w7"]);
 }
 
 /// Review of #346: an import's indirect calls (`apply(f, x)`, a combinator over a callback) can reach a closure defined in the
 /// entry module or in a later import, so their guarded frees must survive until the whole program is known. Two modules, the
-/// callbacks forward their union argument through `frozen`; ASan, default path and pass on (output must match).
+/// callbacks forward their union argument through `frozen`; ASan (output must match).
 #[test]
 fn test_union_indirect_calls_in_an_import_reach_closures_of_later_modules() {
     let lib = r#"import { map, filter } from "std/iter"
@@ -43784,11 +43767,11 @@ val run = (n: Int32): Int32 =>
   length(ws) + length(ks)
 print(toString(run(1)))
 "#;
-    let base = run_asan_case_lib(main, Some(lib), false, false).expect("default build");
+    let want: Vec<String> = vec!["ap1", "5"];
+    assert_eq!(run_asan_case_lib(main, Some(lib), false, false).expect("build"), want, "plain build");
     if let Some(out) = run_asan_case_lib(main, Some(lib), true, false) {
-        assert_eq!(base, out, "");
+        assert_eq!(out, want, "ASan");
     }
-    assert_eq!(base, run_asan_case_lib(main, Some(lib), false, false).expect("insert build"));
 }
 
 /// Review of #358: a union cell read that is RETURNED (directly, through a narrowing `match` arm, through a phi, or inside an
@@ -43847,7 +43830,7 @@ print(toString(retPhi(4)))
 print(toString(retPhi(1)))
 print(toString(retArr(2)[1]))
 print(toString(retLoop(5)))
-"#);
+"#, &["5", "s6", "s6", "7", "7", "1", "3", "s4"]);
 }
 
 /// #354: a generic wrapper `{ "v": T }` instantiated with a packed record: the read of `w["v"]` projects a fresh +1 sealed struct out of the boxed map field. ASan with the leak detector (reps = 1: one leaked record is a failure).
@@ -43919,7 +43902,7 @@ range(0, reps).for(i =>
     }
 }
 
-/// #349: `map` over an array of closures (default path still leaks, fixed with the pass on). ASan with the leak detector (reps = 1: one leaked record is a failure).
+/// #349: `map` over an array of closures . ASan with the leak detector (reps = 1: one leaked record is a failure).
 #[test]
 fn test_leak_map_over_an_array_of_closures_is_released_with_the_pass() {
     const SRC: &str = r#"import { print, args } from "std/io"
@@ -43940,7 +43923,7 @@ range(0, reps).for(i => body(i))
     }
 }
 
-/// #370: an `Error` (a sealed record) boxed into the `Int32 | Error` result of an `if`: the box owns its own +1 (`lin_box_record` retains), the branch's own reference is released with the branch. ASan with the leak detector, default path and the pass.
+/// #370: an `Error` (a sealed record) boxed into the `Int32 | Error` result of an `if`: the box owns its own +1 (`lin_box_record` retains), the branch's own reference is released with the branch. ASan with the leak detector.
 #[test]
 fn test_leak_error_returned_through_int_or_error_is_released() {
     const SRC: &str = r#"import { args } from "std/io"
@@ -43961,7 +43944,7 @@ range(0, reps).for(i => body(i))
     let _ = run_asan_case(SRC, true, true);
 }
 
-/// #368: `([a, b]: [P, P])`: the sealed-record elements of a boxed tuple are projected into fresh +1 structs the bindings own. ASan with the leak detector, default path and the pass.
+/// #368: `([a, b]: [P, P])`: the sealed-record elements of a boxed tuple are projected into fresh +1 structs the bindings own. ASan with the leak detector.
 #[test]
 fn test_leak_tuple_destructuring_parameter_of_records_is_released() {
     const SRC: &str = r#"import { print, args } from "std/io"
@@ -43986,7 +43969,7 @@ range(0, reps).for(i => body(i))
 
 /// #371: a generic wrapper `{ "v": T }` instantiated with `P | Null`: the read `w["v"]` of an open record field is projected into
 /// the raw nullable struct (a fresh +1, or null) like a typed-map read, and the result's representation says so. It used to hand the
-/// slot's own box on as the raw pointer and crash on release. Output checked, ASan + leak detector, default path and the pass.
+/// slot's own box on as the raw pointer and crash on release. Output checked, ASan + leak detector.
 #[test]
 fn test_generic_wrapper_of_a_nullable_record_round_trips() {
     const SRC: &str = r#"import { print } from "std/io"
@@ -44041,16 +44024,15 @@ print(toString(h("world${length([1])}")))
 print(toString(h(7)))
 print(toString(ap((x: AnyVal): AnyVal => frozen(x), "via${length([1,2])}")))
 "#;
-    let base = run_asan_case(SRC, false, false).expect("default build");
-    assert_eq!(base.len(), 7, "{base:?}");
+    let want: Vec<String> = vec!["{\"k\": \"a\", \"v\": 3}", "{\"x\": 1, \"name\": \"n\"}", "{\"x\": 2, \"name\": \"m\"}", "hello1", "world1", "7", "via2"];
+    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want, "plain build");
     if let Some(out) = run_asan_case(SRC, true, false) {
-        assert_eq!(base, out, "");
+        assert_eq!(out, want, "ASan");
     }
-    assert_eq!(base, run_asan_case(SRC, false, false).expect("insert build"));
 
 }
 
-/// Review of #358: `w["v"]["x"]` with `w: { "v": T }` and `T = P | Null`: the inner read is a raw nullable struct (#371), so the chained read takes the null-guarded offset path and is not registered a second time as a box (a double release / use after free). ASan with the leak detector, default path and the pass.
+/// Review of #358: `w["v"]["x"]` with `w: { "v": T }` and `T = P | Null`: the inner read is a raw nullable struct (#371), so the chained read takes the null-guarded offset path and is not registered a second time as a box (a double release / use after free). ASan with the leak detector.
 #[test]
 fn test_leak_chained_read_through_an_open_record_nullable_field() {
     const SRC: &str = r#"import { print, args } from "std/io"
@@ -44072,7 +44054,7 @@ range(0, reps).for(i => body(i))
     let _ = run_asan_case(SRC, true, true);
 }
 
-/// Review of #358: an open-record `P | Null` field read through a literal-union key (`k: "a" | "b"`) projects a fresh +1 like a `String` key; the lowering and the exact model agree on the key set (one record leaked per call). ASan with the leak detector, default path and the pass.
+/// Review of #358: an open-record `P | Null` field read through a literal-union key (`k: "a" | "b"`) projects a fresh +1 like a `String` key; the lowering and the exact model agree on the key set (one record leaked per call). ASan with the leak detector.
 #[test]
 fn test_leak_open_record_nullable_field_read_with_a_literal_union_key() {
     const SRC: &str = r#"import { print, args } from "std/io"
@@ -44342,7 +44324,7 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
 /// Review of #358: an open-record `P | Null` field read through an `AnyVal` key (the checker accepts any non-numeric key on an open
 /// record; codegen projects the same way for every one). One shared predicate (`rc_exact::open_object_key_ty`) gates the lowering,
 /// the repr seed and the exact model: `w[k]` used to leak the record and `w[k]["x"]` misread the struct. Output checked,
-/// ASan + leak detector, default path and the pass.
+/// ASan + leak detector.
 #[test]
 fn test_open_record_nullable_field_read_with_an_anyval_key() {
     const SRC: &str = r#"import { print, args } from "std/io"
@@ -44442,10 +44424,8 @@ val viaMatch = (): Null =>
   null
 viaMatch()
 "#;
-    for asan in [true] {
-        if let Some(out) = run_asan_case(src, asan, true) {
-            assert_eq!(out, vec!["3".to_string()], "asan={asan}");
-        }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["3".to_string()]);
     }
 }
 
@@ -44468,10 +44448,8 @@ val m: { String: { String: Addr | Null } | Null } = { "a": { "b": { "street": "s
 nested(m)
 "#;
     let want: Vec<String> = ["s1", "s1"].iter().map(|s| s.to_string()).collect();
-    for asan in [true] {
-        if let Some(out) = run_asan_case(src, asan, true) {
-            assert_eq!(out, want, "asan={asan}");
-        }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
     }
 }
 
@@ -44504,10 +44482,8 @@ lit(e, "addr")
 dyn(e, "addr")
 "#;
     let want: Vec<String> = ["s1", "s1", "s1", "s1", "s1", "s1", "null", "null"].iter().map(|s| s.to_string()).collect();
-    for (asan, insert) in [(true, false), (true, true)] {
-        if let Some(out) = run_asan_case(src, asan, insert, true) {
-            assert_eq!(out, want, "asan={asan} insert={insert}");
-        }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
     }
 }
 
