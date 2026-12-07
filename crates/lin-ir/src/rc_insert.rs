@@ -115,6 +115,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
     for f in &mut module.functions {
         let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
         let go = k.only.as_ref().is_none_or(|o| nm.contains(o.as_str())) && k.skip.as_ref().is_none_or(|o| !nm.contains(o.as_str()));
+        // (functions skipped by LIN_RC_INSERT_ONLY/SKIP are excluded from the residual counts too: nothing ran on them)
         if !go {
             continue;
         }
@@ -207,22 +208,32 @@ fn no_lowerer_rc() -> bool {
 /// reads those instructions as evidence.
 fn strip_lowerer_rc(f: &mut LinFunction) {
     let taken = f.rc_taken.clone();
+    let drop_it = |i: &Instruction| {
+        let subject = match i {
+            Instruction::Retain { val, .. }
+            | Instruction::Release { val, .. }
+            | Instruction::ReleaseIfDistinct { val, .. }
+            | Instruction::ReleaseRawIfDistinct { val, .. }
+            | Instruction::FreeBoxShell { val }
+            | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
+            _ => return false,
+        };
+        !taken.contains(&subject)
+    };
     for b in &mut f.blocks {
-        b.instructions.retain(|i| {
-            let subject = match i {
-                Instruction::Retain { val, .. }
-                | Instruction::Release { val, .. }
-                | Instruction::ReleaseIfDistinct { val, .. }
-                | Instruction::ReleaseRawIfDistinct { val, .. }
-                | Instruction::FreeBoxShell { val }
-                | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
-                _ => return true,
-            };
-            taken.contains(&subject)
-        });
+        if b.instr_spans.len() == b.instructions.len() {
+            let keep: Vec<bool> = b.instructions.iter().map(|i| !drop_it(i)).collect();
+            let mut k = 0;
+            b.instr_spans.retain(|_| {
+                k += 1;
+                keep[k - 1]
+            });
+        }
+        b.instructions.retain(|i| !drop_it(i));
         for i in &mut b.instructions {
+            // only when the clone's result is untaken too: a taken `dst` is released by the pass, which would free the box
             if let Instruction::CloneBox { dst, src, .. } = i {
-                if !taken.contains(src) {
+                if !taken.contains(src) && !taken.contains(dst) {
                     *i = Instruction::Copy { dst: *dst, src: *src };
                 }
             }
@@ -415,9 +426,6 @@ enum Def {
     Unknown(&'static str),
 }
 
-/// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records,
-/// maps, closures). Raw nullable records / sums have their own null-guarded conventions and stay with
-/// the lowerer for now (they fail the integration suite when taken).
 /// A raw nullable sealed record (`R | Null` as one nullable pointer). A read of one out of a container the pass does not
 /// manage (a sum node, say) is left to the lowerer, as before they were classes: pinning it here would add a retain and
 /// a release the lowerer's borrow never paid.
@@ -425,6 +433,9 @@ fn is_nullable_record(ty: &Type) -> bool {
     matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::NullableRecord)
 }
 
+/// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records, maps,
+/// closures) and raw nullable sealed records (null-guarded retain/release). Raw sum nodes and flat arrays stay with
+/// the lowerer for now.
 fn managed_ty(ty: &Type) -> bool {
     let c = lin_check::classify::classify(ty);
     c.is_plain_rc() || matches!(c, lin_check::classify::TypeClass::NullableRecord)

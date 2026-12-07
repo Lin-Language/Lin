@@ -861,7 +861,15 @@ impl Writes {
     pub(crate) const CELL: usize = usize::MAX;
 
     pub(crate) fn build(module: &LinModule) -> Writes {
-        let by_name: HashMap<String, FuncId> = module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.id))).collect();
+        // A name two functions share names no single callee: leave it out, so a `Named` call to it is unresolved (and so
+        // conservative everywhere below) instead of silently meaning whichever function was collected last.
+        let mut name_count: HashMap<&str, usize> = HashMap::new();
+        for f in &module.functions {
+            if let Some(n) = &f.name {
+                *name_count.entry(n.as_str()).or_default() += 1;
+            }
+        }
+        let by_name: HashMap<String, FuncId> = module.functions.iter().filter_map(|f| f.name.clone().filter(|n| name_count[n.as_str()] == 1).map(|n| (n, f.id))).collect();
         let resolve = |c: &CallTarget| match c {
             CallTarget::Direct(id) => Some(*id),
             CallTarget::Named(n) => by_name.get(n).copied(),
