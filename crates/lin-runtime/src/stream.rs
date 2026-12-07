@@ -3931,10 +3931,13 @@ mod tests {
             let err = r.expect_err("a composed stream must not cross a thread boundary");
             assert!(err.contains("cannot cross a thread boundary"), "{err}");
 
-            // Releasing the originals must drop the LAST reference of each stream.
+            // `lin_array_push_tagged` MOVES each stream into the array (it takes the payload without a
+            // retain), so only the 16-byte shells are still ours. Releasing the array must drop the
+            // LAST reference of each stream: if the failed transfer had leaked a retain, the plain
+            // stream would not close here.
             crate::tagged::lin_tagged_release(boxed);
-            crate::tagged::lin_tagged_release(plain);
-            crate::tagged::lin_tagged_release(composed);
+            crate::tagged::lin_tagged_free_box(plain);
+            crate::tagged::lin_tagged_free_box(composed);
             assert_eq!(plain_cc.load(Ordering::SeqCst), 1, "plain stream's retain leaked");
             assert_eq!(comp_cc.load(Ordering::SeqCst), 1);
         }
