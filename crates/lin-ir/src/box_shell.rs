@@ -43,6 +43,12 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
             // private deep copy; `lin_shared_get` / `lin_shared_with_lock` return a `lin_transfer_clone` (always a
             // new `alloc_tagged`); `lin_worker_request` returns the worker thread's own reply value
             | Async | Await | Timeout | SharedNew | SharedGet | SharedWithLock | Request
+            // stream family, read against `stream.rs`: every adapter / sink builds a `StreamBox::new_boxed`; the
+            // terminals return `alloc_tagged` data, `make_error_tagged` or null; `tar_header` is an `alloc_tagged`
+            | StreamRead | StreamTake | StreamDrop | StreamMap | StreamFilter | StreamTakeWhile | StreamDropWhile
+            | StreamFlatMap | StreamFlatten | StreamConcat | StreamChunks | StreamLines | StreamManifest | StreamFiles
+            | StreamGunzip | StreamGzip | StreamInflate | StreamDeflate | StreamWrite | StreamWriteLines | StreamDrain
+            | StreamCollect | StreamReadText | StreamPromise | StreamFor | StreamUntar | StreamTarEntries | TarBody | TarHeader
     )
 }
 
@@ -61,6 +67,47 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_keys_any",
     // `alloc_tagged` of a new string, or `make_error_tagged`, on every path
     "lin_string_from_utf8",
+    // each read against its definition: a new `StreamBox`, an `alloc_tagged` / `json_to_tagged` value, a
+    // `make_error_tagged` error or null, a `DecimalBox` / `BigInt` box, never an argument
+    "lin_stream_for",
+    "lin_stream_csv_rows",
+    "lin_stream_csv_records",
+    "lin_stream_csv_records_projected",
+    "lin_fs_write_json",
+    "lin_fs_write_json_compact",
+    "lin_fs_write_lines",
+    "lin_fs_write_file_bytes",
+    "lin_jq_query",
+    "lin_regex_find",
+    "lin_http_fetch_with",
+    "lin_template_render",
+    "lin_template_render_path",
+    "lin_box_sumnode",
+    "lin_udp_send_to",
+    "lin_udp_recv",
+    "lin_udp_recv_from",
+    "lin_tcp_send",
+    "lin_tcp_recv",
+    "lin_decimal_add",
+    "lin_decimal_sub",
+    "lin_decimal_mul",
+    "lin_decimal_div",
+    "lin_decimal_pow",
+    "lin_decimal_neg",
+    "lin_decimal_abs",
+    "lin_decimal_round",
+    "lin_decimal_set_scale",
+    "lin_decimal_to_int64",
+    "lin_bignum_add",
+    "lin_bignum_sub",
+    "lin_bignum_mul",
+    "lin_bignum_div",
+    "lin_bignum_mod",
+    "lin_bignum_pow",
+    "lin_bignum_modpow",
+    "lin_bignum_neg",
+    "lin_bignum_abs",
+    "lin_bignum_to_int64",
 ];
 
 /// Can a value of this type BE a `TaggedVal` shell? Only a boxed union / `AnyVal` can; a string, array, record or
