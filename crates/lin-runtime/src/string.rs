@@ -479,7 +479,7 @@ pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> 
     // ASCII fast path: codepoint index == byte index when the prefix through `index` is ASCII
     // (a SIMD-width `is_ascii` scan instead of a per-codepoint `chars().nth` walk).
     if let Some(b) = ascii_byte_at(s, index) {
-        return lin_string_from_bytes(&b as *const u8, 1);
+        return ascii_char_str(b);
     }
     let st = (*s).as_str();
     let idx = if index < 0 { index + st.chars().count() as i32 } else { index };
@@ -602,6 +602,37 @@ fn int_str_cache() -> &'static IntStrCache {
         }
         IntStrCache(v)
     })
+}
+
+// Immortal one-byte ASCII strings for `charAt`/`at`: same safety contract as `IntStrCache`
+// (immortal refcount, immutable, never freed, benign to share across threads, hash precomputed).
+struct AsciiStrCache([*mut LinString; 128]);
+// SAFETY: every pointer targets an immortal, immutable LinString; nothing writes or frees them.
+unsafe impl Sync for AsciiStrCache {}
+unsafe impl Send for AsciiStrCache {}
+
+static ASCII_STR_CACHE: OnceLock<AsciiStrCache> = OnceLock::new();
+
+#[cold]
+fn build_ascii_str_cache() -> AsciiStrCache {
+    let mut a = [std::ptr::null_mut(); 128];
+    for (i, slot) in a.iter_mut().enumerate() {
+        // SAFETY: lin_string_alloc returns a fresh, owned LinString of the right size.
+        unsafe {
+            let ptr = lin_string_alloc(1);
+            (*ptr).refcount = IMMORTAL_RC;
+            *(*ptr).data.as_mut_ptr() = i as u8;
+            (*ptr).hash = fnv1a_bytes_str(&[i as u8]);
+            *slot = ptr;
+        }
+    }
+    AsciiStrCache(a)
+}
+
+/// The shared immortal one-character string for ASCII byte `b` (`b < 128`).
+#[inline]
+fn ascii_char_str(b: u8) -> *mut LinString {
+    ASCII_STR_CACHE.get_or_init(build_ascii_str_cache).0[(b & 0x7f) as usize]
 }
 
 #[no_mangle]

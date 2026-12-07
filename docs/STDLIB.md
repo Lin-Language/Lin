@@ -4822,6 +4822,8 @@ Creates a bounded thread pool with `n` worker threads draining a shared task que
 work with `pool.poolAsync(thunk)` (see below). The pool bounds concurrency: at most `n` thunks
 run at once; excess work queues until a worker frees up.
 
+The pool handle is reference-counted. When its last reference is dropped the pool shuts down without blocking: the workers finish the tasks already queued and exit, and promises already returned still resolve. If the program ends first, workers that are still running are cut off like any other thread.
+
 ```txt
 val pool = threadPool(8)
 val p = pool.poolAsync(() => heavyWork())

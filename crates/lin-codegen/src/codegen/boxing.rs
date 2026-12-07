@@ -82,6 +82,83 @@ impl<'ctx> Codegen<'ctx> {
         self.box_value(val, val_ty)
     }
 
+    /// True when the intrinsic argument at `idx` is a RAW nullable sealed record (`R | Null` /
+    /// `Named | Null`): a union TYPE whose value is a packed struct pointer, not a boxed TaggedVal.
+    pub(crate) fn arg_is_raw_nullable_record(arg_reprs: &[lin_ir::repr::Repr], idx: usize) -> bool {
+        matches!(arg_reprs.get(idx), Some(lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::NullableRecord { .. })))
+    }
+
+    /// Box an argument for a runtime function that takes a `TaggedVal*`. An already-boxed union
+    /// (Json / a generic union / TypeVar / Named / Shared / Stream) passes through, but a sum type
+    /// (`A | B | C` of records), its nullable form, and a raw nullable record (`raw_nr`) are unions
+    /// by TYPE while their value is a RAW pointer (`*SumNode` / packed struct), so they must be boxed
+    /// like any concrete value -- passing the raw pointer through made the runtime read a struct
+    /// header as a `TaggedVal`.
+    pub(crate) fn box_arg_for_runtime(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool) -> BasicValueEnum<'ctx> {
+        if raw_nr && val.is_pointer_value() {
+            return self.box_value_repr(val, ty, true);
+        }
+        let raw_sum = Self::is_sum_type(ty) || Self::nullable_sum_type(ty).is_some();
+        if Self::is_union_type(ty) && !(raw_sum && val.is_pointer_value()) {
+            val
+        } else {
+            self.box_value(val, ty)
+        }
+    }
+
+    /// After a runtime call that DEEP-COPIES its boxed argument (`shared`/`set`/`request`/`message`),
+    /// reclaim the box `box_arg_for_runtime` created (the caller owns it; an already-boxed union
+    /// argument was passed through and is untouched). A raw sum value was materialised into a fresh
+    /// map owned by the box alone, so it is released in full. A scalar / string / array / function /
+    /// map was boxed BORROWING its payload, so only the 16-byte shell is freed (cached small-int and
+    /// bool boxes are immutable statics that `lin_tagged_free_box` skips). Other kinds (sealed and
+    /// unsealed objects, whose boxing may retain) are left as they were.
+    pub(crate) fn release_materialised_sum_box(&mut self, orig: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool) {
+        if boxed == orig || !boxed.is_pointer_value() {
+            return;
+        }
+        let raw_sum = Self::is_sum_type(ty) || Self::nullable_sum_type(ty).is_some();
+        // A raw sum / nullable record was materialised or boxed over a retained struct into a box
+        // that owns its payload alone: release it in full.
+        if (raw_sum || raw_nr) && orig.is_pointer_value() {
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return;
+        }
+        let borrowing = matches!(
+            ty,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::IntLit(_)
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 | Type::UInt64
+                | Type::Float32 | Type::Float64 | Type::Bool
+                | Type::Str | Type::StrLit(_)
+                | Type::Array(_) | Type::FixedArray(_) | Type::Function { .. } | Type::Map { .. }
+        );
+        if borrowing {
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let f = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+            self.builder.call(f, &[boxed.into()], "");
+        }
+    }
+
+    /// A union-typed result whose VALUE is not a boxed `TaggedVal*` but a raw representation: a sum
+    /// type or its nullable form (a raw `*SumNode`, ADR-099) or a nullable sealed record.
+    pub(crate) fn raw_union_repr_result(ty: &Type) -> bool {
+        Self::is_sum_type(ty) || Self::nullable_sum_type(ty).is_some() || Self::nullable_sealed_record_type(ty).is_some()
+    }
+
+    /// Finish a runtime call that returned an OWNED boxed `TaggedVal*` for a `raw_union_repr_result`
+    /// type: project it into the raw representation (a fresh +1 node/struct, or null) and drop the box.
+    pub(crate) fn finish_owned_union_box(&mut self, tagged: BasicValueEnum<'ctx>, ret_ty: &Type) -> BasicValueEnum<'ctx> {
+        if Self::is_sum_type(ret_ty) {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            // Null-safe: a null / TAG_NULL box projects to a null node instead of being read as a map.
+            let node = self.project_nullable_sumnode(tagged, &Type::TypeVar(u32::MAX), ret_ty, llvm_fn);
+            self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+            node
+        } else {
+            self.finish_owned_box_result(tagged, ret_ty)
+        }
+    }
+
     /// Box a value into a tagged union pointer (TaggedVal*).
     /// For concrete types, allocates and fills a TaggedVal with the appropriate tag.
     /// For TypeVar, dispatches on the actual LLVM type (int/float/pointer) to pick the right box call.
