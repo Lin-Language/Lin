@@ -45577,3 +45577,33 @@ print(toString(await(t2)))
         }
     }
 }
+
+/// Stage 9l: the generic array functions (`slice`, `unique`, `append`, `prepend`, `sort`) unbox a fresh runtime box
+/// whose shell the lowerer frees alone (the payload's reference moves to the result). The result is now a view of the
+/// box, which the pass keeps alive to its last use and then releases in full, so the class is taken. Exact verifier,
+/// ASan and the leak detector.
+#[test]
+fn test_rc_insert_unbox_of_a_shell_freed_box_is_a_view_of_the_box() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { slice, unique, append, prepend, sort, length } from "std/array"
+import { for, range } from "std/iter"
+val body = (i: Int32): Int32 =>
+  val xs = [i + 3, i, i + 3, i + 1]
+  val a = slice(xs, 1, 3)
+  val b = unique(xs)
+  val c = append(xs, 9)
+  val d = prepend(xs, 8)
+  val e = sort(xs, (p: Int32, q: Int32): Int32 => p - q)
+  length(a) + length(b) + length(c) + length(d) + length(e)
+var total = 0
+range(0, 50).for(i => total = total + body(i))
+print(toString(total))
+"#;
+    let want: Vec<String> = ["950"].iter().map(|s| s.to_string()).collect();
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, want, "asan={asan}");
+        }
+    }
+}

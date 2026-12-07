@@ -450,6 +450,11 @@ fn conv_def(cx: &Cx, src: Temp, from: &Type, to: &Type) -> Option<Def> {
     match (p.kind, result) {
         (Unbox, Fresh) => Some(Def::Owned),
         (Unbox, Borrowed) if !cx.is_shelled(src) => Some(Def::RetainAtDef),
+        // The lowerer frees this box's SHELL alone, which hands the payload's reference to the alias. If the box's class
+        // is taken the pass replaces that free with the box's own end, so the alias is just a view of the box (the box
+        // stays alive to the view's last use, a consumed view retains first); if it is not, the view is not taken either
+        // (`view-linked`) and the lowerer's hand-off stands.
+        (Unbox, Borrowed) => Some(Def::View(src)),
         (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
         _ => None,
     }
@@ -952,6 +957,9 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             } else if let Some(d) = conv_def(cx, *src, from_ty, to_ty) {
                 one(*dst, d)
             } else {
+                if why_on() && is_class_temp(func, *dst) {
+                    eprintln!("[rc-why] conversion fn={} {:?} {:?} -> {:?}", func.name.as_deref().unwrap_or("?"), conv::convert(from_ty, to_ty).map(|p| (p.kind, p.result)), format!("{from_ty:?}").chars().take(70).collect::<String>(), format!("{to_ty:?}").chars().take(70).collect::<String>());
+                }
                 one(*dst, Def::Unknown("conversion"))
             }
         }
