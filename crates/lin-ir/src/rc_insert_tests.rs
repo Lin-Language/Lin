@@ -723,6 +723,31 @@ fn an_unbox_of_a_box_whose_alias_has_its_shell_freed_is_a_view_of_the_box() {
     assert!(!f.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::FreeBoxShell { .. })), "{f:#?}");
 }
 
+/// Review of #413: `s = box arr; x = unbox s; FreeBoxShell s`, with `x` returned. The box is an alias box (a shell only,
+/// the payload's class stays alive to its last use), the unbox is a view of it; consuming the view takes its own
+/// reference, and the array class is released once.
+#[test]
+fn a_shell_freed_unbox_of_an_alias_box_balances_the_payload_class() {
+    let t = vec![(Temp(0), arr()), (Temp(1), any_val()), (Temp(2), arr())];
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32 },
+                Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: arr(), to_ty: any_val() },
+                Instruction::Coerce { dst: Temp(2), src: Temp(1), from_ty: any_val(), to_ty: arr() },
+                Instruction::FreeBoxShell { val: Temp(1) },
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![],
+        t,
+        arr(),
+    ));
+    // the function owns the array once (released once) and hands the returned view its own reference (one retain)
+    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "{f:#?}");
+}
+
 fn union_elem() -> Type {
     Type::Union(vec![Type::Str, Type::Int32])
 }
