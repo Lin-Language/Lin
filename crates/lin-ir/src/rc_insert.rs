@@ -129,6 +129,28 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             }
         }
     }
+    // `LIN_NO_LOWERER_RC=1` (measurement only): drop the RC instructions the lowerer placed on the classes the pass did
+    // NOT take, so what still breaks (a leak, a use after free) is exactly what depends on the hand-placed RC
+    // (see ADR-126, 9n). Done after the analysis, which reads those instructions as evidence.
+    if std::env::var_os("LIN_NO_LOWERER_RC").is_some() {
+        for f in &mut module.functions {
+            let taken = f.rc_taken.clone();
+            for b in &mut f.blocks {
+                b.instructions.retain(|i| {
+                    let subject = match i {
+                        Instruction::Retain { val, .. }
+                        | Instruction::Release { val, .. }
+                        | Instruction::ReleaseIfDistinct { val, .. }
+                        | Instruction::ReleaseRawIfDistinct { val, .. }
+                        | Instruction::FreeBoxShell { val }
+                        | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
+                        _ => return true,
+                    };
+                    taken.contains(&subject)
+                });
+            }
+        }
+    }
     if box_audit_on() {
         for (k, n) in &stats.boxes {
             eprintln!("[box-audit] {n:6} {k}");
