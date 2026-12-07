@@ -158,7 +158,7 @@ impl Checker {
     /// The type the scrutinee binding narrows to inside an `is`-arm.
     ///   - `is T` (`TypeCheck`/`TypeCheckDeep`, ADR-036) narrows to `T` — except when every member
     ///     of `T` is a literal (`is StopId` with `StopId = "r" | "o"`), and for a literal pattern
-    ///     (`is "r"`): those narrow to the literals the scrutinee can hold (ADR-127).
+    ///     (`is "r"`): those narrow to the literals the scrutinee can hold (ADR-128).
     ///   - `is Error` narrows to the union's `Error` member.
     ///   - Anything else (a binding/destructure, or a literal test that cannot narrow) falls back
     ///     to the complement of preceding excluded arms, if any — this still tightens the

@@ -90,7 +90,7 @@ pub(crate) fn widen_narrowed_sum_local(a: &TypedExpr, builder: &FuncBuilder) -> 
     Some(w)
 }
 
-/// ADR-127: a raw `String` / `Int32` slot read at a literal union it was flow-narrowed to
+/// ADR-128: a raw `String` / `Int32` slot read at a literal union it was flow-narrowed to
 /// (`if c is StopId then c` with `c: String` and `StopId = "r" | "o"`). A literal union is a boxed
 /// union while its base type is unboxed, so the narrowed read must box (`Box` in the conversion
 /// table). Only literal unions (optionally with `Null`) qualify, so no other read changes.
@@ -1152,7 +1152,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // If the slot holds a boxed (Json/union) value but this use wants a concrete
                 // type — e.g. a Json param narrowed to String inside a match arm — unbox it.
                 let stored_ty = builder.temp_types.get(&t).cloned().unwrap_or_else(|| ty.clone());
-                // ADR-127: a raw `String`/`Int32` slot read at a literal UNION it was narrowed to
+                // ADR-128: a raw `String`/`Int32` slot read at a literal UNION it was narrowed to
                 // (`c is StopId`, `StopId = "r" | "o"`): the union is boxed, so box the value.
                 if literal_union_narrowing(&stored_ty, ty) {
                     return box_literal_narrowed_read(t, &stored_ty, ty, builder);
@@ -2699,7 +2699,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // not just tag checks, so we never elide them here).
             // A `TypeCheckDeep` against a map type IS elidable when the static type already is that
             // map type (`m is F` with `m: F`): the value conforms by construction, so don't walk it.
-            // A literal pattern (`x is "r"`) tests a VALUE, which no static type proves (ADR-127).
+            // A literal pattern (`x is "r"`) tests a VALUE, which no static type proves (ADR-128).
             let elidable = match pattern {
                 TypedPattern::Object { .. } | TypedPattern::Array { .. } | TypedPattern::Literal(_) => false,
                 TypedPattern::TypeCheckDeep(t, _, _) => matches!(t, Type::Map { .. }),
@@ -2782,7 +2782,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 return dst;
             }
             // A literal pattern or a literal type (`x is "r"`, `x is StopId` with
-            // `StopId = "r" | "o"`) compares by VALUE (ADR-127) — see `lower_literal_type_test`.
+            // `StopId = "r" | "o"`) compares by VALUE (ADR-128) — see `lower_literal_type_test`.
             let literal_test = match pattern {
                 TypedPattern::Literal(_) => Some(super::match_::lower_match_pattern(
                     &TypedMatchPattern::Is(pattern.clone()),

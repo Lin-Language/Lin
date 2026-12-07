@@ -219,7 +219,7 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         }
         (Type::Union(pts), actual) => {
             // `T | Null` against an `X | Null` actual: the shared `Null` arm cancels, so the bare
-            // variable binds `X`, not the whole `X | Null` (#195). Generalised (ADR-128): every
+            // variable binds `X`, not the whole `X | Null` (#195). Generalised (ADR-129): every
             // CONCRETE pattern member (one mentioning no type variable) that is also an actual
             // member cancels — `T | Error` vs `Int32 | Error` binds `T = Int32`, `T | String` vs
             // `Int32 | String` binds `T = Int32`. Mirrors lin-ir's `collect_subs` leftover rule.
@@ -662,7 +662,7 @@ mod tests {
         subs.get(&9001).cloned()
     }
 
-    /// ADR-128: concrete pattern members shared with the actual union cancel before `T` binds.
+    /// ADR-129: concrete pattern members shared with the actual union cancel before `T` binds.
     #[test]
     fn union_pattern_cancels_shared_concrete_members() {
         let t = Type::TypeVar(9001);

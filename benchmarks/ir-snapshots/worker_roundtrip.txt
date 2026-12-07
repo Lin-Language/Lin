@@ -1,2 +1,2 @@
-__lin_fn_1: lin_box_int32=2 lin_tagged_arith=1 lin_tagged_free_box=1 lin_tagged_release=1 lin_unbox_int32=1
-main: lin_alloc=2 lin_box_int32=2 lin_box_str=1 lin_closure_release=2 lin_string_release=1 lin_tagged_free_box=2 lin_tagged_free_box_if_distinct=1 lin_tagged_release=3 lin_unbox_int32=1
+__lin_fn_1: lin_box_int32=2 lin_tagged_arith=1 lin_tagged_release=2 lin_unbox_int32=1
+main: lin_alloc=2 lin_box_int32=2 lin_box_str=1 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_free_box_if_distinct=1 lin_tagged_release=4 lin_unbox_int32=1

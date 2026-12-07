@@ -27,6 +27,9 @@ pub enum Stmt {
     },
     TypeDecl {
         name: String,
+        /// Span of the declared type name (the token after `type`, or where it was expected when
+        /// recovery left `name` empty). Used by the LSP as the outline selection range.
+        name_span: Span,
         params: Vec<String>,
         body: TypeExpr,
         exported: bool,

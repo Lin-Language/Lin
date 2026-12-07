@@ -258,7 +258,7 @@ impl Checker {
                     format!("Expected type {}, got {}", expected, v),
                 ));
             }
-            // A union mixing integer literals with non-integer members (`Port | Null`, ADR-127):
+            // A union mixing integer literals with non-integer members (`Port | Null`, ADR-128):
             // mirrors the string-literal rule below.
             let members = self.flat_union_members(expected);
             if members.len() > 1
@@ -462,7 +462,7 @@ impl Checker {
                     format!("Expected type {}, got \"{}\"", expected, s),
                 ));
             }
-            // A union MIXING string literals with non-string members (`StopId | Null`, ADR-127):
+            // A union MIXING string literals with non-string members (`StopId | Null`, ADR-128):
             // a literal equal to one of the string-literal members takes that member's `StrLit`,
             // unless the union also admits any `String` (then the literal is fine as `String`).
             // A non-member literal falls through and is rejected by the ordinary check.
@@ -502,7 +502,7 @@ impl Checker {
             let nullable_map_target = matches!(expected, Type::Union(vs)
                 if vs.iter().any(|v| matches!(v, Type::Null))
                     && vs.iter().any(|v| matches!(v, Type::Map { .. })));
-            // Likewise against a nullable LITERAL union (`StopId | Null`, ADR-127): a bare
+            // Likewise against a nullable LITERAL union (`StopId | Null`, ADR-128): a bare
             // literal in the other branch must be checked against the literal members, or it is
             // inferred as `String` and rejected.
             let literal_target = self
@@ -1611,7 +1611,7 @@ impl Checker {
                     lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                         Type::Null
                     }
-                    // `x is "r"` / `x is 3`: the singleton literal type (ADR-127).
+                    // `x is "r"` / `x is 3`: the singleton literal type (ADR-128).
                     lin_parse::ast::Pattern::Literal(e) => Self::literal_pattern_type(e)?,
                     _ => return None,
                 };
@@ -1623,7 +1623,7 @@ impl Checker {
         // place it is the index read's result type (`T | Null` for a `{String:T}` map).
         let place_ty = self.narrow_place_type(&place)?;
         // A literal test (`is "r"`, `is StopId` with `StopId = "r" | "o"`) narrows a `String`-ish
-        // place to the matching literals (ADR-127), which `without_variant` (exact members only)
+        // place to the matching literals (ADR-128), which `without_variant` (exact members only)
         // cannot express.
         if self.literal_members(&matched).is_some() {
             let (then_ty, else_ty) = self.literal_test_narrowing(&place_ty, &matched)?;
@@ -1672,7 +1672,7 @@ impl Checker {
     }
 
     /// Narrowing for a literal type test `place is L`, where every member of `L` is a literal
-    /// (ADR-127). Returns `(then, else)`:
+    /// (ADR-128). Returns `(then, else)`:
     ///   - THEN: the members of `L` the place can actually hold — a member is kept when the place
     ///     type has it as an exact member, or has its base type (`String` for a string literal, an
     ///     integer type for an integer literal), or is dynamic (`AnyVal`). `L` itself is kept (for
@@ -2305,7 +2305,7 @@ impl Checker {
             }
             let Some(excluded) = self.arm_excluded_type(arm) else { continue };
             let base = narrowed.as_ref().unwrap_or(scrutinee_ty);
-            // A literal arm (`is "r"`, `is StopId`) removes its literal members (ADR-127).
+            // A literal arm (`is "r"`, `is StopId`) removes its literal members (ADR-128).
             if self.literal_members(&excluded).is_some() {
                 if let Some((_, Some(next))) = self.literal_test_narrowing(base, &excluded) {
                     narrowed = Some(next);

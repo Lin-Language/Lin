@@ -1357,7 +1357,7 @@ pub(crate) fn lower_match_pattern(
     }
 }
 
-/// ADR-127: `is L` where `L` is (or is a union containing) a string/integer LITERAL type tests by
+/// ADR-128: `is L` where `L` is (or is a union containing) a string/integer LITERAL type tests by
 /// VALUE — a literal type has no runtime tag of its own (`"r"` is a `String`, `3` an `Int32`), so
 /// the bare `IsType` tag check would accept every string / integer. Each literal member becomes a
 /// literal-pattern equality test and every other member a plain `is T` test; the results are

@@ -9,7 +9,7 @@ use crate::types::Type;
 use crate::env::TypeDecl;
 
 /// Whether a lambda body's tail can yield a bare string/int literal that needs an expected
-/// literal type to keep it (ADR-127): a literal, an `if`/`match` (a branch may be one), a block
+/// literal type to keep it (ADR-128): a literal, an `if`/`match` (a branch may be one), a block
 /// ending in one, an array literal holding one, or the fallback of `??`. Anything else infers the
 /// same type either way, so the speculative check against the expected return is skipped.
 fn literal_tail_candidate(body: &Expr) -> bool {
@@ -50,13 +50,23 @@ impl Checker {
         &mut self,
         type_params: &[String],
         fn_name: Option<&str>,
+        fn_span: Span,
     ) -> TypeParamGuard {
         let mut guard = TypeParamGuard::default();
         if type_params.is_empty() {
             return guard;
         }
-        // Prefer the forward-declared assignment for this binding name.
-        let recorded = fn_name.and_then(|n| self.generic_fn_params.get(n).cloned());
+        // Prefer the forward-declared assignment for this binding name — the one recorded for THIS
+        // function literal (by span), so each member of a generic overload set keeps its own ids.
+        // No entry for this span means the literal was not forward-declared: mint fresh ids rather
+        // than borrow another same-named function's (which would cross-wire their type params).
+        let recorded = fn_name.and_then(|n| {
+            self.generic_fn_params
+                .get(n)?
+                .iter()
+                .find(|(sp, _)| *sp == fn_span)
+                .map(|(_, assign)| assign.clone())
+        });
         match recorded {
             Some(assign) => {
                 for (name, id) in assign {
@@ -470,7 +480,7 @@ impl Checker {
         // mint fresh ids on the fly. These TypeVars live in the ≥9000 range and so are never
         // globally solved — each call site instantiates them locally (Phase 0 monomorphization).
         // The guard is restored after the body so the param names don't leak (hygiene).
-        let type_param_guard = self.bind_type_params(type_params, fn_name);
+        let type_param_guard = self.bind_type_params(type_params, fn_name, span);
 
         let mut typed_params = Vec::new();
         // Destructuring stmts for params with non-Ident patterns (e.g. `{ name, age }: Json`).
@@ -977,7 +987,7 @@ impl Checker {
         self.env.push_scope();
 
         // Bind generic type params (see `infer_function` for rationale).
-        let type_param_guard = self.bind_type_params(type_params, fn_name);
+        let type_param_guard = self.bind_type_params(type_params, fn_name, span);
 
         let mut typed_params = Vec::new();
         let mut param_destr_stmts: Vec<TypedStmt> = Vec::new();
@@ -1296,7 +1306,7 @@ impl Checker {
                 self.check_expr(body, hint)?
             }
             // A concrete expected return that mentions a LITERAL type (`StopId | Null` seeded
-            // from `val xs: (StopId | Null)[] = arr.map(c => …)`, ADR-127): check the body against
+            // from `val xs: (StopId | Null)[] = arr.map(c => …)`, ADR-128): check the body against
             // it so a bare literal in a branch keeps its literal type instead of widening to
             // `String`. Speculative, like the record case above, and only tried when the body's
             // tail can produce a bare literal (`literal_tail_candidate`), so a nest of lambdas

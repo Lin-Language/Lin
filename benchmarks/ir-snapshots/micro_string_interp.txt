@@ -1,1 +1,1 @@
-main: lin_bool_to_string=1 lin_box_int32=1 lin_box_str=1 lin_float_to_string=1 lin_int_to_string=2 lin_panic=2 lin_string_build_n=1 lin_string_length=1 lin_string_release=7 lin_tagged_free_box=2
+main: lin_bool_to_string=1 lin_box_int32=1 lin_box_str=1 lin_float_to_string=1 lin_int_to_string=2 lin_panic=2 lin_string_build_n=1 lin_string_length=1 lin_string_release=6 lin_tagged_free_box=1 lin_tagged_release=1

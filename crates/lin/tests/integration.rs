@@ -42390,8 +42390,10 @@ fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, insert: bool, 
     }
     fs::write(&src_path, source.replace("{LIB}", &lib_name)).unwrap();
     let mut cmd = lin_cmd();
+    // `insert: false` is the legacy hand-placed path (`LIN_RC_INSERT=0`), the default being the insertion pass
+    cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
     if insert {
-        cmd.env("LIN_RC_INSERT", "1").env("LIN_VERIFY_RC", "exact");
+        cmd.env("LIN_VERIFY_RC", "exact");
     }
     if asan {
         // `lin_cmd()` points `LIN_RUNTIME_LIB` at the mimalloc runtime, which `lin build` prefers over the
@@ -42862,9 +42864,7 @@ print("${run(1)}")
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
             cmd.env("LIN_VERIFY_RC", "exact");
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             let compile = cmd
                 .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
                 .current_dir(&ws)
@@ -43005,9 +43005,7 @@ print("done")
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
             cmd.env("LIN_VERIFY_RC", "exact");
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             let out = cmd
                 .args(["check", src_path.to_str().unwrap()])
                 .current_dir(&ws)
@@ -43025,9 +43023,7 @@ print("done")
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
             cmd.env("LIN_VERIFY_RC", "exact");
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             let out = cmd
                 .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
                 .current_dir(&ws)
@@ -44367,9 +44363,7 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
             let bin_path = ws.join(format!("target/lin_test_{}", id));
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             if asan {
                 cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
             }
@@ -44618,9 +44612,7 @@ chain({ "name": "n", "addr": null })
         fs::write(&src_path, src).unwrap();
         let mut cmd = lin_cmd();
         cmd.env("LIN_VERIFY_RC", "exact");
-        if insert {
-            cmd.env("LIN_RC_INSERT", "1");
-        }
+        cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
         if asan {
             cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
         }
@@ -44642,7 +44634,144 @@ chain({ "name": "n", "addr": null })
     }
 }
 
-// ADR-127: `is` with a string/integer literal type narrows a `String`/`Int32` (or `String | X`)
+// ADR-127: `sortBy` keys must be orderable. An object key (or an array of objects) would compare
+// equal to every other key at runtime and silently keep the input order, so it is a compile error.
+#[test]
+fn test_sortby_object_key_is_compile_error() {
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+type P = { "name": String, "meta": { "age": Int32 } }
+val ps: P[] = [{ "name": "a", "meta": { "age": 1 } }]
+val s = ps.sortBy(p => p["meta"])
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+val ps = [{ "name": "a" }, { "name": "b" }]
+val s = sortBy(ps, p => [p])
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+
+    // A full call written with a trailing comma is checked too.
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+val ps = [{ "name": "a" }, { "name": "b" }]
+val s = sortBy(ps, p => p,)
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+}
+
+// A union key with an orderable member (`Int64 | Error` from std/time `parse`) is accepted.
+#[test]
+fn test_sortby_accepts_value_or_error_key() {
+    let out = run(r#"import { print } from "std/io"
+import { sortBy } from "std/array"
+import { parse } from "std/time"
+print(["2020", "2019", "2021"].sortBy(s => parse(s, "%Y")))
+"#);
+    assert_eq!(out, vec![r#"["2019", "2020", "2021"]"#]);
+}
+
+// Orderable keys (boolean, tuple) on monomorphised typed records sort for real.
+#[test]
+fn test_sortby_boolean_and_tuple_keys() {
+    let out = run(r#"import { print } from "std/io"
+import { sortBy } from "std/array"
+import { map } from "std/iter"
+type P = { "first": String, "last": String, "on": Boolean }
+val ps: P[] = [
+  { "first": "Zed", "last": "Smith", "on": true },
+  { "first": "Ann", "last": "Smith", "on": false },
+  { "first": "Bob", "last": "Jones", "on": true }
+]
+print(ps.sortBy(p => p["on"]).map(p => p["first"]))
+print(ps.sortBy(p => [p["last"], p["first"]]).map(p => p["first"]))
+"#);
+    assert_eq!(out, vec![r#"["Ann", "Zed", "Bob"]"#, r#"["Bob", "Ann", "Zed"]"#]);
+}
+
+// std/object `invert` is an overload set over the map's VALUE type (one member per valid key type:
+// String + the integer families), so inverting a map whose values cannot be keys is a compile-time
+// `no matching overload`, not a runtime failure.
+#[test]
+fn test_object_invert_rejects_non_key_value_type() {
+    let (ok, output) = check_source(r#"import { invert } from "std/object"
+val tags: { String: Int32[] } = { "a": [1] }
+val inv = tags.invert()
+"#);
+    assert!(!ok, "expected a type error inverting a map with Int32[] values, got Ok");
+    assert!(output.contains("no matching overload"), "expected `no matching overload`, got:\n{}", output);
+
+    let (ok, output) = check_source(r#"import { invert } from "std/object"
+val m: { String: Float64 } = { "a": 1.5 }
+val inv = m.invert()
+"#);
+    assert!(!ok, "expected a type error inverting a map with Float64 values, got Ok");
+    assert!(output.contains("no matching overload"), "expected `no matching overload`, got:\n{}", output);
+}
+
+#[test]
+fn test_object_invert_round_trips_native_types() {
+    let output = run(r#"import { invert } from "std/object"
+import { print } from "std/io"
+val inv = { 0: "r", 1: "o" }.invert()
+val r: Int32 = inv["r"] ?? -1
+print(r + 1)
+val ages: { String: Int32 } = { "ann": 30 }
+print(ages.invert()[30] ?? "none")
+print({ 0: "r", 1: "o" }.invert().invert() == { 0: "r", 1: "o" })
+"#);
+    assert_eq!(output, vec!["1", "ann", "true"]);
+}
+
+// A GENERIC overload set with three or more members: each member's type parameters must bind its
+// OWN quantified ids. They were recorded per binding NAME, so every member's body re-bound the
+// last member's ids and the overloads' slots got cross-wired (`g(e)` reported "expected
+// `{ String: Boolean }`").
+#[test]
+fn test_generic_overload_set_of_three_resolves_each_member() {
+    let output = run(r#"import { print } from "std/io"
+val g = <K>(obj: { K: String }): Int32 => 1
+val g = <K>(obj: { K: Int32 }): Int32 => 2
+val g = <K>(obj: { K: Boolean }): Int32 => 3
+val e: { String: String } = {}
+val i: { String: Int32 } = {}
+val b: { String: Boolean } = {}
+print(g(e))
+print(g(i))
+print(g(b))
+"#);
+    assert_eq!(output, vec!["1", "2", "3"]);
+}
+
+#[test]
+fn lin_version_without_argument_prints_the_version() {
+    let out = Command::new(lin_bin()).arg("version").output().expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = format!("lin {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want);
+    let flag = Command::new(lin_bin()).arg("--version").output().expect("failed to invoke lin");
+    assert_eq!(String::from_utf8_lossy(&flag.stdout).trim(), want);
+}
+
+#[test]
+fn lin_update_refuses_a_dev_build() {
+    // target/debug/lin is a cargo build: both self-update entry points must refuse before any
+    // network access, and must not touch the binary.
+    for args in [&["update"][..], &["version", "latest"], &["version", "1.2.1"]] {
+        let out = Command::new(lin_bin()).args(args).output().expect("failed to invoke lin");
+        assert!(!out.status.success(), "{args:?} should fail on a dev build");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("development build") && err.contains("cargo build"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn lin_version_rejects_a_malformed_version() {
+    let out = Command::new(lin_bin()).args(["version", "1.3"]).output().expect("failed to invoke lin");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a version"));
+}
+
+// ADR-128: `is` with a string/integer literal type narrows a `String`/`Int32` (or `String | X`)
 // to the literal(s), and the runtime test compares the VALUE (a literal type has no tag of its own).
 #[test]
 fn test_is_literal_type_narrows_string() {
@@ -44691,7 +44820,7 @@ print(intLit(4))
     );
 }
 
-// ADR-127: a `String` read at the literal union it was narrowed to is boxed with its own reference
+// ADR-128: a `String` read at the literal union it was narrowed to is boxed with its own reference
 // to the string. Stored into arrays (borrowed param, split elements, flatMap) it must not alias the
 // caller's string: this double-freed ("refcount underflow") before the read took a reference.
 #[test]
@@ -44732,7 +44861,7 @@ print(target)
     assert_eq!(out, vec!["[\"r\", \"o\"]", "[\"g\", \"o\", \"v\"]", "[\"b\", \"y\"]", "[\"r\", \"o\", \"y\", \"g\", \"b\"]"]);
 }
 
-// ADR-127: over a literal-union scrutinee, a literal test narrows the else branch / later arms to
+// ADR-128: over a literal-union scrutinee, a literal test narrows the else branch / later arms to
 // the remaining members.
 #[test]
 fn test_is_literal_narrows_literal_union_remainder() {
@@ -44754,7 +44883,7 @@ print(flip("y"))
     assert_eq!(out, vec!["red", "y", "o", "y"]);
 }
 
-// ADR-127: the narrowed literal type is still checked — a non-member literal is rejected, and the
+// ADR-128: the narrowed literal type is still checked — a non-member literal is rejected, and the
 // un-narrowed else branch keeps `String`.
 #[test]
 fn test_is_literal_narrowing_still_rejects() {
@@ -44779,7 +44908,7 @@ val f = (c: String): "r" =>
     assert!(err.contains("Expected"), "{err}");
 }
 
-// ADR-127: a literal in an `if`/`match` branch, block tail or callback body keeps its literal type
+// ADR-128: a literal in an `if`/`match` branch, block tail or callback body keeps its literal type
 // when the expected type is a literal union mixed with other members (`StopId | Null`).
 #[test]
 fn test_literal_in_branch_checked_against_expected_literal_union() {
@@ -44867,7 +44996,7 @@ fn test_from_json_array_type_receiver_errors_and_fmt() {
     assert_eq!(fmt(src), src);
 }
 
-// ADR-128: a generic `T | X` parameter unified with a `Y | X` argument binds `T = Y` for any
+// ADR-129: a generic `T | X` parameter unified with a `Y | X` argument binds `T = Y` for any
 // concrete shared member `X` (not only `Null`), in the checker and the monomorphizer alike.
 #[test]
 fn test_generic_union_param_strips_shared_concrete_member() {
@@ -44903,7 +45032,7 @@ fn test_diagnostic_parenthesises_array_of_union() {
     assert!(!err.contains("Int32 | Null[]"), "{err}");
 }
 
-// ADR-127: a narrowed `Int32` read at a literal union (`n is Port => n` with `Port = 80000 | 90000`)
+// ADR-128: a narrowed `Int32` read at a literal union (`n is Port => n` with `Port = 80000 | 90000`)
 // boxes the integer into a fresh shell (only small integers come from the immortal cache). The
 // box is owned by the read, so it moves into the result instead of being cloned and orphaned
 // (the old shape, `lin_tagged_clone` of an unfreed box, leaked 16 B per call).
@@ -44928,7 +45057,7 @@ print(hits)
     assert!(!body.contains("lin_tagged_clone"), "the narrowed read's box must move, not be cloned:\n{body}");
 }
 
-// ADR-127: `is <int literal type>` on an `Int64` / `UInt8` / `AnyVal` place tests by value but
+// ADR-128: `is <int literal type>` on an `Int64` / `UInt8` / `AnyVal` place tests by value but
 // does not narrow (the literal is an `Int32` at runtime); the matched arm keeps the place's own
 // type, as `if` does, instead of retyping a raw scalar slot as a boxed union.
 #[test]
@@ -44960,7 +45089,7 @@ print(showAny("c"))
     assert_eq!(out, vec!["port 81", "other 81", "port 80", "other 7", "port 443", "mode b", "other 7", "other c"]);
 }
 
-// ADR-127: a literal union reached through aliases (`Wrapped = StopId`) narrows and checks the
+// ADR-128: a literal union reached through aliases (`Wrapped = StopId`) narrows and checks the
 // same as the direct alias: aliases resolve to their structural type before either test runs.
 #[test]
 fn test_literal_union_alias_of_alias_narrows_everywhere() {
@@ -44988,7 +45117,7 @@ print(ids)
     assert_eq!(out, vec!["B", "null", "A", "null", "true", "false", "B", "[\"A\", \"B\"]"]);
 }
 
-// ADR-127: a union mixing a literal and a record (`"none" | { "k": Int32 }`) deep-checks the
+// ADR-128: a union mixing a literal and a record (`"none" | { "k": Int32 }`) deep-checks the
 // record member's field types: `{ "k": "str" }` is not a `T`, through `if` and `match`.
 #[test]
 fn test_is_mixed_literal_record_union_checks_field_types() {
@@ -45010,7 +45139,7 @@ print(viaMatch("nope"))
     assert_eq!(out, vec!["T", "T", "not T", "not T", "not T", "T", "not T"]);
 }
 
-// ADR-127: callbacks keep their literal tails through a block, `??` and an array literal when
+// ADR-128: callbacks keep their literal tails through a block, `??` and an array literal when
 // the expected return mentions a literal type; other tails infer as before.
 #[test]
 fn test_callback_literal_tail_shapes() {

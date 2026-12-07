@@ -417,7 +417,7 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
                                     && (union_shape_score(other, at) > 0
                                         // An identical concrete member (`Null` in `T | Null`
                                         // vs `X | Null`, `String` in `T | String`) cancels, so
-                                        // `T` binds `X` (#195, ADR-128; mirrors the checker's
+                                        // `T` binds `X` (#195, ADR-129; mirrors the checker's
                                         // `collect_type_subs`).
                                         || (!mentions_generic_tv(other) && other == *at))
                             })

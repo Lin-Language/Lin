@@ -1,4 +1,4 @@
 arrayAllocateFilled$Int32: lin_flat_array_alloc_filled_i32=1
-gen: lin_array_release=6 lin_flat_array_oob=1 lin_panic=2
+gen: lin_array_release=1 lin_flat_array_oob=1 lin_panic=2
 keys$String_Int64: lin_map_keys=1
-main: lin_alloc=4 lin_array_get=1 lin_array_length=1 lin_array_release=7 lin_box_int64=1 lin_box_str=1 lin_closure_release=4 lin_flat_array_alloc_i32=1 lin_flat_array_push_i32=4 lin_map_alloc=1 lin_map_get=1 lin_map_release=3 lin_map_upsert_slot_bytes=1 lin_string_build_n=1 lin_string_eq=1 lin_string_release=6 lin_tagged_free_box=2 lin_unbox_ptr=1
+main: lin_alloc=4 lin_array_get=1 lin_array_length=1 lin_array_release=7 lin_box_int64=1 lin_box_str=1 lin_closure_release=4 lin_flat_array_alloc_i32=1 lin_flat_array_push_i32=4 lin_map_alloc=1 lin_map_get=1 lin_map_release=1 lin_map_upsert_slot_bytes=1 lin_string_build_n=1 lin_string_eq=1 lin_string_release=6 lin_tagged_free_box=1 lin_tagged_release=1 lin_unbox_ptr=1

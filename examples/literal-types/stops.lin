@@ -1,5 +1,5 @@
 // From plain strings to a string-literal type, type-safely: `is StopId` compares the value
-// against each literal and narrows the `String` to `StopId` inside the arm (ADR-127).
+// against each literal and narrows the `String` to `StopId` inside the arm (ADR-128).
 import { split } from "std/string"
 import { map, flatMap } from "std/iter"
 import { compact } from "std/array"

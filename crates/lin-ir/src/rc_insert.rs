@@ -29,7 +29,7 @@
 //! conversion, ...) leaves the class to the lowerer's hand-placed RC, exactly as before. Migration is
 //! therefore construct by construct: widen the tables, delete the corresponding lowerer path.
 //!
-//! Gate: `LIN_RC_INSERT=1`. The pass strips the lowerer's retains and releases of the classes it takes.
+//! Gate: ON by default; `LIN_RC_INSERT=0` selects the legacy hand-placed path. The pass strips the lowerer's retains and releases of the classes it takes.
 //! `LIN_RC_INSERT_STATS=1` prints how many classes were taken and why the rest were not.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -63,7 +63,7 @@ pub fn dump_final_if_requested(module: &LinModule) {
 
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LIN_RC_INSERT").map(|v| v != "0" && !v.is_empty()).unwrap_or(false))
+    *ON.get_or_init(|| std::env::var("LIN_RC_INSERT").map(|v| v != "0").unwrap_or(true))
 }
 
 #[derive(Default, Debug)]
@@ -1076,6 +1076,7 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_map_get_or_insert_array",
     "lin_stream_cycle",
     "lin_stream_repeat",
+    "lin_tagged_sort_cmp",
 ];
 
 fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use {
@@ -2502,6 +2503,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
         }
     }
+    func.rc_taken = cls_of.iter().filter(|(_, c)| classes[**c].ok()).map(|(t, _)| *t).collect();
     func.alias_boxes = cx.ubox_payload.iter().filter(|(b, _)| cls(**b).is_some_and(|c| classes[c].ok())).map(|(b, p)| (*b, *p)).collect();
 }
 

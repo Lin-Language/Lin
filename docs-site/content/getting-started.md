@@ -25,6 +25,8 @@ Verify the installation:
 lin --version
 ```
 
+To update later, run `lin update` (newest stable release) or `lin version 1.2.1` to switch to an exact release. Both replace the whole install, including `lin-lsp`, the runtime library and the bundled toolchain. Use `sudo lin update` if the install directory needs root, as the default `/usr/local/lib/lin` does. Add `--force` to reinstall a version you already have. The `lin` bundled with the VS Code extension updates with the extension instead.
+
 ### VS Code extension
 
 If you use VS Code, the **Lin Language** extension is the easiest way to get started — it bundles the `lin` compiler and the `lin-lsp` language server, so there is nothing else to install.
@@ -35,7 +37,7 @@ Install it from the Marketplace (search for **"Lin Language"** in the Extensions
 code --install-extension lin-lang.vsix
 ```
 
-The extension provides syntax highlighting, inline type/parse diagnostics, hover types, go-to-definition, and dot-completion with auto-import, plus **Lin: Build / Run / Test** commands from the Command Palette. It also puts the bundled `lin` on the PATH of VS Code's integrated terminal — run the **Lin: Install `lin` on PATH** command to make it available in every shell.
+The extension provides syntax highlighting, inline type/parse diagnostics, hover types, go-to-definition, and dot-completion with auto-import, plus **Lin: Build / Run / Test** commands from the Command Palette. `*.test.lin` files show up in VS Code's Testing view with **Run Test** / **Run Suite** CodeLenses, and VS Code's testing shortcuts work on them: `Ctrl+;` `L` reruns the last run, `Ctrl+;` `F` runs the current file, `Ctrl+;` `C` the test at the cursor and `Ctrl+;` `A` all tests (`Cmd` on macOS). It also puts the bundled `lin` on the PATH of VS Code's integrated terminal — run the **Lin: Install `lin` on PATH** command to make it available in every shell.
 
 ### Build from source
 
@@ -85,6 +87,9 @@ Lin ships a single `lin` binary with a few subcommands:
 - `lin build src/main.lin -o myapp` — build a native binary
 - `lin check src/main.lin` — type-check only
 - `lin test src/` — run `*.test.lin` suites
+- `lin fmt src/` — format source files in place
+- `lin update [--force]` — update to the newest stable release
+- `lin version [X.Y.Z|latest]` — print the version, or switch to another release
 
 ## What's next?
 
