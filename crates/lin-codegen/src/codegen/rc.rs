@@ -136,6 +136,8 @@ impl<'ctx> Codegen<'ctx> {
     /// threaded UNCHANGED (`old == new` for its own slot) or when some OTHER new arg still
     /// references this slot's old value. `ty` selects the per-type runtime release via
     /// `emit_release`.
+    /// RESIDUAL (stage 9m): only a parameter slot whose class the insertion pass did not take (`tco_exact_slots`) reaches
+    /// this alias-guard heuristic; over the corpus that is one function of 260 self-tail-calling ones (see ADR-126, 9m).
     pub(crate) fn emit_tco_release_old(
         &mut self,
         llvm_fn: FunctionValue<'ctx>,
@@ -206,6 +208,7 @@ impl<'ctx> Codegen<'ctx> {
     /// INTERMEDIATE loop-produced values on each overwrite; this frees the FINAL slot value when the
     /// loop returns. They are disjoint — a loop-produced value is either overwritten on a back-edge
     /// OR is the final value at return, never both — so no double-free.
+    /// RESIDUAL (stage 9m): see [`emit_tco_release_old`]; an exact slot passes no entry pointers.
     pub(crate) fn emit_tco_release_final(
         &mut self,
         llvm_fn: FunctionValue<'ctx>,

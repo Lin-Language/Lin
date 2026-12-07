@@ -139,8 +139,46 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             "[rc-insert] classes {} taken {} (unions {} taken {}) (inserted {} retain / {} release, stripped {}); untaken: {:?}",
             stats.classes, stats.taken, stats.union_classes, stats.union_taken, stats.retains, stats.releases, stats.stripped, stats.reasons
         );
+        let (pass_rc, lowerer_rc, tco_fns, tco_heuristic) = residual_counts(module);
+        eprintln!("[rc-residual] rc instructions on taken classes {pass_rc}, on untaken (the lowerer's hand-placed RC) {lowerer_rc}; self-tail-calling functions {tco_fns}, of which on the heuristic back edge {tco_heuristic}");
     }
     stats
+}
+
+/// What of the lowerer's hand-placed RC survives the pass: (RC instructions on temps of taken classes, RC instructions
+/// on every other temp, functions with a self tail call, of those with a parameter slot the pass does not drive).
+fn residual_counts(module: &LinModule) -> (usize, usize, usize, usize) {
+    let (mut taken, mut left, mut tco, mut heur) = (0, 0, 0, 0);
+    for f in &module.functions {
+        for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            let subject = match i {
+                Instruction::Retain { val, .. }
+                | Instruction::Release { val, .. }
+                | Instruction::ReleaseIfDistinct { val, .. }
+                | Instruction::ReleaseRawIfDistinct { val, .. }
+                | Instruction::FreeBoxShell { val }
+                | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
+                Instruction::CloneBox { src, .. } => *src,
+                _ => continue,
+            };
+            if f.rc_taken.contains(&subject) {
+                taken += 1;
+            } else {
+                left += 1;
+            }
+        }
+        if f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+            tco += 1;
+            let driven = f.user_params().iter().enumerate().all(|(idx, (p, _))| !f.rc_taken.contains(p) && !is_class_temp(f, *p) || f.tco_exact_slots.contains(&idx));
+            if !driven {
+                if why_on() {
+                    eprintln!("[rc-why] heuristic back edge: {}", f.name.as_deref().unwrap_or("?"));
+                }
+                heur += 1;
+            }
+        }
+    }
+    (taken, left, tco, heur)
 }
 
 fn why_on() -> bool {
@@ -1269,7 +1307,9 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         // A module-level global takes over the reference it is given, mutable or not (codegen is a plain
         // store, never a retain; an immutable `val` exists only in the entry module, whose scope never ends before
         // the program does, so the global's reference is simply never released).
-        GlobalValSet { value, .. } => v.push((*value, Use::Consume)),
+        // (a boxed union keeps the lowerer's own pairing for an immutable store: its whole-box consume of an alias box
+        // is not modelled by the exact verifier's `Acct::Shell`)
+        GlobalValSet { value, immutable, .. } => v.push((*value, if *immutable && is_union(func, *value) { Use::Unknown("immutable global store of a union") } else { Use::Consume })),
         MakeCell { init, .. } => v.push((*init, Use::Consume)),
         CellGet { cell, .. } => v.push((*cell, Use::Unknown("cell"))),
         CellSet { cell, value, .. } => {
