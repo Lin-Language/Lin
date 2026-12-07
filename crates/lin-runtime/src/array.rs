@@ -270,6 +270,10 @@ unsafe fn lin_array_drop(arr: *mut LinArray) {
                     crate::tagged::TAG_STREAM => {
                         crate::stream::lin_stream_release_box(payload as *const u8);
                     }
+                    crate::tagged::TAG_HANDLE => crate::async_rt::handle_release(payload as *const u8),
+                    crate::tagged::TAG_BIGNUM => crate::bignum::lin_bignum_release_box(payload as *const u8),
+                    crate::tagged::TAG_DECIMAL => crate::decimal::lin_decimal_release_box(payload as *const u8),
+                    crate::tagged::TAG_TAR_ENTRY => crate::stream::lin_tar_entry_release_box(payload as *const u8),
                     _ => {} // scalars and other non-heap tags: no payload to release
                 }
             }
@@ -1171,6 +1175,10 @@ pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *co
             crate::tagged::TAG_PROMISE => crate::async_rt::lin_promise_release(old.payload as *const u8),
             TAG_SHARED => crate::shared::lin_shared_release_box(old.payload as *const u8),
             TAG_STREAM => crate::stream::lin_stream_release_box(old.payload as *const u8),
+            crate::tagged::TAG_HANDLE => crate::async_rt::handle_release(old.payload as *const u8),
+            crate::tagged::TAG_BIGNUM => crate::bignum::lin_bignum_release_box(old.payload as *const u8),
+            crate::tagged::TAG_DECIMAL => crate::decimal::lin_decimal_release_box(old.payload as *const u8),
+            crate::tagged::TAG_TAR_ENTRY => crate::stream::lin_tar_entry_release_box(old.payload as *const u8),
             TAG_RECORD => crate::sealed::lin_sealed_release_self(old.payload as *mut u8),
             TAG_SUMNODE => crate::sumnode::lin_sumnode_release_self(old.payload as *mut u8),
             _ => {}

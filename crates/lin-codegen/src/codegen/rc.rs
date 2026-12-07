@@ -411,6 +411,10 @@ impl<'ctx> Codegen<'ctx> {
             // Promise<T> is a boxed TaggedVal*(TAG_PROMISE); its release dispatches the tag-aware
             // `lin_tagged_release`, whose TAG_PROMISE arm joins/drops the promise box. Owning model.
             Type::Promise(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
+            // Shared<T> is a boxed TaggedVal*(TAG_SHARED) whose release dispatches the tag-aware
+            // `lin_tagged_release` (atomic box refcount; the last drop frees the inner value and the
+            // box). It was missing here, so a local `Shared` handle was never released (#409).
+            Type::Shared(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
             // Opaque handles (e.g. TarEntry) are all boxed TaggedVal*; their release dispatches
             // through `lin_tagged_release` whose tag-specific arm decrements the box RC. Owning model.
             Type::Opaque(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }

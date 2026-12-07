@@ -256,6 +256,17 @@ impl<'ctx> Codegen<'ctx> {
                     let size = self.context.i64_type().const_int(total, false);
                     self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
                     b
+                } else if let (Some(sum_ty), true) = (Self::nullable_sum_type(&lin_ty), rv.is_pointer_value()) {
+                    // ADR-099: an `S | Null` return is an owned raw nullable `*SumNode`: box it (a
+                    // fresh materialised map, or a null box) and drop the body's +1 on the node. The
+                    // generic `box_value` path below only borrows it, which leaked the node per call
+                    // (#407). `lin_sumnode_release` is null-safe.
+                    let wf_llvm = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let b = self.box_nullable_sumnode(rv.into_pointer_value(), &sum_ty, wf_llvm);
+                    let total = Self::sumnode_total_size(&sum_ty);
+                    let size = self.context.i64_type().const_int(total, false);
+                    self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
+                    b
                 } else if Self::is_union_type(&lin_ty) { rv } else {
                     let boxed_rv = self.box_value(rv, &lin_ty);
                     // A SEALED-record return is an owned +1 packed struct that `box_value`
