@@ -122,6 +122,23 @@ val process = (input: String | Int32 | Null): String =>
     is String => "length: ${input.length()}"         // input is String here
 ```
 
+This also gets you from a plain `String` to a string-literal type safely. `is StopId` checks the value against each literal, and inside the arm the value has the literal type:
+
+```lin
+import { split } from "std/string"
+import { map } from "std/iter"
+import { compact } from "std/array"
+
+type StopId = "r" | "o" | "y" | "g" | "b" | "v"
+
+val path: StopId[] = "roygbx".split("").map(c =>
+  match c
+    is StopId => c
+    else => null
+).compact()
+// ["r", "o", "y", "g", "b"]
+```
+
 ## Nested patterns
 
 Match arms can contain blocks with local bindings:

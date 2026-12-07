@@ -129,7 +129,7 @@ The `Checker` is one `impl` split across a `checker/` module tree by concern: `c
 | Bidirectional inference | `checker/expr.rs` | `check(expr, expected)` pushes types down; `infer(expr) → Type` synthesises bottom-up |
 | Numeric widening | `widen.rs` | Binary ops emit a `Coerce` node when one operand needs widening |
 | Structural compatibility | `compat.rs` | `is_compatible(value_ty, target_ty)` — used for assignments, call-site checking |
-| Flow-sensitive narrowing | `checker/expr.rs` | After `is`/`has` tests, refines union types in true branches |
+| Flow-sensitive narrowing | `checker/expr.rs` | After `is`/`has` tests, refines union types in true branches; a literal-type test narrows `String`/`Int32` to the literal(s) (ADR-128) |
 | Exhaustiveness checking | `exhaustiveness.rs` | Maranget matrix-decomposition algorithm; produces a counterexample witness if non-exhaustive |
 | TypeVar zonking | `zonk.rs` | Post-inference walk that replaces all solved `TypeVar(id)` with their concrete types; unsolved vars are errors |
 | Closure analysis | `checker/function.rs` | Identifies free variables; mutable `var` captures become heap cells (`is_mutable: true`) |
@@ -196,7 +196,7 @@ GlobalValGet / GlobalValSet { ... }                -- top-level non-fn val slots
 MakeCell / CellGet / CellSet { ... }               -- heap cells for mutable `var` captures
 Retain { val, ty }
 Release { val, ty }
-IsType { dst, val, ty }
+IsType { dst, val, ty }                            -- tag test; a literal type (`is "r"`, `is StopId`) is lowered to value compares instead (ADR-128)
 HasPattern { dst, val, pattern: HasDesc }
 Box { dst, val, ty }
 Unbox { dst, val, result_ty }

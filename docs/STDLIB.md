@@ -2935,8 +2935,11 @@ integer tag. The decode `Error` object is not a map. When `T` is `AnyVal` the pe
 skipped and the test stays O(1) structural. `m is M` with `m` statically of type `M` is folded to
 `true` at compile time.
 
-Array, fixed-array, and union targets must be named via a `type` alias (the receiver must be a
-bare type name): `type IntArr = Int32[]; IntArr.fromJson([1, 2, 3])`.
+An array target can be written inline as the receiver or first argument: `Int32[].fromJson([1, 2])`,
+`StopId[].fromJson(xs)`, `(Int32 | Null)[].fromJson(v)`, `fromJson(StopId[][], v)`. Its element
+may be a type name, a literal, `Null`, or a `|`/`&` combination of those in parentheses.
+Fixed-array, generic and bare union targets must be named via a `type` alias:
+`type Pair = [String, Int32]; Pair.fromJson(["a", 1])`.
 
 A `AnyVal` value cannot be assigned to a concrete structured object without decoding — `fromJson`
 (or `is`/`has` narrowing) is the sound conversion.

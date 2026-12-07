@@ -90,6 +90,40 @@ pub(crate) fn widen_narrowed_sum_local(a: &TypedExpr, builder: &FuncBuilder) -> 
     Some(w)
 }
 
+/// ADR-128: a raw `String` / `Int32` slot read at a literal union it was flow-narrowed to
+/// (`if c is StopId then c` with `c: String` and `StopId = "r" | "o"`). A literal union is a boxed
+/// union while its base type is unboxed, so the narrowed read must box (`Box` in the conversion
+/// table). Only literal unions (optionally with `Null`) qualify, so no other read changes.
+pub(crate) fn literal_union_narrowing(stored: &Type, want: &Type) -> bool {
+    let Type::Union(ms) = want else { return false };
+    let base_ok = |m: &Type| match m {
+        Type::StrLit(_) => matches!(stored, Type::Str | Type::StrLit(_)),
+        Type::IntLit(_) => matches!(stored, Type::Int32 | Type::IntLit(_)),
+        Type::Null => true,
+        _ => false,
+    };
+    ms.iter().any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)))
+        && ms.iter().all(base_ok)
+        && is_union_ty(want)
+        && type_repr_differs(stored, want)
+}
+
+/// Box the narrowed read (see `literal_union_narrowing`). A string box aliases its payload and
+/// takes over the payload's reference, so the read first takes its own reference to the string
+/// (the slot keeps its own), which the box then owns; the box is registered owned for scope-exit
+/// release. Same shape as binding a `String` into a `String | Null` slot. A boxed `Int32` is a
+/// fresh shell too (only small integers come from the immortal cache), so the box is registered
+/// owned for a scalar source as well, or every narrowed read of a large integer leaks its shell.
+pub(crate) fn box_literal_narrowed_read(t: Temp, stored: &Type, want: &Type, builder: &mut FuncBuilder) -> Temp {
+    if is_rc_type(stored) {
+        builder.emit(Instruction::Retain { val: t, ty: stored.clone() });
+    }
+    let d = builder.alloc_temp(want.clone());
+    builder.emit(Instruction::Coerce { dst: d, src: t, from_ty: stored.clone(), to_ty: want.clone() });
+    builder.register_owned(d, want.clone());
+    d
+}
+
 pub(crate) fn own_ns_narrowed(d: Temp, stored: &Type, want: &Type, builder: &mut FuncBuilder) -> Temp {
     if matches!(want, Type::Null) {
         return d;
@@ -1016,6 +1050,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 let dst = builder.alloc_temp(gty.clone());
                 // Top-level `var` read: mutable global, never foldable (`immutable: false`).
                 builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: false });
+                if literal_union_narrowing(&gty, ty) {
+                    return box_literal_narrowed_read(dst, &gty, ty, builder);
+                }
                 // The global holds the var's declared representation; narrow to the requested
                 // concrete type if this use wants one (e.g. a Json global read as Int32).
                 let narrowed = is_union_ty(&gty) && !is_union_ty(ty);
@@ -1059,6 +1096,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 if let Some(&cell) = builder.slots.get(slot) {
                     let dst = builder.alloc_temp(cell_ty.clone());
                     builder.emit(Instruction::CellGet { dst, cell, ty: cell_ty.clone() });
+                    if literal_union_narrowing(&cell_ty, ty) {
+                        return box_literal_narrowed_read(dst, &cell_ty, ty, builder);
+                    }
                     // The cell holds the var's DECLARED representation; if this use wants a
                     // narrower concrete type (e.g. a captured `var x: UInt32 | Null` read as
                     // UInt32 after a null-check), unbox it — mirroring the global-var and local-slot
@@ -1112,6 +1152,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // If the slot holds a boxed (Json/union) value but this use wants a concrete
                 // type — e.g. a Json param narrowed to String inside a match arm — unbox it.
                 let stored_ty = builder.temp_types.get(&t).cloned().unwrap_or_else(|| ty.clone());
+                // ADR-128: a raw `String`/`Int32` slot read at a literal UNION it was narrowed to
+                // (`c is StopId`, `StopId = "r" | "o"`): the union is boxed, so box the value.
+                if literal_union_narrowing(&stored_ty, ty) {
+                    return box_literal_narrowed_read(t, &stored_ty, ty, builder);
+                }
                 let narrowed = is_union_ty(&stored_ty) && !is_union_ty(ty);
                 let stored_ty_for_proj = stored_ty.clone();
                 // Stage 3 NullableRecord: a `T | Null` slot read at type `T` (the non-null
@@ -1237,6 +1282,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // (the var branch above returns first), i.e. a top-level immutable `val` read
                 // from inside a closure. Foldable: `immutable: true`.
                 builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: !ctx.lazy_global_init });
+                if literal_union_narrowing(&gty, ty) {
+                    return box_literal_narrowed_read(dst, &gty, ty, builder);
+                }
                 own_for_read(dst, &gty, builder)
             } else if let Some(&fid) = ctx.global_fn_slots.get(slot) {
                 // A top-level NAMED function referenced as a VALUE (not in call position):
@@ -2651,8 +2699,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // not just tag checks, so we never elide them here).
             // A `TypeCheckDeep` against a map type IS elidable when the static type already is that
             // map type (`m is F` with `m: F`): the value conforms by construction, so don't walk it.
+            // A literal pattern (`x is "r"`) tests a VALUE, which no static type proves (ADR-128).
             let elidable = match pattern {
-                TypedPattern::Object { .. } | TypedPattern::Array { .. } => false,
+                TypedPattern::Object { .. } | TypedPattern::Array { .. } | TypedPattern::Literal(_) => false,
                 TypedPattern::TypeCheckDeep(t, _, _) => matches!(t, Type::Map { .. }),
                 _ => true,
             };
@@ -2731,6 +2780,30 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 });
                 free_transient_test_box(raw, val_temp, &val_ty, builder);
                 return dst;
+            }
+            // A literal pattern or a literal type (`x is "r"`, `x is StopId` with
+            // `StopId = "r" | "o"`) compares by VALUE (ADR-128) — see `lower_literal_type_test`.
+            let literal_test = match pattern {
+                TypedPattern::Literal(_) => Some(super::match_::lower_match_pattern(
+                    &TypedMatchPattern::Is(pattern.clone()),
+                    val_temp,
+                    &Type::TypeVar(u32::MAX),
+                    &TypedExpr::NullLit(lin_common::Span::dummy()),
+                    builder,
+                    ctx,
+                )),
+                TypedPattern::TypeCheck(ty, _) => super::match_::lower_literal_type_test(
+                    ty, val_temp, &Type::TypeVar(u32::MAX), builder, ctx,
+                ),
+                _ => None,
+            };
+            if let Some(test) = literal_test {
+                let r = match test {
+                    PatternTest::Cond(t) => t,
+                    PatternTest::Always => builder.const_temp(Const::Bool(true)),
+                };
+                free_transient_test_box(raw, val_temp, &val_ty, builder);
+                return r;
             }
             let dst = builder.alloc_temp(Type::Bool);
             let (check_ty, _span) = pattern_type_check(pattern);

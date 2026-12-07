@@ -8,6 +8,23 @@ use crate::typed_ir::*;
 use crate::types::Type;
 use crate::env::TypeDecl;
 
+/// Whether a lambda body's tail can yield a bare string/int literal that needs an expected
+/// literal type to keep it (ADR-128): a literal, an `if`/`match` (a branch may be one), a block
+/// ending in one, an array literal holding one, or the fallback of `??`. Anything else infers the
+/// same type either way, so the speculative check against the expected return is skipped.
+fn literal_tail_candidate(body: &Expr) -> bool {
+    match body {
+        Expr::StringLit(..) | Expr::IntLit(..) | Expr::If { .. } | Expr::Match { .. } => true,
+        Expr::Block(_, tail, _, _) => literal_tail_candidate(tail),
+        Expr::Coalesce { right, .. } => literal_tail_candidate(right),
+        Expr::Array(elems, _, _) => elems.iter().any(|e| match e {
+            lin_parse::ast::ArrayElement::Expr(e) => literal_tail_candidate(e),
+            lin_parse::ast::ArrayElement::Spread(_) => false,
+        }),
+        _ => false,
+    }
+}
+
 /// Records the `type_decls` entries that `bind_type_params` shadowed, so they can be restored
 /// (`unbind_type_params`) once a generic function body is checked. Keeps type-param names from
 /// leaking past the function and prevents a nested generic's params from clobbering the outer's.
@@ -1287,6 +1304,25 @@ impl Checker {
             None if acc_ret_hint.is_some() => {
                 let hint = acc_ret_hint.as_ref().unwrap();
                 self.check_expr(body, hint)?
+            }
+            // A concrete expected return that mentions a LITERAL type (`StopId | Null` seeded
+            // from `val xs: (StopId | Null)[] = arr.map(c => …)`, ADR-128): check the body against
+            // it so a bare literal in a branch keeps its literal type instead of widening to
+            // `String`. Speculative, like the record case above, and only tried when the body's
+            // tail can produce a bare literal (`literal_tail_candidate`), so a nest of lambdas
+            // whose check fails is not re-checked once per level (2^depth).
+            None if !expected_ret.contains_type_var()
+                && super::expr::type_mentions_literal(expected_ret)
+                && literal_tail_candidate(body) =>
+            {
+                let snap = self.checker_state_snapshot();
+                match self.check_expr(body, expected_ret) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.restore_checker_state(snap);
+                        self.infer_expr(body)?
+                    }
+                }
             }
             _ => self.infer_expr(body)?,
         };
