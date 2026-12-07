@@ -9041,6 +9041,128 @@ range(0, {n}).for(i => f(i))
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+/// Build `source` and run it, failing if it has not exited within `secs` (a deadlock shape).
+fn run_with_timeout(source: &str, tag: &str, secs: u64) -> String {
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_to_{tag}.lin"));
+    let bin = ws.join(format!("target/lin_to_{tag}"));
+    fs::write(&src, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src);
+    assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let mut child = Command::new(&bin).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&bin);
+            panic!("program did not finish within {secs}s (deadlock?)");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let out = child.wait_with_output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(status.success(), "program failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn test_thread_pool_handle_is_released_and_shuts_down() {
+    // #415: a pool handle behind a TAG_HANDLE box had no refcount, so a local `threadPool(n)` leaked
+    // its pool and parked its worker threads forever. The last release now shuts the queue down
+    // WITHOUT blocking (workers drain what is queued, then exit, detached).
+    let output = run_with_timeout(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { threadPool, poolAsync, await } from "std/async"
+import { range, for } from "std/iter"
+
+val f = (i: Int32): Int32 =>
+  val q = threadPool(2)
+  val a = q.poolAsync(() => 40 + 2)
+  val b = q.poolAsync(() => 1)
+  val ra = await(a)
+  val rb = await(b)
+  i
+range(0, 50).for(i => f(i))
+print("ok")
+"#, "pool_basic", 30);
+    assert_eq!(output.trim(), "ok");
+}
+
+#[test]
+fn test_thread_pool_last_release_never_blocks() {
+    // The three shapes from the #417 review. A blocking last release (joining the workers) would hang
+    // each of them; the release must only signal shutdown.
+    let output = run_with_timeout(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { threadPool, poolAsync, await, shared, get, withLock } from "std/async"
+import { sleep } from "std/time"
+
+// 1. A local pool whose last reference is released at scope exit while its task is still running; the
+//    returned promise must still resolve (the queued task drains).
+val slow = (): Promise<Int32> =>
+  val q = threadPool(1)
+  q.poolAsync(() =>
+    sleep(150)
+    7
+  )
+val p = slow()
+print(toString(await(p)))
+
+// 2. A pool captured by a task submitted to itself: the env copy's reference is released ON a pool
+//    worker, possibly as the last one (a join there would wait on itself).
+val selfRef = (): Int32 =>
+  val q = threadPool(2)
+  val outer = q.poolAsync(() => q.poolAsync(() => 5))
+  val inner = await(outer)
+  1
+print(toString(selfRef()))
+
+// 3. The last release runs inside withLock while a pool task needs the same lock: blocking on that
+//    task from under the lock would deadlock.
+val s = shared(1)
+val under = (): Int32 =>
+  withLock(s, a =>
+    val q = threadPool(1)
+    val t = q.poolAsync(() => get(s))
+    0
+  )
+print(toString(under()))
+sleep(300)
+print("done")
+"#, "pool_deadlocks", 30);
+    assert_eq!(output.lines().last(), Some("done"), "{output}");
+}
+
+#[test]
+fn test_thread_pools_in_an_array_do_not_leak() {
+    // Pools held in an array are released by the array's element release (the TAG_HANDLE arm), and
+    // none of that leaks. Workers are detached, so the program waits for them to exit before it ends.
+    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await }} from "std/async"
+import {{ sleep }} from "std/time"
+import {{ range, for }} from "std/iter"
+
+val f = (i: Int32): Int32 =>
+  val pools: AnyVal[] = [threadPool(1), threadPool(2)]
+  i
+range(0, {n}).for(i => f(i))
+sleep(400)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "pools_a"),
+        live_allocs_with_leak_runtime(&prog(60), "pools_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
 #[test]
 fn test_with_lock_forwarding_callback_does_not_leak() {
     // A callback returning the borrowed inner value forwards the same shell with its payload
