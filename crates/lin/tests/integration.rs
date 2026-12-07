@@ -8940,6 +8940,67 @@ print("unreachable")
 }
 
 #[test]
+fn test_narrowing_anyval_to_a_sum_checks_payload_and_children() {
+    // #412: scalar payload fields are tag-checked, a missing required child is reported by name
+    // (not blamed on the discriminant), and there is no fake `0:0` location.
+    let hdr = r#"import { print } from "std/io"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+"#;
+    let wrong_type = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"num\", \"v\": \"hello\" }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
+    assert!(wrong_type.contains("field \"v\" of variant \"num\" is missing or is not an integer"), "unexpected error: {wrong_type}");
+    assert!(!wrong_type.contains("0:0"), "fake location leaked: {wrong_type}");
+    let missing_scalar = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"num\" }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
+    assert!(missing_scalar.contains("field \"v\" of variant \"num\" is missing"), "unexpected error: {missing_scalar}");
+    let missing_child = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"neg\" }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
+    assert!(missing_child.contains("required field \"x\" of variant \"neg\" is missing"), "unexpected error: {missing_child}");
+    let bad_nested = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"neg\", \"x\": {{ \"k\": \"num\", \"v\": true }} }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
+    assert!(bad_nested.contains("field \"v\" of variant \"num\""), "unexpected error: {bad_nested}");
+}
+
+#[test]
+fn test_narrowing_anyval_to_a_valid_sum_still_projects() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val eval = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - eval(e["x"])
+  is Add => eval(e["l"]) + eval(e["r"])
+val j: AnyVal = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+val e: Ex = j
+print(toString(eval(e)))
+"#);
+    assert_eq!(output, vec!["2"]);
+}
+
+#[test]
+fn test_sum_node_of_a_different_sum_type_is_not_reused_on_narrowing() {
+    // #412: a kept-packed node of another sum type must not be reinterpreted as the target type.
+    let err = run_expect_err(r#"import { print } from "std/io"
+
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "s": String }
+type SumAB = A | B
+type C = { "k": "c", "n": Int32 }
+type D = { "k": "d", "n": Int32, "m": Int32 }
+type SumCD = C | D
+type Box = { "v": SumAB }
+val b: Box = { "v": { "k": "a", "n": 7 } }
+val j: AnyVal = b
+val x: SumCD = j["v"]
+print("unreachable")
+"#);
+    assert!(err.contains("not of the expected sum type"), "unexpected error: {err}");
+}
+
+#[test]
 fn test_raw_nullable_record_message_and_reply_through_a_worker() {
     // `R | Null` is a raw packed struct (or null), not a boxed TaggedVal: it must be boxed for
     // `request`/`message` and projected back from the reply, and its box released after the call.
