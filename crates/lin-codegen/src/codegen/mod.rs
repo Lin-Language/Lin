@@ -1932,6 +1932,21 @@ impl<'ctx> Codegen<'ctx> {
                                     {
                                         continue;
                                     }
+                                    // A plain unboxed `*SumNode` has no shell either: the node IS the
+                                    // value (`lin_tagged_free_box` would dealloc it as a 16-byte
+                                    // TaggedVal while a CloneBox of it, sharing the pointer, still
+                                    // holds it — #426). The shell-free's "I am done with this temp"
+                                    // is the temp's own +1 reference (the Coerce that produced it
+                                    // projected a fresh node), so drop that reference.
+                                    if let Some(sum_ty) = func.repr_of(*val).sumnode_sum_ty().cloned() {
+                                        let total = Self::sumnode_total_size(&sum_ty);
+                                        self.builder.call(
+                                            self.rt.sumnode_release,
+                                            &[v.into(), i64_ty.const_int(total, false).into()],
+                                            "",
+                                        );
+                                        continue;
+                                    }
                                     let free_fn = self.get_or_declare_fn(
                                         "lin_tagged_free_box",
                                         self.context.void_type().fn_type(&[ptr_ty.into()], false),

@@ -43083,6 +43083,71 @@ print(h([1, 2, 3], [4], 4))
     }
 }
 
+/// #426: a closure reassigning a captured sum-typed `var` was a heap use-after-free. The lowerer's
+/// `FreeBoxShell` of the projected sum temp was emitted as `lin_tagged_free_box`, which deallocated the
+/// raw `*SumNode` (sharing its pointer with the cell's `CloneBox`) as a 16-byte TaggedVal shell.
+#[test]
+fn test_closure_reassigning_a_captured_sum_var_is_sound() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val ev = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 100
+val mk = (i: Int32): Ex => { "k": "neg", "x": { "k": "num", "v": i } }
+"#;
+    let plain = format!("{prelude}{}", r#"val run = (): Int32 =>
+  var acc: Ex = { "k": "num", "v": 1 }
+  val f = (i: Int32) =>
+    acc = mk(i)
+    0
+  f(1)
+  f(2)
+  ev(acc)
+print(toString(run()))
+"#);
+    let nullable = format!("{prelude}{}", r#"val run = (): Int32 =>
+  var acc: Ex | Null = { "k": "num", "v": 1 }
+  val f = (i: Int32) =>
+    acc = mk(i)
+    0
+  val g = () =>
+    acc = null
+    0
+  f(1)
+  f(2)
+  val mid = ev(acc)
+  g()
+  f(3)
+  mid * 1000 + ev(acc)
+print(toString(run()))
+"#);
+    let nested = format!("{prelude}{}", r#"val run = (): Int32 =>
+  var acc: Ex = { "k": "num", "v": 1 }
+  val f = (i: Int32) =>
+    acc = { "k": "add", "l": acc, "r": mk(i) }
+    0
+  f(1)
+  f(2)
+  f(3)
+  ev(acc)
+print(toString(run()))
+"#);
+    for (src, want) in [(plain, "-2"), (nullable, "-2003"), (nested, "-5")] {
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case(&src, asan, asan) {
+                assert_eq!(output, vec![want], "asan={asan}\n{src}");
+            }
+        }
+    }
+}
+
 /// Review of #335 (7), DEFAULT build: the clone of a mutable module variable (or a captured `var`) is
 /// not elided across a call that assigns it, which freed the value the read still pointed at.
 #[test]
