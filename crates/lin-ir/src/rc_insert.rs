@@ -419,7 +419,8 @@ enum Def {
 /// maps, closures). Raw nullable records / sums have their own null-guarded conventions and stay with
 /// the lowerer for now (they fail the integration suite when taken).
 fn managed_ty(ty: &Type) -> bool {
-    lin_check::classify::classify(ty).is_plain_rc()
+    let c = lin_check::classify::classify(ty);
+    c.is_plain_rc() || matches!(c, lin_check::classify::TypeClass::NullableRecord)
 }
 
 fn ty_of(func: &LinFunction, t: Temp) -> Type {
