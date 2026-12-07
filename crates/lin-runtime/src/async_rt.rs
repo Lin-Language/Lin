@@ -109,8 +109,9 @@ struct PoolTask {
 unsafe impl Send for PoolTask {}
 
 /// A bounded thread pool (spec §24.5): `n` worker threads draining a shared MPMC task queue.
-/// `pool.async` enqueues work rather than spawning. Dropping the pool (program exit) closes the
-/// queue; workers finish the in-flight task and exit.
+/// `pool.async` enqueues work rather than spawning. The handle is atomically refcounted (see
+/// `handle_retain` / `handle_release`): the last release shuts the queue down without blocking, so the
+/// workers drain what is queued and exit on their own.
 #[repr(C)]
 pub struct LinThreadPool {
     /// Handle header (see `HANDLE_KIND_*`): the first two words of every opaque handle behind a
@@ -135,10 +136,13 @@ pub unsafe fn handle_retain(h: *const u8) {
     }
 }
 
-/// Release the handle behind a `TAG_HANDLE` payload. The last release of a pool shuts its queue
-/// down: workers drain the queued tasks and exit and are joined (detached instead when the last
-/// release runs on one of the pool's own workers, which cannot join itself) and the pool memory is
-/// reclaimed.
+/// Release the handle behind a `TAG_HANDLE` payload. The last release of a pool NEVER blocks: it sets
+/// the queue's shutdown flag, wakes the workers and detaches them. They drain the tasks already
+/// queued and exit; the shared queue (`Arc<PoolQueue>`) is freed by whichever of the pool and its
+/// workers drops it last, and the `LinThreadPool` struct itself is freed here. (Joining here could
+/// deadlock: a release can run under a lock, before a promise resolves, or on a thread a pool task is
+/// waiting on, and it would make `async` synchronous at scope exit.) At process exit detached workers
+/// may be cut off mid-task, exactly like any other detached thread.
 pub unsafe fn handle_release(h: *const u8) {
     if h.is_null() || *(h as *const u32) != HANDLE_KIND_POOL {
         return;
@@ -156,16 +160,7 @@ pub unsafe fn handle_release(h: *const u8) {
         }
         queue.cvar.notify_all();
     }
-    // Reap the workers (they drain the queue and exit) unless the last release runs ON one of the
-    // pool's own workers, which cannot join itself: then they are detached.
-    let me = std::thread::current().id();
-    let workers = std::mem::take(&mut (*pool).workers);
-    let on_own_worker = workers.iter().any(|w| w.thread().id() == me);
-    if !on_own_worker {
-        for w in workers {
-            let _ = w.join();
-        }
-    }
+    // Dropping the struct detaches the JoinHandles and drops the pool's `Arc<PoolQueue>`.
     std::ptr::drop_in_place(pool);
     crate::memory::lin_cell_free(pool as *mut u8, std::mem::size_of::<LinThreadPool>());
 }
