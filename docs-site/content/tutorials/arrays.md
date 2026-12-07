@@ -182,7 +182,20 @@ val sorted = people.sortBy(p => p["name"])
 // Alice, Bob, Charlie
 ```
 
-Both are stable. Use `sortBy` to sort ascending by a number or string field. It is shorter, and it computes each key only once. Use `sort` for descending strings, for multi-field ordering, or for any custom order (a numeric field can be sorted descending with `sortBy(p => -p["age"])`). `sortBy` doesn't order boolean, array or object keys: they all compare equal. See the [`sort`](/stdlib/array.html#sort) and [`sortBy`](/stdlib/array.html#sortby) reference for more.
+Keys can be numbers, strings, booleans (`false` first) or arrays. Arrays compare element by element, so returning a tuple sorts by several fields:
+
+```lin
+val staff = [
+  { "first": "Cara", "last": "Smith" },
+  { "first": "Ann", "last": "Jones" },
+  { "first": "Bob", "last": "Smith" }
+]
+
+val byName = staff.sortBy(p => [p["last"], p["first"]])
+// Ann Jones, Bob Smith, Cara Smith
+```
+
+Both are stable. Use `sortBy` to sort ascending by a field, or by several fields with a tuple key. It is shorter, and it computes each key only once. Use `sort` for descending strings or any custom order (a numeric field can be sorted descending with `sortBy(p => -p["age"])`). Objects have no ordering, so an object key is a compile-time error. See the [`sort`](/stdlib/array.html#sort) and [`sortBy`](/stdlib/array.html#sortby) reference for more.
 
 ## Mutating arrays: `push`
 

@@ -686,6 +686,8 @@ Generic type application also uses angle brackets.
 type ParseInt32Result = Result<Int32, String>
 ```
 
+**Inferring a type parameter inside a union.** When a parameter's type is a union of a type variable and concrete members (`T | Null`, `T | Error`, `(T | Null)[]`) and the argument is a union, the concrete members the two share cancel first and the variable binds the rest (ADR-129): `compact<T>(arr: (T | Null)[]): T[]` applied to an `(Int32 | Null)[]` binds `T = Int32`, and `<T>(x: T | String): T` applied to an `Int32 | String` binds `T = Int32`. With nothing shared, the variable binds the whole argument type.
+
 ### 5.7 Type Expression Precedence
 
 Type-expression operators bind in this order, tightest first:
@@ -699,7 +701,9 @@ Type-expression operators bind in this order, tightest first:
 6. T | U               (union)
 ```
 
-So `Int32 | String[]` parses as `Int32 | (String[])`, `(Int32) => String[]` parses as `(Int32) => (String[])`, and `A & B | C` parses as `(A & B) | C` (`&` binds tighter than `|`). `keyof` takes a postfix-type operand, so `keyof T[]` parses as `keyof (T[])`. Parenthesise to disambiguate where the surface reading is unclear.
+So `Int32 | String[]` parses as `Int32 | (String[])`, `(Int32) => String[]` parses as `(Int32) => (String[])`, and `A & B | C` parses as `(A & B) | C` (`&` binds tighter than `|`). `keyof` takes a postfix-type operand, so `keyof T[]` parses as `keyof (T[])`. Parenthesise to disambiguate where the surface reading is unclear. Diagnostics print types with the same rules (`(Int32 | Null)[]`, `((Int32) => Int32) | Null`).
+
+**Array types in expression position.** An expression followed by an empty `[]` is never an index (an index needs a key), so when the expression spells a type — a type name, a literal, `null`, an earlier `T[]`, or a parenthesised `|` / `&` combination of those — it is read as that array type: `StopId[]`, `Int32[][]`, `(Int32 | Null)[]`, `("a" | "b")[]`. The only place such a type expression is valid is as the target of `fromJson` (`StopId[].fromJson(v)`, `fromJson(StopId[], v)`; `std/json`); anywhere else it is a compile error. Fixed-array, generic and bare union targets still need a `type` alias.
 
 ### 5.8 Variance
 
@@ -1214,7 +1218,7 @@ The inner `if`'s `else` is at the same indent as the `if` itself; the outer `mat
 - For a string-keyed map type `M = { String: T }`, `value is M` is true if `value` is an object with string keys (not the decode `Error` object) and **every value** conforms to `T` (same validator and number policy as `fromJson`, `std/json`, #148). Because `is` converts nothing, a numeric value must already carry the target representation: a float-valued map requires float-tagged values (an integer value is not a `Float64`), an integer-valued map requires integer values. `fromJson` is the converting form. With `T = AnyVal` there is nothing to check per value and the test is a cheap structural one. A union member that is such a map is checked the same way.
 - For an integer-keyed map type `M = { Int32: T }` (any integer key family), `value is M` is true only if `value` is an int-keyed map whose keys are of that kind and every value conforms to `T`. A string-keyed object such as `{ "x": 2 }` is not an `M`. This is the same descriptor-based check `fromJson`/`validate` use, and it is constant-folded when the static type already is `M`.
 - For a primitive type, `value is T` is true only if the runtime value has that exact type.
-- For a literal, `value is "Dave"` is true only if the value equals the literal.
+- For a literal, `value is "Dave"` is true only if the value equals the literal. The same holds for a literal **type** or a union of literal types (`type StopId = "r" | "o"`): `value is StopId` is true only if the value equals one of the literals — a literal type has no runtime tag of its own, so this is a value comparison, not a tag check (ADR-128).
 
 The difference between `is T` and `has T` (§11.2) for an object type is therefore precisely whether field *types* are validated: `is` checks presence **and** type; `has` checks presence only. Both permit extra fields.
 
@@ -1436,6 +1440,25 @@ Narrowing carries into:
 - the matched arm of a `match`,
 - nested blocks within either,
 - the right-hand side of a `&&` whose left-hand side is a narrowing test (e.g. `if input is String && input.length() > 0 ...`).
+
+A test against a **literal type** narrows a wider value to the literal(s) (ADR-128). With `type StopId = "r" | "o" | "y"` and `c: String` (or `String | X`), `c is StopId` narrows `c` to `StopId` in the matched branch/arm, and `c is "r"` (`if` or a `match` arm) narrows it to `"r"`. The other branch keeps the original type — a `String` that is not `"r"` is still a `String` — unless the value was itself a literal union, in which case it narrows to the remaining members:
+
+```txt
+type StopId = "r" | "o" | "y"
+
+val toStop = (c: String): StopId | Null =>
+  match c
+    is StopId => c        // c: StopId
+    else => null          // c: String
+
+val next = (s: StopId): StopId =>
+  if s is "r" then "o"    // s: "r"
+  else s                  // s: "o" | "y"
+```
+
+The same applies to integer-literal types over an `Int32` value (`n is 3`, `n is Port` with `type Port = 80 | 443`). The runtime test compares the value (§11.1).
+
+A literal is checked against the **expected type** wherever one is known — a declared return, an annotation, an argument, and through `if`/`else` branches, `match` arms, block tails and callback bodies — so a literal in a branch keeps its literal type: `(c: String): StopId | Null => if c == "r" then "r" else null` type-checks, and a literal that is not a member (`"x"`) is a type error.
 
 A null test on an **index read** narrows a re-read of the same index place: `if m[k] != null then m[k] …` (and `m[k] ?? d`) reads `m[k]` as `T` rather than `T | Null` in the guarded branch. The place may be **compound** — an identifier root followed by any number of stable index steps (string-literal or simple-identifier keys), e.g. `service["dates"][date]` — so `if service["dates"][date] != null then service["dates"][date]` narrows the inner map read. The narrowing is invalidated if any identifier the place mentions (its root or a key variable) is reassigned, or a write lands through the same root.
 
@@ -3361,6 +3384,8 @@ Every primitive supports `toString`:
 ### 28.10 Comparison
 
 `<`, `<=`, `>`, `>=` on strings compare by codepoint order. On numbers, by mathematical value after widening (§21). On other types: compile-time error.
+
+The key order used by `std/array`'s `sortBy` is a separate, wider order (booleans `false` before `true`, arrays lexicographically, object keys rejected at compile time); it is defined in `docs/STDLIB.md` and does not extend these operators.
 
 ### 28.11 `length()`
 
