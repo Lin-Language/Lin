@@ -99,8 +99,8 @@ fn knobs() -> &'static Knobs {
     })
 }
 
-/// `closed_world`: this is the last module compiled (the entry module), so every function an indirect call can reach is known;
-/// an import's indirect calls may reach a closure of a module compiled after it.
+/// `closed_world`: `imported` holds the return-alias facts of the WHOLE program (`box_shell::whole_program_alias_facts`),
+/// so every function an indirect call can reach is known; without it an indirect call's result is an unknown.
 pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_world: bool) -> Stats {
     let k = knobs();
     let mut stats = Stats::default();

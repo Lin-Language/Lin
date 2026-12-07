@@ -43,6 +43,12 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
             // private deep copy; `lin_shared_get` / `lin_shared_with_lock` return a `lin_transfer_clone` (always a
             // new `alloc_tagged`); `lin_worker_request` returns the worker thread's own reply value
             | Async | Await | Timeout | SharedNew | SharedGet | SharedWithLock | Request
+            // stream family, read against `stream.rs`: every adapter / sink builds a `StreamBox::new_boxed`; the
+            // terminals return `alloc_tagged` data, `make_error_tagged` or null; `lin_tar_header` builds a new metadata object (never the entry it reads)
+            | StreamRead | StreamTake | StreamDrop | StreamMap | StreamFilter | StreamTakeWhile | StreamDropWhile
+            | StreamFlatMap | StreamFlatten | StreamConcat | StreamChunks | StreamLines | StreamManifest | StreamFiles
+            | StreamGunzip | StreamGzip | StreamInflate | StreamDeflate | StreamWrite | StreamWriteLines | StreamDrain
+            | StreamCollect | StreamReadText | StreamPromise | StreamFor | StreamUntar | StreamTarEntries | TarBody | TarHeader
     )
 }
 
@@ -61,6 +67,47 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_keys_any",
     // `alloc_tagged` of a new string, or `make_error_tagged`, on every path
     "lin_string_from_utf8",
+    // each read against its definition: a new `StreamBox`, an `alloc_tagged` / `json_to_tagged` value, a
+    // `make_error_tagged` error or null, a `DecimalBox` / `BigInt` box, never an argument
+    "lin_stream_for",
+    "lin_stream_csv_rows",
+    "lin_stream_csv_records",
+    "lin_stream_csv_records_projected",
+    "lin_fs_write_json",
+    "lin_fs_write_json_compact",
+    "lin_fs_write_lines",
+    "lin_fs_write_file_bytes",
+    "lin_jq_query",
+    "lin_regex_find",
+    "lin_http_fetch_with",
+    "lin_template_render",
+    "lin_template_render_path",
+    "lin_box_sumnode",
+    "lin_udp_send_to",
+    "lin_udp_recv",
+    "lin_udp_recv_from",
+    "lin_tcp_send",
+    "lin_tcp_recv",
+    "lin_decimal_add",
+    "lin_decimal_sub",
+    "lin_decimal_mul",
+    "lin_decimal_div",
+    "lin_decimal_pow",
+    "lin_decimal_neg",
+    "lin_decimal_abs",
+    "lin_decimal_round",
+    "lin_decimal_set_scale",
+    "lin_decimal_to_int64",
+    "lin_bignum_add",
+    "lin_bignum_sub",
+    "lin_bignum_mul",
+    "lin_bignum_div",
+    "lin_bignum_mod",
+    "lin_bignum_pow",
+    "lin_bignum_modpow",
+    "lin_bignum_neg",
+    "lin_bignum_abs",
+    "lin_bignum_to_int64",
 ];
 
 /// Can a value of this type BE a `TaggedVal` shell? Only a boxed union / `AnyVal` can; a string, array, record or
@@ -182,6 +229,34 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
     f.blocks.iter().any(|b| matches!(&b.terminator, Terminator::Return(Some(t)) if set.contains(t)))
 }
 
+/// The return-alias facts of a WHOLE program (every module, imports and entry), by symbol name, with
+/// [`ANY_ALIAS_KEY`]. An indirect call can reach a closure of any module, including one compiled after the caller, so
+/// the fact is only known once every module is lowered: modules are swept in order assuming no function aliases; if
+/// some function does, the sweep is redone with every indirect call assumed to alias (the fact only ever goes from
+/// false to true, so at most one redo). The result is valid for every module as a closed world.
+pub fn whole_program_alias_facts(modules: &[&LinModule]) -> HashMap<String, bool> {
+    let mut any = false;
+    loop {
+        let mut facts: HashMap<String, bool> = HashMap::new();
+        facts.insert(ANY_ALIAS_KEY.to_string(), any);
+        let mut found = false;
+        for m in modules {
+            let ret = ret_may_alias_param(m, &facts, true);
+            found |= ret.values().any(|v| *v);
+            for f in &m.functions {
+                if let Some(n) = &f.name {
+                    facts.insert(n.clone(), ret[&f.id]);
+                }
+            }
+        }
+        if any || !found {
+            facts.insert(ANY_ALIAS_KEY.to_string(), any || found);
+            return facts;
+        }
+        any = true;
+    }
+}
+
 /// Rewrite `FreeBoxShellIfDistinct { val, other }` to `FreeBoxShell { val }` when `other` is the result of a
 /// call that cannot return an alias of its arguments and `val` is a real `TaggedVal` shell (the caller-side
 /// exclusions: a sum node or nullable record is not boxed, and `FreeBoxShell` of one is a no-op while the guard
@@ -189,9 +264,10 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
 /// for its importers; they are computed once.
 pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<String, bool>, closed_world: bool) -> HashMap<String, bool> {
     let ret = ret_may_alias_param(module, imported, closed_world);
-    // the exported fact is the honest one (this module's functions and its imports'); the REWRITE additionally needs the
-    // whole program: an import is compiled before the modules that import it, and an indirect call in it can reach a
-    // closure of any of them, so it is only resolved in the last module (`closed_world`)
+    // the exported fact is the honest one (this module's functions and its imports'). The REWRITE needs the whole
+    // program: an indirect call can reach a closure of any module, so with `closed_world` the caller promises that
+    // `imported` holds the facts of EVERY module of the program (`whole_program_alias_facts`); without it every indirect
+    // call stays an unknown
     let honest_any = imported.get(ANY_ALIAS_KEY).copied().unwrap_or(false) || ret.values().any(|v| *v);
     let any_alias = !closed_world || honest_any;
     let by_name: HashMap<String, FuncId> = module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.id))).collect();
