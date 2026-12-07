@@ -1414,6 +1414,7 @@ impl FuncBuilder {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 

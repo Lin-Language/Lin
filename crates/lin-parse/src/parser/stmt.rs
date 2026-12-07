@@ -119,6 +119,7 @@ impl Parser {
     pub(crate) fn parse_type_decl(&mut self, exported: bool) -> Stmt {
         let span = self.current_span();
         self.advance(); // skip 'type'
+        let name_span = self.current_span();
         let name = self.expect_ident();
         let params = if self.check(TokenKind::Lt) {
             self.advance();
@@ -159,7 +160,7 @@ impl Parser {
                 }
             }
         }
-        Stmt::TypeDecl { name, params, body, exported, span }
+        Stmt::TypeDecl { name, name_span, params, body, exported, span }
     }
 
     pub(crate) fn parse_import(&mut self) -> Stmt {

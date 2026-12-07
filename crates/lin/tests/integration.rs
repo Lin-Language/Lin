@@ -42390,8 +42390,10 @@ fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, insert: bool, 
     }
     fs::write(&src_path, source.replace("{LIB}", &lib_name)).unwrap();
     let mut cmd = lin_cmd();
+    // `insert: false` is the legacy hand-placed path (`LIN_RC_INSERT=0`), the default being the insertion pass
+    cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
     if insert {
-        cmd.env("LIN_RC_INSERT", "1").env("LIN_VERIFY_RC", "exact");
+        cmd.env("LIN_VERIFY_RC", "exact");
     }
     if asan {
         // `lin_cmd()` points `LIN_RUNTIME_LIB` at the mimalloc runtime, which `lin build` prefers over the
@@ -42862,9 +42864,7 @@ print("${run(1)}")
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
             cmd.env("LIN_VERIFY_RC", "exact");
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             let compile = cmd
                 .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
                 .current_dir(&ws)
@@ -43005,9 +43005,7 @@ print("done")
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
             cmd.env("LIN_VERIFY_RC", "exact");
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             let out = cmd
                 .args(["check", src_path.to_str().unwrap()])
                 .current_dir(&ws)
@@ -43025,9 +43023,7 @@ print("done")
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
             cmd.env("LIN_VERIFY_RC", "exact");
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             let out = cmd
                 .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
                 .current_dir(&ws)
@@ -44367,9 +44363,7 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
             let bin_path = ws.join(format!("target/lin_test_{}", id));
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
-            if insert {
-                cmd.env("LIN_RC_INSERT", "1");
-            }
+            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             if asan {
                 cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
             }
@@ -44492,10 +44486,8 @@ print(sumTo(10, 0))
     }
 }
 
-/// #377: the same shapes under the exact ownership verifier and the leak detector. Ignored until the
-/// retain/release imbalance on a phi whose two arms are one value is fixed.
+/// #377: the same shapes under the exact ownership verifier and the leak detector.
 #[test]
-#[ignore = "#377: leak / exact-verifier finding on a phi whose arms are the same nullable record"]
 fn test_nullable_record_same_value_on_both_arms_of_null_join_exact_and_leaks() {
     let src = r#"import { print } from "std/io"
 type P = { "x": Int32, "name": String }
@@ -44511,6 +44503,32 @@ viaMatch()
     for (asan, insert) in [(true, false), (true, true)] {
         if let Some(out) = run_asan_case(src, asan, insert, true) {
             assert_eq!(out, vec!["3".to_string()], "asan={asan} insert={insert}");
+        }
+    }
+}
+
+/// #393 review: codegen's union-arm projection and the IR share one predicate (`union_nullable_record_read`). A nested map
+/// union (`{ String: P | Null } | Null`) is projected raw by codegen, so the IR must seed, register and chain it the same
+/// way (a use-after-free before). Literal-union / `AnyVal` keys are covered by the predicate too, but the checker types
+/// those reads `T | Null`, so no source program reaches the projection with them today.
+#[test]
+fn test_union_nullable_record_read_agrees_across_map_unions() {
+    let src = r#"import { print } from "std/io"
+type Addr = { "street": String }
+val nested = (o: { String: { String: Addr | Null } | Null }): Null =>
+  val x = o["a"]["b"]
+  match x
+    is Null => print("null")
+    else => print(x["street"])
+  print(o["a"]["b"]["street"])
+  null
+val m: { String: { String: Addr | Null } | Null } = { "a": { "b": { "street": "s1" } } }
+nested(m)
+"#;
+    let want: Vec<String> = ["s1", "s1"].iter().map(|s| s.to_string()).collect();
+    for (asan, insert) in [(true, false), (true, true)] {
+        if let Some(out) = run_asan_case(src, asan, insert, true) {
+            assert_eq!(out, want, "asan={asan} insert={insert}");
         }
     }
 }
@@ -44548,14 +44566,42 @@ val forward2 = (person: NP | Err): Null =>
     is Null => print("null")
     else => print(w["street"])
   null
+// #384: the packed literal is on the narrowed-to-Null arm, the boxed union-receiver read on the other.
+val viaIf = (person: NP | Err): Null =>
+  val a: Addr | Null = { "street": "s" }
+  val w: Addr | Null = if a == null then a else person["addr"]
+  match w
+    is Null => print("null")
+    else => print(w["street"])
+  null
+// The read as a call argument and through a binding (it used to be a box read as a raw pointer).
+val show = (a: Addr | Null): Null =>
+  match a
+    is Null => print("null")
+    else => print(a["street"])
+  null
+val asArg = (person: NP | Err): Null =>
+  show(person["addr"])
+  val w: Addr | Null = person["addr"]
+  show(w)
+  null
+// A chained read off the raw nullable struct (the offset path, not a box read as a raw pointer).
+val chain = (person: NP | Err): Null =>
+  print(person["addr"]["street"])
+  null
 reverse({ "name": "n", "addr": { "street": "main" } })
 forward({ "name": "n", "addr": { "street": "main" } })
 forward2({ "name": "n", "addr": { "street": "main" } })
+viaIf({ "name": "n", "addr": { "street": "main" } })
+viaIf({ "name": "n", "addr": null })
+asArg({ "name": "n", "addr": { "street": "main" } })
+asArg({ "name": "n", "addr": null })
+chain({ "name": "n", "addr": { "street": "main" } })
+chain({ "name": "n", "addr": null })
 "#;
-    let want: Vec<String> = ["main", "a", "main"].iter().map(|s| s.to_string()).collect();
+    let want: Vec<String> = ["main", "a", "main", "main", "null", "main", "main", "null", "null", "main", "null"].iter().map(|s| s.to_string()).collect();
     for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
-        // No exact verifier / leak detector: the exact verifier reports a leak on these shapes (a boxed union-receiver
-        // `Index` result coerced to the nullable form; same family as #377).
+        // Exact ownership verifier and (under ASan) the leak detector: the union-receiver read is a fresh +1 raw nullable struct.
         let ws = workspace_root();
         if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
             continue;
@@ -44565,9 +44611,8 @@ forward2({ "name": "n", "addr": { "street": "main" } })
         let bin_path = ws.join(format!("target/lin_test_{}", id));
         fs::write(&src_path, src).unwrap();
         let mut cmd = lin_cmd();
-        if insert {
-            cmd.env("LIN_RC_INSERT", "1");
-        }
+        cmd.env("LIN_VERIFY_RC", "exact");
+        cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
         if asan {
             cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
         }
@@ -44579,7 +44624,7 @@ forward2({ "name": "n", "addr": { "street": "main" } })
         let _ = fs::remove_file(&src_path);
         assert!(compile.status.success(), "build failed (asan={asan} insert={insert}): {}", String::from_utf8_lossy(&compile.stderr));
         let out = std::process::Command::new(&bin_path)
-            .env("ASAN_OPTIONS", "detect_leaks=0")
+            .env("ASAN_OPTIONS", if asan { "detect_leaks=1" } else { "detect_leaks=0" })
             .output()
             .expect("failed to run binary");
         let _ = fs::remove_file(&bin_path);
@@ -44641,4 +44686,87 @@ print(ps.sortBy(p => p["on"]).map(p => p["first"]))
 print(ps.sortBy(p => [p["last"], p["first"]]).map(p => p["first"]))
 "#);
     assert_eq!(out, vec![r#"["Ann", "Zed", "Bob"]"#, r#"["Bob", "Ann", "Zed"]"#]);
+}
+
+// std/object `invert` is an overload set over the map's VALUE type (one member per valid key type:
+// String + the integer families), so inverting a map whose values cannot be keys is a compile-time
+// `no matching overload`, not a runtime failure.
+#[test]
+fn test_object_invert_rejects_non_key_value_type() {
+    let (ok, output) = check_source(r#"import { invert } from "std/object"
+val tags: { String: Int32[] } = { "a": [1] }
+val inv = tags.invert()
+"#);
+    assert!(!ok, "expected a type error inverting a map with Int32[] values, got Ok");
+    assert!(output.contains("no matching overload"), "expected `no matching overload`, got:\n{}", output);
+
+    let (ok, output) = check_source(r#"import { invert } from "std/object"
+val m: { String: Float64 } = { "a": 1.5 }
+val inv = m.invert()
+"#);
+    assert!(!ok, "expected a type error inverting a map with Float64 values, got Ok");
+    assert!(output.contains("no matching overload"), "expected `no matching overload`, got:\n{}", output);
+}
+
+#[test]
+fn test_object_invert_round_trips_native_types() {
+    let output = run(r#"import { invert } from "std/object"
+import { print } from "std/io"
+val inv = { 0: "r", 1: "o" }.invert()
+val r: Int32 = inv["r"] ?? -1
+print(r + 1)
+val ages: { String: Int32 } = { "ann": 30 }
+print(ages.invert()[30] ?? "none")
+print({ 0: "r", 1: "o" }.invert().invert() == { 0: "r", 1: "o" })
+"#);
+    assert_eq!(output, vec!["1", "ann", "true"]);
+}
+
+// A GENERIC overload set with three or more members: each member's type parameters must bind its
+// OWN quantified ids. They were recorded per binding NAME, so every member's body re-bound the
+// last member's ids and the overloads' slots got cross-wired (`g(e)` reported "expected
+// `{ String: Boolean }`").
+#[test]
+fn test_generic_overload_set_of_three_resolves_each_member() {
+    let output = run(r#"import { print } from "std/io"
+val g = <K>(obj: { K: String }): Int32 => 1
+val g = <K>(obj: { K: Int32 }): Int32 => 2
+val g = <K>(obj: { K: Boolean }): Int32 => 3
+val e: { String: String } = {}
+val i: { String: Int32 } = {}
+val b: { String: Boolean } = {}
+print(g(e))
+print(g(i))
+print(g(b))
+"#);
+    assert_eq!(output, vec!["1", "2", "3"]);
+}
+
+#[test]
+fn lin_version_without_argument_prints_the_version() {
+    let out = Command::new(lin_bin()).arg("version").output().expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = format!("lin {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want);
+    let flag = Command::new(lin_bin()).arg("--version").output().expect("failed to invoke lin");
+    assert_eq!(String::from_utf8_lossy(&flag.stdout).trim(), want);
+}
+
+#[test]
+fn lin_update_refuses_a_dev_build() {
+    // target/debug/lin is a cargo build: both self-update entry points must refuse before any
+    // network access, and must not touch the binary.
+    for args in [&["update"][..], &["version", "latest"], &["version", "1.2.1"]] {
+        let out = Command::new(lin_bin()).args(args).output().expect("failed to invoke lin");
+        assert!(!out.status.success(), "{args:?} should fail on a dev build");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("development build") && err.contains("cargo build"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn lin_version_rejects_a_malformed_version() {
+    let out = Command::new(lin_bin()).args(["version", "1.3"]).output().expect("failed to invoke lin");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a version"));
 }

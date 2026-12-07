@@ -776,6 +776,10 @@ pub struct LinFunction {
     /// Set by `box_shell`: a `Return` operand of this function may be (an alias of) one of its union parameters, so
     /// a caller must not assume the result is a box distinct from its arguments.
     pub ret_may_alias: bool,
+    /// Set by `rc_insert`: every temp of an alias class the pass took (the releases it placed are on these). `rc_elide`'s strict view
+    /// rule treats a release of ANOTHER value as interference only for these; a hand-placed release of an untaken class sits at scope
+    /// exit, after its children, as it always did.
+    pub rc_taken: std::collections::HashSet<Temp>,
 }
 
 impl LinFunction {
