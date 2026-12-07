@@ -852,9 +852,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
             // A module slot takes over the value it is given (codegen is a plain store). An immutable `val` store in the
             // lowerer's own RC is never balanced by a release (the entry scope outlives the program), so it only counts as
-            // a consume for a class the insertion pass took, which moves its token into the global.
-            Instruction::GlobalValSet { value, immutable, .. } => {
-                if !*immutable || func.rc_taken.contains(value) {
+            // a consume for a class the insertion pass took, which moves its token into the global (recorded by slot in
+            // `consumed_global_slots`, so a later pass renaming the operand does not lose it).
+            Instruction::GlobalValSet { slot, value, immutable, .. } => {
+                if !*immutable || func.consumed_global_slots.contains(slot) {
                     consume_if_heap(cx, &mut st, *value, block, sink, "a global store");
                 }
             }
@@ -1127,6 +1128,7 @@ mod tests {
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),
+            consumed_global_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),

@@ -768,6 +768,10 @@ pub struct LinFunction {
     /// loop-owned), any other argument is not owned (the previous value is released, the slot becomes
     /// borrowed). At loop exit a loop-owned slot is released with no entry-pointer guard.
     pub tco_exact_slots: Vec<usize>,
+    /// Set by `rc_insert`: the module-global slots whose (immutable) store this function's pass-taken class
+    /// CONSUMES, i.e. moves its reference into the global. Keyed by slot, not by the stored temp, so that the exact
+    /// verifier still finds it after a later pass has renamed the operand.
+    pub consumed_global_slots: Vec<usize>,
     /// Set by `rc_insert`: boxes of a string / array / map taken as classes of their own, `box -> payload`. Such a
     /// box holds the 16-byte shell only (`lin_box_str` and friends take no reference to the payload, which stays
     /// the function's own class); consuming it whole first takes the payload reference with a `Retain` of the box.

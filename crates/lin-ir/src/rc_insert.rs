@@ -140,7 +140,10 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             stats.classes, stats.taken, stats.union_classes, stats.union_taken, stats.retains, stats.releases, stats.stripped, stats.reasons
         );
         let (pass_rc, lowerer_rc, tco_fns, tco_heuristic) = residual_counts(module);
-        eprintln!("[rc-residual] rc instructions on taken classes {pass_rc}, on untaken (the lowerer's hand-placed RC) {lowerer_rc}; self-tail-calling functions {tco_fns}, of which on the heuristic back edge {tco_heuristic}");
+        // Counted right after the pass, BEFORE `rc_elide` removes pairs. A parameter slot whose class is taken but
+        // immortal (a literal) is not an exact slot, so codegen does drive it through the heuristic back edge and it
+        // is counted as such.
+        eprintln!("[rc-residual] (before rc_elide) rc instructions on taken classes {pass_rc}, on untaken (the lowerer's hand-placed RC) {lowerer_rc}; self-tail-calling functions {tco_fns}, of which on the heuristic back edge {tco_heuristic}");
     }
     stats
 }
@@ -2526,6 +2529,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         }
     }
     func.tco_exact_slots = exact;
+    func.consumed_global_slots = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            Instruction::GlobalValSet { slot, value, immutable: true, .. } if !is_union(func, *value) && cls(*value).is_some_and(|c| classes[c].ok()) => Some(*slot),
+            _ => None,
+        })
+        .collect();
     stats.retains += n_ret;
     stats.releases += n_rel;
     func.rc_inserted = true;
