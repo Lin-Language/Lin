@@ -351,6 +351,23 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
         // it (cross-thread double-free). Retain the box (atomic +1) and share it, exactly like
         // TAG_SHARED: immutable + atomic RC makes sharing sound; the worker's release goes through the
         // matching `lin_bignum_release_box` / `lin_decimal_release_box` arm.
+        // A Stream inside a transferred value (a `message`/`request` payload or a worker reply) is an
+        // ATOMICALLY-refcounted handle whose backend is internally synchronised, so like Shared it is
+        // SHARED across the boundary: retain it (atomic +1). Passing it through verbatim made the
+        // copy's release free the sender's stream (use-after-free).
+        crate::tagged::TAG_STREAM => {
+            // Only a stream whose whole chain is closure-free (an OS source -- file/tcp/process/
+            // stdin -- or closure-free adapters over one) can be shared: a `map`/`filter`/`flatMap`
+            // over a Lin closure would run that closure, and its non-atomically-refcounted env, on
+            // two threads. The failure is recorded (not raised) so the entry point can release the
+            // partial copy cleanly and report it.
+            if !crate::stream::lin_stream_is_transferable(payload as *const u8) {
+                xfer_fail(STREAM_FAIL_MSG);
+                return 0;
+            }
+            crate::stream::lin_stream_retain_box(payload as *const u8);
+            payload
+        }
         TAG_BIGNUM => {
             crate::bignum::lin_bignum_retain_box(payload as *const u8);
             payload
@@ -365,9 +382,8 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
         // captures something that cannot be copied faults instead of aliasing it.
         crate::tagged::TAG_FUNCTION => {
             if !closure_is_transferable(payload as *const u8) {
-                crate::fault::runtime_fault(
-                    "Runtime error: a function value inside a transferred value captures a mutable variable or a moved resource (a Stream) and cannot cross a thread boundary",
-                );
+                xfer_fail(FUNCTION_FAIL_MSG);
+                return 0;
             }
             clone_closure(payload as *const u8) as u64
         }
@@ -385,18 +401,73 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
     }
 }
 
-/// Deep-copy a transferable value graph rooted at a boxed `TaggedVal*`. Returns a fresh,
-/// independently-owned box (or null for the null value). The caller owns the result.
-#[no_mangle]
-pub unsafe extern "C" fn lin_transfer_clone(p: *const u8) -> *mut u8 {
+const STREAM_FAIL_MSG: &str = "this Stream cannot cross a thread boundary; only file/network/process/stdin streams (and simple closure-free adapters over them) can";
+const FUNCTION_FAIL_MSG: &str = "a function value inside a transferred value captures a mutable variable or a moved resource (a Stream) and cannot cross a thread boundary";
+
+thread_local! {
+    /// The first non-transferable value met by the copy in progress on this thread. Copies are
+    /// TRANSACTIONAL: a value that cannot cross records its failure here and is copied as a null
+    /// payload (so the partial graph stays safely releasable); the entry point then releases the
+    /// whole partial copy and reports the failure, so a copy never faults midway and never leaks
+    /// the streams it has already retained.
+    static XFER_FAILURE: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+}
+
+fn xfer_fail(msg: &'static str) {
+    XFER_FAILURE.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.is_none() {
+            *f = Some(msg);
+        }
+    });
+}
+
+fn xfer_reset() {
+    XFER_FAILURE.with(|f| *f.borrow_mut() = None);
+}
+
+fn xfer_take() -> Option<&'static str> {
+    XFER_FAILURE.with(|f| f.borrow_mut().take())
+}
+
+/// The raw copy of a boxed value (records, never raises, a non-transferable member).
+unsafe fn clone_boxed_raw(p: *const u8) -> *mut u8 {
     if p.is_null() {
         return std::ptr::null_mut();
     }
     let src = &*(p as *const TaggedVal);
-    // Deep-clone the value graph. transfer_clone_value handles the record/sum-node → LinMap
+    // Deep-clone the value graph. transfer_clone_value handles the record/sum-node -> LinMap
     // materialisation (Phase 3 dynamic-object unification) and deep-copies every other tag.
     let cloned = transfer_clone_value(src);
     crate::tagged::alloc_tagged(cloned.tag, cloned.payload)
+}
+
+/// Deep-copy a transferable value graph rooted at a boxed `TaggedVal*` (null copies to null), or
+/// `Err(reason)` if some member cannot cross a thread boundary (a closure over a `var`/moved
+/// resource, a Stream composed with a closure). On `Err` NOTHING is left allocated or retained, so
+/// the caller can turn it into an Error value or a fault without leaking. The caller owns an `Ok`
+/// result.
+pub unsafe fn transfer_clone_checked(p: *const u8) -> Result<*mut u8, String> {
+    xfer_reset();
+    let copy = clone_boxed_raw(p);
+    match xfer_take() {
+        None => Ok(copy),
+        Some(msg) => {
+            crate::tagged::lin_tagged_release(copy);
+            Err(msg.to_string())
+        }
+    }
+}
+
+/// `transfer_clone_checked` for callers that can only fault: a non-transferable value raises a
+/// runtime fault (after the partial copy has been released). The entry point is `C-unwind` so the
+/// fault reaches the surrounding async boundary instead of aborting at an `extern "C"` frame.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_transfer_clone(p: *const u8) -> *mut u8 {
+    match transfer_clone_checked(p) {
+        Ok(copy) => copy,
+        Err(msg) => crate::fault::runtime_fault(&format!("Runtime error: {msg}")),
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -483,6 +554,23 @@ unsafe fn closure_is_transferable(closure: *const u8) -> bool {
 /// `{ u64 size @0, cap0 @8, cap1 @16, ... }`. Returns a fresh env whose heap captures are
 /// private copies, or null if `env_ptr`/`desc` is null. The new env's offset-0 word is its
 /// size (the descriptor is NOT stored in the env — it stays on the closure).
+pub unsafe fn transfer_clone_env_checked(env_ptr: *const u8, desc: *const u8) -> Result<*mut u8, String> {
+    xfer_reset();
+    let copy = transfer_clone_env(env_ptr, desc);
+    match xfer_take() {
+        None => Ok(copy),
+        Some(msg) => {
+            if !copy.is_null() && !desc.is_null() {
+                let count = *(desc as *const u32) as u64;
+                release_env_copy(copy, desc, 8 + count * 8);
+            }
+            Err(msg.to_string())
+        }
+    }
+}
+
+/// The raw env copy: a non-transferable member is recorded (see `XFER_FAILURE`), not raised. Use
+/// `transfer_clone_env_checked` from outside this module.
 pub unsafe fn transfer_clone_env(env_ptr: *const u8, desc: *const u8) -> *mut u8 {
     if env_ptr.is_null() || desc.is_null() {
         return std::ptr::null_mut();
@@ -514,7 +602,7 @@ pub unsafe fn transfer_clone_env(env_ptr: *const u8, desc: *const u8) -> *mut u8
                     clone_map(src_map) as u64
                 }
             },
-            CAP_TAGGED => lin_transfer_clone(src_word as *const u8) as u64,
+            CAP_TAGGED => clone_boxed_raw(src_word as *const u8) as u64,
             CAP_SEALED => clone_sealed(src_word as *const u8) as u64,
             CAP_SUMNODE => clone_sumnode(src_word as *mut u8) as u64,
             // CAP_MOVE: hand the resource pointer off VERBATIM — no clone, no retain. The source

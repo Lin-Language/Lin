@@ -8513,6 +8513,262 @@ print(toString(count))
 }
 
 #[test]
+fn test_worker_reply_is_independent_copy_of_worker_state() {
+    // Regression: a handler that returns the `var` it also keeps used to hand the SAME refcounted
+    // graph to the requester (a cross-thread data race on non-atomic refcounts). The reply is now
+    // deep-copied on the worker side, so mutating it must not touch the worker's state.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+
+var cache: Int32[] = []
+val w = worker(
+  n =>
+    push(cache, n)
+    cache,
+  () => null
+)
+range(0, 50).for(i =>
+  val r = request(w, i)
+  push(r, 99)
+  push(r, 99)
+)
+val last = request(w, 7)
+close(w)
+print(toString(length(last)))
+"#);
+    assert_eq!(output, vec!["51"]);
+}
+
+#[test]
+fn test_worker_stream_message_and_reply_do_not_free_senders_stream() {
+    // Regression (use-after-free, caught by ASan): releasing the transferred message copy / the reply
+    // freed the caller's Stream because the transfer passed TAG_STREAM through without a retain.
+    let path = workspace_root().join("target/lin_worker_stream_input.txt");
+    fs::write(&path, "hello").unwrap();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ worker, request, message, close }} from "std/async"
+import {{ readStream, readText }} from "std/stream"
+
+val w = worker(s => 1, () => null)
+val st = readStream("{p}")
+message(w, st)
+request(w, st)
+close(w)
+print(readText(st))
+val w2 = worker(p => readStream(p), () => null)
+val r = request(w2, "{p}")
+close(w2)
+print("reply ok")
+"#, p = path.display()));
+    assert_eq!(output, vec!["hello", "reply ok"]);
+}
+
+#[test]
+fn test_worker_reply_with_untransferable_closure_is_an_error_not_an_exit() {
+    // The reply copy runs inside the fault boundary: a closure over a `var` can't cross threads, so
+    // the request gets an Error and the program continues (it used to exit the whole process).
+    let output = run(r#"import { print } from "std/io"
+import { worker, request, close } from "std/async"
+
+val w = worker(p =>
+  var c = 0
+  () =>
+    c = c + 1
+    c, () => null)
+val r = request(w, 1)
+close(w)
+print(r["type"])
+"#);
+    assert_eq!(output, vec!["error"]);
+}
+
+#[test]
+fn test_worker_handler_returning_its_message_is_released_once() {
+    // The reply may be the very message box; it must be released once, not twice (ASan-sensitive).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, message, close } from "std/async"
+import { length } from "std/array"
+
+val w = worker(m => m, () => null)
+message(w, [1, 2, 3])
+val r = request(w, [4, 5])
+close(w)
+print(toString(length(r)))
+"#);
+    assert_eq!(output, vec!["2"]);
+}
+
+/// Build `source` against the leak-count runtime and return its `live_allocs`, or `None` when that
+/// runtime has not been built (`scripts/build-leakcount-runtime.sh`).
+fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
+    let ws = workspace_root();
+    let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
+    if !rt.exists() {
+        eprintln!("skipped: leak-count runtime not built");
+        return None;
+    }
+    let src = ws.join(format!("target/lin_leak_{tag}.lin"));
+    let bin = ws.join(format!("target/lin_leak_{tag}"));
+    fs::write(&src, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_RUNTIME_LIB", &rt)
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src);
+    assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let n = err
+        .lines()
+        .find_map(|l| l.strip_prefix("LEAK_COUNT: live_allocs="))
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no LEAK_COUNT line: {err}"));
+    Some(n)
+}
+
+#[test]
+fn test_worker_does_not_leak_per_message() {
+    // The worker loop must release the transferred message and the reply of every request/message,
+    // including a forwarding handler whose reply is the message's own box (`m => m`).
+    for (handler, tag) in [
+        ("n => n", "fwd"),
+        ("n => if length(n) > 1 then n else [0]", "cond"),
+        ("n => [1, 2, 3]", "fresh"),
+    ] {
+        let prog = |n: u32| format!(r#"import {{ worker, request, message, close }} from "std/async"
+import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+
+val w = worker({handler}, () => null)
+range(0, {n}).for(i => message(w, [i, i]))
+range(0, {n}).for(i => request(w, [i, i]))
+close(w)
+"#);
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime(&prog(50), &format!("worker_a_{tag}")),
+            live_allocs_with_leak_runtime(&prog(400), &format!("worker_b_{tag}")),
+        ) else { return };
+        assert_eq!(a, b, "{tag}: live allocations grew with message count ({a} -> {b}): per-message leak");
+    }
+}
+
+#[test]
+fn test_worker_forwarded_reply_carries_its_own_payload_reference() {
+    // `reply == msg`: a forwarding handler returns the message's own box shell with the payload
+    // retained. The worker must free the shell once and drop the extra payload reference once, and
+    // the requester's copy must stay intact (run under ASan in CI to catch an over/under release).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+import { length } from "std/array"
+
+val fwd = worker(m => m, () => null)
+val cond = worker(m => if length(m) > 1 then m else [0], () => null)
+val a = request(fwd, [1, 2, 3])
+val b = request(cond, [4, 5])
+val c = request(cond, [6])
+close(fwd)
+close(cond)
+print(toString(a))
+print(toString(b))
+print(toString(c))
+"#);
+    assert_eq!(output, vec!["[1, 2, 3]", "[4, 5]", "[0]"]);
+}
+
+#[test]
+fn test_with_lock_fault_does_not_poison_the_lock() {
+    // A fault inside the callback (here a division by zero) unwinds through withLock; the lock must
+    // be released cleanly so later callers still work, and the fault must surface as an Error.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { shared, withLock, async, await } from "std/async"
+import { length } from "std/array"
+
+val s = shared([1, 2, 3])
+val z = 0
+val p = async(() => withLock(s, a => 1 / z))
+val r = await(p)
+print(r["type"])
+print(toString(withLock(s, a => length(a))))
+"#);
+    assert_eq!(output, vec!["error", "3"]);
+}
+
+#[test]
+fn test_worker_composed_stream_request_is_an_error_and_plain_stream_still_works() {
+    // A stream composed with a closure (`map`) would run that closure's env on two threads: `request`
+    // returns an Error value (nothing is retained or leaked, the caller's stream stays usable). A
+    // plain file stream, and a closure-free adapter over it (`lines`), are shared.
+    let path = workspace_root().join("target/lin_worker_composed_stream.txt");
+    fs::write(&path, "ab").unwrap();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ worker, request, close }} from "std/async"
+import {{ readStream, lines, readText }} from "std/stream"
+import {{ map }} from "std/iter"
+
+val w = worker(s => 1, () => null)
+val composed = readStream("{p}").map(c => c)
+val r = request(w, composed)
+print(r["type"])
+print(toString(r["message"]))
+val ls = readStream("{p}").lines()
+print(toString(request(w, ls)))
+close(w)
+print(readText(ls))
+"#, p = path.display()));
+    assert_eq!(output[0], "error");
+    assert!(output[1].contains("cannot cross a thread boundary"), "{output:?}");
+    assert_eq!(output[2], "1");
+}
+
+#[test]
+fn test_worker_message_of_composed_stream_faults_clearly() {
+    // `message` has no result to carry an Error, so it faults (cleanly, nothing queued).
+    let path = workspace_root().join("target/lin_worker_composed_stream_msg.txt");
+    fs::write(&path, "ab").unwrap();
+    let err = run_expect_err(&format!(r#"import {{ worker, message, close }} from "std/async"
+import {{ readStream }} from "std/stream"
+import {{ map }} from "std/iter"
+
+val w = worker(s => 1, () => null)
+message(w, readStream("{p}").map(c => c))
+close(w)
+"#, p = path.display()));
+    assert!(err.contains("cannot cross a thread boundary"), "unexpected error: {err}");
+}
+
+#[test]
+fn test_with_lock_result_roundtrip_and_inner_unchanged() {
+    // `withLock` copies the callback's result out and releases the callee's +1; a returned alias of
+    // the inner value must stay independent of the box.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { shared, get, withLock } from "std/async"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+
+val s = shared([1, 2, 3])
+range(0, 20).for(i =>
+  val a = withLock(s, x => x)
+  push(a, 4)
+)
+print(toString(length(get(s))))
+print(toString(length(withLock(s, x => [9, 9]))))
+"#);
+    assert_eq!(output, vec!["3", "2"]);
+}
+
+#[test]
 fn test_worker_handler_fault_surfaces_error() {
     // A fault in the worker handler is caught at the boundary and returned as an Error to the
     // in-flight request (§24.6.5); the program continues.
@@ -40697,8 +40953,7 @@ print(toString(va["v"]))
 
 #[test]
 fn test_s7_record_with_a_var_capturing_function_cannot_cross_a_thread() {
-    // A captured `var` cell is a CAP_CELL capture: a function field that captures one is refused with
-    // a clear fault instead of sharing the cell across threads.
+    // A captured `var` cell is a CAP_CELL capture: a function field that captures one is refused (an Error from `await`) instead of sharing the cell across threads.
     let ws = workspace_root();
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let src = ws.join(format!("target/lin_test_{}.lin", id));
@@ -40724,14 +40979,15 @@ print(run())
     assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
     let out = std::process::Command::new(&bin).output().unwrap();
     let _ = fs::remove_file(&bin);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot cross a thread boundary"), "{}", String::from_utf8_lossy(&out.stderr));
+    // The copy of the awaited result cannot cross: `await` yields an Error value (the `else` arm), not an exit.
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "-1");
 }
 
 #[test]
 fn test_s7_record_with_a_stream_capturing_function_cannot_cross_a_thread() {
     // A nested closure that captures a MOVED resource (a Stream) is deep-copied next to its original, so
-    // it would be released twice: it faults instead.
+    // it would be released twice: the transfer is refused (an Error from `await`).
     let ws = workspace_root();
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let src = ws.join(format!("target/lin_test_{}.lin", id));
@@ -40757,8 +41013,9 @@ print(run())
     assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
     let out = std::process::Command::new(&bin).stdin(std::process::Stdio::null()).output().unwrap();
     let _ = fs::remove_file(&bin);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot cross a thread boundary"), "{}", String::from_utf8_lossy(&out.stderr));
+    // The copy of the awaited result cannot cross: `await` yields an Error value (the `else` arm), not an exit.
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "-1");
 }
 
 #[test]

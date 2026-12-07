@@ -4945,6 +4945,8 @@ val result = request(w, 21)   // 42
 close(w)
 ```
 
+Messages and replies are deep-copied between threads. A `Stream` over a plain source (`readStream`, a socket, a process pipe, stdin) is shared, not copied, so both sides may hold it; so is a simple stateless adapter over one (`lines`, `chunks`, `take`, `drop`, codecs, `concat`, `manifest`, csv rows, write sinks). Any other `Stream` (composed with `map`/`filter`/`flatMap`/..., or `sliding`, `dedup`, csv records, tar readers, `files`) cannot cross: `request` returns an `Error`, a worker reply that cannot cross reaches the requester as an `Error`, and `await`/`race`/`timeout`/`parallel` yield an `Error`; `message` (which has no result) faults. A refused transfer leaves nothing copied or retained. Compose the pipeline on the receiving thread.
+
 ---
 
 ## std/event

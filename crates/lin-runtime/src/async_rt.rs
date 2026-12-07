@@ -255,20 +255,17 @@ pub unsafe extern "C" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
     let env_ptr = *(thunk.add(16) as *const *mut u8);
     let cap_desc = *(thunk.add(40) as *const *const u8);
 
-    if !crate::transfer::env_is_transferable(env_ptr, cap_desc) {
-        // Run inline (sound fallback). We still want fault isolation even inline, so wrap it.
-        let outcome = crate::fault::with_async_boundary(|| {
-            let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
-            call(env_ptr)
-        });
-        return match outcome {
-            Ok(v) => lin_make_promise(v),
-            Err(msg) => lin_make_promise(make_error_tagged(&msg)),
-        };
-    }
-
-    // Deep-copy the env so the worker owns a private graph (null env → null, no copy needed).
-    let env_copy = crate::transfer::transfer_clone_env(env_ptr, cap_desc);
+    // Deep-copy the env so the worker owns a private graph (null env -> null, no copy needed). When
+    // the env cannot be copied -- a non-transferable capture, or a captured value holding a Stream
+    // that cannot cross (the partial copy is already released) -- run inline, the sound fallback.
+    let env_copy = if crate::transfer::env_is_transferable(env_ptr, cap_desc) {
+        crate::transfer::transfer_clone_env_checked(env_ptr, cap_desc).ok()
+    } else {
+        None
+    };
+    let Some(env_copy) = env_copy else {
+        return run_thunk_inline(fn_ptr, env_ptr);
+    };
     // env_size for releasing the copy on the worker: 8 + count*8, recovered from the descriptor.
     let env_size: u64 = if env_copy.is_null() {
         0
@@ -390,7 +387,7 @@ unsafe fn await_impl(promise: *mut LinPromise, take: bool) -> *mut u8 {
                         break Ok(v);
                     }
                     // Copy while holding the lock so concurrent awaiters/release are ordered.
-                    break Ok(crate::transfer::lin_transfer_clone(v as *const u8));
+                    break crate::transfer::transfer_clone_checked(v as *const u8);
                 }
                 PromiseState::Failed(msg) => break Err(msg.clone()),
             }
@@ -456,7 +453,7 @@ pub unsafe extern "C" fn lin_race(promises: *mut u8) -> *mut LinPromise {
             let p = (*elem).payload as *mut LinPromise;
             if let Some(settled) = poll_promise(p) {
                 let v = match settled {
-                    Ok(v) => crate::transfer::lin_transfer_clone(v as *const u8),
+                    Ok(v) => clone_or_error(v),
                     Err(msg) => make_error_tagged(&msg),
                 };
                 return lin_make_promise(v);
@@ -482,7 +479,7 @@ pub unsafe extern "C" fn lin_timeout(promise: *mut LinPromise, ms: i32) -> *mut 
     loop {
         if let Some(settled) = poll_promise(promise) {
             let v = match settled {
-                Ok(v) => crate::transfer::lin_transfer_clone(v as *const u8),
+                Ok(v) => clone_or_error(v),
                 Err(msg) => make_error_tagged(&msg),
             };
             return lin_make_promise(v);
@@ -647,7 +644,7 @@ pub unsafe extern "C" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
                 let v = loop {
                     if let Some(settled) = poll_promise(p) {
                         break match settled {
-                            Ok(v) => crate::transfer::lin_transfer_clone(v as *const u8),
+                            Ok(v) => clone_or_error(v),
                             Err(msg) => make_error_tagged(&msg),
                         };
                     }
@@ -659,7 +656,7 @@ pub unsafe extern "C" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
                 }
             }
             Slot::Passthrough(elem) => {
-                let copy = crate::transfer::lin_transfer_clone(elem);
+                let copy = clone_or_error(elem);
                 lin_array_push_tagged(out, copy as *const u8);
                 if !copy.is_null() {
                     crate::tagged::lin_tagged_free_box(copy);
@@ -739,18 +736,14 @@ pub unsafe extern "C" fn lin_pool_async_one(pool: *mut LinThreadPool, thunk: *mu
     let env_ptr = *(thunk.add(16) as *const *mut u8);
     let cap_desc = *(thunk.add(40) as *const *const u8);
 
-    if !crate::transfer::env_is_transferable(env_ptr, cap_desc) {
-        let outcome = crate::fault::with_async_boundary(|| {
-            let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
-            call(env_ptr)
-        });
-        return match outcome {
-            Ok(v) => lin_make_promise(v),
-            Err(msg) => lin_make_promise(make_error_tagged(&msg)),
-        };
-    }
-
-    let env_copy = crate::transfer::transfer_clone_env(env_ptr, cap_desc);
+    let env_copy = if crate::transfer::env_is_transferable(env_ptr, cap_desc) {
+        crate::transfer::transfer_clone_env_checked(env_ptr, cap_desc).ok()
+    } else {
+        None
+    };
+    let Some(env_copy) = env_copy else {
+        return run_thunk_inline(fn_ptr, env_ptr);
+    };
     let env_size: u64 = if env_copy.is_null() {
         0
     } else {
@@ -786,6 +779,42 @@ unsafe fn call_worker_handler(fn_ptr: *mut u8, env_ptr: *mut u8, has_env: u8, ms
         let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
         call(msg)
     }
+}
+
+/// Run an async thunk on the calling thread (the fallback when its env cannot be copied for a
+/// worker), still isolating faults into an `Error` result.
+unsafe fn run_thunk_inline(fn_ptr: *mut u8, env_ptr: *mut u8) -> *mut LinPromise {
+    let outcome = crate::fault::with_async_boundary(|| {
+        let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
+        call(env_ptr)
+    });
+    match outcome {
+        Ok(v) => lin_make_promise(v),
+        Err(msg) => lin_make_promise(make_error_tagged(&msg)),
+    }
+}
+
+/// Deep-copy `v` for a settled result, or an `Error` value when something in it cannot cross a
+/// thread boundary (the partial copy is already released).
+unsafe fn clone_or_error(v: *const u8) -> *mut u8 {
+    match crate::transfer::transfer_clone_checked(v) {
+        Ok(c) => c,
+        Err(msg) => make_error_tagged(&msg),
+    }
+}
+
+/// Release what a worker handler call left behind on the worker thread: the owned reply (`reply`,
+/// may be null) and the transferred message copy. The handler borrows its message (the caller
+/// releases). A forwarding handler may return the message's own box SHELL with its payload retained
+/// (+1), so when `reply == msg` the shell is freed once but the extra payload reference must be
+/// dropped separately; otherwise each box is released in full.
+unsafe fn release_handler_temps(msg: *mut u8, reply: *mut u8) {
+    if !reply.is_null() && reply == msg {
+        crate::tagged::release_tagged_payload_pub(&*(reply as *const crate::tagged::TaggedVal));
+    } else {
+        crate::tagged::lin_tagged_release(reply);
+    }
+    crate::tagged::lin_tagged_release(msg);
 }
 
 /// Spawn a long-lived worker thread with an MPSC mailbox. `on_msg_*` is the message handler
@@ -830,22 +859,37 @@ pub unsafe extern "C" fn lin_worker_new(
             match m {
                 WorkerMsg::Request { msg, reply } => {
                     let msg_ptr = msg.0;
+                    // The handler returns an owned +1 reply that may alias worker-private state it
+                    // also keeps (`var cache` returned from the handler), whose refcounts are
+                    // non-atomic: it must not cross threads as-is. Deep-copy it HERE on the worker
+                    // thread and release the original. The copy runs INSIDE the fault boundary so a
+                    // reply holding a non-transferable value (a closure over a `var`) surfaces as an
+                    // `Error` reply instead of killing the process.
+                    let mut original: *mut u8 = std::ptr::null_mut();
                     let outcome = crate::fault::with_async_boundary(|| {
-                        call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr)
+                        let v = call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr);
+                        original = v;
+                        crate::transfer::transfer_clone_checked(v as *const u8)
                     });
+                    release_handler_temps(msg_ptr, original);
+                    // A reply that cannot cross (composed Stream, closure over a `var`) is an Error.
                     let r = match outcome {
-                        Ok(v) => WorkerReply::Ok(SendPtr(v)),
-                        Err(e) => WorkerReply::Err(e),
+                        Ok(Ok(copy)) => WorkerReply::Ok(SendPtr(copy)),
+                        Ok(Err(e)) | Err(e) => WorkerReply::Err(e),
                     };
                     // If the requester has gone away, drop the reply silently.
-                    let _ = reply.send(r);
+                    if let Err(std::sync::mpsc::SendError(WorkerReply::Ok(c))) = reply.send(r) {
+                        crate::tagged::lin_tagged_release(c.0);
+                    }
                 }
                 WorkerMsg::Message { msg } => {
                     let msg_ptr = msg.0;
                     // Fire-and-forget: a fault here is isolated (worker survives), result dropped.
+                    let mut original: *mut u8 = std::ptr::null_mut();
                     let _ = crate::fault::with_async_boundary(|| {
-                        call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr)
+                        original = call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr);
                     });
+                    release_handler_temps(msg_ptr, original);
                 }
                 WorkerMsg::Close => {
                     // Run onShutdown (if any), then exit the loop. Fault in onShutdown is isolated.
@@ -879,9 +923,17 @@ pub unsafe extern "C" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8
     if worker.is_null() || (*worker).closed {
         return make_error_tagged("worker is closed");
     }
-    let msg_copy = crate::transfer::lin_transfer_clone(msg as *const u8);
+    // A message that cannot cross a thread boundary is an Error result (nothing is left allocated).
+    let msg_copy = match crate::transfer::transfer_clone_checked(msg as *const u8) {
+        Ok(c) => c,
+        Err(e) => return make_error_tagged(&e),
+    };
     let (reply_tx, reply_rx) = std::sync::mpsc::channel::<WorkerReply>();
-    if (*worker).tx.send(WorkerMsg::Request { msg: SendPtr(msg_copy), reply: reply_tx }).is_err() {
+    if let Err(e) = (*worker).tx.send(WorkerMsg::Request { msg: SendPtr(msg_copy), reply: reply_tx }) {
+        // The channel is closed: the message never reached the worker, so reclaim the copy.
+        if let std::sync::mpsc::SendError(WorkerMsg::Request { msg, .. }) = e {
+            crate::tagged::lin_tagged_release(msg.0);
+        }
         return make_error_tagged("worker is dead");
     }
     match reply_rx.recv() {
@@ -894,12 +946,19 @@ pub unsafe extern "C" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8
 /// Fire-and-forget message to a worker (spec §24.6: `message`); the reply is discarded. The
 /// message is deep-copied for transfer. Sending to a closed worker is a no-op.
 #[no_mangle]
-pub unsafe extern "C" fn lin_worker_message(worker: *mut LinWorker, msg: *mut u8) {
+pub unsafe extern "C-unwind" fn lin_worker_message(worker: *mut LinWorker, msg: *mut u8) {
     if worker.is_null() || (*worker).closed {
         return;
     }
+    // `message` has no result to carry an Error, so a message that cannot cross faults (C-unwind, so
+    // it reaches the surrounding boundary) -- before anything is queued, with no partial copy left.
     let msg_copy = crate::transfer::lin_transfer_clone(msg as *const u8);
-    let _ = (*worker).tx.send(WorkerMsg::Message { msg: SendPtr(msg_copy) });
+    if let Err(std::sync::mpsc::SendError(WorkerMsg::Message { msg })) =
+        (*worker).tx.send(WorkerMsg::Message { msg: SendPtr(msg_copy) })
+    {
+        // The channel is closed: the message never reached the worker, so reclaim the copy.
+        crate::tagged::lin_tagged_release(msg.0);
+    }
 }
 
 /// Close a worker (spec §24.6: `close`): send the shutdown sentinel (the worker drains queued
@@ -985,6 +1044,50 @@ mod parallel_tests {
             crate::array::lin_array_release(tasks);
             crate::tagged::lin_tagged_free_box(boxed_p1);
             crate::tagged::lin_tagged_free_box(boxed_p2);
+        }
+    }
+
+    static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Handler that keeps a worker-private array and returns a +1 reference to it (the
+    /// `var cache` returned from a handler shape).
+    unsafe extern "C-unwind" fn keep_and_return(_msg: *mut u8) -> *mut u8 {
+        let kept = KEPT.load(std::sync::atomic::Ordering::SeqCst) as *mut crate::array::LinArray;
+        crate::memory::lin_rc_retain(kept as *mut u32);
+        alloc_tagged(crate::tagged::TAG_ARRAY, kept as u64)
+    }
+
+    /// Regression: a worker reply must be a deep copy, never an alias of worker-private state
+    /// (non-atomic refcounts would race across threads), and the worker must release the original
+    /// reply and the transferred message (no leaks, no double-free; ASan-sensitive).
+    #[test]
+    fn worker_reply_is_deep_copied() {
+        unsafe {
+            let kept = lin_array_alloc(2);
+            let one = alloc_tagged(TAG_INT64, 1u64);
+            lin_array_push_tagged(kept, one as *const u8);
+            lin_tagged_release(one);
+            KEPT.store(kept as usize, std::sync::atomic::Ordering::SeqCst);
+
+            let w = lin_worker_new(
+                keep_and_return as *mut u8, std::ptr::null_mut(), 0,
+                std::ptr::null_mut(), std::ptr::null_mut(), 0,
+                std::ptr::null_mut(), std::ptr::null_mut(),
+            );
+            let msg = alloc_tagged(TAG_INT64, 7u64);
+            let reply = lin_worker_request(w, msg);
+            lin_worker_message(w, msg);
+            lin_worker_close(w);
+            lin_tagged_release(msg);
+
+            assert_eq!(lin_get_tag(reply), crate::tagged::TAG_ARRAY);
+            let reply_arr = (*(reply as *const TaggedVal)).payload as *mut crate::array::LinArray;
+            assert_ne!(reply_arr, kept, "reply must not alias the worker's kept array");
+            assert_eq!(lin_array_length(reply_arr), 1);
+            // The worker released its +1 on the original reply: only our `kept` reference remains.
+            assert_eq!((*kept).refcount, 1);
+            lin_tagged_release(reply);
+            crate::array::lin_array_release(kept);
         }
     }
 }
