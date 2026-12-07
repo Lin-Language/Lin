@@ -8994,6 +8994,27 @@ close(w)
 }
 
 #[test]
+fn test_local_shared_handle_is_released_at_scope_exit() {
+    // #409: `emit_release` had no arm for `Type::Shared`, so a local `Shared` handle (box shell,
+    // SharedBox and the inner copy) leaked on every call. Live allocations must not grow.
+    let prog = |n: u32| format!(r#"import {{ shared, get, set }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+val f = (i: Int32): Int32 =>
+  val q = shared([i, i])
+  set(q, [i, i, i])
+  val unused = shared(i)
+  get(unused)
+range(0, {n}).for(i => f(i))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "shared_handle_a"),
+        live_allocs_with_leak_runtime(&prog(240), "shared_handle_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+#[test]
 fn test_with_lock_forwarding_callback_does_not_leak() {
     // A callback returning the borrowed inner value forwards the same shell with its payload
     // retained; that reference and the unboxed result shell must both be reclaimed.
