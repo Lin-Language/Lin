@@ -2058,14 +2058,18 @@ impl<'ctx> Codegen<'ctx> {
         let merge_bb = self.context.append_basic_block(func, "sumnode_pfb_merge");
         let mut incoming: Vec<(inkwell::values::PointerValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
         let n = variant_info.len();
+        // No variant matched: the value is not this sum type (an `AnyVal` narrowed to a sum, e.g. a
+        // worker's Error reply). Fail with a clear error instead of reading the last variant's fields
+        // out of a foreign map (which recursed through the missing recursive children forever).
+        let fail_bb = self.context.append_basic_block(func, "sumnode_pfb_nomatch");
         for (idx, (disc_val, payload)) in variant_info.iter().enumerate() {
             let arm_bb = self.context.append_basic_block(func, "sumnode_pfb_arm");
             let next_bb = if idx + 1 < n {
                 self.context.append_basic_block(func, "sumnode_pfb_next")
             } else {
-                arm_bb
+                fail_bb
             };
-            if idx + 1 < n {
+            {
                 let lit_raw = self.compile_string_lit(disc_val);
                 let lit = self.box_value(lit_raw, &Type::Str);
                 let eq_fn = self.get_or_declare_fn("lin_tagged_eq", self.context.i8_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
@@ -2076,8 +2080,6 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(free_box_shell, &[lit.into()], "");
                 }
                 self.builder.conditional_branch(eq, arm_bb, next_bb);
-            } else {
-                self.builder.unconditional_branch(arm_bb);
             }
             self.builder.position_at_end(arm_bb);
             // Fresh +1 nullable-record projections (ADR-101): `sumnode_construct` retains every
@@ -2143,6 +2145,14 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.position_at_end(next_bb);
             }
         }
+        self.builder.position_at_end(fail_bb);
+        let nomatch_msg = self.compile_string_lit(&format!(
+            "Type error: value is not of the expected sum type: its \"{}\" field matches none of the variants (an AnyVal narrowed to the wrong type, or a worker Error reply)",
+            disc_key
+        ));
+        let zero_i32 = self.context.i32_type().const_zero();
+        self.builder.call(self.rt.panic, &[nomatch_msg.into(), zero_i32.into(), zero_i32.into()], "");
+        self.builder.unreachable();
         self.builder.position_at_end(merge_bb);
         let phi = self.builder.phi(ptr_ty, "sumnode_pfb_phi");
         let refs: Vec<(&dyn inkwell::values::BasicValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> =
