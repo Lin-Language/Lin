@@ -343,19 +343,6 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         cg.set_main_source(&abs, &source);
     }
 
-    // Stage 6: report the inferred per-parameter callback convention (analysis only; ADR-115).
-    if std::env::var_os("LIN_DUMP_CALLBACK_CONV").is_some() {
-        let mut keys: Vec<&String> = imported_modules.keys().collect();
-        keys.sort();
-        for path in keys {
-            for fc in lin_ir::param_conv::infer_callback_conventions(&imported_modules[path]) {
-                for (p, c) in &fc.params {
-                    eprintln!("CALLBACK_CONV {path}.{}({p}) = {}", fc.function, if *c == lin_ir::param_conv::CallbackConv::Own { "own" } else { "borrow" });
-                }
-            }
-        }
-    }
-
     // ADR-046: group the main module's test `replace` overrides by the import path they target,
     // so each imported module is compiled WITHOUT emitting the replaced export's body — the main
     // module supplies the canonical symbol instead.

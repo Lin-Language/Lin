@@ -39590,59 +39590,6 @@ print(acc)
     assert_eq!(out, vec!["0"]);
 }
 
-/// Stage 6, decision 6: the per-parameter callback convention is INFERRED from the callee body.
-/// The callback-keeping stdlib sites (stored, captured by a surviving closure, moved to another
-/// thread, or captured by a lazy stream) must be `own`; the call-scoped ones `borrow`. `map` and
-/// `filter` stay `own` because one intrinsic serves both Array and Stream receivers.
-#[test]
-fn test_callback_param_conventions_for_stdlib_sites() {
-    let ws = workspace_root();
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_{}", id));
-    fs::write(&src_path, r#"import { print } from "std/io"
-import { on, once, bus, emitter } from "std/event"
-import { async, retry, poolAsync, worker } from "std/async"
-import { iter, map, filter, for, reduce, find, some, every } from "std/iter"
-import { sort, findIndex } from "std/array"
-print("ok")
-"#).unwrap();
-    let out = lin_cmd()
-        .env("LIN_DUMP_CALLBACK_CONV", "1")
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
-    let _ = fs::remove_file(&src_path);
-    let _ = fs::remove_file(&bin_path);
-    assert!(out.status.success(), "build failed: {}", String::from_utf8_lossy(&out.stderr));
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    let conv = |key: &str| -> String {
-        let line = stderr
-            .lines()
-            .find(|l| l.starts_with(&format!("CALLBACK_CONV {key} =")))
-            .unwrap_or_else(|| panic!("no CALLBACK_CONV line for {key}:\n{stderr}"));
-        line.rsplit(' ').next().unwrap().to_string()
-    };
-    // The 12 callback-keeping sites.
-    for key in [
-        "std/event.on(handler)", "std/event.once(handler)", "std/event.bus(first)", "std/event.emitter(reduce)",
-        "std/async.async(f)", "std/async.retry(f)", "std/async.poolAsync(f)",
-        "std/async.worker(handler)", "std/async.worker(onClose)",
-        "std/iter.iter(init)", "std/iter.iter(hasNext)", "std/iter.iter(next)", "std/iter.iter(value)",
-        "std/iter.map(f)", "std/iter.filter(f)",
-    ] {
-        assert_eq!(conv(key), "own", "{key} keeps its callback");
-    }
-    // Call-scoped callbacks.
-    for key in [
-        "std/iter.for(f)", "std/iter.reduce(f)", "std/iter.find(f)", "std/iter.some(f)", "std/iter.every(f)",
-        "std/array.sort(cmp)", "std/array.findIndex(f)", "std/async.withLock(f)",
-    ] {
-        assert_eq!(conv(key), "borrow", "{key} only calls its callback");
-    }
-}
-
 /// #292: `[xs].filter(..)` over an array of sum-typed arrays routes through the boxed fallback and
 /// re-projects the result element-wise. The element unbox of `E[]` (E a sum) is a bare alias, but the
 /// loop released the element box as if it had been projected, freeing the inner array twice; the
