@@ -315,7 +315,7 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         if let Repr::Packed(layout) = repr {
             let kind = match layout {
-                Layout::SumNode { .. } => 8,
+                Layout::SumNode { .. } | Layout::NullableSumNode { .. } => 8,
                 Layout::PackedStruct { .. } | Layout::NullableRecord { .. } => 7,
                 _ => 2,
             };
@@ -442,7 +442,7 @@ impl<'ctx> Codegen<'ctx> {
             self.context.i8_type(), cls_ptr, &[self.context.i64_type().const_int(32, false)], "papp_desc_f"
         ) };
         self.builder.store(desc_gep, ptr_ty.const_null());
-        let capdesc = if kinds.iter().any(|k| *k != 0) { self.emit_capture_descriptor(kinds) } else { ptr_ty.const_null() };
+        let capdesc = if kinds.is_empty() { ptr_ty.const_null() } else { self.emit_capture_descriptor(kinds) };
         self.store_capture_descriptor(cls_ptr, capdesc);
 
         let current_block = self.builder.get_insert_block().unwrap();
@@ -530,6 +530,10 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         closure_ptr: PointerValue<'ctx>,
         partial_args: &[BasicValueEnum<'ctx>],
+        arg_kinds: &[u8],
+        // raw closures the env must keep alive in addition to the boxes (`lin_tagged_release` of a boxed function does
+        // not release the closure): stored after the arguments, released as `CaptureRelease::Closure`
+        extra_closures: &[BasicValueEnum<'ctx>],
         remaining_params: &[Type],
     ) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -537,12 +541,12 @@ impl<'ctx> Codegen<'ctx> {
         let arg_types: Vec<BasicTypeEnum> = partial_args.iter().map(|v| v.get_type()).collect();
 
         // Env struct `{ u64 size, ptr (inner closure), arg0, arg1, ... }`, every slot 8 bytes. The env OWNS the inner
-        // closure (retained here) and every supplied argument (each already an owned boxed `TaggedVal*`, see the
-        // caller), so `lin_closure_release` drops them through the capture descriptor.
+        // closure (retained here) and every supplied argument (each already owned, see the caller), so `lin_closure_release` drops them through the capture descriptor.
         let mut env_field_types: Vec<BasicTypeEnum> = vec![i64_ty.into(), ptr_ty.into()];
         env_field_types.extend_from_slice(&arg_types);
+        env_field_types.extend(extra_closures.iter().map(|_| BasicTypeEnum::from(ptr_ty)));
         let env_struct_ty = self.context.struct_type(&env_field_types, false);
-        let env_size_i64 = i64_ty.const_int(8 + 8 * (1 + partial_args.len()) as u64, false);
+        let env_size_i64 = i64_ty.const_int(8 + 8 * (1 + partial_args.len() + extra_closures.len()) as u64, false);
         let env_ptr2 = self.builder.call(self.rt.alloc, &[env_size_i64.into()], "papp_env")
             .try_as_basic_value().unwrap_basic().into_pointer_value();
         let hdr = self.builder.struct_gep(env_struct_ty, env_ptr2, 0, "papp_hdr");
@@ -553,6 +557,10 @@ impl<'ctx> Codegen<'ctx> {
         for (i, val) in partial_args.iter().enumerate() {
             let f = self.builder.struct_gep(env_struct_ty, env_ptr2, (i + 2) as u32, "papp_f");
             self.builder.store(f, *val);
+        }
+        for (j, c) in extra_closures.iter().enumerate() {
+            let f = self.builder.struct_gep(env_struct_ty, env_ptr2, (partial_args.len() + 2 + j) as u32, "papp_x");
+            self.builder.store(f, *c);
         }
 
         // Wrapper: (env_ptr, ...remaining_args) -> ptr (uniform boxed ABI: every remaining arg
@@ -631,7 +639,8 @@ impl<'ctx> Codegen<'ctx> {
         ) };
         self.builder.store(desc_gep, ptr_ty.const_null());
         let mut kinds: Vec<u8> = vec![4]; // the inner closure
-        kinds.extend(std::iter::repeat(5u8).take(partial_args.len())); // owned boxed `TaggedVal*`s
+        kinds.extend_from_slice(arg_kinds); // per argument: an owned boxed `TaggedVal*`, or an owned raw packed pointer
+        kinds.extend(std::iter::repeat(4u8).take(extra_closures.len()));
         let capdesc = self.emit_capture_descriptor(&kinds);
         self.store_capture_descriptor(cls_ptr, capdesc);
         cls_ptr.into()
