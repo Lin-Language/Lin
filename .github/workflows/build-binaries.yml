@@ -199,6 +199,20 @@ jobs:
             lin-lang-${{ matrix.vsix_platform }}.vsix \
             ${{ matrix.vsix_platform }}
 
+      - name: Smoke-check package (macOS)
+        # Minimal check (the full verify-package.sh is Linux-only): the tarball unpacks, `lin` runs,
+        # and the runtime archive it links against is present.
+        if: runner.os == 'macOS'
+        run: |
+          smoke="$RUNNER_TEMP/smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          tar -xzf ${{ matrix.artifact }}.tar.gz -C "$smoke"
+          for f in lin lin-lsp; do
+            [ -x "$smoke/$f" ] || { echo "::error::tarball is missing executable $f"; exit 1; }
+          done
+          [ -f "$smoke/liblin_runtime.a" ] || { echo "::error::tarball is missing liblin_runtime.a"; exit 1; }
+          "$smoke/lin" --version
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -207,9 +221,11 @@ jobs:
             lin-lang-${{ matrix.vsix_platform }}.vsix
 
       - name: Attach to GitHub release
-        # Per-platform upload: this leg's assets land on the release the moment they are built and
-        # verified, independent of the other legs (a failed/cancelled macOS leg no longer blocks the
-        # Linux assets). --clobber makes a re-run/repair idempotent.
+        # Per-platform upload: this leg's assets land on the release as soon as they pass this leg's
+        # package check (full verify-package.sh on Linux, the smoke check on macOS), independent of
+        # the other legs (a failed/cancelled macOS leg no longer blocks the Linux assets). Runs
+        # before the Marketplace publish, so a publish failure doesn't hold back the release
+        # assets. --clobber makes a re-run/repair idempotent.
         if: inputs.release_tag != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -276,7 +292,7 @@ jobs:
             exit 1
           fi
           if [ "$BUILD_RESULT" != "success" ]; then
-            echo "::error::A platform build did not succeed (result: $BUILD_RESULT) although all assets are present (likely from an earlier run)."
+            echo "::error::All assets are on $RELEASE_TAG, but a platform leg did not succeed (result: $BUILD_RESULT). Either a step after the upload failed (e.g. the Marketplace publish), or some assets are left over from an earlier run. Check the failed Build job(s)."
             exit 1
           fi
           echo "All $(echo "$expected" | wc -l) expected assets are on $RELEASE_TAG."

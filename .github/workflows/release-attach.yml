@@ -6,6 +6,10 @@ name: Attach release artifacts
 # tarball + VSIX to that existing release with --clobber; the verify-release job fails the run if
 # anything is still missing. Run it from the Actions tab ("Run workflow") or:
 #   gh workflow run release-attach.yml -f tag=v1.3.0
+#
+# Limitation: the build steps come from the dispatching branch's build-binaries.yml, but the
+# sources and scripts (scripts/build-toolchain.sh, scripts/verify-package.sh, the embedded-lld
+# feature, the VSIX sources) come from the tag. Tags that predate any of those fail fast in `prep`.
 on:
   workflow_dispatch:
     inputs:
@@ -34,6 +38,27 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Check the tag has what the current build workflow needs
+        # build-binaries.yml is taken from the branch this was dispatched on (normally master), but
+        # it builds the tag's sources and runs the tag's scripts. Tags older than those scripts
+        # can't be repaired with this workflow; fail fast instead of 20 minutes into a build.
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          missing=""
+          for f in scripts/build-toolchain.sh scripts/verify-package.sh editors/vscode/package.json logo.png; do
+            [ -f "$f" ] || missing="$missing $f"
+          done
+          grep -q '^embedded-lld' crates/lin/Cargo.toml || missing="$missing crates/lin/Cargo.toml[features.embedded-lld]"
+          if [ -n "$missing" ]; then
+            echo "::error::$TAG predates the current release build (missing:$missing); it can't be rebuilt by release-attach.yml."
+            exit 1
+          fi
+
       - id: v
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -43,8 +43,10 @@ jobs:
     secrets: inherit
 
   # Publishes whatever platforms built, even if one leg failed (`!cancelled()`, not `always()`:
-  # a run superseded by a newer push is cancelled and must not publish). The run is then failed
-  # explicitly below, so a partial `latest` is never silent.
+  # a run superseded by a newer push is cancelled and must not publish). If every leg succeeded,
+  # `latest` is deleted and recreated. Otherwise the built assets are uploaded onto the existing
+  # `latest` with --clobber, so the failed platforms keep their previous assets. The run is then
+  # failed explicitly below, so a partial `latest` is never silent.
   release:
     name: Publish "latest" pre-release
     needs: [prep, build]
@@ -71,6 +73,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT_SHA: ${{ github.sha }}
           BUILT_AT: ${{ github.event.head_commit.timestamp }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          REPO: ${{ github.repository }}
         run: |
           cat > /tmp/release-notes.md << 'NOTES'
           Automated build from `master`.
@@ -100,18 +104,32 @@ jobs:
           # Substitute env vars into the notes file
           sed -i "s|\${COMMIT_SHA}|${COMMIT_SHA}|g; s|\${BUILT_AT}|${BUILT_AT}|g" /tmp/release-notes.md
 
-          gh release delete latest --repo ${{ github.repository }} --yes --cleanup-tag || true
-          sleep 3
-          gh release create latest dist/* \
-            --repo ${{ github.repository }} \
-            --title "Latest build" \
-            --prerelease \
-            --notes-file /tmp/release-notes.md
+          if [ "$BUILD_RESULT" = "success" ] || ! gh release view latest --repo "$REPO" >/dev/null 2>&1; then
+            # Every platform built (or there is no `latest` to keep): replace the release wholesale.
+            gh release delete latest --repo "$REPO" --yes --cleanup-tag || true
+            sleep 3
+            gh release create latest dist/* \
+              --repo "$REPO" \
+              --title "Latest build" \
+              --prerelease \
+              --notes-file /tmp/release-notes.md
+          else
+            # Partial build: don't delete `latest` (that would drop the failed platforms' assets).
+            # Overwrite only the platforms that built; the others keep their earlier build. The
+            # `latest` tag stays where it was, and the notes say which assets are newer.
+            gh release upload latest dist/* --repo "$REPO" --clobber
+            {
+              echo
+              echo "> **Partial update:** only these assets were rebuilt from ${COMMIT_SHA} (${BUILT_AT}): $(ls dist/ | tr '\n' ' ')"
+              echo "> The remaining platforms' assets are from an earlier build of \`master\` (that platform's build failed this time)."
+            } >> /tmp/release-notes.md
+            gh release edit latest --repo "$REPO" --notes-file /tmp/release-notes.md
+          fi
 
       - name: Fail if a platform is missing
         if: needs.build.result != 'success'
         env:
           BUILD_RESULT: ${{ needs.build.result }}
         run: |
-          echo "::error::'latest' was published WITHOUT every platform (build result: $BUILD_RESULT); see the failed Build job(s). Published: $(ls dist/ | tr '\n' ' ')"
+          echo "::error::A platform failed to build (build result: $BUILD_RESULT), so 'latest' was only partially updated. Rebuilt: $(ls dist/ | tr '\n' ' '). The other platforms keep their earlier assets. See the failed Build job(s)."
           exit 1

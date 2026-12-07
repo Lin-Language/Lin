@@ -29,8 +29,10 @@ permissions:
 # build, and every push in that window would queue behind it, with GitHub replacing (cancelling)
 # all but the newest queued run. Instead only the two short git-mutating jobs are serialised, per
 # job, and never cancel in progress. The binary build/upload of a cut release is in no group at
-# all, so a superseding push can never cancel it. (A *queued* release job replaced by a newer
-# push's is harmless: the newer run sees the same untagged version and cuts the release itself.)
+# all, so a superseding push can never cancel it. A *queued* release job can still be replaced by
+# a newer push's. That is harmless: the newer run sees the same untagged version and cuts the
+# release itself. It tags the version-bump commit (found by walking first-parent history), not its
+# own HEAD, so the tag, release notes and binaries all match the release-PR merge.
 
 jobs:
   release-pr:
@@ -127,7 +129,24 @@ jobs:
             echo "released=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "Version $version has no tag — the release PR just merged. Cutting the release."
+          echo "Version $version has no tag — the release PR has merged. Cutting the release."
+          # Tag the commit that bumped the workspace version (the release-PR merge), not HEAD: this
+          # run may be a later push whose release job replaced the merge run's queued one. Walk
+          # master's first-parent history back to the oldest consecutive commit still at $version.
+          bump=""
+          for c in $(git rev-list --first-parent HEAD); do
+            v=$( (git show "$c:Cargo.toml" 2>/dev/null || true) | grep -m1 '^version = ' | sed -E 's/.*"([^"]+)".*/\1/' || true)
+            [ "$v" = "$version" ] || break
+            bump=$c
+          done
+          if [ -z "$bump" ]; then
+            echo "::error::could not find the commit that bumped the version to $version"
+            exit 1
+          fi
+          echo "Version bump commit: $bump (run commit: $(git rev-parse HEAD))"
+          # Check it out so the tag and the git-cliff notes (--unreleased = since the last tag, up
+          # to HEAD) both cover exactly the released commit, not any later pushes.
+          git checkout --detach "$bump"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "v$version" -m "Release v$version"
