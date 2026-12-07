@@ -386,9 +386,9 @@ fn a_slot_is_exact_only_when_parameter_and_argument_are_both_taken() {
     assert!(!f.tco_exact_slots.contains(&0), "{f:#?}");
 }
 
-/// A function-typed parameter is owned by the callee, which the back edge does not model: left alone.
+/// A function-typed parameter is a borrow like any other: a tail-calling function with one is taken, and the array it makes is released before the back edge.
 #[test]
-fn a_tail_call_function_with_a_function_parameter_is_left_alone() {
+fn a_tail_call_function_with_a_function_parameter_is_taken() {
     use lin_check::types::LambdaSet;
     let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: LambdaSet::Top, opaque: false };
     let mut t = temps(1, arr());
@@ -399,7 +399,7 @@ fn a_tail_call_function_with_a_function_parameter_is_left_alone() {
         t,
         Type::Int64,
     ));
-    assert_eq!((count(&f, true), count(&f, false)), (0, 0));
+    assert_eq!((count(&f, true), count(&f, false)), (0, 1));
 }
 
 fn rec_ty() -> Type {

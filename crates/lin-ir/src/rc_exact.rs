@@ -367,8 +367,7 @@ fn verify_fn(func: &LinFunction, out: &mut Vec<ExactViolation>, cov: &mut Covera
     let mut init = State::new();
     for (t, ty) in &func.params {
         if is_tracked_ty(ty) && (is_concrete_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
-            let own = matches!(ty, Type::Function { .. });
-            init.insert(cx.rep(*t), if own { Acct::Held(1) } else { Acct::View(0) });
+            init.insert(cx.rep(*t), Acct::View(0));
         }
     }
 
@@ -882,10 +881,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 }
                 for a in args {
                     if matches!(ty_of(func, *a), Type::Function { .. }) {
+                        // a Lin callee only borrows a function argument (it retains what it keeps)
                         if runtime_symbol {
                             st.remove(&cx.rep(*a));
-                        } else {
-                            take(cx, &mut st, *a, block, sink, "a function-typed call argument", false);
                         }
                     }
                 }
@@ -1269,17 +1267,19 @@ mod tests {
     }
 
     #[test]
-    fn a_function_typed_parameter_must_be_released_by_the_callee() {
+    fn a_function_typed_parameter_is_a_borrow() {
+        // The caller keeps its reference across the call (ADR-126 stage 9h): the callee neither owes a release
+        // nor may it release the parameter without first retaining it.
         let fty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
-        let leaky = func(vec![blk(0, vec![], Terminator::Return(None))], vec![(Temp(0), fty.clone())], vec![], Type::Null);
-        assert_eq!(kinds(&run(&leaky)), vec![ExactKind::Leak]);
-        let clean = func(
+        let clean = func(vec![blk(0, vec![], Terminator::Return(None))], vec![(Temp(0), fty.clone())], vec![], Type::Null);
+        assert!(run(&clean).is_empty());
+        let over = func(
             vec![blk(0, vec![Instruction::Release { val: Temp(0), ty: fty.clone() }], Terminator::Return(None))],
             vec![(Temp(0), fty)],
             vec![],
             Type::Null,
         );
-        assert!(run(&clean).is_empty());
+        assert_eq!(kinds(&run(&over)), vec![ExactKind::ReleaseUnowned]);
     }
 
     #[test]

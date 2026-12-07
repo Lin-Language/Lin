@@ -355,16 +355,6 @@ pub(crate) fn arg_box_is_caller_owned_scalar_shell(arg_ty: &Type, param_ty: Opti
     }
 }
 
-/// Retain a Function-typed argument that is NOT a freshly-made closure before passing it
-/// to a call. AST-compiled callees release their Function-typed parameters at return; a
-/// borrowed (non-fresh) closure must be retained to balance that, while a fresh closure's
-/// existing +1 is consumed by the callee. Mirrors `call_global_fn`'s `arg_is_fn_owned`.
-pub(crate) fn retain_call_arg(arg: Temp, ty: &Type, _is_fresh: bool, builder: &mut FuncBuilder) {
-    if matches!(ty, Type::Function { .. }) {
-        builder.emit(Instruction::Retain { val: arg, ty: ty.clone() });
-    }
-}
-
 /// Whether an argument expression produces a freshly-allocated value (a function/closure
 /// literal, a literal allocation, or a call result) whose +1 reference can be transferred
 /// to a consuming callee or container. Mirrors AST `expr_is_owned_alloc` exactly.

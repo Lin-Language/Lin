@@ -1168,7 +1168,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 } else if consumed.contains(&i) {
                     Use::Consume
                 } else if matches!(ty_of(func, *a), Type::Function { .. }) {
-                    if runtime { Use::Unknown("function arg of a runtime symbol") } else { Use::Consume }
+                    if runtime { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
                 } else {
                     Use::Borrow
                 };
@@ -1394,7 +1394,6 @@ struct Class {
     bad: Option<&'static str>,
     ndefs: u32,
     def: Option<Def>,
-    param_owned: bool,
     /// For a view: the class it borrows from.
     parent: Option<usize>,
     /// For a `Phi`: the classes of its incoming temps.
@@ -1423,7 +1422,6 @@ impl Class {
     fn token(&self) -> bool {
         match self.def {
             Some(Def::Owned) | Some(Def::Phi) | Some(Def::RetainAtDef) | Some(Def::AliasBox) => true,
-            Some(Def::Stable) => self.param_owned,
             Some(Def::View(_)) | Some(Def::Root) => self.pinned,
             _ => false,
         }
@@ -1475,16 +1473,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     // unless a new argument aliases it (an argument listed in `fresh` is exempt from that guard). So a
     // tail argument is a CONSUME, except an argument that is just its own parameter passed through
     // unchanged (the slot keeps what it has); every consumed argument carries its own +1 and is marked
-    // `fresh`, so the old value is always dropped. Function-typed parameters are owned by the callee, which
-    // the back edge does not model: such functions are left to the lowerer.
+    // `fresh`, so the old value is always dropped.
     let has_tail_call = func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
-    if has_tail_call && func.user_params().iter().any(|(_, ty)| matches!(ty, Type::Function { .. })) {
-        let n = func.temp_types.values().filter(|t| managed_ty(t)).count();
-        stats.classes += n;
-        *stats.reasons.entry("tail-call function with function parameters".to_string()).or_insert(0) += n;
-        return;
-    }
-
     // ---- classes ----
     let mut uf = Uf { parent: HashMap::new() };
     for b in &func.blocks {
@@ -1522,7 +1512,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     }
     let n = root_id.len();
     let mut classes: Vec<Class> = (0..n)
-        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None, clone_view: false, cell_view: false })
+        .map(|_| Class { bad: None, ndefs: 0, def: None, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None, clone_view: false, cell_view: false })
         .collect();
     for &t in &rc_temps {
         if is_union(func, t) {
@@ -1541,7 +1531,6 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         if let Some(c) = cls(*t) {
             classes[c].ndefs += 1;
             classes[c].def = Some(Def::Stable);
-            classes[c].param_owned = matches!(ty, Type::Function { .. });
             classes[c].rep = Some(*t);
         }
     }

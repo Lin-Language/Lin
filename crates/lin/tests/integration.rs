@@ -44574,3 +44574,37 @@ chain({ "name": "n", "addr": null })
         assert_eq!(got, want, "asan={asan}");
     }
 }
+
+/// A self-tail-calling function with function-typed parameters is taken by the insertion pass: the entry reference
+/// (owned by the callee) is dropped by the back edge or the loop exit (`tco_entry_owned`). Pass-through, swapped,
+/// freshly built, returned and early-returned callbacks; exact verifier, ASan and the leak detector.
+#[test]
+fn test_rc_insert_tail_call_with_function_parameters() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type F = (Int32) => Int32
+val passThrough = (f: F, n: Int32, acc: Int32): Int32 =>
+  if n == 0 then acc else passThrough(f, n - 1, acc + f(n))
+val swap = (f: F, g: F, n: Int32, acc: Int32): Int32 =>
+  if n == 0 then acc + f(100) else swap(g, f, n - 1, acc + f(n))
+val fresh = (f: F, n: Int32, acc: Int32): Int32 =>
+  if n == 0 then f(acc) else fresh(x => f(x) + n, n - 1, acc + 1)
+val giveBack = (f: F, n: Int32): F =>
+  if n == 0 then f else giveBack(f, n - 1)
+val early = (f: F, n: Int32): Int32 =>
+  if n < 0 then f(0) else if n == 0 then 7 else early(f, n - 1)
+val k = 3
+print(toString(passThrough(x => x * k, 10, 0)))
+print(toString(swap(x => x + 1, x => x * 2, 5, 0)))
+print(toString(fresh(x => x, 4, 0)))
+print(toString(giveBack(x => x + k, 3)(1)))
+print(toString(early(x => x, 4)))
+print(toString(early(x => x + 1, -1)))
+"#;
+    let want: Vec<String> = ["165", "224", "14", "4", "7", "1"].iter().map(|s| s.to_string()).collect();
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, want, "asan={asan}");
+        }
+    }
+}

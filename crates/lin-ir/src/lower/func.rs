@@ -416,19 +416,6 @@ pub(crate) fn lower_function_expr_with_id(
         }
     }
 
-    // Push a param scope so Function-typed params are released on exit even when never
-    // read inside the body. The caller always retains before passing a Function-typed
-    // argument (via retain_call_arg), so the callee owns one reference per Function param
-    // that must be released. The body scope below handles LocalGet retains; this param
-    // scope handles the initial caller-transferred reference.
-    inner_builder.push_scope(); // param scope
-    for param in params {
-        if matches!(param.ty, Type::Function { .. }) {
-            if let Some(&t) = inner_builder.slots.get(&param.slot) {
-                inner_builder.register_owned(t, param.ty.clone());
-            }
-        }
-    }
     inner_builder.push_scope(); // body scope
     // DEBUG (Phase 3): record each parameter's source name + type as a DWARF formal-parameter, so
     // a `--debug` build shows function params by name in the debugger. Purely additive metadata
@@ -815,9 +802,6 @@ pub(crate) fn lower_function_expr_with_id(
     // temp: a box (e.g. lin_box_object) shares the underlying pointer, so releasing the
     // original would free what the returned box wraps.
     inner_builder.pop_scope_releasing_keep(&return_keep); // body scope
-    // Release Function-typed params that are not being returned. This balances the
-    // retain_call_arg retain emitted by every caller for each Function argument.
-    inner_builder.pop_scope_releasing_keep(&return_keep); // param scope
     // UNBOX-TO-HEAP shell leak fix: `raw_ret` was kept in `return_keep` to prevent the scope-exit
     // Release from calling `lin_tagged_release` (which would decrement the inner's rc and UAF).
     // Now that the scope pops are done, free ONLY the 16-byte TaggedVal shell via FreeBoxShell.
