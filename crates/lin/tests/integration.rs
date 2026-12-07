@@ -8808,6 +8808,192 @@ range(0, {n}).for(i => withLock(s, a => a))
 }
 
 #[test]
+fn test_shared_and_worker_carry_sum_typed_values() {
+    // #406: a sum type (`A | B | C` of records) and `S | Null` are union TYPES whose values are raw
+    // `*SumNode`s, not boxed TaggedVals. `shared`/`set`/`request`/`message` used to hand the node to
+    // the runtime as if it were boxed (segfault); `get`/`withLock`/`request` results must come back
+    // as raw nodes too.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { shared, get, set, withLock, worker, request, message, close } from "std/async"
+import { range, for } from "std/iter"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val ev = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 100
+
+val t: Ex = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+val u: Ex = { "k": "num", "v": 40 }
+
+val s: Shared<Ex> = shared(t)
+print(ev(get(s)))
+set(s, u)
+print(ev(get(s)))
+print(ev(withLock(s, x => x)))
+
+val sn: Shared<Ex | Null> = shared(t)
+print(evN(get(sn)))
+set(sn, null)
+print(evN(get(sn)))
+set(sn, u)
+print(evN(withLock(sn, x => x)))
+
+val w = worker(m => m, () => null)
+val r: Ex = request(w, t)
+print(ev(r))
+message(w, u)
+close(w)
+
+print("done")
+"#);
+    assert_eq!(output, vec!["2", "40", "40", "2", "100", "40", "2", "done"]);
+}
+
+#[test]
+fn test_shared_set_and_worker_concrete_args_do_not_leak_a_box_shell_per_call() {
+    // `set`/`request`/`message` box a concrete argument inside codegen for the deep-copying runtime
+    // call; the 16-byte shell (borrowing its payload) must be freed after the call.
+    let prog = |n: u32| format!(r#"import {{ shared, set, worker, request, message, close }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+val sa = shared([1, 2])
+val ss = shared("x")
+val si = shared(7)
+val sf = shared(2.5)
+val w = worker(m => m, () => null)
+range(0, {n}).for(i =>
+  set(sa, [i, i])
+  set(ss, "y")
+  set(si, 100000 + i)
+  set(sf, 1.5)
+  message(w, "x")
+  request(w, [i, i])
+)
+close(w)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "concrete_a"),
+        live_allocs_with_leak_runtime(&prog(240), "concrete_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+#[test]
+fn test_repeat_with_sum_value_does_not_leak_per_call() {
+    // The runtime clones its own reference to the value, so the box materialised for the call must be
+    // released (same for intersperse / zipWith / cycle).
+    let prog = |n: u32| format!(r#"import {{ range, for, repeat }} from "std/iter"
+import {{ collect }} from "std/stream"
+
+type Num = {{ "k": "num", "v": Int32 }}
+type Neg = {{ "k": "neg", "x": Ex }}
+type Add = {{ "k": "add", "l": Ex, "r": Ex }}
+type Ex = Num | Neg | Add
+val t: Ex = {{ "k": "add", "l": {{ "k": "num", "v": 3 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }} }}
+range(0, {n}).for(i =>
+  val st = repeat(t, 2)
+  collect(st)
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "repeat_sum_a"),
+        live_allocs_with_leak_runtime(&prog(240), "repeat_sum_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+#[test]
+fn test_raw_nullable_record_message_and_reply_through_a_worker() {
+    // `R | Null` is a raw packed struct (or null), not a boxed TaggedVal: it must be boxed for
+    // `request`/`message` and projected back from the reply, and its box released after the call.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, message, close } from "std/async"
+
+type P = { "x": Int32, "y": Int32 }
+val pick = (b: Boolean, n: Int32): P | Null => if b then { "x": n, "y": 2 } else null
+val w = worker(m => m, () => null)
+val a: P | Null = request(w, pick(true, 7))
+val b: P | Null = request(w, pick(false, 0))
+message(w, pick(true, 1))
+close(w)
+print(toString(a))
+print(toString(b))
+"#);
+    assert_eq!(output, vec![r#"{"x": 7, "y": 2}"#, "null"]);
+    let prog = |n: u32| format!(r#"import {{ worker, request, message, close }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+type P = {{ "x": Int32, "y": Int32 }}
+val pick = (b: Boolean, n: Int32): P | Null => if b then {{ "x": n, "y": 2 }} else null
+val w = worker(m => m, () => null)
+range(0, {n}).for(i =>
+  message(w, pick(true, i))
+  val r: P | Null = request(w, pick(true, i))
+  r
+)
+close(w)
+"#);
+    if let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "nr_a"),
+        live_allocs_with_leak_runtime(&prog(240), "nr_b"),
+    ) {
+        assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+    }
+}
+
+#[test]
+fn test_shared_and_worker_sum_values_do_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ shared, get, set, withLock, worker, request, message, close }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+type Num = {{ "k": "num", "v": Int32 }}
+type Neg = {{ "k": "neg", "x": Ex }}
+type Add = {{ "k": "add", "l": Ex, "r": Ex }}
+type Ex = Num | Neg | Add
+val ev = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+val evN = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 100
+
+val t: Ex = {{ "k": "add", "l": {{ "k": "num", "v": 3 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }} }}
+val s: Shared<Ex> = shared(t)
+val sn: Shared<Ex | Null> = shared(t)
+val w = worker(m => m, () => null)
+range(0, {n}).for(i =>
+  set(s, t)
+  set(sn, t)
+  message(w, t)
+  val r: Ex = request(w, t)
+  ev(get(s)) + ev(withLock(s, x => x)) + evN(get(sn)) + ev(r)
+)
+close(w)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "sum_a"),
+        live_allocs_with_leak_runtime(&prog(240), "sum_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+#[test]
 fn test_with_lock_forwarding_callback_does_not_leak() {
     // A callback returning the borrowed inner value forwards the same shell with its payload
     // retained; that reference and the unboxed result shell must both be reclaimed.
