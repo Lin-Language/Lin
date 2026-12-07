@@ -229,6 +229,34 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
     f.blocks.iter().any(|b| matches!(&b.terminator, Terminator::Return(Some(t)) if set.contains(t)))
 }
 
+/// The return-alias facts of a WHOLE program (every module, imports and entry), by symbol name, with
+/// [`ANY_ALIAS_KEY`]. An indirect call can reach a closure of any module, including one compiled after the caller, so
+/// the fact is only known once every module is lowered: modules are swept in order assuming no function aliases; if
+/// some function does, the sweep is redone with every indirect call assumed to alias (the fact only ever goes from
+/// false to true, so at most one redo). The result is valid for every module as a closed world.
+pub fn whole_program_alias_facts(modules: &[&LinModule]) -> HashMap<String, bool> {
+    let mut any = false;
+    loop {
+        let mut facts: HashMap<String, bool> = HashMap::new();
+        facts.insert(ANY_ALIAS_KEY.to_string(), any);
+        let mut found = false;
+        for m in modules {
+            let ret = ret_may_alias_param(m, &facts, true);
+            found |= ret.values().any(|v| *v);
+            for f in &m.functions {
+                if let Some(n) = &f.name {
+                    facts.insert(n.clone(), ret[&f.id]);
+                }
+            }
+        }
+        if any || !found {
+            facts.insert(ANY_ALIAS_KEY.to_string(), any || found);
+            return facts;
+        }
+        any = true;
+    }
+}
+
 /// Rewrite `FreeBoxShellIfDistinct { val, other }` to `FreeBoxShell { val }` when `other` is the result of a
 /// call that cannot return an alias of its arguments and `val` is a real `TaggedVal` shell (the caller-side
 /// exclusions: a sum node or nullable record is not boxed, and `FreeBoxShell` of one is a no-op while the guard

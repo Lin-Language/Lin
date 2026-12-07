@@ -451,17 +451,16 @@ impl<'ctx> Codegen<'ctx> {
     /// LLVM functions in `imported_fns` / `imported_val_wrappers` so the importing module's
     /// IR resolves them by mangled symbol name. This removes the IR path's dependency on the
     /// AST `compile_function_body` / `compile_expr` for imports.
-    pub fn compile_import_from_ir(
+    pub fn lower_import_ir(
         &mut self,
         path: &str,
         module: &TypedModule,
-        src: Option<&(String, String)>,
         imports: &HashMap<String, TypedModule>,
         // ADR-046: export names of THIS module that a test `replace` overrides. Their bodies are
         // not emitted here; the main module supplies the canonical symbol instead.
         replaced_exports: &std::collections::HashSet<String>,
         all_replaced: &HashMap<String, std::collections::HashSet<String>>,
-    ) {
+    ) -> lir::LinModule {
         // Merge the imported module's intrinsic slot map (same as register_import) so the
         // importer's lowering still recognises re-exported intrinsics.
         for (slot, name) in &module.intrinsics {
@@ -501,15 +500,29 @@ impl<'ctx> Codegen<'ctx> {
         // shape as the main module. Stores the per-temp repr table on each `func.repr` for codegen
         // to consume at DECIDE / ASSUME sites, and (debug builds) asserts the oracle + verifier.
         lin_ir::repr::run(&mut ir_module);
+        ir_module
+    }
+
+    /// The rest of an import's pipeline (ownership insertion, RC elision, escape analysis, codegen), run once EVERY
+    /// module of the program is lowered: `self.import_ret_alias` then holds the whole program's return-alias facts
+    /// (`box_shell::whole_program_alias_facts`), so an indirect call's result is resolved against the real program.
+    pub fn finish_import_from_ir(
+        &mut self,
+        path: &str,
+        mut ir_module: lir::LinModule,
+        module: &TypedModule,
+        src: Option<&(String, String)>,
+        replaced_exports: &std::collections::HashSet<String>,
+    ) {
+        let module_key = lin_ir::mangle_module_key(path);
         // After `repr::run`: the rewrite needs to know which temps are `TaggedVal` boxes.
-        let ret_alias = lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &self.import_ret_alias, false);
-        self.import_ret_alias.extend(ret_alias);
+        lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &self.import_ret_alias, true);
         // Pass the accumulated import conventions: an import can call functions from other
         // already-compiled imports (e.g. route_scanner calls timetable.departureTime).
         // By this point `self.import_named_convs` already contains all previously compiled
         // imports' conventions (they are extended above, before this call). The compilation
         // order follows the import graph, so dependencies are compiled before dependents.
-        lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, false);
+        lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, true);
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
         // their Retain/Release emission (imports get the same analysis as the main module).

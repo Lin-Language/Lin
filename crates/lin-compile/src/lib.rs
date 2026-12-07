@@ -365,14 +365,18 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     // init and give it a second set of globals.
     let entry_imported_back = import_order.contains(&entry_key);
     lin_ir::set_entry_module_key(if entry_imported_back { Some(entry_key.as_str()) } else { None });
+    // Phase 1: lower every import (ownership conventions + representation inference). Whether an indirect call can
+    // hand back its union argument depends on every function of the program (a callback is compiled after the stdlib
+    // combinator that calls it), so the return-alias facts are computed over all modules before any pass that uses
+    // them runs (phase 2).
+    let mut staged: Vec<(&String, lin_ir::LinModule)> = Vec::new();
     for path in &import_order {
         if entry_imported_back && *path == entry_key {
             continue;
         }
         let imp_module = imported_modules.get(path).unwrap();
-        let src = if opts.coverage { import_sources.get(path) } else { None };
         let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
-        cg.compile_import_from_ir(path, imp_module, src, &imported_modules, replaced, &replaced_by_path);
+        staged.push((path, cg.lower_import_ir(path, imp_module, &imported_modules, replaced, &replaced_by_path)));
     }
 
     // Compile the main module through LinIR.
@@ -429,6 +433,17 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             emit_ownership_shadow_report(&ir_module, &opts.source_path.to_string_lossy());
         }
         lin_ir::repr::run(&mut ir_module);
+        // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
+        cg.import_ret_alias = {
+            let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
+            lin_ir::box_shell::whole_program_alias_facts(&mods)
+        };
+        for (path, ir) in staged {
+            let imp_module = imported_modules.get(path).unwrap();
+            let src = if opts.coverage { import_sources.get(path) } else { None };
+            let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
+            cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
+        }
         lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &cg.import_ret_alias, true);
         lin_ir::rc_insert::run(&mut ir_module, &cg.import_ret_alias, true);
         rc_elide::elide_rc(&mut ir_module, &cg.import_named_convs);
