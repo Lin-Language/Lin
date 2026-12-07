@@ -9022,7 +9022,10 @@ close(w)
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime(&prog(50), &format!("worker_a_{tag}")),
             live_allocs_with_leak_runtime(&prog(400), &format!("worker_b_{tag}")),
-        ) else { return };
+        ) else {
+            eprintln!("skipped {tag}: leak-count runtime not built");
+            continue;
+        };
         assert_eq!(a, b, "{tag}: live allocations grew with message count ({a} -> {b}): per-message leak");
     }
 }
@@ -9202,6 +9205,31 @@ fn test_boxed_function_values_do_not_leak_per_iteration() {
             live_allocs_with_leak_runtime(&boxed_function_leak_prog(body, 400), &format!("boxfn_b_{tag}")),
         ) else { return };
         assert_eq!(a, b, "{tag}: live allocations grew with iteration count ({a} -> {b}): a boxed function leaked its closure");
+    }
+}
+
+#[test]
+fn test_frozen_closure_in_a_loop_does_not_over_release() {
+    // `frozen(f)` boxes the closure transiently; freeing that box must not release the closure's
+    // reference (the box never owned it): the refcount underflowed in a loop (#442 review).
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { frozen } from "std/async"
+import { toString } from "std/string"
+type F = (Int32) => Int32
+val one = (i: Int32): Int32 =>
+  val k = i + 1
+  val g: F = (x: Int32): Int32 => x + k
+  val h = frozen(g)
+  h(1)
+var t = 0
+range(0, 300).for(i => t = t + one(i))
+print(toString(t))
+"#;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, vec!["45450"], "asan={asan}");
+        }
     }
 }
 
