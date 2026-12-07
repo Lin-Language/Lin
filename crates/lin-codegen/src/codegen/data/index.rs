@@ -472,8 +472,13 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(clone_fn, &[tagged.into()], "ir_nmget_clone").try_as_basic_value().unwrap_basic()
                 } else {
                     // Concrete result type (e.g. Int32): unbox the scalar directly from the
-                    // borrowed slot — no heap allocation needed.
-                    self.unbox_tagged_val_to_type(tagged, result_ty)
+                    // borrowed slot — no heap allocation needed. A plain heap result is retained so this arm
+                    // hands back +1 like every other union-receiver arm (the lowerer drops its own Retain, #395).
+                    let v = self.unbox_tagged_val_to_type(tagged, result_ty);
+                    if Self::index_heap_result_needs_retain(result_ty) && v.is_pointer_value() {
+                        self.emit_rc_retain_inline(v.into_pointer_value());
+                    }
+                    v
                 };
             }
         }
