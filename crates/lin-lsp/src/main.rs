@@ -397,7 +397,7 @@ impl LanguageServer for Backend {
         let candidate_module = parse_completion_resolve_module(item.data.as_ref());
         let candidate_owner = parse_completion_resolve_owner(item.data.as_ref());
         let doc = if let Some(module) = candidate_module.as_deref() {
-            if let Some(edit) = auto_import_edit(&source, &name, module) {
+            if let Some(edit) = candidate_import_edit(&source, &item) {
                 item.additional_text_edits = Some(vec![edit]);
             }
             let index = WORKSPACE_INDEX.read().unwrap_or_else(|e| e.into_inner());
@@ -3464,89 +3464,115 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     }
 }
 
-/// True when `offset` sits inside a string literal or a `//` line comment, so identifier/keyword
-/// completion should be suppressed there. Line-scoped + lightweight (no full lex): we scan the
-/// current line from its start up to the cursor, tracking string state (honouring `\"` escapes) and
-/// the `//` comment marker.
-///
-/// Lin string literals are single-line, so a line-local scan is sufficient and robust against a
-/// partial/unparseable buffer mid-edit. Import strings are handled separately (their own
-/// path-completion runs BEFORE this check), so a string detected here is always an ordinary string.
-/// `${...}` interpolation: the cursor inside a `${ ... }` IS code position, so we treat an open `${`
-/// as leaving the string (completion stays enabled inside the interpolation hole).
-fn in_string_or_comment(source: &str, offset: usize) -> bool {
-    // `offset` is a char offset; convert to a byte index for the `&str` slices below.
-    let offset = char_offset_to_byte(source, offset);
-    let line_start = source[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let line = &source[line_start..offset];
+/// What the source text is at a cursor, per `lexical_context_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexicalContext {
+    /// Code position (including inside a `${ … }` interpolation hole).
+    Code,
+    /// Inside a `//` line comment.
+    Comment,
+    /// Inside the body of a string literal whose opening `"` is at this BYTE index.
+    String { open_byte: usize },
+}
 
-    let mut in_str = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_str {
-            match c {
-                // `\X` escapes the next char (e.g. `\"` does not close the string).
-                '\\' => {
-                    chars.next();
-                }
-                // `${` opens an interpolation hole — code position resumes until the matching `}`.
-                '$' if chars.peek() == Some(&'{') => {
-                    chars.next(); // consume `{`
-                    // Skip to the closing `}` (interpolations don't nest deeply in practice); if it
-                    // isn't closed before the cursor, the cursor is inside the code hole → not a string.
-                    let mut closed = false;
-                    for ic in chars.by_ref() {
-                        if ic == '}' {
-                            closed = true;
-                            break;
-                        }
-                    }
-                    if !closed {
-                        return false; // cursor is inside the `${ … }` code hole.
-                    }
-                    // Otherwise we consumed the hole and are back in the string body.
-                }
-                '"' => in_str = false,
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            '"' => in_str = true,
-            // `//` begins a line comment — everything to the cursor (and EOL) is comment.
-            '/' if chars.peek() == Some(&'/') => return true,
-            _ => {}
-        }
+/// Classify the cursor at char `offset` as code / line comment / string body by scanning the
+/// WHOLE document from its start — mirroring the lexer's rules (`lin_lex::Lexer::lex_string`):
+/// string literals may span lines, `\X` escapes the next char, `${` opens a code hole closed by the
+/// matching `}` (holes may themselves contain strings and braces), and `//` in code starts a comment
+/// that runs to the end of the line.
+///
+/// A whole-document scan is required: scanning only from the start of the cursor's line misreads
+/// every line that BEGINS inside a multi-line string (its closing `"` looks like an opening one), so
+/// the code after such a string — e.g. the `.ma▮` in `["a\nb", "c"].ma▮` — was classified as string
+/// and completion returned nothing. It stays a cheap linear scan (no full lex), so it is robust
+/// against a partial/unparseable buffer mid-edit.
+fn lexical_context_at(source: &str, offset: usize) -> LexicalContext {
+    // A frame per open string / interpolation hole; empty stack = top-level code.
+    enum Frame {
+        Str(usize),
+        /// A `${ … }` hole and the depth of `{` opened inside it (so `${ {a: 1} }` closes right).
+        Hole(usize),
     }
-    in_str
+    let end = char_offset_to_byte(source, offset);
+    let bytes = source.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0;
+    // Every delimiter here is ASCII, so a byte walk is UTF-8 safe (continuation bytes never match).
+    while i < end {
+        let b = bytes[i];
+        match stack.last_mut() {
+            Some(Frame::Str(_)) => match b {
+                b'\\' => i += 1, // skip the escaped char
+                b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                    stack.push(Frame::Hole(0));
+                    i += 1;
+                }
+                b'"' => {
+                    stack.pop();
+                }
+                _ => {}
+            },
+            top => match b {
+                b'"' => stack.push(Frame::Str(i)),
+                b'/' if bytes.get(i + 1) == Some(&b'/') => match source[i..].find('\n') {
+                    // The comment ends before the cursor: resume at its newline.
+                    Some(nl) if i + nl < end => i += nl,
+                    _ => return LexicalContext::Comment,
+                },
+                b'{' => {
+                    if let Some(Frame::Hole(depth)) = top {
+                        *depth += 1;
+                    }
+                }
+                b'}' => match top {
+                    Some(Frame::Hole(0)) => {
+                        stack.pop();
+                    }
+                    Some(Frame::Hole(depth)) => *depth -= 1,
+                    _ => {}
+                },
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    match stack.last() {
+        Some(Frame::Str(open_byte)) => LexicalContext::String { open_byte: *open_byte },
+        _ => LexicalContext::Code,
+    }
+}
+
+/// True when `offset` sits inside a string literal or a `//` line comment, so identifier/keyword
+/// completion should be suppressed there (see `lexical_context_at`; multi-line strings are
+/// handled). Import strings are handled separately (their own path-completion runs BEFORE this
+/// check), so a string detected here is always an ordinary string. The cursor inside a `${ … }`
+/// interpolation hole IS code position (completion stays enabled there).
+fn in_string_or_comment(source: &str, offset: usize) -> bool {
+    lexical_context_at(source, offset) != LexicalContext::Code
 }
 
 /// Detect whether `offset` sits inside the quoted path of an `import` statement and, if
-/// so, return the path text already typed up to the cursor. Conservative + line-scoped:
-/// matches `... from "<typed>` and `import foreign "<typed>` on the cursor's line, with
-/// the cursor positioned after the opening quote and before any closing quote.
-///
-/// LIMITATION: detection is single-line and textual (no multi-line import strings, which
-/// the grammar doesn't produce anyway). Returns `None` outside an import-string context.
+/// so, return the path text already typed up to the cursor: the cursor must be inside a string
+/// (per the document-wide `lexical_context_at`, so a line that merely begins inside an ordinary
+/// multi-line string can't pose as one) whose opening quote follows `from` / `import foreign` on
+/// the same line. Returns `None` outside an import-string context.
 fn import_string_prefix(source: &str, offset: usize) -> Option<String> {
-    // `offset` is a char offset; convert to a byte index for the `&str` slices below.
+    let LexicalContext::String { open_byte } = lexical_context_at(source, offset) else {
+        return None;
+    };
     let offset = char_offset_to_byte(source, offset);
-    // Start of the current line.
-    let line_start = source[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let line = &source[line_start..offset];
-    // Find the opening quote we're inside: the last `"` on the line before the cursor.
-    let quote = line.rfind('"')?;
-    let before_quote = line[..quote].trim_end();
+    let line_start = source[..open_byte].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let before_quote = source[line_start..open_byte].trim_end();
     // Only an import context: `... from` or `import foreign`.
     let is_from = before_quote.ends_with("from");
     let is_foreign = before_quote.ends_with("import foreign") || before_quote.ends_with("foreign");
     if !(is_from || is_foreign) {
         return None;
     }
-    // The text between the opening quote and the cursor is what's been typed so far.
-    let typed = &line[quote + 1..];
-    // If the user already closed the string before the cursor, we're not inside it.
-    if typed.contains('"') {
+    // The text between the opening quote and the cursor is what's been typed so far. A module
+    // path never spans lines.
+    let typed = &source[open_byte + 1..offset];
+    if typed.contains('\n') {
         return None;
     }
     Some(typed.to_string())
@@ -5791,6 +5817,16 @@ fn parse_completion_resolve_data(data: Option<&serde_json::Value>) -> Option<(Ur
 /// resolve path is taken instead).
 fn parse_completion_resolve_module(data: Option<&serde_json::Value>) -> Option<String> {
     data?.get("module")?.as_str().map(|s| s.to_string())
+}
+
+/// The import edit `completion_resolve` attaches to an unimported candidate `item` (one whose
+/// `data` carries the import `module`), computed against the document `source` by the same
+/// `auto_import_edit` the auto-import code action uses. `None` for non-candidate items or when the
+/// name is already imported.
+fn candidate_import_edit(source: &str, item: &CompletionItem) -> Option<TextEdit> {
+    let (_, name) = parse_completion_resolve_data(item.data.as_ref())?;
+    let module = parse_completion_resolve_module(item.data.as_ref())?;
+    auto_import_edit(source, &name, &module)
 }
 
 // ── signature help ─────────────────────────────────────────────────────────────
@@ -11510,6 +11546,87 @@ export val thingCount = 7
         // A `//` INSIDE a string is not a comment.
         let src = "val s = \"http://ex";
         assert!(in_string_or_comment(src, src.len()), "// inside a string is string, not comment");
+    }
+
+    /// String literals may span lines, so the string/comment state at the cursor depends on the
+    /// whole document, not just the cursor's line (which may begin inside a string).
+    #[test]
+    fn in_string_or_comment_handles_multi_line_strings() {
+        // Code after a multi-line string's closing quote, on a line that begins inside it.
+        let src = "val xs = [\"a\nb\", \"c\"].ma";
+        assert!(!in_string_or_comment(src, src.len()), "after the closed multi-line strings is code");
+        // Still inside a string opened on an earlier line.
+        let src = "val s = \"first\nsecond lin";
+        assert!(in_string_or_comment(src, src.len()), "inside a string opened on a previous line");
+        // A `"` inside a `${ … }` hole opens a NESTED string, it doesn't close the outer one.
+        let src = "val s = \"a ${f(\"}\")} b\n x = 1";
+        assert!(in_string_or_comment(src, src.len()), "a nested hole string doesn't close the outer one");
+        // A `{ … }` object inside a hole doesn't close the hole early.
+        let src = "val s = \"a ${ {k: 1}.k } b\" + x";
+        assert!(!in_string_or_comment(src, src.len()), "after the string closes is code");
+        // A comment on an earlier line ends at its newline; a `"` inside it opens nothing.
+        let src = "// say \"hi\nval x = ba";
+        assert!(!in_string_or_comment(src, src.len()), "a comment ends at its newline");
+        // `//` inside an earlier multi-line string is not a comment.
+        let src = "val s = \"http://a\nb\"\nval x = ba";
+        assert!(!in_string_or_comment(src, src.len()), "// inside a string is not a comment");
+    }
+
+    /// A line that BEGINS inside an ordinary multi-line string must not pose as an import path just
+    /// because its text before a quote ends in `from`.
+    #[test]
+    fn import_string_prefix_ignores_multi_line_string_bodies() {
+        // The cursor is in code, after the string `"text\nfrom "` closes.
+        let src = "val s = \"text\nfrom \"std";
+        assert!(import_string_prefix(src, src.len()).is_none());
+        // A real import path on a later line is still detected after a multi-line string.
+        let src = "val s = \"a\nb\"\nimport { x } from \"std/ar";
+        assert_eq!(import_string_prefix(src, src.len()).as_deref(), Some("std/ar"));
+    }
+
+    /// Dot-completion after `.ma` through the real handler: `map` is offered (from std/iter, not yet
+    /// imported) and resolving it yields the `import { map } from "std/iter"` edit.
+    fn assert_dot_ma_offers_map(src: &str) {
+        let cursor = src.find(".ma(").expect("fixture has `.ma(`") + ".ma".len();
+        let pos = offset_to_position(src, cursor);
+        let uri = Url::parse("file:///tmp/multi_line_receiver.lin").unwrap();
+        let items = completion_items(src, &uri, pos, false);
+        let map = items
+            .iter()
+            .find(|i| i.label == "map")
+            .unwrap_or_else(|| panic!("`map` not offered after `.ma`; got {:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>()));
+        let edit = candidate_import_edit(src, map).expect("resolving `map` should attach an import edit");
+        assert!(
+            edit.new_text.contains("import { map } from \"std/iter\""),
+            "expected a std/iter import edit, got: {:?}",
+            edit.new_text
+        );
+    }
+
+    #[test]
+    fn dot_completion_receiver_array_with_multi_line_string() {
+        assert_dot_ma_offers_map("import { print } from \"std/io\"\nprint([\"a\nb\", \"c\"].ma(x => x))\n");
+    }
+
+    #[test]
+    fn dot_completion_receiver_multi_line_array_literal() {
+        assert_dot_ma_offers_map("import { print } from \"std/io\"\nprint([\n  1,\n  2\n].ma(x => x))\n");
+    }
+
+    #[test]
+    fn dot_completion_receiver_multi_line_call_result() {
+        assert_dot_ma_offers_map(
+            "import { print } from \"std/io\"\nval pair = (a: Int32, b: Int32) => [a, b]\nprint(pair(\n  1,\n  2\n).ma(x => x))\n",
+        );
+    }
+
+    /// The reported shape: a test suite whose array receiver holds multi-line strings.
+    #[test]
+    fn dot_completion_receiver_multi_line_strings_in_test_suite() {
+        assert_dot_ma_offers_map(
+            "import { suite, test, expect } from \"std/test\"\nval main = (s: String) => 1\n\
+             suite(\"day 3\", [\n  test(\"finds distance\", () => [\n\"#...#\n.....\n#...#\",\n\".#..#\n.#..#\"].ma(input => expect(main(input)).toBe(1))\n)\n]).run()\n",
+        );
     }
 
     // SCOPE-AWARENESS (FIX 4b) is intentionally NOT implemented: the completion handler still offers
