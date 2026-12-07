@@ -9467,6 +9467,27 @@ val show = (i: Item): Int64 => match i
 }
 
 #[test]
+fn test_narrowing_anyval_to_a_sum_checks_integer_literal_fields() {
+    // #440: an integer-literal field accepts only that value (it used to accept any integer).
+    let hdr = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "ver": 1 }
+type Item = A | B
+val show = (i: Item): String => match i
+  is A => toString(i["n"])
+  is B => toString(i["ver"])
+"#;
+    let lit = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"b\", \"ver\": 2 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
+    assert!(lit.contains("field \"ver\" of variant \"b\" must be the integer 1"), "unexpected error: {lit}");
+    let ok = run(&format!(
+        "{hdr}val a: AnyVal = {{ \"k\": \"a\", \"n\": -2147483648 }}\nval d: AnyVal = {{ \"k\": \"b\", \"ver\": 1 }}\nval ia: Item = a\nval id: Item = d\nprint(show(ia))\nprint(show(id))\n"
+    ));
+    assert_eq!(ok, vec!["-2147483648", "1"]);
+}
+
+#[test]
 fn test_narrowing_anyval_to_a_sum_checks_payload_and_children() {
     // #412: scalar payload fields are tag-checked, a missing required child is reported by name
     // (not blamed on the discriminant), and there is no fake `0:0` location.

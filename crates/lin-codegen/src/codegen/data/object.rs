@@ -2053,8 +2053,51 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// After the tag check passed: `if !lin_tagged_int_fits(tagged, kind) { fault(msg) }`, so an integer
-    /// that does not fit the field's width is rejected instead of silently truncated (#429).
+    /// Integer boxed tags whose payload ALWAYS fits integer kind `kind` (a `lin_tagged_int_fits` code), as a
+    /// bitmask over the tag byte: the common cases the generated check decides without a runtime call (#440).
+    fn sumproj_int_always_fits_mask(kind: u32) -> u64 {
+        use lin_common::tags::*;
+        let bit = |t: u8| 1u64 << t;
+        match kind {
+            0 => bit(TAG_INT8),
+            1 => bit(TAG_INT8) | bit(TAG_INT16) | bit(TAG_UINT8),
+            2 => bit(TAG_INT8) | bit(TAG_INT16) | bit(TAG_INT32) | bit(TAG_UINT8) | bit(TAG_UINT16),
+            3 => bit(TAG_INT8) | bit(TAG_INT16) | bit(TAG_INT32) | bit(TAG_INT64) | bit(TAG_UINT8) | bit(TAG_UINT16) | bit(TAG_UINT32),
+            4 => bit(TAG_UINT8),
+            5 => bit(TAG_UINT8) | bit(TAG_UINT16),
+            6 => bit(TAG_UINT8) | bit(TAG_UINT16) | bit(TAG_UINT32),
+            7 => bit(TAG_UINT8) | bit(TAG_UINT16) | bit(TAG_UINT32) | bit(TAG_UINT64),
+            other => {
+                debug_assert!(false, "sumproj_int_always_fits_mask: unknown kind {other}");
+                0
+            }
+        }
+    }
+
+    /// Inclusive signed range of integer kind `kind` as read from a `TAG_INT64` payload (`lo..=hi`, as i64).
+    fn sumproj_int_i64_range(kind: u32) -> (i64, i64) {
+        match kind {
+            0 => (i8::MIN as i64, i8::MAX as i64),
+            1 => (i16::MIN as i64, i16::MAX as i64),
+            2 => (i32::MIN as i64, i32::MAX as i64),
+            3 => (i64::MIN, i64::MAX),
+            4 => (0, u8::MAX as i64),
+            5 => (0, u16::MAX as i64),
+            6 => (0, u32::MAX as i64),
+            7 => (0, i64::MAX),
+            other => {
+                debug_assert!(false, "sumproj_int_i64_range: unknown kind {other}");
+                (0, -1)
+            }
+        }
+    }
+
+    /// After the tag check passed: reject an integer that does not fit the field's width instead of
+    /// silently truncating it (#429). The tag decides the common cases INLINE (no runtime call): a tag
+    /// whose whole range fits the target (`sumproj_int_always_fits_mask`), or a `TAG_INT64` payload
+    /// compared against the target's bounds. Only the remaining cases (an unsigned tag wider than the
+    /// target, a narrow signed tag against a narrower or unsigned target) call `lin_tagged_int_fits`.
+    /// (A sum with an `Int32 | Null` field is not a `*SumNode` sum, so this projector never sees one.)
     fn emit_int_range_check(
         &mut self,
         func: inkwell::values::FunctionValue<'ctx>,
@@ -2065,12 +2108,65 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i8_ty = self.context.i8_type();
         let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let ok_bb = self.context.append_basic_block(func, "sumproj_range_ok");
+        let slow_bb = self.context.append_basic_block(func, "sumproj_range_slow");
+        let fail_bb = self.context.append_basic_block(func, "sumproj_range_bad");
+        let tag_bb = self.context.append_basic_block(func, "sumproj_range_tag");
+        self.builder.unconditional_branch(tag_bb);
+        self.builder.position_at_end(tag_bb);
+        let tag = self.builder.load(i8_ty, tagged, "sumproj_rtag").into_int_value();
+        let tag64 = self.builder.int_z_extend(tag, i64_ty, "sumproj_rtag64");
+        let in_range = self.builder.int_compare(inkwell::IntPredicate::ULT, tag64, i64_ty.const_int(64, false), "sumproj_rinrange");
+        let shamt = self.builder.select(in_range, tag64, i64_ty.const_zero(), "sumproj_rshamt").into_int_value();
+        let shifted = self.builder.right_shift(i64_ty.const_int(Self::sumproj_int_always_fits_mask(kind), false), shamt, false, "sumproj_rshr");
+        let low = self.builder.and(shifted, i64_ty.const_int(1, false), "sumproj_rlow");
+        let hit = self.builder.int_compare(inkwell::IntPredicate::NE, low, i64_ty.const_zero(), "sumproj_rhit");
+        let always = self.builder.and(hit, in_range, "sumproj_ralways");
+        // TAG_INT64 payload against the target's bounds (the representation of every UInt8/16/32 and of
+        // any Int64 in JSON-shaped data).
+        let payload_p = unsafe { self.builder.gep(i8_ty, tagged, &[i64_ty.const_int(8, false)], "sumproj_rpayp") };
+        let payload = self.builder.load(i64_ty, payload_p, "sumproj_rpay").into_int_value();
+        let (lo, hi) = Self::sumproj_int_i64_range(kind);
+        let ge_lo = self.builder.int_compare(inkwell::IntPredicate::SGE, payload, i64_ty.const_int(lo as u64, true), "sumproj_rge");
+        let le_hi = self.builder.int_compare(inkwell::IntPredicate::SLE, payload, i64_ty.const_int(hi as u64, true), "sumproj_rle");
+        let in_bounds = self.builder.and(ge_lo, le_hi, "sumproj_rbounds");
+        let is_i64 = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_INT64 as u64, false), "sumproj_ris64");
+        let i64_ok = self.builder.and(is_i64, in_bounds, "sumproj_ri64ok");
+        let fast = self.builder.or(always, i64_ok, "sumproj_rfast");
+        self.builder.conditional_branch(fast, ok_bb, slow_bb);
+        self.builder.position_at_end(slow_bb);
         let fits_fn = self.get_or_declare_fn("lin_tagged_int_fits", i8_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false));
         let fits = self.builder.call(fits_fn, &[tagged.into(), i32_ty.const_int(kind as u64, false).into()], "sumproj_fits")
             .try_as_basic_value().unwrap_basic().into_int_value();
         let ok = self.builder.int_compare(inkwell::IntPredicate::NE, fits, i8_ty.const_zero(), "sumproj_fits_ok");
-        let fail_bb = self.context.append_basic_block(func, "sumproj_range_bad");
-        let ok_bb = self.context.append_basic_block(func, "sumproj_range_ok");
+        self.builder.conditional_branch(ok, ok_bb, fail_bb);
+        self.builder.position_at_end(fail_bb);
+        let m = self.compile_string_lit(msg);
+        self.builder.call(self.rt.type_fault, &[m.into()], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok_bb);
+    }
+
+    /// `IntLit(n)` field: after the integer tag check, require the value to equal `n` (it used to accept
+    /// any integer, #440).
+    fn emit_int_lit_check(
+        &mut self,
+        func: inkwell::values::FunctionValue<'ctx>,
+        tagged: inkwell::values::PointerValue<'ctx>,
+        lit: i64,
+        msg: &str,
+    ) {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let is_fn = self.get_or_declare_fn("lin_tagged_int_is", i8_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        let eq = self.builder.call(is_fn, &[tagged.into(), i64_ty.const_int(lit as u64, true).into()], "sumproj_lit_eq")
+            .try_as_basic_value().unwrap_basic().into_int_value();
+        let ok = self.builder.int_compare(inkwell::IntPredicate::NE, eq, i8_ty.const_zero(), "sumproj_lit_ok");
+        let fail_bb = self.context.append_basic_block(func, "sumproj_lit_bad");
+        let ok_bb = self.context.append_basic_block(func, "sumproj_lit_ok");
         self.builder.conditional_branch(ok, ok_bb, fail_bb);
         self.builder.position_at_end(fail_bb);
         let m = self.compile_string_lit(msg);
@@ -2232,11 +2328,19 @@ impl<'ctx> Codegen<'ctx> {
                             "Type error: narrowing to a sum type: field \"{k}\" of variant \"{disc_val}\" is missing or is not {what}"
                         );
                         self.emit_tag_mask_check(func, tagged.into_pointer_value(), mask, &msg);
+                        // NOTE: only the TOP-LEVEL integer payload of a variant is range-checked; integers nested
+                        // inside an object/array payload (`{ "xs": Int32[] }`) are not (#440 item 2). The
+                        // descriptor-driven validation in `decode.rs` could be reused for that.
                         if let Some((kind, tname)) = Self::sumproj_int_kind(fty) {
                             let rmsg = format!(
                                 "Type error: narrowing to a sum type: field \"{k}\" of variant \"{disc_val}\" is out of range for {tname}"
                             );
                             self.emit_int_range_check(func, tagged.into_pointer_value(), kind, &rmsg);
+                        } else if let Type::IntLit(n) = fty {
+                            let rmsg = format!(
+                                "Type error: narrowing to a sum type: field \"{k}\" of variant \"{disc_val}\" must be the integer {n}"
+                            );
+                            self.emit_int_lit_check(func, tagged.into_pointer_value(), *n, &rmsg);
                         }
                     }
                     // A RECURSIVE CHILD field (typed `Named(self)`) is projected into a fresh `*SumNode`
