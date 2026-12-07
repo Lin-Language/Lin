@@ -8602,6 +8602,97 @@ print(toString(length(r)))
     assert_eq!(output, vec!["2"]);
 }
 
+/// Build `source` against the leak-count runtime and return its `live_allocs`, or `None` when that
+/// runtime has not been built (`scripts/build-leakcount-runtime.sh`).
+fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
+    let ws = workspace_root();
+    let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
+    if !rt.exists() {
+        eprintln!("skipped: leak-count runtime not built");
+        return None;
+    }
+    let src = ws.join(format!("target/lin_leak_{tag}.lin"));
+    let bin = ws.join(format!("target/lin_leak_{tag}"));
+    fs::write(&src, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_RUNTIME_LIB", &rt)
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src);
+    assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let n = err
+        .lines()
+        .find_map(|l| l.strip_prefix("LEAK_COUNT: live_allocs="))
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no LEAK_COUNT line: {err}"));
+    Some(n)
+}
+
+#[test]
+fn test_worker_does_not_leak_per_message() {
+    // The worker loop must release the transferred message and the reply of every request/message,
+    // including a forwarding handler whose reply is the message's own box (`m => m`).
+    for (handler, tag) in [("n => n", "fwd"), ("n => [1, 2, 3]", "fresh")] {
+        let prog = |n: u32| format!(r#"import {{ worker, request, message, close }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+val w = worker({handler}, () => null)
+range(0, {n}).for(i => message(w, [i, i]))
+range(0, {n}).for(i => request(w, [i, i]))
+close(w)
+"#);
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime(&prog(50), &format!("worker_a_{tag}")),
+            live_allocs_with_leak_runtime(&prog(400), &format!("worker_b_{tag}")),
+        ) else { return };
+        assert_eq!(a, b, "{tag}: live allocations grew with message count ({a} -> {b}): per-message leak");
+    }
+}
+
+#[test]
+fn test_with_lock_fault_does_not_poison_the_lock() {
+    // A fault inside the callback (here a division by zero) unwinds through withLock; the lock must
+    // be released cleanly so later callers still work, and the fault must surface as an Error.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { shared, withLock, async, await } from "std/async"
+import { length } from "std/array"
+
+val s = shared([1, 2, 3])
+val z = 0
+val p = async(() => withLock(s, a => 1 / z))
+val r = await(p)
+print(r["type"])
+print(toString(withLock(s, a => length(a))))
+"#);
+    assert_eq!(output, vec!["error", "3"]);
+}
+
+#[test]
+fn test_worker_composed_stream_cannot_cross_thread() {
+    // A stream adapted with a closure (`map`) would run that closure's env on two threads; sending
+    // it faults with a clear error like any other non-transferable value (a plain file stream is
+    // shared, see the test above).
+    let path = workspace_root().join("target/lin_worker_composed_stream.txt");
+    fs::write(&path, "ab").unwrap();
+    let err = run_expect_err(&format!(r#"import {{ worker, request, close }} from "std/async"
+import {{ readStream }} from "std/stream"
+import {{ map }} from "std/iter"
+
+val w = worker(s => 1, () => null)
+val composed = readStream("{p}").map(c => c)
+request(w, composed)
+close(w)
+"#, p = path.display()));
+    assert!(err.contains("cannot cross a thread boundary"), "unexpected error: {err}");
+}
+
 #[test]
 fn test_with_lock_result_roundtrip_and_inner_unchanged() {
     // `withLock` copies the callback's result out and releases the callee's +1; a returned alias of

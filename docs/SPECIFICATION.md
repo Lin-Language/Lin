@@ -2645,6 +2645,8 @@ A runtime error inside a message handler kills the worker. The current `request`
 
 `Msg` and `Reply` must be transferable types (§24.2). Functions that close over no `var` bindings may be sent as messages.
 
+Messages and replies are deep-copied across the thread boundary, with these exceptions, which are shared rather than copied: `Shared<T>`, `Promise`, and a `Stream` over a plain OS source (a file, socket, subprocess pipe or stdin). A `Stream` that has been composed with a closure-carrying adapter (`map`, `filter`, `flatMap`, ...) cannot cross a thread boundary: sending it, or returning it as a reply, is a runtime fault (an `Error` for a `request`), exactly as for a function that captures a `var`. Perform the composition on the receiving side instead. A reply that cannot be copied surfaces as an `Error` to the requester.
+
 ### 24.7 Shared State
 
 Lin's concurrency is **share-nothing by default**. A value that crosses a thread boundary — a thunk's captured `val` environment, and the transferable result returned through a promise — is **deep-copied**, so each thread owns a private, disjoint object graph. Nothing is shared, which is what keeps reference counting non-atomic and the single-threaded hot path free (ADR-028, "Option C"). The set of boundary-crossing values is exactly the transferable types (§24.2): JSON-shaped, acyclic, with no `Function`/`Iterator`/cycles, so a deep copy is total and bounded.

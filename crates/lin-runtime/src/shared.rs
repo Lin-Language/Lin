@@ -109,7 +109,7 @@ pub unsafe extern "C" fn lin_shared_set(s: *const u8, v: *const u8) -> *mut u8 {
 /// single-element array (`withLock(c, a => set/push ...)`) or `get`/`set`. Documented, not
 /// silently surprising.
 #[no_mangle]
-pub unsafe extern "C" fn lin_shared_with_lock(s: *const u8, f: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_shared_with_lock(s: *const u8, f: *mut u8) -> *mut u8 {
     let b = unwrap_shared(s);
     if b.is_null() || f.is_null() {
         return std::ptr::null_mut();
@@ -118,22 +118,32 @@ pub unsafe extern "C" fn lin_shared_with_lock(s: *const u8, f: *mut u8) -> *mut 
     let env_ptr = *(f.add(16) as *const *mut u8);
     let guard = (*b).inner.write().unwrap();
     let inner = *guard as *mut u8;
-    // Call f(env, inner) under the write lock; f may mutate `inner` in place.
-    let result = {
+    // Run the callback and the copy-out under the lock, catching a runtime fault so the guard is
+    // dropped NORMALLY (a guard dropped while unwinding poisons the lock for every later caller),
+    // then re-raise it to the surrounding async boundary.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Call f(env, inner); f may mutate `inner` in place.
         let call: unsafe extern "C-unwind" fn(*mut u8, *mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
-        call(env_ptr, inner)
-    };
-    // Deep-copy f's result OUT while still holding the lock (independent of the box; if f returned
-    // the inner value itself, the copy makes mutating the returned value harmless to the box), then
-    // release f's owned +1 — also under the lock, as it may alias the inner value, whose non-atomic
-    // refcount other `withLock` callers mutate.
-    let copy = crate::transfer::lin_transfer_clone(result as *const u8);
-    // (If f returned the borrowed inner box itself, it holds no separate +1: skip the release.)
-    if result != inner {
-        crate::tagged::lin_tagged_release(result);
-    }
+        let result = call(env_ptr, inner);
+        // Deep-copy f's result OUT (independent of the box; if f returned the inner value itself,
+        // the copy makes mutating the returned value harmless to the box), then release f's owned
+        // +1 -- also under the lock, as it may alias the inner value, whose non-atomic refcount
+        // other `withLock` callers mutate.
+        let copy = crate::transfer::transfer_clone_boxed(result as *const u8);
+        if !result.is_null() && result == inner {
+            // f forwarded the borrowed inner box: same shell (owned by the Shared) but its payload
+            // was retained for the return, so drop just that extra reference.
+            crate::tagged::release_tagged_payload_pub(&*(result as *const crate::tagged::TaggedVal));
+        } else {
+            crate::tagged::lin_tagged_release(result);
+        }
+        copy
+    }));
     drop(guard);
-    copy
+    match outcome {
+        Ok(copy) => copy,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// Atomic retain of a `Shared` box (the cross-thread-shared refcount). Called when a boxed
@@ -237,6 +247,37 @@ mod tests {
                 h.join().unwrap();
             }
             lin_shared_release(s as *const u8);
+        }
+    }
+
+    /// A callback that forwards the borrowed inner box: same shell, payload retained for the return.
+    unsafe extern "C-unwind" fn forward_inner(_env: *mut u8, inner: *mut u8) -> *mut u8 {
+        let tv = &*(inner as *const TaggedVal);
+        crate::tagged::retain_tagged_payload_pub(tv);
+        inner
+    }
+
+    /// Regression: `withLock` with a forwarding callback must drop the extra payload reference
+    /// without freeing the Shared's own shell (no leak, no use-after-free).
+    #[test]
+    fn with_lock_forwarding_callback_balances_payload() {
+        unsafe {
+            let arr = crate::array::lin_array_alloc(2);
+            let boxed = alloc_tagged(crate::tagged::TAG_ARRAY, arr as u64);
+            let s = lin_shared_new(boxed);
+            // lin_shared_new deep-copies; read the live inner array through the box.
+            let inner_arr = {
+                let g = (*unwrap_shared(s)).inner.read().unwrap();
+                (*(*g as *const TaggedVal)).payload as *mut crate::array::LinArray
+            };
+            assert_eq!((*inner_arr).refcount, 1);
+            let mut closure = [0u8; 48];
+            *(closure.as_mut_ptr().add(8) as *mut usize) = forward_inner as usize;
+            let out = lin_shared_with_lock(s, closure.as_mut_ptr());
+            assert_eq!((*inner_arr).refcount, 1, "forwarded payload reference leaked");
+            crate::tagged::lin_tagged_release(out);
+            crate::tagged::lin_tagged_release(boxed);
+            lin_shared_release(s);
         }
     }
 }

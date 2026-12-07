@@ -4945,6 +4945,8 @@ val result = request(w, 21)   // 42
 close(w)
 ```
 
+Messages and replies are deep-copied between threads. A `Stream` over a plain source (`readStream`, a socket, a process pipe, stdin) is shared, not copied, so both sides may hold it. A `Stream` composed with a closure-carrying adapter (`map`, `filter`, `flatMap`, ...) cannot be sent or returned: the attempt faults (an `Error` reply for `request`). Compose the pipeline on the receiving thread.
+
 ---
 
 ## std/event

@@ -790,9 +790,13 @@ unsafe fn call_worker_handler(fn_ptr: *mut u8, env_ptr: *mut u8, has_env: u8, ms
 
 /// Release what a worker handler call left behind on the worker thread: the owned reply (`reply`,
 /// may be null) and the transferred message copy. The handler borrows its message (the caller
-/// releases), and may return that very box, so a reply pointer-equal to the message is released once.
+/// releases). A forwarding handler may return the message's own box SHELL with its payload retained
+/// (+1), so when `reply == msg` the shell is freed once but the extra payload reference must be
+/// dropped separately; otherwise each box is released in full.
 unsafe fn release_handler_temps(msg: *mut u8, reply: *mut u8) {
-    if reply != msg {
+    if !reply.is_null() && reply == msg {
+        crate::tagged::release_tagged_payload_pub(&*(reply as *const crate::tagged::TaggedVal));
+    } else {
         crate::tagged::lin_tagged_release(reply);
     }
     crate::tagged::lin_tagged_release(msg);
@@ -905,7 +909,11 @@ pub unsafe extern "C" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8
     }
     let msg_copy = crate::transfer::lin_transfer_clone(msg as *const u8);
     let (reply_tx, reply_rx) = std::sync::mpsc::channel::<WorkerReply>();
-    if (*worker).tx.send(WorkerMsg::Request { msg: SendPtr(msg_copy), reply: reply_tx }).is_err() {
+    if let Err(e) = (*worker).tx.send(WorkerMsg::Request { msg: SendPtr(msg_copy), reply: reply_tx }) {
+        // The channel is closed: the message never reached the worker, so reclaim the copy.
+        if let std::sync::mpsc::SendError(WorkerMsg::Request { msg, .. }) = e {
+            crate::tagged::lin_tagged_release(msg.0);
+        }
         return make_error_tagged("worker is dead");
     }
     match reply_rx.recv() {
@@ -923,7 +931,12 @@ pub unsafe extern "C" fn lin_worker_message(worker: *mut LinWorker, msg: *mut u8
         return;
     }
     let msg_copy = crate::transfer::lin_transfer_clone(msg as *const u8);
-    let _ = (*worker).tx.send(WorkerMsg::Message { msg: SendPtr(msg_copy) });
+    if let Err(std::sync::mpsc::SendError(WorkerMsg::Message { msg })) =
+        (*worker).tx.send(WorkerMsg::Message { msg: SendPtr(msg_copy) })
+    {
+        // The channel is closed: the message never reached the worker, so reclaim the copy.
+        crate::tagged::lin_tagged_release(msg.0);
+    }
 }
 
 /// Close a worker (spec §24.6: `close`): send the shutdown sentinel (the worker drains queued

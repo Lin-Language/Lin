@@ -60,6 +60,13 @@ pub trait StreamSource: Send {
     /// explicit `close()` or by the finalizer.
     fn close(&mut self);
 
+    /// True for a plain OS source (file/tcp/process/stdin) that holds no Lin closure, so the
+    /// stream may be shared across a thread boundary. Adapters that wrap closures keep the
+    /// default `false` (they would run a non-atomically-refcounted closure env on two threads).
+    fn is_transferable(&self) -> bool {
+        false
+    }
+
     /// Drive this source to completion on the calling thread → `Null | Error` (the `.drain()`
     /// terminal). The default pulls-and-discards every item (forcing a non-sink pipeline for
     /// effects); `WriteSink` overrides this to run its file-write loop. `_self_box` is the
@@ -106,6 +113,9 @@ pub struct StreamBox {
     /// stream is pulled by one driver at a time) and makes the box `Sync`. The `Option` is
     /// taken when closed, so a closed stream's backend is dropped immediately.
     state: Mutex<StreamState>,
+    /// Whether the source may cross a thread boundary (see `StreamSource::is_transferable`),
+    /// fixed at construction so it can be read without taking the (possibly held) state lock.
+    transferable: bool,
 }
 
 struct StreamState {
@@ -128,8 +138,10 @@ pub enum ReadOutcome {
 impl StreamBox {
     /// Allocate a `StreamBox` over `source`, boxed into a `TaggedVal*(TAG_STREAM)` with refcount 1.
     pub unsafe fn new_boxed(source: Box<dyn StreamSource>) -> *mut u8 {
+        let transferable = source.is_transferable();
         let b = Box::into_raw(Box::new(StreamBox {
             rc: AtomicU32::new(1),
+            transferable,
             state: Mutex::new(StreamState { source: Some(source), closed: false }),
         }));
         crate::tagged::alloc_tagged(TAG_STREAM, b as u64)
@@ -289,6 +301,9 @@ struct FileSource {
 }
 
 impl StreamSource for FileSource {
+    fn is_transferable(&self) -> bool {
+        true
+    }
     fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
         use std::io::Read;
         let f = match self.file.as_mut() {
@@ -322,6 +337,9 @@ struct TcpSource {
     open: bool,
 }
 impl StreamSource for TcpSource {
+    fn is_transferable(&self) -> bool {
+        true
+    }
     fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
         if !self.open {
             return Ok(None);
@@ -343,6 +361,9 @@ struct ProcessSource {
     handle: i64,
 }
 impl StreamSource for ProcessSource {
+    fn is_transferable(&self) -> bool {
+        true
+    }
     fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
         crate::process::process_stdout_read(self.handle, FILE_CHUNK)
     }
@@ -354,6 +375,9 @@ struct StdinSource {
     done: bool,
 }
 impl StreamSource for StdinSource {
+    fn is_transferable(&self) -> bool {
+        true
+    }
     fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
         use std::io::Read;
         if self.done {
@@ -2276,6 +2300,13 @@ pub unsafe extern "C" fn lin_stream_read_text(s: *const u8) -> *mut u8 {
     };
     close_box(b);
     result
+}
+
+/// Can the raw `*const StreamBox` payload be shared with another thread? (A plain OS source: yes;
+/// a closure-carrying adapter: no.) Null counts as transferable.
+pub unsafe fn lin_stream_is_transferable(b: *const u8) -> bool {
+    let b = b as *const StreamBox;
+    b.is_null() || (*b).transferable
 }
 
 /// Atomic retain given the RAW `*const StreamBox` payload (not a boxed TaggedVal*). Called from

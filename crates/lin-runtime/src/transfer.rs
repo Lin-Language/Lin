@@ -356,6 +356,14 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
         // SHARED across the boundary: retain it (atomic +1). Passing it through verbatim made the
         // copy's release free the sender's stream (use-after-free).
         crate::tagged::TAG_STREAM => {
+            // Only a stream over an OS source (file/tcp/process/stdin) can be shared: a composed
+            // stream (`map`/`filter`/`flatMap`/... over a Lin closure) would run that closure, and
+            // its non-atomically-refcounted env, on two threads.
+            if !crate::stream::lin_stream_is_transferable(payload as *const u8) {
+                crate::fault::runtime_fault(
+                    "Runtime error: a Stream built with map/filter/flatMap or another closure-carrying adapter cannot cross a thread boundary; only plain file, network, process and stdin streams can",
+                );
+            }
             crate::stream::lin_stream_retain_box(payload as *const u8);
             payload
         }
@@ -402,7 +410,8 @@ pub unsafe extern "C" fn lin_transfer_clone(p: *const u8) -> *mut u8 {
 
 /// `lin_transfer_clone` with the Rust ABI, so a runtime fault raised while copying (a closure that
 /// captures a `var`) can UNWIND to a caller sitting inside `with_async_boundary` rather than abort
-/// at an `extern "C"` frame.
+/// at an `extern "C"` frame. A fault part-way through a graph abandons the partial copy (a bounded,
+/// error-path-only leak: the copy is not tracked until it is complete).
 pub unsafe fn transfer_clone_boxed(p: *const u8) -> *mut u8 {
     if p.is_null() {
         return std::ptr::null_mut();
