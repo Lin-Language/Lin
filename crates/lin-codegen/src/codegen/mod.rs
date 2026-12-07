@@ -2082,6 +2082,9 @@ impl<'ctx> Codegen<'ctx> {
                             // non-flat-union Direct or any Named/Indirect call) expects a boxed ptr.
                             // Flat-union functions have concrete-typed params (not union), so they are
                             // not affected here.
+                            // the temps whose value exists, in step with `arg_vals` (a missing temp must not shift the
+                            // temp / type / repr looked up for every later argument)
+                            let arg_temps: Vec<lin_ir::Temp> = args.iter().copied().filter(|a| temp_map.contains_key(a)).collect();
                             let arg_vals: Vec<BasicMetadataValueEnum> = args
                                 .iter()
                                 .filter_map(|a| temp_map.get(a).copied())
@@ -2102,7 +2105,7 @@ impl<'ctx> Codegen<'ctx> {
                                         // the partial closure owns the arguments it was given
                                         let (vals, kinds): (Vec<BasicValueEnum>, Vec<u8>) = vals
                                             .into_iter()
-                                            .zip(args.iter())
+                                            .zip(arg_temps.iter())
                                             .map(|(v, a)| {
                                                 let aty = func.temp_types.get(a).cloned().unwrap_or(Type::Null);
                                                 s.own_partial_arg(v, &aty, &func.repr_of(*a).clone())
@@ -2299,25 +2302,58 @@ impl<'ctx> Codegen<'ctx> {
                                                 // the inner closure under the uniform all-ptr boxed
                                                 // ABI (the inner closure's stored fn_ptr is itself a
                                                 // boxed-ABI wrapper expecting boxed args).
-                                                let partials: Vec<BasicValueEnum> = arg_vals
+                                                let mut extra_closures: Vec<BasicValueEnum> = Vec::new();
+                                                let (partials, partial_kinds): (Vec<BasicValueEnum>, Vec<u8>) = arg_vals
                                                     .iter()
-                                                    .zip(args.iter())
+                                                    .zip(arg_temps.iter())
                                                     .map(|(a, a_temp)| {
                                                         let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty);
-                                                        // the partial closure owns its own box of the argument
-                                                        // (`lin_tagged_clone`: a new shell and a retained payload)
-                                                        if boxed.is_pointer_value() {
-                                                            let ptr_ty = self.context.ptr_type(AddressSpace::default());
-                                                            let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
-                                                            self.builder.call(clone_fn, &[boxed.into()], "papp_own").try_as_basic_value().unwrap_basic()
-                                                        } else {
-                                                            boxed
+                                                        let repr = func.repr_of(*a_temp).clone();
+                                                        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                                                        // a union held as a RAW packed pointer (a sum node, a nullable record / sum) is
+                                                        // not a `TaggedVal*`: own it as it is, by its representation
+                                                        if matches!(repr, lin_ir::repr::Repr::Packed(_)) && Self::is_union_type(&arg_ty) {
+                                                            let v: BasicValueEnum = match *a {
+                                                                BasicMetadataValueEnum::PointerValue(v) => v.into(),
+                                                                BasicMetadataValueEnum::IntValue(v) => v.into(),
+                                                                BasicMetadataValueEnum::FloatValue(v) => v.into(),
+                                                                _ => ptr_ty.const_null().into(),
+                                                            };
+                                                            return self.own_partial_arg(v, &arg_ty, &repr);
                                                         }
+                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty);
+                                                        if !boxed.is_pointer_value() {
+                                                            return (boxed, 0);
+                                                        }
+                                                        if Self::is_union_type(&arg_ty) {
+                                                            // a borrowed union box: the closure owns its own copy
+                                                            // (`lin_tagged_clone`: a new shell and a retained payload)
+                                                            let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                                                            let c = self.builder.call(clone_fn, &[boxed.into()], "papp_own").try_as_basic_value().unwrap_basic();
+                                                            return (c, 5);
+                                                        }
+                                                        // `box_arg_for_closure_abi` made a FRESH shell, stored as it is. Boxing a string /
+                                                        // array / map / closure / unsealed record takes no reference to the payload, so
+                                                        // take the one the closure releases with the box.
+                                                        let borrows_payload = matches!(&arg_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Map { .. } | Type::Function { .. })
+                                                            || (matches!(&arg_ty, Type::Object { .. }) && Self::sealed_scalar_fields(&arg_ty).is_none());
+                                                        if matches!(&arg_ty, Type::Function { .. }) {
+                                                            // a boxed function does not own its closure: keep it alive with its own env slot
+                                                            if let BasicMetadataValueEnum::PointerValue(cp) = *a {
+                                                                self.emit_rc_retain_inline(cp);
+                                                                extra_closures.push(cp.into());
+                                                            }
+                                                            return (boxed, 5);
+                                                        }
+                                                        if borrows_payload {
+                                                            let retain_fn = self.get_or_declare_fn("lin_tagged_retain", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                                                            self.builder.call(retain_fn, &[boxed.into()], "");
+                                                        }
+                                                        (boxed, 5)
                                                     })
-                                                    .collect();
+                                                    .unzip();
                                                 let r = self.build_closure_partial_application_values(
-                                                    cls_ptr.into_pointer_value(), &partials, remaining);
+                                                    cls_ptr.into_pointer_value(), &partials, &partial_kinds, &extra_closures, remaining);
                                                 temp_map.insert(*dst, r);
                                                 continue;
                                               }
