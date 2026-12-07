@@ -835,9 +835,23 @@ pub unsafe extern "C" fn lin_tagged_release(p: *mut u8) {
         return;
     }
     let tv = p as *mut TaggedVal;
+    // Scalar tags (null/bool/int/float) have no heap payload; cached scalar boxes are immutable
+    // statics. Only the uncached scalar box needs freeing; keep that a prologue-free leaf and move
+    // everything that dispatches into releasers out of line.
+    if (*tv).tag > TAG_FLOAT64 {
+        return lin_tagged_release_slow(p);
+    }
+    if is_cached_box(p) {
+        return;
+    }
+    std::alloc::dealloc(p, std::alloc::Layout::new::<TaggedVal>());
+}
+
+#[inline(never)]
+unsafe fn lin_tagged_release_slow(p: *mut u8) {
+    let tv = p as *mut TaggedVal;
     let tag = (*tv).tag;
     let payload = (*tv).payload;
-    // Release the pointed-to value for pointer-typed payloads.
     match tag {
         TAG_STR => crate::string::lin_string_release(payload as *mut crate::string::LinString),
         TAG_ARRAY => crate::array::lin_array_release(payload as *mut crate::array::LinArray),
@@ -846,26 +860,20 @@ pub unsafe extern "C" fn lin_tagged_release(p: *mut u8) {
         // its own size from the header), NOT lin_object_release (which would read the SumNode's
         // offset-4 size as a LinObject len → type-confusion). The matching retain bumps offset-0 RC.
         TAG_SUMNODE => crate::sumnode::lin_sumnode_release_self(payload as *mut u8),
-        // Stage 6a: TAG_RECORD wraps a sealed-struct by-pointer. Release via sealed_release_self
-        // (reads size from offset 4), exactly mirroring TAG_SUMNODE. The sealed struct's header
-        // shape ([u32 rc | u32 size | u64 desc_ptr | payload]) is the same as a SumNode's header
-        // so the generic `lin_rc_retain` works for the retain side too.
+        // Stage 6a: TAG_RECORD wraps a sealed-struct by-pointer (same header shape as a SumNode).
         TAG_RECORD => crate::sealed::lin_sealed_release_self(payload as *mut u8),
         TAG_SHARED => crate::shared::lin_shared_release_box(payload as *const u8),
         TAG_PROMISE => crate::async_rt::lin_promise_release(payload as *const u8),
         TAG_STREAM => crate::stream::lin_stream_release_box(payload as *const u8),
-        // Opaque arbitrary-precision/decimal handles (std/bignum, std/decimal): refcounted Rust
-        // boxes whose final drop frees the wrapped num value. Mirror of the TAG_STREAM arm.
+        // Opaque arbitrary-precision/decimal handles (std/bignum, std/decimal).
         TAG_BIGNUM => crate::bignum::lin_bignum_release_box(payload as *const u8),
         TAG_DECIMAL => crate::decimal::lin_decimal_release_box(payload as *const u8),
         TAG_TAR_ENTRY => crate::stream::lin_tar_entry_release_box(payload as *const u8),
-        _ => {} // Scalars (null, bool, int, float) have no heap payload.
+        _ => {}
     }
-    // Cached scalar boxes (small ints, bools) are immutable statics — never free them.
     if is_cached_box(p) {
         return;
     }
-    // Free the TaggedVal box itself.
     std::alloc::dealloc(p, std::alloc::Layout::new::<TaggedVal>());
 }
 
@@ -972,8 +980,17 @@ pub unsafe extern "C" fn lin_tagged_clone(p: *const u8) -> *mut u8 {
         return p as *mut u8;
     }
     let src = &*(p as *const TaggedVal);
-    retain_tagged_payload(src);
+    // Scalar boxes (tag <= FLOAT64) need no retain: keep the common case free of the retain
+    // dispatch (and its register spills); the heap-payload case is out of line.
+    if src.tag > TAG_FLOAT64 {
+        retain_tagged_payload_cold(src);
+    }
     alloc_tagged(src.tag, src.payload)
+}
+
+#[inline(never)]
+unsafe fn retain_tagged_payload_cold(src: &TaggedVal) {
+    retain_tagged_payload(src);
 }
 
 // ── Cluster D: dispatch helpers moved from object.rs ─────────────────────────────────────────────
