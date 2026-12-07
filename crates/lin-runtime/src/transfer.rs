@@ -484,10 +484,12 @@ pub const CAP_ARRAY: u8 = 2; // *mut LinArray
 pub const CAP_OBJECT: u8 = 3; // *mut LinObject
 pub const CAP_CLOSURE: u8 = 4; // *mut LinClosure — NOT deep-copyable across a thread boundary
 pub const CAP_TAGGED: u8 = 5; // *mut TaggedVal (boxed Json/union) — deep-copy via lin_transfer_clone
-/// MOVED resource capture (streams brief §9): a `Stream` crosses by MOVE, not copy. The env-clone
-/// path hands the pointer off VERBATIM (no clone, no retain) — the source env will not be released
-/// for this slot (its scope release is suppressed by the IR), and the worker's `release_env_copy`
-/// releases it via `lin_tagged_release` (TAG_STREAM finalizer). Mirrors `ir::CaptureRelease::Move`.
+/// Captured STREAM (streams brief §9; the capture/IR name is "Move", from the affine source side).
+/// The closure env owns one reference to the boxed stream. Copying the env for another thread
+/// (a spawned thunk, a worker handler) SHARES it with an atomic retain — never steals it — so the
+/// source closure keeps its own reference (released with that closure) and the thunk can be spawned
+/// again; the copy's `release_env_copy` releases the copy's reference via `lin_tagged_release`
+/// (TAG_STREAM finalizer, closes the fd when the last holder drops). Mirrors `ir::CaptureRelease::Move`.
 pub const CAP_MOVE: u8 = 6;
 /// SEALED scalar record (sealed-records Stage 1): a packed `[u32 rc | u32 size | scalars]` struct
 /// (NOT a `LinObject`). Deep-copied across a thread boundary by a flat byte copy of `size` bytes
@@ -550,8 +552,8 @@ unsafe fn closure_is_transferable(closure: *const u8) -> bool {
     let desc = *(closure.add(40) as *const *const u8);
     // A NESTED closure (a function value inside a transferred value, or captured by the thunk) is
     // deep-copied and stays alive next to its original, so every capture must be a plain deep copy:
-    // a MOVED resource (`CAP_MOVE`, a `Stream`) is handed off verbatim, which is only sound for the
-    // thunk's OWN env (the source gives it up). Such a closure faults instead of being aliased.
+    // a captured stream (`CAP_MOVE`) is not representable there (only a spawned thunk's own env and a
+    // worker's env share one). Such a closure faults instead of being aliased.
     env_is_transferable_with(env_ptr, desc, false)
 }
 
@@ -564,15 +566,10 @@ pub unsafe fn transfer_clone_env_checked(env_ptr: *const u8, desc: *const u8) ->
     xfer_reset();
     let copy = transfer_clone_env(env_ptr, desc);
     match xfer_take() {
-        None => {
-            // The thunk's `CAP_MOVE` captures now belong to the copy: take them out of the source env
-            // so the source closure's release (which releases a `Move` slot it still holds) does not
-            // release them a second time. A source that was never handed off (the inline fallback, a
-            // closure dropped unspawned) keeps owning them and releases them itself.
-            steal_moved_slots(env_ptr, desc);
-            Ok(copy)
-        }
+        None => Ok(copy),
         Some(msg) => {
+            // Every slot of the partial copy holds a reference the copy itself took (a stream was
+            // retained, not stolen), so releasing it never touches what the source still owns.
             if !copy.is_null() && !desc.is_null() {
                 let count = *(desc as *const u32) as u64;
                 release_env_copy(copy, desc, 8 + count * 8);
@@ -588,24 +585,10 @@ pub unsafe fn transfer_clone_env(env_ptr: *const u8, desc: *const u8) -> *mut u8
     clone_env_with(env_ptr, desc, EnvMode::Spawn)
 }
 
-/// Null every `CAP_MOVE` slot of a source env whose ownership was handed to an env copy.
-unsafe fn steal_moved_slots(env_ptr: *const u8, desc: *const u8) {
-    if env_ptr.is_null() || desc.is_null() {
-        return;
-    }
-    let count = *(desc as *const u32) as usize;
-    let kinds = desc.add(std::mem::size_of::<u32>());
-    for i in 0..count {
-        if *kinds.add(i) == CAP_MOVE {
-            *(env_ptr.add(8 + i * 8) as *mut u64) = 0;
-        }
-    }
-}
-
 /// How an env is being copied.
 enum EnvMode<'a> {
-    /// A spawned thunk's own env (`async`, pool tasks): a `CAP_MOVE` capture is handed off verbatim,
-    /// a `var` cell is rejected (the spawn path runs such a thunk inline).
+    /// A spawned thunk's own env (`async`, pool tasks): a plain stream is shared with a retain, a
+    /// `var` cell is rejected (the spawn path runs such a thunk inline).
     Spawn,
     /// A worker handler's env (#403): everything is COPIED or SHARED, nothing is moved out of the
     /// parent. A `var` cell becomes a private cell; a plain stream is shared with a retain (as a
@@ -713,14 +696,12 @@ unsafe fn clone_env_with(env_ptr: *const u8, desc: *const u8, mut mode: EnvMode)
             }
         } else if kind == CAP_MOVE {
             match &mode {
-                // The thunk's own env: hand the resource pointer off VERBATIM — no clone, no retain.
-                // The copy's `release_env_copy` releases it, so the fd closes exactly once, on the
-                // thread that ends up owning it; the caller then empties the source slot.
-                EnvMode::Spawn => src_word,
-                // A worker's env: SHARE it (retain), never move it out of the parent. The parent's
-                // closure keeps its own reference (released when that closure is freed); two workers
-                // built from one handler each hold their own.
-                EnvMode::Worker(_) => clone_boxed_raw(src_word as *const u8) as u64,
+                // SHARE the resource (retain), never move it out of the source: the source closure
+                // keeps its own reference (released when that closure is freed) and every copy holds
+                // its own, so a thunk can be spawned again (`retry`, `parallel([t, t])`) and a copy
+                // that fails partway releases only references it took. A stream that cannot be
+                // shared (composed with a closure) fails the copy.
+                EnvMode::Spawn | EnvMode::Worker(_) => clone_boxed_raw(src_word as *const u8) as u64,
                 EnvMode::Nested => {
                     xfer_fail(FUNCTION_FAIL_MSG);
                     0
@@ -789,7 +770,7 @@ pub unsafe fn release_env_copy(env_ptr: *mut u8, desc: *const u8, env_size: u64)
                 // one releases the content by the kind stored in the cell.
                 crate::memory::lin_cell_release(word as *mut u8);
             } else {
-                // CAP_MOVE: the env OWNS the stream reference (handed off, or retained for a worker).
+                // CAP_MOVE: the copy owns the stream reference it retained.
                 release_word(kind, word);
             }
         }

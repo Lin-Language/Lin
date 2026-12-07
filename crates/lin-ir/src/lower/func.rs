@@ -904,11 +904,13 @@ pub(crate) fn lower_function_expr_with_id(
             continue;
         }
         if type_is_streamish_ir(&cap.ty) {
-            // MOVE capture (streams brief §9): a Stream crosses by MOVE, not copy. Hand the
-            // boxed-stream pointer off VERBATIM — NO CloneBox, NO Retain. The env takes the
-            // source's reference; the source's scope-exit release is SUPPRESSED (the slot is
-            // recorded as moved-out below) so the fd closes exactly once, on the worker that owns
-            // the env copy. The affine check (Stage 6) guarantees the source never touches it again.
+            // MOVE capture (streams brief §9): a Stream is captured by MOVE into the closure. Hand
+            // the boxed-stream pointer to the env VERBATIM — NO CloneBox, NO Retain. The env takes
+            // the source's reference; the source's scope-exit release is SUPPRESSED (the slot is
+            // recorded as moved-out below). The closure owns that one reference and releases it
+            // when it is freed; a thread copy of the env (async thunk, worker) takes its OWN
+            // reference with a retain at spawn time, so the closure can be spawned again. The affine
+            // check (Stage 6) guarantees the source never touches the stream again.
             // A source NOT owned in this scope (a borrowed param: its caller releases it) has no +1 to
             // hand over — moving it verbatim would make the caller AND the worker release the same
             // box (double free). Take the env its own reference with a CloneBox instead.
@@ -916,8 +918,8 @@ pub(crate) fn lower_function_expr_with_id(
                 capture_temps.push(base);
                 capture_kinds.push(CaptureRelease::Move);
                 // Suppress the source's scope-exit release of this very temp — its +1 has been
-                // transferred to the env, so the source scope and the worker's `release_env_copy`
-                // never both release the same boxed-stream pointer (double-free / double-close).
+                // transferred to the env, so the source scope and the closure's release never both
+                // release the same boxed-stream pointer (double-free / double-close).
                 builder.unregister_owned(base);
             } else {
                 let owned = builder.alloc_temp(cap.ty.clone());

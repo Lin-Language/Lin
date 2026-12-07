@@ -200,11 +200,11 @@ unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
             7 => crate::sealed::lin_sealed_release_self(word),
             // 8 SumNode: a captured `S | Null` (raw nullable `*SumNode`, ADR-099) — null-safe.
             8 => crate::sumnode::lin_sumnode_release_self(word),
-            // 9 Cell: the env's reference on a shared captured-`var` cell.
+            // >= CAP_CELL_BASE: the env's reference on a shared captured-`var` cell (the cell's own
+            // content kind, not this byte, decides how its value is dropped).
             k if k >= crate::transfer::CAP_CELL_BASE => lin_cell_release(word),
-            // 6 Move: a captured Stream the closure owns. A spawn that HANDED it to a thread copy
-            // emptied the slot (`transfer::steal_moved_slots`), so this releases only what the
-            // closure still owns (an inline-run thunk, a worker handler, a closure never spawned).
+            // 6 Move: a captured Stream the closure owns one reference to. A thread copy of the env
+            // retains its own reference (nothing is stolen from this slot), so this always releases.
             6 => crate::tagged::lin_tagged_release(word),
             _ => {} // 0: scalar or borrowed cell pointer — nothing to release
         }

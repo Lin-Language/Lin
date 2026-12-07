@@ -39890,6 +39890,61 @@ print(t)
 }
 
 #[test]
+fn test_async_thunk_with_captured_stream_can_be_spawned_twice() {
+    // #423 review: the first spawn used to steal the thunk's stream slot, so a second `async(t)`
+    // (likewise `retry` / `parallel([t, t])`) ran with a null stream. The env copy now shares the
+    // stream with a retain: the second run sees the (already drained) stream, and the fd is closed
+    // exactly once when the last holder drops (ASan: no use-after-free / double free).
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { readStream, lines, collect } from "std/stream"
+import { length } from "std/array"
+import { toString } from "std/string"
+val run = (s: Stream<UInt8[]>): Int32 =>
+  val t = () => s.lines().collect()
+  val a = async(t).await()
+  val b = async(t).await()
+  match a
+    is Error => print("bad")
+    else => print(toString(a.length() > 0))
+  match b
+    is Error => print("bad")
+    else => print(toString(b.length()))
+  0
+print(toString(run(readStream("Cargo.toml"))))
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, false) {
+            assert_eq!(output, vec!["true", "0", "0"]);
+        }
+    }
+}
+
+#[test]
+fn test_async_thunk_with_composed_stream_runs_inline_without_double_free() {
+    // A stream composed with a Lin closure cannot be shared with another thread; the thunk falls
+    // back to running inline, and the failed env copy must not release the source's stream.
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { readStream, lines, collect } from "std/stream"
+import { map } from "std/iter"
+import { length } from "std/array"
+import { toString } from "std/string"
+val run = (s: Stream<Int32>): Int32 =>
+  val r = async(() => s.collect()).await()
+  match r
+    is Error => 0
+    else => r.length()
+print(toString(run(readStream("Cargo.toml").lines().map(l => l.length())) > 0))
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, false) {
+            assert_eq!(output, vec!["true"]);
+        }
+    }
+}
+
+#[test]
 fn test_promise_on_failed_open_stream_resolves_to_error() {
     // #283 review: `.promise()` on a failed-open stream (an Error map, not a stream) must not share
     // its non-atomic refcount with a worker thread; it resolves eagerly on the calling thread.
