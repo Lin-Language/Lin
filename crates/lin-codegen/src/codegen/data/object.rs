@@ -1977,15 +1977,32 @@ impl<'ctx> Codegen<'ctx> {
             let is_kp = self.builder.int_compare(
                 inkwell::IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_SUMNODE as u64, false), "pfb_is_kp");
             let kp_bb = self.context.append_basic_block(llvm_fn, "pfb_kp");
+            let kp_same_bb = self.context.append_basic_block(llvm_fn, "pfb_kp_same");
             let proj_bb = self.context.append_basic_block(llvm_fn, "pfb_proj");
             let merge_bb = self.context.append_basic_block(llvm_fn, "pfb_merge");
+            // Built before branching: it may emit the materializer (which restores the insert point).
+            let want_desc = self.sumnode_descriptor(sum_ty);
             self.builder.conditional_branch(is_kp, kp_bb, proj_bb);
-            // KEEP-PACKED: payload IS the *SumNode — unwrap + retain (fresh +1 owner).
+            // KEEP-PACKED: the payload is a `*SumNode`, but of WHICH sum type? A node of a different
+            // sum type has a different layout, so reusing it would read its fields at the wrong
+            // offsets. Compare the node's descriptor pointer (offset 8; one global per sum-type shape)
+            // with the target's: equal -> reuse (unwrap + retain, zero copy); otherwise fall to the
+            // materialize-and-project path below, which reads it by field name (and faults with a clear
+            // error if it is not this sum type).
             self.builder.position_at_end(kp_bb);
             let node = self.builder.call(self.rt.unbox_ptr, &[src.into()], "pfb_kp_node").try_as_basic_value().unwrap_basic();
-            if node.is_pointer_value() {
-                self.emit_rc_retain_inline(node.into_pointer_value());
-            }
+            let i64_ty = self.context.i64_type();
+            let desc_p = unsafe { self.builder.gep(i8_ty, node.into_pointer_value(), &[i64_ty.const_int(8, false)], "pfb_kp_descp") };
+            let have_desc = self.builder.load(ptr_ty, desc_p, "pfb_kp_desc");
+            let same = self.builder.int_compare(
+                inkwell::IntPredicate::EQ,
+                have_desc.into_pointer_value(),
+                want_desc,
+                "pfb_kp_samety",
+            );
+            self.builder.conditional_branch(same, kp_same_bb, proj_bb);
+            self.builder.position_at_end(kp_same_bb);
+            self.emit_rc_retain_inline(node.into_pointer_value());
             let kp_pred = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(merge_bb);
             // MATERIALIZED (TAG_MAP) box: unbox to the LinMap and run the projector.
@@ -2010,6 +2027,60 @@ impl<'ctx> Codegen<'ctx> {
             .call(func, &[src.into()], "sumnode_pfb")
             .try_as_basic_value()
             .unwrap_basic()
+    }
+
+    /// Accepted boxed tags (bitmask) and a description for a required sum payload field type, or
+    /// `None` for a field kind the projector does not tag-check (nullable / union / dynamic).
+    fn sumproj_field_tag_mask(fty: &Type) -> Option<(u64, &'static str)> {
+        use lin_common::tags::*;
+        let bit = |t: u8| 1u64 << t;
+        let ints = bit(TAG_INT8) | bit(TAG_INT16) | bit(TAG_INT32) | bit(TAG_INT64)
+            | bit(TAG_UINT8) | bit(TAG_UINT16) | bit(TAG_UINT32) | bit(TAG_UINT64);
+        match fty {
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntLit(_)
+            | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 => Some((ints, "an integer")),
+            // A whole-number JSON value (`3`) is boxed as an integer; `lin_unbox_float64` converts it.
+            Type::Float32 | Type::Float64 => Some((ints | bit(TAG_FLOAT32) | bit(TAG_FLOAT64), "a number")),
+            Type::Bool => Some((bit(TAG_BOOL), "a boolean")),
+            Type::Str | Type::StrLit(_) => Some((bit(TAG_STR), "a string")),
+            Type::Array(_) => Some((bit(TAG_ARRAY), "an array")),
+            Type::Object { .. } => Some((bit(TAG_MAP) | bit(TAG_RECORD) | bit(TAG_SUMNODE), "an object")),
+            _ => None,
+        }
+    }
+
+    /// Emit `if tagged is null || !(mask has tag(tagged)) { fault(msg) }` and continue in the ok block.
+    fn emit_tag_mask_check(
+        &mut self,
+        func: inkwell::values::FunctionValue<'ctx>,
+        tagged: inkwell::values::PointerValue<'ctx>,
+        mask: u64,
+        msg: &str,
+    ) {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let nn_bb = self.context.append_basic_block(func, "sumproj_nn");
+        let fail_bb = self.context.append_basic_block(func, "sumproj_bad");
+        let ok_bb = self.context.append_basic_block(func, "sumproj_ok");
+        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, tagged, ptr_ty.const_null(), "sumproj_isnull");
+        self.builder.conditional_branch(is_null, fail_bb, nn_bb);
+        self.builder.position_at_end(nn_bb);
+        let tag = self.builder.load(i8_ty, tagged, "sumproj_tag").into_int_value();
+        let tag64 = self.builder.int_z_extend(tag, i64_ty, "sumproj_tag64");
+        // `mask >> tag` is poison for tag >= 64: clamp the shift amount and require tag < 64.
+        let in_range = self.builder.int_compare(inkwell::IntPredicate::ULT, tag64, i64_ty.const_int(64, false), "sumproj_inrange");
+        let shamt = self.builder.select(in_range, tag64, i64_ty.const_zero(), "sumproj_shamt").into_int_value();
+        let shifted = self.builder.right_shift(i64_ty.const_int(mask, false), shamt, false, "sumproj_shr");
+        let low = self.builder.and(shifted, i64_ty.const_int(1, false), "sumproj_low");
+        let hit = self.builder.int_compare(inkwell::IntPredicate::NE, low, i64_ty.const_zero(), "sumproj_hit");
+        let good = self.builder.and(hit, in_range, "sumproj_good");
+        self.builder.conditional_branch(good, ok_bb, fail_bb);
+        self.builder.position_at_end(fail_bb);
+        let m = self.compile_string_lit(msg);
+        self.builder.call(self.rt.type_fault, &[m.into()], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok_bb);
     }
 
     /// Build (and memoize) the per-sum-type projector `lin_sumproj_<key>(boxed_obj: ptr) -> *SumNode`:
@@ -2089,9 +2160,29 @@ impl<'ctx> Codegen<'ctx> {
                 let mut v = Vec::new();
                 v.push((disc_key.clone(), self.compile_string_lit(disc_val), Type::StrLit(disc_val.clone())));
                 for (k, fty) in payload.iter() {
+                    // Fetch, tag-check and consume each field in ONE step. `lin_map_get` on a same-tag
+                    // map returns a pointer into an 8-entry thread-local scratch ring, so the result
+                    // must be used before the 9th later read overwrites it (never batch the gets).
                     let key_str = self.compile_string_lit(k).into_pointer_value();
-                    // Phase 2: container is LinMap*. Use map_get.
                     let tagged = self.builder.call(self.rt.map_get, &[container.into(), key_str.into()], "sumnode_pfb_get").try_as_basic_value().unwrap_basic();
+                    let is_recursive = self_name.as_deref().is_some_and(|n| Self::is_sum_recursive_child(fty, n));
+                    let is_nullable_child = self_name.as_deref().is_some_and(|n| Self::is_sum_nullable_child(fty, n));
+                    if is_recursive {
+                        if !is_nullable_child {
+                            let mask = (1u64 << lin_common::tags::TAG_MAP)
+                                | (1u64 << lin_common::tags::TAG_RECORD)
+                                | (1u64 << lin_common::tags::TAG_SUMNODE);
+                            let msg = format!(
+                                "Type error: narrowing to a sum type: required field \"{k}\" of variant \"{disc_val}\" is missing or is not an object"
+                            );
+                            self.emit_tag_mask_check(func, tagged.into_pointer_value(), mask, &msg);
+                        }
+                    } else if let Some((mask, what)) = Self::sumproj_field_tag_mask(fty) {
+                        let msg = format!(
+                            "Type error: narrowing to a sum type: field \"{k}\" of variant \"{disc_val}\" is missing or is not {what}"
+                        );
+                        self.emit_tag_mask_check(func, tagged.into_pointer_value(), mask, &msg);
+                    }
                     // A RECURSIVE CHILD field (typed `Named(self)`) is projected into a fresh `*SumNode`
                     // of the SAME sum type via a SELF-CALL on the child's boxed object; `sumnode_construct`
                     // stores it as the owned recursive child pointer. A scalar field is unboxed.
@@ -2147,11 +2238,17 @@ impl<'ctx> Codegen<'ctx> {
         }
         self.builder.position_at_end(fail_bb);
         let nomatch_msg = self.compile_string_lit(&format!(
-            "Type error: value is not of the expected sum type: its \"{}\" field matches none of the variants (an AnyVal narrowed to the wrong type, or a worker Error reply)",
+            "Type error: value is not of the expected sum type: its \"{}\" field is missing or matches none of the variants (an AnyVal narrowed to the wrong type, or a worker Error reply)",
             disc_key
         ));
-        let zero_i32 = self.context.i32_type().const_zero();
-        self.builder.call(self.rt.panic, &[nomatch_msg.into(), zero_i32.into(), zero_i32.into()], "");
+        // No source location: the projector is shared by every narrowing site of this sum type, so
+        // there is no single span to report (`lin_panic`'s `0:0` was a fake one).
+        //
+        // LEAK NOTE: a fault inside an async boundary unwinds past the callers' `map_release` of the
+        // forced map and past this and ancestor projector frames' already-projected fields, so those
+        // few objects leak when the thunk's fault is caught as an `Error`. Faults at the top level
+        // exit the process, so nothing leaks there.
+        self.builder.call(self.rt.type_fault, &[nomatch_msg.into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(merge_bb);
         let phi = self.builder.phi(ptr_ty, "sumnode_pfb_phi");
