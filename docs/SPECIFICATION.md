@@ -2644,7 +2644,7 @@ When `worker(...)` is called, the worker is given its **own deep copy** of every
 - The worker owns its copies and releases them at `close`. A worker that is never closed is not cleaned up early: its thread and private state live until the process exits.
 - Only state captured by the handler closures is copied. A module-level `val`/`var` is a program global, not a capture, and is not copied.
 
-Every capture must be transferable (§24.6.6). If a captured function value itself closes over a `var` (or a captured value holds a `Stream` composed with a closure), it cannot be copied to another thread, and `worker(...)` fails at creation with a runtime error (`worker(...): cannot give the worker a copy of its handler's captured state: ...`). Hoist that state into the handler's own `var`s, or into messages.
+A captured `Stream` that can cross threads (§24.6.6) is shared with a reference count, not moved: the parent keeps its own reference, and several workers built from one handler each hold theirs. Every capture must be transferable (§24.6.6). If a captured function value itself closes over a `var` (or a captured value holds a `Stream` composed with a closure), it cannot be copied to another thread, and `worker(...)` fails at creation with a runtime error (`worker(...): cannot give the worker a copy of its handler's captured state: ...`). Hoist that state into the handler's own `var`s, or into messages.
 
 #### 24.6.5 Worker Lifetime and Errors
 

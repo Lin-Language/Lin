@@ -1015,43 +1015,6 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// The drop glue of a heap `var` cell holding a `ty`: an internal `void(ptr value)` function
-    /// that releases the cell's current value, stored in the cell header so whichever owner drops
-    /// the last reference (the creating function's `FreeCell` or a closure env) can release it.
-    /// `None` when the value needs no release (scalars).
-    fn cell_drop_fn(&mut self, ty: &Type) -> Option<inkwell::values::PointerValue<'ctx>> {
-        if !(Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
-            return None;
-        }
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{ty:?}").hash(&mut h);
-        let name = format!("lin_celldrop_{:x}", h.finish());
-        let f = match self.module.get_function(&name) {
-            Some(f) => f,
-            None => {
-                let ptr_ty = self.context.ptr_type(AddressSpace::default());
-                let ft = self.context.void_type().fn_type(&[ptr_ty.into()], false);
-                let f = self.module.add_function(&name, ft, Some(inkwell::module::Linkage::Internal));
-                // The glue has no subprogram of its own, so emit it with a FRESH builder that has
-                // no debug location: reusing `self.builder` would stamp the glue's calls with the
-                // current function's `DILocation` (a `!dbg` scoped to another subprogram fails
-                // verification under `--debug`), and save/restoring that location is unsound
-                // when the builder has none yet (it reads back as an empty node).
-                let glue_builder = self.context.create_builder();
-                let outer = std::mem::replace(&mut self.builder, glue_builder);
-                let bb = self.context.append_basic_block(f, "entry");
-                self.builder.position_at_end(bb);
-                let v = f.get_nth_param(0).unwrap();
-                self.emit_release(v, ty);
-                self.builder.r#return(None);
-                self.builder = outer;
-                f
-            }
-        };
-        Some(f.as_global_value().as_pointer_value())
-    }
-
     // -------------------------------------------------------------------------
     // If / else
     // -------------------------------------------------------------------------
@@ -3318,15 +3281,19 @@ impl<'ctx> Codegen<'ctx> {
                                     slot
                                 } else {
                                     // Refcounted heap cell (`lin_cell_alloc`): rc 1 for the
-                                    // creator, drop glue in the header for the last owner.
+                                    // creator, content kind in the header for the last owner.
                                     let size = llvm_ty.size_of().unwrap();
                                     let size_i64 = self.builder.int_z_extend_or_bit_cast(size, i64_ty, "cell_sz");
-                                    let drop_ptr = self.cell_drop_fn(ty).unwrap_or_else(|| ptr_ty.const_null());
+                                    // The content kind is the SAME `lin_ir::cell_content_kind` the closure
+                                    // capture descriptor records: the runtime releases the value on the
+                                    // last drop, and deep-copies it for a worker, off this one byte.
+                                    let kind = lin_ir::lower::cell_content_kind(ty).code();
+                                    let kind_v = i64_ty.const_int(kind as u64, false);
                                     let alloc_fn = self.get_or_declare_fn(
                                         "lin_cell_alloc",
-                                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false),
+                                        ptr_ty.fn_type(&[i64_ty.into(), i64_ty.into()], false),
                                     );
-                                    self.builder.call(alloc_fn, &[size_i64.into(), drop_ptr.into()], "ir_cell").try_as_basic_value().unwrap_basic().into_pointer_value()
+                                    self.builder.call(alloc_fn, &[size_i64.into(), kind_v.into()], "ir_cell").try_as_basic_value().unwrap_basic().into_pointer_value()
                                 };
                                 self.builder.store(cell, v);
                                 temp_map.insert(*dst, cell.into());

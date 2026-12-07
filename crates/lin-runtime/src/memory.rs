@@ -76,21 +76,29 @@ pub unsafe extern "C" fn lin_cell_free(ptr: *mut u8, size: usize) {
 
 /// Refcounted captured-`var` heap cells (#290 `capvar`, simplification stage 6).
 ///
-/// A heap cell is `[u32 rc | u32 size | drop_fn ptr | value...]`; the pointer handed to compiled
+/// A heap cell is `[u32 rc | u32 size | u64 kind | value...]`; the pointer handed to compiled
 /// code points at the VALUE, 16 bytes into the allocation, so `CellGet`/`CellSet` are unchanged.
+/// `kind` is the cell's content kind (a `CaptureRelease` code, derived from the variable's type by
+/// `lin_ir::cell_content_kind`): it says how the value is released when the last reference goes and
+/// how it is deep-copied when a worker takes a private copy (#403), so both always agree.
 /// The creating function owns one reference (released by `FreeCell` at its scope exit) and every
 /// closure env that captures the cell owns another (`CaptureRelease::Cell`, taken when the
-/// closure is built, dropped by `lin_closure_release`). Whoever drops the last reference runs the
-/// type-specific `drop_fn(value_word)` (null for scalars) and frees the allocation, so a cell
-/// captured by a closure that outlives its creator is neither leaked nor freed early.
+/// closure is built, dropped by `lin_closure_release`). Whoever drops the last reference releases
+/// the value and frees the allocation, so a cell captured by a closure that outlives its creator
+/// is neither leaked nor freed early.
 #[no_mangle]
-pub unsafe extern "C" fn lin_cell_alloc(size: usize, drop_fn: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_cell_alloc(size: usize, kind: usize) -> *mut u8 {
     let total = 16 + size;
     let base = lin_alloc(total);
     *(base as *mut u32) = 1;
     *(base.add(4) as *mut u32) = total as u32;
-    *(base.add(8) as *mut *const u8) = drop_fn;
+    *(base.add(8) as *mut u64) = kind as u64;
     base.add(16)
+}
+
+/// The content kind of a heap cell (see `lin_cell_alloc`).
+pub unsafe fn lin_cell_kind(cell: *mut u8) -> u8 {
+    *(cell.sub(16).add(8) as *const u64) as u8
 }
 
 #[no_mangle]
@@ -109,10 +117,10 @@ pub unsafe extern "C" fn lin_cell_release(cell: *mut u8) {
     let rc = base as *mut u32;
     *rc -= 1;
     if *rc == 0 {
-        let drop_fn = *(base.add(8) as *const *const u8);
-        if !drop_fn.is_null() {
-            let f: extern "C" fn(*mut u8) = std::mem::transmute(drop_fn);
-            f(*(cell as *const *mut u8));
+        let kind = *(base.add(8) as *const u64) as u8;
+        // A scalar cell (kind 0) may be narrower than a word: read the value only when it owns one.
+        if kind != crate::transfer::CAP_NONE {
+            crate::transfer::release_word(kind, *(cell as *const u64));
         }
         let total = *(base.add(4) as *const u32) as usize;
         let layout = std::alloc::Layout::from_size_align_unchecked(total, 8);
@@ -194,13 +202,11 @@ unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
             8 => crate::sumnode::lin_sumnode_release_self(word),
             // 9 Cell: the env's reference on a shared captured-`var` cell.
             k if k >= crate::transfer::CAP_CELL_BASE => lin_cell_release(word),
-            // 6 Move: a MOVED resource (Stream) was HANDED OFF to a worker — the LOCAL closure
-            // must NOT release it (the worker's `release_env_copy` owns + releases it). Falls to
-            // the no-op arm deliberately. (If a moved-capture closure is ever torn down WITHOUT a
-            // handoff — e.g. an inline-fallback spawn — see the note in async_rt: the inline path
-            // does not use a deep env copy, so the move degenerates to the source owning it; that
-            // is handled there, not here.)
-            _ => {} // 0: scalar or borrowed cell pointer (or 6 Move: handed off) — nothing to release
+            // 6 Move: a captured Stream the closure owns. A spawn that HANDED it to a thread copy
+            // emptied the slot (`transfer::steal_moved_slots`), so this releases only what the
+            // closure still owns (an inline-run thunk, a worker handler, a closure never spawned).
+            6 => crate::tagged::lin_tagged_release(word),
+            _ => {} // 0: scalar or borrowed cell pointer — nothing to release
         }
     }
 }

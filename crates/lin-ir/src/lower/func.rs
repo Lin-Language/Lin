@@ -1225,7 +1225,7 @@ fn block_dominates_exit_acyclic(blocks: &[BasicBlock], cand: BlockId, exit: Bloc
 /// The release/transfer kind of the VALUE a captured `var` cell holds (#403): the same decision the
 /// owning-capture path above makes for an immutable capture of that type, so the runtime can
 /// deep-copy the cell's content (`worker(...)` gives the worker a private cell) and release it.
-fn cell_content_kind(ty: &Type) -> CaptureRelease {
+pub fn cell_content_kind(ty: &Type) -> CaptureRelease {
     if !needs_owning(ty) {
         return CaptureRelease::None;
     }
