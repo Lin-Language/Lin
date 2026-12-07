@@ -2099,7 +2099,16 @@ impl<'ctx> Codegen<'ctx> {
                                             BasicMetadataValueEnum::PointerValue(v) => (*v).into(),
                                             _ => s.context.ptr_type(AddressSpace::default()).const_null().into(),
                                         }).collect();
-                                        return Some(s.build_partial_application_values(callee_fn, &vals, remaining, final_ret));
+                                        // the partial closure owns the arguments it was given
+                                        let (vals, kinds): (Vec<BasicValueEnum>, Vec<u8>) = vals
+                                            .into_iter()
+                                            .zip(args.iter())
+                                            .map(|(v, a)| {
+                                                let aty = func.temp_types.get(a).cloned().unwrap_or(Type::Null);
+                                                s.own_partial_arg(v, &aty, &func.repr_of(*a).clone())
+                                            })
+                                            .unzip();
+                                        return Some(s.build_partial_application_values(callee_fn, &vals, &kinds, remaining, final_ret));
                                     }
                                 }
                                 None
@@ -2295,7 +2304,16 @@ impl<'ctx> Codegen<'ctx> {
                                                     .zip(args.iter())
                                                     .map(|(a, a_temp)| {
                                                         let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                        self.box_arg_for_closure_abi(*a, &arg_ty)
+                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty);
+                                                        // the partial closure owns its own box of the argument
+                                                        // (`lin_tagged_clone`: a new shell and a retained payload)
+                                                        if boxed.is_pointer_value() {
+                                                            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                                                            let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                                                            self.builder.call(clone_fn, &[boxed.into()], "papp_own").try_as_basic_value().unwrap_basic()
+                                                        } else {
+                                                            boxed
+                                                        }
                                                     })
                                                     .collect();
                                                 let r = self.build_closure_partial_application_values(

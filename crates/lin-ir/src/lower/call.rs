@@ -385,8 +385,8 @@ pub(crate) fn lower_call(
                     return lower_intrinsic_call(intr, args, result_type, builder, ctx);
                 }
             }
-            // Box concrete args to Json/union params and retain Function-typed args,
-            // matching the callee's compiled signature (see imported-function path).
+            // Box concrete args to Json/union params, matching the callee's compiled signature
+            // (see imported-function path). A Function-typed argument is only borrowed.
             let mut param_tys: Vec<Type> = match func.ty() {
                 Type::Function { params, .. } => params,
                 _ => vec![],
@@ -525,7 +525,7 @@ pub(crate) fn lower_call(
     }
 
     let fn_temp = lower_expr(func, builder, ctx);
-    // Box concrete args to Json/union params and retain Function-typed args, matching the
+    // Box concrete args to Json/union params (a Function-typed argument is only borrowed), matching the
     // closure's declared parameter types — exactly as the named/imported call paths above.
     // Without this, e.g. an Array passed to a `Json` closure param reaches the callee as a
     // raw `LinArray*` instead of a boxed `TaggedVal*`, so the callee reads the tag/payload

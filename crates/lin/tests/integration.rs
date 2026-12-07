@@ -45154,3 +45154,36 @@ fn test_from_json_array_type_unknown_member_span() {
     assert!(err.contains("Unknown type 'Nope'"), "{err}");
     assert!(err.contains(":2:10"), "error should point at `Nope` (col 10): {err}");
 }
+
+/// #399 review: a partial application (`f(x,)`) outlives the call that built it, so it must OWN what it was given. The
+/// supplied arguments (a closure, a string, an array, a scalar, a union) used to be stored without a reference (a
+/// closure argument was kept alive only by the caller's `retain_call_arg`, which is gone), and the caller released
+/// its own references right after the call: a use after free. Exact verifier, ASan and the leak detector.
+#[test]
+fn test_partial_application_owns_the_arguments_it_was_given() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type V = Int32 | String
+val apply = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
+val make = (k: Int32): (Int32) => Int32 => apply(y => y + k,)
+val addAll = (s: String, xs: Int32[], n: Int32, v: V, f: (Int32) => Int32, z: Int32): String => "${s}${toString(xs)}${n}${toString(v)}${toString(f(1))}${z}"
+val mk2 = (i: Int32): (Int32) => String =>
+  val s = "s${i}"
+  val xs = [i, i + 1]
+  val v: V = "v${i}"
+  addAll(s, xs, 5, v, y => y * i,)
+val g = make(3)
+print(toString(g(4)))
+val h = mk2(2)
+print(h(7))
+print(h(8))
+val m = make(10)
+print(toString(m(1)))
+"#;
+    let want: Vec<String> = ["7", "s2[2, 3]5v227", "s2[2, 3]5v228", "11"].iter().map(|s| s.to_string()).collect();
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, want, "asan={asan}");
+        }
+    }
+}

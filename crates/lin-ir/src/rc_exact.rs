@@ -11,7 +11,7 @@
 //!   `Coerce`/`Unbox`, and the intrinsic table (`ownership_verify::intrinsic_conventions`) the
 //!   result convention of every runtime call;
 //! * `Retain` adds one, `Release` removes one; a **consuming use** (a `Return`, a container or
-//!   closure store, a function-typed call argument, an `Own` intrinsic parameter, a cell/global set,
+//!   closure store, an `Own` intrinsic parameter, a cell/global set,
 //!   a move-style `Box`) removes one;
 //! * the function must end every normal path with nothing held (otherwise a **leak**), must never
 //!   release or consume a reference it does not hold (**release/consume of a borrowed value**: the
@@ -361,9 +361,8 @@ fn verify_fn(func: &LinFunction, out: &mut Vec<ExactViolation>, cov: &mut Covera
     }
     let order: Vec<BlockId> = func.blocks.iter().map(|b| b.id).filter(|id| reachable.contains(id)).collect();
 
-    // Function-entry state: parameters. A function-typed parameter is owned by the callee (the
-    // caller retains a borrowed closure, or moves a fresh one, and the callee releases it at exit);
-    // every other parameter is a borrow.
+    // Function-entry state: every parameter is a borrow, a function-typed one included (the caller keeps its
+    // reference across the call; a callee that keeps a callback retains it first).
     let mut init = State::new();
     for (t, ty) in &func.params {
         if is_tracked_ty(ty) && (is_concrete_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
@@ -859,12 +858,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
 
             Instruction::Call { dst, callee, args, ret_ty } => {
-                // A Lin function (direct or through a closure) releases its function-typed
-                // parameters at exit; a runtime symbol called by name (`lin_stream_for`, ...) only
-                // borrows them.
-                // Whether a runtime symbol keeps or only borrows a callback is per symbol (`lin_iter`
-                // and the stream builders keep it, `lin_stream_for` does not; see `param_conv`), so a
-                // function argument to one is not judged either way.
+                // A Lin function (direct or through a closure) only borrows its function-typed arguments.
+                // Whether a runtime symbol called by name keeps or only borrows a callback is per symbol
+                // (`lin_iter` and the stream builders keep it, `lin_stream_for` does not), so a function
+                // argument to one is not judged either way.
                 let runtime_symbol = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_"));
                 // The runtime symbols the lowerer emits by name that take over a reference.
                 if let CallTarget::Named(n) = callee {
