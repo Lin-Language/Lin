@@ -60,11 +60,13 @@ pub trait StreamSource: Send {
     /// explicit `close()` or by the finalizer.
     fn close(&mut self);
 
-    /// True when the stream may be shared across a thread boundary: a plain OS source
-    /// (file/tcp/process/stdin), or a closure-free adapter (`lines`, `chunks`, `take`, `drop`,
-    /// codecs, `concat`, csv/tar/files readers, sinks) whose upstream is itself transferable.
-    /// Adapters that wrap a Lin closure (`map`, `filter`, `flatMap`, ...) and the rest keep the
-    /// default `false` (they would run a non-atomically-refcounted closure env on two threads).
+    /// True when the stream may be shared across a thread boundary: a bare OS source
+    /// (file/tcp/process/stdin), or an adapter that is provably stateless and holds nothing shared
+    /// (`lines`, `chunks`, `take`, `drop`, codecs, `concat`, `count`, `manifest`, csv rows, write
+    /// sinks) over a transferable upstream. Everything else keeps the default `false`: adapters
+    /// that wrap a Lin closure (`map`, `filter`, `flatMap`, ...), that hold Lin values
+    /// (`sliding`, `dedup`, csv records' shared header keys), or that share a driver's cursor
+    /// (tar entries and bodies, `files`).
     fn is_transferable(&self) -> bool {
         false
     }
@@ -2595,9 +2597,6 @@ struct BoundedSource {
 }
 unsafe impl Send for BoundedSource {}
 impl StreamSource for BoundedSource {
-    fn is_transferable(&self) -> bool {
-        self.state.lock().map(|st| st.up.is_transferable()).unwrap_or(false)
-    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let mut st = self.state.lock().unwrap();
         if st.current_entry_remaining == 0 {
@@ -2792,9 +2791,6 @@ impl FilesSource {
     }
 }
 impl StreamSource for FilesSource {
-    fn is_transferable(&self) -> bool {
-        self.up.is_transferable()
-    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         use crate::map::{lin_map_alloc, lin_map_set};
         use crate::string::lin_string_release;
@@ -3012,9 +3008,6 @@ struct TarBodySource {
 unsafe impl Send for TarBodySource {}
 
 impl StreamSource for TarBodySource {
-    fn is_transferable(&self) -> bool {
-        self.state.lock().map(|st| st.up.is_transferable()).unwrap_or(false)
-    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let mut st = self.state.lock().unwrap();
         // Generation check: if the archive has advanced, this body is expired.
@@ -3065,9 +3058,6 @@ struct TarEntriesSource {
 unsafe impl Send for TarEntriesSource {}
 
 impl StreamSource for TarEntriesSource {
-    fn is_transferable(&self) -> bool {
-        self.state.lock().map(|st| st.up.is_transferable()).unwrap_or(false)
-    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let mut st = self.state.lock().unwrap();
         // Skip any unread bytes of the previous entry's body + tar padding.
@@ -3655,9 +3645,6 @@ unsafe fn record_to_object_projected(proj: &[(usize, *mut crate::string::LinStri
 }
 
 impl StreamSource for CsvRecordsSource {
-    fn is_transferable(&self) -> bool {
-        self.inner.is_transferable()
-    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if !self.header_done {
             self.header_done = true;

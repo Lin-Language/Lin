@@ -255,24 +255,16 @@ pub unsafe extern "C" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
     let env_ptr = *(thunk.add(16) as *const *mut u8);
     let cap_desc = *(thunk.add(40) as *const *const u8);
 
-    if !crate::transfer::env_is_transferable(env_ptr, cap_desc) {
-        // Run inline (sound fallback). We still want fault isolation even inline, so wrap it.
-        let outcome = crate::fault::with_async_boundary(|| {
-            let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
-            call(env_ptr)
-        });
-        return match outcome {
-            Ok(v) => lin_make_promise(v),
-            Err(msg) => lin_make_promise(make_error_tagged(&msg)),
-        };
-    }
-
-    // Deep-copy the env so the worker owns a private graph (null env → null, no copy needed). A
-    // capture that cannot cross (a composed Stream inside a captured value) resolves the promise to
-    // an Error; the partial copy has already been released.
-    let env_copy = match crate::transfer::transfer_clone_env_checked(env_ptr, cap_desc) {
-        Ok(c) => c,
-        Err(msg) => return lin_make_promise(make_error_tagged(&msg)),
+    // Deep-copy the env so the worker owns a private graph (null env -> null, no copy needed). When
+    // the env cannot be copied -- a non-transferable capture, or a captured value holding a Stream
+    // that cannot cross (the partial copy is already released) -- run inline, the sound fallback.
+    let env_copy = if crate::transfer::env_is_transferable(env_ptr, cap_desc) {
+        crate::transfer::transfer_clone_env_checked(env_ptr, cap_desc).ok()
+    } else {
+        None
+    };
+    let Some(env_copy) = env_copy else {
+        return run_thunk_inline(fn_ptr, env_ptr);
     };
     // env_size for releasing the copy on the worker: 8 + count*8, recovered from the descriptor.
     let env_size: u64 = if env_copy.is_null() {
@@ -744,20 +736,13 @@ pub unsafe extern "C" fn lin_pool_async_one(pool: *mut LinThreadPool, thunk: *mu
     let env_ptr = *(thunk.add(16) as *const *mut u8);
     let cap_desc = *(thunk.add(40) as *const *const u8);
 
-    if !crate::transfer::env_is_transferable(env_ptr, cap_desc) {
-        let outcome = crate::fault::with_async_boundary(|| {
-            let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
-            call(env_ptr)
-        });
-        return match outcome {
-            Ok(v) => lin_make_promise(v),
-            Err(msg) => lin_make_promise(make_error_tagged(&msg)),
-        };
-    }
-
-    let env_copy = match crate::transfer::transfer_clone_env_checked(env_ptr, cap_desc) {
-        Ok(c) => c,
-        Err(msg) => return lin_make_promise(make_error_tagged(&msg)),
+    let env_copy = if crate::transfer::env_is_transferable(env_ptr, cap_desc) {
+        crate::transfer::transfer_clone_env_checked(env_ptr, cap_desc).ok()
+    } else {
+        None
+    };
+    let Some(env_copy) = env_copy else {
+        return run_thunk_inline(fn_ptr, env_ptr);
     };
     let env_size: u64 = if env_copy.is_null() {
         0
@@ -793,6 +778,19 @@ unsafe fn call_worker_handler(fn_ptr: *mut u8, env_ptr: *mut u8, has_env: u8, ms
     } else {
         let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
         call(msg)
+    }
+}
+
+/// Run an async thunk on the calling thread (the fallback when its env cannot be copied for a
+/// worker), still isolating faults into an `Error` result.
+unsafe fn run_thunk_inline(fn_ptr: *mut u8, env_ptr: *mut u8) -> *mut LinPromise {
+    let outcome = crate::fault::with_async_boundary(|| {
+        let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
+        call(env_ptr)
+    });
+    match outcome {
+        Ok(v) => lin_make_promise(v),
+        Err(msg) => lin_make_promise(make_error_tagged(&msg)),
     }
 }
 

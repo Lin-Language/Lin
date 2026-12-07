@@ -8638,9 +8638,14 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
 fn test_worker_does_not_leak_per_message() {
     // The worker loop must release the transferred message and the reply of every request/message,
     // including a forwarding handler whose reply is the message's own box (`m => m`).
-    for (handler, tag) in [("n => n", "fwd"), ("n => [1, 2, 3]", "fresh")] {
+    for (handler, tag) in [
+        ("n => n", "fwd"),
+        ("n => if length(n) > 1 then n else [0]", "cond"),
+        ("n => [1, 2, 3]", "fresh"),
+    ] {
         let prog = |n: u32| format!(r#"import {{ worker, request, message, close }} from "std/async"
 import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
 
 val w = worker({handler}, () => null)
 range(0, {n}).for(i => message(w, [i, i]))
@@ -8653,6 +8658,30 @@ close(w)
         ) else { return };
         assert_eq!(a, b, "{tag}: live allocations grew with message count ({a} -> {b}): per-message leak");
     }
+}
+
+#[test]
+fn test_worker_forwarded_reply_carries_its_own_payload_reference() {
+    // `reply == msg`: a forwarding handler returns the message's own box shell with the payload
+    // retained. The worker must free the shell once and drop the extra payload reference once, and
+    // the requester's copy must stay intact (run under ASan in CI to catch an over/under release).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+import { length } from "std/array"
+
+val fwd = worker(m => m, () => null)
+val cond = worker(m => if length(m) > 1 then m else [0], () => null)
+val a = request(fwd, [1, 2, 3])
+val b = request(cond, [4, 5])
+val c = request(cond, [6])
+close(fwd)
+close(cond)
+print(toString(a))
+print(toString(b))
+print(toString(c))
+"#);
+    assert_eq!(output, vec!["[1, 2, 3]", "[4, 5]", "[0]"]);
 }
 
 #[test]

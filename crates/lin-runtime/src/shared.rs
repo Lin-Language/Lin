@@ -124,19 +124,32 @@ pub unsafe extern "C-unwind" fn lin_shared_with_lock(s: *const u8, f: *mut u8) -
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Call f(env, inner); f may mutate `inner` in place.
         let call: unsafe extern "C-unwind" fn(*mut u8, *mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
-        let result = call(env_ptr, inner);
-        // Deep-copy f's result OUT (independent of the box; if f returned the inner value itself,
-        // the copy makes mutating the returned value harmless to the box), then release f's owned
-        // +1 -- also under the lock, as it may alias the inner value, whose non-atomic refcount
-        // other `withLock` callers mutate.
-        let copy = crate::transfer::lin_transfer_clone(result as *const u8);
-        if !result.is_null() && result == inner {
-            // f forwarded the borrowed inner box: same shell (owned by the Shared) but its payload
-            // was retained for the return, so drop just that extra reference.
-            crate::tagged::release_tagged_payload_pub(&*(result as *const crate::tagged::TaggedVal));
-        } else {
-            crate::tagged::lin_tagged_release(result);
+        // Owns f's +1 result until it is released: if the copy-out below faults, the unwind drops
+        // this guard, which releases `result` (a forwarded inner box releases only its payload
+        // reference; the shell belongs to the Shared).
+        struct ResultGuard {
+            result: *mut u8,
+            inner: *mut u8,
         }
+        impl Drop for ResultGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.result.is_null() && self.result == self.inner {
+                        crate::tagged::release_tagged_payload_pub(&*(self.result as *const crate::tagged::TaggedVal));
+                    } else {
+                        crate::tagged::lin_tagged_release(self.result);
+                    }
+                }
+            }
+        }
+        let result = call(env_ptr, inner);
+        let guard_result = ResultGuard { result, inner };
+        // Deep-copy f's result OUT (independent of the box; if f returned the inner value itself,
+        // the copy makes mutating the returned value harmless to the box); then the guard releases
+        // f's owned +1 -- still under the lock, as it may alias the inner value, whose non-atomic
+        // refcount other `withLock` callers mutate.
+        let copy = crate::transfer::lin_transfer_clone(result as *const u8);
+        drop(guard_result);
         copy
     }));
     drop(guard);

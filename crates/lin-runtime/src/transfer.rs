@@ -401,7 +401,7 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
     }
 }
 
-const STREAM_FAIL_MSG: &str = "a Stream built with map/filter/flatMap or another closure-carrying adapter cannot cross a thread boundary; only file, network, process and stdin streams, and closure-free adapters over them (lines, chunks, take, drop, codecs, concat, csv/tar readers, sinks), can";
+const STREAM_FAIL_MSG: &str = "this Stream cannot cross a thread boundary; only file/network/process/stdin streams (and simple closure-free adapters over them) can";
 const FUNCTION_FAIL_MSG: &str = "a function value inside a transferred value captures a mutable variable or a moved resource (a Stream) and cannot cross a thread boundary";
 
 thread_local! {
