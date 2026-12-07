@@ -262,12 +262,15 @@ re-widens to `V | Null`, which is a usability nit, never an unsound type.
 
 An integer-keyed map yields integer keys, so they work directly in arithmetic and
 to re-index the map. `fromEntries` is the inverse of `entries` and round-trips the
-map type, integer keys included. The callback form of `entries` destructures each
-pair with its native types:
+map type, integer keys included. `invert` swaps keys and values; it only accepts a
+map whose values are themselves a valid key type (`String` or an integer), so
+inverting a `{ String: Int32[] }` is a compile error. The callback form of `entries`
+destructures each pair with its native types:
 
 ```lin
 import { print } from "std/io"
-import { keys, values, entries, fromEntries } from "std/object"
+import { keys, values, entries, fromEntries, invert } from "std/object"
+import { map } from "std/iter"
 
 var temps: { UInt8: Float64 } = {}
 temps[3] = 21.5
@@ -282,6 +285,10 @@ print(temps[ks[0]] ?? 0.0)              // 21.5
 temps.entries(([day, t]) => print("day ${ day }: ${ t * 2.0 }"))
 
 val copy: { UInt8: Float64 } = temps.entries().fromEntries()
+
+val codes: { String: UInt8 } = temps.keys().map(d => ["day${ d }", d]).fromEntries()
+val byCode: { UInt8: String } = codes.invert()
+print(byCode[10] ?? "none")             // day10
 ```
 
 A plain record or an `AnyVal` object is accepted too: its keys are `String` and

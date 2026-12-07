@@ -44634,6 +44634,60 @@ chain({ "name": "n", "addr": null })
     }
 }
 
+// std/object `invert` is an overload set over the map's VALUE type (one member per valid key type:
+// String + the integer families), so inverting a map whose values cannot be keys is a compile-time
+// `no matching overload`, not a runtime failure.
+#[test]
+fn test_object_invert_rejects_non_key_value_type() {
+    let (ok, output) = check_source(r#"import { invert } from "std/object"
+val tags: { String: Int32[] } = { "a": [1] }
+val inv = tags.invert()
+"#);
+    assert!(!ok, "expected a type error inverting a map with Int32[] values, got Ok");
+    assert!(output.contains("no matching overload"), "expected `no matching overload`, got:\n{}", output);
+
+    let (ok, output) = check_source(r#"import { invert } from "std/object"
+val m: { String: Float64 } = { "a": 1.5 }
+val inv = m.invert()
+"#);
+    assert!(!ok, "expected a type error inverting a map with Float64 values, got Ok");
+    assert!(output.contains("no matching overload"), "expected `no matching overload`, got:\n{}", output);
+}
+
+#[test]
+fn test_object_invert_round_trips_native_types() {
+    let output = run(r#"import { invert } from "std/object"
+import { print } from "std/io"
+val inv = { 0: "r", 1: "o" }.invert()
+val r: Int32 = inv["r"] ?? -1
+print(r + 1)
+val ages: { String: Int32 } = { "ann": 30 }
+print(ages.invert()[30] ?? "none")
+print({ 0: "r", 1: "o" }.invert().invert() == { 0: "r", 1: "o" })
+"#);
+    assert_eq!(output, vec!["1", "ann", "true"]);
+}
+
+// A GENERIC overload set with three or more members: each member's type parameters must bind its
+// OWN quantified ids. They were recorded per binding NAME, so every member's body re-bound the
+// last member's ids and the overloads' slots got cross-wired (`g(e)` reported "expected
+// `{ String: Boolean }`").
+#[test]
+fn test_generic_overload_set_of_three_resolves_each_member() {
+    let output = run(r#"import { print } from "std/io"
+val g = <K>(obj: { K: String }): Int32 => 1
+val g = <K>(obj: { K: Int32 }): Int32 => 2
+val g = <K>(obj: { K: Boolean }): Int32 => 3
+val e: { String: String } = {}
+val i: { String: Int32 } = {}
+val b: { String: Boolean } = {}
+print(g(e))
+print(g(i))
+print(g(b))
+"#);
+    assert_eq!(output, vec!["1", "2", "3"]);
+}
+
 #[test]
 fn lin_version_without_argument_prints_the_version() {
     let out = Command::new(lin_bin()).arg("version").output().expect("failed to invoke lin");
