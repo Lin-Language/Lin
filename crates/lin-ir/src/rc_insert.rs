@@ -111,6 +111,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
         any_alias: !closed_world || imported.get(crate::box_shell::ANY_ALIAS_KEY).copied().unwrap_or(false) || module.functions.iter().any(|f| f.ret_may_alias),
     };
     let writes = crate::rc_elide::Writes::build(module);
+    let mut residual = (0usize, 0usize, 0usize, 0usize);
     for f in &mut module.functions {
         let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
         let go = k.only.as_ref().is_none_or(|o| nm.contains(o.as_str())) && k.skip.as_ref().is_none_or(|o| !nm.contains(o.as_str()));
@@ -118,6 +119,17 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             continue;
         }
         run_fn(f, &mut stats, &arity, &writes);
+        // the residual is counted BEFORE the measurement switch strips it
+        if k.stats {
+            let (a, b, c, d) = residual_counts(f);
+            residual.0 += a;
+            residual.1 += b;
+            residual.2 += c;
+            residual.3 += d;
+        }
+        if no_lowerer_rc() {
+            strip_lowerer_rc(f);
+        }
         if k.dump.as_ref().is_some_and(|w| nm.contains(w.as_str())) {
             eprintln!("=== rc_insert fn {nm} ===");
             for b in &f.blocks {
@@ -126,28 +138,6 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
                     eprintln!("    {}", format!("{i:?}").chars().take(400).collect::<String>());
                 }
                 eprintln!("    term: {:?}", b.terminator);
-            }
-        }
-    }
-    // `LIN_NO_LOWERER_RC=1` (measurement only): drop the RC instructions the lowerer placed on the classes the pass did
-    // NOT take, so what still breaks (a leak, a use after free) is exactly what depends on the hand-placed RC
-    // (see ADR-126, 9n). Done after the analysis, which reads those instructions as evidence.
-    if std::env::var_os("LIN_NO_LOWERER_RC").is_some() {
-        for f in &mut module.functions {
-            let taken = f.rc_taken.clone();
-            for b in &mut f.blocks {
-                b.instructions.retain(|i| {
-                    let subject = match i {
-                        Instruction::Retain { val, .. }
-                        | Instruction::Release { val, .. }
-                        | Instruction::ReleaseIfDistinct { val, .. }
-                        | Instruction::ReleaseRawIfDistinct { val, .. }
-                        | Instruction::FreeBoxShell { val }
-                        | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
-                        _ => return true,
-                    };
-                    taken.contains(&subject)
-                });
             }
         }
     }
@@ -161,7 +151,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             "[rc-insert] classes {} taken {} (unions {} taken {}) (inserted {} retain / {} release, stripped {}); untaken: {:?}",
             stats.classes, stats.taken, stats.union_classes, stats.union_taken, stats.retains, stats.releases, stats.stripped, stats.reasons
         );
-        let (pass_rc, lowerer_rc, tco_fns, tco_heuristic) = residual_counts(module);
+        let (pass_rc, lowerer_rc, tco_fns, tco_heuristic) = residual;
         // Counted right after the pass, BEFORE `rc_elide` removes pairs. A parameter slot whose class is taken but
         // immortal (a literal) is not an exact slot, so codegen does drive it through the heuristic back edge and it
         // is counted as such.
@@ -170,12 +160,55 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
     stats
 }
 
-/// What of the lowerer's hand-placed RC survives the pass: (RC instructions on temps of taken classes, RC instructions
-/// on every other temp, functions with a self tail call, of those with a parameter slot the pass does not drive).
-fn residual_counts(module: &LinModule) -> (usize, usize, usize, usize) {
+/// What of the lowerer's hand-placed RC survives the pass, for one function: (RC instructions on temps of taken
+/// classes, RC instructions on every other temp, 1 if it has a self tail call, 1 if it also has a parameter slot the
+/// pass does not drive).
+fn residual_counts(f: &LinFunction) -> (usize, usize, usize, usize) {
     let (mut taken, mut left, mut tco, mut heur) = (0, 0, 0, 0);
-    for f in &module.functions {
-        for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+    for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        let subject = match i {
+            Instruction::Retain { val, .. }
+            | Instruction::Release { val, .. }
+            | Instruction::ReleaseIfDistinct { val, .. }
+            | Instruction::ReleaseRawIfDistinct { val, .. }
+            | Instruction::FreeBoxShell { val }
+            | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
+            Instruction::CloneBox { src, .. } => *src,
+            _ => continue,
+        };
+        if f.rc_taken.contains(&subject) {
+            taken += 1;
+        } else {
+            left += 1;
+        }
+    }
+    if f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+        tco += 1;
+        let driven = f.user_params().iter().enumerate().all(|(idx, (p, _))| !f.rc_taken.contains(p) && !is_class_temp(f, *p) || f.tco_exact_slots.contains(&idx));
+        if !driven {
+            if why_on() {
+                eprintln!("[rc-why] heuristic back edge: {}", f.name.as_deref().unwrap_or("?"));
+            }
+            heur += 1;
+        }
+    }
+    (taken, left, tco, heur)
+}
+
+/// `LIN_NO_LOWERER_RC=1` (measurement only; exactly the value `1`).
+fn no_lowerer_rc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LIN_NO_LOWERER_RC").is_ok_and(|v| v == "1"))
+}
+
+/// Measurement only: drop every RC instruction the lowerer placed on a temp of a class the pass did NOT take in a
+/// function the pass ran on (an untaken `CloneBox` becomes a plain `Copy`, so the consumers share the one box), so
+/// what still fails (a leak, a use after free) is what depends on the hand-placed RC. Done after the analysis, which
+/// reads those instructions as evidence.
+fn strip_lowerer_rc(f: &mut LinFunction) {
+    let taken = f.rc_taken.clone();
+    for b in &mut f.blocks {
+        b.instructions.retain(|i| {
             let subject = match i {
                 Instruction::Retain { val, .. }
                 | Instruction::Release { val, .. }
@@ -183,27 +216,18 @@ fn residual_counts(module: &LinModule) -> (usize, usize, usize, usize) {
                 | Instruction::ReleaseRawIfDistinct { val, .. }
                 | Instruction::FreeBoxShell { val }
                 | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
-                Instruction::CloneBox { src, .. } => *src,
-                _ => continue,
+                _ => return true,
             };
-            if f.rc_taken.contains(&subject) {
-                taken += 1;
-            } else {
-                left += 1;
-            }
-        }
-        if f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
-            tco += 1;
-            let driven = f.user_params().iter().enumerate().all(|(idx, (p, _))| !f.rc_taken.contains(p) && !is_class_temp(f, *p) || f.tco_exact_slots.contains(&idx));
-            if !driven {
-                if why_on() {
-                    eprintln!("[rc-why] heuristic back edge: {}", f.name.as_deref().unwrap_or("?"));
+            taken.contains(&subject)
+        });
+        for i in &mut b.instructions {
+            if let Instruction::CloneBox { dst, src, .. } = i {
+                if !taken.contains(src) {
+                    *i = Instruction::Copy { dst: *dst, src: *src };
                 }
-                heur += 1;
             }
         }
     }
-    (taken, left, tco, heur)
 }
 
 fn why_on() -> bool {
