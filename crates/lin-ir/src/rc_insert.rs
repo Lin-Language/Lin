@@ -1071,6 +1071,7 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_map_get_or_insert_array",
     "lin_stream_cycle",
     "lin_stream_repeat",
+    "lin_tagged_sort_cmp",
 ];
 
 fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use {

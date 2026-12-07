@@ -971,6 +971,7 @@ version = "1.3.0"
 dependencies = [
  "clap",
  "glob",
+ "libc",
  "lin-check",
  "lin-common",
  "lin-compile",

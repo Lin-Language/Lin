@@ -1792,7 +1792,8 @@ fn is_atomic(expr: &Expr) -> bool {
         | Expr::BoolLit(..)
         | Expr::NullLit(..)
         | Expr::Ident(..)
-        | Expr::StringInterp(..) => true,
+        | Expr::StringInterp(..)
+        | Expr::TypeRef(..) => true,
         Expr::BinaryOp { left, right, .. } => is_atomic(left) && is_atomic(right),
         Expr::Coalesce { left, right, .. } => is_atomic(left) && is_atomic(right),
         Expr::UnaryOp { operand, .. } => is_atomic(operand),
@@ -1835,6 +1836,7 @@ fn fmt_inline(expr: &Expr) -> String {
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::NullLit(_) => "null".to_string(),
         Expr::Ident(name, _) => name.clone(),
+        Expr::TypeRef(ty, _, _) => fmt_type(ty),
         Expr::StringInterp(parts, _) => fmt_interp(parts),
         Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => fmt_negation(operand, fmt_inline),
         Expr::BinaryOp { left, op, right, .. } => {
@@ -2053,6 +2055,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::NullLit(_) => "null".to_string(),
         Expr::Ident(name, _) => name.clone(),
+        Expr::TypeRef(ty, _, _) => fmt_type(ty),
         Expr::StringInterp(parts, _) => fmt_interp(parts),
 
         Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => fmt_negation(operand, |e| fmt_expr(e, false, ind)),

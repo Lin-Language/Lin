@@ -44475,6 +44475,42 @@ nested(m)
     }
 }
 
+/// #395: a union-receiver read with a dynamic (literal-union or `String`) key bound to an `Addr | Null` is a fresh +1 box on
+/// every arm; the lowerer used to treat a literal-union key as a borrow, clone the box and leak the original per read.
+#[test]
+fn test_union_receiver_dynamic_key_nullable_record_no_leak() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Addr = { "street": String }
+type NP = { "name": String, "addr": Addr | Null }
+type Err = { "error": String }
+val lit = (person: NP | Err, k: "addr" | "name"): Null =>
+  val a: Addr | Null = person[k]
+  match a
+    is Null => print("null")
+    else => print(a["street"])
+  null
+val dyn = (person: NP | Err, k: String): Null =>
+  val a: Addr | Null = person[k]
+  match a
+    is Null => print("null")
+    else => print(a["street"])
+  null
+val p: NP | Err = { "name": "n", "addr": { "street": "s1" } }
+val e: NP | Err = { "error": "e" }
+range(0, 3).for(i => lit(p, "addr"))
+range(0, 3).for(i => dyn(p, "addr"))
+lit(e, "addr")
+dyn(e, "addr")
+"#;
+    let want: Vec<String> = ["s1", "s1", "s1", "s1", "s1", "s1", "null", "null"].iter().map(|s| s.to_string()).collect();
+    for (asan, insert) in [(true, false), (true, true)] {
+        if let Some(out) = run_asan_case(src, asan, insert, true) {
+            assert_eq!(out, want, "asan={asan} insert={insert}");
+        }
+    }
+}
+
 /// #375 review: the record split must only fire when BOTH sides are confirmed after seeding. A boxed
 /// union-receiver `Index` result (`person["addr"]`) meeting a packed record across a phi, in either
 /// direction, must be converted, never read as a raw pointer.
@@ -44607,4 +44643,538 @@ print(toString(early(x => x + 1, -1)))
             assert_eq!(out, want, "asan={asan}");
         }
     }
+}
+
+// ADR-127: `sortBy` keys must be orderable. An object key (or an array of objects) would compare
+// equal to every other key at runtime and silently keep the input order, so it is a compile error.
+#[test]
+fn test_sortby_object_key_is_compile_error() {
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+type P = { "name": String, "meta": { "age": Int32 } }
+val ps: P[] = [{ "name": "a", "meta": { "age": 1 } }]
+val s = ps.sortBy(p => p["meta"])
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+val ps = [{ "name": "a" }, { "name": "b" }]
+val s = sortBy(ps, p => [p])
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+
+    // A full call written with a trailing comma is checked too.
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+val ps = [{ "name": "a" }, { "name": "b" }]
+val s = sortBy(ps, p => p,)
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+}
+
+// A union key with an orderable member (`Int64 | Error` from std/time `parse`) is accepted.
+#[test]
+fn test_sortby_accepts_value_or_error_key() {
+    let out = run(r#"import { print } from "std/io"
+import { sortBy } from "std/array"
+import { parse } from "std/time"
+print(["2020", "2019", "2021"].sortBy(s => parse(s, "%Y")))
+"#);
+    assert_eq!(out, vec![r#"["2019", "2020", "2021"]"#]);
+}
+
+// Orderable keys (boolean, tuple) on monomorphised typed records sort for real.
+#[test]
+fn test_sortby_boolean_and_tuple_keys() {
+    let out = run(r#"import { print } from "std/io"
+import { sortBy } from "std/array"
+import { map } from "std/iter"
+type P = { "first": String, "last": String, "on": Boolean }
+val ps: P[] = [
+  { "first": "Zed", "last": "Smith", "on": true },
+  { "first": "Ann", "last": "Smith", "on": false },
+  { "first": "Bob", "last": "Jones", "on": true }
+]
+print(ps.sortBy(p => p["on"]).map(p => p["first"]))
+print(ps.sortBy(p => [p["last"], p["first"]]).map(p => p["first"]))
+"#);
+    assert_eq!(out, vec![r#"["Ann", "Zed", "Bob"]"#, r#"["Bob", "Ann", "Zed"]"#]);
+}
+
+// std/object `invert` is an overload set over the map's VALUE type (one member per valid key type:
+// String + the integer families), so inverting a map whose values cannot be keys is a compile-time
+// `no matching overload`, not a runtime failure.
+#[test]
+fn test_object_invert_rejects_non_key_value_type() {
+    let (ok, output) = check_source(r#"import { invert } from "std/object"
+val tags: { String: Int32[] } = { "a": [1] }
+val inv = tags.invert()
+"#);
+    assert!(!ok, "expected a type error inverting a map with Int32[] values, got Ok");
+    assert!(output.contains("no matching overload"), "expected `no matching overload`, got:\n{}", output);
+
+    let (ok, output) = check_source(r#"import { invert } from "std/object"
+val m: { String: Float64 } = { "a": 1.5 }
+val inv = m.invert()
+"#);
+    assert!(!ok, "expected a type error inverting a map with Float64 values, got Ok");
+    assert!(output.contains("no matching overload"), "expected `no matching overload`, got:\n{}", output);
+}
+
+#[test]
+fn test_object_invert_round_trips_native_types() {
+    let output = run(r#"import { invert } from "std/object"
+import { print } from "std/io"
+val inv = { 0: "r", 1: "o" }.invert()
+val r: Int32 = inv["r"] ?? -1
+print(r + 1)
+val ages: { String: Int32 } = { "ann": 30 }
+print(ages.invert()[30] ?? "none")
+print({ 0: "r", 1: "o" }.invert().invert() == { 0: "r", 1: "o" })
+"#);
+    assert_eq!(output, vec!["1", "ann", "true"]);
+}
+
+// A GENERIC overload set with three or more members: each member's type parameters must bind its
+// OWN quantified ids. They were recorded per binding NAME, so every member's body re-bound the
+// last member's ids and the overloads' slots got cross-wired (`g(e)` reported "expected
+// `{ String: Boolean }`").
+#[test]
+fn test_generic_overload_set_of_three_resolves_each_member() {
+    let output = run(r#"import { print } from "std/io"
+val g = <K>(obj: { K: String }): Int32 => 1
+val g = <K>(obj: { K: Int32 }): Int32 => 2
+val g = <K>(obj: { K: Boolean }): Int32 => 3
+val e: { String: String } = {}
+val i: { String: Int32 } = {}
+val b: { String: Boolean } = {}
+print(g(e))
+print(g(i))
+print(g(b))
+"#);
+    assert_eq!(output, vec!["1", "2", "3"]);
+}
+
+#[test]
+fn lin_version_without_argument_prints_the_version() {
+    let out = Command::new(lin_bin()).arg("version").output().expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = format!("lin {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want);
+    let flag = Command::new(lin_bin()).arg("--version").output().expect("failed to invoke lin");
+    assert_eq!(String::from_utf8_lossy(&flag.stdout).trim(), want);
+}
+
+#[test]
+fn lin_update_refuses_a_dev_build() {
+    // target/debug/lin is a cargo build: both self-update entry points must refuse before any
+    // network access, and must not touch the binary.
+    for args in [&["update"][..], &["version", "latest"], &["version", "1.2.1"]] {
+        let out = Command::new(lin_bin()).args(args).output().expect("failed to invoke lin");
+        assert!(!out.status.success(), "{args:?} should fail on a dev build");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("development build") && err.contains("cargo build"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn lin_version_rejects_a_malformed_version() {
+    let out = Command::new(lin_bin()).args(["version", "1.3"]).output().expect("failed to invoke lin");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a version"));
+}
+
+// ADR-128: `is` with a string/integer literal type narrows a `String`/`Int32` (or `String | X`)
+// to the literal(s), and the runtime test compares the VALUE (a literal type has no tag of its own).
+#[test]
+fn test_is_literal_type_narrows_string() {
+    let out = run(r#"
+import { print } from "std/io"
+type StopId = "r" | "o" | "y" | "g" | "b" | "v"
+val viaIf = (c: String): StopId | Null => if c is StopId then c else null
+val viaMatch = (c: String): StopId | Null =>
+  match c
+    is StopId => c
+    else => null
+val viaLit = (c: String): StopId | Null =>
+  match c
+    is "r" => c
+    is "o" => c
+    else => null
+val ifLit = (c: String): StopId | Null => if c is "g" then c else null
+val nullable = (c: String | Null): StopId | Null => if c is StopId then c else null
+val asBool = (c: String): Boolean => c is StopId
+val litBool = (c: String): Boolean => c is "rb"
+val intLit = (n: Int32): Boolean => n is 3
+print(viaIf("r"))
+print(viaIf("x"))
+print(viaMatch("o"))
+print(viaMatch("x"))
+print(viaLit("o"))
+print(viaLit("y"))
+print(ifLit("g"))
+print(ifLit("r"))
+print(nullable(null))
+print(nullable("y"))
+print(nullable("q"))
+print(asBool("b"))
+print(asBool("x"))
+print(litBool("rb"))
+print(litBool("r"))
+print(intLit(3))
+print(intLit(4))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "r", "null", "o", "null", "o", "null", "g", "null", "null", "y", "null", "true", "false", "true",
+            "false", "true", "false",
+        ]
+    );
+}
+
+// ADR-128: a `String` read at the literal union it was narrowed to is boxed with its own reference
+// to the string. Stored into arrays (borrowed param, split elements, flatMap) it must not alias the
+// caller's string: this double-freed ("refcount underflow") before the read took a reference.
+#[test]
+fn test_is_literal_narrowed_string_stored_in_arrays() {
+    let out = run(r#"
+import { print } from "std/io"
+import { split } from "std/string"
+import { map, flatMap } from "std/iter"
+import { compact } from "std/array"
+type StopId = "r" | "o" | "y" | "g" | "b" | "v"
+val one = (c: String): StopId[] =>
+  match c
+    is StopId => [c]
+    else => []
+val viaFlat = (s: String): StopId[] => s.split("").flatMap(one)
+val viaLambda = (s: String): StopId[] =>
+  s.split("").flatMap(c =>
+    match c
+      is StopId => [c]
+      else => []
+  )
+val viaCompact = (s: String): StopId[] =>
+  s.split("").map(c =>
+    match c
+      is StopId => c
+      else => null
+  ).compact()
+val target: StopId[] = "roygbx".split("").map(c =>
+  match c
+    is StopId => c
+    else => null
+).compact()
+print(viaFlat("rox"))
+print(viaLambda("goxv"))
+print(viaCompact("byx"))
+print(target)
+"#);
+    assert_eq!(out, vec!["[\"r\", \"o\"]", "[\"g\", \"o\", \"v\"]", "[\"b\", \"y\"]", "[\"r\", \"o\", \"y\", \"g\", \"b\"]"]);
+}
+
+// ADR-128: over a literal-union scrutinee, a literal test narrows the else branch / later arms to
+// the remaining members.
+#[test]
+fn test_is_literal_narrows_literal_union_remainder() {
+    let out = run(r#"
+import { print } from "std/io"
+type StopId = "r" | "o" | "y"
+val name = (c: StopId): String =>
+  match c
+    is "r" => "red"
+    else =>
+      val rest: "o" | "y" = c
+      rest
+val flip = (c: StopId): "o" | "y" => if c is "r" then "o" else c
+print(name("r"))
+print(name("y"))
+print(flip("r"))
+print(flip("y"))
+"#);
+    assert_eq!(out, vec!["red", "y", "o", "y"]);
+}
+
+// ADR-128: the narrowed literal type is still checked — a non-member literal is rejected, and the
+// un-narrowed else branch keeps `String`.
+#[test]
+fn test_is_literal_narrowing_still_rejects() {
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId =>
+  if c is StopId then c else "x"
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null =>
+  if c is StopId then null else c
+"#);
+    assert!(err.contains("String"), "{err}");
+    let err = run_expect_err(r#"
+val f = (c: String): "r" =>
+  match c
+    is "o" => c
+    else => "r"
+"#);
+    assert!(err.contains("Expected"), "{err}");
+}
+
+// ADR-128: a literal in an `if`/`match` branch, block tail or callback body keeps its literal type
+// when the expected type is a literal union mixed with other members (`StopId | Null`).
+#[test]
+fn test_literal_in_branch_checked_against_expected_literal_union() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type StopId = "r" | "o" | "y"
+type Port = 80 | 443
+val viaIf = (c: String): StopId | Null => if c == "r" then "r" else null
+val viaMatch = (c: String): StopId | Null =>
+  match c
+    is "o" => "o"
+    else => null
+val viaBlock = (c: String): StopId | Null =>
+  val y = "y"
+  if c == y then "y" else if c == "o" then "o" else null
+val port = (n: Int32): Port | Null => if n == 1 then 443 else null
+val direct: StopId | Null = "y"
+val arr: (StopId | Null)[] = ["r", null]
+val mapped: (StopId | Null)[] = ["r", "x"].map(c => if c == "r" then "r" else null)
+print(viaIf("r"))
+print(viaIf("q"))
+print(viaMatch("o"))
+print(viaBlock("y"))
+print(viaBlock("z"))
+print(port(1))
+print(direct)
+print(arr)
+print(mapped)
+"#);
+    assert_eq!(out, vec!["r", "null", "o", "y", "null", "443", "y", "[\"r\", null]", "[\"r\", null]"]);
+}
+
+#[test]
+fn test_literal_in_branch_rejects_non_member() {
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null => if c == "r" then "x" else null
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null =>
+  match c
+    is "r" => "q"
+    else => null
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+}
+
+// `T[].fromJson(v)` / `fromJson(T[], v)`: an array type expression as the fromJson target.
+#[test]
+fn test_from_json_array_type_receiver() {
+    let out = run(r#"
+import { print } from "std/io"
+import { split } from "std/string"
+type StopId = "r" | "o" | "y"
+type Pt = { "x": Int32 }
+print(StopId[].fromJson("roy".split("")))
+print(StopId[].fromJson(["r", "x"]) is Error)
+print(fromJson(StopId[], ["o"]))
+print((Int32 | Null)[].fromJson([1, null]))
+print(Int32[][].fromJson([[1], [2, 3]]))
+print(("a" | "b")[].fromJson(["b"]))
+print(Pt[].fromJson([{ "x": 1 }]))
+val xs = [10, 20]
+print(xs[1])
+val e: Int32[] = []
+print(e)
+"#);
+    assert_eq!(
+        out,
+        vec!["[\"r\", \"o\", \"y\"]", "true", "[\"o\"]", "[1, null]", "[[1], [2, 3]]", "[\"b\"]", "[{\"x\": 1}]", "20", "[]"]
+    );
+}
+
+#[test]
+fn test_from_json_array_type_receiver_errors_and_fmt() {
+    let err = run_expect_err("type S = \"a\"\nval t = S[]\n");
+    assert!(err.contains("is an array type, not a value"), "{err}");
+    let err = run_expect_err("val t = Nope[].fromJson([1])\n");
+    assert!(err.contains("Nope"), "{err}");
+    // The formatter round-trips the type-receiver form, incl. a parenthesised union element.
+    let src = "val a = StopId[].fromJson(x)\nval b = (Int32 | Null)[].fromJson(x)\nval c = fromJson(S[][], x)\n";
+    assert_eq!(fmt(src), src);
+}
+
+// ADR-129: a generic `T | X` parameter unified with a `Y | X` argument binds `T = Y` for any
+// concrete shared member `X` (not only `Null`), in the checker and the monomorphizer alike.
+#[test]
+fn test_generic_union_param_strips_shared_concrete_member() {
+    let out = run(r#"
+import { print } from "std/io"
+import { compact } from "std/array"
+val pick = <T>(x: T | String): T[] => []
+val orElse = <T>(x: T | String, d: T): T =>
+  match x
+    is String => d
+    else => x
+val v: Int32 | String = 1
+val r: Int32[] = pick(v)
+print(r)
+val w: Int32 | String = "no"
+val o: Int32 = orElse(w, 7)
+print(o)
+val w2: Int32 | String = 5
+val o2: Int32 = orElse(w2, 7)
+print(o2 + 1)
+val src: (Int32 | Null)[] = [1, null, 3]
+val b: Int32[] = src.compact()
+print(b)
+"#);
+    assert_eq!(out, vec!["[]", "7", "6", "[1, 3]"]);
+}
+
+// Diagnostics print an array of a union with parentheses: `(Int32 | Null)[]`, not `Int32 | Null[]`.
+#[test]
+fn test_diagnostic_parenthesises_array_of_union() {
+    let err = run_expect_err("val src: (Int32 | Null)[] = [1, null]\nval b: Int32[] = src\n");
+    assert!(err.contains("got (Int32 | Null)[]"), "{err}");
+    assert!(!err.contains("Int32 | Null[]"), "{err}");
+}
+
+// ADR-128: a narrowed `Int32` read at a literal union (`n is Port => n` with `Port = 80000 | 90000`)
+// boxes the integer into a fresh shell (only small integers come from the immortal cache). The
+// box is owned by the read, so it moves into the result instead of being cloned and orphaned
+// (the old shape, `lin_tagged_clone` of an unfreed box, leaked 16 B per call).
+#[test]
+fn test_narrowed_int_literal_union_read_does_not_leak_box() {
+    let src = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+type Port = 80000 | 90000
+val f = (n: Int32): Port | Null => if n is Port then n else null
+var hits = 0
+range(0, 1000).for(i =>
+  if f(80000 + (i % 3) * 10000) != null then hits = hits + 1
+)
+print(hits)
+"#;
+    assert_eq!(run(src), vec!["667"]);
+    let ll = build_ir(src);
+    let start = ll.find("define internal ptr @f(").expect("missing f");
+    let body = &ll[start..];
+    let body = &body[..body.find("\n}").map(|e| e + 2).unwrap_or(body.len())];
+    assert!(!body.contains("lin_tagged_clone"), "the narrowed read's box must move, not be cloned:\n{body}");
+}
+
+// ADR-128: `is <int literal type>` on an `Int64` / `UInt8` / `AnyVal` place tests by value but
+// does not narrow (the literal is an `Int32` at runtime); the matched arm keeps the place's own
+// type, as `if` does, instead of retyping a raw scalar slot as a boxed union.
+#[test]
+fn test_is_int_literal_type_on_non_int32_place_keeps_its_type() {
+    let out = run(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+type Port = 80 | 443
+type Mode = "a" | "b"
+val show64 = (a: Int64): String => match a
+  is Port => "port ${toString(a + 1)}"
+  else => "other ${a}"
+val show8 = (b: UInt8): String => match b
+  is Port => "port ${toString(b)}"
+  else => "other ${b}"
+val showAny = (v: AnyVal): String => match v
+  is Port => "port ${toString(v)}"
+  is Mode => "mode ${toString(v)}"
+  else => "other ${toString(v)}"
+print(show64(80))
+print(show64(81))
+print(show8(80))
+print(show8(7))
+print(showAny(443))
+print(showAny("b"))
+print(showAny(7))
+print(showAny("c"))
+"#);
+    assert_eq!(out, vec!["port 81", "other 81", "port 80", "other 7", "port 443", "mode b", "other 7", "other c"]);
+}
+
+// ADR-128: a literal union reached through aliases (`Wrapped = StopId`) narrows and checks the
+// same as the direct alias: aliases resolve to their structural type before either test runs.
+#[test]
+fn test_literal_union_alias_of_alias_narrows_everywhere() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type StopId = "A" | "B"
+type Wrapped = StopId
+val viaIf = (s: String): Wrapped | Null => if s is Wrapped then s else null
+val viaMatch = (s: String): Wrapped | Null => match s
+  is Wrapped => s
+  else => null
+val viaAnd = (s: String): Boolean => s is Wrapped && s == "A"
+val branch = (n: Int32): Wrapped => if n > 0 then "A" else "B"
+val ids: Wrapped[] = [1, 0].map(n => if n > 0 then "A" else "B")
+print(viaIf("B"))
+print(viaIf("C"))
+print(viaMatch("A"))
+print(viaMatch("Z"))
+print(viaAnd("A"))
+print(viaAnd("B"))
+print(branch(0))
+print(ids)
+"#);
+    assert_eq!(out, vec!["B", "null", "A", "null", "true", "false", "B", "[\"A\", \"B\"]"]);
+}
+
+// ADR-128: a union mixing a literal and a record (`"none" | { "k": Int32 }`) deep-checks the
+// record member's field types: `{ "k": "str" }` is not a `T`, through `if` and `match`.
+#[test]
+fn test_is_mixed_literal_record_union_checks_field_types() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = "none" | { "k": Int32 }
+val viaIf = (v: AnyVal): String => if v is T then "T" else "not T"
+val viaMatch = (v: AnyVal): String => match v
+  is T => "T"
+  else => "not T"
+print(viaIf("none"))
+print(viaIf({ "k": 1 }))
+print(viaIf({ "k": "str" }))
+print(viaIf("other"))
+print(viaMatch({ "k": "str" }))
+print(viaMatch({ "k": 2 }))
+print(viaMatch("nope"))
+"#);
+    assert_eq!(out, vec!["T", "T", "not T", "not T", "not T", "T", "not T"]);
+}
+
+// ADR-128: callbacks keep their literal tails through a block, `??` and an array literal when
+// the expected return mentions a literal type; other tails infer as before.
+#[test]
+fn test_callback_literal_tail_shapes() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type Side = "l" | "r"
+val a: Side[] = [1, 2].map(n =>
+  val big = n > 1
+  if big then "r" else "l"
+)
+val b: Side[][] = [1].map(n => ["l", "r"])
+val c: (Side | Null)[] = ["x"].map(s => null)
+print(a)
+print(b)
+print(c)
+"#);
+    assert_eq!(out, vec!["[\"l\", \"r\"]", "[[\"l\", \"r\"]]", "[null]"]);
+}
+
+// An unknown name in an inline `fromJson` array type is reported at that name, not at the `|`.
+#[test]
+fn test_from_json_array_type_unknown_member_span() {
+    let err = run_expect_err("val v: AnyVal = [1]\nval t = (Nope | Int32)[].fromJson(v)\n");
+    assert!(err.contains("Unknown type 'Nope'"), "{err}");
+    assert!(err.contains(":2:10"), "error should point at `Nope` (col 10): {err}");
 }
