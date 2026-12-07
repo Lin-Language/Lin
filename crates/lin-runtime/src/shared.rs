@@ -126,7 +126,11 @@ pub unsafe extern "C" fn lin_shared_with_lock(s: *const u8, f: *mut u8) -> *mut 
     drop(guard);
     // Deep-copy f's result OUT (independent of the box). If f returned the inner value itself
     // (an alias), the copy makes mutating the returned value harmless to the box.
-    crate::transfer::lin_transfer_clone(result as *const u8)
+    // `f` returned an owned +1; release it once copied (it may alias the inner value, which the
+    // box keeps its own reference to, so this only drops f's +1).
+    let copy = crate::transfer::lin_transfer_clone(result as *const u8);
+    crate::tagged::lin_tagged_release(result);
+    copy
 }
 
 /// Atomic retain of a `Shared` box (the cross-thread-shared refcount). Called when a boxed

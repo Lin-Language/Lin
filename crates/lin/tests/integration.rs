@@ -8513,6 +8513,57 @@ print(toString(count))
 }
 
 #[test]
+fn test_worker_reply_is_independent_copy_of_worker_state() {
+    // Regression: a handler that returns the `var` it also keeps used to hand the SAME refcounted
+    // graph to the requester (a cross-thread data race on non-atomic refcounts). The reply is now
+    // deep-copied on the worker side, so mutating it must not touch the worker's state.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+
+var cache: Int32[] = []
+val w = worker(
+  n =>
+    push(cache, n)
+    cache,
+  () => null
+)
+range(0, 50).for(i =>
+  val r = request(w, i)
+  push(r, 99)
+  push(r, 99)
+)
+val last = request(w, 7)
+close(w)
+print(toString(length(last)))
+"#);
+    assert_eq!(output, vec!["51"]);
+}
+
+#[test]
+fn test_with_lock_result_roundtrip_and_inner_unchanged() {
+    // `withLock` copies the callback's result out and releases the callee's +1; a returned alias of
+    // the inner value must stay independent of the box.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { shared, get, withLock } from "std/async"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+
+val s = shared([1, 2, 3])
+range(0, 20).for(i =>
+  val a = withLock(s, x => x)
+  push(a, 4)
+)
+print(toString(length(get(s))))
+print(toString(length(withLock(s, x => [9, 9]))))
+"#);
+    assert_eq!(output, vec!["3", "2"]);
+}
+
+#[test]
 fn test_worker_handler_fault_surfaces_error() {
     // A fault in the worker handler is caught at the boundary and returned as an Error to the
     // in-flight request (§24.6.5); the program continues.

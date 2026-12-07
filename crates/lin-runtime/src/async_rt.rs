@@ -833,19 +833,33 @@ pub unsafe extern "C" fn lin_worker_new(
                     let outcome = crate::fault::with_async_boundary(|| {
                         call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr)
                     });
+                    // The handler returns an owned +1 reply. It may alias worker-private state the
+                    // handler also keeps (`var cache` returned from the handler), whose refcounts are
+                    // non-atomic, so the reply must NOT cross threads as-is: deep-copy it here on the
+                    // worker side and release the original (the requester gets an independent graph).
                     let r = match outcome {
-                        Ok(v) => WorkerReply::Ok(SendPtr(v)),
+                        Ok(v) => {
+                            let copy = crate::transfer::lin_transfer_clone(v as *const u8);
+                            crate::tagged::lin_tagged_release(v);
+                            WorkerReply::Ok(SendPtr(copy))
+                        }
                         Err(e) => WorkerReply::Err(e),
                     };
+                    // The handler borrows its message parameter (caller releases), so reclaim the
+                    // transferred copy now that the handler is done with it.
+                    crate::tagged::lin_tagged_release(msg_ptr);
                     // If the requester has gone away, drop the reply silently.
                     let _ = reply.send(r);
                 }
                 WorkerMsg::Message { msg } => {
                     let msg_ptr = msg.0;
                     // Fire-and-forget: a fault here is isolated (worker survives), result dropped.
-                    let _ = crate::fault::with_async_boundary(|| {
+                    if let Ok(v) = crate::fault::with_async_boundary(|| {
                         call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr)
-                    });
+                    }) {
+                        crate::tagged::lin_tagged_release(v);
+                    }
+                    crate::tagged::lin_tagged_release(msg_ptr);
                 }
                 WorkerMsg::Close => {
                     // Run onShutdown (if any), then exit the loop. Fault in onShutdown is isolated.
@@ -985,6 +999,50 @@ mod parallel_tests {
             crate::array::lin_array_release(tasks);
             crate::tagged::lin_tagged_free_box(boxed_p1);
             crate::tagged::lin_tagged_free_box(boxed_p2);
+        }
+    }
+
+    static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Handler that keeps a worker-private array and returns a +1 reference to it (the
+    /// `var cache` returned from a handler shape).
+    unsafe extern "C-unwind" fn keep_and_return(_msg: *mut u8) -> *mut u8 {
+        let kept = KEPT.load(std::sync::atomic::Ordering::SeqCst) as *mut crate::array::LinArray;
+        crate::memory::lin_rc_retain(kept as *mut u32);
+        alloc_tagged(crate::tagged::TAG_ARRAY, kept as u64)
+    }
+
+    /// Regression: a worker reply must be a deep copy, never an alias of worker-private state
+    /// (non-atomic refcounts would race across threads), and the worker must release the original
+    /// reply and the transferred message (no leaks, no double-free; ASan-sensitive).
+    #[test]
+    fn worker_reply_is_deep_copied() {
+        unsafe {
+            let kept = lin_array_alloc(2);
+            let one = alloc_tagged(TAG_INT64, 1u64);
+            lin_array_push_tagged(kept, one as *const u8);
+            lin_tagged_release(one);
+            KEPT.store(kept as usize, std::sync::atomic::Ordering::SeqCst);
+
+            let w = lin_worker_new(
+                keep_and_return as *mut u8, std::ptr::null_mut(), 0,
+                std::ptr::null_mut(), std::ptr::null_mut(), 0,
+                std::ptr::null_mut(), std::ptr::null_mut(),
+            );
+            let msg = alloc_tagged(TAG_INT64, 7u64);
+            let reply = lin_worker_request(w, msg);
+            lin_worker_message(w, msg);
+            lin_worker_close(w);
+            lin_tagged_release(msg);
+
+            assert_eq!(lin_get_tag(reply), crate::tagged::TAG_ARRAY);
+            let reply_arr = (*(reply as *const TaggedVal)).payload as *mut crate::array::LinArray;
+            assert_ne!(reply_arr, kept, "reply must not alias the worker's kept array");
+            assert_eq!(lin_array_length(reply_arr), 1);
+            // The worker released its +1 on the original reply: only our `kept` reference remains.
+            assert_eq!((*kept).refcount, 1);
+            lin_tagged_release(reply);
+            crate::array::lin_array_release(kept);
         }
     }
 }
