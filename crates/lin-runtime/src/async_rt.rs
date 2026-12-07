@@ -236,9 +236,12 @@ pub struct LinWorker {
     kind: u32,
     rc: std::sync::atomic::AtomicU32,
     tx: std::sync::mpsc::Sender<WorkerMsg>,
-    handle: Option<JoinHandle<()>>,
+    /// The thread handle. Its mutex also serialises `close`: whoever closes holds it for the whole close
+    /// (including the join), so a concurrent `close` from another thread that shares the handle waits for
+    /// the first to finish instead of racing it on the slot swap or the closure releases.
+    handle: Mutex<Option<JoinHandle<()>>>,
     /// True once `close` has been called, so later sends are rejected (§24.6.5).
-    closed: bool,
+    closed: std::sync::atomic::AtomicBool,
     /// OWNING references to the handler / onClose closure structs (the heap allocations whose
     /// refcount lives at offset 0). The worker thread runs these closures for its whole lifetime,
     /// so the worker must hold a reference that outlives the frame that built it (the factory in
@@ -1065,8 +1068,8 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
         kind: HANDLE_KIND_WORKER,
         rc: std::sync::atomic::AtomicU32::new(1),
         tx,
-        handle: Some(handle),
-        closed: false,
+        handle: Mutex::new(Some(handle)),
+        closed: std::sync::atomic::AtomicBool::new(false),
         on_msg_cls,
         on_close_cls,
     });
@@ -1078,7 +1081,7 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
 /// a closed/dead worker returns an `Error` (§24.6.5).
 #[no_mangle]
 pub unsafe extern "C" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8) -> *mut u8 {
-    if worker.is_null() || (*worker).closed {
+    if worker.is_null() || (*worker).closed.load(std::sync::atomic::Ordering::Acquire) {
         return make_error_tagged("worker is closed");
     }
     // A message that cannot cross a thread boundary is an Error result (nothing is left allocated).
@@ -1105,7 +1108,7 @@ pub unsafe extern "C" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8
 /// message is deep-copied for transfer. Sending to a closed worker is a no-op.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_worker_message(worker: *mut LinWorker, msg: *mut u8) {
-    if worker.is_null() || (*worker).closed {
+    if worker.is_null() || (*worker).closed.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
     // `message` has no result to carry an Error, so a message that cannot cross faults (C-unwind, so
@@ -1133,12 +1136,17 @@ pub unsafe extern "C" fn lin_worker_close(worker: *mut LinWorker) {
 /// thread only ever reads their (static) code pointers and its PRIVATE env copy, never the closure
 /// structs, so this does not race with it.
 unsafe fn worker_close(worker: *mut LinWorker, join: bool) {
-    if worker.is_null() || (*worker).closed {
+    if worker.is_null() {
         return;
     }
-    (*worker).closed = true;
+    // Take the slot lock BEFORE testing `closed`: a loser of a concurrent close then waits here until
+    // the winner has finished (joined and released), and only then sees `closed` set.
+    let mut slot = (*worker).handle.lock().unwrap_or_else(|e| e.into_inner());
+    if (*worker).closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let _ = (*worker).tx.send(WorkerMsg::Close);
-    if let Some(h) = (*worker).handle.take() {
+    if let Some(h) = slot.take() {
         if join {
             let _ = h.join();
         }
@@ -1257,6 +1265,67 @@ mod parallel_tests {
             assert_eq!((*kept).refcount, 1);
             lin_tagged_release(reply);
             crate::array::lin_array_release(kept);
+        }
+    }
+
+    unsafe extern "C-unwind" fn null_handler(_msg: *mut u8) -> *mut u8 {
+        std::ptr::null_mut()
+    }
+
+    unsafe fn plain_worker() -> *mut LinWorker {
+        lin_worker_new(
+            null_handler as *mut u8, std::ptr::null_mut(), 0,
+            std::ptr::null_mut(), std::ptr::null_mut(), 0,
+            std::ptr::null_mut(), std::ptr::null_mut(),
+        )
+    }
+
+    /// #420: a worker handle is shared by several threads (it is atomically refcounted). Closing it
+    /// concurrently from two threads, while a third keeps messaging it, must neither race on the
+    /// `closed` flag / join-handle slot nor double-release (TSan + ASan sensitive); the last
+    /// release then frees the handle.
+    #[test]
+    fn worker_handle_concurrent_close_and_release() {
+        for _ in 0..50 {
+            unsafe {
+                let w = plain_worker();
+                handle_retain(w as *const u8);
+                handle_retain(w as *const u8);
+                let addr = w as usize;
+                let t1 = std::thread::spawn(move || {
+                    lin_worker_close(addr as *mut LinWorker);
+                    handle_release(addr as *const u8);
+                });
+                let t2 = std::thread::spawn(move || {
+                    lin_worker_close(addr as *mut LinWorker);
+                    handle_release(addr as *const u8);
+                });
+                let t3 = std::thread::spawn(move || {
+                    for i in 0..20 {
+                        let m = alloc_tagged(TAG_INT64, i as u64);
+                        lin_worker_message(addr as *mut LinWorker, m);
+                        lin_tagged_release(m);
+                    }
+                });
+                t1.join().unwrap();
+                t2.join().unwrap();
+                t3.join().unwrap();
+                // The creator's own reference: the worker is already closed, so this only frees it.
+                handle_release(w as *const u8);
+            }
+        }
+    }
+
+    /// #420: releasing the last reference of a worker that was never closed closes it WITHOUT a join
+    /// and frees the handle; the detached thread drains its queue and releases its own state.
+    #[test]
+    fn worker_last_release_closes_and_detaches() {
+        unsafe {
+            let w = plain_worker();
+            let m = alloc_tagged(TAG_INT64, 5u64);
+            lin_worker_message(w, m);
+            lin_tagged_release(m);
+            handle_release(w as *const u8);
         }
     }
 }
