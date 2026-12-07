@@ -1015,6 +1015,24 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// The capture kind (`lin_runtime::transfer::CAP_*`) of a heap `var` cell's VALUE, recorded in the
+    /// cell header so a worker can deep-copy the cell (#403). Mirrors the lowerer's capture-release
+    /// classification of a captured value (`CaptureRelease`): 0 = a scalar copied by bytes.
+    fn cell_capture_kind(ty: &Type) -> u8 {
+        use lin_check::classify::{classify, HeapKind, TypeClass};
+        match classify(ty) {
+            TypeClass::Sum | TypeClass::NullableSum => 8,
+            TypeClass::NullableRecord => 7,
+            TypeClass::NamedNullable | TypeClass::Boxed(_) => 5,
+            TypeClass::Heap(HeapKind::Str) => 1,
+            TypeClass::Heap(HeapKind::Array | HeapKind::FixedArray | HeapKind::Iterator) => 2,
+            TypeClass::Heap(HeapKind::Object | HeapKind::Map) => 3,
+            TypeClass::Heap(HeapKind::Function) => 4,
+            TypeClass::Heap(HeapKind::Record) => 7,
+            TypeClass::Scalar => 0,
+        }
+    }
+
     /// The drop glue of a heap `var` cell holding a `ty`: an internal `void(ptr value)` function
     /// that releases the cell's current value, stored in the cell header so whichever owner drops
     /// the last reference (the creating function's `FreeCell` or a closure env) can release it.
@@ -3324,9 +3342,10 @@ impl<'ctx> Codegen<'ctx> {
                                     let drop_ptr = self.cell_drop_fn(ty).unwrap_or_else(|| ptr_ty.const_null());
                                     let alloc_fn = self.get_or_declare_fn(
                                         "lin_cell_alloc",
-                                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false),
+                                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into(), self.context.i32_type().into()], false),
                                     );
-                                    self.builder.call(alloc_fn, &[size_i64.into(), drop_ptr.into()], "ir_cell").try_as_basic_value().unwrap_basic().into_pointer_value()
+                                    let kind = self.context.i32_type().const_int(Self::cell_capture_kind(ty) as u64, false);
+                                    self.builder.call(alloc_fn, &[size_i64.into(), drop_ptr.into(), kind.into()], "ir_cell").try_as_basic_value().unwrap_basic().into_pointer_value()
                                 };
                                 self.builder.store(cell, v);
                                 temp_map.insert(*dst, cell.into());

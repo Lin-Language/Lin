@@ -8490,6 +8490,79 @@ close(c)
 }
 
 #[test]
+fn test_worker_owns_a_private_copy_of_captured_state() {
+    // #403: the worker gets its own deep copy of the handler's captures (`val`s and `var` cells) at
+    // creation. A handler mutating a captured var/array is invisible to the creating function, and the
+    // creator's later mutations are invisible to the worker; a cell captured by both the handler and
+    // onShutdown stays ONE cell inside the copy (the shutdown line sees the handler's final state).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+import { push, length } from "std/array"
+
+val run = (): Null =>
+  var count = 0
+  var log: Int32[] = []
+  val label = "w"
+  val w = worker(
+    (n: Int32): Int32 =>
+      count = count + n
+      push(log, n)
+      count + length(log) * 1000,
+    () => print("shutdown count=${toString(count)} log=${toString(length(log))} ${label}")
+  )
+  val a = request(w, 5)
+  print("main count after request: ${toString(count)} log: ${toString(length(log))}")
+  count = 100
+  push(log, 99)
+  val b = request(w, 1)
+  close(w)
+  print("replies ${toString(a)} ${toString(b)}")
+  print("main final count=${toString(count)} log=${toString(length(log))}")
+  null
+
+run()
+"#);
+    assert_eq!(output, vec![
+        "main count after request: 0 log: 0",
+        "shutdown count=6 log=2 w",
+        "replies 1005 2006",
+        "main final count=100 log=1",
+    ]);
+}
+
+#[test]
+fn test_worker_env_copies_do_not_leak_across_create_and_close() {
+    // The worker's private env copy (cells, strings, arrays) is released at `close`: creating and
+    // closing workers in a loop must not grow live allocations (leak-count runtime; ASan CI leg).
+    let prog = |n: u32| format!(r#"import {{ worker, request, close }} from "std/async"
+import {{ push, length }} from "std/array"
+import {{ range, for }} from "std/iter"
+
+val one = (i: Int32): Int32 =>
+  var count = i
+  var log: Int32[] = [1, 2, 3]
+  val name = "worker"
+  val w = worker(
+    (n: Int32): Int32 =>
+      count = count + n + length(name)
+      push(log, n)
+      count + length(log),
+    () => null
+  )
+  val r = request(w, 1)
+  close(w)
+  r
+range(0, {n}).for(i => one(i))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "wenv_a"),
+        live_allocs_with_leak_runtime(&prog(60), "wenv_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with worker count ({a} -> {b}): env copy leaked");
+}
+
+#[test]
 fn test_worker_message_fire_and_forget() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"

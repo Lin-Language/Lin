@@ -166,6 +166,38 @@ pub struct LinWorker {
     /// closure was absent (e.g. no onClose).
     on_msg_cls: *mut u8,
     on_close_cls: *mut u8,
+    /// The worker's PRIVATE deep copies of the handler / onShutdown closure envs (captured `val`s
+    /// and `var` cells), owned by the worker and released at `close` once the thread is joined. The
+    /// parent and the worker never share captured state after creation (#403).
+    msg_env: WorkerEnv,
+    close_env: WorkerEnv,
+}
+
+/// A deep-copied closure env owned by a worker: the env pointer, its capture descriptor and size.
+#[derive(Clone, Copy)]
+struct WorkerEnv {
+    ptr: *mut u8,
+    desc: *const u8,
+    size: u64,
+}
+
+impl WorkerEnv {
+    const NONE: WorkerEnv = WorkerEnv { ptr: std::ptr::null_mut(), desc: std::ptr::null(), size: 0 };
+}
+
+/// Deep-copy the env of the closure `cls` for a worker. `Ok(None)` when it has no env, or no
+/// capture descriptor to copy by (the legacy case: the caller keeps the original alive instead).
+unsafe fn copy_worker_env(cls: *mut u8, env: *mut u8) -> Result<Option<WorkerEnv>, String> {
+    if cls.is_null() || env.is_null() {
+        return Ok(None);
+    }
+    let desc = *(cls.add(40) as *const *const u8);
+    if desc.is_null() {
+        return Ok(None);
+    }
+    let copy = crate::transfer::transfer_clone_env_checked(env, desc)?;
+    let size = 8 + (*(desc as *const u32) as u64) * 8;
+    Ok(Some(WorkerEnv { ptr: copy, desc, size }))
 }
 
 /// Build an `Error` map `{ "type": "error", "message": <msg> }` as a TAG_MAP TaggedVal*.
@@ -822,7 +854,7 @@ unsafe fn release_handler_temps(msg: *mut u8, reply: *mut u8) {
 /// invoked once at `close`). The handler env stays on the worker thread (thread-confined state,
 /// so the handler may close over `var`, §24.6.4). Returns a `*LinWorker` handle.
 #[no_mangle]
-pub unsafe extern "C" fn lin_worker_new(
+pub unsafe extern "C-unwind" fn lin_worker_new(
     on_msg_fn: *mut u8,
     on_msg_env: *mut u8,
     on_msg_has_env: u8,
@@ -833,17 +865,43 @@ pub unsafe extern "C" fn lin_worker_new(
     on_close_cls: *mut u8,
 ) -> *mut LinWorker {
     crate::fault::install_quiet_fault_hook();
-    // Take an OWNING reference to the handler / onClose closures (their fn_ptr + env live for the
-    // worker thread's whole lifetime, §24.6.4). The refcount is the u32 at offset 0 of the closure
-    // struct — exactly the same pointer codegen read fn_ptr/env_ptr from — so this bumps the live
-    // closure (NOT a derived/garbage pointer, which was the prior unsound attempt). Done HERE on
-    // the parent thread before `thread::spawn`, so there is no concurrent refcount write.
-    if !on_msg_cls.is_null() {
+    // The worker gets its own DEEP COPY of each closure's captured state (`val`s and `var` cells; a
+    // cell captured by both closures stays one shared cell inside the copy), so after creation the
+    // parent and the worker share nothing and talk only through messages (§24.6.4). A capture that
+    // cannot be copied (a composed Stream, a closure over a non-transferable value) faults here, with
+    // nothing left allocated.
+    let copies = crate::transfer::with_worker_env_copies(|| {
+        let m = copy_worker_env(on_msg_cls, on_msg_env)?;
+        match copy_worker_env(on_close_cls, on_close_env) {
+            Ok(c) => Ok((m, c)),
+            Err(e) => {
+                if let Some(w) = m {
+                    crate::transfer::release_env_copy(w.ptr, w.desc, w.size);
+                }
+                Err(e)
+            }
+        }
+    });
+    let (msg_copy, close_copy) = match copies {
+        Ok(c) => c,
+        Err(e) => crate::fault::runtime_fault(&format!("Runtime error: a worker handler captures a value that cannot be copied to the worker thread: {e}")),
+    };
+    // A closure whose env could not be copied by descriptor keeps the legacy behaviour: take an
+    // OWNING reference to the parent's closure (its env then lives for the worker's lifetime).
+    let mut on_msg_cls = on_msg_cls;
+    let mut on_close_cls = on_close_cls;
+    if msg_copy.is_none() && !on_msg_cls.is_null() {
         crate::memory::lin_rc_retain(on_msg_cls as *mut u32);
+    } else {
+        on_msg_cls = std::ptr::null_mut();
     }
-    if !on_close_cls.is_null() {
+    if close_copy.is_none() && !on_close_cls.is_null() {
         crate::memory::lin_rc_retain(on_close_cls as *mut u32);
+    } else {
+        on_close_cls = std::ptr::null_mut();
     }
+    let on_msg_env = msg_copy.map_or(on_msg_env, |w| w.ptr);
+    let on_close_env = close_copy.map_or(on_close_env, |w| w.ptr);
     let (tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
 
     // Capture handler/onClose pointers as addresses (Send); they are read-only code + a
@@ -911,6 +969,8 @@ pub unsafe extern "C" fn lin_worker_new(
         closed: false,
         on_msg_cls,
         on_close_cls,
+        msg_env: msg_copy.unwrap_or(WorkerEnv::NONE),
+        close_env: close_copy.unwrap_or(WorkerEnv::NONE),
     });
     ptr
 }
@@ -972,6 +1032,12 @@ pub unsafe extern "C" fn lin_worker_close(worker: *mut LinWorker) {
     let _ = (*worker).tx.send(WorkerMsg::Close);
     if let Some(h) = (*worker).handle.take() {
         let _ = h.join();
+    }
+    // The thread is joined: reclaim the worker's private env copies (cells included).
+    for w in [std::mem::replace(&mut (*worker).msg_env, WorkerEnv::NONE), std::mem::replace(&mut (*worker).close_env, WorkerEnv::NONE)] {
+        if !w.ptr.is_null() {
+            crate::transfer::release_env_copy(w.ptr, w.desc, w.size);
+        }
     }
     // The worker thread has now exited and will never touch the handler/onClose closures again,
     // so it is safe (and single-threaded) to drop the owning reference taken in `lin_worker_new`.

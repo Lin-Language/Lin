@@ -4945,6 +4945,8 @@ val result = request(w, 21)   // 42
 close(w)
 ```
 
+The worker gets its own deep copy of whatever the `handler` and `onClose` closures capture (`val`s and `var` cells), owned by the worker and released at `close`. After `worker(...)` returns, the creating thread and the worker share no captured state: assignments on either side are invisible to the other, and they communicate only through `request`/`message`. A capture that cannot be copied (a `Stream` composed with `map`/`filter`/...) faults at `worker(...)`. Use a function-local `var` for per-worker state: a module-level `var` is a process-wide global that every thread sees.
+
 Messages and replies are deep-copied between threads. A `Stream` over a plain source (`readStream`, a socket, a process pipe, stdin) is shared, not copied, so both sides may hold it; so is a simple stateless adapter over one (`lines`, `chunks`, `take`, `drop`, codecs, `concat`, `manifest`, csv rows, write sinks). Any other `Stream` (composed with `map`/`filter`/`flatMap`/..., or `sliding`, `dedup`, csv records, tar readers, `files`) cannot cross: `request` returns an `Error`, a worker reply that cannot cross reaches the requester as an `Error`, and `await`/`race`/`timeout`/`parallel` yield an `Error`; `message` (which has no result) faults. A refused transfer leaves nothing copied or retained. Compose the pipeline on the receiving thread.
 
 ---

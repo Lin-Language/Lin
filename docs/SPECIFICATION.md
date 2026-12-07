@@ -2637,6 +2637,8 @@ val n1 = counter.request("tick")   // 1
 val n2 = counter.request("tick")   // 2
 ```
 
+When a worker is created it receives its OWN deep copy of the state its handler and `onShutdown` closures capture: the `val`s and the `var` cells (a `var` captured by both closures stays one cell inside the copy). The worker owns the copy and releases it at `close`. After creation the creating thread and the worker never share captured state; they communicate only through messages. In the example, `count` inside the worker advances independently of any `count` the creating function still holds: a later assignment on either side is invisible to the other. A capture that cannot be copied to another thread (a `Stream` composed with a closure-carrying adapter, §24.6.6) is a runtime fault at `worker(...)`. Module-level `var`s are not captures but process-wide globals visible to every thread, so per-worker state belongs in a function-local `var` as above.
+
 #### 24.6.5 Worker Lifetime and Errors
 
 A runtime error inside a message handler kills the worker. The current `request` call (if any) causes the program to halt with the worker's diagnostic. Subsequent `message` or `request` calls to a dead worker are also runtime errors.

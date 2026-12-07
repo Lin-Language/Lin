@@ -76,7 +76,8 @@ pub unsafe extern "C" fn lin_cell_free(ptr: *mut u8, size: usize) {
 
 /// Refcounted captured-`var` heap cells (#290 `capvar`, simplification stage 6).
 ///
-/// A heap cell is `[u32 rc | u32 size | drop_fn ptr | value...]`; the pointer handed to compiled
+/// A heap cell is `[u32 rc | u32 size | drop_fn ptr | value...]` (the top byte of `size` holds the
+/// value's capture KIND, `transfer::CAP_*`, so a worker can deep-copy the cell); the pointer handed to compiled
 /// code points at the VALUE, 16 bytes into the allocation, so `CellGet`/`CellSet` are unchanged.
 /// The creating function owns one reference (released by `FreeCell` at its scope exit) and every
 /// closure env that captures the cell owns another (`CaptureRelease::Cell`, taken when the
@@ -84,11 +85,11 @@ pub unsafe extern "C" fn lin_cell_free(ptr: *mut u8, size: usize) {
 /// type-specific `drop_fn(value_word)` (null for scalars) and frees the allocation, so a cell
 /// captured by a closure that outlives its creator is neither leaked nor freed early.
 #[no_mangle]
-pub unsafe extern "C" fn lin_cell_alloc(size: usize, drop_fn: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_cell_alloc(size: usize, drop_fn: *const u8, kind: u32) -> *mut u8 {
     let total = 16 + size;
     let base = lin_alloc(total);
     *(base as *mut u32) = 1;
-    *(base.add(4) as *mut u32) = total as u32;
+    *(base.add(4) as *mut u32) = (total as u32 & 0x00ff_ffff) | ((kind & 0xff) << 24);
     *(base.add(8) as *mut *const u8) = drop_fn;
     base.add(16)
 }
@@ -114,10 +115,25 @@ pub unsafe extern "C" fn lin_cell_release(cell: *mut u8) {
             let f: extern "C" fn(*mut u8) = std::mem::transmute(drop_fn);
             f(*(cell as *const *mut u8));
         }
-        let total = *(base.add(4) as *const u32) as usize;
+        let total = (*(base.add(4) as *const u32) & 0x00ff_ffff) as usize;
         let layout = std::alloc::Layout::from_size_align_unchecked(total, 8);
         std::alloc::dealloc(base, layout);
     }
+}
+
+/// The capture kind (`transfer::CAP_*`) recorded in a heap cell's header.
+pub unsafe fn cell_kind(cell: *const u8) -> u8 {
+    (*(cell.sub(12) as *const u32) >> 24) as u8
+}
+
+/// The byte size of a heap cell's value.
+pub unsafe fn cell_value_size(cell: *const u8) -> usize {
+    ((*(cell.sub(12) as *const u32) & 0x00ff_ffff) as usize) - 16
+}
+
+/// The drop glue stored in a heap cell's header (null for a scalar).
+pub unsafe fn cell_drop_fn(cell: *const u8) -> *const u8 {
+    *(cell.sub(8) as *const *const u8)
 }
 
 /// Release a closure struct.
