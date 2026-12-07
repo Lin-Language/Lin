@@ -60,8 +60,10 @@ pub trait StreamSource: Send {
     /// explicit `close()` or by the finalizer.
     fn close(&mut self);
 
-    /// True for a plain OS source (file/tcp/process/stdin) that holds no Lin closure, so the
-    /// stream may be shared across a thread boundary. Adapters that wrap closures keep the
+    /// True when the stream may be shared across a thread boundary: a plain OS source
+    /// (file/tcp/process/stdin), or a closure-free adapter (`lines`, `chunks`, `take`, `drop`,
+    /// codecs, `concat`, csv/tar/files readers, sinks) whose upstream is itself transferable.
+    /// Adapters that wrap a Lin closure (`map`, `filter`, `flatMap`, ...) and the rest keep the
     /// default `false` (they would run a non-atomically-refcounted closure env on two threads).
     fn is_transferable(&self) -> bool {
         false
@@ -579,6 +581,10 @@ struct Upstream {
 unsafe impl Send for Upstream {}
 
 impl Upstream {
+    /// Whether the upstream stream may cross a thread boundary (closure-free adapters inherit it).
+    fn is_transferable(&self) -> bool {
+        unsafe { lin_stream_is_transferable(self.boxptr as *const u8) }
+    }
     /// Pull the next item from upstream, surfacing a latched source error first (once).
     unsafe fn pull(&mut self) -> TaggedOutcome {
         if let Some(m) = self.pending_err.take() {
@@ -676,6 +682,9 @@ struct TakeSource {
     remaining: i64,
 }
 impl StreamSource for TakeSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if self.remaining <= 0 {
             return TaggedOutcome::Eof;
@@ -726,6 +735,9 @@ impl LinesSource {
     }
 }
 impl StreamSource for LinesSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             if let Some(line) = self.pop_line() {
@@ -773,6 +785,9 @@ struct ChunksSource {
     upstream_done: bool,
 }
 impl StreamSource for ChunksSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             if self.buf.len() >= self.size && self.size > 0 {
@@ -827,6 +842,9 @@ struct DropSource {
     remaining: i64,
 }
 impl StreamSource for DropSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         while self.remaining > 0 {
             match self.up.pull() {
@@ -1083,6 +1101,9 @@ struct ConcatSource {
     on_b: bool,
 }
 impl StreamSource for ConcatSource {
+    fn is_transferable(&self) -> bool {
+        self.a.is_transferable() && self.b.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if !self.on_b {
             match self.a.pull() {
@@ -1357,6 +1378,9 @@ struct CountSource {
 }
 unsafe impl Send for CountSource {}
 impl StreamSource for CountSource {
+    fn is_transferable(&self) -> bool {
+        true
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let v = self.next;
         self.next = self.next.wrapping_add(self.step);
@@ -1500,6 +1524,9 @@ struct CodecSource {
 unsafe impl Send for CodecSource {}
 
 impl StreamSource for CodecSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             if self.finished {
@@ -1591,6 +1618,9 @@ struct WriteSink {
     line_mode: bool,
 }
 impl StreamSource for WriteSink {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         // A sink yields nothing when pulled as a source; driving happens in `drive`.
         TaggedOutcome::Eof
@@ -2565,6 +2595,9 @@ struct BoundedSource {
 }
 unsafe impl Send for BoundedSource {}
 impl StreamSource for BoundedSource {
+    fn is_transferable(&self) -> bool {
+        self.state.lock().map(|st| st.up.is_transferable()).unwrap_or(false)
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let mut st = self.state.lock().unwrap();
         if st.current_entry_remaining == 0 {
@@ -2694,6 +2727,9 @@ impl ManifestSource {
     }
 }
 impl StreamSource for ManifestSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let header = match self.take_front(512) {
             Ok(h) => h,
@@ -2756,6 +2792,9 @@ impl FilesSource {
     }
 }
 impl StreamSource for FilesSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         use crate::map::{lin_map_alloc, lin_map_set};
         use crate::string::lin_string_release;
@@ -2973,6 +3012,9 @@ struct TarBodySource {
 unsafe impl Send for TarBodySource {}
 
 impl StreamSource for TarBodySource {
+    fn is_transferable(&self) -> bool {
+        self.state.lock().map(|st| st.up.is_transferable()).unwrap_or(false)
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let mut st = self.state.lock().unwrap();
         // Generation check: if the archive has advanced, this body is expired.
@@ -3023,6 +3065,9 @@ struct TarEntriesSource {
 unsafe impl Send for TarEntriesSource {}
 
 impl StreamSource for TarEntriesSource {
+    fn is_transferable(&self) -> bool {
+        self.state.lock().map(|st| st.up.is_transferable()).unwrap_or(false)
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let mut st = self.state.lock().unwrap();
         // Skip any unread bytes of the previous entry's body + tar padding.
@@ -3477,6 +3522,9 @@ impl CsvRowsSource {
 }
 
 impl StreamSource for CsvRowsSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         match self.next_raw() {
             RawRecord::Eof => TaggedOutcome::Eof,
@@ -3607,6 +3655,9 @@ unsafe fn record_to_object_projected(proj: &[(usize, *mut crate::string::LinStri
 }
 
 impl StreamSource for CsvRecordsSource {
+    fn is_transferable(&self) -> bool {
+        self.inner.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if !self.header_done {
             self.header_done = true;
@@ -3850,6 +3901,98 @@ mod tests {
                 close_count,
                 fail_after,
             }))
+        }
+    }
+
+    /// A backend with a settable transferability that counts `close` calls.
+    struct FlagSource {
+        close_count: Arc<AtomicUsize>,
+        transferable: bool,
+    }
+    impl StreamSource for FlagSource {
+        fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+        fn close(&mut self) {
+            self.close_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn is_transferable(&self) -> bool {
+            self.transferable
+        }
+    }
+
+    unsafe fn flag_stream(cc: &Arc<AtomicUsize>, transferable: bool) -> *mut u8 {
+        StreamBox::new_boxed(Box::new(FlagSource { close_count: cc.clone(), transferable }))
+    }
+
+    /// Partial-value transfer: an array holding a shareable stream FOLLOWED by a composed one must
+    /// fail as a whole, releasing the retain already taken on the first stream. If that retain
+    /// leaked, the shareable stream's fd would never close.
+    #[test]
+    fn transfer_of_array_with_composed_stream_fails_without_leaking_retains() {
+        unsafe {
+            let plain_cc = Arc::new(AtomicUsize::new(0));
+            let comp_cc = Arc::new(AtomicUsize::new(0));
+            let plain = flag_stream(&plain_cc, true);
+            let composed = flag_stream(&comp_cc, false);
+            let arr = crate::array::lin_array_alloc(2);
+            crate::array::lin_array_push_tagged(arr, plain as *const u8);
+            crate::array::lin_array_push_tagged(arr, composed as *const u8);
+            let boxed = crate::tagged::alloc_tagged(crate::tagged::TAG_ARRAY, arr as u64);
+
+            let r = crate::transfer::transfer_clone_checked(boxed as *const u8);
+            let err = r.expect_err("a composed stream must not cross a thread boundary");
+            assert!(err.contains("cannot cross a thread boundary"), "{err}");
+
+            // Releasing the originals must drop the LAST reference of each stream.
+            crate::tagged::lin_tagged_release(boxed);
+            crate::tagged::lin_tagged_release(plain);
+            crate::tagged::lin_tagged_release(composed);
+            assert_eq!(plain_cc.load(Ordering::SeqCst), 1, "plain stream's retain leaked");
+            assert_eq!(comp_cc.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// A transferable stream is shared (retained), a closure-free adapter inherits its upstream.
+    #[test]
+    fn transferable_stream_is_shared_not_copied() {
+        unsafe {
+            let cc = Arc::new(AtomicUsize::new(0));
+            let s = flag_stream(&cc, true);
+            let copy = crate::transfer::transfer_clone_checked(s as *const u8).expect("shareable");
+            crate::tagged::lin_tagged_release(s);
+            assert_eq!(cc.load(Ordering::SeqCst), 0, "the copy still holds the stream");
+            crate::tagged::lin_tagged_release(copy);
+            assert_eq!(cc.load(Ordering::SeqCst), 1);
+
+            // lines() over a shareable stream stays shareable; over a composed one it does not.
+            for (up_ok, want) in [(true, true), (false, false)] {
+                let cc = Arc::new(AtomicUsize::new(0));
+                let up = flag_stream(&cc, up_ok);
+                let lines = lin_stream_lines(up, 0);
+                crate::tagged::lin_tagged_release(up);
+                assert_eq!(crate::transfer::transfer_clone_checked(lines as *const u8).map(|c| {
+                    crate::tagged::lin_tagged_release(c);
+                }).is_ok(), want);
+                crate::tagged::lin_tagged_release(lines);
+            }
+        }
+    }
+
+    /// Async case: an `await`/`race`/`timeout`-style copy of a settled result that holds a composed
+    /// stream resolves to an Error value instead of aborting through an `extern "C"` frame.
+    #[test]
+    fn await_of_composed_stream_result_is_an_error_not_an_abort() {
+        unsafe {
+            let cc = Arc::new(AtomicUsize::new(0));
+            let composed = flag_stream(&cc, false);
+            let p = crate::async_rt::lin_make_promise(composed);
+            let v = crate::async_rt::lin_await_promise(p);
+            assert_ne!(crate::tagged::lin_get_tag(v), crate::tagged::TAG_STREAM);
+            assert!(error_message_of(v).unwrap().contains("cannot cross a thread boundary"));
+            crate::tagged::lin_tagged_release(v);
+            crate::async_rt::lin_promise_release(p as *const u8);
+            assert_eq!(cc.load(Ordering::SeqCst), 1);
         }
     }
 

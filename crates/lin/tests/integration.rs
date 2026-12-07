@@ -8675,19 +8675,44 @@ print(toString(withLock(s, a => length(a))))
 }
 
 #[test]
-fn test_worker_composed_stream_cannot_cross_thread() {
-    // A stream adapted with a closure (`map`) would run that closure's env on two threads; sending
-    // it faults with a clear error like any other non-transferable value (a plain file stream is
-    // shared, see the test above).
+fn test_worker_composed_stream_request_is_an_error_and_plain_stream_still_works() {
+    // A stream composed with a closure (`map`) would run that closure's env on two threads: `request`
+    // returns an Error value (nothing is retained or leaked, the caller's stream stays usable). A
+    // plain file stream, and a closure-free adapter over it (`lines`), are shared.
     let path = workspace_root().join("target/lin_worker_composed_stream.txt");
     fs::write(&path, "ab").unwrap();
-    let err = run_expect_err(&format!(r#"import {{ worker, request, close }} from "std/async"
-import {{ readStream }} from "std/stream"
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ worker, request, close }} from "std/async"
+import {{ readStream, lines, readText }} from "std/stream"
 import {{ map }} from "std/iter"
 
 val w = worker(s => 1, () => null)
 val composed = readStream("{p}").map(c => c)
-request(w, composed)
+val r = request(w, composed)
+print(r["type"])
+print(toString(r["message"]))
+val ls = readStream("{p}").lines()
+print(toString(request(w, ls)))
+close(w)
+print(readText(ls))
+"#, p = path.display()));
+    assert_eq!(output[0], "error");
+    assert!(output[1].contains("cannot cross a thread boundary"), "{output:?}");
+    assert_eq!(output[2], "1");
+}
+
+#[test]
+fn test_worker_message_of_composed_stream_faults_clearly() {
+    // `message` has no result to carry an Error, so it faults (cleanly, nothing queued).
+    let path = workspace_root().join("target/lin_worker_composed_stream_msg.txt");
+    fs::write(&path, "ab").unwrap();
+    let err = run_expect_err(&format!(r#"import {{ worker, message, close }} from "std/async"
+import {{ readStream }} from "std/stream"
+import {{ map }} from "std/iter"
+
+val w = worker(s => 1, () => null)
+message(w, readStream("{p}").map(c => c))
 close(w)
 "#, p = path.display()));
     assert!(err.contains("cannot cross a thread boundary"), "unexpected error: {err}");
@@ -40899,8 +40924,7 @@ print(toString(va["v"]))
 
 #[test]
 fn test_s7_record_with_a_var_capturing_function_cannot_cross_a_thread() {
-    // A captured `var` cell is a CAP_CELL capture: a function field that captures one is refused with
-    // a clear fault instead of sharing the cell across threads.
+    // A captured `var` cell is a CAP_CELL capture: a function field that captures one is refused (an Error from `await`) instead of sharing the cell across threads.
     let ws = workspace_root();
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let src = ws.join(format!("target/lin_test_{}.lin", id));
@@ -40926,14 +40950,15 @@ print(run())
     assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
     let out = std::process::Command::new(&bin).output().unwrap();
     let _ = fs::remove_file(&bin);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot cross a thread boundary"), "{}", String::from_utf8_lossy(&out.stderr));
+    // The copy of the awaited result cannot cross: `await` yields an Error value (the `else` arm), not an exit.
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "-1");
 }
 
 #[test]
 fn test_s7_record_with_a_stream_capturing_function_cannot_cross_a_thread() {
     // A nested closure that captures a MOVED resource (a Stream) is deep-copied next to its original, so
-    // it would be released twice: it faults instead.
+    // it would be released twice: the transfer is refused (an Error from `await`).
     let ws = workspace_root();
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let src = ws.join(format!("target/lin_test_{}.lin", id));
@@ -40959,8 +40984,9 @@ print(run())
     assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
     let out = std::process::Command::new(&bin).stdin(std::process::Stdio::null()).output().unwrap();
     let _ = fs::remove_file(&bin);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot cross a thread boundary"), "{}", String::from_utf8_lossy(&out.stderr));
+    // The copy of the awaited result cannot cross: `await` yields an Error value (the `else` arm), not an exit.
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "-1");
 }
 
 #[test]

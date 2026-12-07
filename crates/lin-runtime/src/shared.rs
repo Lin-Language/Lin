@@ -58,7 +58,7 @@ unsafe fn unwrap_shared(p: *const u8) -> *const SharedBox {
 /// `shared(v)` — create a `Shared<T>` boxing a private deep copy of `v` (transferable). Returns
 /// a boxed `TaggedVal*(TAG_SHARED)`. The box starts with atomic refcount 1.
 #[no_mangle]
-pub unsafe extern "C" fn lin_shared_new(v: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_shared_new(v: *const u8) -> *mut u8 {
     let copy = crate::transfer::lin_transfer_clone(v);
     let b = Box::into_raw(Box::new(SharedBox {
         rc: AtomicU32::new(1),
@@ -70,7 +70,7 @@ pub unsafe extern "C" fn lin_shared_new(v: *const u8) -> *mut u8 {
 /// `get(s)` — take the read lock and deep-copy a snapshot of the inner value OUT. Concurrent
 /// with other `get`s. Returns a fresh boxed `TaggedVal*` owned by the caller.
 #[no_mangle]
-pub unsafe extern "C" fn lin_shared_get(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_shared_get(s: *const u8) -> *mut u8 {
     let b = unwrap_shared(s);
     if b.is_null() {
         return std::ptr::null_mut();
@@ -83,7 +83,7 @@ pub unsafe extern "C" fn lin_shared_get(s: *const u8) -> *mut u8 {
 /// `set(s, v)` — take the write lock and replace the inner value with a deep copy of `v`.
 /// The old inner value is released. Returns the Json null value.
 #[no_mangle]
-pub unsafe extern "C" fn lin_shared_set(s: *const u8, v: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_shared_set(s: *const u8, v: *const u8) -> *mut u8 {
     let b = unwrap_shared(s);
     if b.is_null() {
         return std::ptr::null_mut();
@@ -129,7 +129,7 @@ pub unsafe extern "C-unwind" fn lin_shared_with_lock(s: *const u8, f: *mut u8) -
         // the copy makes mutating the returned value harmless to the box), then release f's owned
         // +1 -- also under the lock, as it may alias the inner value, whose non-atomic refcount
         // other `withLock` callers mutate.
-        let copy = crate::transfer::transfer_clone_boxed(result as *const u8);
+        let copy = crate::transfer::lin_transfer_clone(result as *const u8);
         if !result.is_null() && result == inner {
             // f forwarded the borrowed inner box: same shell (owned by the Shared) but its payload
             // was retained for the return, so drop just that extra reference.
