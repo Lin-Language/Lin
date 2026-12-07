@@ -3476,16 +3476,24 @@ enum LexicalContext {
 }
 
 /// Classify the cursor at char `offset` as code / line comment / string body by scanning the
-/// WHOLE document from its start — mirroring the lexer's rules (`lin_lex::Lexer::lex_string`):
-/// string literals may span lines, `\X` escapes the next char, `${` opens a code hole closed by the
-/// matching `}` (holes may themselves contain strings and braces), and `//` in code starts a comment
-/// that runs to the end of the line.
+/// WHOLE document from its start, mirroring the lexer (`lin_lex::Lexer::lex_string` /
+/// `lex_inner_token`): string literals may span lines, `\X` escapes the next char, `${` opens a
+/// code hole closed by the matching `}` (holes may themselves contain strings and braces), and `//`
+/// in top-level code starts a comment that runs to the end of the line. Inside a `${ … }` hole the
+/// lexer never skips comments (`lex_inner_token` lexes `//` as two `Slash` tokens), so neither do we.
 ///
 /// A whole-document scan is required: scanning only from the start of the cursor's line misreads
 /// every line that BEGINS inside a multi-line string (its closing `"` looks like an opening one), so
 /// the code after such a string — e.g. the `.ma▮` in `["a\nb", "c"].ma▮` — was classified as string
-/// and completion returned nothing. It stays a cheap linear scan (no full lex), so it is robust
-/// against a partial/unparseable buffer mid-edit.
+/// and completion returned nothing.
+///
+/// A string that is NEVER closed anywhere in the document (the usual mid-edit state: a `"` just
+/// typed) is taken to end at the end of its opening line — the old line-local behaviour — and the
+/// scan resumes from there, so one stray quote doesn't disable completion for the rest of the file.
+/// Strings that ARE closed later keep their multi-line extent.
+///
+/// When the cursor sits strictly INSIDE a multi-char delimiter (`$▮{`, `/▮/`, `\▮"`), the delimiter
+/// hasn't been typed yet as far as the cursor is concerned: the context is the one before it.
 fn lexical_context_at(source: &str, offset: usize) -> LexicalContext {
     // A frame per open string / interpolation hole; empty stack = top-level code.
     enum Frame {
@@ -3493,19 +3501,44 @@ fn lexical_context_at(source: &str, offset: usize) -> LexicalContext {
         /// A `${ … }` hole and the depth of `{` opened inside it (so `${ {a: 1} }` closes right).
         Hole(usize),
     }
-    let end = char_offset_to_byte(source, offset);
+    fn context(stack: &[Frame]) -> LexicalContext {
+        match stack.last() {
+            Some(Frame::Str(open_byte)) => LexicalContext::String { open_byte: *open_byte },
+            _ => LexicalContext::Code,
+        }
+    }
+    let end = char_offset_to_byte(source, offset).min(source.len());
     let bytes = source.as_bytes();
     let mut stack: Vec<Frame> = Vec::new();
+    // The context at the cursor, (re)recorded each time the scan passes it.
+    let mut at_cursor = LexicalContext::Code;
     let mut i = 0;
     // Every delimiter here is ASCII, so a byte walk is UTF-8 safe (continuation bytes never match).
-    while i < end {
+    loop {
+        if i == end {
+            at_cursor = context(&stack);
+        }
+        if i >= bytes.len() {
+            // EOF. An unclosed string (the bottom frame is always a string: holes only open inside
+            // one) ends at the end of its opening line; resume as code AFTER that newline (a cursor
+            // at the line end stays in the string). Each restart lands past the previous one, so
+            // this terminates.
+            let Some(Frame::Str(open)) = stack.first() else { break };
+            let Some(nl) = source[*open..].find('\n').map(|n| open + n) else { break };
+            stack.clear();
+            i = nl + 1;
+            continue;
+        }
         let b = bytes[i];
+        // Length of the delimiter token starting at `i` (1 unless matched below).
+        let mut len = 1;
+        let before = context(&stack);
         match stack.last_mut() {
             Some(Frame::Str(_)) => match b {
-                b'\\' => i += 1, // skip the escaped char
+                b'\\' => len = 2, // `\X`: the escaped char never closes or opens anything
                 b'$' if bytes.get(i + 1) == Some(&b'{') => {
                     stack.push(Frame::Hole(0));
-                    i += 1;
+                    len = 2;
                 }
                 b'"' => {
                     stack.pop();
@@ -3514,11 +3547,23 @@ fn lexical_context_at(source: &str, offset: usize) -> LexicalContext {
             },
             top => match b {
                 b'"' => stack.push(Frame::Str(i)),
-                b'/' if bytes.get(i + 1) == Some(&b'/') => match source[i..].find('\n') {
-                    // The comment ends before the cursor: resume at its newline.
-                    Some(nl) if i + nl < end => i += nl,
-                    _ => return LexicalContext::Comment,
-                },
+                b'/' if top.is_none() && bytes.get(i + 1) == Some(&b'/') => {
+                    let nl = source[i..].find('\n').map_or(source.len(), |n| i + n);
+                    // The cursor after the `//` (up to and including the line end) is in the comment.
+                    if (i + 2..=nl).contains(&end) {
+                        at_cursor = LexicalContext::Comment;
+                    } else if i < end && end < i + 2 {
+                        at_cursor = before;
+                    }
+                    // Consume the newline too, so the top-of-loop record can't overwrite `Comment`
+                    // for a cursor at the line end. A comment at EOF ends the scan: only top-level
+                    // code (empty stack) has comments, so there is no unclosed string to bound.
+                    if nl >= bytes.len() {
+                        break;
+                    }
+                    i = nl + 1;
+                    continue;
+                }
                 b'{' => {
                     if let Some(Frame::Hole(depth)) = top {
                         *depth += 1;
@@ -3534,12 +3579,13 @@ fn lexical_context_at(source: &str, offset: usize) -> LexicalContext {
                 _ => {}
             },
         }
-        i += 1;
+        // The cursor strictly inside a two-char delimiter sees the context before it.
+        if i < end && end < i + len {
+            at_cursor = before;
+        }
+        i = (i + len).min(bytes.len());
     }
-    match stack.last() {
-        Some(Frame::Str(open_byte)) => LexicalContext::String { open_byte: *open_byte },
-        _ => LexicalContext::Code,
-    }
+    at_cursor
 }
 
 /// True when `offset` sits inside a string literal or a `//` line comment, so identifier/keyword
@@ -11555,12 +11601,14 @@ export val thingCount = 7
         // Code after a multi-line string's closing quote, on a line that begins inside it.
         let src = "val xs = [\"a\nb\", \"c\"].ma";
         assert!(!in_string_or_comment(src, src.len()), "after the closed multi-line strings is code");
-        // Still inside a string opened on an earlier line.
-        let src = "val s = \"first\nsecond lin";
-        assert!(in_string_or_comment(src, src.len()), "inside a string opened on a previous line");
+        // Still inside a string opened on an earlier line (and closed later).
+        let src = "val s = \"first\nsecond lin more\"\n";
+        let cur = src.find(" more").unwrap();
+        assert!(in_string_or_comment(src, cur), "inside a string opened on a previous line");
         // A `"` inside a `${ … }` hole opens a NESTED string, it doesn't close the outer one.
-        let src = "val s = \"a ${f(\"}\")} b\n x = 1";
-        assert!(in_string_or_comment(src, src.len()), "a nested hole string doesn't close the outer one");
+        let src = "val s = \"a ${f(\"}\")} b\n x = 1\"";
+        let cur = src.find(" = 1").unwrap();
+        assert!(in_string_or_comment(src, cur), "a nested hole string doesn't close the outer one");
         // A `{ … }` object inside a hole doesn't close the hole early.
         let src = "val s = \"a ${ {k: 1}.k } b\" + x";
         assert!(!in_string_or_comment(src, src.len()), "after the string closes is code");
@@ -11570,6 +11618,64 @@ export val thingCount = 7
         // `//` inside an earlier multi-line string is not a comment.
         let src = "val s = \"http://a\nb\"\nval x = ba";
         assert!(!in_string_or_comment(src, src.len()), "// inside a string is not a comment");
+    }
+
+    /// A string never closed anywhere in the document ends at the end of its opening line, so a
+    /// stray `"` doesn't switch completion off for the rest of the file; a string closed later keeps
+    /// its multi-line extent.
+    #[test]
+    fn in_string_or_comment_bounds_unclosed_strings_to_their_line() {
+        let src = "val s = \"abc\nval y = 1\nval z = ba";
+        assert!(!in_string_or_comment(src, src.len()), "code after an unclosed string's line");
+        let cur = src.find("bc").unwrap();
+        assert!(in_string_or_comment(src, cur), "still inside the unclosed string on its own line");
+        // Being typed at EOF: the unclosed string runs to the cursor.
+        let src = "val x = 1\nval s = \"hel";
+        assert!(in_string_or_comment(src, src.len()), "typing an unclosed string at EOF");
+        // The cursor at the end of the unclosed string's own line is still in the string.
+        let src = "val s = \"abc\nval z = ba";
+        assert!(in_string_or_comment(src, src.find('\n').unwrap()), "line end of an unclosed string");
+        // An odd third quote: the first two pair up (as in the lexer), only the third is unclosed.
+        let src = "val a = \"x\nb\"\nval c = \"y\nval d = ba";
+        assert!(in_string_or_comment(src, src.find("\nb").unwrap() + 1), "inside the closed pair");
+        assert!(!in_string_or_comment(src, src.len()), "after the unclosed third quote's line");
+        // A closed multi-line string still spans lines (the cursor on line 2 is inside it).
+        let src = "val s = \"abc\nval y = 1\"\nval z = ba";
+        assert!(in_string_or_comment(src, src.find("y = 1").unwrap()), "closed later: multi-line");
+        assert!(!in_string_or_comment(src, src.len()), "after the closed multi-line string is code");
+    }
+
+    /// The cursor strictly inside a two-char delimiter sees the context BEFORE it: the delimiter
+    /// isn't complete on the cursor's left, so it must not be read past the cursor.
+    #[test]
+    fn in_string_or_comment_lookahead_stops_at_cursor() {
+        // Between `$` and `{` of an interpolation: still string body.
+        let src = "val s = \"cost ${x}\"";
+        let cur = src.find("{x}").unwrap();
+        assert!(in_string_or_comment(src, cur), "`$▮{{` is string, not an interpolation hole");
+        // Between the two slashes of `//`: still code.
+        let src = "val b = a // c";
+        let cur = src.find("// c").unwrap() + 1;
+        assert!(!in_string_or_comment(src, cur), "`/▮/` is code, not a comment");
+        // ...and after both slashes / at the line end it IS a comment.
+        assert!(in_string_or_comment(src, cur + 1));
+        let src = "val b = a // c\nval d = 1";
+        assert!(in_string_or_comment(src, src.find('\n').unwrap()), "comment line end is comment");
+        // Between `\` and the escaped `"`: still string.
+        let src = "val s = \"a\\\" b\"";
+        let cur = src.find("\\\"").unwrap() + 1;
+        assert!(in_string_or_comment(src, cur));
+    }
+
+    /// The lexer never skips comments inside a `${ … }` hole (`lex_inner_token` lexes `//` as two
+    /// `Slash` tokens), so a `}` after `//` in a hole still closes it.
+    #[test]
+    fn in_string_or_comment_no_comments_inside_interpolation_holes() {
+        let src = "val s = \"${a //}\" + 1\nval x = ba";
+        assert!(!in_string_or_comment(src, src.len()), "the hole and string close; code follows");
+        assert!(!in_string_or_comment(src, src.find(" + 1").unwrap()), "after the string is code");
+        let cur = src.find("//}").unwrap() + 2;
+        assert!(!in_string_or_comment(src, cur), "`//` inside a hole is code, not a comment");
     }
 
     /// A line that BEGINS inside an ordinary multi-line string must not pose as an import path just
