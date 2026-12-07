@@ -259,8 +259,10 @@ pub fn whole_program_alias_facts(modules: &[&LinModule]) -> HashMap<String, bool
 
 /// Rewrite `FreeBoxShellIfDistinct { val, other }` to `FreeBoxShell { val }` when `other` is the result of a
 /// call that cannot return an alias of its arguments and `val` is a real `TaggedVal` shell (the caller-side
-/// exclusions: a sum node or nullable record is not boxed, and `FreeBoxShell` of one is a no-op while the guard
-/// path is not). Must run AFTER `repr::run`. Returns the module's exported return-alias facts, by symbol name,
+/// exclusions: a sum node or nullable record is not boxed, so it never has a shell to free. Codegen treats
+/// `FreeBoxShell` and `FreeBoxShellIfDistinct` alike for them: a nullable record / nullable sum is a no-op, and a
+/// plain sum node, when it is the fresh projection of a `Coerce`, has its own reference released (only if
+/// distinct from `other`, for the guarded form), never freed as a 16-byte box, #426). Must run AFTER `repr::run`. Returns the module's exported return-alias facts, by symbol name,
 /// for its importers; they are computed once.
 pub fn resolve_guarded_shell_frees(module: &mut LinModule, imported: &HashMap<String, bool>, closed_world: bool) -> HashMap<String, bool> {
     let ret = ret_may_alias_param(module, imported, closed_world);

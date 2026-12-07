@@ -1332,6 +1332,25 @@ impl<'ctx> Codegen<'ctx> {
 
             // Map Temp → LLVM value (populated as we emit instructions)
             let mut temp_map: StdMap<lir::Temp, BasicValueEnum<'ctx>> = StdMap::new();
+            // Plain-`SumNode` temps defined by a `Coerce` that BUILDS a fresh node (its source is not
+            // already a sum node: a record/map projected into the sum) versus an identity `Coerce` (the
+            // source is a sum node / nullable sum node, so the result is the SAME pointer). Only the
+            // former carries a +1 of its own that a `FreeBoxShell` of the temp may drop (#426).
+            let mut fresh_sum_coerce: std::collections::HashSet<lir::Temp> = std::collections::HashSet::new();
+            let mut identity_sum_coerce: std::collections::HashSet<lir::Temp> = std::collections::HashSet::new();
+            for blk in &func.blocks {
+                for ins in &blk.instructions {
+                    if let Instruction::Coerce { dst, src, .. } = ins {
+                        if func.repr_of(*dst).sumnode_sum_ty().is_some() {
+                            if func.repr_of(*src).sumnode_sum_ty().is_some() || func.repr_of(*src).nullable_sumnode_sum_ty().is_some() {
+                                identity_sum_coerce.insert(*dst);
+                            } else {
+                                fresh_sum_coerce.insert(*dst);
+                            }
+                        }
+                    }
+                }
+            }
             // Substring-key fusion (substr_map_fuse pass): for each fused slice temp, store
             // the (data_ptr, key_len_i32) LLVM values produced inline from the source string,
             // skipping the actual lin_string_byte_slice heap allocation.
@@ -1895,6 +1914,28 @@ impl<'ctx> Codegen<'ctx> {
                                     {
                                         continue;
                                     }
+                                    // A plain unboxed `*SumNode` has no shell either: the node IS the
+                                    // value (`lin_tagged_free_box` would dealloc it as a 16-byte
+                                    // TaggedVal while a CloneBox of it, sharing the pointer, still
+                                    // holds it — #426). The shell-free's "I am done with this temp"
+                                    // is the temp's own +1 reference, which only exists when a `Coerce`
+                                    // projected a FRESH node; an identity coerce (same pointer as its
+                                    // sum source) owns nothing, so the free is a no-op there.
+                                    if let Some(sum_ty) = func.repr_of(*val).sumnode_sum_ty().cloned() {
+                                        debug_assert!(
+                                            fresh_sum_coerce.contains(val) || identity_sum_coerce.contains(val),
+                                            "FreeBoxShell of a SumNode temp t{} not defined by a Coerce", val.0
+                                        );
+                                        if fresh_sum_coerce.contains(val) {
+                                            let total = Self::sumnode_total_size(&sum_ty);
+                                            self.builder.call(
+                                                self.rt.sumnode_release,
+                                                &[v.into(), i64_ty.const_int(total, false).into()],
+                                                "",
+                                            );
+                                        }
+                                        continue;
+                                    }
                                     let free_fn = self.get_or_declare_fn(
                                         "lin_tagged_free_box",
                                         self.context.void_type().fn_type(&[ptr_ty.into()], false),
@@ -1906,6 +1947,43 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::FreeBoxShellIfDistinct { val, other } => {
                             if let Some(&v) = temp_map.get(val) {
                                 if v.is_pointer_value() {
+                                    // Not boxed: a nullable record / nullable sum has no shell (no-op), and
+                                    // a plain `*SumNode` is released (the temp's own +1) only when it is a
+                                    // fresh projection AND distinct from `other` (a callee may hand the
+                                    // very node back) — never freed as a 16-byte TaggedVal (#426).
+                                    if func.repr_of(*val).nullable_record_fields().is_some()
+                                        || func.repr_of(*val).nullable_sumnode_sum_ty().is_some()
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(sum_ty) = func.repr_of(*val).sumnode_sum_ty().cloned() {
+                                        debug_assert!(
+                                            fresh_sum_coerce.contains(val) || identity_sum_coerce.contains(val),
+                                            "FreeBoxShellIfDistinct of a SumNode temp t{} not defined by a Coerce", val.0
+                                        );
+                                        if fresh_sum_coerce.contains(val) {
+                                            let total = Self::sumnode_total_size(&sum_ty);
+                                            let size_arg = i64_ty.const_int(total, false);
+                                            match temp_map.get(other) {
+                                                Some(&o) if o.is_pointer_value() => {
+                                                    let pa = self.builder.ptr_to_int(v.into_pointer_value(), i64_ty, "sn_sh_a");
+                                                    let pb = self.builder.ptr_to_int(o.into_pointer_value(), i64_ty, "sn_sh_b");
+                                                    let distinct = self.builder.int_compare(inkwell::IntPredicate::NE, pa, pb, "sn_sh_ne");
+                                                    let rel_bb = self.context.append_basic_block(llvm_fn, "sn_sh_rel");
+                                                    let cont_bb = self.context.append_basic_block(llvm_fn, "sn_sh_cont");
+                                                    self.builder.conditional_branch(distinct, rel_bb, cont_bb);
+                                                    self.builder.position_at_end(rel_bb);
+                                                    self.builder.call(self.rt.sumnode_release, &[v.into(), size_arg.into()], "");
+                                                    self.builder.unconditional_branch(cont_bb);
+                                                    self.builder.position_at_end(cont_bb);
+                                                }
+                                                _ => {
+                                                    self.builder.call(self.rt.sumnode_release, &[v.into(), size_arg.into()], "");
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     match temp_map.get(other) {
                                         // `other` is also a pointer: the call result may ALIAS this
                                         // shell (a callee returning its borrowed Json param), so guard.

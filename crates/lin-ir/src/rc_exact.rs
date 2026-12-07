@@ -594,6 +594,12 @@ fn box_gone(st: &mut State, b: Temp) {
 /// to the aliases of that payload.
 fn shell_free(cx: &Cx, st: &mut State, b: Temp, block: &BasicBlock, sink: &mut Sink) {
     let r = cx.rep(b);
+    // A plain `*SumNode` has no shell: codegen turns its `FreeBoxShell` into a release of the temp's own
+    // reference (a no-op for an identity coerce, which owns none), so model it as a (lenient) release.
+    if cx.func.repr_of(b).sumnode_sum_ty().is_some() {
+        lenient_drop(st, r);
+        return;
+    }
     match st.get(&r).copied() {
         Some(Acct::Held(_)) => {
             st.insert(r, Acct::Dead);
