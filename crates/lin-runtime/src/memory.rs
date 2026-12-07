@@ -135,7 +135,8 @@ pub unsafe extern "C" fn lin_cell_release(cell: *mut u8) {
 /// The capture descriptor (ADR-041) is `{ u32 count, u8 kinds[count] }`: when non-null, the
 /// closure OWNS one reference per owning capture, so each is released here before the env is
 /// freed (mirroring `lin_array_release`/`lin_object_release` recursive element release). A null
-/// capture descriptor means borrow-only captures (partial applications) — nothing to release.
+/// capture descriptor means there are no owning captures (a capture-less closure); a partial
+/// application always carries one, because it owns the arguments it was given.
 /// Both descriptors are static read-only globals and are never freed.
 #[no_mangle]
 pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {

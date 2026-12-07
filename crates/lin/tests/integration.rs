@@ -45102,12 +45102,15 @@ fn test_from_json_array_type_unknown_member_span() {
     assert!(err.contains(":2:10"), "error should point at `Nope` (col 10): {err}");
 }
 
-/// #399 review: a partial application (`f(x,)`) outlives the call that built it, so it must OWN what it was given. The
-/// supplied arguments (a closure, a string, an array, a scalar, a union) used to be stored without a reference (a
-/// closure argument was kept alive only by the caller's `retain_call_arg`, which is gone), and the caller released
-/// its own references right after the call: a use after free. Exact verifier, ASan and the leak detector.
+/// #399 / #397 review: a partial application (`f(x,)`) outlives the call that built it, so it must OWN what it was
+/// given. The supplied arguments used to be stored without a reference and the caller released its own references right
+/// after the call: a use after free. Covered: the direct path (`f(x,)`) and the boxed closure-value path (a function
+/// received as a parameter, `f(x,)`), with a closure, string, array, scalar, union, sealed record, nullable record, sum
+/// and nullable sum argument, and partials called from an `async` thunk (the capture descriptor also drives the thread
+/// transfer, so an all-scalar partial needs one). Exact verifier, ASan and the leak detector.
 #[test]
 fn test_partial_application_owns_the_arguments_it_was_given() {
+    partial_application_all_argument_kinds();
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
 type V = Int32 | String
@@ -45128,6 +45131,99 @@ val m = make(10)
 print(toString(m(1)))
 "#;
     let want: Vec<String> = ["7", "s2[2, 3]5v227", "s2[2, 3]5v228", "11"].iter().map(|s| s.to_string()).collect();
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, want, "asan={asan}");
+        }
+    }
+}
+
+fn partial_application_all_argument_kinds() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+type P = { "x": Int32, "name": String }
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "s": String }
+type S = A | B
+type V = Int32 | String
+val showStr = (s: String, n: Int32): String => "${s}${n}"
+val showArr = (xs: Int32[], n: Int32): String => "${toString(xs)}${n}"
+val showP = (p: P, n: Int32): String => "${p["name"]}${p["x"] + n}"
+val showNP = (p: P | Null, n: Int32): String =>
+  match p
+    is Null => "null${n}"
+    else => "${p["name"]}${n}"
+val showS = (s: S, n: Int32): String =>
+  match s
+    is A => "a${s["n"] + n}"
+    is B => "${s["s"]}${n}"
+val showNS = (s: S | Null, n: Int32): String =>
+  match s
+    is Null => "null${n}"
+    is A => "a${s["n"] + n}"
+    is B => "${s["s"]}${n}"
+val showV = (v: V, n: Int32): String => "${toString(v)}${n}"
+val showFn = (f: (Int32) => Int32, n: Int32): String => toString(f(n))
+val add3 = (a: Int32, b: Int32, c: Int32): Int32 => a + b + c
+val viaStr = (f: (String, Int32) => String, s: String): (Int32) => String => f(s,)
+val viaArr = (f: (Int32[], Int32) => String, s: Int32[]): (Int32) => String => f(s,)
+val viaP = (f: (P, Int32) => String, s: P): (Int32) => String => f(s,)
+val viaNP = (f: (P | Null, Int32) => String, s: P | Null): (Int32) => String => f(s,)
+val viaS = (f: (S, Int32) => String, s: S): (Int32) => String => f(s,)
+val viaNS = (f: (S | Null, Int32) => String, s: S | Null): (Int32) => String => f(s,)
+val viaV = (f: (V, Int32) => String, s: V): (Int32) => String => f(s,)
+val viaFn = (f: ((Int32) => Int32, Int32) => String, s: (Int32) => Int32): (Int32) => String => f(s,)
+val viaAdd = (f: (Int32, Int32, Int32) => Int32, a: Int32, b: Int32): (Int32) => Int32 => f(a, b,)
+val mk = (i: Int32): Null =>
+  val s = "s${i}"
+  val xs = [i, i + 1]
+  val p: P = { "x": i, "name": "p${i}" }
+  val np: P | Null = { "x": i, "name": "np${i}" }
+  val sa: S = { "k": "a", "n": i }
+  val sb: S = { "k": "b", "s": "sb${i}" }
+  val ns: S | Null = { "k": "b", "s": "ns${i}" }
+  val v: V = "v${i}"
+  val d1 = showStr(s,)
+  val d2 = showArr(xs,)
+  val d3 = showP(p,)
+  val d4 = showNP(np,)
+  val d5 = showS(sa,)
+  val d6 = showS(sb,)
+  val d7 = showNS(ns,)
+  val d8 = showV(v,)
+  val d9 = showFn(y => y + i,)
+  val i1 = viaStr(showStr, s)
+  val i2 = viaArr(showArr, xs)
+  val i3 = viaP(showP, p)
+  val i4 = viaNP(showNP, np)
+  val i5 = viaS(showS, sa)
+  val i6 = viaNS(showNS, ns)
+  val i7 = viaV(showV, v)
+  val i8 = viaFn(showFn, y => y * i)
+  print("${d1(1)} ${d2(1)} ${d3(1)} ${d4(1)} ${d5(1)} ${d6(1)} ${d7(1)} ${d8(1)} ${d9(1)}")
+  print("${i1(2)} ${i2(2)} ${i3(2)} ${i4(2)} ${i5(2)} ${i6(2)} ${i7(2)} ${i8(2)}")
+  null
+mk(3)
+mk(4)
+val sum2 = viaAdd(add3, 1, 2)
+val t = async(() => sum2(10))
+print(toString(await(t)))
+val g = add3(1, 2,)
+val t2 = async(() => g(20))
+print(toString(await(t2)))
+"#;
+    let want: Vec<String> = [
+        "s31 [3, 4]1 p34 np31 a4 sb31 ns31 v31 4",
+        "s32 [3, 4]2 p35 np32 a5 ns32 v32 6",
+        "s41 [4, 5]1 p45 np41 a5 sb41 ns41 v41 5",
+        "s42 [4, 5]2 p46 np42 a6 ns42 v42 8",
+        "13",
+        "23",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     for asan in [false, true] {
         if let Some(out) = run_asan_case(src, asan, asan) {
             assert_eq!(out, want, "asan={asan}");
