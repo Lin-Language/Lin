@@ -263,6 +263,21 @@ instrumented — stdlib internals are excluded from the report.
 | `--verbose` | Show stdout/stderr from passing tests too |
 | `--coverage` | Enable coverage instrumentation |
 
+## Running tests in VS Code
+
+With the **Lin Language** extension, `*.test.lin` files appear in VS Code's Testing view. Run a
+single test or suite from its gutter ▶ or its **Run Test** / **Run Suite** CodeLens, the whole file
+from the beaker button in the editor title bar, or everything with **Lin: Test Project**. Every run
+lands in Test Results history and can be stopped from the Testing UI, and VS Code's testing
+shortcuts work as usual (`Cmd` instead of `Ctrl` on macOS):
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+;` `L` | Rerun the last run, however it was started |
+| `Ctrl+;` `F` | Run the tests in the current file |
+| `Ctrl+;` `C` | Run the test or suite at the cursor |
+| `Ctrl+;` `A` | Run all tests |
+
 ## What's next?
 
 - [std/test reference](/stdlib/test) — the full API.
