@@ -853,6 +853,8 @@ pub(crate) struct Writes {
     /// the functions that may mutate or free heap memory a borrowed view could point into (a field or element store,
     /// a module-slot or cell write, a mutating or unaudited intrinsic, an opaque or unresolved call), closed over callers
     heap_mutators: HashSet<FuncId>,
+    /// the functions of the module the analysis ran over
+    known: HashSet<FuncId>,
 }
 
 impl Writes {
@@ -940,7 +942,7 @@ impl Writes {
             may_write.insert(key, set);
             closure_writer.insert(key, flag);
         }
-        Writes { by_name, may_write, closure_writer, heap_mutators }
+        Writes { by_name, may_write, closure_writer, heap_mutators, known: module.functions.iter().map(|f| f.id).collect() }
     }
 
     /// Can this call neither mutate nor free memory a borrowed view into a container points at? Only a call of a
@@ -954,7 +956,7 @@ impl Writes {
                     CallTarget::Named(n) => self.by_name.get(n).copied(),
                     CallTarget::Indirect(_) => None,
                 };
-                target.is_some_and(|g| !self.heap_mutators.contains(&g))
+                target.is_some_and(|g| self.known.contains(&g) && !self.heap_mutators.contains(&g))
             }
             _ => false,
         }
