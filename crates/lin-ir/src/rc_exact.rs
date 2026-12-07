@@ -825,8 +825,19 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
             Instruction::MakeClosure { dst, captures, capture_kinds, .. } => {
                 for (i, t) in captures.iter().enumerate() {
-                    if capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None) != CaptureRelease::None {
-                        consume_if_heap(cx, &mut st, *t, block, sink, "a closure capture");
+                    match capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None) {
+                        CaptureRelease::None => {}
+                        // A MOVED `Stream` hands the whole box to the env (box and payload, verbatim),
+                        // so it is consumed in full, never left as a shell to free. `consume_if_heap`
+                        // skipped it (a Stream is not a concrete refcounted type), so the +1 the source's
+                        // suppressed scope-exit release left behind read as a leak whenever the closure
+                        // was never spawned (#427).
+                        CaptureRelease::Move => {
+                            if is_tracked_temp(func, *t) {
+                                take(cx, &mut st, *t, block, sink, "a moved closure capture", false);
+                            }
+                        }
+                        _ => consume_if_heap(cx, &mut st, *t, block, sink, "a closure capture"),
                     }
                 }
                 define(cx, &mut st, *dst, Acct::Held(1), block, sink);
