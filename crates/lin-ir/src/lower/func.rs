@@ -891,7 +891,11 @@ pub(crate) fn lower_function_expr_with_id(
             // lives exactly as long as its last user (#290: it used to be leaked outright
             // whenever a closure escaped).
             capture_temps.push(base);
-            capture_kinds.push(if ctx.safe_callback_depth == 0 { CaptureRelease::Cell } else { CaptureRelease::None });
+            capture_kinds.push(if ctx.safe_callback_depth == 0 {
+                CaptureRelease::Cell(cell_content_kind(&cap.ty).code())
+            } else {
+                CaptureRelease::None
+            });
             continue;
         }
         if !needs_owning(&cap.ty) {
@@ -900,11 +904,13 @@ pub(crate) fn lower_function_expr_with_id(
             continue;
         }
         if type_is_streamish_ir(&cap.ty) {
-            // MOVE capture (streams brief §9): a Stream crosses by MOVE, not copy. Hand the
-            // boxed-stream pointer off VERBATIM — NO CloneBox, NO Retain. The env takes the
-            // source's reference; the source's scope-exit release is SUPPRESSED (the slot is
-            // recorded as moved-out below) so the fd closes exactly once, on the worker that owns
-            // the env copy. The affine check (Stage 6) guarantees the source never touches it again.
+            // MOVE capture (streams brief §9): a Stream is captured by MOVE into the closure. Hand
+            // the boxed-stream pointer to the env VERBATIM — NO CloneBox, NO Retain. The env takes
+            // the source's reference; the source's scope-exit release is SUPPRESSED (the slot is
+            // recorded as moved-out below). The closure owns that one reference and releases it
+            // when it is freed; a thread copy of the env (async thunk, worker) takes its OWN
+            // reference with a retain at spawn time, so the closure can be spawned again. The affine
+            // check (Stage 6) guarantees the source never touches the stream again.
             // A source NOT owned in this scope (a borrowed param: its caller releases it) has no +1 to
             // hand over — moving it verbatim would make the caller AND the worker release the same
             // box (double free). Take the env its own reference with a CloneBox instead.
@@ -912,8 +918,8 @@ pub(crate) fn lower_function_expr_with_id(
                 capture_temps.push(base);
                 capture_kinds.push(CaptureRelease::Move);
                 // Suppress the source's scope-exit release of this very temp — its +1 has been
-                // transferred to the env, so the source scope and the worker's `release_env_copy`
-                // never both release the same boxed-stream pointer (double-free / double-close).
+                // transferred to the env, so the source scope and the closure's release never both
+                // release the same boxed-stream pointer (double-free / double-close).
                 builder.unregister_owned(base);
             } else {
                 let owned = builder.alloc_temp(cap.ty.clone());
@@ -1216,4 +1222,33 @@ fn block_dominates_exit_acyclic(blocks: &[BasicBlock], cand: BlockId, exit: Bloc
         if reach(s, None).contains(&cand) { return false; }
     }
     true
+}
+
+/// The release/transfer kind of the VALUE a captured `var` cell holds (#403): the same decision the
+/// owning-capture path above makes for an immutable capture of that type, so the runtime can
+/// deep-copy the cell's content (`worker(...)` gives the worker a private cell) and release it.
+pub fn cell_content_kind(ty: &Type) -> CaptureRelease {
+    if !needs_owning(ty) {
+        return CaptureRelease::None;
+    }
+    if type_is_streamish_ir(ty) {
+        return CaptureRelease::Move;
+    }
+    if crate::repr::sum_type_eligible(ty) {
+        return CaptureRelease::SumNode;
+    }
+    if is_union_ty(ty) {
+        return CaptureRelease::Tagged;
+    }
+    match ty {
+        Type::Str | Type::StrLit(_) => CaptureRelease::Str,
+        Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) => CaptureRelease::Array,
+        Type::Map { .. } => CaptureRelease::Object,
+        Type::Object { .. } if is_sealed_scalar_repr(ty) => CaptureRelease::Sealed,
+        Type::Object { .. } => CaptureRelease::Object,
+        Type::Function { .. } => CaptureRelease::Closure,
+        _ if is_nullable_sum(ty) => CaptureRelease::SumNode,
+        _ if is_nullable_sealed_record(ty) => CaptureRelease::Sealed,
+        _ => CaptureRelease::None,
+    }
 }

@@ -338,16 +338,19 @@ pub unsafe extern "C" fn lin_unbox_uint64(p: *const u8) -> u64 {
     (*(p as *const TaggedVal)).payload
 }
 
-/// Unbox a float value as f64. Tag-aware: a TAG_FLOAT32 box (exact f32 bits) is widened
-/// exactly; anything else is read as f64 bits (TAG_FLOAT64). A Float32 consumer then fptruncs,
-/// which is exact for a TAG_FLOAT32 box.
+/// Unbox a number as f64. Tag-aware: a TAG_FLOAT32 box (exact f32 bits) is widened exactly; an
+/// INTEGER box (a whole-number JSON value such as `3` arrives as TAG_INT32) is converted to f64
+/// (unsigned tags zero-extended, signed tags sign-extended); anything else is read as f64 bits
+/// (TAG_FLOAT64). A Float32 consumer then fptruncs, which is exact for a TAG_FLOAT32 box.
 #[no_mangle]
 pub unsafe extern "C" fn lin_unbox_float64(p: *const u8) -> f64 {
     let tv = p as *const TaggedVal;
-    if (*tv).tag == TAG_FLOAT32 {
-        f32::from_bits((*tv).payload as u32) as f64
-    } else {
-        f64::from_bits((*tv).payload)
+    match (*tv).tag {
+        TAG_FLOAT64 => f64::from_bits((*tv).payload),
+        TAG_FLOAT32 => f32::from_bits((*tv).payload as u32) as f64,
+        TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 => (*tv).payload as i64 as f64,
+        TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64 => (*tv).payload as f64,
+        _ => f64::from_bits((*tv).payload),
     }
 }
 
