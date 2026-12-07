@@ -9307,6 +9307,35 @@ print("unreachable")
 }
 
 #[test]
+fn test_narrowing_anyval_to_a_sum_range_checks_integer_payloads() {
+    // #429: an integer payload that does not fit the field's width is rejected, not silently truncated
+    // (5000000000 -> 705032704 for Int32, -1 -> 255 for UInt8). In-range values, including the
+    // boundaries, still narrow.
+    let hdr = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Small = { "k": "small", "v": Int32 }
+type Byte = { "k": "byte", "b": UInt8 }
+type Wide = { "k": "wide", "w": Int64 }
+type Item = Small | Byte | Wide
+val show = (i: Item): Int64 => match i
+  is Small => i["v"]
+  is Byte => i["b"]
+  is Wide => i["w"]
+"#;
+    let too_big = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"small\", \"v\": 5000000000 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
+    assert!(too_big.contains("field \"v\" of variant \"small\" is out of range for Int32"), "unexpected error: {too_big}");
+    let negative_unsigned = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"byte\", \"b\": -1 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
+    assert!(negative_unsigned.contains("field \"b\" of variant \"byte\" is out of range for UInt8"), "unexpected error: {negative_unsigned}");
+    let too_big_unsigned = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"byte\", \"b\": 256 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
+    assert!(too_big_unsigned.contains("is out of range for UInt8"), "unexpected error: {too_big_unsigned}");
+    let ok = run(&format!(
+        "{hdr}val a: AnyVal = {{ \"k\": \"small\", \"v\": 2147483647 }}\nval b: AnyVal = {{ \"k\": \"small\", \"v\": -2147483648 }}\nval c: AnyVal = {{ \"k\": \"byte\", \"b\": 255 }}\nval d: AnyVal = {{ \"k\": \"wide\", \"w\": 5000000000 }}\nval ia: Item = a\nval ib: Item = b\nval ic: Item = c\nval id: Item = d\nprint(toString(show(ia)))\nprint(toString(show(ib)))\nprint(toString(show(ic)))\nprint(toString(show(id)))\n"
+    ));
+    assert_eq!(ok, vec!["2147483647", "-2147483648", "255", "5000000000"]);
+}
+
+#[test]
 fn test_narrowing_anyval_to_a_sum_checks_payload_and_children() {
     // #412: scalar payload fields are tag-checked, a missing required child is reported by name
     // (not blamed on the discriminant), and there is no fake `0:0` location.
