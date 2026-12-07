@@ -8543,6 +8543,66 @@ print(toString(length(last)))
 }
 
 #[test]
+fn test_worker_stream_message_and_reply_do_not_free_senders_stream() {
+    // Regression (use-after-free, caught by ASan): releasing the transferred message copy / the reply
+    // freed the caller's Stream because the transfer passed TAG_STREAM through without a retain.
+    let path = workspace_root().join("target/lin_worker_stream_input.txt");
+    fs::write(&path, "hello").unwrap();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ worker, request, message, close }} from "std/async"
+import {{ readStream, readText }} from "std/stream"
+
+val w = worker(s => 1, () => null)
+val st = readStream("{p}")
+message(w, st)
+request(w, st)
+close(w)
+print(readText(st))
+val w2 = worker(p => readStream(p), () => null)
+val r = request(w2, "{p}")
+close(w2)
+print("reply ok")
+"#, p = path.display()));
+    assert_eq!(output, vec!["hello", "reply ok"]);
+}
+
+#[test]
+fn test_worker_reply_with_untransferable_closure_is_an_error_not_an_exit() {
+    // The reply copy runs inside the fault boundary: a closure over a `var` can't cross threads, so
+    // the request gets an Error and the program continues (it used to exit the whole process).
+    let output = run(r#"import { print } from "std/io"
+import { worker, request, close } from "std/async"
+
+val w = worker(p =>
+  var c = 0
+  () =>
+    c = c + 1
+    c, () => null)
+val r = request(w, 1)
+close(w)
+print(r["type"])
+"#);
+    assert_eq!(output, vec!["error"]);
+}
+
+#[test]
+fn test_worker_handler_returning_its_message_is_released_once() {
+    // The reply may be the very message box; it must be released once, not twice (ASan-sensitive).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, message, close } from "std/async"
+import { length } from "std/array"
+
+val w = worker(m => m, () => null)
+message(w, [1, 2, 3])
+val r = request(w, [4, 5])
+close(w)
+print(toString(length(r)))
+"#);
+    assert_eq!(output, vec!["2"]);
+}
+
+#[test]
 fn test_with_lock_result_roundtrip_and_inner_unchanged() {
     // `withLock` copies the callback's result out and releases the callee's +1; a returned alias of
     // the inner value must stay independent of the box.

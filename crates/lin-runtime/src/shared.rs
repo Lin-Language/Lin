@@ -123,13 +123,16 @@ pub unsafe extern "C" fn lin_shared_with_lock(s: *const u8, f: *mut u8) -> *mut 
         let call: unsafe extern "C-unwind" fn(*mut u8, *mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
         call(env_ptr, inner)
     };
-    drop(guard);
-    // Deep-copy f's result OUT (independent of the box). If f returned the inner value itself
-    // (an alias), the copy makes mutating the returned value harmless to the box.
-    // `f` returned an owned +1; release it once copied (it may alias the inner value, which the
-    // box keeps its own reference to, so this only drops f's +1).
+    // Deep-copy f's result OUT while still holding the lock (independent of the box; if f returned
+    // the inner value itself, the copy makes mutating the returned value harmless to the box), then
+    // release f's owned +1 — also under the lock, as it may alias the inner value, whose non-atomic
+    // refcount other `withLock` callers mutate.
     let copy = crate::transfer::lin_transfer_clone(result as *const u8);
-    crate::tagged::lin_tagged_release(result);
+    // (If f returned the borrowed inner box itself, it holds no separate +1: skip the release.)
+    if result != inner {
+        crate::tagged::lin_tagged_release(result);
+    }
+    drop(guard);
     copy
 }
 

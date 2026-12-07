@@ -788,6 +788,16 @@ unsafe fn call_worker_handler(fn_ptr: *mut u8, env_ptr: *mut u8, has_env: u8, ms
     }
 }
 
+/// Release what a worker handler call left behind on the worker thread: the owned reply (`reply`,
+/// may be null) and the transferred message copy. The handler borrows its message (the caller
+/// releases), and may return that very box, so a reply pointer-equal to the message is released once.
+unsafe fn release_handler_temps(msg: *mut u8, reply: *mut u8) {
+    if reply != msg {
+        crate::tagged::lin_tagged_release(reply);
+    }
+    crate::tagged::lin_tagged_release(msg);
+}
+
 /// Spawn a long-lived worker thread with an MPSC mailbox. `on_msg_*` is the message handler
 /// closure (`(Msg) => Reply`); `on_close_*` is the optional `onShutdown` closure (`() => Null`,
 /// invoked once at `close`). The handler env stays on the worker thread (thread-confined state,
@@ -830,36 +840,36 @@ pub unsafe extern "C" fn lin_worker_new(
             match m {
                 WorkerMsg::Request { msg, reply } => {
                     let msg_ptr = msg.0;
+                    // The handler returns an owned +1 reply that may alias worker-private state it
+                    // also keeps (`var cache` returned from the handler), whose refcounts are
+                    // non-atomic: it must not cross threads as-is. Deep-copy it HERE on the worker
+                    // thread and release the original. The copy runs INSIDE the fault boundary so a
+                    // reply holding a non-transferable value (a closure over a `var`) surfaces as an
+                    // `Error` reply instead of killing the process.
+                    let mut original: *mut u8 = std::ptr::null_mut();
                     let outcome = crate::fault::with_async_boundary(|| {
-                        call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr)
+                        let v = call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr);
+                        original = v;
+                        crate::transfer::transfer_clone_boxed(v as *const u8)
                     });
-                    // The handler returns an owned +1 reply. It may alias worker-private state the
-                    // handler also keeps (`var cache` returned from the handler), whose refcounts are
-                    // non-atomic, so the reply must NOT cross threads as-is: deep-copy it here on the
-                    // worker side and release the original (the requester gets an independent graph).
+                    release_handler_temps(msg_ptr, original);
                     let r = match outcome {
-                        Ok(v) => {
-                            let copy = crate::transfer::lin_transfer_clone(v as *const u8);
-                            crate::tagged::lin_tagged_release(v);
-                            WorkerReply::Ok(SendPtr(copy))
-                        }
+                        Ok(copy) => WorkerReply::Ok(SendPtr(copy)),
                         Err(e) => WorkerReply::Err(e),
                     };
-                    // The handler borrows its message parameter (caller releases), so reclaim the
-                    // transferred copy now that the handler is done with it.
-                    crate::tagged::lin_tagged_release(msg_ptr);
                     // If the requester has gone away, drop the reply silently.
-                    let _ = reply.send(r);
+                    if let Err(std::sync::mpsc::SendError(WorkerReply::Ok(c))) = reply.send(r) {
+                        crate::tagged::lin_tagged_release(c.0);
+                    }
                 }
                 WorkerMsg::Message { msg } => {
                     let msg_ptr = msg.0;
                     // Fire-and-forget: a fault here is isolated (worker survives), result dropped.
-                    if let Ok(v) = crate::fault::with_async_boundary(|| {
-                        call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr)
-                    }) {
-                        crate::tagged::lin_tagged_release(v);
-                    }
-                    crate::tagged::lin_tagged_release(msg_ptr);
+                    let mut original: *mut u8 = std::ptr::null_mut();
+                    let _ = crate::fault::with_async_boundary(|| {
+                        original = call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr);
+                    });
+                    release_handler_temps(msg_ptr, original);
                 }
                 WorkerMsg::Close => {
                     // Run onShutdown (if any), then exit the loop. Fault in onShutdown is isolated.

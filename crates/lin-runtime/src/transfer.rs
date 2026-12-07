@@ -351,6 +351,14 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
         // it (cross-thread double-free). Retain the box (atomic +1) and share it, exactly like
         // TAG_SHARED: immutable + atomic RC makes sharing sound; the worker's release goes through the
         // matching `lin_bignum_release_box` / `lin_decimal_release_box` arm.
+        // A Stream inside a transferred value (a `message`/`request` payload or a worker reply) is an
+        // ATOMICALLY-refcounted handle whose backend is internally synchronised, so like Shared it is
+        // SHARED across the boundary: retain it (atomic +1). Passing it through verbatim made the
+        // copy's release free the sender's stream (use-after-free).
+        crate::tagged::TAG_STREAM => {
+            crate::stream::lin_stream_retain_box(payload as *const u8);
+            payload
+        }
         TAG_BIGNUM => {
             crate::bignum::lin_bignum_retain_box(payload as *const u8);
             payload
@@ -389,6 +397,13 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
 /// independently-owned box (or null for the null value). The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn lin_transfer_clone(p: *const u8) -> *mut u8 {
+    transfer_clone_boxed(p)
+}
+
+/// `lin_transfer_clone` with the Rust ABI, so a runtime fault raised while copying (a closure that
+/// captures a `var`) can UNWIND to a caller sitting inside `with_async_boundary` rather than abort
+/// at an `extern "C"` frame.
+pub unsafe fn transfer_clone_boxed(p: *const u8) -> *mut u8 {
     if p.is_null() {
         return std::ptr::null_mut();
     }
