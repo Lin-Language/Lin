@@ -8913,6 +8913,33 @@ range(0, {n}).for(i =>
 }
 
 #[test]
+fn test_narrowing_a_non_sum_anyval_to_a_sum_reports_a_type_error() {
+    // #410: projecting an AnyVal whose discriminant matches no variant used to read the last
+    // variant's fields out of a foreign map and recurse until the stack overflowed (segfault).
+    let err = run_expect_err(r#"import { worker, request, close } from "std/async"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+val t: Ex = { "k": "num", "v": 3 }
+val w = worker(m => m, () => null)
+close(w)
+val r: Ex = request(w, t)
+"#);
+    assert!(err.contains("not of the expected sum type"), "unexpected error: {err}");
+    let err2 = run_expect_err(r#"import { print } from "std/io"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+val j: AnyVal = { "k": "bogus", "v": 1 }
+val e: Ex = j
+print("unreachable")
+"#);
+    assert!(err2.contains("not of the expected sum type"), "unexpected error: {err2}");
+}
+
+#[test]
 fn test_raw_nullable_record_message_and_reply_through_a_worker() {
     // `R | Null` is a raw packed struct (or null), not a boxed TaggedVal: it must be boxed for
     // `request`/`message` and projected back from the reply, and its box released after the call.
