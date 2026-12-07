@@ -2244,10 +2244,12 @@ impl<'ctx> Codegen<'ctx> {
         // No source location: the projector is shared by every narrowing site of this sum type, so
         // there is no single span to report (`lin_panic`'s `0:0` was a fake one).
         //
-        // LEAK NOTE: a fault inside an async boundary unwinds past the callers' `map_release` of the
-        // forced map and past this and ancestor projector frames' already-projected fields, so those
-        // few objects leak when the thunk's fault is caught as an `Error`. Faults at the top level
-        // exit the process, so nothing leaks there.
+        // LEAK NOTE: a fault inside an async/worker/server boundary unwinds through compiled frames
+        // that have no cleanups, so EVERY refcounted value owned by every unwound Lin frame leaks when
+        // the fault is caught as an `Error`: the callers' forced map and this and ancestor projector
+        // frames' already-projected fields, but equally anything else those frames held (it is not
+        // specific to this projector, #439). Faults at the top level exit the process, so nothing
+        // leaks there.
         self.builder.call(self.rt.type_fault, &[nomatch_msg.into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(merge_bb);

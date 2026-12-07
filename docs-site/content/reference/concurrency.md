@@ -40,6 +40,8 @@ match result
 
 A fault (runtime error) inside the thunk is caught at the thread boundary and surfaces as an `Error` value at `await`, so the result type is always `T | Error`.
 
+A caught fault does not release the values that the unwound frames owned: they leak for the rest of the program (bounded per fault, and nothing is corrupted). This matters only for long-running programs that catch many faults.
+
 **You must handle the `Error` case.** Assigning an awaited result straight to a binding of the bare value type is a compile-time error — the type checker enforces it (spec §32.2.2):
 
 ```lin
