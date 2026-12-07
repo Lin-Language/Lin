@@ -617,13 +617,23 @@ impl<'ctx> Codegen<'ctx> {
                 let s = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let f = self.get_or_declare_fn("lin_shared_get", ptr_ty.fn_type(&[ptr_ty.into()], false));
                 let tagged = self.builder.call(f, &[s.into()], "ir_shared_get").try_as_basic_value().unwrap_basic();
-                if Self::nullable_sealed_record_type(ret_ty).is_some() {
+                if Self::nullable_sealed_record_type(ret_ty).is_some() || Self::nullable_sum_type(ret_ty).is_some() {
                     // `Shared<R | Null>`: the snapshot is an OWNED boxed `TaggedVal*`, but an `R | Null`
                     // value is a RAW nullable struct pointer everywhere else. Project it (null / fresh +1
                     // struct) and drop the box, else `get(sh)["v"]` reads the box as a struct.
                     self.finish_owned_box_result(tagged, ret_ty)
                 } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
-                    self.unbox_tagged_val_to_type(tagged, ret_ty)
+                    // The runtime returned a fresh owned box. The unboxed value carries its own +1
+                    // (a sealed record is a fresh projection, an unsealed object a retained map), so
+                    // reclaim the box: just the 16-byte shell for a plain payload-unwrap, the whole
+                    // box for any object result.
+                    let v = self.unbox_tagged_val_to_type(tagged, ret_ty);
+                    if matches!(ret_ty, Type::Object { .. }) {
+                        self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                    } else {
+                        self.free_indirect_ret_shell(tagged, ret_ty);
+                    }
+                    v
                 } else { tagged }
             }
             // set(s, v) → lin_shared_set(s, boxed v) → Null.
@@ -651,10 +661,20 @@ impl<'ctx> Codegen<'ctx> {
                 } else { func };
                 let f = self.get_or_declare_fn("lin_shared_with_lock", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let tagged = self.builder.call(f, &[s.into(), func.into()], "ir_shared_wl").try_as_basic_value().unwrap_basic();
-                if Self::nullable_sealed_record_type(ret_ty).is_some() {
+                if Self::nullable_sealed_record_type(ret_ty).is_some() || Self::nullable_sum_type(ret_ty).is_some() {
                     self.finish_owned_box_result(tagged, ret_ty)
                 } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
-                    self.unbox_tagged_val_to_type(tagged, ret_ty)
+                    // The runtime returned a fresh owned box. The unboxed value carries its own +1
+                    // (a sealed record is a fresh projection, an unsealed object a retained map), so
+                    // reclaim the box: just the 16-byte shell for a plain payload-unwrap, the whole
+                    // box for any object result.
+                    let v = self.unbox_tagged_val_to_type(tagged, ret_ty);
+                    if matches!(ret_ty, Type::Object { .. }) {
+                        self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                    } else {
+                        self.free_indirect_ret_shell(tagged, ret_ty);
+                    }
+                    v
                 } else { tagged }
             }
             // frozen(v) → deep immortal seal of v's graph; returns v with its ORIGINAL type
