@@ -2420,7 +2420,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // (it retains the borrowed map interior and the record arm's box-owned field), so the
             // result is registered owned WITHOUT the usual extra retain.
             let union_str_key_owned = is_union_ty(&obj_ty)
-                && matches!(key_ty, Type::Str | Type::StrLit(_))
+                && crate::rc_exact::open_object_key_ty(&key_ty)
                 && !obj_ty_is_sealed;
             // #224: a `(T | Null)["field"]` whose receiver is a BOXED value (a union / sum read such as
             // `e["meta"]`, not a raw nullable struct pointer — those took the `nr_fld_*` offset path

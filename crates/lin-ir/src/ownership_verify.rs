@@ -449,7 +449,7 @@ pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
     }
     if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || key_ty.is_numeric() {
         Own
-    } else if crate::lower::is_union_ty(obj_ty) && matches!(key_ty, Type::Str | Type::StrLit(_)) {
+    } else if crate::lower::is_union_ty(obj_ty) && crate::rc_exact::open_object_key_ty(key_ty) {
         // Union/AnyVal/TypeVar object indexed by a string key: `compile_ir_index` tag-dispatches
         // at runtime. The TAG_RECORD arm returns an OWNED +1 TaggedVal* from `lin_record_get_field`.
         // The TAG_MAP arm returns a BORROWED interior pointer, BUT `compile_ir_index` normalises

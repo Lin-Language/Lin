@@ -44533,6 +44533,42 @@ nested(m)
     }
 }
 
+/// #395: a union-receiver read with a dynamic (literal-union or `String`) key bound to an `Addr | Null` is a fresh +1 box on
+/// every arm; the lowerer used to treat a literal-union key as a borrow, clone the box and leak the original per read.
+#[test]
+fn test_union_receiver_dynamic_key_nullable_record_no_leak() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Addr = { "street": String }
+type NP = { "name": String, "addr": Addr | Null }
+type Err = { "error": String }
+val lit = (person: NP | Err, k: "addr" | "name"): Null =>
+  val a: Addr | Null = person[k]
+  match a
+    is Null => print("null")
+    else => print(a["street"])
+  null
+val dyn = (person: NP | Err, k: String): Null =>
+  val a: Addr | Null = person[k]
+  match a
+    is Null => print("null")
+    else => print(a["street"])
+  null
+val p: NP | Err = { "name": "n", "addr": { "street": "s1" } }
+val e: NP | Err = { "error": "e" }
+range(0, 3).for(i => lit(p, "addr"))
+range(0, 3).for(i => dyn(p, "addr"))
+lit(e, "addr")
+dyn(e, "addr")
+"#;
+    let want: Vec<String> = ["s1", "s1", "s1", "s1", "s1", "s1", "null", "null"].iter().map(|s| s.to_string()).collect();
+    for (asan, insert) in [(true, false), (true, true)] {
+        if let Some(out) = run_asan_case(src, asan, insert, true) {
+            assert_eq!(out, want, "asan={asan} insert={insert}");
+        }
+    }
+}
+
 /// #375 review: the record split must only fire when BOTH sides are confirmed after seeding. A boxed
 /// union-receiver `Index` result (`person["addr"]`) meeting a packed record across a phi, in either
 /// direction, must be converted, never read as a raw pointer.
