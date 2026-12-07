@@ -382,9 +382,9 @@ pub(crate) fn expr_is_fresh_alloc(expr: &TypedExpr) -> bool {
 /// After a (non-tail) call, free the 16-byte `TaggedVal*` SHELL of each argument box that
 /// WE freshly allocated by coercing a concrete heap value into a Json/union parameter (see
 /// `arg_box_is_caller_owned_shell`). Json/union params are BORROWED: the callee never
-/// releases them (`lower_function_expr_with_id`'s param scope only registers Function-typed
-/// params for release — the universal convention for every Lin function, incl. stdlib
-/// for/map/filter/reduce), so the caller owns and must reclaim the shell.
+/// releases them (every parameter of a Lin function is a borrow, function-typed ones included —
+/// the universal convention, incl. stdlib for/map/filter/reduce), so the caller owns and must
+/// reclaim the shell.
 ///
 /// Frees only the shell, never the inner heap payload (that pointer is owned separately and
 /// released by the arg's own scope-exit release — freeing it here would double-free).

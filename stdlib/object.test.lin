@@ -1,6 +1,6 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { toString } from "std/string"
-import { keys, values, entries, fromEntries, merge, pick, omit, mapValues, isEmpty, get } from "std/object"
+import { keys, values, entries, fromEntries, invert, merge, pick, omit, mapValues, isEmpty, get } from "std/object"
 import { length } from "std/array"
 import { range, for } from "std/iter"
 import { error, isOk, isError, isNull, unwrapOr } from "std/object"
@@ -225,6 +225,79 @@ val s = suite("std/object", [
     [
       expect(obj.keys().length()).toBe(0)
     ]
+  ),
+
+  test("invert swaps an integer-keyed map with string values", () =>
+    val inv = { 0: "r", 1: "o" }.invert()
+    val r: Int32 = inv["r"] ?? -1
+    [
+      expect(inv.keys().length()).toBe(2),
+      expect(r).toBe(0),
+      expect(inv["o"]).toBe(1),
+      expect(inv["x"]).toBe(null)
+    ]
+  ),
+
+  test("invert swaps a string-keyed map with integer values", () =>
+    val ages: { String: Int32 } = { "ann": 30, "bob": 41 }
+    val inv = ages.invert()
+    val name: String = inv[30] ?? ""
+    [
+      expect(name).toBe("ann"),
+      expect(inv[41]).toBe("bob"),
+      expect(inv[7]).toBe(null)
+    ]
+  ),
+
+  test("invert keeps a narrow integer value type as the key type", () =>
+    var m: { String: UInt8 } = {}
+    m["a"] = 3
+    m["b"] = 200
+    val inv: { UInt8: String } = m.invert()
+    [
+      expect(inv[3]).toBe("a"),
+      expect(inv[200]).toBe("b")
+    ]
+  ),
+
+  test("invert with duplicate values keeps one key per value", () =>
+    val m: { String: Int32 } = {
+      "a": 1,
+      "b": 2,
+      "c": 1
+    }
+    val inv = m.invert()
+    val one = inv[1] ?? ""
+    [
+      expect(inv.keys().length()).toBe(2),
+      expect(one == "a" || one == "c").toBe(true),
+      expect(inv[2]).toBe("b")
+    ]
+  ),
+
+  test("invert of an empty map is empty", () =>
+    val m: { String: String } = {}
+    [expect(m.invert().keys().length()).toBe(0)]
+  ),
+
+  test("invert twice round-trips an integer-keyed map", () =>
+    val m = {
+      0: "r",
+      1: "o",
+      2: "w"
+    }
+    val back = m.invert().invert()
+    [
+      expect(back.keys().length()).toBe(3),
+      expect(back[0]).toBe("r"),
+      expect(back[2]).toBe("w"),
+      expect(back == m).toBe(true)
+    ]
+  ),
+
+  test("invert twice round-trips a string-keyed map", () =>
+    val m: { String: String } = { "x": "1", "y": "2" }
+    [expect(m.invert().invert() == m).toBe(true)]
   ),
 
   test("merge combines two objects", () =>

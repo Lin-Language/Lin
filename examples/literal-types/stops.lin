@@ -1,0 +1,44 @@
+// From plain strings to a string-literal type, type-safely: `is StopId` compares the value
+// against each literal and narrows the `String` to `StopId` inside the arm (ADR-128).
+import { split } from "std/string"
+import { map, flatMap } from "std/iter"
+import { compact } from "std/array"
+import { fromJson } from "std/json"
+
+export type StopId = "r" | "o" | "y" | "g" | "b" | "v"
+
+// One character to a stop, or null when it is not one.
+export val toStop = (c: String): StopId | Null =>
+  match c
+    is StopId => c
+    else => null
+
+// Every character of `s` that names a stop, in order.
+export val stopsOf = (s: String): StopId[] =>
+  s
+    .split("")
+    .map(toStop)
+    .compact()
+
+// The same, without the intermediate nulls.
+export val stopsOfFlat = (s: String): StopId[] =>
+  s
+    .split("")
+    .flatMap(c =>
+      match c
+        is StopId => [c]
+        else => []
+    )
+
+// The next stop round the loop; the else branch sees only the remaining members.
+export val next = (s: StopId): StopId =>
+  match s
+    is "r" => "o"
+    is "o" => "y"
+    is "y" => "g"
+    is "g" => "b"
+    is "b" => "v"
+    else => "r"
+
+// Decode a whole list at once: an array type is a valid `fromJson` target.
+export val decode = (xs: AnyVal): StopId[] | Error => StopId[].fromJson(xs)

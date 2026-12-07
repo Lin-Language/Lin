@@ -8,8 +8,7 @@
 //!   `Phi`), a view borrowed from a parent value (a field / element read), a borrowed global, or a
 //!   reference the function must take itself (`RetainAtDef`); and
 //! * **what each use does to its operand** ([`Use`]): `Borrow` (read only) or `Consume` (takes over
-//!   one reference: a return, a container store, a function-typed argument, an `Own` intrinsic
-//!   parameter, a `Phi` edge). These mirror, instruction by instruction, what codegen and the runtime
+//!   one reference: a return, a container store, an `Own` intrinsic parameter, a `Phi` edge). These mirror, instruction by instruction, what codegen and the runtime
 //!   do, which is also what `rc_exact` (the independent exact verifier) models.
 //!
 //! The algorithm, per alias class (`Copy` / `Bind` / identity `Coerce` share one count):
@@ -1071,6 +1070,7 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_map_get_or_insert_array",
     "lin_stream_cycle",
     "lin_stream_repeat",
+    "lin_tagged_sort_cmp",
 ];
 
 fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use {
