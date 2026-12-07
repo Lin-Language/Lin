@@ -368,7 +368,7 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
             crate::stream::lin_stream_retain_box(payload as *const u8);
             payload
         }
-        // A thread-pool handle crosses by SHARING: atomic +1 (a worker handle has no count).
+        // A thread-pool handle crosses by SHARING: atomic +1 (a worker handle likewise).
         crate::tagged::TAG_HANDLE => {
             crate::async_rt::handle_retain(payload as *const u8);
             payload

@@ -8547,12 +8547,10 @@ fn test_worker_captured_state_is_private_to_the_worker() {
 
 #[test]
 fn test_worker_private_state_under_asan_and_leak_detector() {
-    // The worker's copies (cells included) are released at `close`: no UAF / double free. (LSan is
-    // off: the non-refcounted `LinWorker` handle record itself is intentionally never freed — a
-    // handle may be used after `close` — and leak-freedom of the copies is asserted by
-    // `test_worker_private_state_does_not_leak_at_close`.)
+    // The worker's copies (cells included) and the refcounted handle record are released: no UAF,
+    // double free or leak (LSan on).
     for asan in [false, true] {
-        if let Some(output) = run_asan_case(WORKER_PRIVATE_STATE_SRC, asan, false) {
+        if let Some(output) = run_asan_case(WORKER_PRIVATE_STATE_SRC, asan, asan) {
             assert_eq!(output, WORKER_PRIVATE_STATE_OUT);
         }
     }
@@ -8583,7 +8581,7 @@ val run = (): Null =>
 run()
 "#;
     for asan in [false, true] {
-        if let Some(output) = run_asan_case(src, asan, false) {
+        if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, vec!["5", "11", "final 11", "1000"]);
         }
     }
@@ -8831,6 +8829,58 @@ run()
                     "1 null null",
                 ]
             );
+        }
+    }
+}
+
+#[test]
+fn test_worker_never_closed_is_closed_and_freed_on_last_release() {
+    // A worker that is never closed: the last release of its handle closes it (no join), runs
+    // `onClose`, frees its private state and the handle record (#420). Clean under ASan + LSan.
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request } from "std/async"
+
+val run = (): Null =>
+  var n = 0
+  val w = worker((m: Int32): Int32 =>
+    n = n + m
+    n, () => null)
+  print(toString(request(w, 2)))
+  null
+
+run()
+run()
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["2", "2"]);
+        }
+    }
+}
+
+#[test]
+fn test_worker_handle_use_after_close_errors_and_frees_once() {
+    // The handle outlives `close`: requests answer with an Error, and the single release at scope
+    // exit frees the record exactly once (a double free or leak is caught under ASan + LSan).
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, message, close } from "std/async"
+
+val run = (): Null =>
+  val w = worker((m: Int32): Int32 => m * 2, () => null)
+  print(toString(request(w, 21)))
+  close(w)
+  close(w)
+  message(w, 1)
+  print(toString(request(w, 1)["type"]))
+  null
+
+run()
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["42", "error"]);
         }
     }
 }

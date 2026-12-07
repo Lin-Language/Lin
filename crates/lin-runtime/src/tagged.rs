@@ -31,7 +31,7 @@ use std::alloc::{Layout, alloc};
 //     f32 precision (`0.1`); every numeric consumer widens it exactly via `tagged_as_f64`.
 //   TAG_PROMISE — `*LinPromise`, ATOMIC refcount (ADR-103); the last release frees it and its result.
 //   TAG_HANDLE — opaque runtime handle (header `{ kind, rc }`): a thread pool is atomically refcounted
-//     (the last release shuts its queue down); a worker has no count (its lifetime is `close`).
+//     (the last release shuts its queue down); a worker is refcounted too (the last release closes it without joining, then frees it).
 //   TAG_SHARED — `*const SharedBox`, ATOMIC refcount via lin_shared_retain/release.
 //   TAG_STREAM — `*const StreamBox`, refcount inside the box; final drop runs auto-close.
 pub use lin_common::tags::{
