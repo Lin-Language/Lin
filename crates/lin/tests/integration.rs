@@ -44555,3 +44555,37 @@ print(toString(early(x => x + 1, -1)))
         }
     }
 }
+
+/// Stage 9j: the concurrency intrinsics (`async`, `await`, `timeout`, `shared`, `get`, `withLock`, `request`) and
+/// `lin_string_from_utf8` are audited to return a fresh box, so they no longer make every indirect call in a program
+/// that uses them an unknown. Exact verifier + ASan (the leak detector is off: the thread runtime itself leaves
+/// per-thread allocations that are identical on master).
+#[test]
+fn test_rc_insert_concurrency_intrinsic_results_are_fresh() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await, shared, get, withLock, worker, request, close, timeout } from "std/async"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+val body = (i: Int32): Int32 =>
+  val p = async(() => i * 2)
+  val r = await(timeout(p, 1000))
+  val s = shared([i, i + 1])
+  val g = get(s)
+  val n = withLock(s, a => length(a))
+  val w = worker(m => m, () => null)
+  val e = request(w, "x")
+  close(w)
+  match r
+    is Int32 => r + length(g) + n
+    else => 0
+var total = 0
+range(0, 6).for(i => total = total + body(i))
+print(toString(total))
+"#;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, false) {
+            assert_eq!(out, vec!["54".to_string()], "asan={asan}");
+        }
+    }
+}

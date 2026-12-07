@@ -38,6 +38,11 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
         BoxNull | BoxBool | BoxInt32 | BoxInt64 | BoxFloat64 | BoxStr | BoxObject | BoxArray | BoxFunction | ToJson | Keys | ValueKey | ArrayAlloc
             | ArrayAllocate | ArrayAllocateFilled | FlatArrayAlloc(_) | ObjectAlloc | Alloc | ToString | TaggedToString | IntToString | FloatToString
             | BoolToString | NullToString | StringConcat | StringBuildN | Concat
+            // concurrency family, read against `async_rt.rs` / `shared.rs`: a promise is boxed into a new shell
+            // (`box_promise`); `lin_await_promise` copies or moves the settled value out; `lin_shared_new` boxes a
+            // private deep copy; `lin_shared_get` / `lin_shared_with_lock` return a `lin_transfer_clone` (always a
+            // new `alloc_tagged`); `lin_worker_request` returns the worker thread's own reply value
+            | Async | Await | Timeout | SharedNew | SharedGet | SharedWithLock | Request
     )
 }
 
@@ -54,6 +59,8 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_stream_cycle",
     "lin_stream_repeat",
     "lin_keys_any",
+    // `alloc_tagged` of a new string, or `make_error_tagged`, on every path
+    "lin_string_from_utf8",
 ];
 
 /// Can a value of this type BE a `TaggedVal` shell? Only a boxed union / `AnyVal` can; a string, array, record or
@@ -100,6 +107,13 @@ pub fn ret_may_alias_param(module: &LinModule, imported: &HashMap<String, bool>,
             }
         }
         if !changed {
+            if std::env::var_os("LIN_ALIAS_WHY").is_some() {
+                for f in &module.functions {
+                    if ret[&f.id] {
+                        eprintln!("[alias-why] {}", f.name.as_deref().unwrap_or("?"));
+                    }
+                }
+            }
             return ret;
         }
     }
@@ -138,11 +152,17 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
                         CallTarget::Indirect(_) => !indirect_may_alias,
                     };
                     if !known_fresh && args.iter().any(|a| set.contains(a)) {
+                        if std::env::var_os("LIN_ALIAS_WHY").is_some() && !set.contains(dst) {
+                            eprintln!("[alias-via] {} <- {:?}", f.name.as_deref().unwrap_or("?"), callee);
+                        }
                         set.insert(*dst);
                     }
                 }
                 Instruction::CallIntrinsic { dst, intrinsic, args, .. } => {
                     if !allocates_fresh_result(intrinsic) && !(matches!(intrinsic, Intrinsic::Freeze) && freeze_clones_box(f, args)) && args.iter().any(|a| set.contains(a)) {
+                        if std::env::var_os("LIN_ALIAS_WHY").is_some() && !set.contains(dst) {
+                            eprintln!("[alias-via] {} <- intrinsic {:?}", f.name.as_deref().unwrap_or("?"), intrinsic);
+                        }
                         set.insert(*dst);
                     }
                 }
