@@ -206,11 +206,29 @@ struct PoolQueueState {
     shutdown: bool,
 }
 
+/// An owned, deep-copied message crossing to a worker. It releases itself when dropped, so a message
+/// that is still queued when the channel is torn down (a send that raced `close`, or one left behind
+/// when the worker thread exited) is freed instead of leaked; the worker takes it out with `into_raw`.
+struct MsgBox(*mut u8);
+unsafe impl Send for MsgBox {}
+impl MsgBox {
+    fn into_raw(self) -> *mut u8 {
+        let p = self.0;
+        std::mem::forget(self);
+        p
+    }
+}
+impl Drop for MsgBox {
+    fn drop(&mut self) {
+        unsafe { crate::tagged::lin_tagged_release(self.0) }
+    }
+}
+
 /// A message sent to a worker's mailbox (spec §24.6). `Request` carries a oneshot reply
 /// channel; `Message` is fire-and-forget; `Close` triggers `onShutdown` + thread exit.
 enum WorkerMsg {
-    Request { msg: SendPtr, reply: std::sync::mpsc::Sender<WorkerReply> },
-    Message { msg: SendPtr },
+    Request { msg: MsgBox, reply: std::sync::mpsc::Sender<WorkerReply> },
+    Message { msg: MsgBox },
     Close,
 }
 unsafe impl Send for WorkerMsg {}
@@ -242,16 +260,10 @@ pub struct LinWorker {
     handle: Mutex<Option<JoinHandle<()>>>,
     /// True once `close` has been called, so later sends are rejected (§24.6.5).
     closed: std::sync::atomic::AtomicBool,
-    /// OWNING references to the handler / onClose closure structs (the heap allocations whose
-    /// refcount lives at offset 0). The worker thread runs these closures for its whole lifetime,
-    /// so the worker must hold a reference that outlives the frame that built it (the factory in
-    /// §24.6.4 returns the worker, then its frame releases the closures). Retained on the parent
-    /// thread in `lin_worker_new` BEFORE the worker thread is spawned, released in
-    /// `lin_worker_close` AFTER the thread is joined (no concurrent refcount access). Cleared to
-    /// null after release so a double `close` cannot double-release. Null when the corresponding
-    /// closure was absent (e.g. no onClose).
-    on_msg_cls: *mut u8,
-    on_close_cls: *mut u8,
+    // The handler / onClose closure STRUCTS are deliberately not retained: the worker thread runs only
+    // their static code pointers against its PRIVATE env copies (#403), never the parent's closure or
+    // env, so nothing here keeps the parent's non-atomic closure refcounts alive or touches them from
+    // another thread.
 }
 
 /// A private env copy plus what is needed to release it (null `env` = nothing to release).
@@ -979,17 +991,10 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
             crate::fault::runtime_fault(&format!("Runtime error: worker(...): cannot give the worker a copy of its onClose's captured state: {e}"))
         }
     };
-    // Take an OWNING reference to the handler / onClose closures (their fn_ptr + env live for the
-    // worker thread's whole lifetime, §24.6.4). The refcount is the u32 at offset 0 of the closure
-    // struct — exactly the same pointer codegen read fn_ptr/env_ptr from — so this bumps the live
-    // closure (NOT a derived/garbage pointer, which was the prior unsound attempt). Done HERE on
-    // the parent thread before `thread::spawn`, so there is no concurrent refcount write.
-    if !on_msg_cls.is_null() {
-        crate::memory::lin_rc_retain(on_msg_cls as *mut u32);
-    }
-    if !on_close_cls.is_null() {
-        crate::memory::lin_rc_retain(on_close_cls as *mut u32);
-    }
+    // The worker does NOT retain the closure structs: it only reads their static code pointers and
+    // runs against the private env copies made above, so the building frame may release the closures
+    // freely (the factory in §24.6.4 returns the worker) and no closure refcount is ever touched from
+    // the worker's or a closing thread.
     let (tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
 
     // Capture handler/onClose pointers as addresses (Send); they are read-only code + a
@@ -1017,7 +1022,7 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
         while let Ok(m) = rx.recv() {
             match m {
                 WorkerMsg::Request { msg, reply } => {
-                    let msg_ptr = msg.0;
+                    let msg_ptr = msg.into_raw();
                     // The handler returns an owned +1 reply that may alias worker-private state it
                     // also keeps (`var cache` returned from the handler), whose refcounts are
                     // non-atomic: it must not cross threads as-is. Deep-copy it HERE on the worker
@@ -1042,7 +1047,7 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
                     }
                 }
                 WorkerMsg::Message { msg } => {
-                    let msg_ptr = msg.0;
+                    let msg_ptr = msg.into_raw();
                     // Fire-and-forget: a fault here is isolated (worker survives), result dropped.
                     let mut original: *mut u8 = std::ptr::null_mut();
                     let _ = crate::fault::with_async_boundary(|| {
@@ -1070,8 +1075,6 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
         tx,
         handle: Mutex::new(Some(handle)),
         closed: std::sync::atomic::AtomicBool::new(false),
-        on_msg_cls,
-        on_close_cls,
     });
     ptr
 }
@@ -1090,11 +1093,9 @@ pub unsafe extern "C" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8
         Err(e) => return make_error_tagged(&e),
     };
     let (reply_tx, reply_rx) = std::sync::mpsc::channel::<WorkerReply>();
-    if let Err(e) = (*worker).tx.send(WorkerMsg::Request { msg: SendPtr(msg_copy), reply: reply_tx }) {
-        // The channel is closed: the message never reached the worker, so reclaim the copy.
-        if let std::sync::mpsc::SendError(WorkerMsg::Request { msg, .. }) = e {
-            crate::tagged::lin_tagged_release(msg.0);
-        }
+    // A send that fails, or one that lands after the worker stopped reading (it raced `close`), leaves
+    // the message in the channel or in the returned error: `MsgBox` releases it when dropped.
+    if (*worker).tx.send(WorkerMsg::Request { msg: MsgBox(msg_copy), reply: reply_tx }).is_err() {
         return make_error_tagged("worker is dead");
     }
     match reply_rx.recv() {
@@ -1114,12 +1115,8 @@ pub unsafe extern "C-unwind" fn lin_worker_message(worker: *mut LinWorker, msg: 
     // `message` has no result to carry an Error, so a message that cannot cross faults (C-unwind, so
     // it reaches the surrounding boundary) -- before anything is queued, with no partial copy left.
     let msg_copy = crate::transfer::lin_transfer_clone(msg as *const u8);
-    if let Err(std::sync::mpsc::SendError(WorkerMsg::Message { msg })) =
-        (*worker).tx.send(WorkerMsg::Message { msg: SendPtr(msg_copy) })
-    {
-        // The channel is closed: the message never reached the worker, so reclaim the copy.
-        crate::tagged::lin_tagged_release(msg.0);
-    }
+    // A failed send, or one that raced `close` and is never read, is released by `MsgBox`'s drop.
+    let _ = (*worker).tx.send(WorkerMsg::Message { msg: MsgBox(msg_copy) });
 }
 
 /// Close a worker (spec §24.6: `close`): send the shutdown sentinel (the worker drains queued
@@ -1131,10 +1128,8 @@ pub unsafe extern "C" fn lin_worker_close(worker: *mut LinWorker) {
 
 /// Close `worker` (idempotent): send the shutdown sentinel and, when `join`, wait for the thread.
 /// Without `join` (the last handle released, #420) the thread is detached: it drains its queue, runs
-/// `onShutdown`, releases its private env and exits on its own. Either way the closing thread drops
-/// the owning references taken on the handler / onClose closures in `lin_worker_new` — the worker
-/// thread only ever reads their (static) code pointers and its PRIVATE env copy, never the closure
-/// structs, so this does not race with it.
+/// `onShutdown`, releases its private env and exits on its own. The closing thread touches no
+/// closure: the worker owns only private copies (see `LinWorker`), so this can run on any thread.
 unsafe fn worker_close(worker: *mut LinWorker, join: bool) {
     if worker.is_null() {
         return;
@@ -1151,15 +1146,6 @@ unsafe fn worker_close(worker: *mut LinWorker, join: bool) {
             let _ = h.join();
         }
         // else: dropping the JoinHandle detaches the thread.
-    }
-    // Clear the slots so a second `close` (idempotent, §24.6.5) cannot double-release.
-    let on_msg_cls = std::mem::replace(&mut (*worker).on_msg_cls, std::ptr::null_mut());
-    if !on_msg_cls.is_null() {
-        crate::memory::lin_closure_release(on_msg_cls);
-    }
-    let on_close_cls = std::mem::replace(&mut (*worker).on_close_cls, std::ptr::null_mut());
-    if !on_close_cls.is_null() {
-        crate::memory::lin_closure_release(on_close_cls);
     }
 }
 

@@ -8604,22 +8604,7 @@ val run = (): Null =>
 
 run()
 "#;
-    let ws = workspace_root();
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_{}", id));
-    fs::write(&src_path, src).unwrap();
-    let compile = lin_cmd()
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary");
-    let _ = fs::remove_file(&src_path);
-    assert!(compile.status.success(), "build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
-    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
-    let _ = fs::remove_file(&bin_path);
-    assert!(!out.status.success(), "emitter creation must fail");
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = run_expecting_fault(src);
     assert!(err.contains("captured state"), "unexpected error: {err}");
 }
 
@@ -8922,9 +8907,32 @@ run()
 }
 
 #[test]
+fn test_worker_messages_racing_close_do_not_leak() {
+    // A producer thread keeps sending while the main thread closes: messages that land after the
+    // shutdown sentinel are never handled, and must still be released (clean under ASan + LSan).
+    let src = r#"import { print } from "std/io"
+import { worker, message, close, async, await } from "std/async"
+import { range, for } from "std/iter"
+
+val w = worker((n: Int32[]): Int32[] => n, () => null)
+val p = async(() =>
+  range(0, 400).for(i => message(w, [i, i, i]))
+  null)
+close(w)
+await(p)
+print("done")
+"#;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, vec!["done"], "asan={asan}");
+        }
+    }
+}
+
+#[test]
 fn test_worker_never_closed_is_cleaned_up_at_exit() {
-    // A worker that is never closed: its thread and private state are reclaimed by process exit
-    // (documented). Must still exit cleanly.
+    // A worker that is never closed and whose handle is still live at process exit: the process must
+    // still exit cleanly (its detached thread is simply cut off).
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { worker, request } from "std/async"
