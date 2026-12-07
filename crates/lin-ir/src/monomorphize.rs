@@ -3616,11 +3616,6 @@ fn subst_stmt_types(stmt: &mut TypedStmt, subs: &HashMap<u32, Type>) {
 // Generic child traversal
 // ---------------------------------------------------------------------------
 
-/// Crate-visible entry to the generic child traversal (used by `param_conv`).
-pub(crate) fn for_each_child_pub(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
-    for_each_child(expr, f)
-}
-
 fn for_each_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
     match expr {
         TypedExpr::BinaryOp { left, right, .. } => { f(left); f(right); }
