@@ -42305,7 +42305,7 @@ print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
     );
 }
 
-/// Compile and run with the ownership insertion pass (ADR-126) and the exact
+/// Compile and run (the ownership insertion pass, ADR-126, always runs) with the exact
 /// verifier checking its output. With `asan`, the program is also instrumented and linked against the
 /// mimalloc-free ASan runtime (so a use-after-free is reported rather than silently reusing memory);
 /// returns `None` (test skipped) when that runtime has not been built (`scripts/build-asan-runtime.sh`).
@@ -42313,8 +42313,7 @@ fn run_rc_insert(source: &str, asan: bool) -> Option<Vec<String>> {
     run_asan_case(source, asan, false)
 }
 
-/// [`run_rc_insert`] with the pass switchable (`insert: false` is the default build) and ASan's leak
-/// detector optional (`leaks`: a leak fails the run).
+/// [`run_rc_insert`] with ASan's leak detector optional (`leaks`: a leak fails the run).
 fn run_asan_case(source: &str, asan: bool, leaks: bool) -> Option<Vec<String>> {
     run_asan_case_lib(source, None, asan, leaks)
 }
@@ -42350,7 +42349,7 @@ fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, leaks: bool) -
         .expect("failed to invoke lin binary — run `cargo build -p lin` first");
     let _ = fs::remove_file(&src_path);
     let _ = fs::remove_file(&lib_path);
-    assert!(compile.status.success(), "insert build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    assert!(compile.status.success(), "build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
     let out = std::process::Command::new(&bin_path)
         .env("ASAN_OPTIONS", if leaks { "detect_leaks=1" } else { "detect_leaks=0" })
         .output()
@@ -42510,7 +42509,7 @@ print(run(7))
 }
 
 /// Review of #336, default build: the borrowed read of a mutable module slot / cell must stay valid across
-/// every way of assigning it. Each case is run with the pass off and on, with and without ASan.
+/// every way of assigning it. Each case is run with and without ASan.
 #[test]
 fn test_borrowed_read_of_a_mutable_variable_survives_every_assigning_call() {
     // (1) an import stores a closure that assigns the variable and runs it from a call with no code argument
@@ -42575,7 +42574,7 @@ run(1)
     }
 }
 
-/// Review of #336 (4), flag on: a union element read narrowed to `s` whose unbox alias is then captured by
+/// Review of #336 (4): a union element read narrowed to `s` whose unbox alias is then captured by
 /// a closure; the container must not be released at the read's last use.
 #[test]
 fn test_rc_insert_narrowed_union_read_captured_by_a_closure() {
@@ -42601,7 +42600,7 @@ g()
 
 /// Stage 9b-4: strings, arrays and maps boxed into a union that then escapes (returned, phi'd, stored in a
 /// container) own their payload; the pass supplies the payload's reference at the box. Under ASan with the
-/// leak detector, flag on and off.
+/// leak detector.
 #[test]
 fn test_rc_insert_escaping_alias_boxes_own_their_payload() {
     let src = r#"import { print } from "std/io"
@@ -42628,21 +42627,17 @@ val total = (n: Int32): Int32 =>
 total(2)
 total(1)
 "#;
-    let mut reference: Option<Vec<String>> = None;
+    let want: Vec<String> = vec!["2", "s2", "[\"w2\", 2]", "[\"x2\", \"y\"]", "2", "1", "[\"w1\", 1]", "1"].iter().map(|s| s.to_string()).collect();
     for asan in [false, true] {
         if let Some(output) = run_asan_case(src, asan, asan) {
-            match &reference {
-                None => reference = Some(output),
-                Some(r) => assert_eq!(&output, r, " asan={asan}"),
-            }
+            assert_eq!(output, want, "asan={asan}");
         }
     }
-    assert!(reference.is_some_and(|r| r.iter().any(|l| l == "s2")));
 }
 
-/// #337, default build and flag on: a self tail call that moves a BORROWED entry value into another slot
+/// #337: a self tail call that moves a BORROWED entry value into another slot
 /// (swap, 3-way rotation, pass-through next to a replaced slot, mixed tail sites; string, record and union
-/// slots) must never release the caller's value on a later back-edge. Run under ASan with the pass off and on.
+/// slots) must never release the caller's value on a later back-edge. Run under ASan.
 #[test]
 fn test_tail_call_slot_permutations_never_free_a_borrowed_entry() {
     let swap_arrays = r#"import { print } from "std/io"
@@ -42701,21 +42696,24 @@ val uu = (a: String | Int32, b: String | Int32, n: Int32): String =>
 print(uu(mkU(2), mkU(4), 5))
 print(uu(mkU(2), mkU(4), 6))
 "#;
-    for src in [swap_arrays, rotate, strings, records_unions] {
-        let mut reference: Option<Vec<String>> = None;
+    let cases: [(&str, &[&str]); 4] = [
+        (swap_arrays, &["202", "202", "103", "301"]),
+        (rotate, &["30102", "30102", "10102"]),
+        (strings, &["s2zz|lit10|lit5", "s1z|s3|s2", "s1zz|s2|lit5"]),
+        (records_unions, &["r2/new1", "r1/new1", "5/3", "5/3"]),
+    ];
+    for (src, want) in cases {
+        let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
         for asan in [false, true] {
             if let Some(output) = run_asan_case(src, asan, false) {
-                match &reference {
-                    None => reference = Some(output),
-                    Some(r) => assert_eq!(&output, r, " asan={asan}\n{src}"),
-                }
+                assert_eq!(output, want, "asan={asan}\n{src}");
             }
         }
     }
 }
 
 /// #338: shapes the exact ownership verifier used to reject on the RAPTOR port, each one either a real leak or a gap
-/// in the verifier's model. Built with `LIN_VERIFY_RC=exact` with the insertion pass off and on (a violation fails
+/// in the verifier's model. Built with `LIN_VERIFY_RC=exact` (a violation fails
 /// the build), then run.
 #[test]
 fn test_exact_verifier_accepts_the_raptor_ownership_shapes() {
@@ -42832,13 +42830,13 @@ range(0, 200).for(i => run(i))
 print("done")
 "#;
     if let Some(output) = run_asan_case(src, true, true) {
-        assert_eq!(output, vec!["done"], "");
+        assert_eq!(output, vec!["done"]);
     }
 }
 
 /// Review of #340 (2) and (3): the other receivers of an `Index` over a record array (object field, sealed record
 /// field, union) keep their own retain, and Map temps with merge / narrowing registrations are not double-released at
-/// a tail-call pre-release. ASan with the leak detector, pass off and on.
+/// a tail-call pre-release. ASan with the leak detector.
 #[test]
 fn test_index_receivers_and_map_temps_at_a_tail_call_stay_balanced() {
     let receivers = r#"import { print } from "std/io"
@@ -42893,7 +42891,7 @@ print("done")
 
 /// Review of #340 (5): every `IndexSet` carve-out that leaves the source owned (packed record into a boxed slot,
 /// raw nullable record into a dynamic slot) is one shared predicate for the lowering, the exact verifier and the
-/// insertion pass. Built under the exact verifier and run under ASan with the leak detector, pass off and on.
+/// insertion pass. Built under the exact verifier and run under ASan with the leak detector.
 #[test]
 fn test_index_set_source_ownership_carve_outs_share_one_model() {
     let nullable_into_dynamic = r#"import { print } from "std/io"
@@ -42942,27 +42940,12 @@ print("done")
         if let Some(output) = run_asan_case(src, true, true) {
             assert_eq!(output, vec!["done"], "\n{src}");
         }
-        // the exact verifier runs on `build`: `run_asan_case` only enables it with the pass on, so build once more
-        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-        let bin_path = ws.join(format!("target/lin_test_{}", id));
-        fs::write(&src_path, src).unwrap();
-        let mut cmd = lin_cmd();
-        cmd.env("LIN_VERIFY_RC", "exact");
-        let out = cmd
-            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-            .current_dir(&ws)
-            .output()
-            .expect("failed to invoke lin binary");
-        let _ = fs::remove_file(&src_path);
-        let _ = fs::remove_file(&bin_path);
-        assert!(out.status.success(), ": the exact verifier rejected it:\n{}", String::from_utf8_lossy(&out.stderr));
     }
 }
 
 /// Review of #339: an alias box is an owner only when it, or an alias of it, positively reaches a full
-/// release, a return or a store, and is never shell-freed. Leak detector on, flag off and on, all four runs
-/// must print the same lines.
+/// release, a return or a store, and is never shell-freed. Leak detector on; each case must print
+/// the expected lines.
 #[test]
 fn test_rc_insert_box_ownership_is_a_positive_property() {
     // (1) a phi of a box and a scalar whose result is shell-freed by the caller (`if c then s else 0`)
@@ -43008,17 +42991,18 @@ val use = (n: Int32): Int32 =>
 use(1)
 use(2)
 "#;
-    for src in [phi, identity, read_only] {
-        let mut reference: Option<Vec<String>> = None;
+    let cases: [(&str, &[&str]); 3] = [
+        (phi, &["p1", "0", "p3"]),
+        (identity, &["i1", "[\"i1\", \"i1\"]", "i1", "i2", "[\"i2\", \"i2\"]", "i2"]),
+        (read_only, &["r1", "a1", "1", "r2", "a2", "2"]),
+    ];
+    for (src, want) in cases {
+        let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
         for asan in [false, true] {
             if let Some(output) = run_asan_case(src, asan, asan) {
-                match &reference {
-                    None => reference = Some(output),
-                    Some(r) => assert_eq!(&output, r, " asan={asan}\n{src}"),
-                }
+                assert_eq!(output, want, "asan={asan}\n{src}");
             }
         }
-        assert!(reference.is_some_and(|r| !r.is_empty()));
     }
 }
 
@@ -43071,7 +43055,7 @@ f()
     }
 }
 
-/// Review of #343 (1-3), DEFAULT build and flag on: a clone of a mutable-global union read that is read through
+/// Review of #343 (1-3): a clone of a mutable-global union read that is read through
 /// an alias (`val y = x`) after the global is reassigned; the same read carried through a loop; and a
 /// clone of a clone. Flag off/on x ASan off/on: every run prints the same lines.
 #[test]
@@ -43123,16 +43107,15 @@ f()
     }
 }
 
-/// Stage 9d (boxed unions as classes): runs `source` as the default build, and again with the insertion pass, the
-/// exact verifier, ASan and the leak detector; the output must be identical and the run clean. The ASan half is
-/// skipped when the ASan runtime has not been built.
-fn assert_union_case(source: &str) {
-    let base = run_asan_case(source, false, false).expect("default build");
+/// Stage 9d (boxed unions as classes): builds `source` (the exact verifier is on) and runs it, then again under ASan
+/// with the leak detector; both runs must print exactly `want` (checked by hand, and against the pre-flip hand-placed
+/// RC path when the cases were written). The ASan half is skipped when the ASan runtime has not been built.
+fn assert_union_case(source: &str, want: &[&str]) {
+    let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+    assert_eq!(run_asan_case(source, false, false).expect("build"), want, "plain build");
     if let Some(ins) = run_asan_case(source, true, true) {
-        assert_eq!(base, ins);
+        assert_eq!(ins, want, "ASan + leak detector");
     }
-    // and the pass on its own (the exact verifier is on), without ASan
-    assert_eq!(base, run_asan_case(source, false, false).expect("insert build"));
 }
 
 /// Boxed unions as classes: a union parameter returned / stored / passed on, alias boxes of heap payloads returned and
@@ -43180,7 +43163,7 @@ print(toString(phiBox(false, "q")))
 print(passBox("zz${length([1,2,3])}"))
 print(toString(loopAcc(5)))
 print(toString(loopAcc(0)))
-"#);
+"#, &["pos3", "pos1", "-1", "2", "3", "heap2", "abc!", "abc!", "q1", "lit", "zz3", "x3", "start"]);
 }
 
 /// Boxed unions as classes: closures returning their union parameters (indirect calls), `reduce` with identity / element /
@@ -43262,7 +43245,7 @@ print(toString(applyBoth(second, "l", "r${length([1,2])}")))
 print(toString(applyBoth(first, "l${length([1,2])}", 2)))
 print(show(build(3)[0]))
 print(toString(length(sorted(["b", "a"]))))
-"#);
+"#, &["3", "init", "b", "m", "3", "b4", "p9", "6", "1", "w1", "r2", "l2", "e0", "2"]);
 }
 
 /// Boxed unions as classes: a mutable union global, a self tail call over union parameters, union record fields, `match`
@@ -43343,7 +43326,7 @@ print(toString(anyInt(["a", 7])))
 print(toString(allStr(["a", 7])))
 print(toString(nested(4)))
 print(toString(length(keys({ "a": 1, "b": 2 }))))
-"#);
+"#, &["5", "heap3", "3", "t4", "t4", "tg1", "4", "str:z", "int", "q", "end1", "rep1rep1!", "needle", "true", "true", "24", "2"]);
 }
 
 /// Boxed unions as classes: a `reduce` over an empty-array seed boxes the accumulator; the unboxed result is an alias of
@@ -43366,13 +43349,13 @@ val ints = [1, 2, 3].reduce([], (acc: Int64[], x) =>
 )
 print(length(ints))
 print(ints[2])
-"#);
+"#, &["[\"a!\", \"b!\", \"b!\"]", "3", "6"]);
 }
 
 /// #344: a read of a map / record held in a mutable module slot or a captured cell must not be reused
 /// across a call that assigns the variable (`redundant_read` aliased the two `GlobalValGet`s and kept the
 /// first `Index` / `FieldGet` available). Covers global map + record, a cell, an import that runs a stored
-/// closure which assigns the variable, and a loop. Run with the pass off and on, with and without ASan.
+/// closure which assigns the variable, and a loop. Run with and without ASan.
 #[test]
 fn test_issue_344_repeated_read_of_a_mutable_variable_is_not_reused_across_an_assigning_call() {
     let global = r#"import { print } from "std/io"
@@ -43456,7 +43439,7 @@ f()
 
 /// #344 (review of #345): the stale read must not survive (1) a local wrapper around an imported closure
 /// runner, (2) a read of a sub-object loaded from the slot, or (3) a callee that mutates the shared map /
-/// record in place with no slot store. Printed values, RC-insert off/on, ASan off/on.
+/// record in place with no slot store. Printed values, ASan off/on.
 #[test]
 fn test_issue_344_reads_do_not_survive_wrappers_derived_reads_or_in_place_mutation() {
     let lib = r#"export var cb: () => Int64 = () => 0
@@ -43553,15 +43536,15 @@ val run = (n: Int32): Int32 =>
 
 print(toString(run(1)))
 "#;
-    let base = run_asan_case(src, false, false).expect("default build");
+    let want: Vec<String> = vec!["a1", "ap1", "3"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(run_asan_case(src, false, false).expect("build"), want, "plain build");
     if let Some(out) = run_asan_case(src, true, false) {
-        assert_eq!(base, out, "");
+        assert_eq!(out, want, "ASan");
     }
-    assert_eq!(base, run_asan_case(src, false, false).expect("insert build"));
 }
 
 /// Boxed unions as classes in self-tail-calling functions: swapped parameters, a parameter passed through then
-/// replaced, an alias box of a fresh string as an argument (this leaked its shell on the default path), scalar boxes and
+/// replaced, an alias box of a fresh string as an argument, scalar boxes and
 /// owned call results as arguments, a read-and-pass-on loop. Differential against the default build under ASan + leaks.
 #[test]
 fn test_rc_insert_union_tail_calls() {
@@ -43605,11 +43588,11 @@ print(toString(replB("keep", "init", 6)))
 print(toString(late("start", 4)))
 print(toString(mix("a", "b", 7)))
 print(toString(reads("q", 0, 5)))
-"#);
+"#, &["m3", "A", "t1", "x1", "1", "7"]);
 }
 
-/// The same alias box passed to two tail-call slots: on the default path the loop-back double-frees / hangs, so only the
-/// insertion pass is run (with the exact verifier, ASan and the leak detector).
+/// The same alias box passed to two tail-call slots: the loop-back used to double-free / hang under the lowerer's hand-placed RC; run with the exact
+/// verifier, ASan and the leak detector.
 #[test]
 fn test_rc_insert_union_tail_call_same_alias_box_in_two_slots() {
     let src = r#"import { print } from "std/io"
@@ -43630,7 +43613,7 @@ print(toString(dup("p", "q", 0)))
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, vec!["d1", "q"]);
     }
-    assert_eq!(run_asan_case(src, false, false).expect("insert build"), vec!["d1", "q"]);
+    assert_eq!(run_asan_case(src, false, false).expect("build"), vec!["d1", "q"]);
 }
 
 /// Union `var` cells and a mutable union global: a cell read before and after a write through a closure, a read in a
@@ -43704,12 +43687,12 @@ print(toString(escapes(2)[0]))
 print(toString(escapes(2)[3]))
 print(globalAcross(5))
 print(toString(shared(7)))
-"#);
+"#, &["start|3", "start|s4", "3", "4", "s2", "5", "5|s6", "w7"]);
 }
 
 /// Review of #346: an import's indirect calls (`apply(f, x)`, a combinator over a callback) can reach a closure defined in the
 /// entry module or in a later import, so their guarded frees must survive until the whole program is known. Two modules, the
-/// callbacks forward their union argument through `frozen`; ASan, default path and pass on (output must match).
+/// callbacks forward their union argument through `frozen`; ASan (output must match).
 #[test]
 fn test_union_indirect_calls_in_an_import_reach_closures_of_later_modules() {
     let lib = r#"import { map, filter } from "std/iter"
@@ -43731,11 +43714,11 @@ val run = (n: Int32): Int32 =>
   length(ws) + length(ks)
 print(toString(run(1)))
 "#;
-    let base = run_asan_case_lib(main, Some(lib), false, false).expect("default build");
+    let want: Vec<String> = vec!["ap1", "5"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(run_asan_case_lib(main, Some(lib), false, false).expect("build"), want, "plain build");
     if let Some(out) = run_asan_case_lib(main, Some(lib), true, false) {
-        assert_eq!(base, out, "");
+        assert_eq!(out, want, "ASan");
     }
-    assert_eq!(base, run_asan_case_lib(main, Some(lib), false, false).expect("insert build"));
 }
 
 /// Review of #358: a union cell read that is RETURNED (directly, through a narrowing `match` arm, through a phi, or inside an
@@ -43794,7 +43777,7 @@ print(toString(retPhi(4)))
 print(toString(retPhi(1)))
 print(toString(retArr(2)[1]))
 print(toString(retLoop(5)))
-"#);
+"#, &["5", "s6", "s6", "7", "7", "1", "3", "s4"]);
 }
 
 /// #354: a generic wrapper `{ "v": T }` instantiated with a packed record: the read of `w["v"]` projects a fresh +1 sealed struct out of the boxed map field. ASan with the leak detector (reps = 1: one leaked record is a failure).
@@ -43866,7 +43849,7 @@ range(0, reps).for(i =>
     }
 }
 
-/// #349: `map` over an array of closures (default path still leaks, fixed with the pass on). ASan with the leak detector (reps = 1: one leaked record is a failure).
+/// #349: `map` over an array of closures . ASan with the leak detector (reps = 1: one leaked record is a failure).
 #[test]
 fn test_leak_map_over_an_array_of_closures_is_released_with_the_pass() {
     const SRC: &str = r#"import { print, args } from "std/io"
@@ -43887,7 +43870,7 @@ range(0, reps).for(i => body(i))
     }
 }
 
-/// #370: an `Error` (a sealed record) boxed into the `Int32 | Error` result of an `if`: the box owns its own +1 (`lin_box_record` retains), the branch's own reference is released with the branch. ASan with the leak detector, default path and the pass.
+/// #370: an `Error` (a sealed record) boxed into the `Int32 | Error` result of an `if`: the box owns its own +1 (`lin_box_record` retains), the branch's own reference is released with the branch. ASan with the leak detector.
 #[test]
 fn test_leak_error_returned_through_int_or_error_is_released() {
     const SRC: &str = r#"import { args } from "std/io"
@@ -43908,7 +43891,7 @@ range(0, reps).for(i => body(i))
     let _ = run_asan_case(SRC, true, true);
 }
 
-/// #368: `([a, b]: [P, P])`: the sealed-record elements of a boxed tuple are projected into fresh +1 structs the bindings own. ASan with the leak detector, default path and the pass.
+/// #368: `([a, b]: [P, P])`: the sealed-record elements of a boxed tuple are projected into fresh +1 structs the bindings own. ASan with the leak detector.
 #[test]
 fn test_leak_tuple_destructuring_parameter_of_records_is_released() {
     const SRC: &str = r#"import { print, args } from "std/io"
@@ -43933,7 +43916,7 @@ range(0, reps).for(i => body(i))
 
 /// #371: a generic wrapper `{ "v": T }` instantiated with `P | Null`: the read `w["v"]` of an open record field is projected into
 /// the raw nullable struct (a fresh +1, or null) like a typed-map read, and the result's representation says so. It used to hand the
-/// slot's own box on as the raw pointer and crash on release. Output checked, ASan + leak detector, default path and the pass.
+/// slot's own box on as the raw pointer and crash on release. Output checked, ASan + leak detector.
 #[test]
 fn test_generic_wrapper_of_a_nullable_record_round_trips() {
     const SRC: &str = r#"import { print } from "std/io"
@@ -43951,7 +43934,7 @@ val f = (): Null =>
 f()
 "#;
     let want = vec![r#"v1 {"x": 2, "name": "q"}"#.to_string()];
-    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want, "");
+    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want);
     if let Some(out) = run_asan_case(SRC, true, true) {
         assert_eq!(out, want, "asan");
     }
@@ -43988,16 +43971,15 @@ print(toString(h("world${length([1])}")))
 print(toString(h(7)))
 print(toString(ap((x: AnyVal): AnyVal => frozen(x), "via${length([1,2])}")))
 "#;
-    let base = run_asan_case(SRC, false, false).expect("default build");
-    assert_eq!(base.len(), 7, "{base:?}");
+    let want: Vec<String> = vec!["{\"k\": \"a\", \"v\": 3}", "{\"x\": 1, \"name\": \"n\"}", "{\"x\": 2, \"name\": \"m\"}", "hello1", "world1", "7", "via2"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want, "plain build");
     if let Some(out) = run_asan_case(SRC, true, false) {
-        assert_eq!(base, out, "");
+        assert_eq!(out, want, "ASan");
     }
-    assert_eq!(base, run_asan_case(SRC, false, false).expect("insert build"));
 
 }
 
-/// Review of #358: `w["v"]["x"]` with `w: { "v": T }` and `T = P | Null`: the inner read is a raw nullable struct (#371), so the chained read takes the null-guarded offset path and is not registered a second time as a box (a double release / use after free). ASan with the leak detector, default path and the pass.
+/// Review of #358: `w["v"]["x"]` with `w: { "v": T }` and `T = P | Null`: the inner read is a raw nullable struct (#371), so the chained read takes the null-guarded offset path and is not registered a second time as a box (a double release / use after free). ASan with the leak detector.
 #[test]
 fn test_leak_chained_read_through_an_open_record_nullable_field() {
     const SRC: &str = r#"import { print, args } from "std/io"
@@ -44019,7 +44001,7 @@ range(0, reps).for(i => body(i))
     let _ = run_asan_case(SRC, true, true);
 }
 
-/// Review of #358: an open-record `P | Null` field read through a literal-union key (`k: "a" | "b"`) projects a fresh +1 like a `String` key; the lowering and the exact model agree on the key set (one record leaked per call). ASan with the leak detector, default path and the pass.
+/// Review of #358: an open-record `P | Null` field read through a literal-union key (`k: "a" | "b"`) projects a fresh +1 like a `String` key; the lowering and the exact model agree on the key set (one record leaked per call). ASan with the leak detector.
 #[test]
 fn test_leak_open_record_nullable_field_read_with_a_literal_union_key() {
     const SRC: &str = r#"import { print, args } from "std/io"
@@ -44289,7 +44271,7 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
 /// Review of #358: an open-record `P | Null` field read through an `AnyVal` key (the checker accepts any non-numeric key on an open
 /// record; codegen projects the same way for every one). One shared predicate (`rc_exact::open_object_key_ty`) gates the lowering,
 /// the repr seed and the exact model: `w[k]` used to leak the record and `w[k]["x"]` misread the struct. Output checked,
-/// ASan + leak detector, default path and the pass.
+/// ASan + leak detector.
 #[test]
 fn test_open_record_nullable_field_read_with_an_anyval_key() {
     const SRC: &str = r#"import { print, args } from "std/io"
@@ -44313,7 +44295,7 @@ val reps = if length(args()) == 0 then 1 else length(args()[0])
 range(0, reps).for(i => body(i))
 "#;
     let want = vec!["2".to_string()];
-    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want, "");
+    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want);
     if let Some(out) = run_asan_case(SRC, true, true) {
         assert_eq!(out, want, "asan");
     }
@@ -44389,10 +44371,8 @@ val viaMatch = (): Null =>
   null
 viaMatch()
 "#;
-    for asan in [true] {
-        if let Some(out) = run_asan_case(src, asan, true) {
-            assert_eq!(out, vec!["3".to_string()], "asan={asan}");
-        }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["3".to_string()]);
     }
 }
 
@@ -44415,10 +44395,42 @@ val m: { String: { String: Addr | Null } | Null } = { "a": { "b": { "street": "s
 nested(m)
 "#;
     let want: Vec<String> = ["s1", "s1"].iter().map(|s| s.to_string()).collect();
-    for asan in [true] {
-        if let Some(out) = run_asan_case(src, asan, true) {
-            assert_eq!(out, want, "asan={asan}");
-        }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+/// #395: a union-receiver read with a dynamic (literal-union or `String`) key bound to an `Addr | Null` is a fresh +1 box on
+/// every arm; the lowerer used to treat a literal-union key as a borrow, clone the box and leak the original per read.
+#[test]
+fn test_union_receiver_dynamic_key_nullable_record_no_leak() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Addr = { "street": String }
+type NP = { "name": String, "addr": Addr | Null }
+type Err = { "error": String }
+val lit = (person: NP | Err, k: "addr" | "name"): Null =>
+  val a: Addr | Null = person[k]
+  match a
+    is Null => print("null")
+    else => print(a["street"])
+  null
+val dyn = (person: NP | Err, k: String): Null =>
+  val a: Addr | Null = person[k]
+  match a
+    is Null => print("null")
+    else => print(a["street"])
+  null
+val p: NP | Err = { "name": "n", "addr": { "street": "s1" } }
+val e: NP | Err = { "error": "e" }
+range(0, 3).for(i => lit(p, "addr"))
+range(0, 3).for(i => dyn(p, "addr"))
+lit(e, "addr")
+dyn(e, "addr")
+"#;
+    let want: Vec<String> = ["s1", "s1", "s1", "s1", "s1", "s1", "null", "null"].iter().map(|s| s.to_string()).collect();
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
     }
 }
 
@@ -44549,6 +44561,573 @@ print(toString(early(x => x, 4)))
 print(toString(early(x => x + 1, -1)))
 "#;
     let want: Vec<String> = ["165", "224", "14", "4", "7", "1"].iter().map(|s| s.to_string()).collect();
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, want, "asan={asan}");
+        }
+    }
+}
+
+// ADR-127: `sortBy` keys must be orderable. An object key (or an array of objects) would compare
+// equal to every other key at runtime and silently keep the input order, so it is a compile error.
+#[test]
+fn test_sortby_object_key_is_compile_error() {
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+type P = { "name": String, "meta": { "age": Int32 } }
+val ps: P[] = [{ "name": "a", "meta": { "age": 1 } }]
+val s = ps.sortBy(p => p["meta"])
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+val ps = [{ "name": "a" }, { "name": "b" }]
+val s = sortBy(ps, p => [p])
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+
+    // A full call written with a trailing comma is checked too.
+    let err = run_expect_err(r#"import { sortBy } from "std/array"
+val ps = [{ "name": "a" }, { "name": "b" }]
+val s = sortBy(ps, p => p,)
+"#);
+    assert!(err.contains("sortBy key must be a number, string, boolean or array"), "{}", err);
+}
+
+// A union key with an orderable member (`Int64 | Error` from std/time `parse`) is accepted.
+#[test]
+fn test_sortby_accepts_value_or_error_key() {
+    let out = run(r#"import { print } from "std/io"
+import { sortBy } from "std/array"
+import { parse } from "std/time"
+print(["2020", "2019", "2021"].sortBy(s => parse(s, "%Y")))
+"#);
+    assert_eq!(out, vec![r#"["2019", "2020", "2021"]"#]);
+}
+
+// Orderable keys (boolean, tuple) on monomorphised typed records sort for real.
+#[test]
+fn test_sortby_boolean_and_tuple_keys() {
+    let out = run(r#"import { print } from "std/io"
+import { sortBy } from "std/array"
+import { map } from "std/iter"
+type P = { "first": String, "last": String, "on": Boolean }
+val ps: P[] = [
+  { "first": "Zed", "last": "Smith", "on": true },
+  { "first": "Ann", "last": "Smith", "on": false },
+  { "first": "Bob", "last": "Jones", "on": true }
+]
+print(ps.sortBy(p => p["on"]).map(p => p["first"]))
+print(ps.sortBy(p => [p["last"], p["first"]]).map(p => p["first"]))
+"#);
+    assert_eq!(out, vec![r#"["Ann", "Zed", "Bob"]"#, r#"["Bob", "Ann", "Zed"]"#]);
+}
+
+// std/object `invert` is an overload set over the map's VALUE type (one member per valid key type:
+// String + the integer families), so inverting a map whose values cannot be keys is a compile-time
+// `no matching overload`, not a runtime failure.
+#[test]
+fn test_object_invert_rejects_non_key_value_type() {
+    let (ok, output) = check_source(r#"import { invert } from "std/object"
+val tags: { String: Int32[] } = { "a": [1] }
+val inv = tags.invert()
+"#);
+    assert!(!ok, "expected a type error inverting a map with Int32[] values, got Ok");
+    assert!(output.contains("no matching overload"), "expected `no matching overload`, got:\n{}", output);
+
+    let (ok, output) = check_source(r#"import { invert } from "std/object"
+val m: { String: Float64 } = { "a": 1.5 }
+val inv = m.invert()
+"#);
+    assert!(!ok, "expected a type error inverting a map with Float64 values, got Ok");
+    assert!(output.contains("no matching overload"), "expected `no matching overload`, got:\n{}", output);
+}
+
+#[test]
+fn test_object_invert_round_trips_native_types() {
+    let output = run(r#"import { invert } from "std/object"
+import { print } from "std/io"
+val inv = { 0: "r", 1: "o" }.invert()
+val r: Int32 = inv["r"] ?? -1
+print(r + 1)
+val ages: { String: Int32 } = { "ann": 30 }
+print(ages.invert()[30] ?? "none")
+print({ 0: "r", 1: "o" }.invert().invert() == { 0: "r", 1: "o" })
+"#);
+    assert_eq!(output, vec!["1", "ann", "true"]);
+}
+
+// A GENERIC overload set with three or more members: each member's type parameters must bind its
+// OWN quantified ids. They were recorded per binding NAME, so every member's body re-bound the
+// last member's ids and the overloads' slots got cross-wired (`g(e)` reported "expected
+// `{ String: Boolean }`").
+#[test]
+fn test_generic_overload_set_of_three_resolves_each_member() {
+    let output = run(r#"import { print } from "std/io"
+val g = <K>(obj: { K: String }): Int32 => 1
+val g = <K>(obj: { K: Int32 }): Int32 => 2
+val g = <K>(obj: { K: Boolean }): Int32 => 3
+val e: { String: String } = {}
+val i: { String: Int32 } = {}
+val b: { String: Boolean } = {}
+print(g(e))
+print(g(i))
+print(g(b))
+"#);
+    assert_eq!(output, vec!["1", "2", "3"]);
+}
+
+#[test]
+fn lin_version_without_argument_prints_the_version() {
+    let out = Command::new(lin_bin()).arg("version").output().expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = format!("lin {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want);
+    let flag = Command::new(lin_bin()).arg("--version").output().expect("failed to invoke lin");
+    assert_eq!(String::from_utf8_lossy(&flag.stdout).trim(), want);
+}
+
+#[test]
+fn lin_update_refuses_a_dev_build() {
+    // target/debug/lin is a cargo build: both self-update entry points must refuse before any
+    // network access, and must not touch the binary.
+    for args in [&["update"][..], &["version", "latest"], &["version", "1.2.1"]] {
+        let out = Command::new(lin_bin()).args(args).output().expect("failed to invoke lin");
+        assert!(!out.status.success(), "{args:?} should fail on a dev build");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("development build") && err.contains("cargo build"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn lin_version_rejects_a_malformed_version() {
+    let out = Command::new(lin_bin()).args(["version", "1.3"]).output().expect("failed to invoke lin");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a version"));
+}
+
+// ADR-128: `is` with a string/integer literal type narrows a `String`/`Int32` (or `String | X`)
+// to the literal(s), and the runtime test compares the VALUE (a literal type has no tag of its own).
+#[test]
+fn test_is_literal_type_narrows_string() {
+    let out = run(r#"
+import { print } from "std/io"
+type StopId = "r" | "o" | "y" | "g" | "b" | "v"
+val viaIf = (c: String): StopId | Null => if c is StopId then c else null
+val viaMatch = (c: String): StopId | Null =>
+  match c
+    is StopId => c
+    else => null
+val viaLit = (c: String): StopId | Null =>
+  match c
+    is "r" => c
+    is "o" => c
+    else => null
+val ifLit = (c: String): StopId | Null => if c is "g" then c else null
+val nullable = (c: String | Null): StopId | Null => if c is StopId then c else null
+val asBool = (c: String): Boolean => c is StopId
+val litBool = (c: String): Boolean => c is "rb"
+val intLit = (n: Int32): Boolean => n is 3
+print(viaIf("r"))
+print(viaIf("x"))
+print(viaMatch("o"))
+print(viaMatch("x"))
+print(viaLit("o"))
+print(viaLit("y"))
+print(ifLit("g"))
+print(ifLit("r"))
+print(nullable(null))
+print(nullable("y"))
+print(nullable("q"))
+print(asBool("b"))
+print(asBool("x"))
+print(litBool("rb"))
+print(litBool("r"))
+print(intLit(3))
+print(intLit(4))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "r", "null", "o", "null", "o", "null", "g", "null", "null", "y", "null", "true", "false", "true",
+            "false", "true", "false",
+        ]
+    );
+}
+
+// ADR-128: a `String` read at the literal union it was narrowed to is boxed with its own reference
+// to the string. Stored into arrays (borrowed param, split elements, flatMap) it must not alias the
+// caller's string: this double-freed ("refcount underflow") before the read took a reference.
+#[test]
+fn test_is_literal_narrowed_string_stored_in_arrays() {
+    let out = run(r#"
+import { print } from "std/io"
+import { split } from "std/string"
+import { map, flatMap } from "std/iter"
+import { compact } from "std/array"
+type StopId = "r" | "o" | "y" | "g" | "b" | "v"
+val one = (c: String): StopId[] =>
+  match c
+    is StopId => [c]
+    else => []
+val viaFlat = (s: String): StopId[] => s.split("").flatMap(one)
+val viaLambda = (s: String): StopId[] =>
+  s.split("").flatMap(c =>
+    match c
+      is StopId => [c]
+      else => []
+  )
+val viaCompact = (s: String): StopId[] =>
+  s.split("").map(c =>
+    match c
+      is StopId => c
+      else => null
+  ).compact()
+val target: StopId[] = "roygbx".split("").map(c =>
+  match c
+    is StopId => c
+    else => null
+).compact()
+print(viaFlat("rox"))
+print(viaLambda("goxv"))
+print(viaCompact("byx"))
+print(target)
+"#);
+    assert_eq!(out, vec!["[\"r\", \"o\"]", "[\"g\", \"o\", \"v\"]", "[\"b\", \"y\"]", "[\"r\", \"o\", \"y\", \"g\", \"b\"]"]);
+}
+
+// ADR-128: over a literal-union scrutinee, a literal test narrows the else branch / later arms to
+// the remaining members.
+#[test]
+fn test_is_literal_narrows_literal_union_remainder() {
+    let out = run(r#"
+import { print } from "std/io"
+type StopId = "r" | "o" | "y"
+val name = (c: StopId): String =>
+  match c
+    is "r" => "red"
+    else =>
+      val rest: "o" | "y" = c
+      rest
+val flip = (c: StopId): "o" | "y" => if c is "r" then "o" else c
+print(name("r"))
+print(name("y"))
+print(flip("r"))
+print(flip("y"))
+"#);
+    assert_eq!(out, vec!["red", "y", "o", "y"]);
+}
+
+// ADR-128: the narrowed literal type is still checked — a non-member literal is rejected, and the
+// un-narrowed else branch keeps `String`.
+#[test]
+fn test_is_literal_narrowing_still_rejects() {
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId =>
+  if c is StopId then c else "x"
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null =>
+  if c is StopId then null else c
+"#);
+    assert!(err.contains("String"), "{err}");
+    let err = run_expect_err(r#"
+val f = (c: String): "r" =>
+  match c
+    is "o" => c
+    else => "r"
+"#);
+    assert!(err.contains("Expected"), "{err}");
+}
+
+// ADR-128: a literal in an `if`/`match` branch, block tail or callback body keeps its literal type
+// when the expected type is a literal union mixed with other members (`StopId | Null`).
+#[test]
+fn test_literal_in_branch_checked_against_expected_literal_union() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type StopId = "r" | "o" | "y"
+type Port = 80 | 443
+val viaIf = (c: String): StopId | Null => if c == "r" then "r" else null
+val viaMatch = (c: String): StopId | Null =>
+  match c
+    is "o" => "o"
+    else => null
+val viaBlock = (c: String): StopId | Null =>
+  val y = "y"
+  if c == y then "y" else if c == "o" then "o" else null
+val port = (n: Int32): Port | Null => if n == 1 then 443 else null
+val direct: StopId | Null = "y"
+val arr: (StopId | Null)[] = ["r", null]
+val mapped: (StopId | Null)[] = ["r", "x"].map(c => if c == "r" then "r" else null)
+print(viaIf("r"))
+print(viaIf("q"))
+print(viaMatch("o"))
+print(viaBlock("y"))
+print(viaBlock("z"))
+print(port(1))
+print(direct)
+print(arr)
+print(mapped)
+"#);
+    assert_eq!(out, vec!["r", "null", "o", "y", "null", "443", "y", "[\"r\", null]", "[\"r\", null]"]);
+}
+
+#[test]
+fn test_literal_in_branch_rejects_non_member() {
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null => if c == "r" then "x" else null
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null =>
+  match c
+    is "r" => "q"
+    else => null
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+}
+
+// `T[].fromJson(v)` / `fromJson(T[], v)`: an array type expression as the fromJson target.
+#[test]
+fn test_from_json_array_type_receiver() {
+    let out = run(r#"
+import { print } from "std/io"
+import { split } from "std/string"
+type StopId = "r" | "o" | "y"
+type Pt = { "x": Int32 }
+print(StopId[].fromJson("roy".split("")))
+print(StopId[].fromJson(["r", "x"]) is Error)
+print(fromJson(StopId[], ["o"]))
+print((Int32 | Null)[].fromJson([1, null]))
+print(Int32[][].fromJson([[1], [2, 3]]))
+print(("a" | "b")[].fromJson(["b"]))
+print(Pt[].fromJson([{ "x": 1 }]))
+val xs = [10, 20]
+print(xs[1])
+val e: Int32[] = []
+print(e)
+"#);
+    assert_eq!(
+        out,
+        vec!["[\"r\", \"o\", \"y\"]", "true", "[\"o\"]", "[1, null]", "[[1], [2, 3]]", "[\"b\"]", "[{\"x\": 1}]", "20", "[]"]
+    );
+}
+
+#[test]
+fn test_from_json_array_type_receiver_errors_and_fmt() {
+    let err = run_expect_err("type S = \"a\"\nval t = S[]\n");
+    assert!(err.contains("is an array type, not a value"), "{err}");
+    let err = run_expect_err("val t = Nope[].fromJson([1])\n");
+    assert!(err.contains("Nope"), "{err}");
+    // The formatter round-trips the type-receiver form, incl. a parenthesised union element.
+    let src = "val a = StopId[].fromJson(x)\nval b = (Int32 | Null)[].fromJson(x)\nval c = fromJson(S[][], x)\n";
+    assert_eq!(fmt(src), src);
+}
+
+// ADR-129: a generic `T | X` parameter unified with a `Y | X` argument binds `T = Y` for any
+// concrete shared member `X` (not only `Null`), in the checker and the monomorphizer alike.
+#[test]
+fn test_generic_union_param_strips_shared_concrete_member() {
+    let out = run(r#"
+import { print } from "std/io"
+import { compact } from "std/array"
+val pick = <T>(x: T | String): T[] => []
+val orElse = <T>(x: T | String, d: T): T =>
+  match x
+    is String => d
+    else => x
+val v: Int32 | String = 1
+val r: Int32[] = pick(v)
+print(r)
+val w: Int32 | String = "no"
+val o: Int32 = orElse(w, 7)
+print(o)
+val w2: Int32 | String = 5
+val o2: Int32 = orElse(w2, 7)
+print(o2 + 1)
+val src: (Int32 | Null)[] = [1, null, 3]
+val b: Int32[] = src.compact()
+print(b)
+"#);
+    assert_eq!(out, vec!["[]", "7", "6", "[1, 3]"]);
+}
+
+// Diagnostics print an array of a union with parentheses: `(Int32 | Null)[]`, not `Int32 | Null[]`.
+#[test]
+fn test_diagnostic_parenthesises_array_of_union() {
+    let err = run_expect_err("val src: (Int32 | Null)[] = [1, null]\nval b: Int32[] = src\n");
+    assert!(err.contains("got (Int32 | Null)[]"), "{err}");
+    assert!(!err.contains("Int32 | Null[]"), "{err}");
+}
+
+// ADR-128: a narrowed `Int32` read at a literal union (`n is Port => n` with `Port = 80000 | 90000`)
+// boxes the integer into a fresh shell (only small integers come from the immortal cache). The
+// box is owned by the read, so it moves into the result instead of being cloned and orphaned
+// (the old shape, `lin_tagged_clone` of an unfreed box, leaked 16 B per call).
+#[test]
+fn test_narrowed_int_literal_union_read_does_not_leak_box() {
+    let src = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+type Port = 80000 | 90000
+val f = (n: Int32): Port | Null => if n is Port then n else null
+var hits = 0
+range(0, 1000).for(i =>
+  if f(80000 + (i % 3) * 10000) != null then hits = hits + 1
+)
+print(hits)
+"#;
+    assert_eq!(run(src), vec!["667"]);
+    let ll = build_ir(src);
+    let start = ll.find("define internal ptr @f(").expect("missing f");
+    let body = &ll[start..];
+    let body = &body[..body.find("\n}").map(|e| e + 2).unwrap_or(body.len())];
+    assert!(!body.contains("lin_tagged_clone"), "the narrowed read's box must move, not be cloned:\n{body}");
+}
+
+// ADR-128: `is <int literal type>` on an `Int64` / `UInt8` / `AnyVal` place tests by value but
+// does not narrow (the literal is an `Int32` at runtime); the matched arm keeps the place's own
+// type, as `if` does, instead of retyping a raw scalar slot as a boxed union.
+#[test]
+fn test_is_int_literal_type_on_non_int32_place_keeps_its_type() {
+    let out = run(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+type Port = 80 | 443
+type Mode = "a" | "b"
+val show64 = (a: Int64): String => match a
+  is Port => "port ${toString(a + 1)}"
+  else => "other ${a}"
+val show8 = (b: UInt8): String => match b
+  is Port => "port ${toString(b)}"
+  else => "other ${b}"
+val showAny = (v: AnyVal): String => match v
+  is Port => "port ${toString(v)}"
+  is Mode => "mode ${toString(v)}"
+  else => "other ${toString(v)}"
+print(show64(80))
+print(show64(81))
+print(show8(80))
+print(show8(7))
+print(showAny(443))
+print(showAny("b"))
+print(showAny(7))
+print(showAny("c"))
+"#);
+    assert_eq!(out, vec!["port 81", "other 81", "port 80", "other 7", "port 443", "mode b", "other 7", "other c"]);
+}
+
+// ADR-128: a literal union reached through aliases (`Wrapped = StopId`) narrows and checks the
+// same as the direct alias: aliases resolve to their structural type before either test runs.
+#[test]
+fn test_literal_union_alias_of_alias_narrows_everywhere() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type StopId = "A" | "B"
+type Wrapped = StopId
+val viaIf = (s: String): Wrapped | Null => if s is Wrapped then s else null
+val viaMatch = (s: String): Wrapped | Null => match s
+  is Wrapped => s
+  else => null
+val viaAnd = (s: String): Boolean => s is Wrapped && s == "A"
+val branch = (n: Int32): Wrapped => if n > 0 then "A" else "B"
+val ids: Wrapped[] = [1, 0].map(n => if n > 0 then "A" else "B")
+print(viaIf("B"))
+print(viaIf("C"))
+print(viaMatch("A"))
+print(viaMatch("Z"))
+print(viaAnd("A"))
+print(viaAnd("B"))
+print(branch(0))
+print(ids)
+"#);
+    assert_eq!(out, vec!["B", "null", "A", "null", "true", "false", "B", "[\"A\", \"B\"]"]);
+}
+
+// ADR-128: a union mixing a literal and a record (`"none" | { "k": Int32 }`) deep-checks the
+// record member's field types: `{ "k": "str" }` is not a `T`, through `if` and `match`.
+#[test]
+fn test_is_mixed_literal_record_union_checks_field_types() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = "none" | { "k": Int32 }
+val viaIf = (v: AnyVal): String => if v is T then "T" else "not T"
+val viaMatch = (v: AnyVal): String => match v
+  is T => "T"
+  else => "not T"
+print(viaIf("none"))
+print(viaIf({ "k": 1 }))
+print(viaIf({ "k": "str" }))
+print(viaIf("other"))
+print(viaMatch({ "k": "str" }))
+print(viaMatch({ "k": 2 }))
+print(viaMatch("nope"))
+"#);
+    assert_eq!(out, vec!["T", "T", "not T", "not T", "not T", "T", "not T"]);
+}
+
+// ADR-128: callbacks keep their literal tails through a block, `??` and an array literal when
+// the expected return mentions a literal type; other tails infer as before.
+#[test]
+fn test_callback_literal_tail_shapes() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type Side = "l" | "r"
+val a: Side[] = [1, 2].map(n =>
+  val big = n > 1
+  if big then "r" else "l"
+)
+val b: Side[][] = [1].map(n => ["l", "r"])
+val c: (Side | Null)[] = ["x"].map(s => null)
+print(a)
+print(b)
+print(c)
+"#);
+    assert_eq!(out, vec!["[\"l\", \"r\"]", "[[\"l\", \"r\"]]", "[null]"]);
+}
+
+// An unknown name in an inline `fromJson` array type is reported at that name, not at the `|`.
+#[test]
+fn test_from_json_array_type_unknown_member_span() {
+    let err = run_expect_err("val v: AnyVal = [1]\nval t = (Nope | Int32)[].fromJson(v)\n");
+    assert!(err.contains("Unknown type 'Nope'"), "{err}");
+    assert!(err.contains(":2:10"), "error should point at `Nope` (col 10): {err}");
+}
+
+/// #399 review: a partial application (`f(x,)`) outlives the call that built it, so it must OWN what it was given. The
+/// supplied arguments (a closure, a string, an array, a scalar, a union) used to be stored without a reference (a
+/// closure argument was kept alive only by the caller's `retain_call_arg`, which is gone), and the caller released
+/// its own references right after the call: a use after free. Exact verifier, ASan and the leak detector.
+#[test]
+fn test_partial_application_owns_the_arguments_it_was_given() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type V = Int32 | String
+val apply = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
+val make = (k: Int32): (Int32) => Int32 => apply(y => y + k,)
+val addAll = (s: String, xs: Int32[], n: Int32, v: V, f: (Int32) => Int32, z: Int32): String => "${s}${toString(xs)}${n}${toString(v)}${toString(f(1))}${z}"
+val mk2 = (i: Int32): (Int32) => String =>
+  val s = "s${i}"
+  val xs = [i, i + 1]
+  val v: V = "v${i}"
+  addAll(s, xs, 5, v, y => y * i,)
+val g = make(3)
+print(toString(g(4)))
+val h = mk2(2)
+print(h(7))
+print(h(8))
+val m = make(10)
+print(toString(m(1)))
+"#;
+    let want: Vec<String> = ["7", "s2[2, 3]5v227", "s2[2, 3]5v228", "11"].iter().map(|s| s.to_string()).collect();
     for asan in [false, true] {
         if let Some(out) = run_asan_case(src, asan, asan) {
             assert_eq!(out, want, "asan={asan}");

@@ -192,20 +192,32 @@ impl Checker {
                 return None;
             }
         }
-        // arg0 must be a bare identifier naming a type.
-        let type_name = match type_arg {
-            Expr::Ident(n, _) => n.as_str(),
+        // arg0 must be a bare identifier naming a type, or a type expression in value position
+        // (`StopId[]`, `(A | B)[]` — `Expr::TypeRef`).
+        let target = match type_arg {
+            // Resolve in the type namespace. If it is not a known type, this is not a fromJson
+            // special form — defer (the normal path will report whatever is appropriate). Built-in
+            // type names (String, Int32, Json, ...) resolve here even without a user `type` decl.
+            Expr::Ident(type_name, _) => match crate::resolve::resolve_type(
+                &lin_parse::ast::TypeExpr::Named(type_name.to_string(), span),
+                &self.env,
+            ) {
+                Ok(t) => t,
+                Err(_) => return None,
+            },
+            // A written type expression IS the target: an unknown name in it is an error here.
+            // The error points at the offending leaf (`Nope` in `(Nope | Int32)[]`).
+            Expr::TypeRef(te, _, _) => match crate::resolve::resolve_type_spanned(te, &self.env) {
+                Ok(t) => t,
+                Err((sp, e, help)) => {
+                    let d = Diagnostic::error(sp, e);
+                    return Some(Err(match help {
+                        Some(h) => d.with_help(h),
+                        None => d,
+                    }));
+                }
+            },
             _ => return None,
-        };
-        // Resolve in the type namespace. If it is not a known type, this is not a fromJson
-        // special form — defer (the normal path will report whatever is appropriate). Built-in
-        // type names (String, Int32, Json, ...) resolve here even without a user `type` decl.
-        let target = match crate::resolve::resolve_type(
-            &lin_parse::ast::TypeExpr::Named(type_name.to_string(), span),
-            &self.env,
-        ) {
-            Ok(t) => t,
-            Err(_) => return None,
         };
 
         // Infer the value argument as a value; it must be Json-compatible.
@@ -400,6 +412,32 @@ impl Checker {
         // binding itself — so a user generic of the same name, a shadowing local, or an alias
         // (`val ks = keys`) is never admitted: only a DIRECT call of the imported wrapper is.
         matches!(typed_func, TypedExpr::LocalGet { slot, .. } if self.object_map_reader_slots.contains(slot))
+    }
+
+    /// Can a `sortBy` key of type `ty` be ordered by the runtime key comparison
+    /// (`lin_tagged_sort_cmp`, ADR-127)? False only for types that DEFINITELY hold an
+    /// unorderable value: objects/maps, functions, iterators, streams, promises and opaque
+    /// handles, including as an array element, or a union none of whose members is orderable.
+    /// Type variables
+    /// (`AnyVal`, an unsolved generic) and unresolvable aliases are accepted.
+    fn is_orderable_sort_key(&self, ty: &Type, depth: u32) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        match ty {
+            Type::Object { .. } | Type::Map { .. } | Type::Function { .. } | Type::Iterator(_)
+            | Type::Stream(_) | Type::Promise(_) | Type::Shared(_) | Type::Opaque(_) => false,
+            Type::Array(elem) => self.is_orderable_sort_key(elem, depth + 1),
+            Type::FixedArray(elems) => elems.iter().all(|e| self.is_orderable_sort_key(e, depth + 1)),
+            // A union is rejected only when NO member is orderable: `Int64 | Error` (a parse
+            // result) is a legitimate key whose numbers sort, and the error arm compares equal.
+            Type::Union(members) => members.iter().any(|m| self.is_orderable_sort_key(m, depth + 1)),
+            Type::Named(_) => match self.resolve_named_body(ty) {
+                Some(body) => self.is_orderable_sort_key(&body, depth + 1),
+                None => true,
+            },
+            _ => true,
+        }
     }
 
     /// True when `func` is a direct reference to one of std/number's numeric cast functions.
@@ -1563,6 +1601,39 @@ impl Checker {
                         || matches!(elem.as_ref(), Type::Never)
                     {
                         result_type = Type::Array(Box::new(Type::Str));
+                    }
+                }
+            }
+        }
+
+        // `sortBy` key orderability (ADR-127). The runtime key comparison orders numbers, strings,
+        // booleans and arrays of those; an object (or other non-orderable) key would compare equal
+        // to every other key and silently leave the input order unchanged, so reject it here. Keyed
+        // on the import binding's slot, so a user function named `sortBy` is unaffected. A dynamic
+        // (`AnyVal`) or still-generic key cannot be checked statically and is accepted. Applies to
+        // any call with both arguments present, including a trailing-comma full call `sortBy(a, f,)`.
+        // Not checked (runtime fallback: objects compare equal): a call through an alias value
+        // (`val sb = sortBy`), a namespace import, or a user generic wrapper around `sortBy`.
+        if typed_args.len() >= 2 {
+            if let TypedExpr::LocalGet { slot, .. } = &typed_func {
+                if self.sort_key_slots.contains(slot) {
+                    let key_fn_ty = crate::zonk::zonk_type(&typed_args[1].ty(), &self.solved_type_vars);
+                    if let Type::Function { ret, .. } = &key_fn_ty {
+                        if !self.is_orderable_sort_key(ret, 0) {
+                            let arg_span = args.get(1).map(|a| a.span()).unwrap_or(span);
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    arg_span,
+                                    format!(
+                                        "sortBy key must be a number, string, boolean or array; got {}",
+                                        ret
+                                    ),
+                                )
+                                .with_help(
+                                    "objects have no ordering — return one of its fields, or a tuple of fields like `p => [p[\"last\"], p[\"first\"]]`, or use `sort` with a comparator".to_string(),
+                                ),
+                            );
+                        }
                     }
                 }
             }

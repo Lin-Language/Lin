@@ -6,7 +6,13 @@ name: Build binaries
 #
 # Callers:
 #   - release.yml         passes a commit-count-derived stamp (rolling `latest`)
-#   - release-stable.yml  passes the released semver version (stable tag)
+#   - release-stable.yml  passes the released semver version + `release_tag` (stable tag)
+#   - release-attach.yml  manual (re)attach of the artifacts for an existing tag
+#   - package-dry-run.yml Linux-only PR dry run, no publishing
+#
+# With `release_tag` set, each platform leg uploads its own tarball + VSIX to that GitHub release
+# (`--clobber`) as soon as it has built and verified them, so one slow/failed platform never holds
+# back the others; the `verify-release` job then fails the run if any platform's assets are missing.
 on:
   workflow_call:
     inputs:
@@ -29,6 +35,16 @@ on:
         type: boolean
         required: false
         default: false
+      ref:
+        description: "Git ref to check out and build (e.g. a release tag). Empty = the triggering commit."
+        type: string
+        required: false
+        default: ""
+      release_tag:
+        description: "Existing GitHub release tag (e.g. v1.3.0) to upload each platform's artifacts to as soon as that platform succeeds. Empty = no release upload."
+        type: string
+        required: false
+        default: ""
 
 jobs:
   # The build matrix, as JSON, so `linux_only` can drop the macOS leg. (A matrix `exclude:` cannot
@@ -65,6 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0   # needed for git rev-list --count
 
       - name: Install LLVM 22 (Linux)
@@ -182,6 +199,44 @@ jobs:
             lin-lang-${{ matrix.vsix_platform }}.vsix \
             ${{ matrix.vsix_platform }}
 
+      - name: Smoke-check package (macOS)
+        # Minimal check (the full verify-package.sh is Linux-only): the tarball unpacks, `lin` runs,
+        # and the runtime archive it links against is present.
+        if: runner.os == 'macOS'
+        run: |
+          smoke="$RUNNER_TEMP/smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          tar -xzf ${{ matrix.artifact }}.tar.gz -C "$smoke"
+          for f in lin lin-lsp; do
+            [ -x "$smoke/$f" ] || { echo "::error::tarball is missing executable $f"; exit 1; }
+          done
+          [ -f "$smoke/liblin_runtime.a" ] || { echo "::error::tarball is missing liblin_runtime.a"; exit 1; }
+          "$smoke/lin" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.artifact }}.tar.gz
+            lin-lang-${{ matrix.vsix_platform }}.vsix
+
+      - name: Attach to GitHub release
+        # Per-platform upload: this leg's assets land on the release as soon as they pass this leg's
+        # package check (full verify-package.sh on Linux, the smoke check on macOS), independent of
+        # the other legs (a failed/cancelled macOS leg no longer blocks the Linux assets). Runs
+        # before the Marketplace publish, so a publish failure doesn't hold back the release
+        # assets. --clobber makes a re-run/repair idempotent.
+        if: inputs.release_tag != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            ${{ matrix.artifact }}.tar.gz \
+            lin-lang-${{ matrix.vsix_platform }}.vsix \
+            --repo "$REPO" --clobber
+
       - name: Publish to VS Code Marketplace
         if: inputs.publish && env.VSCE_PAT != ''
         env:
@@ -200,9 +255,44 @@ jobs:
             --skip-duplicate \
             --packagePath ../../lin-lang-${{ matrix.vsix_platform }}.vsix
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: |
-            ${{ matrix.artifact }}.tar.gz
-            lin-lang-${{ matrix.vsix_platform }}.vsix
+  # Release completeness gate: runs even when a platform leg failed or was cancelled, lists what is
+  # on the release vs what the matrix should have produced, and fails the run loudly if anything is
+  # missing, so a partial release is never silent.
+  verify-release:
+    name: Verify release assets
+    needs: [matrix, build]
+    if: always() && inputs.release_tag != '' && needs.matrix.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check every platform's assets are on the release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
+          MATRIX: ${{ needs.matrix.outputs.matrix }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          expected=$(echo "$MATRIX" | jq -r '.include[] | "\(.artifact).tar.gz", "lin-lang-\(.vsix_platform).vsix"')
+          present=$(gh release view "$RELEASE_TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+          missing=""
+          {
+            echo "## Release assets for $RELEASE_TAG"
+            echo
+            for a in $expected; do
+              if printf '%s\n' "$present" | grep -qxF "$a"; then
+                echo "- [x] $a"
+              else
+                echo "- [ ] **$a (missing)**"
+                missing="$missing $a"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$missing" ]; then
+            echo "::error::Release $RELEASE_TAG is missing:$missing (build result: $BUILD_RESULT). Repair with the 'Attach release artifacts' workflow (release-attach.yml, tag=$RELEASE_TAG)."
+            exit 1
+          fi
+          if [ "$BUILD_RESULT" != "success" ]; then
+            echo "::error::All assets are on $RELEASE_TAG, but a platform leg did not succeed (result: $BUILD_RESULT). Either a step after the upload failed (e.g. the Marketplace publish), or some assets are left over from an earlier run. Check the failed Build job(s)."
+            exit 1
+          fi
+          echo "All $(echo "$expected" | wc -l) expected assets are on $RELEASE_TAG."

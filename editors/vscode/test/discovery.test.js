@@ -142,6 +142,25 @@ check("file with one suite wrapping tests → one suite group, no loose tests", 
   assert.strictEqual(result.looseTests.length, 0, `expected 0 loose tests, got ${result.looseTests.length}`);
 });
 
+check("suites and tests record where their call ends (endLine/endCol)", () => {
+  const text = [
+    'val s = suite("g", [',
+    '  test("multi", () => [',
+    "    expect(1).toBe(1)",
+    "  ]),",
+    '  test("one", () => [ expect(2).toBe(2) ]),',
+    "])",
+    'test("loose", () => [])',
+  ].join("\n");
+  const { suites, looseTests } = discoverFileStructure(text);
+  assert.deepStrictEqual([suites[0].line, suites[0].endLine, suites[0].endCol], [0, 5, 2]);
+  const [multi, one] = suites[0].tests;
+  assert.deepStrictEqual([multi.line, multi.endLine, multi.endCol], [1, 3, 5]);
+  assert.deepStrictEqual([one.line, one.endLine], [4, 4]);
+  assert.deepStrictEqual([looseTests[0].line, looseTests[0].endLine], [6, 6]);
+  assert.strictEqual(multi.openDepth, undefined, "internal bookkeeping is not leaked");
+});
+
 check("file mixing a suite + a loose top-level test", () => {
   const text = [
     'val s = suite("Suite1", [',

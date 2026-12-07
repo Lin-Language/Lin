@@ -144,7 +144,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`set`](#set-array) | `<T>(T[], Int32, T) -> Null` | Set an element by index in place |
 | [`slice`](#slice) | `<T>(T[], Int32, Int32 = length(arr)) -> T[]` | Sub-buffer copy; preserves element type; `end` optional, negatives count from end |
 | [`sort`](#sort) | `<T>(T[], (T, T) -> Int32) -> T[]` | Sorted copy via a comparator of two elements (descending, multi-key, custom) |
-| [`sortBy`](#sortBy) | `<T, K>(T[], (T) -> K) -> T[]` | Sorted copy, ascending by a key function of one element (number/string key) |
+| [`sortBy`](#sortBy) | `<T, K>(T[], (T) -> K) -> T[]` | Sorted copy, ascending by a key function of one element (number/string/boolean/array key) |
 | [`sum`](#sum) | `(Number[]) -> Number` | Sum all elements |
 | [`unique`](#unique) | `<T>(T[]) -> T[]` | Remove duplicate elements (deep equality) |
 | [`zip`](#zip) | `<A, B>(A[], B[]) -> [A, B][]` | Pair elements by index |
@@ -211,6 +211,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`entries`](#entries) | `<K, V>({ K: V }) -> [K, V][]` | Array of `[key, value]` pairs in their native types (tag-aware: object or typed map) |
 | [`fromEntries`](#fromEntries) | `<K, V>([K, V][]) -> { K: V }` | Build a typed map from key-value pairs |
 | [`get`](#get) | `<T, D>({ String: T }, String, D = null) -> T \| D` | Value at key, or the default (`null` if omitted) when absent — the keyed convenience for the built-in `m[k] ?? default` (`??`, SPECIFICATION.md §8.3) |
+| [`invert`](#invert) | `<K>({ K: String }) -> { String: K }` (+ one overload per integer value type) | Swap keys and values; values must be a valid key type (`String` or an integer) |
 | [`isEmpty`](#isEmpty) | `(AnyVal) -> Boolean` | True if object, array, or string is empty |
 | [`keys`](#keys) | `<K, V>({ K: V }) -> K[]` | Array of object keys in their native key type (tag-aware: object or typed map) |
 | [`mapValues`](#mapValues) | `<V,W>({ String: V }, (V) -> W) -> { String: W }` | Transform all values, keeping keys |
@@ -1766,7 +1767,7 @@ val sort: <T>(arr: T[], compare: (T, T) -> Int32) -> T[]
 
 Sorts with a **comparator** — a function of **two** elements that says which comes first. (Compare [`sortBy`](#sortBy), which takes a **key function** of **one** element.) The comparator must return a negative number if the first argument should come first, a positive number if the second should come first, and `0` if they are equal. Does not modify `arr`. Generic over the element type `T`: the comparator is checked against the array's element type (a mistyped comparator is a compile error), and the result is a `T[]` that preserves the element type. The sort is **stable** (equal elements keep their input order) and O(n log n); the comparator is called O(n log n) times.
 
-Use `sort` when `sortBy` can't express the order: **descending** order, **multi-field** ordering or tie-breaks, or any custom ordering. To sort ascending by one field, `sortBy` is shorter.
+Use `sort` when `sortBy` can't express the order: **descending** strings, fields sorted in **mixed directions**, or any custom ordering. To sort ascending by one field, or by several fields ascending with a tuple key, `sortBy` is shorter.
 
 ```txt
 [3, 1, 4, 1, 5].sort((a, b) => a - b)   // [1, 1, 3, 4, 5]
@@ -1824,15 +1825,17 @@ people.sort((a, b) => a["age"] - b["age"])     // comparator: two elements
 
 **Supported keys.** Keys are compared with Lin's natural ordering:
 
-- **Numbers** (`Int32`, `Int64`, `Float64`, …) compare numerically; integers and floats mix by value.
+- **Numbers** (`Int32`, `Int64`, `Float64`, …) compare numerically; integers and floats mix exactly by value (an `Int64` of `2^53 + 1` sorts after the float `2^53`). `BigInt` and `Decimal` keys compare by value with others of their own kind.
 - **Strings** compare byte by byte, so uppercase sorts before lowercase (`"Z"` before `"a"`) and digit strings sort as text (`"10"` before `"9"`).
-- **Booleans, arrays and objects are not ordered** as keys: every such key compares equal, so the array comes back in its input order, with no error. Map them to a number or string first (`b => if b then 1 else 0`), or use `sort`. A key of `[last, first]` does **not** give a multi-key sort.
-- Keys of different types (e.g. an `AnyVal` key that is sometimes a number and sometimes a string) are ordered by an unspecified internal rule. Use a single key type.
-- A `NaN` key compares equal to every key, so the order is undefined when `NaN` keys are present.
+- **Booleans**: `false` sorts before `true`.
+- **Arrays** compare **lexicographically**: element by element with these same rules, the first difference deciding; an array that is a prefix of a longer one sorts first (`[]` < `[1]` < `[1, 0]` < `[2]`). So a **tuple key** like `p => [p["last"], p["first"]]` sorts by several fields.
+- **Objects** have no ordering. An object key, or an array of objects, is a **compile-time error**: `sortBy key must be a number, string, boolean or array; got { "age": Int32 }`. Return one of the object's fields instead, or use `sort`. A union key is accepted when any member is orderable, so a `T | Error` key such as `s => parse(s, "%Y")` compiles. The check applies to direct calls of the imported `sortBy`. An `AnyVal` key, a call through an alias (`val sb = sortBy`) or a namespace import, or a generic wrapper around `sortBy` is not checked when compiling; an object key that reaches the sort that way compares equal to every other object, so those elements keep their input order.
+- Keys of different kinds (e.g. an `AnyVal` key that is sometimes a number and sometimes a string) order `null` < booleans < numbers < `BigInt`s < `Decimal`s < strings < arrays < objects. Prefer a single key type.
+- A `NaN` key sorts after every other number (all `NaN`s are equal), so the order is well defined.
 
 **Descending.** `sortBy` is ascending only. For numeric keys, negate the key: `people.sortBy(p => -p["age"])` (stable, so equal ages keep input order). For strings or anything else, use `sort` with the arguments swapped. Appending `.reverse()` also gives descending order, but it puts ties in reverse input order too, so the result is no longer stable.
 
-**Multiple keys.** Use a `sort` comparator (see [`sort`](#sort)). Alternatively, because `sortBy` is stable, you can chain sorts from the least to the most significant key: `people.sortBy(p => p["name"]).sortBy(p => p["last"])` sorts by last name, then first name.
+**Multiple keys.** Return a tuple (an array) of the keys, most significant first: `people.sortBy(p => [p["last"], p["name"]])` sorts by last name, then first name. To sort one field ascending and another descending, negate the numeric one inside the tuple (`p => [p["last"], -p["age"]]`) or use a `sort` comparator (see [`sort`](#sort)).
 
 ```txt
 ["banana", "apple", "cherry"].sortBy(s => s)
@@ -1844,6 +1847,13 @@ people.sort((a, b) => a["age"] - b["age"])     // comparator: two elements
 
 people.sortBy(p => -p["age"])
 // Cara (30), Dan (30), Ann (25), Bob (25)
+
+people.sortBy(p => [p["last"], p["name"]])
+// Ann Jones, Dan Jones, Bob Smith, Cara Smith
+
+[{ "name": "Ann", "active": true }, { "name": "Bob", "active": false }]
+  .sortBy(p => p["active"])
+// Bob (false) first, then Ann (true)
 ```
 
 See also: [`sort`](#sort), [`minBy`](#minBy) / [`maxBy`](#maxBy) (same key-function style, numeric keys only).
@@ -2594,7 +2604,7 @@ trunc(3.0)    // 3.0
 Import:
 
 ```txt
-import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
+import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
 ```
 
 > **Typed maps (`{ String: T }`).** Two groups of `std/object` ops relate to the typed
@@ -2652,6 +2662,37 @@ Builds a typed map from an array of `[key, value]` pairs. This is the inverse of
 fromEntries([["a", 1], ["b", 2]])   // { "a": 1, "b": 2 }
 
 entries(obj).map(([k, v]) => [k, v * 2]).fromEntries()   // double all values
+```
+
+---
+
+### invert
+
+```txt
+val invert: <K>(obj: { K: String }) -> { String: K }
+val invert: <K>(obj: { K: Int8 }) -> { Int8: K }
+val invert: <K>(obj: { K: Int16 }) -> { Int16: K }
+val invert: <K>(obj: { K: Int32 }) -> { Int32: K }
+val invert: <K>(obj: { K: Int64 }) -> { Int64: K }
+val invert: <K>(obj: { K: UInt8 }) -> { UInt8: K }
+val invert: <K>(obj: { K: UInt16 }) -> { UInt16: K }
+val invert: <K>(obj: { K: UInt32 }) -> { UInt32: K }
+val invert: <K>(obj: { K: UInt64 }) -> { UInt64: K }
+```
+
+Swaps the keys and values of a typed map: each value becomes a key that maps back to its original key. A map key can only be a `String` or an integer type (SPECIFICATION.md §5.1.1), so `invert` is an overload set over the **value** type, one overload per valid key type. Inverting a map whose values are anything else (`{ String: Int32[] }`, `{ String: Float64 }`, `{ String: Boolean }`, …) is a compile-time error (`no matching overload`), not a runtime one. Both halves keep their native types, so integer keys come back as integers and `m.invert().invert()` rebuilds `m` when its values are distinct.
+
+**Duplicate values:** when several keys share a value, the key visited last in the map's (hash) key order wins, so don't rely on which key survives. Pass a typed map, not a plain record or an `AnyVal` value (annotate the binding, e.g. `{ String: Int32 }`).
+
+```txt
+{ 0: "r", 1: "o" }.invert()               // { "r": 0, "o": 1 } : { String: Int32 }
+{ 0: "r", 1: "o" }.invert().invert()      // { 0: "r", 1: "o" }  (round-trip)
+
+val ages: { String: Int32 } = { "ann": 30, "bob": 41 }
+ages.invert()                             // { 30: "ann", 41: "bob" } : { Int32: String }
+
+val tags: { String: Int32[] } = { "a": [1] }
+tags.invert()                             // compile error: no matching overload
 ```
 
 ---
@@ -2894,8 +2935,11 @@ integer tag. The decode `Error` object is not a map. When `T` is `AnyVal` the pe
 skipped and the test stays O(1) structural. `m is M` with `m` statically of type `M` is folded to
 `true` at compile time.
 
-Array, fixed-array, and union targets must be named via a `type` alias (the receiver must be a
-bare type name): `type IntArr = Int32[]; IntArr.fromJson([1, 2, 3])`.
+An array target can be written inline as the receiver or first argument: `Int32[].fromJson([1, 2])`,
+`StopId[].fromJson(xs)`, `(Int32 | Null)[].fromJson(v)`, `fromJson(StopId[][], v)`. Its element
+may be a type name, a literal, `Null`, or a `|`/`&` combination of those in parentheses.
+Fixed-array, generic and bare union targets must be named via a `type` alias:
+`type Pair = [String, Int32]; Pair.fromJson(["a", 1])`.
 
 A `AnyVal` value cannot be assigned to a concrete structured object without decoding — `fromJson`
 (or `is`/`has` narrowing) is the sound conversion.

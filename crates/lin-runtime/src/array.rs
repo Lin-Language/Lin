@@ -1977,7 +1977,7 @@ pub unsafe extern "C" fn lin_flat_array_concat_into_f64(dst: *mut LinArray, src:
 /// BOTH tagged arrays (`elem_tag == 0xFF`, elements already laid out as TaggedVal) and flat
 /// scalar arrays (raw i8/i16/i32/i64/f32/f64/bool elements). Used by `lin_array_eq` so it can
 /// compare any array — including flat ones reached by recursion through a nested heap array.
-unsafe fn array_elem_as_tagged(arr: *const LinArray, i: usize) -> crate::tagged::TaggedVal {
+pub(crate) unsafe fn array_elem_as_tagged(arr: *const LinArray, i: usize) -> crate::tagged::TaggedVal {
     use crate::tagged::*;
     let mut tv: TaggedVal = std::mem::zeroed();
     let et = (*arr).elem_tag;

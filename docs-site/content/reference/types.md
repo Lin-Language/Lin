@@ -85,6 +85,19 @@ type Result<T, E> =
 
 Union types use `|`. The type `T | Null` is the common pattern for optional values.
 
+String and integer **literal types** name single values, and a union of them is a closed set:
+
+```lin
+type StopId = "r" | "o" | "y"
+type Port = 80 | 443
+
+val first: StopId = "r"
+val maybe: StopId | Null = "o"
+val parse = (c: String): StopId | Null => if c is StopId then c else null
+```
+
+A literal is accepted where its literal type is expected (also inside `if`/`match` branches and callback bodies), and `is StopId` tests the value, narrowing a `String` to `StopId` (see [Pattern Matching](/reference/pattern-matching.html)).
+
 ## Intersection types
 
 The record-only intersection operator `&` combines two record types into a single record type holding **all** the fields of both. It lets you extend a named record with extra fields without re-typing the base (ADR-061; `docs/SPECIFICATION.md` "Record intersection (`&`)"):
@@ -181,6 +194,20 @@ val names: String[] = ["Alice", "Bob"]
 val pair: [String, Int32] = ["age", 42]
 ```
 
+An array type can be written directly as the target of `fromJson`, without a `type` alias:
+
+```lin
+import { fromJson } from "std/json"
+
+type StopId = "r" | "o" | "y"
+
+val stops = StopId[].fromJson(["r", "y"])            // StopId[] | Error
+val nums = (Int32 | Null)[].fromJson([1, null])      // (Int32 | Null)[] | Error
+val grid = fromJson(Int32[][], [[1, 2], [3]])        // Int32[][] | Error
+```
+
+Fixed-length, generic and bare union targets still need an alias (`type Pair = [String, Int32]`, then `Pair.fromJson(v)`).
+
 ## Function types
 
 ```lin
@@ -223,6 +250,8 @@ val pair = <A, B>(a: A, b: B): { "first": A, "second": B } =>
 
 `firstOf([1, 2, 3])` returns an `Int32`; `firstOf(["a"])` returns a `String` — the type parameter ties the result to the element type of the argument.
 
+When a parameter is a union of a type parameter and concrete types, the concrete types the argument shares are matched first and the parameter takes the rest. `compact<T>(arr: (T | Null)[]): T[]` turns an `(Int32 | Null)[]` into an `Int32[]`, and `<T>(x: T | String)` called with an `Int32 | String` has `T = Int32`.
+
 ## Variance
 
 Generic types are **covariant** in producer positions (return type, iterators) and **contravariant** in consumer positions (function arguments); arrays and maps are **invariant** in their element type:
@@ -243,7 +272,7 @@ Type operators bind tightest-first:
 | 3 | `(T1, T2) => U` | function arrow |
 | 4 | `T \| U` | union |
 
-So `Int32 | String[]` parses as `Int32 | (String[])`, and `(Int32) => String[]` as `(Int32) => (String[])`. Parenthesise where the surface reading is unclear.
+So `Int32 | String[]` parses as `Int32 | (String[])`, and `(Int32) => String[]` as `(Int32) => (String[])`. Parenthesise where the surface reading is unclear. Error messages print types the same way, so an array of a union shows as `(Int32 | Null)[]`.
 
 ## Limitations
 
