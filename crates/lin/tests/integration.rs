@@ -8790,6 +8790,24 @@ range(0, {n}).for(i => withLock(c, a => a))
 }
 
 #[test]
+fn test_shared_unsealed_object_get_and_with_lock_do_not_leak_per_call() {
+    // An unsealed-object result is forced to a retained map: the whole box (not just its shell) must
+    // be released, or one map leaks per call.
+    let prog = |n: u32| format!(r#"import {{ shared, get, withLock }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+val s = shared({{}})
+range(0, {n}).for(i => get(s))
+range(0, {n}).for(i => withLock(s, a => a))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(50), "shared_obj_a"),
+        live_allocs_with_leak_runtime(&prog(400), "shared_obj_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+#[test]
 fn test_with_lock_forwarding_callback_does_not_leak() {
     // A callback returning the borrowed inner value forwards the same shell with its payload
     // retained; that reference and the unboxed result shell must both be reclaimed.
