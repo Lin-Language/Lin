@@ -391,8 +391,9 @@ pub(crate) struct Cx<'a> {
     /// the lowerer's `FreeBoxShell*`; the payload's count is the pass's, and it must stay alive until the
     /// box's last use, so every use of the box is also a borrow of the payload.
     box_parent: HashMap<Temp, Temp>,
-    /// Boxes whose 16-byte shell is freed on its own (`FreeBoxShell*`): an unbox alias of such a box
-    /// inherits the payload's reference, which the pass cannot model.
+    /// Boxes whose 16-byte shell is freed on its own (`FreeBoxShell*`): in the lowerer's scheme an unbox alias of such a
+    /// box inherits the payload's reference. The pass models that alias as a view of the box when the box is a class of
+    /// its own (see `conv_def`), and leaves it to the lowerer otherwise.
     shelled: HashSet<Temp>,
     /// Alias roots (`Copy` / `Bind` / identity `Coerce`, unmanaged types included) of every temp.
     alias_root: HashMap<Temp, Temp>,
@@ -429,11 +430,14 @@ impl Cx<'_> {
 ///
 /// * `Unbox` with a `Fresh` result projects into a new value: an owned +1, the box is only read.
 /// * `Unbox` with a `Borrowed` result aliases the payload of the box: the pass pins it with its own
-///   reference at the read, which stays valid however the lowerer then frees the box (unless the box's
-///   shell is freed alone, which hands the payload's reference to the alias: not modelled).
+///   reference at the read, which stays valid however the lowerer then frees the box. When the box's shell is
+///   freed on its own (`Cx::shelled`) the lowerer hands the payload's reference to the alias instead; the pass
+///   then models the alias as a VIEW of the box, which needs the box to be a class of its own (`src_is_class`):
+///   a view of an unmanaged temp would fall back to a pin and leak that reference, so such a conversion is left
+///   to the lowerer.
 /// * The projections (`AnonObjectProject`, `SealedRecordReproject`, `FlatArrayRestride`,
 ///   `NestedArrayReproject`) build a fresh value from a borrowed source.
-fn conv_def(cx: &Cx, src: Temp, from: &Type, to: &Type) -> Option<Def> {
+fn conv_def(cx: &Cx, src: Temp, src_is_class: bool, from: &Type, to: &Type) -> Option<Def> {
     use conv::{ConvKind::*, Ownership::*};
     let p = conv::convert(from, to)?;
     if !managed_ty(to) {
@@ -450,6 +454,12 @@ fn conv_def(cx: &Cx, src: Temp, from: &Type, to: &Type) -> Option<Def> {
     match (p.kind, result) {
         (Unbox, Fresh) => Some(Def::Owned),
         (Unbox, Borrowed) if !cx.is_shelled(src) => Some(Def::RetainAtDef),
+        // The lowerer frees this box's SHELL alone, which hands the payload's reference to the alias. If the box's class
+        // is taken the pass replaces that free with the box's own end, so the alias is just a view of the box (the box
+        // stays alive to the view's last use, a consumed view retains first); if it is not, the view is not taken either
+        // (`view-linked`) and the lowerer's hand-off stands.
+        (Unbox, Borrowed) if src_is_class => Some(Def::View(src)),
+        (Unbox, Borrowed) => None,
         (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
         _ => None,
     }
@@ -740,7 +750,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
                     Instruction::Unbox { result_ty, .. } => is_value_ty(result_ty),
                     Instruction::Coerce { src, from_ty, to_ty, .. } => {
                         matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox))
-                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, from_ty, to_ty).is_some()))
+                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, is_class_temp(func, *src), from_ty, to_ty).is_some()))
                     }
                     Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
                     Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
@@ -949,9 +959,12 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             } else if cx.box_parent.contains_key(dst) {
                 // the box is an unmanaged temp whose payload is kept alive through `box_parent`
                 vec![]
-            } else if let Some(d) = conv_def(cx, *src, from_ty, to_ty) {
+            } else if let Some(d) = conv_def(cx, *src, is_class_temp(func, *src), from_ty, to_ty) {
                 one(*dst, d)
             } else {
+                if why_on() && is_class_temp(func, *dst) {
+                    eprintln!("[rc-why] conversion fn={} {:?} {:?} -> {:?}", func.name.as_deref().unwrap_or("?"), conv::convert(from_ty, to_ty).map(|p| (p.kind, p.result)), format!("{from_ty:?}").chars().take(70).collect::<String>(), format!("{to_ty:?}").chars().take(70).collect::<String>());
+                }
                 one(*dst, Def::Unknown("conversion"))
             }
         }
@@ -1130,7 +1143,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         }
         Coerce { dst, src, from_ty, to_ty } => {
             if !is_alias_coerce(from_ty, to_ty) {
-                let modelled = cx.box_parent.contains_key(dst) || cx.ubox_payload.contains_key(dst) || conv_def(cx, *src, from_ty, to_ty).is_some();
+                let modelled = cx.box_parent.contains_key(dst) || cx.ubox_payload.contains_key(dst) || conv_def(cx, *src, is_class_temp(func, *src), from_ty, to_ty).is_some();
                 if modelled {
                     v.push((*src, Use::Borrow));
                 } else if cx.owning_box(dst, from_ty, to_ty) {
@@ -1577,6 +1590,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                         if let Def::View(p) = d {
                             match cls(p) {
                                 Some(pc) if pc != c => classes[c].parent = Some(pc),
+                                // a shell-freed unbox hands the payload's reference to its alias: a pin would leak it
+                                _ if matches!(i, Instruction::Coerce { src, .. } if cx.is_shelled(*src)) => mark(&mut classes[c], "unbox of an unmanaged shell-freed box"),
                                 _ => classes[c].def = Some(Def::RetainAtDef),
                             }
                         }
