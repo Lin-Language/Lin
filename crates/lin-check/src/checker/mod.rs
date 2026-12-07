@@ -128,7 +128,10 @@ pub struct Checker {
     /// inference) and the body's parameter types agree. The ids live in the ≥9000 range so they
     /// behave like intrinsic generic slots: never globally solved, instantiated per call site via
     /// a local subs map (`collect_and_save_subs` skips ≥9000).
-    generic_fn_params: std::collections::HashMap<String, Vec<(String, u32)>>,
+    /// Each entry is keyed by the function literal's span as well as the name, so the members of
+    /// a generic OVERLOAD set (several `val f = <K>(...)` in one scope, ADR-074) each keep their
+    /// own ids instead of all binding the last member's.
+    generic_fn_params: std::collections::HashMap<String, Vec<(Span, Vec<(String, u32)>)>>,
     /// Next free quantified-generic TypeVar id (≥9000, above the intrinsic slot 9000).
     next_generic_tv: u32,
     /// Quantified-generic TypeVar ids carrying a NUMERIC bound (ADR-014, reversed). A `Number`
@@ -945,7 +948,7 @@ impl Checker {
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
         for stmt in stmts {
             if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
-                if let Expr::Function { type_params, params, return_type, .. } = value {
+                if let Expr::Function { type_params, params, return_type, span: fn_span, .. } = value {
                     let name_and_span = match pattern {
                         lin_parse::ast::Pattern::Ident(n, sp) => Some((n.clone(), *sp)),
                         _ => None,
@@ -965,7 +968,13 @@ impl Checker {
                             (scratch, assign)
                         };
                         if !param_assign.is_empty() {
-                            self.generic_fn_params.insert(name.clone(), param_assign);
+                            // Re-declaring the same literal (a block checked again) replaces its
+                            // entry rather than piling up duplicates.
+                            let decls = self.generic_fn_params.entry(name.clone()).or_default();
+                            match decls.iter_mut().find(|(sp, _)| sp == fn_span) {
+                                Some(entry) => entry.1 = param_assign,
+                                None => decls.push((*fn_span, param_assign)),
+                            }
                         }
                         let mut param_types: Vec<Type> = Vec::with_capacity(params.len());
                         for p in params {

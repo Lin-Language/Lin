@@ -211,6 +211,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`entries`](#entries) | `<K, V>({ K: V }) -> [K, V][]` | Array of `[key, value]` pairs in their native types (tag-aware: object or typed map) |
 | [`fromEntries`](#fromEntries) | `<K, V>([K, V][]) -> { K: V }` | Build a typed map from key-value pairs |
 | [`get`](#get) | `<T, D>({ String: T }, String, D = null) -> T \| D` | Value at key, or the default (`null` if omitted) when absent — the keyed convenience for the built-in `m[k] ?? default` (`??`, SPECIFICATION.md §8.3) |
+| [`invert`](#invert) | `<K>({ K: String }) -> { String: K }` (+ one overload per integer value type) | Swap keys and values; values must be a valid key type (`String` or an integer) |
 | [`isEmpty`](#isEmpty) | `(AnyVal) -> Boolean` | True if object, array, or string is empty |
 | [`keys`](#keys) | `<K, V>({ K: V }) -> K[]` | Array of object keys in their native key type (tag-aware: object or typed map) |
 | [`mapValues`](#mapValues) | `<V,W>({ String: V }, (V) -> W) -> { String: W }` | Transform all values, keeping keys |
@@ -2594,7 +2595,7 @@ trunc(3.0)    // 3.0
 Import:
 
 ```txt
-import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
+import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
 ```
 
 > **Typed maps (`{ String: T }`).** Two groups of `std/object` ops relate to the typed
@@ -2652,6 +2653,37 @@ Builds a typed map from an array of `[key, value]` pairs. This is the inverse of
 fromEntries([["a", 1], ["b", 2]])   // { "a": 1, "b": 2 }
 
 entries(obj).map(([k, v]) => [k, v * 2]).fromEntries()   // double all values
+```
+
+---
+
+### invert
+
+```txt
+val invert: <K>(obj: { K: String }) -> { String: K }
+val invert: <K>(obj: { K: Int8 }) -> { Int8: K }
+val invert: <K>(obj: { K: Int16 }) -> { Int16: K }
+val invert: <K>(obj: { K: Int32 }) -> { Int32: K }
+val invert: <K>(obj: { K: Int64 }) -> { Int64: K }
+val invert: <K>(obj: { K: UInt8 }) -> { UInt8: K }
+val invert: <K>(obj: { K: UInt16 }) -> { UInt16: K }
+val invert: <K>(obj: { K: UInt32 }) -> { UInt32: K }
+val invert: <K>(obj: { K: UInt64 }) -> { UInt64: K }
+```
+
+Swaps the keys and values of a typed map: each value becomes a key that maps back to its original key. A map key can only be a `String` or an integer type (SPECIFICATION.md §5.1.1), so `invert` is an overload set over the **value** type, one overload per valid key type. Inverting a map whose values are anything else (`{ String: Int32[] }`, `{ String: Float64 }`, `{ String: Boolean }`, …) is a compile-time error (`no matching overload`), not a runtime one. Both halves keep their native types, so integer keys come back as integers and `m.invert().invert()` rebuilds `m` when its values are distinct.
+
+**Duplicate values:** when several keys share a value, the key visited last in the map's (hash) key order wins, so don't rely on which key survives. Pass a typed map, not a plain record or an `AnyVal` value (annotate the binding, e.g. `{ String: Int32 }`).
+
+```txt
+{ 0: "r", 1: "o" }.invert()               // { "r": 0, "o": 1 } : { String: Int32 }
+{ 0: "r", 1: "o" }.invert().invert()      // { 0: "r", 1: "o" }  (round-trip)
+
+val ages: { String: Int32 } = { "ann": 30, "bob": 41 }
+ages.invert()                             // { 30: "ann", 41: "bob" } : { Int32: String }
+
+val tags: { String: Int32[] } = { "a": [1] }
+tags.invert()                             // compile error: no matching overload
 ```
 
 ---

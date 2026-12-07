@@ -33,13 +33,23 @@ impl Checker {
         &mut self,
         type_params: &[String],
         fn_name: Option<&str>,
+        fn_span: Span,
     ) -> TypeParamGuard {
         let mut guard = TypeParamGuard::default();
         if type_params.is_empty() {
             return guard;
         }
-        // Prefer the forward-declared assignment for this binding name.
-        let recorded = fn_name.and_then(|n| self.generic_fn_params.get(n).cloned());
+        // Prefer the forward-declared assignment for this binding name — the one recorded for THIS
+        // function literal (by span), so each member of a generic overload set keeps its own ids.
+        // No entry for this span means the literal was not forward-declared: mint fresh ids rather
+        // than borrow another same-named function's (which would cross-wire their type params).
+        let recorded = fn_name.and_then(|n| {
+            self.generic_fn_params
+                .get(n)?
+                .iter()
+                .find(|(sp, _)| *sp == fn_span)
+                .map(|(_, assign)| assign.clone())
+        });
         match recorded {
             Some(assign) => {
                 for (name, id) in assign {
@@ -453,7 +463,7 @@ impl Checker {
         // mint fresh ids on the fly. These TypeVars live in the ≥9000 range and so are never
         // globally solved — each call site instantiates them locally (Phase 0 monomorphization).
         // The guard is restored after the body so the param names don't leak (hygiene).
-        let type_param_guard = self.bind_type_params(type_params, fn_name);
+        let type_param_guard = self.bind_type_params(type_params, fn_name, span);
 
         let mut typed_params = Vec::new();
         // Destructuring stmts for params with non-Ident patterns (e.g. `{ name, age }: Json`).
@@ -960,7 +970,7 @@ impl Checker {
         self.env.push_scope();
 
         // Bind generic type params (see `infer_function` for rationale).
-        let type_param_guard = self.bind_type_params(type_params, fn_name);
+        let type_param_guard = self.bind_type_params(type_params, fn_name, span);
 
         let mut typed_params = Vec::new();
         let mut param_destr_stmts: Vec<TypedStmt> = Vec::new();
