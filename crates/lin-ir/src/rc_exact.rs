@@ -663,7 +663,7 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         || is_nullable_sum(result_ty)
         || crate::repr::sum_type_eligible(result_ty)
         || (lin_check::classify::classify(obj_ty).is_boxed_union()
-            && matches!(key_ty, Type::Str | Type::StrLit(_)))
+            && open_object_key_ty(key_ty))
 }
 
 /// The key types of an OPEN-object field read: every NON-numeric key (`String`, a literal, a union of literals, `AnyVal`, a boxed
