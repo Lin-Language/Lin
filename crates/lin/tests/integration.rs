@@ -43190,6 +43190,7 @@ print(h([1, 2, 3], [4], 4))
 fn test_closure_reassigning_a_captured_sum_var_is_sound() {
     let prelude = r#"import { print } from "std/io"
 import { toString } from "std/string"
+import { reduce } from "std/iter"
 
 type Num = { "k": "num", "v": Int32 }
 type Neg = { "k": "neg", "x": Ex }
@@ -43239,10 +43240,27 @@ print(toString(run()))
   ev(acc)
 print(toString(run()))
 "#);
-    for (src, want) in [(plain, "-2"), (nullable, "-2003"), (nested, "-5")] {
+    // A record literal passed straight to a sum-typed parameter (the guarded `FreeBoxShellIfDistinct`
+    // of the projected node) and a callee that hands the same node back.
+    let arg_literal = format!("{prelude}{}", r#"val id = (e: Ex): Ex => e
+print(toString(ev({ "k": "num", "v": 3 })))
+print(toString(ev(id({ "k": "neg", "x": { "k": "num", "v": 4 } }))))
+"#);
+    // An inline reduce whose body returns the element itself.
+    let reduce_elem = format!("{prelude}{}", r#"val xs: Ex[] = [{ "k": "num", "v": 1 }, { "k": "neg", "x": { "k": "num", "v": 2 } }]
+val init: Ex = { "k": "num", "v": 0 }
+print(toString(ev(xs.reduce(init, (acc: Ex, x: Ex) => x))))
+"#);
+    for (src, want) in [
+        (plain, "-2"),
+        (nullable, "-2003"),
+        (nested, "-5"),
+        (arg_literal, "3,-4"),
+        (reduce_elem, "-2"),
+    ] {
         for asan in [false, true] {
             if let Some(output) = run_asan_case(&src, asan, asan) {
-                assert_eq!(output, vec![want], "asan={asan}\n{src}");
+                assert_eq!(output.join(","), want, "asan={asan}\n{src}");
             }
         }
     }
