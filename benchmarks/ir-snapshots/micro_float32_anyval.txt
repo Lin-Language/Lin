@@ -1,2 +1,2 @@
-main: lin_alloc=1 lin_array_alloc=1 lin_array_get_tagged=1 lin_array_release=3 lin_box_float32=1 lin_box_float64=1 lin_box_str=1 lin_closure_release=1 lin_get_tag=1 lin_panic=1 lin_string_release=1 lin_tagged_free_box=3 lin_tagged_release=1 lin_unbox_float64=1
+main: lin_alloc=1 lin_array_alloc=1 lin_array_get_tagged=1 lin_array_release=3 lin_box_float32=1 lin_box_float64=1 lin_box_str=1 lin_closure_release=1 lin_get_tag=1 lin_panic=1 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_release=4 lin_unbox_float64=1
 push$AnyVal: lin_push_dyn=1

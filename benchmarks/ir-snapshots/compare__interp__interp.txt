@@ -1,14 +1,14 @@
-eval1: lin_array_release=1 lin_sealed_drop_at_zero=2 lin_string_release=1
+eval1: lin_array_release=1 lin_sealed_drop_at_zero=1
 evalNode: lin_panic=2
 kindAt: lin_array_length=1 lin_sealed_ptr_array_get_ptr=1
-main: lin_alloc=15 lin_array_alloc=1 lin_array_get=1 lin_array_length=1 lin_array_push=8 lin_array_release=2 lin_box_int64=1 lin_box_str=1 lin_closure_release=15 lin_string_build_n=1 lin_string_release=4 lin_tagged_free_box=2 lin_unbox_ptr=1
-opCode: lin_string_eq=3 lin_string_release=3
-parseExpr: lin_array_release=2 lin_sealed_drop_at_zero=3
-parseExprLoop: lin_array_release=8 lin_sealed_alloc=2 lin_sealed_drop_at_zero=6 lin_sealed_ptr_array_get_ptr=1 lin_string_eq=3 lin_string_release=18 lin_sumnode_alloc=1 lin_sumnode_release=3
-parseFactor: lin_array_release=2 lin_sealed_alloc=2 lin_sealed_drop_at_zero=3 lin_sealed_ptr_array_get_ptr=1 lin_string_eq=1 lin_string_release=4 lin_sumnode_alloc=1 lin_sumnode_release=1
-parseTerm: lin_array_release=2 lin_sealed_drop_at_zero=3
-parseTermLoop: lin_array_release=8 lin_sealed_alloc=2 lin_sealed_drop_at_zero=6 lin_sealed_ptr_array_get_ptr=1 lin_string_eq=3 lin_string_release=18 lin_sumnode_alloc=1 lin_sumnode_release=3
+main: lin_alloc=15 lin_array_alloc=1 lin_array_get=1 lin_array_length=1 lin_array_push=8 lin_array_release=2 lin_box_int64=1 lin_box_str=1 lin_closure_release=15 lin_string_build_n=1 lin_string_release=4 lin_tagged_free_box=1 lin_tagged_release=1 lin_unbox_ptr=1
+opCode: lin_string_eq=3
+parseExpr: lin_sealed_drop_at_zero=1
+parseExprLoop: lin_array_release=1 lin_sealed_alloc=2 lin_sealed_drop_at_zero=6 lin_sealed_ptr_array_get_ptr=1 lin_string_eq=3 lin_string_release=3 lin_sumnode_alloc=1 lin_sumnode_release=3
+parseFactor: lin_sealed_alloc=2 lin_sealed_drop_at_zero=3 lin_sealed_ptr_array_get_ptr=1 lin_string_eq=1 lin_string_release=2 lin_sumnode_alloc=1 lin_sumnode_release=1
+parseTerm: lin_sealed_drop_at_zero=1
+parseTermLoop: lin_array_release=1 lin_sealed_alloc=2 lin_sealed_drop_at_zero=6 lin_sealed_ptr_array_get_ptr=1 lin_string_eq=3 lin_string_release=3 lin_sumnode_alloc=1 lin_sumnode_release=3
 push$SObj_kind_String_text_String: lin_sealed_drop_at_zero=1 lin_sealed_ptr_array_push=1
-scan: lin_array_release=23 lin_sealed_alloc=4 lin_sealed_drop_at_zero=8 lin_string_release=43
-scanNumberEnd: lin_string_release=4
-tokenize: lin_array_release=1 lin_sealed_ptr_array_alloc=1 lin_string_length=1 lin_string_release=2
+scan: lin_array_release=1 lin_sealed_alloc=4 lin_sealed_drop_at_zero=4 lin_string_release=3
+scanNumberEnd: lin_string_release=1
+tokenize: lin_array_release=1 lin_sealed_ptr_array_alloc=1 lin_string_length=1

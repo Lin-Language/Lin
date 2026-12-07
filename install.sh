@@ -4,6 +4,10 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Lin-Language/Lin/master/install.sh | sh
 #
+# Once installed, update in place with `lin update` (newest stable release) or switch to an
+# exact release with `lin version X.Y.Z` (prefix with sudo if the lib dir needs root). Those
+# commands mirror this script's artifact names and layout (crates/lin/src/cmd/update.rs).
+#
 # Environment overrides:
 #   LIN_LIB_DIR   where the co-located files go         (default: /usr/local/lib/lin)
 #   LIN_BIN_DIR   where the `lin` symlink is placed      (default: /usr/local/bin)

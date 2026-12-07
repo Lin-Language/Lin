@@ -826,7 +826,10 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // (codegen's array arm, #187), so it is a NullableRecord as well.
                 // A string-keyed read of an OPEN (unsealed) record field (a generic wrapper `{ "v": T }` with `T = P | Null`) is
                 // projected the same way (the concrete open-object arm of `compile_ir_index`).
-                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) {
+                // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is projected the same way
+                // (codegen's tag-dispatch union read finishes with the raw nullable struct, #384), so it is a
+                // NullableRecord too — never a boxed value that a packed record could meet at a phi unconverted.
+                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
             } else if is_named_nullable_union(result_ty) && matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
@@ -1752,6 +1755,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 
@@ -1794,6 +1798,23 @@ mod tests {
     fn rec_pn() -> (Type, Type) {
         let p = sealed(pt_fields());
         (p.clone(), Type::Union(vec![p, Type::Null]))
+    }
+
+    /// The one predicate codegen, repr and the lowerer share (#384): `Type::Union` receivers (incl. map unions), non-numeric
+    /// keys, a `P | Null` result — and nothing else (a generic/Named receiver stays boxed, a numeric key is another arm).
+    #[test]
+    fn union_nullable_record_read_scope() {
+        let (p, pn) = rec_pn();
+        let u = Type::Union(vec![p.clone(), Type::Str]);
+        let map_union = Type::Union(vec![Type::Map { key: Box::new(Type::Str), value: Box::new(pn.clone()), name: None }, Type::Null]);
+        let lit_keys = Type::Union(vec![Type::StrLit("a".into()), Type::StrLit("b".into())]);
+        assert!(union_nullable_record_read(&u, &Type::Str, &pn));
+        assert!(union_nullable_record_read(&map_union, &Type::Str, &pn));
+        assert!(union_nullable_record_read(&u, &lit_keys, &pn));
+        assert!(union_nullable_record_read(&u, &Type::TypeVar(u32::MAX), &pn));
+        assert!(!union_nullable_record_read(&u, &Type::Int32, &pn), "numeric key is another arm");
+        assert!(!union_nullable_record_read(&Type::TypeVar(7), &Type::Str, &pn), "non-Union boxed receiver");
+        assert!(!union_nullable_record_read(&u, &Type::Str, &p), "result must be P | Null");
     }
 
     /// Temps 0, 1: Int32 constants; temp 2: the packed `MakeObject` of `p`.
@@ -1947,14 +1968,13 @@ mod tests {
     #[test]
     fn split_phi_is_not_type_seeded_over_a_boxed_producer() {
         let (p, pn) = rec_pn();
-        let err = Type::Str;
         let mut instrs = packed_prologue(&p);
         instrs.push(Instruction::Const { dst: Temp(3), val: Const::Str("addr".into()) });
         instrs.push(Instruction::Index {
             dst: Temp(5),
             object: Temp(4),
             key: Temp(3),
-            obj_ty: Type::Union(vec![p.clone(), err.clone()]),
+            obj_ty: Type::TypeVar(7),
             key_ty: Type::Str,
             result_ty: pn.clone(),
             nonneg: false,
@@ -1962,7 +1982,7 @@ mod tests {
         });
         instrs.push(Instruction::Phi { dst: Temp(6), ty: pn.clone(), incomings: vec![(Temp(2), BlockId(0)), (Temp(5), BlockId(1))] });
         let f = with_types(
-            func_of(instrs, Some(Temp(6)), 7, vec![(Temp(4), Type::Union(vec![p.clone(), err]))]),
+            func_of(instrs, Some(Temp(6)), 7, vec![(Temp(4), Type::TypeVar(7))]),
             &[(0, Type::Int32), (1, Type::Int32), (2, p), (3, Type::Str), (5, pn.clone()), (6, pn)],
         );
         let a = analyze_detailed(&f);
@@ -1971,7 +1991,7 @@ mod tests {
         assert!(!matches!(a.result[5], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
     }
 
-    /// Reverse direction with a BOXED nullable side (a union-receiver `Index` returning `P | Null`):
+    /// Reverse direction with a BOXED nullable side (a boxed read returning `P | Null`):
     /// the packed-typed phi must unify with it, never split.
     #[test]
     fn packed_phi_over_a_boxed_nullable_producer_is_not_split() {
@@ -1980,12 +2000,12 @@ mod tests {
         instrs.push(Instruction::Const { dst: Temp(3), val: Const::Str("addr".into()) });
         instrs.push(Instruction::Index {
             dst: Temp(5), object: Temp(4), key: Temp(3),
-            obj_ty: Type::Union(vec![p.clone(), Type::Str]), key_ty: Type::Str,
+            obj_ty: Type::TypeVar(7), key_ty: Type::Str,
             result_ty: pn.clone(), nonneg: false, proven_inbounds: false,
         });
         instrs.push(Instruction::Phi { dst: Temp(6), ty: p.clone(), incomings: vec![(Temp(5), BlockId(0)), (Temp(2), BlockId(1))] });
         let f = with_types(
-            func_of(instrs, Some(Temp(6)), 7, vec![(Temp(4), Type::Union(vec![p.clone(), Type::Str]))]),
+            func_of(instrs, Some(Temp(6)), 7, vec![(Temp(4), Type::TypeVar(7))]),
             &[(0, Type::Int32), (1, Type::Int32), (2, p.clone()), (3, Type::Str), (5, pn), (6, p)],
         );
         let a = analyze_detailed(&f);
@@ -2605,6 +2625,16 @@ mod tests {
         f.repr[0] = Repr::FlatNullable { scalar: Type::Int32 };
         assert_eq!(verify_flat_nullable(&f).len(), 1);
     }
+}
+
+/// The ONE predicate for a read that codegen's tag-dispatch union arm hands back as a raw nullable record: a `Type::Union`
+/// receiver (maps, records, `Null` — including `{ String: P | Null } | Null`), a non-numeric key (a string, a literal union
+/// or `AnyVal`, `rc_exact::open_object_key_ty`) and a `P | Null` result. Codegen's projection gate, the repr seed, the
+/// lowerer's owned registration and `is_raw_nullable_ptr_expr` all use it, so they cannot disagree (#384).
+pub fn union_nullable_record_read(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
+    matches!(obj_ty, Type::Union(_))
+        && crate::rc_exact::open_object_key_ty(key_ty)
+        && nullable_sealed_record(result_ty).is_some()
 }
 
 /// True when an `Index` receiver of this static type is a typed `{ K: V }` map, or a union made only

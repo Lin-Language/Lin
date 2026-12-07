@@ -84,6 +84,8 @@ pub fn extract_named_conventions(module: &LinModule) -> HashMap<String, Vec<Conv
 thread_local! {
     /// Set while eliding a function whose RC the insertion pass placed (`LinFunction::rc_inserted`).
     static STRICT_VIEWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The temps of the classes the pass took (`LinFunction::rc_taken`): only a release of one of these can free a container early.
+    static STRICT_TAKEN: std::cell::RefCell<std::collections::HashSet<Temp>> = std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 fn strict_views() -> bool {
@@ -102,6 +104,7 @@ pub fn elide_rc(module: &mut LinModule, named_conv_map: &HashMap<String, Vec<Con
     let writes = std::rc::Rc::new(Writes::build(module));
     for func in &mut module.functions {
         STRICT_VIEWS.with(|c| c.set(func.rc_inserted));
+        STRICT_TAKEN.with(|c| *c.borrow_mut() = func.rc_taken.clone());
         set_slot_ctx(func, &writes);
         elide_rc_fn(func, &conv_map, named_conv_map);
         elide_clonebox_reads_fn(func, &conv_map, named_conv_map);
@@ -533,18 +536,18 @@ fn instr_is_interference(
         // A release of ANOTHER value can free the container `temp` was read out of (a borrowed field /
         // element view), leaving the retain as the only thing keeping `temp` alive. Hand placement
         // always released a parent after its children; the insertion pass (`rc_insert`) releases it at
-        // its last use, so under `LIN_RC_INSERT` every release is interference. (Off by default: the
-        // stricter rule would add runtime releases to the hand-placed IR, see the IR snapshot gate.)
-        Instruction::Release { .. }
-        | Instruction::ReleaseIfDistinct { .. }
-        | Instruction::ReleaseRawIfDistinct { .. }
-        | Instruction::FreeBoxShell { .. }
-        | Instruction::FreeBoxShellIfDistinct { .. }
-        | Instruction::FreeCell { .. }
-            if strict_views() =>
+        // its last use, so for a function the pass placed (`rc_inserted`) every release is interference.
+        // (Not applied to the legacy `LIN_RC_INSERT=0` hand-placed IR: the stricter rule would add runtime releases there.)
+        Instruction::Release { val, .. }
+        | Instruction::ReleaseIfDistinct { val, .. }
+        | Instruction::ReleaseRawIfDistinct { val, .. }
+        | Instruction::FreeBoxShell { val }
+        | Instruction::FreeBoxShellIfDistinct { val, .. }
+            if strict_views() && STRICT_TAKEN.with(|t| t.borrow().contains(val)) =>
         {
             true
         }
+        Instruction::FreeCell { .. } if strict_views() => true,
         // An intervening SECOND Retain of the same temp disqualifies eliding ACROSS it:
         // the one-to-one pairing of this Retain to a later Release would otherwise span a
         // sibling Retain whose own Release lies further on. Treating it as interference keeps
@@ -1818,6 +1821,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 
@@ -1870,6 +1874,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 
@@ -1932,6 +1937,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 
@@ -2294,6 +2300,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -2373,6 +2380,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 
@@ -2451,6 +2459,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -2525,6 +2534,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 
@@ -2575,6 +2585,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 
@@ -2827,6 +2838,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         };
 
         // Verify that t0 IS live_out of block 1 (the liveness gate would block without
@@ -2909,6 +2921,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             alias_boxes: Default::default(),
             ret_may_alias: false,
+            rc_taken: Default::default(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &named_conv_map);
