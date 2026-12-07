@@ -8588,6 +8588,42 @@ run()
 }
 
 #[test]
+fn test_emitter_reducer_closing_over_a_var_fails_creation_with_a_clear_error() {
+    // `emitter(...)` hands the reducer to a worker, which copies what it captures: a reducer that
+    // closes over a `var` cannot be copied, so creation fails clearly (documented in std/event).
+    let src = r#"import { emitter, stop } from "std/event"
+
+val run = (): Null =>
+  var seen = 0
+  val note = (x: Int32): Int32 =>
+    seen = seen + x
+    seen
+  val e = emitter((x: Int32, s: Int32): Int32 => s + note(x), 0, 0)
+  stop(e)
+  null
+
+run()
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, src).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(!out.status.success(), "emitter creation must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("captured state"), "unexpected error: {err}");
+}
+
+#[test]
 fn test_worker_over_var_closure_capture_fails_creation_with_a_clear_error() {
     // A handler capturing a function value that itself closes over a `var` cannot be copied for
     // another thread: `worker(...)` fails with a clear error rather than sharing the cell.

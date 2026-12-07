@@ -5001,6 +5001,10 @@ via `reduce`, on the worker thread. `sample: T` is a representative payload that
 internal transfer envelope; it is never delivered to `reduce`. The returned handle is opaque (a
 `Worker`, erased to `AnyVal` — the runtime handle, never a payload).
 
+The worker runs on a private deep copy of whatever `reduce` captures. A reducer that closes over a
+`var` (directly, or through a function value that does) cannot be copied, so `emitter(...)` fails at
+creation with a "captured state" error. Keep state in `initial` / `S`, not in a captured `var`.
+
 ```txt
 val sink = emitter((x: Int32, sum: Int32) => sum + x, 0, 0)   // T=Int32, S=Int32
 ```
