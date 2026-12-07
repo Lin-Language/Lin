@@ -142,6 +142,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub string_eq: FunctionValue<'ctx>,
     pub print: FunctionValue<'ctx>,
     pub panic: FunctionValue<'ctx>,
+    pub type_fault: FunctionValue<'ctx>,
     pub array_alloc: FunctionValue<'ctx>,
     pub array_push: FunctionValue<'ctx>,
     pub array_get: FunctionValue<'ctx>,
@@ -324,6 +325,12 @@ impl<'ctx> RuntimeFns<'ctx> {
         let panic = module.add_function(
             "lin_panic",
             void_type.fn_type(&[string_ptr_type.into(), i32_type.into(), i32_type.into()], false),
+            None,
+        );
+        // lin_type_fault(msg): like lin_panic but with no source location (sum projector faults).
+        let type_fault = module.add_function(
+            "lin_type_fault",
+            void_type.fn_type(&[string_ptr_type.into()], false),
             None,
         );
         // lin_array_alloc(initial_capacity: i64) -> ptr
@@ -537,6 +544,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             string_eq,
             print,
             panic,
+            type_fault,
             array_alloc,
             array_push,
             array_get,
@@ -686,23 +694,49 @@ fn define_inline_unbox_bodies<'ctx>(
         phi.add_incoming(&[(&ptr_ty.const_null(), entry), (&v, notnull)]);
         b.build_return(Some(&phi.as_basic_value())).unwrap();
     }
-    // lin_unbox_float64: TAG_FLOAT32 boxes hold f32 bits (widened exactly); anything else is f64 bits.
+    // lin_unbox_float64: TAG_FLOAT64 (the hot case) reads the f64 bits directly; otherwise
+    // TAG_FLOAT32 boxes hold f32 bits (widened exactly) and INTEGER boxes (a whole-number JSON value
+    // such as `3`) are converted (signed tags sitofp, unsigned uitofp). Mirrors `tagged.rs`.
     {
         let f64_ty = context.f64_type();
         let f32_ty = context.f32_type();
         let p = start(unbox_float64);
+        let func = unbox_float64;
         let tag = b.build_load(i8_ty, p, "tag").unwrap().into_int_value();
-        let is_f32 = b
-            .build_int_compare(IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_FLOAT32 as u64, false), "isf32")
-            .unwrap();
+        let tag_const = |t: u8| i8_ty.const_int(t as u64, false);
         let pp = payload_ptr(p);
+        let bits64 = b.build_load(i64_ty, pp, "bits64").unwrap().into_int_value();
+        let d = b.build_bit_cast(bits64, f64_ty, "f64").unwrap().into_float_value();
+        let is_f64 = b.build_int_compare(IntPredicate::EQ, tag, tag_const(lin_common::tags::TAG_FLOAT64), "isf64").unwrap();
+        let fast_bb = func.get_last_basic_block().unwrap();
+        let slow_bb = context.append_basic_block(func, "slow");
+        let ret_fast = context.append_basic_block(func, "fast");
+        b.build_conditional_branch(is_f64, ret_fast, slow_bb).unwrap();
+        let _ = fast_bb;
+        b.position_at_end(ret_fast);
+        b.build_return(Some(&d)).unwrap();
+        b.position_at_end(slow_bb);
+        let is_f32 = b.build_int_compare(IntPredicate::EQ, tag, tag_const(lin_common::tags::TAG_FLOAT32), "isf32").unwrap();
         let bits32 = b.build_load(i32_ty, pp, "bits32").unwrap();
         let wide = b
             .build_float_ext(b.build_bit_cast(bits32, f32_ty, "f32").unwrap().into_float_value(), f64_ty, "wide")
             .unwrap();
-        let bits64 = b.build_load(i64_ty, pp, "bits64").unwrap();
-        let d = b.build_bit_cast(bits64, f64_ty, "f64").unwrap();
-        let r = b.build_select(is_f32, wide, d.into_float_value(), "r").unwrap();
+        let eq_any = |tags: &[u8]| {
+            let mut acc = b.build_int_compare(IntPredicate::EQ, tag, tag_const(tags[0]), "e").unwrap();
+            for t in &tags[1..] {
+                let e = b.build_int_compare(IntPredicate::EQ, tag, tag_const(*t), "e").unwrap();
+                acc = b.build_or(acc, e, "or").unwrap();
+            }
+            acc
+        };
+        use lin_common::tags::*;
+        let is_signed = eq_any(&[TAG_INT8, TAG_INT16, TAG_INT32, TAG_INT64]);
+        let is_unsigned = eq_any(&[TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64]);
+        let from_s = b.build_signed_int_to_float(bits64, f64_ty, "sitofp").unwrap();
+        let from_u = b.build_unsigned_int_to_float(bits64, f64_ty, "uitofp").unwrap();
+        let r1 = b.build_select(is_unsigned, from_u, d, "r1").unwrap().into_float_value();
+        let r2 = b.build_select(is_signed, from_s, r1, "r2").unwrap().into_float_value();
+        let r = b.build_select(is_f32, wide, r2, "r").unwrap();
         b.build_return(Some(&r)).unwrap();
     }
 }

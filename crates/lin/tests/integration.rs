@@ -9001,6 +9001,45 @@ print("unreachable")
 }
 
 #[test]
+fn test_narrowing_anyval_to_a_sum_with_many_fields_and_whole_number_floats() {
+    // #412 review: (1) a variant with more than 8 String fields must project every field correctly
+    // (`lin_map_get` results live in an 8-entry scratch ring, so fields must be consumed one by one);
+    // (2) a whole-number JSON value (`3`, boxed as an integer) is a valid Float field.
+    let output = run(r#"import { print } from "std/io"
+
+type Wide = { "k": "wide", "a": String, "b": String, "c": String, "d": String, "e": String, "f": String, "g": String, "h": String, "i": String, "j": String }
+type Price = { "k": "price", "p": Float64, "q": Float32 }
+type S = Wide | Price
+val w: AnyVal = { "k": "wide", "a": "A", "b": "B", "c": "C", "d": "D", "e": "E", "f": "F", "g": "G", "h": "H", "i": "I", "j": "J" }
+val s: S = w
+match s
+  is Wide => print("${s["a"]}${s["b"]}${s["c"]}${s["d"]}${s["e"]}${s["f"]}${s["g"]}${s["h"]}${s["i"]}${s["j"]}")
+  is Price => print("price")
+val p: AnyVal = { "k": "price", "p": 3, "q": 2 }
+val t: S = p
+match t
+  is Wide => print("wide")
+  is Price => print("${t["p"]} ${t["q"]}")
+"#);
+    assert_eq!(output, vec!["ABCDEFGHIJ", "3.0 2.0"]);
+}
+
+#[test]
+fn test_narrowing_anyval_to_a_sum_checks_heap_payload_tags() {
+    // #412 review: array / object payload fields are tag-checked too.
+    let hdr = r#"import { print } from "std/io"
+
+type Arr = { "k": "arr", "xs": Int32[] }
+type Obj = { "k": "obj", "o": { "a": Int32 } }
+type S = Arr | Obj
+"#;
+    let bad_arr = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"arr\", \"xs\": 5 }}\nval s: S = j\nprint(\"unreachable\")\n"));
+    assert!(bad_arr.contains("field \"xs\" of variant \"arr\" is missing or is not an array"), "unexpected error: {bad_arr}");
+    let bad_obj = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"obj\", \"o\": \"x\" }}\nval s: S = j\nprint(\"unreachable\")\n"));
+    assert!(bad_obj.contains("field \"o\" of variant \"obj\" is missing or is not an object"), "unexpected error: {bad_obj}");
+}
+
+#[test]
 fn test_raw_nullable_record_message_and_reply_through_a_worker() {
     // `R | Null` is a raw packed struct (or null), not a boxed TaggedVal: it must be boxed for
     // `request`/`message` and projected back from the reply, and its box released after the call.
