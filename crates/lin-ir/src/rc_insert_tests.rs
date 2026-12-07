@@ -696,9 +696,11 @@ fn a_map_unbox_is_owned_unless_the_source_is_exactly_map_or_null() {
     }
 }
 
-/// Review of #334: the shell of an ALIAS of the box is freed on its own too.
+/// Review of #334 (revised by stage 9l): the shell of an ALIAS of the box is freed on its own too, which hands the payload
+/// to the unboxed value in the lowerer's scheme. With the box's class taken the unbox is a VIEW of the box: the lowerer's
+/// pin and shell free are replaced by the box's own full release at the view's last use.
 #[test]
-fn an_unbox_of_a_box_whose_alias_has_its_shell_freed_is_left_to_the_lowerer() {
+fn an_unbox_of_a_box_whose_alias_has_its_shell_freed_is_a_view_of_the_box() {
     let t = vec![(Temp(0), any_val()), (Temp(1), any_val()), (Temp(2), arr())];
     let f = run_one(func(
         vec![blk(
@@ -717,7 +719,8 @@ fn an_unbox_of_a_box_whose_alias_has_its_shell_freed_is_left_to_the_lowerer() {
         t,
         Type::Null,
     ));
-    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "untouched:\n{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 1), "view of the box:\n{f:#?}");
+    assert!(!f.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::FreeBoxShell { .. })), "{f:#?}");
 }
 
 fn union_elem() -> Type {
