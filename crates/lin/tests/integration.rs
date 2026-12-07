@@ -9009,7 +9009,7 @@ range(0, {n}).for(i =>
   set(sn, t)
   message(w, t)
   val r: Ex = request(w, t)
-  ev(get(s)) + ev(withLock(s, x => x)) + evN(get(sn)) + ev(r)
+  ev(get(s)) + ev(withLock(s, x => x)) + evN(get(sn)) + evN(withLock(sn, x => x)) + ev(r)
 )
 close(w)
 "#);
