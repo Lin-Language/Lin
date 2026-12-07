@@ -8489,6 +8489,209 @@ close(c)
     assert_eq!(output, vec!["1", "2"]);
 }
 
+// #403: the worker owns a private deep copy of its handler's captured state (`val`s and `var`
+// cells); parent and worker never share it after creation. The captures here live in a function
+// scope (a captured top-level binding is a module global, not a capture).
+const WORKER_PRIVATE_STATE_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { worker, request, close } from "std/async"
+
+type Rec = { "id": Int32, "tags": String[] }
+
+val run = (): Null =>
+  var count = 0
+  var log = [1]
+  var name = "w"
+  var maybe: String | Null = null
+  val label = "L"
+  val nums = [1, 2, 3]
+  val cfg = { "a": 1, "b": "x" }
+  val rec: Rec = { "id": 7, "tags": ["p", "q"] }
+  val u: Int32 | String = "uu"
+  val j: AnyVal = { "k": [1, 2] }
+  val w = worker(
+    (msg: String): String =>
+      count = count + 1
+      push(log, count)
+      name = "${name}${msg}"
+      maybe = name
+      "${label}${toString(count)}:${toString(length(log))}:${name}:${toString(nums)}:${toString(cfg)}:${toString(rec)}:${toString(u)}:${toString(j)}",
+    () => null
+  )
+  // The parent mutates its own copies after creation: invisible to the worker.
+  count = 100
+  push(log, 99)
+  name = "main"
+  print(request(w, "a"))
+  print(request(w, "b"))
+  // ... and the worker's mutations are invisible to the parent.
+  print("${toString(count)} ${toString(length(log))} ${name}")
+  close(w)
+  null
+
+run()
+"#;
+
+const WORKER_PRIVATE_STATE_OUT: [&str; 3] = [
+    r#"L1:2:wa:[1, 2, 3]:{"a": 1, "b": "x"}:{"id": 7, "tags": ["p", "q"]}:uu:{"k": [1, 2]}"#,
+    r#"L2:3:wab:[1, 2, 3]:{"a": 1, "b": "x"}:{"id": 7, "tags": ["p", "q"]}:uu:{"k": [1, 2]}"#,
+    "100 2 main",
+];
+
+#[test]
+fn test_worker_captured_state_is_private_to_the_worker() {
+    let output = run(WORKER_PRIVATE_STATE_SRC);
+    assert_eq!(output, WORKER_PRIVATE_STATE_OUT);
+}
+
+#[test]
+fn test_worker_private_state_under_asan_and_leak_detector() {
+    // The worker's copies (cells included) are released at `close`: no UAF / double free. (LSan is
+    // off: the non-refcounted `LinWorker` handle record itself is intentionally never freed — a
+    // handle may be used after `close` — and leak-freedom of the copies is asserted by
+    // `test_worker_private_state_does_not_leak_at_close`.)
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(WORKER_PRIVATE_STATE_SRC, asan, false) {
+            assert_eq!(output, WORKER_PRIVATE_STATE_OUT);
+        }
+    }
+}
+
+#[test]
+fn test_worker_handler_and_onclose_share_one_private_cell() {
+    // The handler and onClose capture the same `var`: both see the worker's single private cell.
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+
+val run = (): Null =>
+  var total = 0
+  val w = worker(
+    (n: Int32): Int32 =>
+      total = total + n
+      total,
+    (): Null => print("final ${toString(total)}")
+  )
+  total = 1000
+  print(toString(request(w, 5)))
+  print(toString(request(w, 6)))
+  close(w)
+  print(toString(total))
+  null
+
+run()
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, false) {
+            assert_eq!(output, vec!["5", "11", "final 11", "1000"]);
+        }
+    }
+}
+
+#[test]
+fn test_worker_over_var_closure_capture_fails_creation_with_a_clear_error() {
+    // A handler capturing a function value that itself closes over a `var` cannot be copied for
+    // another thread: `worker(...)` fails with a clear error rather than sharing the cell.
+    let src = r#"import { worker, request, close } from "std/async"
+
+val run = (): Null =>
+  var n = 0
+  val bump = (): Int32 =>
+    n = n + 1
+    n
+  val w = worker((m: String): Int32 => bump(), () => null)
+  close(w)
+  null
+
+run()
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, src).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(!out.status.success(), "worker creation must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("worker(...)") && err.contains("captured state"), "unexpected error: {err}");
+}
+
+#[test]
+fn test_worker_private_state_does_not_leak_at_close() {
+    // Workers that capture heap values and `var` cells (strings, arrays, maps, boxed unions) leave
+    // exactly as many live allocations behind as workers that capture nothing (the residue is the
+    // handle record), so `close` releases every private copy, cells included.
+    let prog = |n: u32, captures: bool| {
+        let (decls, body) = if captures {
+            (
+                "  var s = \"abc\"\n  var xs = [1, 2, 3]\n  var u: Int32 | String = \"u\"\n  val m = { \"k\": [1] }\n  val t = [\"p\", \"q\"]\n",
+                "s = \"${s}${m[\"k\"][0]}\"\n    push(xs, 4)\n    u = s\n    length(t) + length(xs) + length(s)",
+            )
+        } else {
+            ("", "0")
+        };
+        format!(r#"import {{ worker, request, close }} from "std/async"
+import {{ range, for }} from "std/iter"
+import {{ length, push }} from "std/array"
+
+val one = (): Null =>
+{decls}  val w = worker((n: Int32): Int32 =>
+    {body}, () => null)
+  request(w, 1)
+  request(w, 2)
+  close(w)
+  null
+
+range(0, {n}).for(i => one())
+"#)
+    };
+    for captures in [false, true] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime(&prog(5, captures), &format!("worker_priv_a_{captures}")),
+            live_allocs_with_leak_runtime(&prog(25, captures), &format!("worker_priv_b_{captures}")),
+        ) else { return };
+        // Per-worker residue is the same with or without captures.
+        let per = (b - a) / 20;
+        if captures {
+            let (Some(a0), Some(b0)) = (
+                live_allocs_with_leak_runtime(&prog(5, false), "worker_priv_a_base"),
+                live_allocs_with_leak_runtime(&prog(25, false), "worker_priv_b_base"),
+            ) else { return };
+            assert_eq!(per, (b0 - a0) / 20, "captured state leaked at close ({a}->{b} vs {a0}->{b0})");
+        }
+    }
+}
+
+#[test]
+fn test_worker_never_closed_is_cleaned_up_at_exit() {
+    // A worker that is never closed: its thread and private state are reclaimed by process exit
+    // (documented). Must still exit cleanly.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request } from "std/async"
+
+val run = (): Null =>
+  var n = 0
+  val w = worker((m: Int32): Int32 =>
+    n = n + m
+    n, () => null)
+  print(toString(request(w, 2)))
+  null
+
+run()
+"#);
+    assert_eq!(output, vec!["2"]);
+}
+
 #[test]
 fn test_worker_message_fire_and_forget() {
     let output = run(r#"import { print } from "std/io"

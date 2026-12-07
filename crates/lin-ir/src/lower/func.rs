@@ -891,7 +891,11 @@ pub(crate) fn lower_function_expr_with_id(
             // lives exactly as long as its last user (#290: it used to be leaked outright
             // whenever a closure escaped).
             capture_temps.push(base);
-            capture_kinds.push(if ctx.safe_callback_depth == 0 { CaptureRelease::Cell } else { CaptureRelease::None });
+            capture_kinds.push(if ctx.safe_callback_depth == 0 {
+                CaptureRelease::Cell(cell_content_kind(&cap.ty).code())
+            } else {
+                CaptureRelease::None
+            });
             continue;
         }
         if !needs_owning(&cap.ty) {
@@ -1216,4 +1220,33 @@ fn block_dominates_exit_acyclic(blocks: &[BasicBlock], cand: BlockId, exit: Bloc
         if reach(s, None).contains(&cand) { return false; }
     }
     true
+}
+
+/// The release/transfer kind of the VALUE a captured `var` cell holds (#403): the same decision the
+/// owning-capture path above makes for an immutable capture of that type, so the runtime can
+/// deep-copy the cell's content (`worker(...)` gives the worker a private cell) and release it.
+fn cell_content_kind(ty: &Type) -> CaptureRelease {
+    if !needs_owning(ty) {
+        return CaptureRelease::None;
+    }
+    if type_is_streamish_ir(ty) {
+        return CaptureRelease::Move;
+    }
+    if crate::repr::sum_type_eligible(ty) {
+        return CaptureRelease::SumNode;
+    }
+    if is_union_ty(ty) {
+        return CaptureRelease::Tagged;
+    }
+    match ty {
+        Type::Str | Type::StrLit(_) => CaptureRelease::Str,
+        Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) => CaptureRelease::Array,
+        Type::Map { .. } => CaptureRelease::Object,
+        Type::Object { .. } if is_sealed_scalar_repr(ty) => CaptureRelease::Sealed,
+        Type::Object { .. } => CaptureRelease::Object,
+        Type::Function { .. } => CaptureRelease::Closure,
+        _ if is_nullable_sum(ty) => CaptureRelease::SumNode,
+        _ if is_nullable_sealed_record(ty) => CaptureRelease::Sealed,
+        _ => CaptureRelease::None,
+    }
 }
