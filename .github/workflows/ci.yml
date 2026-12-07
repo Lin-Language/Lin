@@ -156,15 +156,6 @@ jobs:
           LIN_VERIFY_RC: exact
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
-      - name: Legacy hand-placed RC over the corpus (LIN_RC_INSERT=0)
-        # ADR-126: the insertion pass is the default; `LIN_RC_INSERT=0` keeps the lowerer's hand-placed
-        # retains and releases alive (until they are deleted), so the corpus still runs through it, with
-        # the exact verifier checking its output.
-        env:
-          LIN_RC_INSERT: "0"
-          LIN_VERIFY_RC: exact
-        run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
-
       - name: Type-check the RAPTOR port (every module and entry point)
         # The typed RAPTOR port is the reference workload for the simplification programme.
         # CI only compiles it and runs its unit tests; the full
@@ -182,12 +173,10 @@ jobs:
           LIN_VERIFY_RC: strict
         run: cargo run -p lin --quiet -- test benchmarks/compare/raptor/lin-manually-typed/ --timeout 30
 
-      - name: Run RAPTOR benchmark unit tests (exact ownership verifier, and through the insertion pass)
-        # #338: the exact verifier over the RAPTOR port, with the insertion pass (default) and the legacy path (LIN_RC_INSERT=0). Unit tests
-        # only; the full workload (bench.sh) stays out of CI.
-        run: |
-          LIN_VERIFY_RC=exact cargo run -p lin --quiet -- test benchmarks/compare/raptor/lin-manually-typed/ --timeout 60
-          LIN_RC_INSERT=0 LIN_VERIFY_RC=exact cargo run -p lin --quiet -- test benchmarks/compare/raptor/lin-manually-typed/ --timeout 60
+      - name: Run RAPTOR benchmark unit tests (exact ownership verifier)
+        # #338: the exact verifier over the RAPTOR port. Unit tests only; the full workload
+        # (bench.sh) stays out of CI.
+        run: LIN_VERIFY_RC=exact cargo run -p lin --quiet -- test benchmarks/compare/raptor/lin-manually-typed/ --timeout 60
 
   # Bundled link toolchain leg (ADR-089): assembles the lld + static-musl toolchain that release
   # builds ship next to `lin` on Linux, then links the stdlib + example suites with it as fully

@@ -8,8 +8,7 @@
 //!   `Phi`), a view borrowed from a parent value (a field / element read), a borrowed global, or a
 //!   reference the function must take itself (`RetainAtDef`); and
 //! * **what each use does to its operand** ([`Use`]): `Borrow` (read only) or `Consume` (takes over
-//!   one reference: a return, a container store, a function-typed argument, an `Own` intrinsic
-//!   parameter, a `Phi` edge). These mirror, instruction by instruction, what codegen and the runtime
+//!   one reference: a return, a container store, an `Own` intrinsic parameter, a `Phi` edge). These mirror, instruction by instruction, what codegen and the runtime
 //!   do, which is also what `rc_exact` (the independent exact verifier) models.
 //!
 //! The algorithm, per alias class (`Copy` / `Bind` / identity `Coerce` share one count):
@@ -29,7 +28,7 @@
 //! conversion, ...) leaves the class to the lowerer's hand-placed RC, exactly as before. Migration is
 //! therefore construct by construct: widen the tables, delete the corresponding lowerer path.
 //!
-//! Gate: ON by default; `LIN_RC_INSERT=0` selects the legacy hand-placed path. The pass strips the lowerer's retains and releases of the classes it takes.
+//! The pass always runs (there is no opt-out). It strips the lowerer's retains and releases of the classes it takes.
 //! `LIN_RC_INSERT_STATS=1` prints how many classes were taken and why the rest were not.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -59,11 +58,6 @@ pub fn dump_final_if_requested(module: &LinModule) {
             }
         }
     }
-}
-
-pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LIN_RC_INSERT").map(|v| v != "0").unwrap_or(true))
 }
 
 #[derive(Default, Debug)]
@@ -1174,7 +1168,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 } else if consumed.contains(&i) {
                     Use::Consume
                 } else if matches!(ty_of(func, *a), Type::Function { .. }) {
-                    if runtime { Use::Unknown("function arg of a runtime symbol") } else { Use::Consume }
+                    if runtime { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
                 } else {
                     Use::Borrow
                 };
@@ -1400,7 +1394,6 @@ struct Class {
     bad: Option<&'static str>,
     ndefs: u32,
     def: Option<Def>,
-    param_owned: bool,
     /// For a view: the class it borrows from.
     parent: Option<usize>,
     /// For a `Phi`: the classes of its incoming temps.
@@ -1429,7 +1422,6 @@ impl Class {
     fn token(&self) -> bool {
         match self.def {
             Some(Def::Owned) | Some(Def::Phi) | Some(Def::RetainAtDef) | Some(Def::AliasBox) => true,
-            Some(Def::Stable) => self.param_owned,
             Some(Def::View(_)) | Some(Def::Root) => self.pinned,
             _ => false,
         }
@@ -1481,16 +1473,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     // unless a new argument aliases it (an argument listed in `fresh` is exempt from that guard). So a
     // tail argument is a CONSUME, except an argument that is just its own parameter passed through
     // unchanged (the slot keeps what it has); every consumed argument carries its own +1 and is marked
-    // `fresh`, so the old value is always dropped. Function-typed parameters are owned by the callee, which
-    // the back edge does not model: such functions are left to the lowerer.
+    // `fresh`, so the old value is always dropped.
     let has_tail_call = func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
-    if has_tail_call && func.user_params().iter().any(|(_, ty)| matches!(ty, Type::Function { .. })) {
-        let n = func.temp_types.values().filter(|t| managed_ty(t)).count();
-        stats.classes += n;
-        *stats.reasons.entry("tail-call function with function parameters".to_string()).or_insert(0) += n;
-        return;
-    }
-
     // ---- classes ----
     let mut uf = Uf { parent: HashMap::new() };
     for b in &func.blocks {
@@ -1528,7 +1512,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     }
     let n = root_id.len();
     let mut classes: Vec<Class> = (0..n)
-        .map(|_| Class { bad: None, ndefs: 0, def: None, param_owned: false, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None, clone_view: false, cell_view: false })
+        .map(|_| Class { bad: None, ndefs: 0, def: None, parent: None, incomings: vec![], pinned: false, rep: None, root_slot: None, is_union: false, payload: None, clone_view: false, cell_view: false })
         .collect();
     for &t in &rc_temps {
         if is_union(func, t) {
@@ -1547,7 +1531,6 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         if let Some(c) = cls(*t) {
             classes[c].ndefs += 1;
             classes[c].def = Some(Def::Stable);
-            classes[c].param_owned = matches!(ty, Type::Function { .. });
             classes[c].rep = Some(*t);
         }
     }

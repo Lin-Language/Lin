@@ -320,7 +320,6 @@ pub(crate) fn lower_call(
                 .enumerate()
                 .map(|(i, a)| {
                     let (arg, raw_lit) = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
-                    retain_call_arg(arg, &a.ty(), expr_is_fresh_alloc(a), builder);
                     // A sealed-record array boxed into a Json param is a FRESH fully-owned tagged
                     // array (not a borrowed-inner shell): FULLY release it RIGHT AFTER the call (box
                     // + inner array + element objects), not at function scope exit — the call may be
@@ -386,8 +385,8 @@ pub(crate) fn lower_call(
                     return lower_intrinsic_call(intr, args, result_type, builder, ctx);
                 }
             }
-            // Box concrete args to Json/union params and retain Function-typed args,
-            // matching the callee's compiled signature (see imported-function path).
+            // Box concrete args to Json/union params, matching the callee's compiled signature
+            // (see imported-function path). A Function-typed argument is only borrowed.
             let mut param_tys: Vec<Type> = match func.ty() {
                 Type::Function { params, .. } => params,
                 _ => vec![],
@@ -414,7 +413,6 @@ pub(crate) fn lower_call(
                 .enumerate()
                 .map(|(i, a)| {
                     let (arg, raw_lit) = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
-                    retain_call_arg(arg, &a.ty(), expr_is_fresh_alloc(a), builder);
                     // A sealed-record array boxed into a Json param is a FRESH fully-owned tagged
                     // array (not a borrowed-inner shell): FULLY release it RIGHT AFTER the call (box
                     // + inner array + element objects), not at function scope exit — the call may be
@@ -527,7 +525,7 @@ pub(crate) fn lower_call(
     }
 
     let fn_temp = lower_expr(func, builder, ctx);
-    // Box concrete args to Json/union params and retain Function-typed args, matching the
+    // Box concrete args to Json/union params (a Function-typed argument is only borrowed), matching the
     // closure's declared parameter types — exactly as the named/imported call paths above.
     // Without this, e.g. an Array passed to a `Json` closure param reaches the callee as a
     // raw `LinArray*` instead of a boxed `TaggedVal*`, so the callee reads the tag/payload
@@ -548,7 +546,6 @@ pub(crate) fn lower_call(
             // Indirect call through a closure value: the callee is not a known synchronous
             // combinator, so cb_idx is None (no safe captured-cell context — conservative).
             let (arg, raw_lit) = lower_call_arg_tracked(a, param_tys.get(i), i, None, builder, ctx);
-            retain_call_arg(arg, &a.ty(), expr_is_fresh_alloc(a), builder);
             // A sealed-record array OR sealed scalar record boxed into a Json/union param MATERIALIZES
             // a FRESH fully-owned inner heap value (not a borrowed-inner shell): FULLY release it
             // (box + inner + element/field refs) right after the call, like the named/imported paths.

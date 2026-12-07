@@ -11,7 +11,7 @@
 //!   `Coerce`/`Unbox`, and the intrinsic table (`ownership_verify::intrinsic_conventions`) the
 //!   result convention of every runtime call;
 //! * `Retain` adds one, `Release` removes one; a **consuming use** (a `Return`, a container or
-//!   closure store, a function-typed call argument, an `Own` intrinsic parameter, a cell/global set,
+//!   closure store, an `Own` intrinsic parameter, a cell/global set,
 //!   a move-style `Box`) removes one;
 //! * the function must end every normal path with nothing held (otherwise a **leak**), must never
 //!   release or consume a reference it does not hold (**release/consume of a borrowed value**: the
@@ -361,14 +361,12 @@ fn verify_fn(func: &LinFunction, out: &mut Vec<ExactViolation>, cov: &mut Covera
     }
     let order: Vec<BlockId> = func.blocks.iter().map(|b| b.id).filter(|id| reachable.contains(id)).collect();
 
-    // Function-entry state: parameters. A function-typed parameter is owned by the callee (the
-    // caller retains a borrowed closure, or moves a fresh one, and the callee releases it at exit);
-    // every other parameter is a borrow.
+    // Function-entry state: every parameter is a borrow, a function-typed one included (the caller keeps its
+    // reference across the call; a callee that keeps a callback retains it first).
     let mut init = State::new();
     for (t, ty) in &func.params {
         if is_tracked_ty(ty) && (is_concrete_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
-            let own = matches!(ty, Type::Function { .. });
-            init.insert(cx.rep(*t), if own { Acct::Held(1) } else { Acct::View(0) });
+            init.insert(cx.rep(*t), Acct::View(0));
         }
     }
 
@@ -860,12 +858,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
 
             Instruction::Call { dst, callee, args, ret_ty } => {
-                // A Lin function (direct or through a closure) releases its function-typed
-                // parameters at exit; a runtime symbol called by name (`lin_stream_for`, ...) only
-                // borrows them.
-                // Whether a runtime symbol keeps or only borrows a callback is per symbol (`lin_iter`
-                // and the stream builders keep it, `lin_stream_for` does not; see `param_conv`), so a
-                // function argument to one is not judged either way.
+                // A Lin function (direct or through a closure) only borrows its function-typed arguments.
+                // Whether a runtime symbol called by name keeps or only borrows a callback is per symbol
+                // (`lin_iter` and the stream builders keep it, `lin_stream_for` does not), so a function
+                // argument to one is not judged either way.
                 let runtime_symbol = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_"));
                 // The runtime symbols the lowerer emits by name that take over a reference.
                 if let CallTarget::Named(n) = callee {
@@ -882,10 +878,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 }
                 for a in args {
                     if matches!(ty_of(func, *a), Type::Function { .. }) {
+                        // a Lin callee only borrows a function argument (it retains what it keeps)
                         if runtime_symbol {
                             st.remove(&cx.rep(*a));
-                        } else {
-                            take(cx, &mut st, *a, block, sink, "a function-typed call argument", false);
                         }
                     }
                 }
@@ -1269,17 +1264,19 @@ mod tests {
     }
 
     #[test]
-    fn a_function_typed_parameter_must_be_released_by_the_callee() {
+    fn a_function_typed_parameter_is_a_borrow() {
+        // The caller keeps its reference across the call (ADR-126 stage 9h): the callee neither owes a release
+        // nor may it release the parameter without first retaining it.
         let fty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
-        let leaky = func(vec![blk(0, vec![], Terminator::Return(None))], vec![(Temp(0), fty.clone())], vec![], Type::Null);
-        assert_eq!(kinds(&run(&leaky)), vec![ExactKind::Leak]);
-        let clean = func(
+        let clean = func(vec![blk(0, vec![], Terminator::Return(None))], vec![(Temp(0), fty.clone())], vec![], Type::Null);
+        assert!(run(&clean).is_empty());
+        let over = func(
             vec![blk(0, vec![Instruction::Release { val: Temp(0), ty: fty.clone() }], Terminator::Return(None))],
             vec![(Temp(0), fty)],
             vec![],
             Type::Null,
         );
-        assert!(run(&clean).is_empty());
+        assert_eq!(kinds(&run(&over)), vec![ExactKind::ReleaseUnowned]);
     }
 
     #[test]
