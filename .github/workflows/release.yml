@@ -42,15 +42,29 @@ jobs:
       release_kind: latest
     secrets: inherit
 
+  # Publishes whatever platforms built, even if one leg failed (`!cancelled()`, not `always()`:
+  # a run superseded by a newer push is cancelled and must not publish). The run is then failed
+  # explicitly below, so a partial `latest` is never silent.
   release:
     name: Publish "latest" pre-release
-    needs: build
+    needs: [prep, build]
+    if: ${{ !cancelled() && needs.prep.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
+        continue-on-error: true   # no artifacts at all is handled (and reported) below
         with:
           merge-multiple: true
           path: dist/
+
+      - name: Check there is something to publish
+        run: |
+          mkdir -p dist
+          ls -l dist/
+          if [ -z "$(ls -A dist/)" ]; then
+            echo "::error::No platform built successfully; leaving the existing 'latest' release untouched."
+            exit 1
+          fi
 
       - name: Publish "latest" release
         env:
@@ -93,3 +107,11 @@ jobs:
             --title "Latest build" \
             --prerelease \
             --notes-file /tmp/release-notes.md
+
+      - name: Fail if a platform is missing
+        if: needs.build.result != 'success'
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          echo "::error::'latest' was published WITHOUT every platform (build result: $BUILD_RESULT); see the failed Build job(s). Published: $(ls dist/ | tr '\n' ' ')"
+          exit 1

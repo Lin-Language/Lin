@@ -1,0 +1,63 @@
+name: Attach release artifacts
+
+# Manual repair for a stable release whose binaries are missing or broken (e.g. v1.3.0, where the
+# macOS leg was cancelled and, under the old all-or-nothing upload job, no platform got uploaded).
+# Builds the given tag's sources with the current build-binaries.yml and uploads every platform's
+# tarball + VSIX to that existing release with --clobber; the verify-release job fails the run if
+# anything is still missing. Run it from the Actions tab ("Run workflow") or:
+#   gh workflow run release-attach.yml -f tag=v1.3.0
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to (re)attach artifacts to, e.g. v1.3.0"
+        type: string
+        required: true
+      publish_vsix:
+        description: "Also publish the VSIX to the VS Code Marketplace (--skip-duplicate). Off by default: a repair usually only needs the release assets."
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+# One repair per tag at a time; never cancel one in progress.
+concurrency:
+  group: release-attach-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  prep:
+    name: Check tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag must look like vX.Y.Z (got '$TAG')"
+            exit 1
+          fi
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null; then
+            echo "::error::no GitHub release exists for $TAG"
+            exit 1
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+  attach:
+    name: Attach release artifacts
+    needs: prep
+    uses: ./.github/workflows/build-binaries.yml
+    with:
+      version_stamp: ${{ needs.prep.outputs.version }}
+      release_kind: stable
+      ref: ${{ inputs.tag }}
+      release_tag: ${{ inputs.tag }}
+      publish: ${{ inputs.publish_vsix }}
+    secrets: inherit

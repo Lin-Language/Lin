@@ -10,6 +10,10 @@ name: Release
 #   2. release: when that PR is merged, master's version has no matching tag yet, so this job
 #      creates the vX.Y.Z tag + GitHub release (git-cliff release notes) and triggers the
 #      binary build. Ordinary pushes are a no-op (the version already has a tag).
+#   3. attach-artifacts (build-binaries.yml with release_tag): every platform leg uploads its own
+#      tarball + VSIX to the release as soon as it succeeds, so a slow/failed/cancelled platform
+#      never blocks the others; its verify-release job fails this run if any platform is missing.
+#      Repair a partial release with release-attach.yml (manual, tag input).
 #
 # The rolling `latest` prerelease is still handled separately by release.yml.
 
@@ -21,14 +25,20 @@ permissions:
   contents: write
   pull-requests: write
 
-concurrency:
-  group: release-stable-${{ github.ref }}
-  cancel-in-progress: false
+# No workflow-level concurrency group: one would hold the lock for the whole ~30-minute binary
+# build, and every push in that window would queue behind it, with GitHub replacing (cancelling)
+# all but the newest queued run. Instead only the two short git-mutating jobs are serialised, per
+# job, and never cancel in progress. The binary build/upload of a cut release is in no group at
+# all, so a superseding push can never cancel it. (A *queued* release job replaced by a newer
+# push's is harmless: the newer run sees the same untagged version and cuts the release itself.)
 
 jobs:
   release-pr:
     name: Release PR
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-stable-pr
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,6 +99,9 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-stable-tag
+      cancel-in-progress: false
     outputs:
       released: ${{ steps.tag.outputs.released }}
       version: ${{ steps.tag.outputs.version }}
@@ -126,7 +139,9 @@ jobs:
             --latest
           echo "released=true" >> "$GITHUB_OUTPUT"
 
-  # Build the platform binaries/VSIX stamped with the released version and attach them.
+  # Build the platform binaries/VSIX stamped with the released version and attach them to the
+  # release per platform (see build-binaries.yml: `release_tag` uploads from each matrix leg, and
+  # its verify-release job fails the run if any platform's assets are missing).
   attach-artifacts:
     name: Attach release artifacts
     needs: release
@@ -135,24 +150,6 @@ jobs:
     with:
       version_stamp: ${{ needs.release.outputs.version }}
       release_kind: stable
+      ref: v${{ needs.release.outputs.version }}
+      release_tag: v${{ needs.release.outputs.version }}
     secrets: inherit
-
-  upload-artifacts:
-    name: Upload artifacts to release
-    needs: [release, attach-artifacts]
-    if: needs.release.outputs.released == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          merge-multiple: true
-          path: dist/
-      - name: Upload to GitHub release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.release.outputs.version }}
-          REPO: ${{ github.repository }}
-        run: |
-          gh release upload "v${VERSION}" dist/* --repo "$REPO" --clobber
