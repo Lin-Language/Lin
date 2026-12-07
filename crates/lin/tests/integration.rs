@@ -43335,6 +43335,29 @@ print(h([1, 2, 3], [4], 4))
     }
 }
 
+/// #427: `LIN_VERIFY_RC=exact` (which `run_asan_case` turns on) modelled a MOVED `Stream` capture
+/// (`CAP_MOVE`) as never consumed, so a closure capturing a stream that is never spawned read as a leak.
+#[test]
+fn test_exact_verifier_accepts_an_unspawned_stream_capturing_closure() {
+    let src = r#"import { print } from "std/io"
+import { repeat } from "std/iter"
+import { collect } from "std/stream"
+
+val f = (): Int32 =>
+  val s = repeat(1, 3)
+  val th = () => collect(s)
+  0
+print(f())
+"#;
+    // The closure owns its moved stream (`release_captures` releases a Move slot), so the verifier's
+    // model and the runtime agree: also check there is no leak under ASan.
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["0"], "asan={asan}");
+        }
+    }
+}
+
 /// Review of #335 (7), DEFAULT build: the clone of a mutable module variable (or a captured `var`) is
 /// not elided across a call that assigns it, which freed the value the read still pointed at.
 #[test]
