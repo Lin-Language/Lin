@@ -489,10 +489,12 @@ pub const CAP_ARRAY: u8 = 2; // *mut LinArray
 pub const CAP_OBJECT: u8 = 3; // *mut LinObject
 pub const CAP_CLOSURE: u8 = 4; // *mut LinClosure — NOT deep-copyable across a thread boundary
 pub const CAP_TAGGED: u8 = 5; // *mut TaggedVal (boxed Json/union) — deep-copy via lin_transfer_clone
-/// MOVED resource capture (streams brief §9): a `Stream` crosses by MOVE, not copy. The env-clone
-/// path hands the pointer off VERBATIM (no clone, no retain) — the source env will not be released
-/// for this slot (its scope release is suppressed by the IR), and the worker's `release_env_copy`
-/// releases it via `lin_tagged_release` (TAG_STREAM finalizer). Mirrors `ir::CaptureRelease::Move`.
+/// Captured STREAM (streams brief §9; the capture/IR name is "Move", from the affine source side).
+/// The closure env owns one reference to the boxed stream. Copying the env for another thread
+/// (a spawned thunk, a worker handler) SHARES it with an atomic retain — never steals it — so the
+/// source closure keeps its own reference (released with that closure) and the thunk can be spawned
+/// again; the copy's `release_env_copy` releases the copy's reference via `lin_tagged_release`
+/// (TAG_STREAM finalizer, closes the fd when the last holder drops). Mirrors `ir::CaptureRelease::Move`.
 pub const CAP_MOVE: u8 = 6;
 /// SEALED scalar record (sealed-records Stage 1): a packed `[u32 rc | u32 size | scalars]` struct
 /// (NOT a `LinObject`). Deep-copied across a thread boundary by a flat byte copy of `size` bytes
@@ -503,9 +505,15 @@ pub const CAP_SEALED: u8 = 7;
 /// thread boundary by `clone_sumnode` (null-safe) and released via `lin_sumnode_release_self`.
 /// Mirrors `ir::CaptureRelease::SumNode`.
 pub const CAP_SUMNODE: u8 = 8;
-/// A shared captured-`var` cell (refcounted, `memory::lin_cell_alloc`). Not deep-copyable: a
-/// closure capturing one is not transferable (the spawn path runs it inline).
-pub const CAP_CELL: u8 = 9;
+/// A shared captured-`var` cell (refcounted, `memory::lin_cell_alloc`). Descriptor byte =
+/// `CAP_CELL_BASE + content kind` (the `CAP_*` code of the value the cell holds; mirrors
+/// `ir::CaptureRelease::Cell`). An `async` thunk cannot transfer one (the spawn path runs it
+/// inline); `worker(...)` deep-copies the cell into a private one owned by the worker (#403).
+pub const CAP_CELL_BASE: u8 = 16;
+#[inline]
+fn is_cell_kind(k: u8) -> bool {
+    k >= CAP_CELL_BASE
+}
 
 /// Deep-copy a captured closure value (`CAP_CLOSURE`) for cross-thread transfer. A closure is a
 /// 48-byte struct (`lin_closure_release` documents the layout): rc @0, fn_ptr @8, env_ptr @16,
@@ -531,7 +539,7 @@ unsafe fn clone_closure(src: *const u8) -> *mut u8 {
     *(fresh as *mut u32) = 1; // sole owner = the worker's env copy
     let src_env = *(src.add(16) as *const *const u8);
     let inner_desc = *(src.add(40) as *const *const u8);
-    let env_copy = transfer_clone_env(src_env, inner_desc);
+    let env_copy = clone_env_with(src_env, inner_desc, EnvMode::Nested);
     *(fresh.add(16) as *mut *mut u8) = env_copy;
     fresh
 }
@@ -549,8 +557,8 @@ unsafe fn closure_is_transferable(closure: *const u8) -> bool {
     let desc = *(closure.add(40) as *const *const u8);
     // A NESTED closure (a function value inside a transferred value, or captured by the thunk) is
     // deep-copied and stays alive next to its original, so every capture must be a plain deep copy:
-    // a MOVED resource (`CAP_MOVE`, a `Stream`) is handed off verbatim, which is only sound for the
-    // thunk's OWN env (the source gives it up). Such a closure faults instead of being aliased.
+    // a captured stream (`CAP_MOVE`) is not representable there (only a spawned thunk's own env and a
+    // worker's env share one). Such a closure faults instead of being aliased.
     env_is_transferable_with(env_ptr, desc, false)
 }
 
@@ -565,6 +573,8 @@ pub unsafe fn transfer_clone_env_checked(env_ptr: *const u8, desc: *const u8) ->
     match xfer_take() {
         None => Ok(copy),
         Some(msg) => {
+            // Every slot of the partial copy holds a reference the copy itself took (a stream was
+            // retained, not stolen), so releasing it never touches what the source still owns.
             if !copy.is_null() && !desc.is_null() {
                 let count = *(desc as *const u32) as u64;
                 release_env_copy(copy, desc, 8 + count * 8);
@@ -577,6 +587,88 @@ pub unsafe fn transfer_clone_env_checked(env_ptr: *const u8, desc: *const u8) ->
 /// The raw env copy: a non-transferable member is recorded (see `XFER_FAILURE`), not raised. Use
 /// `transfer_clone_env_checked` from outside this module.
 pub unsafe fn transfer_clone_env(env_ptr: *const u8, desc: *const u8) -> *mut u8 {
+    clone_env_with(env_ptr, desc, EnvMode::Spawn)
+}
+
+/// How an env is being copied.
+enum EnvMode<'a> {
+    /// A spawned thunk's own env (`async`, pool tasks): a plain stream is shared with a retain, a
+    /// `var` cell is rejected (the spawn path runs such a thunk inline).
+    Spawn,
+    /// A worker handler's env (#403): everything is COPIED or SHARED, nothing is moved out of the
+    /// parent. A `var` cell becomes a private cell; a plain stream is shared with a retain (as a
+    /// message is); a stream that cannot cross fails the copy.
+    Worker(&'a mut CellMap),
+    /// The env of a closure nested inside a transferred value: a move or a cell cannot be
+    /// represented, so it fails the copy.
+    Nested,
+}
+
+/// Deep-copy one captured word of (non-cell, non-move) kind `kind`.
+unsafe fn clone_capture_word(kind: u8, src_word: u64) -> u64 {
+    match kind {
+        CAP_NONE => src_word,
+        // A captured FUNCTION value: recursively deep-copy the whole closure (its own env
+        // included) so the worker owns a private graph. (Previously copied verbatim, which
+        // would have shared the parent's closure across threads — instead the spawn path ran
+        // such thunks inline, defeating `timeout`.)
+        CAP_CLOSURE => {
+            // A closure over a `var`/moved resource, or one with no capture descriptor, cannot be
+            // copied: fail the transfer instead of aliasing it.
+            if !closure_is_transferable(src_word as *const u8) {
+                xfer_fail(FUNCTION_FAIL_MSG);
+                return 0;
+            }
+            clone_closure(src_word as *const u8) as u64
+        }
+        CAP_STR => clone_string(src_word as *const LinString) as u64,
+        CAP_ARRAY => clone_array(src_word as *const LinArray) as u64,
+        // CAP_OBJECT: env slot holds a raw *mut LinMap (Phase 3: open objects are LinMap-backed).
+        // Deep-clone the map so the worker owns a private copy.
+        CAP_OBJECT => {
+            let src_map = src_word as *const crate::map::LinMap;
+            if src_map.is_null() {
+                0u64
+            } else {
+                clone_map(src_map) as u64
+            }
+        }
+        CAP_TAGGED => clone_boxed_raw(src_word as *const u8) as u64,
+        CAP_SEALED => clone_sealed(src_word as *const u8) as u64,
+        CAP_SUMNODE => clone_sumnode(src_word as *mut u8) as u64,
+        _ => src_word,
+    }
+}
+
+/// Deep-copy a captured `var` cell (#403): a NEW refcounted cell (rc 1) of the same content kind
+/// holding a deep copy of the current value. The content kind is read from the cell's own header
+/// (the same byte its drop glue dispatches on). A moved stream is shared with a retain, like a
+/// message; content that cannot be copied is recorded as a transfer failure.
+unsafe fn clone_cell(src: *const u8) -> *mut u8 {
+    if src.is_null() {
+        return std::ptr::null_mut();
+    }
+    let base = src.sub(16);
+    let total = *(base.add(4) as *const u32) as usize;
+    let kind = crate::memory::lin_cell_kind(src as *mut u8);
+    let value_size = total - 16;
+    let fresh = crate::memory::lin_cell_alloc(value_size, kind as usize);
+    // Copy the whole value area first (covers scalar cells and any width beyond the first word),
+    // then replace the first word with a deep copy for heap-owning contents.
+    std::ptr::copy_nonoverlapping(src, fresh, value_size);
+    if kind != CAP_NONE && value_size >= 8 {
+        let w = *(src as *const u64);
+        let c = if kind == CAP_MOVE { clone_boxed_raw(w as *const u8) as u64 } else { clone_capture_word(kind, w) };
+        *(fresh as *mut u64) = c;
+    }
+    fresh
+}
+
+/// Cells already copied while cloning the env(s) of ONE worker: `(source cell, private copy)`. The
+/// handler and `onClose` closures may capture the same `var`; both must see the SAME private cell.
+pub type CellMap = Vec<(usize, usize)>;
+
+unsafe fn clone_env_with(env_ptr: *const u8, desc: *const u8, mut mode: EnvMode) -> *mut u8 {
     if env_ptr.is_null() || desc.is_null() {
         return std::ptr::null_mut();
     }
@@ -588,37 +680,79 @@ pub unsafe fn transfer_clone_env(env_ptr: *const u8, desc: *const u8) -> *mut u8
     for i in 0..count {
         let off = 8 + i * 8;
         let src_word = *(env_ptr.add(off) as *const u64);
-        let new_word = match *kinds.add(i) {
-            CAP_NONE => src_word,
-            // A captured FUNCTION value: recursively deep-copy the whole closure (its own env
-            // included) so the worker owns a private graph. (Previously copied verbatim, which
-            // would have shared the parent's closure across threads — instead the spawn path ran
-            // such thunks inline, defeating `timeout`.)
-            CAP_CLOSURE => clone_closure(src_word as *const u8) as u64,
-            CAP_STR => clone_string(src_word as *const LinString) as u64,
-            CAP_ARRAY => clone_array(src_word as *const LinArray) as u64,
-            // CAP_OBJECT: env slot holds a raw *mut LinMap (Phase 3: open objects are LinMap-backed).
-            // Deep-clone the map so the worker owns a private copy.
-            CAP_OBJECT => {
-                let src_map = src_word as *const crate::map::LinMap;
-                if src_map.is_null() {
-                    0u64
-                } else {
-                    clone_map(src_map) as u64
+        let kind = *kinds.add(i);
+        let new_word = if is_cell_kind(kind) {
+            match &mut mode {
+                EnvMode::Worker(map) => match map.iter().find(|(old, _)| *old == src_word as usize) {
+                    Some(&(_, new)) => {
+                        crate::memory::lin_cell_retain(new as *mut u8);
+                        new as u64
+                    }
+                    None => {
+                        let c = clone_cell(src_word as *const u8);
+                        map.push((src_word as usize, c as usize));
+                        c as u64
+                    }
+                },
+                _ => {
+                    xfer_fail(FUNCTION_FAIL_MSG);
+                    0
                 }
-            },
-            CAP_TAGGED => clone_boxed_raw(src_word as *const u8) as u64,
-            CAP_SEALED => clone_sealed(src_word as *const u8) as u64,
-            CAP_SUMNODE => clone_sumnode(src_word as *mut u8) as u64,
-            // CAP_MOVE: hand the resource pointer off VERBATIM — no clone, no retain. The source
-            // env will not release this slot (the IR suppresses its scope release); the worker's
-            // `release_env_copy` releases it, so the fd closes exactly once, on the worker.
-            CAP_MOVE => src_word,
-            _ => src_word,
+            }
+        } else if kind == CAP_MOVE {
+            match &mode {
+                // SHARE the resource (retain), never move it out of the source: the source closure
+                // keeps its own reference (released when that closure is freed) and every copy holds
+                // its own, so a thunk can be spawned again (`retry`, `parallel([t, t])`) and a copy
+                // that fails partway releases only references it took. A stream that cannot be
+                // shared (composed with a closure) fails the copy.
+                EnvMode::Spawn | EnvMode::Worker(_) => clone_boxed_raw(src_word as *const u8) as u64,
+                EnvMode::Nested => {
+                    xfer_fail(FUNCTION_FAIL_MSG);
+                    0
+                }
+            }
+        } else {
+            clone_capture_word(kind, src_word)
         };
         *(new_env.add(off) as *mut u64) = new_word;
     }
     new_env
+}
+
+/// Deep-copy a WORKER handler's closure env (#403): like `transfer_clone_env_checked`, but a
+/// captured `var` cell is copied into a new private cell (a cell captured by several of the
+/// worker's closures maps to the same copy via `cells`) instead of being rejected. On `Err`
+/// nothing is left allocated.
+pub unsafe fn transfer_clone_worker_env(env_ptr: *const u8, desc: *const u8, cells: &mut CellMap) -> Result<*mut u8, String> {
+    xfer_reset();
+    let copy = clone_env_with(env_ptr, desc, EnvMode::Worker(cells));
+    match xfer_take() {
+        None => Ok(copy),
+        Some(msg) => {
+            if !copy.is_null() && !desc.is_null() {
+                let count = *(desc as *const u32) as u64;
+                release_env_copy(copy, desc, 8 + count * 8);
+            }
+            Err(msg.to_string())
+        }
+    }
+}
+
+/// Release the owned reference a captured word of kind `kind` holds (a `CaptureRelease` code). The
+/// ONE mapping from kind to release, shared by closure/env teardown and the drop of a `var` cell.
+pub unsafe fn release_word(kind: u8, word: u64) {
+    match kind {
+        CAP_STR => crate::string::lin_string_release(word as *mut LinString),
+        CAP_ARRAY => crate::array::lin_array_release(word as *mut LinArray),
+        // CAP_OBJECT: after Phase 3, open objects are LinMap-backed.
+        CAP_OBJECT => crate::map::lin_map_release(word as *mut crate::map::LinMap),
+        CAP_CLOSURE => crate::memory::lin_closure_release(word as *mut u8),
+        CAP_TAGGED | CAP_MOVE => crate::tagged::lin_tagged_release(word as *mut u8),
+        CAP_SEALED => crate::sealed::lin_sealed_release_self(word as *mut u8),
+        CAP_SUMNODE => crate::sumnode::lin_sumnode_release_self(word as *mut u8),
+        _ => {} // CAP_NONE: no owned heap payload to release
+    }
 }
 
 /// Release a deep-copied env produced by `transfer_clone_env`: drop the owned reference to each
@@ -635,19 +769,14 @@ pub unsafe fn release_env_copy(env_ptr: *mut u8, desc: *const u8, env_size: u64)
         for i in 0..count {
             let off = 8 + i * 8;
             let word = *(env_ptr.add(off) as *const u64);
-            match *kinds.add(i) {
-                CAP_STR => crate::string::lin_string_release(word as *mut LinString),
-                CAP_ARRAY => crate::array::lin_array_release(word as *mut LinArray),
-                // CAP_OBJECT: after Phase 3, open objects are LinMap-backed.
-                CAP_OBJECT => crate::map::lin_map_release(word as *mut crate::map::LinMap),
-                CAP_CLOSURE => crate::memory::lin_closure_release(word as *mut u8),
-                CAP_TAGGED => crate::tagged::lin_tagged_release(word as *mut u8),
-                CAP_SEALED => crate::sealed::lin_sealed_release_self(word as *mut u8),
-                CAP_SUMNODE => crate::sumnode::lin_sumnode_release_self(word as *mut u8),
-                // CAP_MOVE: the worker OWNS the moved resource — release it here (TAG_STREAM
-                // finalizer closes the fd exactly once, on the worker thread).
-                CAP_MOVE => crate::tagged::lin_tagged_release(word as *mut u8),
-                _ => {} // CAP_NONE: no owned heap payload to release
+            let kind = *kinds.add(i);
+            if is_cell_kind(kind) {
+                // A private (worker-owned) cell copy: drop the env's reference (null-safe); the last
+                // one releases the content by the kind stored in the cell.
+                crate::memory::lin_cell_release(word as *mut u8);
+            } else {
+                // CAP_MOVE: the copy owns the stream reference it retained.
+                release_word(kind, word);
             }
         }
     }
@@ -676,7 +805,7 @@ unsafe fn env_is_transferable_with(env_ptr: *const u8, desc: *const u8, allow_mo
     let count = *(desc as *const u32) as usize;
     let kinds = desc.add(std::mem::size_of::<u32>());
     for i in 0..count {
-        if *kinds.add(i) == CAP_CELL || (!allow_move && *kinds.add(i) == CAP_MOVE) {
+        if is_cell_kind(*kinds.add(i)) || (!allow_move && *kinds.add(i) == CAP_MOVE) {
             return false;
         }
         if *kinds.add(i) == CAP_CLOSURE {
@@ -828,6 +957,47 @@ mod tests {
             }
             // Drop the clone: frees its private strings exactly once (ASan verifies no leak/double-free).
             crate::array::lin_array_release(dst);
+        }
+    }
+
+    // #403: a worker's env copy turns a shared `var` cell into a PRIVATE cell holding a deep copy of
+    // the value; a cell captured twice (handler + onClose) maps to the SAME copy; releasing the env
+    // copies frees everything exactly once (ASan/leak-sensitive).
+    #[test]
+    fn worker_env_copy_gives_private_cells() {
+        use crate::memory::{lin_cell_alloc, lin_cell_release};
+        use crate::string::{lin_string_from_bytes, lin_string_release, LinString};
+        unsafe {
+            let s = lin_string_from_bytes(b"hello".as_ptr(), 5);
+            let cell = lin_cell_alloc(8, CAP_STR as usize);
+            *(cell as *mut *mut LinString) = s;
+            // env { size, cell, cell } with descriptor { 2, [CELL(STR), CELL(STR)] }.
+            let desc: [u8; 8] = [2, 0, 0, 0, CAP_CELL_BASE + CAP_STR, CAP_CELL_BASE + CAP_STR, 0, 0];
+            let env = crate::memory::lin_alloc(24);
+            *(env as *mut u64) = 24;
+            *(env.add(8) as *mut *mut u8) = cell;
+            *(env.add(16) as *mut *mut u8) = cell;
+
+            let mut cells = CellMap::new();
+            let copy = transfer_clone_worker_env(env, desc.as_ptr(), &mut cells).unwrap();
+            let c0 = *(copy.add(8) as *const *mut u8);
+            let c1 = *(copy.add(16) as *const *mut u8);
+            assert_ne!(c0, cell, "the worker's cell must not alias the parent's");
+            assert_eq!(c0, c1, "one source cell -> one private cell");
+            let s2 = *(c0 as *const *mut LinString);
+            assert_ne!(s2, s, "the cell content is a deep copy");
+            assert_eq!(cells.len(), 1);
+
+            // Mutating the private cell is invisible to the original.
+            *(c0 as *mut *mut LinString) = std::ptr::null_mut();
+            lin_string_release(s2);
+            assert_eq!(*(cell as *const *mut LinString), s);
+
+            release_env_copy(copy, desc.as_ptr(), 24);
+            // The original env's two slots held one cell reference each in a real closure; here the
+            // cell has its single creator reference, released once.
+            lin_cell_release(cell);
+            std::alloc::dealloc(env, std::alloc::Layout::from_size_align_unchecked(24, 8));
         }
     }
 }

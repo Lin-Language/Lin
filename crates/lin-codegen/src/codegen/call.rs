@@ -741,11 +741,11 @@ impl<'ctx> Codegen<'ctx> {
                 ) };
                 self.builder.store(cap_gep, cap);
             }
-            // The env owns a reference on every shared `var` cell it captures (kind 9 =
+            // The env owns a reference on every shared `var` cell it captures (kind >= 16 =
             // `CaptureRelease::Cell`); `lin_closure_release` drops it.
             if let Some(kinds) = capture_kinds {
                 for (i, &cap) in captures.iter().enumerate() {
-                    if kinds.get(i) == Some(&9) {
+                    if kinds.get(i).is_some_and(|&k| k >= 16) {
                         let retain = self.get_or_declare_fn(
                             "lin_cell_retain",
                             self.context.void_type().fn_type(&[ptr_ty.into()], false),
