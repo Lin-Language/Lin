@@ -850,9 +850,11 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     consume_if_heap(cx, &mut st, *value, block, sink, "an element store");
                 }
             }
-            // A mutable module slot takes over the value it is given; an immutable `val` slot retains its own.
+            // A module slot takes over the value it is given (codegen is a plain store). An immutable `val` store in the
+            // lowerer's own RC is never balanced by a release (the entry scope outlives the program), so it only counts as
+            // a consume for a class the insertion pass took, which moves its token into the global.
             Instruction::GlobalValSet { value, immutable, .. } => {
-                if !*immutable {
+                if !*immutable || func.rc_taken.contains(value) {
                     consume_if_heap(cx, &mut st, *value, block, sink, "a global store");
                 }
             }

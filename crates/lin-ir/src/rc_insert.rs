@@ -1261,10 +1261,10 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         ArrayLenCheck { val, .. } => v.push((*val, Use::Borrow)),
         // Unaudited: the result is an unmanaged object built from `src`'s fields; `src` stays with the lowerer.
         ObjectRest { src, .. } => v.push((*src, Use::Unknown("object rest"))),
-        // An immutable module `val` stores the pointer WITHOUT its own reference (codegen is a plain
-        // store): the producer's reference must stay alive for the whole run, which only the
-        // lowerer's scope end knows. Mutable globals take over the reference they are given.
-        GlobalValSet { value, immutable, .. } => v.push((*value, if *immutable { Use::Unknown("immutable global store") } else { Use::Consume })),
+        // A module-level global takes over the reference it is given, mutable or not (codegen is a plain
+        // store, never a retain; an immutable `val` exists only in the entry module, whose scope never ends before
+        // the program does, so the global's reference is simply never released).
+        GlobalValSet { value, .. } => v.push((*value, Use::Consume)),
         MakeCell { init, .. } => v.push((*init, Use::Consume)),
         CellGet { cell, .. } => v.push((*cell, Use::Unknown("cell"))),
         CellSet { cell, value, .. } => {
