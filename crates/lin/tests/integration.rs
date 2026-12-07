@@ -8584,12 +8584,10 @@ fn test_worker_captured_state_is_private_to_the_worker() {
 
 #[test]
 fn test_worker_private_state_under_asan_and_leak_detector() {
-    // The worker's copies (cells included) are released at `close`: no UAF / double free. (LSan is
-    // off: the non-refcounted `LinWorker` handle record itself is intentionally never freed — a
-    // handle may be used after `close` — and leak-freedom of the copies is asserted by
-    // `test_worker_private_state_does_not_leak_at_close`.)
+    // The worker's copies (cells included) and the refcounted handle record are released: no UAF,
+    // double free or leak (LSan on).
     for asan in [false, true] {
-        if let Some(output) = run_asan_case(WORKER_PRIVATE_STATE_SRC, asan, false) {
+        if let Some(output) = run_asan_case(WORKER_PRIVATE_STATE_SRC, asan, asan) {
             assert_eq!(output, WORKER_PRIVATE_STATE_OUT);
         }
     }
@@ -8620,10 +8618,31 @@ val run = (): Null =>
 run()
 "#;
     for asan in [false, true] {
-        if let Some(output) = run_asan_case(src, asan, false) {
+        if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, vec!["5", "11", "final 11", "1000"]);
         }
     }
+}
+
+#[test]
+fn test_emitter_reducer_closing_over_a_var_fails_creation_with_a_clear_error() {
+    // `emitter(...)` hands the reducer to a worker, which copies what it captures: a reducer that
+    // closes over a `var` cannot be copied, so creation fails clearly (documented in std/event).
+    let src = r#"import { emitter, stop } from "std/event"
+
+val run = (): Null =>
+  var seen = 0
+  val note = (x: Int32): Int32 =>
+    seen = seen + x
+    seen
+  val e = emitter((x: Int32, s: Int32): Int32 => s + note(x), 0, 0)
+  stop(e)
+  null
+
+run()
+"#;
+    let err = run_expecting_fault(src);
+    assert!(err.contains("captured state"), "unexpected error: {err}");
 }
 
 #[test]
@@ -8873,9 +8892,84 @@ run()
 }
 
 #[test]
+fn test_worker_never_closed_is_closed_and_freed_on_last_release() {
+    // A worker that is never closed: the last release of its handle closes it (no join), runs
+    // `onClose`, frees its private state and the handle record (#420). Clean under ASan + LSan.
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request } from "std/async"
+
+val run = (): Null =>
+  var n = 0
+  val w = worker((m: Int32): Int32 =>
+    n = n + m
+    n, () => null)
+  print(toString(request(w, 2)))
+  null
+
+run()
+run()
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["2", "2"]);
+        }
+    }
+}
+
+#[test]
+fn test_worker_handle_use_after_close_errors_and_frees_once() {
+    // The handle outlives `close`: requests answer with an Error, and the single release at scope
+    // exit frees the record exactly once (a double free or leak is caught under ASan + LSan).
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, message, close } from "std/async"
+
+val run = (): Null =>
+  val w = worker((m: Int32): Int32 => m * 2, () => null)
+  print(toString(request(w, 21)))
+  close(w)
+  close(w)
+  message(w, 1)
+  print(toString(request(w, 1)["type"]))
+  null
+
+run()
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["42", "error"]);
+        }
+    }
+}
+
+#[test]
+fn test_worker_messages_racing_close_do_not_leak() {
+    // A producer thread keeps sending while the main thread closes: messages that land after the
+    // shutdown sentinel are never handled, and must still be released (clean under ASan + LSan).
+    let src = r#"import { print } from "std/io"
+import { worker, message, close, async, await } from "std/async"
+import { range, for } from "std/iter"
+
+val w = worker((n: Int32[]): Int32[] => n, () => null)
+val p = async(() =>
+  range(0, 400).for(i => message(w, [i, i, i]))
+  null)
+close(w)
+await(p)
+print("done")
+"#;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, vec!["done"], "asan={asan}");
+        }
+    }
+}
+
+#[test]
 fn test_worker_never_closed_is_cleaned_up_at_exit() {
-    // A worker that is never closed: its thread and private state are reclaimed by process exit
-    // (documented). Must still exit cleanly.
+    // A worker that is never closed and whose handle is still live at process exit: the process must
+    // still exit cleanly (its detached thread is simply cut off).
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { worker, request } from "std/async"

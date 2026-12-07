@@ -59,6 +59,9 @@ val emitter = <T, S>(reduce: (T, S) => S, initial: S, sample: T): AnyVal
 Spawn a subscriber worker that owns state `S` and folds each delivered `T` into it. `reduce` runs
 on the worker thread, sequentially, one event at a time, so the state is thread-confined and
 needs no locks.
+The worker runs on a private deep copy of what `reduce` captures. A reducer that closes over a
+`var` (directly, or through a function value that does) cannot be copied, so `emitter(...)` fails
+at creation with a "captured state" error. Keep state in `initial` / `S`, not in a captured `var`.
 - **`reduce`** — `(T, S) => S`, applied per event on the worker thread.
 - **`initial`** — the seed state `S`.
 - **`sample`** — a representative payload value that pins `T` for the internal envelope; it is
