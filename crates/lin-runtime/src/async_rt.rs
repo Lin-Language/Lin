@@ -109,13 +109,60 @@ struct PoolTask {
 unsafe impl Send for PoolTask {}
 
 /// A bounded thread pool (spec §24.5): `n` worker threads draining a shared MPMC task queue.
-/// `pool.async` enqueues work rather than spawning. Dropping the pool (program exit) closes the
-/// queue; workers finish the in-flight task and exit.
+/// `pool.async` enqueues work rather than spawning. The handle is atomically refcounted (see
+/// `handle_retain` / `handle_release`): the last release shuts the queue down without blocking, so the
+/// workers drain what is queued and exit on their own.
 #[repr(C)]
 pub struct LinThreadPool {
+    /// Handle header (see `HANDLE_KIND_*`): the first two words of every opaque handle behind a
+    /// `TAG_HANDLE` box, so retain/release can dispatch on what the handle is.
+    kind: u32,
+    /// Atomic reference count (a pool handle may be copied to a worker thread).
+    rc: std::sync::atomic::AtomicU32,
     pub n: i32,
     queue: Arc<PoolQueue>,
     workers: Vec<JoinHandle<()>>,
+}
+
+/// First word of every handle behind a `TAG_HANDLE` box.
+const HANDLE_KIND_POOL: u32 = 1;
+const HANDLE_KIND_WORKER: u32 = 2;
+
+/// Retain the handle behind a `TAG_HANDLE` payload. A pool is atomically refcounted; a worker's
+/// lifetime is its explicit `close`, so it has no count.
+pub unsafe fn handle_retain(h: *const u8) {
+    if !h.is_null() && *(h as *const u32) == HANDLE_KIND_POOL {
+        (*(h as *const LinThreadPool)).rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Release the handle behind a `TAG_HANDLE` payload. The last release of a pool NEVER blocks: it sets
+/// the queue's shutdown flag, wakes the workers and detaches them. They drain the tasks already
+/// queued and exit; the shared queue (`Arc<PoolQueue>`) is freed by whichever of the pool and its
+/// workers drops it last, and the `LinThreadPool` struct itself is freed here. (Joining here could
+/// deadlock: a release can run under a lock, before a promise resolves, or on a thread a pool task is
+/// waiting on, and it would make `async` synchronous at scope exit.) At process exit detached workers
+/// may be cut off mid-task, exactly like any other detached thread.
+pub unsafe fn handle_release(h: *const u8) {
+    if h.is_null() || *(h as *const u32) != HANDLE_KIND_POOL {
+        return;
+    }
+    let pool = h as *mut LinThreadPool;
+    if (*pool).rc.fetch_sub(1, std::sync::atomic::Ordering::Release) != 1 {
+        return;
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    {
+        let queue = Arc::clone(&(*pool).queue);
+        {
+            let mut state = queue.tasks.lock().unwrap();
+            state.shutdown = true;
+        }
+        queue.cvar.notify_all();
+    }
+    // Dropping the struct detaches the JoinHandles and drops the pool's `Arc<PoolQueue>`.
+    std::ptr::drop_in_place(pool);
+    crate::memory::lin_cell_free(pool as *mut u8, std::mem::size_of::<LinThreadPool>());
 }
 
 /// Shared task queue + shutdown flag, guarded by a mutex with a condvar for idle workers.
@@ -152,6 +199,9 @@ unsafe impl Send for WorkerReply {}
 /// `onShutdown`, and joins. Messages crossing into the worker are deep-copied (transferable).
 #[repr(C)]
 pub struct LinWorker {
+    /// Handle header, as in `LinThreadPool` (a worker has no count: its lifetime is `close`).
+    kind: u32,
+    _rc: u32,
     tx: std::sync::mpsc::Sender<WorkerMsg>,
     handle: Option<JoinHandle<()>>,
     /// True once `close` has been called, so later sends are rejected (§24.6.5).
@@ -762,7 +812,7 @@ pub unsafe extern "C" fn lin_thread_pool_new(n: i32) -> *mut LinThreadPool {
         workers.push(std::thread::spawn(move || pool_worker_loop(q)));
     }
     let ptr = lin_alloc(std::mem::size_of::<LinThreadPool>()) as *mut LinThreadPool;
-    std::ptr::write(ptr, LinThreadPool { n, queue, workers });
+    std::ptr::write(ptr, LinThreadPool { kind: HANDLE_KIND_POOL, rc: std::sync::atomic::AtomicU32::new(1), n, queue, workers });
     ptr
 }
 
@@ -968,6 +1018,8 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
 
     let ptr = lin_alloc(std::mem::size_of::<LinWorker>()) as *mut LinWorker;
     std::ptr::write(ptr, LinWorker {
+        kind: HANDLE_KIND_WORKER,
+        _rc: 0,
         tx,
         handle: Some(handle),
         closed: false,

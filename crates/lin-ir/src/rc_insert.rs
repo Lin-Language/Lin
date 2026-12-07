@@ -129,6 +129,28 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             }
         }
     }
+    // `LIN_NO_LOWERER_RC=1` (measurement only): drop the RC instructions the lowerer placed on the classes the pass did
+    // NOT take, so what still breaks (a leak, a use after free) is exactly what depends on the hand-placed RC
+    // (see ADR-126, 9n). Done after the analysis, which reads those instructions as evidence.
+    if std::env::var_os("LIN_NO_LOWERER_RC").is_some() {
+        for f in &mut module.functions {
+            let taken = f.rc_taken.clone();
+            for b in &mut f.blocks {
+                b.instructions.retain(|i| {
+                    let subject = match i {
+                        Instruction::Retain { val, .. }
+                        | Instruction::Release { val, .. }
+                        | Instruction::ReleaseIfDistinct { val, .. }
+                        | Instruction::ReleaseRawIfDistinct { val, .. }
+                        | Instruction::FreeBoxShell { val }
+                        | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
+                        _ => return true,
+                    };
+                    taken.contains(&subject)
+                });
+            }
+        }
+    }
     if box_audit_on() {
         for (k, n) in &stats.boxes {
             eprintln!("[box-audit] {n:6} {k}");
@@ -139,8 +161,49 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             "[rc-insert] classes {} taken {} (unions {} taken {}) (inserted {} retain / {} release, stripped {}); untaken: {:?}",
             stats.classes, stats.taken, stats.union_classes, stats.union_taken, stats.retains, stats.releases, stats.stripped, stats.reasons
         );
+        let (pass_rc, lowerer_rc, tco_fns, tco_heuristic) = residual_counts(module);
+        // Counted right after the pass, BEFORE `rc_elide` removes pairs. A parameter slot whose class is taken but
+        // immortal (a literal) is not an exact slot, so codegen does drive it through the heuristic back edge and it
+        // is counted as such.
+        eprintln!("[rc-residual] (before rc_elide) rc instructions on taken classes {pass_rc}, on untaken (the lowerer's hand-placed RC) {lowerer_rc}; self-tail-calling functions {tco_fns}, of which on the heuristic back edge {tco_heuristic}");
     }
     stats
+}
+
+/// What of the lowerer's hand-placed RC survives the pass: (RC instructions on temps of taken classes, RC instructions
+/// on every other temp, functions with a self tail call, of those with a parameter slot the pass does not drive).
+fn residual_counts(module: &LinModule) -> (usize, usize, usize, usize) {
+    let (mut taken, mut left, mut tco, mut heur) = (0, 0, 0, 0);
+    for f in &module.functions {
+        for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            let subject = match i {
+                Instruction::Retain { val, .. }
+                | Instruction::Release { val, .. }
+                | Instruction::ReleaseIfDistinct { val, .. }
+                | Instruction::ReleaseRawIfDistinct { val, .. }
+                | Instruction::FreeBoxShell { val }
+                | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
+                Instruction::CloneBox { src, .. } => *src,
+                _ => continue,
+            };
+            if f.rc_taken.contains(&subject) {
+                taken += 1;
+            } else {
+                left += 1;
+            }
+        }
+        if f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+            tco += 1;
+            let driven = f.user_params().iter().enumerate().all(|(idx, (p, _))| !f.rc_taken.contains(p) && !is_class_temp(f, *p) || f.tco_exact_slots.contains(&idx));
+            if !driven {
+                if why_on() {
+                    eprintln!("[rc-why] heuristic back edge: {}", f.name.as_deref().unwrap_or("?"));
+                }
+                heur += 1;
+            }
+        }
+    }
+    (taken, left, tco, heur)
 }
 
 fn why_on() -> bool {
@@ -391,8 +454,9 @@ pub(crate) struct Cx<'a> {
     /// the lowerer's `FreeBoxShell*`; the payload's count is the pass's, and it must stay alive until the
     /// box's last use, so every use of the box is also a borrow of the payload.
     box_parent: HashMap<Temp, Temp>,
-    /// Boxes whose 16-byte shell is freed on its own (`FreeBoxShell*`): an unbox alias of such a box
-    /// inherits the payload's reference, which the pass cannot model.
+    /// Boxes whose 16-byte shell is freed on its own (`FreeBoxShell*`): in the lowerer's scheme an unbox alias of such a
+    /// box inherits the payload's reference. The pass models that alias as a view of the box when the box is a class of
+    /// its own (see `conv_def`), and leaves it to the lowerer otherwise.
     shelled: HashSet<Temp>,
     /// Alias roots (`Copy` / `Bind` / identity `Coerce`, unmanaged types included) of every temp.
     alias_root: HashMap<Temp, Temp>,
@@ -429,11 +493,14 @@ impl Cx<'_> {
 ///
 /// * `Unbox` with a `Fresh` result projects into a new value: an owned +1, the box is only read.
 /// * `Unbox` with a `Borrowed` result aliases the payload of the box: the pass pins it with its own
-///   reference at the read, which stays valid however the lowerer then frees the box (unless the box's
-///   shell is freed alone, which hands the payload's reference to the alias: not modelled).
+///   reference at the read, which stays valid however the lowerer then frees the box. When the box's shell is
+///   freed on its own (`Cx::shelled`) the lowerer hands the payload's reference to the alias instead; the pass
+///   then models the alias as a VIEW of the box, which needs the box to be a class of its own (`src_is_class`):
+///   a view of an unmanaged temp would fall back to a pin and leak that reference, so such a conversion is left
+///   to the lowerer.
 /// * The projections (`AnonObjectProject`, `SealedRecordReproject`, `FlatArrayRestride`,
 ///   `NestedArrayReproject`) build a fresh value from a borrowed source.
-fn conv_def(cx: &Cx, src: Temp, from: &Type, to: &Type) -> Option<Def> {
+fn conv_def(cx: &Cx, src: Temp, src_is_class: bool, from: &Type, to: &Type) -> Option<Def> {
     use conv::{ConvKind::*, Ownership::*};
     let p = conv::convert(from, to)?;
     if !managed_ty(to) {
@@ -450,6 +517,12 @@ fn conv_def(cx: &Cx, src: Temp, from: &Type, to: &Type) -> Option<Def> {
     match (p.kind, result) {
         (Unbox, Fresh) => Some(Def::Owned),
         (Unbox, Borrowed) if !cx.is_shelled(src) => Some(Def::RetainAtDef),
+        // The lowerer frees this box's SHELL alone, which hands the payload's reference to the alias. If the box's class
+        // is taken the pass replaces that free with the box's own end, so the alias is just a view of the box (the box
+        // stays alive to the view's last use, a consumed view retains first); if it is not, the view is not taken either
+        // (`view-linked`) and the lowerer's hand-off stands.
+        (Unbox, Borrowed) if src_is_class => Some(Def::View(src)),
+        (Unbox, Borrowed) => None,
         (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
         _ => None,
     }
@@ -740,7 +813,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
                     Instruction::Unbox { result_ty, .. } => is_value_ty(result_ty),
                     Instruction::Coerce { src, from_ty, to_ty, .. } => {
                         matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox))
-                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, from_ty, to_ty).is_some()))
+                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, is_class_temp(func, *src), from_ty, to_ty).is_some()))
                     }
                     Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
                     Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
@@ -949,9 +1022,12 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             } else if cx.box_parent.contains_key(dst) {
                 // the box is an unmanaged temp whose payload is kept alive through `box_parent`
                 vec![]
-            } else if let Some(d) = conv_def(cx, *src, from_ty, to_ty) {
+            } else if let Some(d) = conv_def(cx, *src, is_class_temp(func, *src), from_ty, to_ty) {
                 one(*dst, d)
             } else {
+                if why_on() && is_class_temp(func, *dst) {
+                    eprintln!("[rc-why] conversion fn={} {:?} {:?} -> {:?}", func.name.as_deref().unwrap_or("?"), conv::convert(from_ty, to_ty).map(|p| (p.kind, p.result)), format!("{from_ty:?}").chars().take(70).collect::<String>(), format!("{to_ty:?}").chars().take(70).collect::<String>());
+                }
                 one(*dst, Def::Unknown("conversion"))
             }
         }
@@ -1130,7 +1206,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         }
         Coerce { dst, src, from_ty, to_ty } => {
             if !is_alias_coerce(from_ty, to_ty) {
-                let modelled = cx.box_parent.contains_key(dst) || cx.ubox_payload.contains_key(dst) || conv_def(cx, *src, from_ty, to_ty).is_some();
+                let modelled = cx.box_parent.contains_key(dst) || cx.ubox_payload.contains_key(dst) || conv_def(cx, *src, is_class_temp(func, *src), from_ty, to_ty).is_some();
                 if modelled {
                     v.push((*src, Use::Borrow));
                 } else if cx.owning_box(dst, from_ty, to_ty) {
@@ -1253,10 +1329,12 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         ArrayLenCheck { val, .. } => v.push((*val, Use::Borrow)),
         // Unaudited: the result is an unmanaged object built from `src`'s fields; `src` stays with the lowerer.
         ObjectRest { src, .. } => v.push((*src, Use::Unknown("object rest"))),
-        // An immutable module `val` stores the pointer WITHOUT its own reference (codegen is a plain
-        // store): the producer's reference must stay alive for the whole run, which only the
-        // lowerer's scope end knows. Mutable globals take over the reference they are given.
-        GlobalValSet { value, immutable, .. } => v.push((*value, if *immutable { Use::Unknown("immutable global store") } else { Use::Consume })),
+        // A module-level global takes over the reference it is given, mutable or not (codegen is a plain
+        // store, never a retain; an immutable `val` exists only in the entry module, whose scope never ends before
+        // the program does, so the global's reference is simply never released).
+        // (a boxed union keeps the lowerer's own pairing for an immutable store: its whole-box consume of an alias box
+        // is not modelled by the exact verifier's `Acct::Shell`)
+        GlobalValSet { value, immutable, .. } => v.push((*value, if *immutable && is_union(func, *value) { Use::Unknown("immutable global store of a union") } else { Use::Consume })),
         MakeCell { init, .. } => v.push((*init, Use::Consume)),
         CellGet { cell, .. } => v.push((*cell, Use::Unknown("cell"))),
         CellSet { cell, value, .. } => {
@@ -1577,6 +1655,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                         if let Def::View(p) = d {
                             match cls(p) {
                                 Some(pc) if pc != c => classes[c].parent = Some(pc),
+                                // a shell-freed unbox hands the payload's reference to its alias: a pin would leak it
+                                _ if matches!(i, Instruction::Coerce { src, .. } if cx.is_shelled(*src)) => mark(&mut classes[c], "unbox of an unmanaged shell-freed box"),
                                 _ => classes[c].def = Some(Def::RetainAtDef),
                             }
                         }
@@ -2471,6 +2551,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         }
     }
     func.tco_exact_slots = exact;
+    func.consumed_global_slots = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            Instruction::GlobalValSet { slot, value, immutable: true, .. } if !is_union(func, *value) && cls(*value).is_some_and(|c| classes[c].ok()) => Some(*slot),
+            _ => None,
+        })
+        .collect();
     stats.retains += n_ret;
     stats.releases += n_rel;
     func.rc_inserted = true;

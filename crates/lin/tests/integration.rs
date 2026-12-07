@@ -9307,6 +9307,106 @@ print("unreachable")
 }
 
 #[test]
+fn test_narrowing_anyval_to_a_sum_checks_payload_and_children() {
+    // #412: scalar payload fields are tag-checked, a missing required child is reported by name
+    // (not blamed on the discriminant), and there is no fake `0:0` location.
+    let hdr = r#"import { print } from "std/io"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+"#;
+    let wrong_type = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"num\", \"v\": \"hello\" }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
+    assert!(wrong_type.contains("field \"v\" of variant \"num\" is missing or is not an integer"), "unexpected error: {wrong_type}");
+    assert!(!wrong_type.contains("0:0"), "fake location leaked: {wrong_type}");
+    let missing_scalar = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"num\" }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
+    assert!(missing_scalar.contains("field \"v\" of variant \"num\" is missing"), "unexpected error: {missing_scalar}");
+    let missing_child = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"neg\" }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
+    assert!(missing_child.contains("required field \"x\" of variant \"neg\" is missing"), "unexpected error: {missing_child}");
+    let bad_nested = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"neg\", \"x\": {{ \"k\": \"num\", \"v\": true }} }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
+    assert!(bad_nested.contains("field \"v\" of variant \"num\""), "unexpected error: {bad_nested}");
+}
+
+#[test]
+fn test_narrowing_anyval_to_a_valid_sum_still_projects() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val eval = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - eval(e["x"])
+  is Add => eval(e["l"]) + eval(e["r"])
+val j: AnyVal = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+val e: Ex = j
+print(toString(eval(e)))
+"#);
+    assert_eq!(output, vec!["2"]);
+}
+
+#[test]
+fn test_sum_node_of_a_different_sum_type_is_not_reused_on_narrowing() {
+    // #412: a kept-packed node of another sum type must not be reinterpreted as the target type.
+    let err = run_expect_err(r#"import { print } from "std/io"
+
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "s": String }
+type SumAB = A | B
+type C = { "k": "c", "n": Int32 }
+type D = { "k": "d", "n": Int32, "m": Int32 }
+type SumCD = C | D
+type Box = { "v": SumAB }
+val b: Box = { "v": { "k": "a", "n": 7 } }
+val j: AnyVal = b
+val x: SumCD = j["v"]
+print("unreachable")
+"#);
+    assert!(err.contains("not of the expected sum type"), "unexpected error: {err}");
+}
+
+#[test]
+fn test_narrowing_anyval_to_a_sum_with_many_fields_and_whole_number_floats() {
+    // #412 review: (1) a variant with more than 8 String fields must project every field correctly
+    // (`lin_map_get` results live in an 8-entry scratch ring, so fields must be consumed one by one);
+    // (2) a whole-number JSON value (`3`, boxed as an integer) is a valid Float field.
+    let output = run(r#"import { print } from "std/io"
+
+type Wide = { "k": "wide", "a": String, "b": String, "c": String, "d": String, "e": String, "f": String, "g": String, "h": String, "i": String, "j": String }
+type Price = { "k": "price", "p": Float64, "q": Float32 }
+type S = Wide | Price
+val w: AnyVal = { "k": "wide", "a": "A", "b": "B", "c": "C", "d": "D", "e": "E", "f": "F", "g": "G", "h": "H", "i": "I", "j": "J" }
+val s: S = w
+match s
+  is Wide => print("${s["a"]}${s["b"]}${s["c"]}${s["d"]}${s["e"]}${s["f"]}${s["g"]}${s["h"]}${s["i"]}${s["j"]}")
+  is Price => print("price")
+val p: AnyVal = { "k": "price", "p": 3, "q": 2 }
+val t: S = p
+match t
+  is Wide => print("wide")
+  is Price => print("${t["p"]} ${t["q"]}")
+"#);
+    assert_eq!(output, vec!["ABCDEFGHIJ", "3.0 2.0"]);
+}
+
+#[test]
+fn test_narrowing_anyval_to_a_sum_checks_heap_payload_tags() {
+    // #412 review: array / object payload fields are tag-checked too.
+    let hdr = r#"import { print } from "std/io"
+
+type Arr = { "k": "arr", "xs": Int32[] }
+type Obj = { "k": "obj", "o": { "a": Int32 } }
+type S = Arr | Obj
+"#;
+    let bad_arr = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"arr\", \"xs\": 5 }}\nval s: S = j\nprint(\"unreachable\")\n"));
+    assert!(bad_arr.contains("field \"xs\" of variant \"arr\" is missing or is not an array"), "unexpected error: {bad_arr}");
+    let bad_obj = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"obj\", \"o\": \"x\" }}\nval s: S = j\nprint(\"unreachable\")\n"));
+    assert!(bad_obj.contains("field \"o\" of variant \"obj\" is missing or is not an object"), "unexpected error: {bad_obj}");
+}
+
+#[test]
 fn test_raw_nullable_record_message_and_reply_through_a_worker() {
     // `R | Null` is a raw packed struct (or null), not a boxed TaggedVal: it must be boxed for
     // `request`/`message` and projected back from the reply, and its box released after the call.
@@ -9404,6 +9504,128 @@ range(0, {n}).for(i => f(i))
     let (Some(a), Some(b)) = (
         live_allocs_with_leak_runtime(&prog(30), "shared_handle_a"),
         live_allocs_with_leak_runtime(&prog(240), "shared_handle_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+/// Build `source` and run it, failing if it has not exited within `secs` (a deadlock shape).
+fn run_with_timeout(source: &str, tag: &str, secs: u64) -> String {
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_to_{tag}.lin"));
+    let bin = ws.join(format!("target/lin_to_{tag}"));
+    fs::write(&src, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src);
+    assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let mut child = Command::new(&bin).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&bin);
+            panic!("program did not finish within {secs}s (deadlock?)");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let out = child.wait_with_output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(status.success(), "program failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn test_thread_pool_handle_is_released_and_shuts_down() {
+    // #415: a pool handle behind a TAG_HANDLE box had no refcount, so a local `threadPool(n)` leaked
+    // its pool and parked its worker threads forever. The last release now shuts the queue down
+    // WITHOUT blocking (workers drain what is queued, then exit, detached).
+    let output = run_with_timeout(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { threadPool, poolAsync, await } from "std/async"
+import { range, for } from "std/iter"
+
+val f = (i: Int32): Int32 =>
+  val q = threadPool(2)
+  val a = q.poolAsync(() => 40 + 2)
+  val b = q.poolAsync(() => 1)
+  val ra = await(a)
+  val rb = await(b)
+  i
+range(0, 50).for(i => f(i))
+print("ok")
+"#, "pool_basic", 30);
+    assert_eq!(output.trim(), "ok");
+}
+
+#[test]
+fn test_thread_pool_last_release_never_blocks() {
+    // The three shapes from the #417 review. A blocking last release (joining the workers) would hang
+    // each of them; the release must only signal shutdown.
+    let output = run_with_timeout(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { threadPool, poolAsync, await, shared, get, withLock } from "std/async"
+import { sleep } from "std/time"
+
+// 1. A local pool whose last reference is released at scope exit while its task is still running; the
+//    returned promise must still resolve (the queued task drains).
+val slow = (): Promise<Int32> =>
+  val q = threadPool(1)
+  q.poolAsync(() =>
+    sleep(150)
+    7
+  )
+val p = slow()
+print(toString(await(p)))
+
+// 2. A pool captured by a task submitted to itself: the env copy's reference is released ON a pool
+//    worker, possibly as the last one (a join there would wait on itself).
+val selfRef = (): Int32 =>
+  val q = threadPool(2)
+  val outer = q.poolAsync(() => q.poolAsync(() => 5))
+  val inner = await(outer)
+  1
+print(toString(selfRef()))
+
+// 3. The last release runs inside withLock while a pool task needs the same lock: blocking on that
+//    task from under the lock would deadlock.
+val s = shared(1)
+val under = (): Int32 =>
+  withLock(s, a =>
+    val q = threadPool(1)
+    val t = q.poolAsync(() => get(s))
+    0
+  )
+print(toString(under()))
+sleep(300)
+print("done")
+"#, "pool_deadlocks", 30);
+    assert_eq!(output.lines().last(), Some("done"), "{output}");
+}
+
+#[test]
+fn test_thread_pools_in_an_array_do_not_leak() {
+    // Pools held in an array are released by the array's element release (the TAG_HANDLE arm), and
+    // none of that leaks. Workers are detached, so the program waits for them to exit before it ends.
+    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await }} from "std/async"
+import {{ sleep }} from "std/time"
+import {{ range, for }} from "std/iter"
+
+val f = (i: Int32): Int32 =>
+  val pools: AnyVal[] = [threadPool(1), threadPool(2)]
+  i
+range(0, {n}).for(i => f(i))
+sleep(400)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "pools_a"),
+        live_allocs_with_leak_runtime(&prog(60), "pools_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
@@ -46234,6 +46456,69 @@ print(toString(await(t2)))
     .iter()
     .map(|s| s.to_string())
     .collect();
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, want, "asan={asan}");
+        }
+    }
+}
+
+/// Stage 9l: the generic array functions (`slice`, `unique`, `append`, `prepend`, `sort`) unbox a fresh runtime box
+/// whose shell the lowerer frees alone (the payload's reference moves to the result). The result is now a view of the
+/// box, which the pass keeps alive to its last use and then releases in full, so the class is taken. Exact verifier,
+/// ASan and the leak detector.
+#[test]
+fn test_rc_insert_unbox_of_a_shell_freed_box_is_a_view_of_the_box() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { slice, unique, append, prepend, sort, length } from "std/array"
+import { for, range } from "std/iter"
+val body = (i: Int32): Int32 =>
+  val xs = [i + 3, i, i + 3, i + 1]
+  val a = slice(xs, 1, 3)
+  val b = unique(xs)
+  val c = append(xs, 9)
+  val d = prepend(xs, 8)
+  val e = sort(xs, (p: Int32, q: Int32): Int32 => p - q)
+  length(a) + length(b) + length(c) + length(d) + length(e)
+var total = 0
+range(0, 50).for(i => total = total + body(i))
+print(toString(total))
+"#;
+    let want: Vec<String> = ["950"].iter().map(|s| s.to_string()).collect();
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, want, "asan={asan}");
+        }
+    }
+}
+
+/// Stage 9m: a module-level `val` takes over the reference it is given (codegen is a plain store; the entry scope
+/// outlives the program, so it is never released), so the store is a CONSUME for the insertion pass. Top-level
+/// strings, arrays, records and a union, read by functions, closures and the entry code itself; exact verifier, ASan
+/// and the leak detector.
+#[test]
+fn test_rc_insert_module_level_vals_take_over_the_reference_they_are_given() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { for, range } from "std/iter"
+type P = { "x": Int32, "name": String }
+type V = Int32 | String
+val base = "b${length([1, 2])}"
+val xs = [3, 4, 5]
+val p: P = { "x": 7, "name": "p${length(xs)}" }
+val v: V = "v${length(xs)}"
+val ys = xs
+val pick = (n: Int32): String => "${base}${xs[n]}${p["name"]}${toString(v)}${length(ys)}"
+val total = (n: Int32): Int32 => length(xs) + p["x"] + n
+var acc = 0
+range(0, 3).for(i => acc = acc + total(i))
+print(pick(1))
+print(toString(acc))
+print(base)
+"#;
+    let want: Vec<String> = ["b24p3v33", "33", "b2"].iter().map(|s| s.to_string()).collect();
     for asan in [false, true] {
         if let Some(out) = run_asan_case(src, asan, asan) {
             assert_eq!(out, want, "asan={asan}");

@@ -30,7 +30,8 @@ use std::alloc::{Layout, alloc};
 //     Float64 scalars are TAG_FLOAT64 with an f64-bits payload. Display formats a TAG_FLOAT32 at
 //     f32 precision (`0.1`); every numeric consumer widens it exactly via `tagged_as_f64`.
 //   TAG_PROMISE — `*LinPromise`, ATOMIC refcount (ADR-103); the last release frees it and its result.
-//   TAG_HANDLE — opaque, non-refcounted runtime handle; RC is a no-op.
+//   TAG_HANDLE — opaque runtime handle (header `{ kind, rc }`): a thread pool is atomically refcounted
+//     (the last release shuts its queue down); a worker has no count (its lifetime is `close`).
 //   TAG_SHARED — `*const SharedBox`, ATOMIC refcount via lin_shared_retain/release.
 //   TAG_STREAM — `*const StreamBox`, refcount inside the box; final drop runs auto-close.
 pub use lin_common::tags::{
@@ -337,16 +338,19 @@ pub unsafe extern "C" fn lin_unbox_uint64(p: *const u8) -> u64 {
     (*(p as *const TaggedVal)).payload
 }
 
-/// Unbox a float value as f64. Tag-aware: a TAG_FLOAT32 box (exact f32 bits) is widened
-/// exactly; anything else is read as f64 bits (TAG_FLOAT64). A Float32 consumer then fptruncs,
-/// which is exact for a TAG_FLOAT32 box.
+/// Unbox a number as f64. Tag-aware: a TAG_FLOAT32 box (exact f32 bits) is widened exactly; an
+/// INTEGER box (a whole-number JSON value such as `3` arrives as TAG_INT32) is converted to f64
+/// (unsigned tags zero-extended, signed tags sign-extended); anything else is read as f64 bits
+/// (TAG_FLOAT64). A Float32 consumer then fptruncs, which is exact for a TAG_FLOAT32 box.
 #[no_mangle]
 pub unsafe extern "C" fn lin_unbox_float64(p: *const u8) -> f64 {
     let tv = p as *const TaggedVal;
-    if (*tv).tag == TAG_FLOAT32 {
-        f32::from_bits((*tv).payload as u32) as f64
-    } else {
-        f64::from_bits((*tv).payload)
+    match (*tv).tag {
+        TAG_FLOAT64 => f64::from_bits((*tv).payload),
+        TAG_FLOAT32 => f32::from_bits((*tv).payload as u32) as f64,
+        TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 => (*tv).payload as i64 as f64,
+        TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64 => (*tv).payload as f64,
+        _ => f64::from_bits((*tv).payload),
     }
 }
 
@@ -864,6 +868,7 @@ unsafe fn lin_tagged_release_slow(p: *mut u8) {
         TAG_RECORD => crate::sealed::lin_sealed_release_self(payload as *mut u8),
         TAG_SHARED => crate::shared::lin_shared_release_box(payload as *const u8),
         TAG_PROMISE => crate::async_rt::lin_promise_release(payload as *const u8),
+        TAG_HANDLE => crate::async_rt::handle_release(payload as *const u8),
         TAG_STREAM => crate::stream::lin_stream_release_box(payload as *const u8),
         // Opaque arbitrary-precision/decimal handles (std/bignum, std/decimal).
         TAG_BIGNUM => crate::bignum::lin_bignum_release_box(payload as *const u8),
@@ -914,6 +919,7 @@ pub(crate) unsafe fn retain_tagged_payload(tv: &TaggedVal) {
         TAG_PROMISE => {
             crate::async_rt::lin_promise_retain(payload as *const u8);
         }
+        TAG_HANDLE => crate::async_rt::handle_retain(payload as *const u8),
         TAG_STREAM => {
             crate::stream::lin_stream_retain_box(payload as *const u8);
         }
@@ -951,6 +957,7 @@ pub unsafe fn release_tagged_payload_pub(tv: &TaggedVal) {
         TAG_FUNCTION => crate::memory::lin_closure_release(payload as *mut u8),
         TAG_SHARED => crate::shared::lin_shared_release_box(payload as *const u8),
         TAG_PROMISE => crate::async_rt::lin_promise_release(payload as *const u8),
+        TAG_HANDLE => crate::async_rt::handle_release(payload as *const u8),
         TAG_STREAM => crate::stream::lin_stream_release_box(payload as *const u8),
         TAG_BIGNUM => crate::bignum::lin_bignum_release_box(payload as *const u8),
         TAG_DECIMAL => crate::decimal::lin_decimal_release_box(payload as *const u8),
