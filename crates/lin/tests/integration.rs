@@ -9042,6 +9042,44 @@ range(0, {n}).for(i => f(i))
 }
 
 #[test]
+fn test_thread_pool_handle_is_released_and_shuts_down() {
+    // #415: a pool handle behind a TAG_HANDLE box had no refcount, so a local `threadPool(n)` leaked
+    // its pool (queue, join handles, memory) and parked its worker threads forever. The last
+    // release now shuts the queue down (queued tasks drain, workers exit) and frees the pool.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { threadPool, poolAsync, await } from "std/async"
+import { range, for } from "std/iter"
+
+val f = (i: Int32): Int32 =>
+  val q = threadPool(2)
+  val a = q.poolAsync(() => 40 + 2)
+  val b = q.poolAsync(() => 1)
+  val ra = await(a)
+  val rb = await(b)
+  i
+range(0, 50).for(i => f(i))
+print("ok")
+"#);
+    assert_eq!(output, vec!["ok"]);
+    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+val f = (i: Int32): Int32 =>
+  val q = threadPool(2)
+  val p = q.poolAsync(() => 41 + 1)
+  val r = await(p)
+  i
+range(0, {n}).for(i => f(i))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(20), "pool_a"),
+        live_allocs_with_leak_runtime(&prog(120), "pool_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+#[test]
 fn test_with_lock_forwarding_callback_does_not_leak() {
     // A callback returning the borrowed inner value forwards the same shell with its payload
     // retained; that reference and the unboxed result shell must both be reclaimed.
