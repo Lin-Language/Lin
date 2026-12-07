@@ -8789,6 +8789,52 @@ range(0, {n}).for(i => withLock(c, a => a))
     assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): per-call leak");
 }
 
+/// #422: closures stored in `AnyVal` / union slots, cloned into arrays and objects, and partially
+/// applied, in a loop. A boxed function owns its closure reference (clone retains, release drops).
+fn boxed_function_leak_prog(n: u32) -> String {
+    format!(r#"import {{ range, for }} from "std/iter"
+import {{ push }} from "std/array"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+type F = (Int32) => Int32
+val apply = (f: F, x: Int32): Int32 => f(x)
+val store = (i: Int32): Int32 =>
+  val k = i + 1
+  val fn: F = x => x + k
+  val a: AnyVal = fn
+  val u: Int32 | F = fn
+  var arr: AnyVal[] = []
+  arr.push(a)
+  arr.push(a)
+  var us: (Int32 | F)[] = []
+  us.push(u)
+  val rec = {{ "f": a, "g": u }}
+  val part = apply(fn,)
+  part(1) + 1
+var t = 0
+range(0, {n}).for(i => t = t + store(i))
+print(toString(t > 0))
+"#)
+}
+
+#[test]
+fn test_boxed_function_values_do_not_leak_per_iteration() {
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&boxed_function_leak_prog(50), "boxfn_a"),
+        live_allocs_with_leak_runtime(&boxed_function_leak_prog(400), "boxfn_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): a boxed function leaked its closure");
+}
+
+#[test]
+fn test_boxed_function_values_under_asan_and_leak_detector() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(&boxed_function_leak_prog(200), asan, asan) {
+            assert_eq!(out, vec!["true"], "asan={asan}");
+        }
+    }
+}
+
 #[test]
 fn test_shared_unsealed_object_get_and_with_lock_do_not_leak_per_call() {
     // An unsealed-object result is forced to a retained map: the whole box (not just its shell) must
