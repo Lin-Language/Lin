@@ -8439,6 +8439,43 @@ print(toString(reply))
     assert_eq!(output, vec!["42"]);
 }
 
+/// #433: a worker handler created inside (or as the argument of) a combinator callback must still get a
+/// PRIVATE copy of an outer `var`'s cell (CAP_CELL), never the parent's borrowed pointer (CAP_NONE). The
+/// safe-callback context is cleared inside a closure body and `for` over a call-shaped callback is a
+/// specialised (non-intrinsic) call, so the handler is never lowered under `safe_callback_depth > 0`.
+#[test]
+fn test_worker_handler_inside_a_for_callback_keeps_a_private_var_cell() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { worker, request, close } from "std/async"
+
+val mk = (w: AnyVal): (Int32) => Null => (i: Int32) => null
+
+val run = (): Int32 =>
+  var total = 0
+  range(0, 2).for(i =>
+    val w = worker(n =>
+      total = total + n
+      total, () => null)
+    print(toString(request(w, 5)))
+    print(toString(request(w, 5)))
+    close(w)
+  )
+  range(0, 1).for(mk(worker(n =>
+    total = total + n
+    total, () => null)))
+  total
+print(toString(run()))
+"#;
+    for asan in [false, true] {
+        // Leak detection off: the second worker is deliberately never closed.
+        if let Some(output) = run_asan_case(src, asan, false) {
+            assert_eq!(output, vec!["5", "10", "5", "10", "0"], "asan={asan}");
+        }
+    }
+}
+
 #[test]
 fn test_worker_stateful_var_capture() {
     // A worker handler may close over `var` (§24.6.4): the accumulator state is confined to
