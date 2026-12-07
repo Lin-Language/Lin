@@ -29,7 +29,7 @@
 //! conversion, ...) leaves the class to the lowerer's hand-placed RC, exactly as before. Migration is
 //! therefore construct by construct: widen the tables, delete the corresponding lowerer path.
 //!
-//! Gate: ON by default; `LIN_RC_INSERT=0` selects the legacy hand-placed path. The pass strips the lowerer's retains and releases of the classes it takes.
+//! The pass always runs (there is no opt-out). It strips the lowerer's retains and releases of the classes it takes.
 //! `LIN_RC_INSERT_STATS=1` prints how many classes were taken and why the rest were not.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -59,11 +59,6 @@ pub fn dump_final_if_requested(module: &LinModule) {
             }
         }
     }
-}
-
-pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LIN_RC_INSERT").map(|v| v != "0").unwrap_or(true))
 }
 
 #[derive(Default, Debug)]

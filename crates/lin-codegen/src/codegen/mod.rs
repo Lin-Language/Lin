@@ -509,9 +509,7 @@ impl<'ctx> Codegen<'ctx> {
         // By this point `self.import_named_convs` already contains all previously compiled
         // imports' conventions (they are extended above, before this call). The compilation
         // order follows the import graph, so dependencies are compiled before dependents.
-        if lin_ir::rc_insert::enabled() {
-            lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, false);
-        }
+        lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, false);
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
         // their Retain/Release emission (imports get the same analysis as the main module).

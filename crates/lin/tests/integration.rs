@@ -42358,23 +42358,23 @@ print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
     );
 }
 
-/// Compile and run with the ownership insertion pass on (`LIN_RC_INSERT=1`, ADR-126) and the exact
+/// Compile and run with the ownership insertion pass (ADR-126) and the exact
 /// verifier checking its output. With `asan`, the program is also instrumented and linked against the
 /// mimalloc-free ASan runtime (so a use-after-free is reported rather than silently reusing memory);
 /// returns `None` (test skipped) when that runtime has not been built (`scripts/build-asan-runtime.sh`).
 fn run_rc_insert(source: &str, asan: bool) -> Option<Vec<String>> {
-    run_asan_case(source, asan, true, false)
+    run_asan_case(source, asan, false)
 }
 
 /// [`run_rc_insert`] with the pass switchable (`insert: false` is the default build) and ASan's leak
 /// detector optional (`leaks`: a leak fails the run).
-fn run_asan_case(source: &str, asan: bool, insert: bool, leaks: bool) -> Option<Vec<String>> {
-    run_asan_case_lib(source, None, asan, insert, leaks)
+fn run_asan_case(source: &str, asan: bool, leaks: bool) -> Option<Vec<String>> {
+    run_asan_case_lib(source, None, asan, leaks)
 }
 
 /// [`run_asan_case`] with an imported user module: `lib` is written next to the program and `{LIB}` in
 /// `source` is its import path (`"./{LIB}"`).
-fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, insert: bool, leaks: bool) -> Option<Vec<String>> {
+fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, leaks: bool) -> Option<Vec<String>> {
     let ws = workspace_root();
     if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
         eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
@@ -42390,11 +42390,7 @@ fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, insert: bool, 
     }
     fs::write(&src_path, source.replace("{LIB}", &lib_name)).unwrap();
     let mut cmd = lin_cmd();
-    // `insert: false` is the legacy hand-placed path (`LIN_RC_INSERT=0`), the default being the insertion pass
-    cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
-    if insert {
-        cmd.env("LIN_VERIFY_RC", "exact");
-    }
+    cmd.env("LIN_VERIFY_RC", "exact");
     if asan {
         // `lin_cmd()` points `LIN_RUNTIME_LIB` at the mimalloc runtime, which `lin build` prefers over the
         // ASan one: drop it so the ASan runtime (mimalloc-free, instrumented) is what gets linked.
@@ -42465,7 +42461,7 @@ print(h([1, 2, 3], [4], 4))
     ];
     for (src, want) in cases {
         for asan in [false, true] {
-            if let Some(output) = run_asan_case(src, asan, true, asan) {
+            if let Some(output) = run_asan_case(src, asan, asan) {
                 assert_eq!(output, want, "{src}");
             }
         }
@@ -42497,11 +42493,9 @@ val cellCase = (n: Int32): Int32 =>
 cellCase(1)
 "#;
     for (src, want) in [(global, "a1"), (cell, "c1")] {
-        for insert in [false, true] {
-            for asan in [false, true] {
-                if let Some(output) = run_asan_case(src, asan, insert, false) {
-                    assert_eq!(output, vec![want], "insert={insert} asan={asan}\n{src}");
-                }
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case(src, asan, false) {
+                assert_eq!(output, vec![want], " asan={asan}\n{src}");
             }
         }
     }
@@ -42523,7 +42517,7 @@ val f = (n: Int32): Int32 =>
 f(1)
 "#;
     for asan in [false, true] {
-        if let Some(output) = run_asan_case(src, asan, true, asan) {
+        if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, vec!["a1"]);
         }
     }
@@ -42626,11 +42620,9 @@ run(1)
     let cases: [(&str, Option<&str>, &str); 4] =
         [(imported, Some(lib), "a1"), (alias, None, "b1"), (plain_global, None, "c1"), (plain_cell, None, "e1")];
     for (src, l, want) in cases {
-        for insert in [false, true] {
-            for asan in [false, true] {
-                if let Some(output) = run_asan_case_lib(src, l, asan, insert, false) {
-                    assert_eq!(output, vec![want], "insert={insert} asan={asan}\n{src}");
-                }
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case_lib(src, l, asan, false) {
+                assert_eq!(output, vec![want], " asan={asan}\n{src}");
             }
         }
     }
@@ -42654,7 +42646,7 @@ val g = f(1)
 g()
 "#;
     for asan in [false, true] {
-        if let Some(output) = run_asan_case(src, asan, true, asan) {
+        if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, vec!["a1"]);
         }
     }
@@ -42691,12 +42683,10 @@ total(1)
 "#;
     let mut reference: Option<Vec<String>> = None;
     for asan in [false, true] {
-        for insert in [false, true] {
-            if let Some(output) = run_asan_case(src, asan, insert, asan) {
-                match &reference {
-                    None => reference = Some(output),
-                    Some(r) => assert_eq!(&output, r, "insert={insert} asan={asan}"),
-                }
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            match &reference {
+                None => reference = Some(output),
+                Some(r) => assert_eq!(&output, r, " asan={asan}"),
             }
         }
     }
@@ -42766,13 +42756,11 @@ print(uu(mkU(2), mkU(4), 6))
 "#;
     for src in [swap_arrays, rotate, strings, records_unions] {
         let mut reference: Option<Vec<String>> = None;
-        for insert in [false, true] {
-            for asan in [false, true] {
-                if let Some(output) = run_asan_case(src, asan, insert, false) {
-                    match &reference {
-                        None => reference = Some(output),
-                        Some(r) => assert_eq!(&output, r, "insert={insert} asan={asan}\n{src}"),
-                    }
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case(src, asan, false) {
+                match &reference {
+                    None => reference = Some(output),
+                    Some(r) => assert_eq!(&output, r, " asan={asan}\n{src}"),
                 }
             }
         }
@@ -42857,26 +42845,23 @@ print("${run(1)}")
 "#;
     let ws = workspace_root();
     for (idx, src) in [record_into_union_map, push_through_map_of_arrays, nullish_default_of_a_record, var_assigned_before_tail_call].iter().enumerate() {
-        for insert in [false, true] {
-            let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-            let bin_path = ws.join(format!("target/lin_test_{}", id));
-            fs::write(&src_path, src).unwrap();
-            let mut cmd = lin_cmd();
-            cmd.env("LIN_VERIFY_RC", "exact");
-            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
-            let compile = cmd
-                .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-                .current_dir(&ws)
-                .output()
-                .expect("failed to invoke lin binary — run `cargo build -p lin` first");
-            let _ = fs::remove_file(&src_path);
-            let stderr = String::from_utf8_lossy(&compile.stderr).to_string();
-            assert!(compile.status.success(), "case {idx} insert={insert}: the exact verifier rejected it:\n{stderr}");
-            let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
-            let _ = fs::remove_file(&bin_path);
-            assert!(out.status.success(), "case {idx} insert={insert}: binary failed");
-        }
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+        let bin_path = ws.join(format!("target/lin_test_{}", id));
+        fs::write(&src_path, src).unwrap();
+        let mut cmd = lin_cmd();
+        cmd.env("LIN_VERIFY_RC", "exact");
+        let compile = cmd
+            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+        let _ = fs::remove_file(&src_path);
+        let stderr = String::from_utf8_lossy(&compile.stderr).to_string();
+        assert!(compile.status.success(), "case {idx}: the exact verifier rejected it:\n{stderr}");
+        let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+        let _ = fs::remove_file(&bin_path);
+        assert!(out.status.success(), "case {idx}: binary failed");
     }
 }
 
@@ -42899,10 +42884,8 @@ val run = (k: Int32): Int32 =>
 range(0, 200).for(i => run(i))
 print("done")
 "#;
-    for insert in [false, true] {
-        if let Some(output) = run_asan_case(src, true, insert, true) {
-            assert_eq!(output, vec!["done"], "insert={insert}");
-        }
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, vec!["done"], "");
     }
 }
 
@@ -42955,10 +42938,8 @@ range(0, 200).for(i => run(i))
 print("done")
 "#;
     for src in [receivers, maps] {
-        for insert in [false, true] {
-            if let Some(output) = run_asan_case(src, true, insert, true) {
-                assert_eq!(output, vec!["done"], "insert={insert}\n{src}");
-            }
+        if let Some(output) = run_asan_case(src, true, true) {
+            assert_eq!(output, vec!["done"], "\n{src}");
         }
     }
 }
@@ -42999,40 +42980,36 @@ print("done")
 "#;
     let ws = workspace_root();
     for src in [nullable_into_dynamic, nullable_typed] {
-        for insert in [false, true] {
-            let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-            fs::write(&src_path, src).unwrap();
-            let mut cmd = lin_cmd();
-            cmd.env("LIN_VERIFY_RC", "exact");
-            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
-            let out = cmd
-                .args(["check", src_path.to_str().unwrap()])
-                .current_dir(&ws)
-                .output()
-                .expect("failed to invoke lin binary");
-            let _ = fs::remove_file(&src_path);
-            assert!(out.status.success(), "check failed: {}", String::from_utf8_lossy(&out.stderr));
-            if let Some(output) = run_asan_case(src, true, insert, true) {
-                assert_eq!(output, vec!["done"], "insert={insert}\n{src}");
-            }
-            // the exact verifier runs on `build`: `run_asan_case` only enables it with the pass on, so build once more
-            let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-            let bin_path = ws.join(format!("target/lin_test_{}", id));
-            fs::write(&src_path, src).unwrap();
-            let mut cmd = lin_cmd();
-            cmd.env("LIN_VERIFY_RC", "exact");
-            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
-            let out = cmd
-                .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-                .current_dir(&ws)
-                .output()
-                .expect("failed to invoke lin binary");
-            let _ = fs::remove_file(&src_path);
-            let _ = fs::remove_file(&bin_path);
-            assert!(out.status.success(), "insert={insert}: the exact verifier rejected it:\n{}", String::from_utf8_lossy(&out.stderr));
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+        fs::write(&src_path, src).unwrap();
+        let mut cmd = lin_cmd();
+        cmd.env("LIN_VERIFY_RC", "exact");
+        let out = cmd
+            .args(["check", src_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&src_path);
+        assert!(out.status.success(), "check failed: {}", String::from_utf8_lossy(&out.stderr));
+        if let Some(output) = run_asan_case(src, true, true) {
+            assert_eq!(output, vec!["done"], "\n{src}");
         }
+        // the exact verifier runs on `build`: `run_asan_case` only enables it with the pass on, so build once more
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+        let bin_path = ws.join(format!("target/lin_test_{}", id));
+        fs::write(&src_path, src).unwrap();
+        let mut cmd = lin_cmd();
+        cmd.env("LIN_VERIFY_RC", "exact");
+        let out = cmd
+            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&src_path);
+        let _ = fs::remove_file(&bin_path);
+        assert!(out.status.success(), ": the exact verifier rejected it:\n{}", String::from_utf8_lossy(&out.stderr));
     }
 }
 
@@ -43087,12 +43064,10 @@ use(2)
     for src in [phi, identity, read_only] {
         let mut reference: Option<Vec<String>> = None;
         for asan in [false, true] {
-            for insert in [false, true] {
-                if let Some(output) = run_asan_case(src, asan, insert, asan) {
-                    match &reference {
-                        None => reference = Some(output),
-                        Some(r) => assert_eq!(&output, r, "insert={insert} asan={asan}\n{src}"),
-                    }
+            if let Some(output) = run_asan_case(src, asan, asan) {
+                match &reference {
+                    None => reference = Some(output),
+                    Some(r) => assert_eq!(&output, r, " asan={asan}\n{src}"),
                 }
             }
         }
@@ -43142,10 +43117,8 @@ f()
 "#;
     for (src, want) in [(rmw, vec!["50"]), (reassign, vec!["1", "1"])] {
         for asan in [false, true] {
-            for insert in [false, true] {
-                if let Some(output) = run_asan_case(src, asan, insert, asan) {
-                    assert_eq!(output, want, "insert={insert} asan={asan}\n{src}");
-                }
+            if let Some(output) = run_asan_case(src, asan, asan) {
+                assert_eq!(output, want, " asan={asan}\n{src}");
             }
         }
     }
@@ -43196,10 +43169,8 @@ f()
 "#;
     for (src, want) in [(alias, vec!["a1"]), (looped, vec!["b1", "5", "5"]), (chain, vec!["c1", "[\"c1\"]"])] {
         for asan in [false, true] {
-            for insert in [false, true] {
-                if let Some(output) = run_asan_case(src, asan, insert, false) {
-                    assert_eq!(output, want, "insert={insert} asan={asan}\n{src}");
-                }
+            if let Some(output) = run_asan_case(src, asan, false) {
+                assert_eq!(output, want, " asan={asan}\n{src}");
             }
         }
     }
@@ -43209,12 +43180,12 @@ f()
 /// exact verifier, ASan and the leak detector; the output must be identical and the run clean. The ASan half is
 /// skipped when the ASan runtime has not been built.
 fn assert_union_case(source: &str) {
-    let base = run_asan_case(source, false, false, false).expect("default build");
-    if let Some(ins) = run_asan_case(source, true, true, true) {
+    let base = run_asan_case(source, false, false).expect("default build");
+    if let Some(ins) = run_asan_case(source, true, true) {
         assert_eq!(base, ins);
     }
     // and the pass on its own (the exact verifier is on), without ASan
-    assert_eq!(base, run_asan_case(source, false, true, false).expect("insert build"));
+    assert_eq!(base, run_asan_case(source, false, false).expect("insert build"));
 }
 
 /// Boxed unions as classes: a union parameter returned / stored / passed on, alias boxes of heap payloads returned and
@@ -43528,11 +43499,9 @@ f()
         (looped, None, vec!["1", "2", "2", "3", "3", "4"]),
     ];
     for (src, l, want) in cases {
-        for insert in [false, true] {
-            for asan in [false, true] {
-                if let Some(output) = run_asan_case_lib(src, l, asan, insert, false) {
-                    assert_eq!(output, want, "insert={insert} asan={asan}\n{src}");
-                }
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case_lib(src, l, asan, false) {
+                assert_eq!(output, want, " asan={asan}\n{src}");
             }
         }
     }
@@ -43602,11 +43571,9 @@ f()
         (in_place, None, vec!["1", "5", "1", "10"]),
     ];
     for (src, l, want) in cases {
-        for insert in [false, true] {
-            for asan in [false, true] {
-                if let Some(output) = run_asan_case_lib(src, l, asan, insert, false) {
-                    assert_eq!(output, want, "insert={insert} asan={asan}\n{src}");
-                }
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case_lib(src, l, asan, false) {
+                assert_eq!(output, want, " asan={asan}\n{src}");
             }
         }
     }
@@ -43639,13 +43606,11 @@ val run = (n: Int32): Int32 =>
 
 print(toString(run(1)))
 "#;
-    let base = run_asan_case(src, false, false, false).expect("default build");
-    for insert in [false, true] {
-        if let Some(out) = run_asan_case(src, true, insert, false) {
-            assert_eq!(base, out, "insert={insert}");
-        }
+    let base = run_asan_case(src, false, false).expect("default build");
+    if let Some(out) = run_asan_case(src, true, false) {
+        assert_eq!(base, out, "");
     }
-    assert_eq!(base, run_asan_case(src, false, true, false).expect("insert build"));
+    assert_eq!(base, run_asan_case(src, false, false).expect("insert build"));
 }
 
 /// Boxed unions as classes in self-tail-calling functions: swapped parameters, a parameter passed through then
@@ -43715,10 +43680,10 @@ val dup = (a: V, b: V, n: Int32): V =>
 print(toString(dup("p", "q", 3)))
 print(toString(dup("p", "q", 0)))
 "#;
-    if let Some(out) = run_asan_case(src, true, true, true) {
+    if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, vec!["d1", "q"]);
     }
-    assert_eq!(run_asan_case(src, false, true, false).expect("insert build"), vec!["d1", "q"]);
+    assert_eq!(run_asan_case(src, false, false).expect("insert build"), vec!["d1", "q"]);
 }
 
 /// Union `var` cells and a mutable union global: a cell read before and after a write through a closure, a read in a
@@ -43819,13 +43784,11 @@ val run = (n: Int32): Int32 =>
   length(ws) + length(ks)
 print(toString(run(1)))
 "#;
-    let base = run_asan_case_lib(main, Some(lib), false, false, false).expect("default build");
-    for insert in [false, true] {
-        if let Some(out) = run_asan_case_lib(main, Some(lib), true, insert, false) {
-            assert_eq!(base, out, "insert={insert}");
-        }
+    let base = run_asan_case_lib(main, Some(lib), false, false).expect("default build");
+    if let Some(out) = run_asan_case_lib(main, Some(lib), true, false) {
+        assert_eq!(base, out, "");
     }
-    assert_eq!(base, run_asan_case_lib(main, Some(lib), false, true, false).expect("insert build"));
+    assert_eq!(base, run_asan_case_lib(main, Some(lib), false, false).expect("insert build"));
 }
 
 /// Review of #358: a union cell read that is RETURNED (directly, through a narrowing `match` arm, through a phi, or inside an
@@ -43906,10 +43869,8 @@ val body = (i: Int32): Null =>
 val reps = if length(args()) == 0 then 1 else length(args()[0])
 range(0, reps).for(i => body(i))
 "#;
-    for insert in [false, true] {
-        if let Some(out) = run_asan_case(SRC, true, insert, true) {
-            let _ = out;
-        }
+    if let Some(out) = run_asan_case(SRC, true, true) {
+        let _ = out;
     }
 }
 
@@ -43931,10 +43892,8 @@ val body = (i: Int32): Null =>
 val reps = if length(args()) == 0 then 1 else length(args()[0])
 range(0, reps).for(i => body(i))
 "#;
-    for insert in [false, true] {
-        if let Some(out) = run_asan_case(SRC, true, insert, true) {
-            let _ = out;
-        }
+    if let Some(out) = run_asan_case(SRC, true, true) {
+        let _ = out;
     }
 }
 
@@ -43955,10 +43914,8 @@ range(0, reps).for(i =>
   null
 )
 "#;
-    for insert in [false, true] {
-        if let Some(out) = run_asan_case(SRC, true, insert, true) {
-            let _ = out;
-        }
+    if let Some(out) = run_asan_case(SRC, true, true) {
+        let _ = out;
     }
 }
 
@@ -43978,7 +43935,7 @@ val body = (i: Int32): Null =>
 val reps = if length(args()) == 0 then 1 else length(args()[0])
 range(0, reps).for(i => body(i))
 "#;
-    if let Some(out) = run_asan_case(SRC, true, true, true) {
+    if let Some(out) = run_asan_case(SRC, true, true) {
         let _ = out;
     }
 }
@@ -44001,9 +43958,7 @@ val body = (i: Int32): Null =>
 val reps = if length(args()) == 0 then 1 else length(args()[0])
 range(0, reps).for(i => body(i))
 "#;
-    for insert in [false, true] {
-        let _ = run_asan_case(SRC, true, insert, true);
-    }
+    let _ = run_asan_case(SRC, true, true);
 }
 
 /// #368: `([a, b]: [P, P])`: the sealed-record elements of a boxed tuple are projected into fresh +1 structs the bindings own. ASan with the leak detector, default path and the pass.
@@ -44026,9 +43981,7 @@ val body = (i: Int32): Null =>
 val reps = if length(args()) == 0 then 1 else length(args()[0])
 range(0, reps).for(i => body(i))
 "#;
-    for insert in [false, true] {
-        let _ = run_asan_case(SRC, true, insert, true);
-    }
+    let _ = run_asan_case(SRC, true, true);
 }
 
 /// #371: a generic wrapper `{ "v": T }` instantiated with `P | Null`: the read `w["v"]` of an open record field is projected into
@@ -44051,11 +44004,9 @@ val f = (): Null =>
 f()
 "#;
     let want = vec![r#"v1 {"x": 2, "name": "q"}"#.to_string()];
-    for insert in [false, true] {
-        assert_eq!(run_asan_case(SRC, false, insert, false).expect("build"), want, "insert={insert}");
-        if let Some(out) = run_asan_case(SRC, true, insert, true) {
-            assert_eq!(out, want, "asan insert={insert}");
-        }
+    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want, "");
+    if let Some(out) = run_asan_case(SRC, true, true) {
+        assert_eq!(out, want, "asan");
     }
 }
 
@@ -44090,14 +44041,12 @@ print(toString(h("world${length([1])}")))
 print(toString(h(7)))
 print(toString(ap((x: AnyVal): AnyVal => frozen(x), "via${length([1,2])}")))
 "#;
-    let base = run_asan_case(SRC, false, false, false).expect("default build");
+    let base = run_asan_case(SRC, false, false).expect("default build");
     assert_eq!(base.len(), 7, "{base:?}");
-    for insert in [false, true] {
-        if let Some(out) = run_asan_case(SRC, true, insert, false) {
-            assert_eq!(base, out, "insert={insert}");
-        }
+    if let Some(out) = run_asan_case(SRC, true, false) {
+        assert_eq!(base, out, "");
     }
-    assert_eq!(base, run_asan_case(SRC, false, true, false).expect("insert build"));
+    assert_eq!(base, run_asan_case(SRC, false, false).expect("insert build"));
 
 }
 
@@ -44120,9 +44069,7 @@ val body = (i: Int32): Null =>
 val reps = if length(args()) == 0 then 1 else length(args()[0])
 range(0, reps).for(i => body(i))
 "#;
-    for insert in [false, true] {
-        let _ = run_asan_case(SRC, true, insert, true);
-    }
+    let _ = run_asan_case(SRC, true, true);
 }
 
 /// Review of #358: an open-record `P | Null` field read through a literal-union key (`k: "a" | "b"`) projects a fresh +1 like a `String` key; the lowering and the exact model agree on the key set (one record leaked per call). ASan with the leak detector, default path and the pass.
@@ -44146,9 +44093,7 @@ val body = (i: Int32): Null =>
 val reps = if length(args()) == 0 then 1 else length(args()[0])
 range(0, reps).for(i => body(i))
 "#;
-    for insert in [false, true] {
-        let _ = run_asan_case(SRC, true, insert, true);
-    }
+    let _ = run_asan_case(SRC, true, true);
 }
 
 #[test]
@@ -44353,7 +44298,7 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
 "#;
     let want2: Vec<String> = ["2", "true"].iter().map(|s| s.to_string()).collect();
     for (src, want) in [(src, want), (src2, want2)] {
-        for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
+        for asan in [false, true] {
             if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
                 eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
                 continue;
@@ -44363,7 +44308,6 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
             let bin_path = ws.join(format!("target/lin_test_{}", id));
             fs::write(&src_path, src).unwrap();
             let mut cmd = lin_cmd();
-            cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
             if asan {
                 cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
             }
@@ -44375,7 +44319,7 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
             let _ = fs::remove_file(&src_path);
             assert!(
                 compile.status.success(),
-                "build failed (asan={asan} insert={insert}):\nstderr: {}",
+                "build failed (asan={asan}):\nstderr: {}",
                 String::from_utf8_lossy(&compile.stderr)
             );
             let out = std::process::Command::new(&bin_path)
@@ -44385,11 +44329,11 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
             let _ = fs::remove_file(&bin_path);
             assert!(
                 out.status.success(),
-                "binary failed (asan={asan} insert={insert}): {}",
+                "binary failed (asan={asan}): {}",
                 String::from_utf8_lossy(&out.stderr)
             );
             let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
-            assert_eq!(got, want, "asan={asan} insert={insert}");
+            assert_eq!(got, want, "asan={asan}");
         }
     }
 
@@ -44422,11 +44366,9 @@ val reps = if length(args()) == 0 then 1 else length(args()[0])
 range(0, reps).for(i => body(i))
 "#;
     let want = vec!["2".to_string()];
-    for insert in [false, true] {
-        assert_eq!(run_asan_case(SRC, false, insert, false).expect("build"), want, "insert={insert}");
-        if let Some(out) = run_asan_case(SRC, true, insert, true) {
-            assert_eq!(out, want, "asan insert={insert}");
-        }
+    assert_eq!(run_asan_case(SRC, false, false).expect("build"), want, "");
+    if let Some(out) = run_asan_case(SRC, true, true) {
+        assert_eq!(out, want, "asan");
     }
 }
 
@@ -44500,9 +44442,9 @@ val viaMatch = (): Null =>
   null
 viaMatch()
 "#;
-    for (asan, insert) in [(true, false), (true, true)] {
-        if let Some(out) = run_asan_case(src, asan, insert, true) {
-            assert_eq!(out, vec!["3".to_string()], "asan={asan} insert={insert}");
+    for asan in [true] {
+        if let Some(out) = run_asan_case(src, asan, true) {
+            assert_eq!(out, vec!["3".to_string()], "asan={asan}");
         }
     }
 }
@@ -44526,9 +44468,9 @@ val m: { String: { String: Addr | Null } | Null } = { "a": { "b": { "street": "s
 nested(m)
 "#;
     let want: Vec<String> = ["s1", "s1"].iter().map(|s| s.to_string()).collect();
-    for (asan, insert) in [(true, false), (true, true)] {
-        if let Some(out) = run_asan_case(src, asan, insert, true) {
-            assert_eq!(out, want, "asan={asan} insert={insert}");
+    for asan in [true] {
+        if let Some(out) = run_asan_case(src, asan, true) {
+            assert_eq!(out, want, "asan={asan}");
         }
     }
 }
@@ -44600,7 +44542,7 @@ chain({ "name": "n", "addr": { "street": "main" } })
 chain({ "name": "n", "addr": null })
 "#;
     let want: Vec<String> = ["main", "a", "main", "main", "null", "main", "main", "null", "null", "main", "null"].iter().map(|s| s.to_string()).collect();
-    for (asan, insert) in [(false, false), (false, true), (true, false), (true, true)] {
+    for asan in [false, true] {
         // Exact ownership verifier and (under ASan) the leak detector: the union-receiver read is a fresh +1 raw nullable struct.
         let ws = workspace_root();
         if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
@@ -44612,7 +44554,6 @@ chain({ "name": "n", "addr": null })
         fs::write(&src_path, src).unwrap();
         let mut cmd = lin_cmd();
         cmd.env("LIN_VERIFY_RC", "exact");
-        cmd.env("LIN_RC_INSERT", if insert { "1" } else { "0" });
         if asan {
             cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
         }
@@ -44622,14 +44563,14 @@ chain({ "name": "n", "addr": null })
             .output()
             .expect("failed to invoke lin binary");
         let _ = fs::remove_file(&src_path);
-        assert!(compile.status.success(), "build failed (asan={asan} insert={insert}): {}", String::from_utf8_lossy(&compile.stderr));
+        assert!(compile.status.success(), "build failed (asan={asan}): {}", String::from_utf8_lossy(&compile.stderr));
         let out = std::process::Command::new(&bin_path)
             .env("ASAN_OPTIONS", if asan { "detect_leaks=1" } else { "detect_leaks=0" })
             .output()
             .expect("failed to run binary");
         let _ = fs::remove_file(&bin_path);
-        assert!(out.status.success(), "binary failed (asan={asan} insert={insert}): {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "binary failed (asan={asan}): {}", String::from_utf8_lossy(&out.stderr));
         let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
-        assert_eq!(got, want, "asan={asan} insert={insert}");
+        assert_eq!(got, want, "asan={asan}");
     }
 }

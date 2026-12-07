@@ -537,7 +537,6 @@ fn instr_is_interference(
         // element view), leaving the retain as the only thing keeping `temp` alive. Hand placement
         // always released a parent after its children; the insertion pass (`rc_insert`) releases it at
         // its last use, so for a function the pass placed (`rc_inserted`) every release is interference.
-        // (Not applied to the legacy `LIN_RC_INSERT=0` hand-placed IR: the stricter rule would add runtime releases there.)
         Instruction::Release { val, .. }
         | Instruction::ReleaseIfDistinct { val, .. }
         | Instruction::ReleaseRawIfDistinct { val, .. }
