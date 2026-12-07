@@ -623,7 +623,16 @@ impl<'ctx> Codegen<'ctx> {
                     // struct) and drop the box, else `get(sh)["v"]` reads the box as a struct.
                     self.finish_owned_box_result(tagged, ret_ty)
                 } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
-                    self.unbox_tagged_val_to_type(tagged, ret_ty)
+                    // The runtime returned a fresh owned box. The unboxed value carries its own +1
+                    // (a sealed record is a fresh projection), so reclaim the box: just the 16-byte
+                    // shell for a plain payload-unwrap, the whole box for a projected sealed record.
+                    let v = self.unbox_tagged_val_to_type(tagged, ret_ty);
+                    if matches!(ret_ty, Type::Object { .. }) && Self::sealed_scalar_fields(ret_ty).is_some() {
+                        self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                    } else {
+                        self.free_indirect_ret_shell(tagged, ret_ty);
+                    }
+                    v
                 } else { tagged }
             }
             // set(s, v) → lin_shared_set(s, boxed v) → Null.
@@ -654,7 +663,16 @@ impl<'ctx> Codegen<'ctx> {
                 if Self::nullable_sealed_record_type(ret_ty).is_some() {
                     self.finish_owned_box_result(tagged, ret_ty)
                 } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
-                    self.unbox_tagged_val_to_type(tagged, ret_ty)
+                    // The runtime returned a fresh owned box. The unboxed value carries its own +1
+                    // (a sealed record is a fresh projection), so reclaim the box: just the 16-byte
+                    // shell for a plain payload-unwrap, the whole box for a projected sealed record.
+                    let v = self.unbox_tagged_val_to_type(tagged, ret_ty);
+                    if matches!(ret_ty, Type::Object { .. }) && Self::sealed_scalar_fields(ret_ty).is_some() {
+                        self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                    } else {
+                        self.free_indirect_ret_shell(tagged, ret_ty);
+                    }
+                    v
                 } else { tagged }
             }
             // frozen(v) → deep immortal seal of v's graph; returns v with its ORIGINAL type

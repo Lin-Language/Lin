@@ -8769,6 +8769,44 @@ print(toString(length(withLock(s, x => [9, 9]))))
 }
 
 #[test]
+fn test_shared_get_and_with_lock_do_not_leak_per_call() {
+    // `get` / `withLock` return a fresh owned box that codegen unboxes; the box shell (and the
+    // callee's +1 in `withLock`) used to leak once per call. Live allocations must not grow with N.
+    let prog = |n: u32| format!(r#"import {{ shared, get, withLock }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+val s = shared([1, 2, 3])
+val c = shared(5)
+range(0, {n}).for(i => get(s))
+range(0, {n}).for(i => withLock(s, a => [i, i, i]))
+range(0, {n}).for(i => get(c))
+range(0, {n}).for(i => withLock(c, a => a))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(50), "shared_a"),
+        live_allocs_with_leak_runtime(&prog(400), "shared_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): per-call leak");
+}
+
+#[test]
+fn test_with_lock_forwarding_callback_does_not_leak() {
+    // A callback returning the borrowed inner value forwards the same shell with its payload
+    // retained; that reference and the unboxed result shell must both be reclaimed.
+    let prog = |n: u32| format!(r#"import {{ shared, withLock }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+val s = shared([1, 2, 3])
+range(0, {n}).for(i => withLock(s, x => x))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(50), "wl_fwd_a"),
+        live_allocs_with_leak_runtime(&prog(400), "wl_fwd_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+#[test]
 fn test_worker_handler_fault_surfaces_error() {
     // A fault in the worker handler is caught at the boundary and returned as an Error to the
     // in-flight request (§24.6.5); the program continues.
