@@ -37,7 +37,7 @@ Install it from the Marketplace (search for **"Lin Language"** in the Extensions
 code --install-extension lin-lang.vsix
 ```
 
-The extension provides syntax highlighting, inline type/parse diagnostics, hover types, go-to-definition, and dot-completion with auto-import, plus **Lin: Build / Run / Test** commands from the Command Palette. It also puts the bundled `lin` on the PATH of VS Code's integrated terminal — run the **Lin: Install `lin` on PATH** command to make it available in every shell.
+The extension provides syntax highlighting, inline type/parse diagnostics, hover types, go-to-definition, and dot-completion with auto-import, plus **Lin: Build / Run / Test** commands from the Command Palette. `*.test.lin` files show up in VS Code's Testing view with **Run Test** / **Run Suite** CodeLenses, and VS Code's testing shortcuts work on them: `Ctrl+;` `L` reruns the last run, `Ctrl+;` `F` runs the current file, `Ctrl+;` `C` the test at the cursor and `Ctrl+;` `A` all tests (`Cmd` on macOS). It also puts the bundled `lin` on the PATH of VS Code's integrated terminal — run the **Lin: Install `lin` on PATH** command to make it available in every shell.
 
 ### Build from source
 
