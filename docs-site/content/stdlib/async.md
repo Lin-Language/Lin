@@ -70,7 +70,7 @@ Resolve a promise to its value.
 #### `parallel`
 
 ```lin
-val parallel = <T>(tasks: (Promise<T> | (() => T))[]): (T | Error)[]
+val parallel = <T>(tasks: (Promise<T> | () => T)[]): (T | Error)[]
 ```
 
 Run a list of thunks (or already-spawned promises) concurrently and collect their results in order.
