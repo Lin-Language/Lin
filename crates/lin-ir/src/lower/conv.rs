@@ -253,7 +253,12 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     }
     // Named-alias NullableRecord boundary: `Union([Named("T"), Null])` for a self-recursive sealed
     // record is physically a raw nullable sealed-struct pointer; identity against sealed / Null /
-    // nullable records / itself, a box/project against anything boxed.
+    // nullable records / itself, a box/project against anything boxed. "Identity" here means the
+    // same pointer REPRESENTATION: a sealed source whose layout differs from `T`'s (a narrower or
+    // reordered record) is still re-projected into a fresh `T` by codegen's `compile_ir_coerce`
+    // (#481), because `T`'s layout is only known there (`named_records`). Such a crossing is not
+    // visible in this table, so it is never treated as a borrow-forwarding alias by a pass that
+    // needs ownership: the lowerer registers it through the slot-store paths.
     if crate::repr::is_named_nullable_union(from) || crate::repr::is_named_nullable_union(to) {
         let from_nan = crate::repr::is_named_nullable_union(from);
         let to_nan = crate::repr::is_named_nullable_union(to);
@@ -483,6 +488,26 @@ pub fn repr_conversions(src: &crate::repr::Repr, from: &Type, to: &Type) -> Vec<
         out.push(ReprConv::SumTarget);
     }
     out
+}
+
+/// `NullableRecordTarget` on a packed sealed-struct source whose layout is exactly the destination record's: codegen
+/// hands back the SAME pointer (no new reference). A different layout is re-projected into a fresh struct. Shared by
+/// codegen's executor and by `rc_insert`, so the two cannot drift.
+pub fn nullable_record_target_is_identity(src: &crate::repr::Repr, to: &Type) -> bool {
+    src.packed_struct_fields().is_some_and(|sf| crate::repr::nullable_sealed_record(to).is_none_or(|tf| Type::same_layout(sf, tf)))
+}
+
+/// Whether a crossing the type table calls a fresh projection (`SealedRecordBox`, `NullableRecordProject`,
+/// `SumReproject`) really builds a new +1 value for a source of representation `src`. The first repr-dependent
+/// conversion codegen tries decides: none (the type-driven cascade builds the value), a sum target
+/// (`sumnode_project_from_boxed`), or a nullable record target that re-projects. Every other repr conversion may
+/// carry the same pointer (a no-op sum carry, a nullable record re-typed, a boxed passthrough), so it is not modelled.
+pub fn repr_projection_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type) -> bool {
+    match repr_conversions(src, from, to).first() {
+        None | Some(ReprConv::SumTarget) => true,
+        Some(ReprConv::NullableRecordTarget) => !matches!(from, Type::Null) && !nullable_record_target_is_identity(src, to),
+        Some(_) => false,
+    }
 }
 
 /// `Scalar | Null` held as the flat `{ i1, i64 }` aggregate.

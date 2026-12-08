@@ -250,7 +250,7 @@ export val test = (name: String, body: () => Assertion[]): TestResult =>
 // @param name      the test name.
 // @param body      receives the fixture and returns an `Assertion[]`.
 // @returns the test result record (same as `test`).
-export val withFixture = (setup: () => AnyVal, teardown: (AnyVal) => Null, name: String, body: (AnyVal) => Assertion[]): TestResult =>
+export val withFixture = <F>(setup: () => F, teardown: (F) => Null, name: String, body: (F) => Assertion[]): TestResult =>
   test(name, () =>
     val fixture = setup()
     val results = body(fixture)

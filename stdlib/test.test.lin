@@ -5,12 +5,14 @@ import { toString, contains } from "std/string"
 // Spy cells for the withFixture lifecycle test below.
 var fxSetups = 0
 var fxTeardowns = 0
-val fxSetup = (): AnyVal =>
+type Conn = { "conn": Int32 }
+val fxSetup = (): Conn =>
   fxSetups = fxSetups + 1
   { "conn": 7 }
-val fxTeardown = (fixture: AnyVal): Null =>
+val fxTeardown = (fixture: Conn): Null =>
   fxTeardowns = fxTeardowns + 1
   null
+val withConn = withFixture(fxSetup, fxTeardown,)
 
 // A custom matcher: take the `Asserter`, return an `Assertion`. A pass is `{ "type": "pass" }`; a fail is
 // a `Fail` record and passes `null` for `expected`/`actual` when it has no pair to show.
@@ -154,11 +156,15 @@ val s = suite("std/test", [
   withFixture(fxSetup, fxTeardown, "withFixture runs again independently", db => [
     expect(db["conn"]).toBe(7)
   ]),
-  // Eager evaluation: the two withFixture entries above already ran (the tests array is built
-  // before this entry), so setup and teardown have each fired exactly twice.
+  // Partial application builds a reusable per-fixture helper (the generic `F` is fixed by setup).
+  withConn("withFixture partially applied injects the fixture", db => [
+    expect(db["conn"]).toBe(7)
+  ]),
+  // Eager evaluation: the three withFixture entries above already ran (the tests array is built
+  // before this entry), so setup and teardown have each fired exactly three times.
   test("withFixture ran setup and teardown for each use", () => [
-    expect(fxSetups).toBe(2),
-    expect(fxTeardowns).toBe(2)
+    expect(fxSetups).toBe(3),
+    expect(fxTeardowns).toBe(3)
   ]),
 
   // `report` prints results and RETURNS the failure count instead of exiting — the building

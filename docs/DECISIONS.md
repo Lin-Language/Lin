@@ -1097,10 +1097,11 @@ test-only + intrinsic/unused diagnostics).
 - **Type drift** is caught by an explicit `types_compatible` check after `check_expr` — the
   function-hint path treats expected param types as hints, so an annotation could otherwise override
   them silently.
-- **`withFixture` is `AnyVal`-typed**, not generic: `(() => AnyVal, (AnyVal) => Null, String, (AnyVal) =>
-  Assertion[]) => Test`. A generic stdlib export taking function params + returning a concrete type
-  hit a monomorphization edge (resolved as a `__val` wrapper, link error); the `AnyVal` fixture type
-  sidesteps it and is sufficient for a test helper.
+- **`withFixture` is generic over the fixture** (`<F>(() => F, (F) => Null, String, (F) =>
+  Assertion[]) => TestResult`). It was first `AnyVal`-typed, because a generic stdlib export taking
+  function params and returning a concrete type hit a monomorphization edge (resolved as a `__val`
+  wrapper, link error). That edge is gone; direct calls and the partially applied
+  `withFixture(setup, teardown)` form are both covered by `stdlib/test.test.lin`.
 - **`run` now delegates to `report`**, the non-exiting variant (`(Suite) => Int32`) added for
   guaranteed afterAll teardown — `run(s) = if report(s) > 0 then exit(1) else null`.
 - Worked examples: `examples/processes/` (mock `exec`), `examples/dijkstra/` (mock `std/fs`), and
@@ -3949,6 +3950,15 @@ Coverage over the same corpus (34043 classes now): 97.4% taken.
 
 **Addendum (stage 10b): sum nodes and nullable sum nodes are classes.** `managed_ty` takes `TypeClass::Sum` and `TypeClass::NullableSum` (`*SumNode`, null-guarded for the nullable form; codegen's `lin_sumnode_release` already guards null). Two shapes needed modelling: (1) a `MakeObject` that builds a sum node takes over each of its Sum / NullableSum children (`Use::Consume`; the lowerer's transfer, with no retain at the store), unlike a record or map literal, which retains what it stores; (2) a sum node passed to `lin_box_sumnode` is `Use::Unknown`: that box takes no reference of its own, the node's +1 moves into the box and the lowerer ends it, so the class stays with the lowerer. The call-leaves-heap rule (10a) is extended to a whole-program fact (`box_shell::heap_mutator_facts`, keyed `HEAP_FACT_PREFIX + name` in the same map as the return-alias facts): a call of ANOTHER module's function, or of the runtime, no longer counts as a clobber when the function provably mutates nothing (the least fixed point over the program's call graph; a store, a non-borrowing intrinsic, an indirect call, or a call of a symbol no module defines is a mutator). A call of a `lin_*` runtime symbol whose arguments are all scalars or strings is a leaf (it is handed nothing a view into a container could point at, and no code). Without this, stdlib calls (`parseInt32` in the interp benchmark) pinned every view across any caller, adding a retain/release pair the lowerer's borrow never paid. Unit test: `whole_program_heap_facts_follow_calls_across_modules_and_trust_leaf_runtime_symbols`. Sum nodes' recursion and raw `Sum` temps produced by calls still reach the pass only where their definitions are modelled; the leak-matrix and A/B numbers are in the PR.
 
+
+**Addendum (stage 10c): the phi and conversion groups.** Over the coverage corpus (benchmarks, the compare workloads, examples; `LIN_RC_INSERT_STATS=1`) master left 698 of 34849 classes untaken (98.00%): phi-linked 151 (most of them rooted in a conversion), conversion 87, union read 84, not single-def 69, phi of a non-class value 61, union view 61. Phi-linked is a cascade: a phi and its incomings are taken together, so the phi group is finished by modelling its ROOTS. Five facts, each read off codegen:
+(1) *A `null` literal flowing into a phi* of a managed class is an immortal class of its own (a null pointer: the runtime's clone, release and shell free of null are no-ops).
+(2) *Fresh projections.* `SealedRecordBox` (a sealed record materialised into a map, or a map projected into a sealed record), `NullableRecordProject` (a record, map or box projected into a raw nullable record) and `SumReproject` (a value re-projected into a `*SumNode` layout) build a new +1 value and only read their source (`sumnode_project_from_boxed` retains a kept-packed node it unwraps), from a managed source or a boxed union one. A `*SumNode` re-projected into a boxed union / `AnyVal` / generic (`conv_sumnode_source`: materialise, then `box_map_of`) is an owned box, when the source's repr really is a `SumNode`.
+(3) *A box of a sealed record* (`lin_box_record`) retains the record: the box is an owner (as `union_def` already said) and the record's use is a borrow, not an unknown conversion.
+(4) *An identity `Coerce` between two spellings of a boxed union* (`T` -> `T | Null` in the generic `find`) was already one class in the union-find; its use is now a borrow of that class instead of an unknown.
+(5) *A retaining `CloneBox`.* A `CloneBox` of a packed value (`*SumNode`, nullable sum node, sealed or nullable record) or of a concrete heap value is codegen's `lin_rc_retain` of the same pointer: the pass makes it an alias of its source (one class) and, when it takes the class, rewrites it to a `Copy` and places its own retain where one is needed.
+(6) *Arithmetic on a boxed operand* (`Binary` with a boxed-union operand type and a boxed lhs, `+ - * / %` and the bitwise operators) returns a new scalar box (`lin_tagged_arith`, or unbox / compute / `box_value`) and only reads its operands: an owned union.
+Coverage after: 34585 of 34902 classes (99.09%; 317 untaken). What is left: not single-def 69, union view 61, union read 26, a call that may return its union argument 24, a union stored by an element store 23, worker 22, a container of an unmanaged borrowed read 16, if-distinct 12, freeze 10, phi-linked 6. With `LIN_NO_LOWERER_RC=1` the integration suite goes from 122 failures to 53. Unit tests: `a_retaining_clone_of_a_sum_node_is_an_alias_of_its_source`, `a_sealed_record_materialised_to_a_map_is_owned_and_its_source_only_read`.
 
 ## ADR-127: `sortBy` keys have their own total order; object keys are a compile-time error
 

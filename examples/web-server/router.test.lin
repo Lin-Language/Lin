@@ -1,17 +1,17 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { contains } from "std/string"
 import { render, renderWith } from "std/template"
-import { solve } from "./routing"
+import { solve, SolveResult } from "./routing"
 import { route, makeRouter } from "./router"
 import { testConfig as config, makeReq } from "./fixtures"
 
 // Router dispatch tests. `render` is mocked so the / route is tested
 // without the on-disk view path; `solve` is mocked so the /route endpoint's
 // success and no-path branches are exercised deterministically without disk.
-replace render = (path: String, data: {}): AnyVal =>
+replace render = (path: String, data: {}): String | Error =>
   renderWith("<!DOCTYPE html><title>{{ title }}</title>", data)
 
-replace solve = (graphPath: String, from: String, to: String): AnyVal =>
+replace solve = (graphPath: String, from: String, to: String): SolveResult =>
   if to == "Z" then
     { "type": "no-path" }
   else
