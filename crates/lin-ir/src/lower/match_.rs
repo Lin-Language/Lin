@@ -925,6 +925,12 @@ pub(crate) fn lower_match(
         && !crate::repr::is_named_nullable_union(result_type)
         && arms.iter().any(|a| is_nullable_sealed_record(&a.body.ty()));
     let mut nullable_other_arms = 0usize;
+    // A `T | Null` sealed-record result over a scrutinee that is NOT itself a nullable record: arms whose value this arm
+    // owns (a retained read, a fresh record) or that are the `null` constant, versus any other arm (#490: a
+    // `match c is 1 => r else => null` merge carried each arm's +1 but was never registered, so a return that
+    // re-projected it into another record layout leaked it).
+    let mut nr_result_owned_arms = 0usize;
+    let mut nr_result_other_arms = 0usize;
     // True while EVERY arm that reached the merge was a CONCRETE (non-union) heap/scalar value boxed
     // into the union result by `coerce_to_slot_type`: such an arm box wraps the arm's own +1 (the
     // read-retained inner is kept with it), so the merged box is solely owned here (#272: the generic
@@ -1085,6 +1091,14 @@ pub(crate) fn lower_match(
                 } else {
                     nullable_other_arms += 1;
                 }
+            } else if is_nullable_sealed_record(result_type) && !branch_owned {
+                if matches!(arm_ty, Type::Null) && builder.is_const_def(arm_val) {
+                    // the null constant: nothing to own
+                } else if builder.is_owned_in_current_scope(arm_val) || builder.is_owned_in_current_scope(arm_raw) {
+                    nr_result_owned_arms += 1;
+                } else {
+                    nr_result_other_arms += 1;
+                }
             }
             if !retaining_box
                 && (arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut)
@@ -1188,6 +1202,13 @@ pub(crate) fn lower_match(
     } else if is_nullable_sealed_record(result_type) && is_nullable_sealed_record(&scrut_ty) && nullable_reread_arms > 0 && nullable_other_arms == 0 {
         // every arm is `null` or a re-read of the `T | Null` scrutinee, which took its own owning retain: the merge owns it
         // (a match with only `else => v0` leaked that reference per evaluation)
+        builder.register_owned(result_dst, result_type.clone());
+    } else if is_nullable_sealed_record(result_type)
+        && !is_nullable_sealed_record(&scrut_ty)
+        && nr_result_owned_arms > 0
+        && nr_result_other_arms == 0
+    {
+        // every arm handed the merge its own +1 (or is `null`): the merge owns it, as `lower_if`'s does
         builder.register_owned(result_dst, result_type.clone());
     } else if is_union_ty(result_type)
         && !crate::repr::sum_type_eligible(result_type)

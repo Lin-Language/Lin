@@ -464,11 +464,14 @@ impl<'ctx> Codegen<'ctx> {
         // to_ty = another NullableRecord form (`Named("T")|Null` -> `T|Null`, the unrolled
         // recursive field read): the same raw nullable pointer carries over unchanged.
         if Self::nullable_sealed_record_type(to_ty).is_some() || Self::is_named_nullable_union(to_ty) {
-            // Both layouts resolved and DIFFERENT (`{v,s} | Null` -> `{s} | Null`): the raw
-            // pointer cannot be reinterpreted. Box null-guarded, then re-project into the
-            // destination layout (a fresh struct), and drop the transient box.
+            // Both layouts resolved and DIFFERENT (`{v,s} | Null` -> `{s} | Null`, or the same fields
+            // in another order, `{y,x} | Null` -> `{x,y} | Null`): the raw pointer cannot be
+            // reinterpreted. Null-guarded, re-project into the destination layout (a fresh struct).
+            // `same_layout`, not `!=`: field-map equality ignores ORDER, so a reordered record compared
+            // equal and its fields were read from the wrong slots (#490). This is the conversion
+            // table's `NullableRecordReproject`, which the table already calls a fresh value.
             let differs = match (Self::nullable_sealed_record_type(from_ty), Self::nullable_sealed_record_type(to_ty)) {
-                (Some(f), Some(t)) => f != t,
+                (Some(f), Some(t)) => !Type::same_layout(f, t),
                 _ => false,
             } && val.is_pointer_value();
             if !differs {
