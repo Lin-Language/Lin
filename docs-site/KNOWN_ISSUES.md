@@ -91,3 +91,29 @@ the ASan leg with `detect_leaks=0` because the stdlib also retains program-lifet
 globals, so this is not currently caught. Fixing it is a focused RC change to the
 `for` lowering / element-box reclaim and should be done with the ASan leg flipped to
 `detect_leaks=1` for the affected cases.
+
+## 4. OPEN — a fault caught at an async/worker/server boundary leaks what the unwound frames own
+
+A runtime fault inside an `async` thunk, worker handler or server handler unwinds (a Rust
+panic) through the compiled Lin frames to the boundary, where it becomes an `Error`. Those
+frames have no cleanup code, so **every refcounted value owned by every frame between the
+fault and the boundary leaks**, whatever raised the fault (an out-of-bounds index, a failed
+sum-type narrowing, a division by zero, ...). Repro (`LIN_SANITIZE=address`, leaks on):
+
+```lin
+import { print } from "std/io"
+import { async, await } from "std/async"
+
+val inner = (xs: Int32[]): Int32 => xs[100]
+val p = async(() =>
+  val big = [1, 2, 3, 4, 5, 6, 7, 8]
+  inner(big)
+)
+val r = await(p)   // an Error; `big` is never released
+print("done")
+```
+
+It does not crash or corrupt anything: the cost is memory proportional to what the faulting
+thunk held, per caught fault, which only matters for long-running programs that catch many
+faults. A fault outside any async boundary exits the process, so nothing leaks there. The
+sound fix is landing pads in codegen; the options are written up in issue #439.
