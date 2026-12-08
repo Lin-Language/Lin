@@ -755,6 +755,20 @@ val greeting = greet({
 
 This compatibility relationship is the same as `has` — see §11.
 
+A field the value's type does not list may be omitted when the target field's type includes `Null`
+(it reads as `null`), but only when the value is known to have no such field: a record literal
+(`{}` or `{ "b": 1 }`), or a sealed record (§5.9.1, a named record type or a literal-typed `val`),
+which holds exactly its type's fields. An *open* record type (an anonymous record parameter
+annotation `(o: { "b": Int32 })`, an unsealed annotation such as `{}`) may be a widened view of a
+wider value, so it cannot fill a missing optional field (ADR-138):
+
+```txt
+val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+f({})                       // OK: the literal has no "a"
+val e: {} = { "a": "hello" }
+f(e)                        // compile error: e may still carry an "a" of another type
+```
+
 #### 5.9.1 Sealed named records and lossy projection
 
 A **named** record type (`type T = { … }`) is *sealed*: a value whose static

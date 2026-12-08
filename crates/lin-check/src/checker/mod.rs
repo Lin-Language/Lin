@@ -755,7 +755,10 @@ impl Checker {
             {
                 self.types_compatible(v1, v2)
             }
-            (Expr::Object(fs, _, _), Type::Object { fields: vf, .. }, Type::Object { fields: tf, .. }) if !fs.is_empty() => {
+            // A record literal (empty or not) is exact, so an omitted field is absent (ADR-138).
+            (Expr::Object(fs, _, _), Type::Object { fields: vf, .. }, Type::Object { fields: tf, .. })
+                if !fs.iter().any(|f| matches!(f, lin_parse::ast::ObjectField::Spread(_))) =>
+            {
                 // A fresh record literal is never aliased, so record-field numeric invariance
                 // (ADR-104) does not apply to its own numeric fields (nor to nested fresh literals);
                 // each field is otherwise checked as usual.
@@ -775,7 +778,12 @@ impl Checker {
                 })
             }
             (Expr::Array(..) | Expr::Object(..), _, Type::Union(vs)) => {
-                self.arg_compatible(value, target) || vs.iter().any(|v| self.fresh_arg_compatible(expr, value, v))
+                let whole = if matches!(expr, Expr::Object(..)) {
+                    crate::compat::with_exact_record_source(|| self.arg_compatible(value, target))
+                } else {
+                    self.arg_compatible(value, target)
+                };
+                whole || vs.iter().any(|v| self.fresh_arg_compatible(expr, value, v))
             }
             _ => self.arg_compatible(value, target),
         }

@@ -47905,3 +47905,53 @@ print(toString(bs[0]["id"]))
 "#);
     assert_eq!(out, vec!["1", "1"]);
 }
+
+// #492 / ADR-138: an OPEN record type (an unsealed `{}` annotation, an anonymous-record parameter)
+// may be a widened view of a record that carries a field of ANOTHER type, so it must not fill a
+// missing optional field of a target record: `f(e)` used to read the String "hello" as an Int32.
+#[test]
+fn test_open_record_does_not_fill_a_missing_optional_field() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+val e: {} = { "a": "hello" }
+print(toString(f(e)))
+"#);
+    assert!(err.contains(r#"Argument 1 has type {}, expected { "a": Int32 | Null }"#), "unexpected error: {err}");
+    assert!(err.contains("open record type"), "missing explanation: {err}");
+    // The same hole through an anonymous-record parameter (open, ADR D3a).
+    let err2 = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+val h = (m: { "b": Int32 }): Int32 => f(m)
+print(toString(h({ "a": "x", "b": 1 })))
+"#);
+    assert!(err2.contains(r#"Argument 1 has type { "b": Int32 }, expected { "a": Int32 | Null }"#), "unexpected error: {err2}");
+}
+
+// #492 / ADR-138: EXACT sources still fill missing optional fields with null: a record literal
+// (empty or not, as an argument, a default, or an annotated binding) and a sealed record (a
+// literal-typed `val`, a named record type), which holds exactly its type's fields.
+#[test]
+fn test_exact_records_fill_missing_optional_fields() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Opt = { "a": Int32 | Null, "b": Int32 }
+type Only = { "b": Int32 }
+val f = (m: { "a": Int32 | Null, "b": Int32 }): Int32 => (m["a"] ?? 100) + m["b"]
+val g = (m: Opt = { "b": 5 }): Int32 => (m["a"] ?? 100) + m["b"]
+val k = (m: { "a": Int32 | Null } = {}): Int32 => m["a"] ?? 7
+print(toString(f({ "b": 1 })))
+val o = { "b": 2 }
+print(toString(f(o)))
+print(toString(g(o)))
+print(toString(g()))
+print(toString(k()))
+print(toString(k({})))
+val p: Opt = { "b": 3 }
+print(toString(f(p)))
+val q: Only = { "a": "wide", "b": 4 }
+print(toString(f(q)))
+"#);
+    assert_eq!(out, vec!["101", "102", "102", "105", "7", "7", "103", "104"]);
+}

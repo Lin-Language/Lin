@@ -1,6 +1,22 @@
 use crate::env::TypeEnv;
 use crate::types::Type;
 
+thread_local! {
+    /// Set while the value being checked is a record LITERAL (see [`with_exact_record_source`]).
+    static EXACT_RECORD_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the top-level record value treated as EXACT: it is a record literal, so it
+/// carries no field beyond the ones its type lists, and a field missing from it is truly absent
+/// (`Null` when read). Only the outermost record compare uses this: its field values are checked
+/// as ordinary (possibly widened) values. See the Object arm of [`is_compatible_env`] (#492).
+pub fn with_exact_record_source<R>(f: impl FnOnce() -> R) -> R {
+    let prev = EXACT_RECORD_SOURCE.with(|c| c.replace(true));
+    let r = f();
+    EXACT_RECORD_SOURCE.with(|c| c.set(prev));
+    r
+}
+
 /// Check if `value_type` is structurally compatible with `target_type`.
 /// This implements the `has`-style compatibility used for function arguments and assignments.
 /// Named types are not unfolded here; use `is_compatible_env` when an env is available.
@@ -274,13 +290,23 @@ pub fn is_compatible_env(
         }
 
         // Object structural compatibility: value has all target fields with compatible types.
-        // A missing field is allowed when the target field type includes Null.
-        // INVARIANT (Stage 0.5): the `sealed` marker is IGNORED here — a sealed named-record type
-        // and an unsealed anonymous type with the same fields remain mutually compatible, and a
-        // wider Json is still assignable where a named type is expected. Compatibility is purely
-        // structural. See ADR-057 (sealed = representation-only; compat stays structural).
-        (Type::Object { fields: value_fields, .. }, Type::Object { fields: target_fields, .. }) => {
-            target_fields.iter().all(|(key, target_ty)| {
+        // INVARIANT (Stage 0.5): apart from the missing-field rule below, the `sealed` marker is
+        // IGNORED here — a sealed named-record type and an unsealed anonymous type with the same
+        // fields remain mutually compatible, and a wider Json is still assignable where a named
+        // type is expected. See ADR-057 (sealed = representation-only).
+        //
+        // A missing field is allowed when the target field type includes Null AND the value is
+        // EXACT (ADR-138, #492): a sealed record (a packed struct holding exactly its type's
+        // fields: a wider value is projected into it, ADR-057) or a record literal (see
+        // `with_exact_record_source`). An open (unsealed) record type may be a WIDENED view of a
+        // record that does carry the field, with any type (`val e: {} = { "a": "hello" }` or an
+        // `(o: { "b": Int32 })` parameter), so letting it fill `"a": Int32 | Null` would read a
+        // String as an Int32.
+        (Type::Object { fields: value_fields, sealed: value_sealed, .. }, Type::Object { fields: target_fields, .. }) => {
+            let exact = *value_sealed || EXACT_RECORD_SOURCE.with(|c| c.get());
+            // Field values are ordinary values: the literal exemption covers only this record.
+            let prev = EXACT_RECORD_SOURCE.with(|c| c.replace(false));
+            let r = target_fields.iter().all(|(key, target_ty)| {
                 match value_fields.get(key) {
                     // Record fields are not converted either (ADR-093).
                     Some(vt) if anyval_into_concrete(vt, target_ty, env) => false,
@@ -288,9 +314,11 @@ pub fn is_compatible_env(
                     // aliased as `{ "x": Int32 }` would let the receiver write an out-of-range value.
                     Some(vt) if field_numeric_widened(vt, target_ty) => false,
                     Some(vt) => is_compatible_env(vt, target_ty, env, lenient_json, depth),
-                    None => is_compatible_env(&Type::Null, target_ty, env, lenient_json, depth),
+                    None => exact && is_compatible_env(&Type::Null, target_ty, env, lenient_json, depth),
                 }
-            })
+            });
+            EXACT_RECORD_SOURCE.with(|c| c.set(prev));
+            r
         }
 
         // Function compatibility: contravariant params, covariant return
@@ -630,13 +658,24 @@ fn explain_walk(
 
         // Both Object: find the first target field that doesn't match.
         (
-            Type::Object { fields: value_fields, .. },
+            Type::Object { fields: value_fields, sealed: value_sealed, .. },
             Type::Object { fields: target_fields, .. },
         ) => {
+            let exact = *value_sealed || EXACT_RECORD_SOURCE.with(|c| c.replace(false));
             for (k, tf) in target_fields {
                 let value_field_ty = value_fields.get(k).cloned().unwrap_or(Type::Null);
                 if field_numeric_widened(&value_field_ty, tf) {
                     out.push(format!("field \"{k}\" is `{value_field_ty}` but `{tf}` is expected: record fields are mutable (the receiver could write a `{tf}` value the `{value_field_ty}` field cannot hold), so numeric field types are invariant; convert explicitly (e.g. `toUInt8`/`toInt32`, building a new record) or change the declared type"));
+                    return;
+                }
+                if !value_fields.contains_key(k) && is_compatible_env(&Type::Null, tf, env, lenient_json, &mut 0) {
+                    if exact {
+                        continue;
+                    }
+                    // An open (unsealed, non-literal) value: ADR-138.
+                    out.push(format!(
+                        "the optional field \"{k}\" (type `{tf}`) is not in `{value}`, but `{value}` is an open record type: the value may be a wider record that does have a \"{k}\" of another type. Pass a record literal or a named-type value, or add \"{k}\" to the source's type"
+                    ));
                     return;
                 }
                 if !is_compatible_env(&value_field_ty, tf, env, lenient_json, &mut 0) {

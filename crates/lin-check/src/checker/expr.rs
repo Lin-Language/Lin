@@ -696,9 +696,20 @@ impl Checker {
             }
         }
 
-        if !self.types_compatible(&actual_ty, expected) {
+        let compatible = if matches!(expr, Expr::Object(..)) {
+            // A record literal is exact: a field it omits is absent (ADR-138).
+            crate::compat::with_exact_record_source(|| self.types_compatible(&actual_ty, expected))
+        } else {
+            self.types_compatible(&actual_ty, expected)
+        };
+        if !compatible {
             let mut msg = format!("Expected type {}, got {}", expected, actual_ty);
-            if let Some(breakdown) = self.explain_mismatch(&actual_ty, expected) {
+            let breakdown = if matches!(expr, Expr::Object(..)) {
+                crate::compat::with_exact_record_source(|| self.explain_mismatch(&actual_ty, expected))
+            } else {
+                self.explain_mismatch(&actual_ty, expected)
+            };
+            if let Some(breakdown) = breakdown {
                 msg.push_str(&breakdown);
             }
             let mut diag = Diagnostic::error(expr.span(), msg);
