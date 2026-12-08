@@ -82,13 +82,16 @@ unsafe fn read_byte_buf(arr: *const u8) -> Vec<u8> {
     bytes
 }
 
-/// Build an owned `TaggedVal*(Array)` packed `UInt8[]` from a byte slice.
+/// Build an owned raw packed `UInt8[]` (`LinArray*`) from a byte slice, for a `=> UInt8[]` foreign
+/// return: codegen expects the bare array pointer, not a boxed `TaggedVal(Array)` (cf.
+/// `lin_string_utf8_bytes`).
 unsafe fn make_byte_buf(bytes: &[u8]) -> *mut u8 {
-    let arr = lin_flat_array_alloc_u8(bytes.len().max(4) as u64);
-    for b in bytes {
-        lin_flat_array_push_u8(arr, *b);
+    let arr = lin_flat_array_alloc_u8(bytes.len() as u64);
+    if !bytes.is_empty() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*arr).data as *mut u8, bytes.len());
     }
-    alloc_tagged(TAG_ARRAY, arr as u64)
+    (*arr).len = bytes.len() as u64;
+    arr as *mut u8
 }
 
 /// Build an owned raw `LinString*` for a `=> String` foreign return (codegen expects the bare
