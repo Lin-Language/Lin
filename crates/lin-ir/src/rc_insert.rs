@@ -31,7 +31,7 @@
 //! The pass always runs (there is no opt-out). It strips the lowerer's retains and releases of the classes it takes.
 //! `LIN_RC_INSERT_STATS=1` prints how many classes were taken and why the rest were not.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lin_check::types::Type;
 
@@ -1081,7 +1081,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
     }
     match instr {
         Const { dst, val } => match val {
-            crate::ir::Const::Str(_) => one(*dst, Def::Immortal),
+            crate::ir::Const::Str(_) | crate::ir::Const::Null => one(*dst, Def::Immortal),
             _ => vec![],
         },
         Copy { dst, .. } | Bind { dst, .. } => one(*dst, Def::Alias),
@@ -1698,6 +1698,29 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         })
         .collect();
     let mut rc_temps: Vec<Temp> = func.temp_types.keys().copied().filter(|t| is_class_temp(func, *t) && !cell_temps.contains(t)).collect();
+    // A `null` literal flowing straight into a phi of a managed class is a null pointer: a class of its own that is immortal
+    // (the runtime's clone / release / shell free of a null box are no-ops), so the phi is not left to the lowerer for it.
+    let mut null_defs: HashMap<Temp, usize> = HashMap::new();
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        for d in crate::liveness::instr_use_def(i).1 {
+            *null_defs.entry(d).or_insert(0) += 1;
+        }
+    }
+    let null_consts: HashSet<Temp> = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter_map(|i| match i {
+        Instruction::Const { dst, val: crate::ir::Const::Null } if null_defs.get(dst) == Some(&1) => Some(*dst),
+        _ => None,
+    }).collect();
+    let mut null_phi_incomings: Vec<Temp> = Vec::new();
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        if let Instruction::Phi { dst, incomings, .. } = i {
+            if is_class_temp(func, *dst) && !cell_temps.contains(dst) && !func.repr_of(*dst).is_flat_nullable() {
+                null_phi_incomings.extend(incomings.iter().map(|(t, _)| *t).filter(|t| null_consts.contains(t) && !is_class_temp(func, *t)));
+            }
+        }
+    }
+    rc_temps.extend(null_phi_incomings);
+    rc_temps.sort_unstable_by_key(|t| t.0);
+    rc_temps.dedup();
     rc_temps.sort_by_key(|t| t.0);
     if rc_temps.is_empty() {
         return;
@@ -1818,7 +1841,13 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                     for (t, _) in incomings {
                         match cls(*t) {
                             Some(ic) => classes[c].incomings.push(ic),
-                            None => mark(&mut classes[c], "phi of a non-class value"),
+                            None => {
+                                if why_on() {
+                                    let def = func.blocks.iter().flat_map(|b| b.instructions.iter()).find(|x| crate::liveness::instr_use_def(x).1.contains(t)).map(|x| format!("{x:?}").chars().take(160).collect::<String>()).unwrap_or_else(|| "param/none".into());
+                                    eprintln!("[rc-why] phi-nonclass fn={} dst_ty={:?} inc_ty={:?} def={}", func.name.as_deref().unwrap_or("?"), func.temp_types.get(dst).map(|t| format!("{t:?}").chars().take(60).collect::<String>()), func.temp_types.get(t).map(|t| format!("{t:?}").chars().take(60).collect::<String>()), def);
+                                }
+                                mark(&mut classes[c], "phi of a non-class value")
+                            }
                         }
                     }
                 }
@@ -1890,6 +1919,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
         }
     }
+    // (diagnostics only) the reason each class was ineligible on its own, before propagation
+    let own_bad: Vec<Option<&'static str>> = classes.iter().map(|c| c.bad).collect();
     // Propagate ineligibility across phi and view links until stable.
     loop {
         let mut changed = false;
@@ -2002,6 +2033,33 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         match c.bad {
             Some(why) => *stats.reasons.entry(why.to_string()).or_insert(0) += 1,
             None => stats.taken += 1,
+        }
+    }
+    // a class made ineligible only by a link: name the root reasons of its phi-connected group
+    if knobs().stats {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for c in 0..n {
+            if classes[c].def == Some(Def::Phi) {
+                for &i in &classes[c].incomings {
+                    adj[c].push(i);
+                    adj[i].push(c);
+                }
+            }
+        }
+        for c in 0..n {
+            if own_bad[c].is_none() && classes[c].bad == Some("phi-linked") {
+                let (mut seen, mut stack, mut roots) = (HashSet::new(), vec![c], BTreeSet::new());
+                while let Some(x) = stack.pop() {
+                    if !seen.insert(x) {
+                        continue;
+                    }
+                    if let Some(r) = own_bad[x] {
+                        roots.insert(r);
+                    }
+                    stack.extend(adj[x].iter().copied());
+                }
+                *stats.reasons.entry(format!("phi-root: {}", roots.into_iter().collect::<Vec<_>>().join(" + "))).or_insert(0) += 1;
+            }
         }
     }
     if classes.iter().all(|c| !c.ok()) {
