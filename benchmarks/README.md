@@ -44,6 +44,20 @@ build them into separate output paths when scripting by hand. A few-percent diff
 (`recursion`) with identical IR and machine code is function-placement alignment, not a regression: diff the
 `LIN_EMIT_IR=1` output per function and, where perf is unavailable, use `valgrind --tool=callgrind` for instruction counts.
 
+### Ref-vs-ref regression gate: `scripts/bench_ab.sh <base-ref> <new-ref>`
+
+Builds both refs in release mode in separate worktrees, compiles every `benchmarks/*.lin`, every
+`benchmarks/compare/*/<name>.lin` and a short RAPTOR GTFS load (`raptor_load`, skipped if the feed is missing)
+with each compiler, then times them interleaved A/B/A/B (min of `RUNS=7`) and prints a table with the delta %.
+A program is flagged `SLOWER` when the new ref is more than `THRESHOLD=3` % slower; programs under `MIN_MS=30` ms
+are shown but never flagged (ms resolution makes their % meaningless), and suspects are automatically re-timed
+with 2x runs before being flagged (`CONFIRM=1`). Exit status is 1 if anything is flagged. Builds run under
+`lin-orch/heavy` and timing holds `lin-orch/bench` when those wrappers exist.
+
+Noise floor (origin/master vs itself, two separate builds, 24-core box): programs of 30 ms or more stay within
+about +-3% (mean delta about -1%); worker/thread-pool benchmarks (`worker_roundtrip`, `async_await`) wander up to about
+10%, and sub-30 ms programs swing by tens of percent, so read those rows as noise.
+
 ## Comparing before/after a change
 
 ```bash
