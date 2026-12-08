@@ -2778,8 +2778,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if sum_raw {
                 let never_a_record = match pattern {
                     TypedPattern::Array { .. } => true,
-                    TypedPattern::Literal(e) => !could_hold_record(&e.ty()),
-                    TypedPattern::TypeCheck(ty, _) => !could_hold_record(ty),
+                    TypedPattern::Literal(e) => !super::match_::could_hold_record(&e.ty()),
+                    TypedPattern::TypeCheck(ty, _) => !super::match_::could_hold_record(ty),
                     _ => false,
                 };
                 if never_a_record {
@@ -3300,16 +3300,6 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
 /// independent value (a packed record or sum materialised to an object) owns what it made, so the
 /// box is released in full. It leaked one box per `x is T` over a concrete `x` (found by the exact
 /// ownership verifier).
-/// Whether a value of type `ty` can be a record: an object or map type, the dynamic `AnyVal` / a type
-/// variable, a `Named` reference, or a union with such a member.
-fn could_hold_record(ty: &Type) -> bool {
-    match ty {
-        Type::Object { .. } | Type::Map { .. } | Type::TypeVar(_) | Type::Named(_) => true,
-        Type::Union(ms) => ms.iter().any(could_hold_record),
-        _ => false,
-    }
-}
-
 pub(crate) fn free_transient_test_box(raw: Temp, val_temp: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
     if val_temp == raw {
         return;
