@@ -1168,3 +1168,25 @@ fn test_same_named_opaque_types_display_distinctly() {
     Type::register_opaque_id("ZzzHandle@bbbb");
     assert_ne!(a.to_string(), b.to_string());
 }
+
+#[test]
+fn test_cache_loaded_opaque_ids_are_registered_for_display() {
+    // #466: a module loaded from the cache never re-resolves its `type Name = opaque` declarations, so its opaque
+    // ids are registered from its signature instead; two same-named ids then print distinctly.
+    use lin_check::types::Type;
+    use lin_check::ModuleSignature;
+    use std::collections::HashMap;
+    let a = Type::Opaque("YyyHandle@aaaa".to_string());
+    let b = Type::Opaque("YyyHandle@bbbb".to_string());
+    let sig = |t: &Type| ModuleSignature {
+        exports: HashMap::from([("open".to_string(), Type::func(vec![], Type::Array(Box::new(t.clone()))))]),
+        type_exports: HashMap::new(),
+        overloads: HashMap::new(),
+        module_tag: String::new(),
+    };
+    sig(&a).register_opaque_ids();
+    assert_eq!(a.to_string(), "YyyHandle");
+    sig(&b).register_opaque_ids();
+    assert_ne!(a.to_string(), b.to_string());
+    assert!(a.to_string().contains('@') && b.to_string().contains('@'));
+}

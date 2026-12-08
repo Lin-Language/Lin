@@ -47848,6 +47848,96 @@ print(toString(p))
     assert_eq!(out[0], "2");
 }
 
+/// #454 follow-up: `std/test` discriminates its assertion and result records with `is Fail` /
+/// `match ... is Fail` / `is TestPass` / `is TestFail` / `is TestSkip` (the `x["type"] == ...` workaround for #455 is
+/// gone). A failing assertion that carries `null` expected/actual fields, and one that carries
+/// real pairs, must both be reported as failures, and the pass/fail counts must be exact.
+#[test]
+fn test_std_test_reports_failures_via_is_checks() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { expect, toBe, toSatisfy, test, suite, report } from "std/test"
+
+val s = suite("is-checks", [
+  test("passes", () => [expect(1).toBe(1)]),
+  test("fails with a pair", () => [expect(1).toBe(2)]),
+  test("fails with null fields", () => [expect(5).toSatisfy(x => false)]),
+  test("passes again", () => [expect("a").toBe("a")])
+])
+val failures = report(s)
+print("failures=${toString(failures)}")
+"#);
+    assert!(out.iter().any(|l| l == "2 failed, 2 passed"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  FAIL  fails with a pair"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  FAIL  fails with null fields"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  ok  passes again"), "{out:?}");
+    assert_eq!(out.last().map(String::as_str), Some("failures=2"));
+}
+
+// #484: `lin_string_literal` interned into a thread-local map that was dropped at thread exit, which
+// orphaned the immortal strings it held; LeakSanitizer reported the field-name keys that
+// `pack_named_payload_from_map` interns at run time (pushing a record into a recursive-alias array).
+#[test]
+fn test_runtime_interned_field_names_do_not_leak_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+
+type L = { "v": Int32, "next": L | Null }
+
+val main = (): Null =>
+  val r: L = { "v": 1, "next": null }
+  var ls: L[] = []
+  push(ls, r)
+  print(toString(ls))
+  null
+main()
+"#;
+    let expected = vec!["[{\"v\": 1, \"next\": null}]"];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+// #484 (review): the intern map must not be owned by a thread-local, or every worker thread that
+// interns (each `async` call is its own OS thread, and LeakSanitizer does not scan exited threads)
+// leaks its map and strings. Here the record is pushed and printed INSIDE worker threads.
+#[test]
+fn test_runtime_interned_names_in_async_workers_do_not_leak_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { async, await } from "std/async"
+
+type L = { "v": Int32, "next": L | Null }
+
+val render = (): String =>
+  val r: L = { "v": 1, "next": null }
+  var ls: L[] = []
+  push(ls, r)
+  toString(ls)
+
+val main = (): Null =>
+  val a = async(() => render())
+  val b = async(() => render())
+  print(toString(await(a)))
+  print(toString(await(b)))
+  print(render())
+  null
+main()
+"#;
+    let expected = vec![
+        "[{\"v\": 1, \"next\": null}]",
+        "[{\"v\": 1, \"next\": null}]",
+        "[{\"v\": 1, \"next\": null}]",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
 /// #477 review: the stdlib exemption for a function-containing value reaching an `AnyVal` parameter is a NAMED allowlist of
 /// pure observers (`length`, `toString`, `print`, ...). A std function that returns or forwards its `AnyVal` argument
 /// (`unwrapOr`, `request`) must still reject it, or the closure is called back with unchecked arguments / sent to another thread.
@@ -47882,4 +47972,132 @@ print(length(bs))
 print(toString(bs[0]["id"]))
 "#);
     assert_eq!(out, vec!["1", "1"]);
+}
+
+/// #488: the expression form `x is R` and the `match is R` arm share one runtime test. A sum
+/// variant with `AnyVal[]` / `AnyVal` fields (so the `is` goes through the schema walk, not a bare
+/// discriminator) used to read the raw `SumNode` as a boxed value in the expression form and
+/// answer `false`.
+#[test]
+fn test_is_expression_agrees_with_match_arm_for_sum_variants() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { filter, map } from "std/iter"
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type Assertion = Pass | Fail
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
+val mk = (n: String, fs: Assertion[]): TestResult =>
+  if length(fs) == 0 then { "type": "pass", "name": n, "ms": 1 } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
+val f: Fail = { "type": "fail", "message": "m", "expected": 1, "actual": null }
+val r1 = mk("a", [f])
+val r3 = mk("c", [])
+val viaMatch = (r: TestResult): Boolean =>
+  match r
+    is TestFail => true
+    else => false
+val viaIs = (r: TestResult): Boolean => r is TestFail
+print("${toString(viaMatch(r1))} ${toString(viaIs(r1))} ${toString(viaMatch(r3))} ${toString(viaIs(r3))}")
+print("${toString(r1 is TestFail)} ${toString(r3 is TestPass)} ${toString(r3 is TestSkip)}")
+val all: TestResult[] = [r1, r3]
+print(toString(length(all.filter(r => r is TestFail))))
+print(toString(all.map(r => r is TestPass)))
+"#);
+    assert_eq!(out, vec!["true true false false", "true true false", "1", "[false, true]"]);
+}
+
+/// #488: the materialised box behind `x is R` over a raw sum value is released (no per-call leak).
+#[test]
+fn test_is_expression_over_a_sum_value_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type Pass = {{ "type": "pass" }}
+type Fail = {{ "type": "fail", "message": String, "expected": AnyVal }}
+type A = Pass | Fail
+type TP = {{ "type": "pass", "name": String }}
+type TF = {{ "type": "fail", "name": String, "failures": A[] }}
+type R = TP | TF
+val mk = (i: Int32): R =>
+  if i > 1000000 then {{ "type": "pass", "name": "x" }} else {{ "type": "fail", "name": "y", "failures": [{{ "type": "fail", "message": "m", "expected": null }}] }}
+range(0, {n}).for(i =>
+  val r = mk(i)
+  val b = r is TF
+  b
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "is488_a"),
+        live_allocs_with_leak_runtime(&prog(240), "is488_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+const SUM_491_TYPES: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type Assertion = Pass | Fail
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
+type SM = { String: String }
+val f: Fail = { "type": "fail", "message": "m", "expected": 1, "actual": null }
+val mk = (n: String, fs: Assertion[]): TestResult =>
+  if n == "s" then { "type": "skip", "name": n } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
+"#;
+
+/// #491 review: a `match` on a raw sum builds one boxed copy for its schema walks, owned by the
+/// match's scope. An `x is R` after that scope (here: the match sits in an `if` branch) must not reuse
+/// that already-released box; it read freed memory and answered `false`.
+#[test]
+fn test_is_after_branch_local_match_does_not_reuse_its_released_box() {
+    let src = format!(
+        "{SUM_491_TYPES}{}",
+        r#"val g = (r: TestResult, c: Boolean): Boolean =>
+  val a = if c then (match r
+    is TestFail => true
+    else => false) else false
+  a && r is TestFail
+print(toString(g(mk("a", [f]), true)))
+print(toString(g(mk("a", [f]), false)))
+print(toString(g(mk("s", []), true)))
+"#
+    );
+    let expected = vec!["true", "false", "false"];
+    assert_eq!(run(&src), expected);
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #491 review: a map-typed target (`is SM`, `SM = { String: String }`) on a raw sum goes through the
+/// schema walk, which needs a boxed value (it read the raw node's refcount as a tag and answered
+/// `false`), in the expression form and in a match arm. A test no record can pass (`is Null`,
+/// `is String`) is answered without a box.
+#[test]
+fn test_is_map_target_and_non_record_tests_over_a_raw_sum() {
+    let src = format!(
+        "{SUM_491_TYPES}{}",
+        r#"val isSM = (r: TestResult): Boolean => r is SM
+val isSMm = (r: TestResult): Boolean =>
+  match r
+    is SM => true
+    else => false
+val isNullP = (r: TestResult): Boolean => r is Null
+val isStrP = (r: TestResult): Boolean => r is String
+val s = mk("s", [])
+val a = mk("a", [f])
+print("${toString(isSM(s))} ${toString(isSM(a))} ${toString(isSMm(s))} ${toString(isSMm(a))}")
+print("${toString(isNullP(s))} ${toString(isStrP(a))}")
+"#
+    );
+    let expected = vec!["true false true false", "false false"];
+    assert_eq!(run(&src), expected);
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, expected);
+    }
 }

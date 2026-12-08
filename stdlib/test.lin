@@ -70,11 +70,6 @@ export type TestSkip = { "type": "skip", "name": String }
 // The outcome of one `test`, as grouped by `suite` and printed by `report`.
 export type TestResult = TestPass | TestFail | TestSkip
 
-// Implementation note (not published): assertions and results are discriminated with `x["type"] == ...`
-// rather than `is Fail` / `is TestPass`, because an `is` test against these records does not match
-// reliably (a record array with AnyVal fields, or an AnyVal field holding `null`, makes the structural
-// check fail). See #455.
-
 val _pass = (): Assertion =>
   { "type": "pass" }
 
@@ -97,7 +92,7 @@ val _failCompare = (message: String, expected: AnyVal, actual: AnyVal): Assertio
   }
 
 val _evalResult = (name: String, results: Assertion[], ms: Int64): TestResult =>
-  val failures = results.filter(a => a["type"] == "fail")
+  val failures = results.filter(a => a is Fail)
   if length(failures) == 0 then
     {
       "type": "pass",
@@ -120,9 +115,9 @@ val _printFail = (r: TestResult): Null =>
 val _printSuiteResults = (name: String, results: TestResult[]): Null =>
   print(name)
   results.for(r =>
-    if r["type"] == "pass" then
+    if r is TestPass then
       print("  ok  ${r["name"]}")
-    else if r["type"] == "fail" then
+    else if r is TestFail then
       _printFail(r)
   )
 
@@ -300,11 +295,11 @@ val _reportFailJson = (r: TestResult): Null =>
     )
 
 val _reportJsonResult = (r: TestResult): Null =>
-  if r["type"] == "pass" then
+  if r is TestPass then
     print(
       "##LINTEST## {\"event\":\"test\",\"name\":${toJsonString(r["name"])},\"status\":\"pass\",\"ms\":${toString(r["ms"])}}"
     )
-  else if r["type"] == "fail" then
+  else if r is TestFail then
     _reportFailJson(r)
 
 // Print a suite's results and return the failure count. Unlike `run`, does not call `exit`, so
@@ -316,8 +311,8 @@ val _reportJsonResult = (r: TestResult): Null =>
 //   are suppressed and one NDJSON record is emitted per test (for `lin test --reporter json`); the
 //   return value is identical in both modes.
 export val report = (s: Suite): Int32 =>
-  val failed = s["tests"].filter(r => r["type"] == "fail")
-  val skipped = s["tests"].filter(r => r["type"] == "skip")
+  val failed = s["tests"].filter(r => r is TestFail)
+  val skipped = s["tests"].filter(r => r is TestSkip)
   val passCount = length(s["tests"]) - length(failed) - length(skipped)
   val failCount = length(failed)
   print(
@@ -326,7 +321,7 @@ export val report = (s: Suite): Int32 =>
   if getEnv("LIN_TEST_JSON") != null then
     s["tests"].for(r => _reportJsonResult(r))
   else
-    val shown = s["tests"].filter(r => r["type"] != "skip")
+    val shown = s["tests"].filter(r => !(r is TestSkip))
     _printSuiteResults(s["name"], shown)
     if failCount == 0 then
       print("${toString(passCount)} passed")
