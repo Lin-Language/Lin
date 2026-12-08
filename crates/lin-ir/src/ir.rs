@@ -852,6 +852,9 @@ pub struct LinModule {
     /// Codegen builds a static descriptor global per entry and attaches it to closure
     /// values so indirect under-arity calls dispatch to the right default-fill adapter.
     pub default_descriptors: HashMap<FuncId, DefaultDescriptor>,
+    /// The whole-program effect facts (`box_shell::whole_program_alias_facts`) `rc_insert::run` was given for a closed
+    /// world, kept so the passes after it (`rc_elide`, the exact verifier) judge a call's heap effects the same way.
+    pub heap_facts: Option<std::sync::Arc<HashMap<String, bool>>>,
 }
 
 impl LinModule {

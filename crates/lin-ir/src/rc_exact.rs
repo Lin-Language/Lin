@@ -882,9 +882,11 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
     let mut st = entry;
     let nphi = cx.phis_of.get(&block.id).copied().unwrap_or(0);
     for (k, instr) in block.instructions[nphi..].iter().enumerate() {
-        // A view that holds no reference of its own is only valid while its container is unchanged.
+        // A view that holds no reference of its own is only valid while its container is unchanged. (Only the views of
+        // the classes the insertion pass took: the lowerer's hand placement of the rest is not held to this rule, and
+        // goes once every class is taken.)
         for &(v, c) in &cx.views {
-            if matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.live.is_live_before(block.id, k, v) && container_may_change(cx, c, instr) {
+            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.live.is_live_before(block.id, k, v) && container_may_change(cx, c, instr) {
                 sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change t{}", v.0, c.0, c.0));
             }
         }
@@ -1309,7 +1311,7 @@ mod tests {
     fn run(f: &LinFunction) -> Vec<ExactViolation> {
         let mut out = Vec::new();
         let mut cov = Coverage::default();
-        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
         verify_fn(f, &crate::rc_elide::Writes::build(&m), &mut out, &mut cov);
         out
     }

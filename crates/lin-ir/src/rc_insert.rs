@@ -111,7 +111,8 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
         named_alias: module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.ret_may_alias))).chain(imported.iter().map(|(k, v)| (k.clone(), *v))).collect(),
         any_alias: !closed_world || imported.get(crate::box_shell::ANY_ALIAS_KEY).copied().unwrap_or(false) || module.functions.iter().any(|f| f.ret_may_alias),
     };
-    let writes = crate::rc_elide::Writes::build_with(module, imported, closed_world);
+    module.heap_facts = closed_world.then(|| std::sync::Arc::new(imported.clone()));
+    let writes = crate::rc_elide::Writes::build(module);
     let mut residual = (0usize, 0usize, 0usize, 0usize);
     for f in &mut module.functions {
         let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
