@@ -41,31 +41,71 @@ import { getEnv } from "std/env"
 import { toJsonString, toJson } from "std/json"
 import { startTimer, elapsed } from "std/time"
 
-// An Assertion is the result of a single matcher: a pass, or a fail carrying a message (and,
-// for comparison matchers, the raw expected/actual pair). Assertion VALUES flow as `AnyVal`: a
-// failing assertion carries OPEN extra keys (`message`/`expected`/`actual`) that downstream
-// consumers (the reporter, the VSCode Test Explorer) read by name, so the value must NOT be
-// projected to a fixed field set. Under sealed-records (a named `type T = {…}` is a sealed,
-// fixed-layout record that DROPS extra fields on assignment), a concrete `Assertion = {type}`
-// return type would lossily project away those extra keys — so the helpers/matchers return `AnyVal`.
-// The "every test returns an ARRAY of assertions" guard is preserved at the array level: test
-// bodies are typed `() => Assertion[]` (an array is still required; `Assertion` names the `AnyVal`
-// element type so the signature reads as the contract — containers are invariant in their element
-// type, so the body must produce an `Assertion[]` literal or value, not a differently-typed array),
-// and `docs/STDLIB.md` documents the `[ expect(...).toBe(...), … ]` form.
-// The element type of a test body's result array: one matcher result (see the note above).
-export type Assertion = AnyVal
+// A passing assertion.
+export type Pass = { "type": "pass" }
 
-val _pass = (): AnyVal =>
+// A failing assertion: a `message`, plus the raw `expected`/`actual` pair for comparison matchers. A
+// matcher with no pair to show (a custom matcher, `toSatisfy`) sets both to `null`; the reporter
+// treats `null` the same as absent. The pair is `AnyVal` because it holds whatever values the test compared.
+export type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+
+// The result of a single matcher: a `Pass` or a `Fail`. A custom matcher takes an `Asserter` and
+// returns an `Assertion`. Test bodies are typed `() => Assertion[]`: an array is required (containers
+// are invariant in their element type, so the body must produce an `Assertion[]` literal or value),
+// written as `[ expect(...).toBe(...), ... ]`.
+export type Assertion = Pass | Fail
+
+// The value under test, wrapped by `expect` for a matcher to inspect.
+export type Asserter = { "value": AnyVal }
+
+// A test that passed: its name and elapsed milliseconds.
+export type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+
+// A test that failed: its name, the failing assertions, and elapsed milliseconds.
+export type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+
+// A test skipped by `--filter-test`; it counts as neither pass nor fail.
+export type TestSkip = { "type": "skip", "name": String }
+
+// The outcome of one `test`, as grouped by `suite` and printed by `report`.
+export type TestResult = TestPass | TestFail | TestSkip
+
+// Discriminators over the assertion / result records. These use a `match ... is` arm (the supported
+// form) rather than the boolean expression `x is T`, which does not match these records yet.
+val _isFail = (a: Assertion): Boolean =>
+  match a
+    is Fail => true
+    else => false
+
+val _isPass = (r: TestResult): Boolean =>
+  match r
+    is TestPass => true
+    else => false
+
+val _isTestFail = (r: TestResult): Boolean =>
+  match r
+    is TestFail => true
+    else => false
+
+val _isSkip = (r: TestResult): Boolean =>
+  match r
+    is TestSkip => true
+    else => false
+
+val _pass = (): Assertion =>
   { "type": "pass" }
 
-val _fail = (message: String): AnyVal =>
-  { "type": "fail", "message": message }
+val _fail = (message: String): Assertion =>
+  {
+    "type": "fail",
+    "message": message,
+    "expected": null,
+    "actual": null
+  }
 
 // A failing assertion that ALSO carries the raw expected/actual pair, so consumers (the VSCode
-// Test Explorer) can render a structured diff without re-parsing the human message. Returns `AnyVal`
-// so the open extra keys survive (a sealed concrete return type would project them away).
-val _failCompare = (message: String, expected: AnyVal, actual: AnyVal): AnyVal =>
+// Test Explorer) can render a structured diff without re-parsing the human message.
+val _failCompare = (message: String, expected: AnyVal, actual: AnyVal): Assertion =>
   {
     "type": "fail",
     "message": message,
@@ -73,8 +113,8 @@ val _failCompare = (message: String, expected: AnyVal, actual: AnyVal): AnyVal =
     "actual": actual
   }
 
-val _evalResult = (name: String, results: AnyVal[], ms: Int64): AnyVal =>
-  val failures = results.filter(a => a["type"] == "fail")
+val _evalResult = (name: String, results: Assertion[], ms: Int64): TestResult =>
+  val failures = results.filter(a => _isFail(a))
   if length(failures) == 0 then
     {
       "type": "pass",
@@ -89,16 +129,17 @@ val _evalResult = (name: String, results: AnyVal[], ms: Int64): AnyVal =>
       "ms": ms
     }
 
-val _printFail = (r: AnyVal): Null =>
+val _printFail = (r: TestResult): Null =>
   print("  FAIL  ${r["name"]}")
-  r["failures"].for(f => print("    ${f["message"]}"))
+  val failures: Assertion[] = r["failures"] ?? []
+  failures.for(f => print("    ${f["message"]}"))
 
-val _printSuiteResults = (suiteResult: AnyVal): Null =>
-  print(suiteResult["name"])
-  suiteResult["results"].for(r =>
-    if r["type"] == "pass" then
+val _printSuiteResults = (name: String, results: TestResult[]): Null =>
+  print(name)
+  results.for(r =>
+    if _isPass(r) then
       print("  ok  ${r["name"]}")
-    else
+    else if _isTestFail(r) then
       _printFail(r)
   )
 
@@ -106,7 +147,7 @@ val _printSuiteResults = (suiteResult: AnyVal): Null =>
 // @param value  the value under test.
 // @returns an asserter `{ "value": value }`; chain a matcher via dot-syntax, e.g.
 //   `expect(x).toBe(42)`.
-export val expect = (value: AnyVal): AnyVal =>
+export val expect = (value: AnyVal): Asserter =>
   { "value": value }
 
 // Assert the asserter's value equals `expected` (structural `==`).
@@ -115,7 +156,7 @@ export val expect = (value: AnyVal): AnyVal =>
 // @returns a passing assertion, or a failing one carrying the expected/actual pair.
 // @example expect(1 + 2).toBe(3)
 // @example expect("hi".toUpper()).toBe("HI")
-export val toBe = (asserter: AnyVal, expected: AnyVal): AnyVal =>
+export val toBe = (asserter: Asserter, expected: AnyVal): Assertion =>
   val value = asserter["value"]
   if value == expected then
     _pass()
@@ -129,7 +170,7 @@ export val toBe = (asserter: AnyVal, expected: AnyVal): AnyVal =>
 // Assert the asserter's value is `null`.
 // @param asserter  the asserter from `expect`.
 // @returns a passing assertion, or a failing one carrying the actual value.
-export val toBeNull = (asserter: AnyVal): AnyVal =>
+export val toBeNull = (asserter: Asserter): Assertion =>
   val value = asserter["value"]
   if value == null then
     _pass()
@@ -140,7 +181,7 @@ export val toBeNull = (asserter: AnyVal): AnyVal =>
 // @param asserter  the asserter from `expect`.
 // @param pred      a `(AnyVal) => Boolean` predicate the value must satisfy.
 // @returns a passing assertion if `pred(value)` is true, otherwise a failing one.
-export val toSatisfy = (asserter: AnyVal, pred: Function): AnyVal =>
+export val toSatisfy = (asserter: Asserter, pred: Function): Assertion =>
   val value = asserter["value"]
   if pred(value) then
     _pass()
@@ -150,7 +191,7 @@ export val toSatisfy = (asserter: AnyVal, pred: Function): AnyVal =>
 // Assert the asserter's value is a success result (`{ "type": "success" }`).
 // @param asserter  the asserter from `expect`.
 // @returns a passing assertion if it is a success, otherwise a failing one.
-export val toSucceed = (asserter: AnyVal): AnyVal =>
+export val toSucceed = (asserter: Asserter): Assertion =>
   val value = asserter["value"]
   if value["type"] == "success" then
     _pass()
@@ -160,7 +201,7 @@ export val toSucceed = (asserter: AnyVal): AnyVal =>
 // Assert the asserter's value is a failure result (`{ "type": "failure" }`).
 // @param asserter  the asserter from `expect`.
 // @returns a passing assertion if it is a failure, otherwise a failing one.
-export val toFail = (asserter: AnyVal): AnyVal =>
+export val toFail = (asserter: Asserter): Assertion =>
   val value = asserter["value"]
   if value["type"] == "failure" then
     _pass()
@@ -172,7 +213,7 @@ export val toFail = (asserter: AnyVal): AnyVal =>
 // @param message   the expected failure error message.
 // @returns a passing assertion if it is a failure with that message, otherwise a failing one
 //   carrying the expected/actual pair.
-export val toFailWith = (asserter: AnyVal, message: String): AnyVal =>
+export val toFailWith = (asserter: Asserter, message: String): Assertion =>
   val value = asserter["value"]
   if value["type"] == "failure" && value["error"] == message then
     _pass()
@@ -212,7 +253,7 @@ val _traceStart = (name: String): Null =>
 // @returns a result record. When `--filter-test` (via LIN_TEST_ONLY) did not select this test, the
 //   body is not evaluated (no side effects, no fixture setup/teardown) and a `{ "type": "skip" }`
 //   sentinel is produced, which `report` counts as neither pass nor fail.
-export val test = (name: String, body: () => Assertion[]): AnyVal =>
+export val test = (name: String, body: () => Assertion[]): TestResult =>
   if _isSelected(name) then
     _traceStart(name)
     val timer = startTimer()
@@ -231,7 +272,7 @@ export val test = (name: String, body: () => Assertion[]): AnyVal =>
 // @param name      the test name.
 // @param body      receives the fixture and returns an `Assertion[]`.
 // @returns the test result record (same as `test`).
-export val withFixture = (setup: () => AnyVal, teardown: (AnyVal) => Null, name: String, body: (AnyVal) => Assertion[]): AnyVal =>
+export val withFixture = (setup: () => AnyVal, teardown: (AnyVal) => Null, name: String, body: (AnyVal) => Assertion[]): TestResult =>
   test(name, () =>
     val fixture = setup()
     val results = body(fixture)
@@ -240,13 +281,13 @@ export val withFixture = (setup: () => AnyVal, teardown: (AnyVal) => Null, name:
   )
 
 // A named group of test result records, as built by `suite`.
-export type Suite = { "name": String, "tests": AnyVal[] }
+export type Suite = { "name": String, "tests": TestResult[] }
 
 // Group test results into a named suite for `report`/`run`.
 // @param name   the suite name.
 // @param tests  the array of test result records (from `test`/`withFixture`).
 // @returns a suite record `{ "name", "tests" }`.
-export val suite = (name: String, tests: AnyVal[]): Suite =>
+export val suite = (name: String, tests: TestResult[]): Suite =>
   { "name": name, "tests": tests }
 
 // Machine-readable NDJSON emission, gated on the LIN_TEST_JSON env var (see `report`).
@@ -255,31 +296,33 @@ export val suite = (name: String, tests: AnyVal[]): Suite =>
 // same stdout stream. `toJsonString` already quotes+escapes its argument, so the name/message
 // are interpolated raw. Failure messages (which themselves contain `expected:…\nactual:…`
 // newlines) are joined with `\n` and handed to `toJsonString` for escaping.
-val _reportJsonResult = (r: AnyVal): Null =>
-  if r["type"] == "skip" then
-    null
-  else if r["type"] == "pass" then
+val _reportFailJson = (r: TestResult): Null =>
+  val failures: Assertion[] = r["failures"] ?? []
+  val messages = failures.map(f => f["message"] ?? "")
+  val joined = messages.join("\n")
+  // Structured expected/actual is emitted ONLY when EXACTLY ONE failure carries a pair (the
+  // common one-assertion-per-test case). With multiple failing assertions there is no single
+  // pair to surface, so we omit the fields and let the joined `message` convey everything. The
+  // values are arbitrary AnyVal (objects/arrays/quoted strings), so they MUST go through `toJson`
+  // (the recursive serializer), never raw interpolation or the string-only `toJsonString`.
+  val structured = failures.filter(f => f["expected"] != null || f["actual"] != null)
+  if length(structured) == 1 then
+    val f = structured[0]
+    print(
+      "##LINTEST## {\"event\":\"test\",\"name\":${toJsonString(r["name"])},\"status\":\"fail\",\"message\":${toJsonString(joined)},\"expected\":${toJson(f["expected"])},\"actual\":${toJson(f["actual"])},\"ms\":${toString(r["ms"])}}"
+    )
+  else
+    print(
+      "##LINTEST## {\"event\":\"test\",\"name\":${toJsonString(r["name"])},\"status\":\"fail\",\"message\":${toJsonString(joined)},\"ms\":${toString(r["ms"])}}"
+    )
+
+val _reportJsonResult = (r: TestResult): Null =>
+  if _isPass(r) then
     print(
       "##LINTEST## {\"event\":\"test\",\"name\":${toJsonString(r["name"])},\"status\":\"pass\",\"ms\":${toString(r["ms"])}}"
     )
-  else
-    val messages = r["failures"].map(f => f["message"])
-    val joined = messages.join("\n")
-    // Structured expected/actual is emitted ONLY when EXACTLY ONE failure carries a pair (the
-    // common one-assertion-per-test case). With multiple failing assertions there is no single
-    // pair to surface, so we omit the fields and let the joined `message` convey everything. The
-    // values are arbitrary AnyVal (objects/arrays/quoted strings), so they MUST go through `toJson`
-    // (the recursive serializer), never raw interpolation or the string-only `toJsonString`.
-    val structured = r["failures"].filter(f => f["expected"] != null || f["actual"] != null)
-    if length(structured) == 1 then
-      val f = structured[0]
-      print(
-        "##LINTEST## {\"event\":\"test\",\"name\":${toJsonString(r["name"])},\"status\":\"fail\",\"message\":${toJsonString(joined)},\"expected\":${toJson(f["expected"])},\"actual\":${toJson(f["actual"])},\"ms\":${toString(r["ms"])}}"
-      )
-    else
-      print(
-        "##LINTEST## {\"event\":\"test\",\"name\":${toJsonString(r["name"])},\"status\":\"fail\",\"message\":${toJsonString(joined)},\"ms\":${toString(r["ms"])}}"
-      )
+  else if _isTestFail(r) then
+    _reportFailJson(r)
 
 // Print a suite's results and return the failure count. Unlike `run`, does not call `exit`, so
 // statements after it run regardless of outcome — the building block for guaranteed afterAll
@@ -290,8 +333,8 @@ val _reportJsonResult = (r: AnyVal): Null =>
 //   are suppressed and one NDJSON record is emitted per test (for `lin test --reporter json`); the
 //   return value is identical in both modes.
 export val report = (s: Suite): Int32 =>
-  val failed = s["tests"].filter(r => r["type"] == "fail")
-  val skipped = s["tests"].filter(r => r["type"] == "skip")
+  val failed = s["tests"].filter(r => _isTestFail(r))
+  val skipped = s["tests"].filter(r => _isSkip(r))
   val passCount = length(s["tests"]) - length(failed) - length(skipped)
   val failCount = length(failed)
   print(
@@ -300,8 +343,8 @@ export val report = (s: Suite): Int32 =>
   if getEnv("LIN_TEST_JSON") != null then
     s["tests"].for(r => _reportJsonResult(r))
   else
-    val shown = s["tests"].filter(r => r["type"] != "skip")
-    _printSuiteResults({ "name": s["name"], "results": shown })
+    val shown = s["tests"].filter(r => !_isSkip(r))
+    _printSuiteResults(s["name"], shown)
     if failCount == 0 then
       print("${toString(passCount)} passed")
     else

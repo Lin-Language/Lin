@@ -86,7 +86,8 @@ pub enum Ownership {
 impl ConvKind {
     /// The ownership of this conversion's result for the crossing `from -> to`. Depends on the target
     /// only for [`ConvKind::Unbox`], which projects (fresh) into packed layouts but aliases (borrowed)
-    /// for a plain heap payload.
+    /// for a plain heap payload, and for [`ConvKind::SealedArrayBox`], which builds a new array except
+    /// when a packed sealed array is passed through as the same `AnyVal[]` (borrowed).
     pub fn ownership(self, from: &Type, to: &Type) -> Ownership {
         use ConvKind::*;
         match self {
@@ -139,6 +140,17 @@ impl ConvKind {
                 }
             }
             FlatUnionUnbox => Ownership::Value,
+            // A packed sealed-record array handed to an `AnyVal[]` (generic `T[]`) target is passed THROUGH as the
+            // same array (every runtime array primitive dispatches on `elem_tag`; a throwaway copy would drop a
+            // callee's `push`): no new reference. Every other crossing builds a new array (`sealed_array_project_owned`
+            // retains or rebuilds, `sealed_array_to_tagged` copies): a fresh +1.
+            SealedArrayBox => {
+                if is_sealed_scalar_array(from) && matches!(to, Type::Array(e) if matches!(e.as_ref(), Type::TypeVar(_))) {
+                    Ownership::Borrowed
+                } else {
+                    Ownership::Fresh
+                }
+            }
             _ => Ownership::Fresh,
         }
     }
@@ -154,6 +166,16 @@ pub struct ConvPlan {
 /// [`plan`] with the result's ownership.
 pub fn convert(from: &Type, to: &Type) -> Option<ConvPlan> {
     plan(from, to).map(|kind| ConvPlan { kind, result: kind.ownership(from, to) })
+}
+
+/// The coerced value IS its source: no conversion at all (`plan` is `None`), or a packed sealed-record array handed to
+/// an `AnyVal[]`, which codegen passes through as the same array with no new reference. The ownership passes treat the
+/// two as one class.
+pub fn aliases_source(from: &Type, to: &Type) -> bool {
+    match convert(from, to) {
+        None => true,
+        Some(p) => p.kind == ConvKind::SealedArrayBox && p.result == Ownership::Borrowed,
+    }
 }
 
 /// `from` is `X | Null` (or a wider union containing `to`) and `to` is one of its non-null members.

@@ -36,6 +36,22 @@ pub struct ModuleSignature {
 }
 
 impl ModuleSignature {
+    /// Register the opaque type ids this signature mentions with the diagnostic display registry (see
+    /// `Type::register_opaque_ids_in`, #466).
+    pub fn register_opaque_ids(&self) {
+        for t in self.exports.values() {
+            t.register_opaque_ids_in();
+        }
+        for (_, body) in self.type_exports.values() {
+            body.register_opaque_ids_in();
+        }
+        for members in self.overloads.values() {
+            for m in members {
+                m.ty.register_opaque_ids_in();
+            }
+        }
+    }
+
     /// Extract the signature from a fully type-checked module.
     pub fn from_module(module: &TypedModule) -> Self {
         let mut exports = HashMap::new();

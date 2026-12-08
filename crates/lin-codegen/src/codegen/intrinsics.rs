@@ -483,9 +483,16 @@ impl<'ctx> Codegen<'ctx> {
             // its slot. `tasks` arrives boxed (Json-typed param) — unbox to the raw LinArray*.
             Intrinsic::Parallel => {
                 let tasks = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
-                let arr_unboxed = if tasks.is_pointer_value() {
+                // Unbox only when the arg arrives boxed (an `AnyVal`/union `TaggedVal*`); a concrete
+                // `(() => T)[]` param is already a bare `LinArray*` (unboxing it reads `len` as a ptr).
+                // Decided from the static type, as `Race` does: the repr lattice cannot tell the two apart
+                // (a bare `LinArray*` and a `TaggedVal*` are both `Boxed(Opaque)`).
+                let tasks_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
+                let arr_unboxed = if !tasks.is_pointer_value() {
+                    ptr_ty.const_null().into()
+                } else if Self::is_union_type(&tasks_ty) {
                     self.builder.call(self.rt.unbox_ptr, &[tasks.into()], "ir_par_arr").try_as_basic_value().unwrap_basic()
-                } else { ptr_ty.const_null().into() };
+                } else { tasks };
                 let par_fn = self.get_or_declare_fn("lin_parallel",
                     ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(par_fn, &[arr_unboxed.into()], "ir_parallel").try_as_basic_value().unwrap_basic()

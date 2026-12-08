@@ -12490,7 +12490,7 @@ export val thingCount = 7
     fn std_test_run_is_gated_structurally_on_suite() {
         let has_run = |recv_decls: &str, recv_expr: &str| -> (bool, bool) {
             let src = format!(
-                "import {{ suite }} from \"std/test\"\n{recv_decls}\n{recv_expr}.\n"
+                "import {{ suite, TestResult }} from \"std/test\"\n{recv_decls}\n{recv_expr}.\n"
             );
             let items = stdlib_dot_items_at(&src, &format!("{recv_expr}."));
             let l = labels(&items);
@@ -12506,7 +12506,7 @@ export val thingCount = 7
         // User alias of the same shape.
         assert_eq!(
             has_run(
-                "type MySuite = { \"name\": String, \"tests\": AnyVal[] }\nval s: MySuite = { \"name\": \"x\", \"tests\": [] }",
+                "type MySuite = { \"name\": String, \"tests\": TestResult[] }\nval s: MySuite = { \"name\": \"x\", \"tests\": [] }",
                 "s"
             ),
             (true, true)
@@ -12546,7 +12546,7 @@ export val thingCount = 7
         assert_eq!(parse_completion_resolve_module(run.data.as_ref()).as_deref(), Some("std/test"));
     }
 
-    /// std/test candidates are receiver-STRICT: matchers only on an `AnyVal` asserter, runners only
+    /// std/test candidates are receiver-STRICT: matchers only on an `Asserter`, runners only
     /// on a `Suite`, and nothing from std/test on ordinary String / array receivers (where the
     /// `AnyVal`-first-param wildcard would otherwise dump every matcher).
     #[test]
@@ -12568,11 +12568,16 @@ export val thingCount = 7
             .map(|i| i.label)
             .collect()
         };
-        let on_anyval = offered("any", Some("AnyVal"));
+        let on_asserter = offered("any", Some("Asserter"));
         for name in ["toBe", "toBeNull", "toFail", "toSucceed"] {
-            assert!(on_anyval.iter().any(|n| n == name), "{name} on AnyVal: {:?}", on_anyval);
+            assert!(on_asserter.iter().any(|n| n == name), "{name} on Asserter: {:?}", on_asserter);
         }
         for name in ["run", "report", "test", "suite"] {
+            assert!(!on_asserter.iter().any(|n| n == name), "{name} on Asserter: {:?}", on_asserter);
+        }
+        // An `AnyVal` receiver is no longer an asserter: the matchers' first param is `Asserter`.
+        let on_anyval = offered("any", Some("AnyVal"));
+        for name in ["toBe", "toBeNull", "toFail", "toSucceed", "run", "report"] {
             assert!(!on_anyval.iter().any(|n| n == name), "{name} on AnyVal: {:?}", on_anyval);
         }
         let on_suite = offered("any", Some("Suite"));
@@ -12605,7 +12610,7 @@ export val thingCount = 7
                 stdlib_dot_completion_items(
                     STDLIB_DOT_CANDIDATES.iter(),
                     "any",
-                    Some("AnyVal"),
+                    Some("Asserter"),
                     None,
                     "",
                     &HashSet::new(),
@@ -12630,6 +12635,8 @@ export val thingCount = 7
     #[test]
     fn strict_param_accepts_requires_a_specific_fit() {
         assert!(strict_param_accepts("AnyVal", "AnyVal"));
+        assert!(strict_param_accepts("Asserter", "Asserter"));
+        assert!(!strict_param_accepts("AnyVal", "Asserter"));
         assert!(strict_param_accepts("T", "AnyVal"));
         assert!(!strict_param_accepts("T", "Suite"));
         assert!(!strict_param_accepts("String", "AnyVal"));

@@ -141,12 +141,14 @@ pub fn is_compatible_env(
         //
         // Only the Function→AnyVal direction is rejected here (value=Function, target=AnyVal).
         // The REVERSE (AnyVal→Function, i.e. TypeVar(MAX) flowing into a function param) remains
-        // permissive: this is the stdlib's trusted internal forwarding pattern (e.g. `parallel`
-        // accepts `AnyVal[]` and passes it to `lin_parallel(tasks: (() => T)[])`). The original
+        // permissive: this is the stdlib's trusted internal forwarding pattern. The original
         // comment in the lenient-decode arm explicitly lists "functions" as a permissive
         // AnyVal→concrete category. Rejecting that direction would break the stdlib's internal
         // plumbing. The `(TypeVar(MAX), target)` arm below governs that path.
-        (Type::Function { .. }, Type::TypeVar(n)) if *n == u32::MAX => false,
+        // The rule covers any source that CONTAINS a function (record field, array element, map value,
+        // union member, nested to any depth): the value would be read back dynamically and its
+        // functions called with unchecked arguments (#468, #473).
+        (v, Type::TypeVar(n)) if *n == u32::MAX && !lenient_json && contains_function(v, env, 0) => false,
 
         // Anything is assignable INTO Json (covariant sink): concrete T -> Json. (ADR-045)
         // This INCLUDES a typed index-signature map `{ String: T }` -> Json: a `LinMap` widened to
@@ -905,5 +907,84 @@ fn is_numeric_compatible(value: &Type, target: &Type) -> bool {
                 false
             }
         }
+    }
+}
+
+// ── Generic-binding rules shared by the checker and the monomorphizer (ADR-135) ────────────────
+// Both passes bind a generic `T` from the call's arguments and MUST agree on the result, or the
+// monomorphizer specialises at one type while the typed arguments carry another (silent
+// miscompile). The rules live here, once; the checker's `collect_type_subs` /
+// `collect_and_save_subs_no_clobber` and lin-ir's `collect_subs` / `merge_arg_subs` all call them.
+
+/// True when `wide` is exactly `narrow | Null` (the one union widening both passes recognise).
+pub fn is_nullable_widening(wide: &Type, narrow: &Type) -> bool {
+    matches!(wide, Type::Union(ms) if ms.len() == 2
+        && ms.iter().any(|m| matches!(m, Type::Null))
+        && ms.iter().any(|m| m == narrow))
+}
+
+/// The binding of one TypeVar after seeing a further candidate `t` within one unification: the
+/// later candidate wins, except that `T | Null` is never narrowed back to `T`.
+pub fn rebind_type_var(prev: Option<&Type>, t: &Type) -> Type {
+    match prev {
+        Some(prev) if is_nullable_widening(prev, t) => prev.clone(),
+        _ => t.clone(),
+    }
+}
+
+/// Argument compatibility used when merging bindings across arguments: assignability, plus an
+/// `Iterator<T>` argument for an `Array<U>` parameter (spec 17.6). Same rule as the checker's call
+/// check (`Checker::arg_compatible`).
+pub fn arg_compatible_env(value: &Type, target: &Type, env: Option<&TypeEnv>, lenient_json: bool) -> bool {
+    if let (Type::Iterator(v_elem), Type::Array(t_elem)) = (value, target) {
+        if is_compatible_env(v_elem, t_elem, env, lenient_json, &mut 0) {
+            return true;
+        }
+    }
+    is_compatible_env(value, target, env, lenient_json, &mut 0)
+}
+
+/// True when `candidate` is an object that omits a required (non-nullable) field of `existing`
+/// (the unsound width-omission case): extras are fine, a missing required field is not.
+pub fn omits_required_field(candidate: &Type, existing: &Type) -> bool {
+    fn includes_null(t: &Type) -> bool {
+        match t {
+            Type::Null => true,
+            Type::Union(vs) => vs.iter().any(includes_null),
+            _ => false,
+        }
+    }
+    if let (Type::Object { fields: cf, .. }, Type::Object { fields: ef, .. }) = (candidate, existing) {
+        ef.iter().any(|(k, t)| !cf.contains_key(k) && !includes_null(t))
+    } else {
+        false
+    }
+}
+
+/// Across arguments sharing one TypeVar: does the established binding `existing` survive a later
+/// argument's candidate `fresh`? It does when `fresh` is assignable to it, or omits a required
+/// field of it; otherwise the later candidate replaces it (last wins).
+pub fn keep_established_binding(existing: &Type, fresh: &Type, env: Option<&TypeEnv>, lenient_json: bool) -> bool {
+    arg_compatible_env(fresh, existing, env, lenient_json) || omits_required_field(fresh, existing)
+}
+
+/// True when `ty` is, or structurally contains, a function type (through records, arrays, maps,
+/// unions and named aliases). Such a value must not widen to `AnyVal`.
+pub(crate) fn contains_function(ty: &Type, env: Option<&TypeEnv>, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let d = depth + 1;
+    match ty {
+        Type::Function { .. } => true,
+        Type::Array(e) => contains_function(e, env, d),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(|e| contains_function(e, env, d)),
+        Type::Object { fields, .. } => fields.values().any(|e| contains_function(e, env, d)),
+        Type::Map { value, .. } => contains_function(value, env, d),
+        Type::Named(n) => match env.and_then(|e| e.lookup_type(n)) {
+            Some(decl) if decl.params.is_empty() => contains_function(&decl.body, env, d),
+            _ => false,
+        },
+        _ => false,
     }
 }
