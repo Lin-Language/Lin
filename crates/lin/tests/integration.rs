@@ -47180,6 +47180,8 @@ print(m.mapValues(v => v))
         if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, expected);
         }
+    }
+}
 
 /// #455: `match x is R` over a sum-eligible record union fell back to the schema walk with the raw
 /// `SumNode` (not a boxed `TaggedVal*`) when a member held an `AnyVal` field / `Fail[]`, so a real
