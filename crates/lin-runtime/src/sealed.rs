@@ -935,6 +935,51 @@ pub unsafe fn record_from_fields(
     sptr
 }
 
+/// An `R | Error` (or `R | Null | Error`) FFI success value (ADR-139): the record built as by
+/// `record_from_fields`, boxed as `TaggedVal(TAG_RECORD)` (the box takes the struct's only reference).
+pub unsafe fn boxed_record_from_fields(
+    fields: &[(&str, crate::tagged::TaggedVal)],
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
+    let rec = record_from_fields(fields, named_desc, heap_desc);
+    crate::tagged::alloc_tagged(crate::tagged::TAG_RECORD, rec as u64)
+}
+
+/// Field-value constructors for `record_from_fields`. A heap value holds one fresh reference,
+/// which the record takes over.
+pub mod fv {
+    use crate::tagged::{TaggedVal, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_MAP, TAG_NULL, TAG_STR};
+
+    fn tv(tag: u8, payload: u64) -> TaggedVal {
+        TaggedVal { tag, _pad: [0; 7], payload }
+    }
+    pub fn int32(v: i32) -> TaggedVal {
+        tv(TAG_INT32, v as i64 as u64)
+    }
+    pub fn int64(v: i64) -> TaggedVal {
+        tv(TAG_INT64, v as u64)
+    }
+    pub fn bool(v: bool) -> TaggedVal {
+        tv(TAG_BOOL, v as u64)
+    }
+    pub fn null() -> TaggedVal {
+        tv(TAG_NULL, 0)
+    }
+    /// A fresh string.
+    pub unsafe fn str(s: &str) -> TaggedVal {
+        tv(TAG_STR, crate::fs::make_string(s) as u64)
+    }
+    /// A fresh string, or null.
+    pub unsafe fn opt_str(s: Option<&str>) -> TaggedVal {
+        s.map_or(null(), |s| str(s))
+    }
+    /// A `{ String: T }` map; takes over the caller's reference.
+    pub fn map(m: *mut crate::map::LinMap) -> TaggedVal {
+        tv(TAG_MAP, m as u64)
+    }
+}
+
 /// An `R[]` FFI result (ADR-139): a pointer-backed (0xFD) sealed array of `records`, each built as
 /// by `record_from_fields`. Returns the raw array at rc 1.
 pub unsafe fn record_array_from_fields<'a>(

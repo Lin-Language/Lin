@@ -49053,3 +49053,94 @@ range(0, {n}).for(i => stat("{f}.missing"))
     let (Some(a), Some(b)) = counts else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
 }
+
+// ADR-139, second batch: http `fetch`/`fetchWith`/`postJson`/`fetchJson` (`HttpResponse | Error`),
+// url `parse` (`Url | Error`), net `udpRecvFrom`/`tcpAccept` (`Datagram`/`TcpPeer | Null | Error`),
+// process `exec`/`shell` (`ExecResult | Error`) and `memInfo` (`MemInfo | Error`) return records
+// the runtime builds in the caller's layout. Output, error paths, and per-call ownership.
+#[test]
+fn test_runtime_built_sealed_records_net_process_http() {
+    let port = spawn_header_echo_server();
+    let out = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString, trim }} from "std/string"
+import {{ fetch, fetchWith, postJson, fetchJson, parse, build }} from "std/http"
+import {{ exec, shell, memInfo }} from "std/process"
+
+val u = parse("https://user:pw@example.com:8443/a/b?x=1#frag")
+if u is Error then print("url err") else print("${{u["host"]}} ${{toString(u["port"])}} ${{toString(u["query"])}} ${{build(u)}}")
+val v = parse("/rel/path")
+if v is Error then print("url err") else print(toString(v))
+val bad = parse("http://[::1")
+if bad is Error then print("url error") else print("unexpected")
+val r = exec("echo", ["hi"])
+if r is Error then print("exec err") else print("${{toString(r["status"])}} ${{trim(r["stdout"])}}")
+val s = shell("echo oops 1>&2; exit 3")
+if s is Error then print("shell err") else print("${{toString(s["status"])}} ${{trim(s["stderr"])}}")
+val nx = exec("/nonexistent/binary", [])
+if nx is Error then print("exec error") else print("unexpected")
+val m = memInfo()
+if m is Error then print("mem err") else print(toString(m["total"] > 0))
+val f = fetch("http://127.0.0.1:{port}/x")
+if f is Error then print("fetch err") else print("${{toString(f["status"])}} ${{toString(f["headers"])}}")
+val fw = fetchWith("http://127.0.0.1:{port}/x", {{ "method": "PUT", "headers": {{ "X-A": "1" }}, "body": "b" }})
+if fw is Error then print("fetch err") else print(toString(fw["status"]))
+val pj = postJson("http://127.0.0.1:{port}/x", {{ "k": 1 }})
+if pj is Error then print("fetch err") else print(toString(pj["status"]))
+val fe = fetch("http://127.0.0.1:1/x")
+if fe is Error then print("fetch error") else print("unexpected")
+val fj = fetchJson("http://127.0.0.1:1/x")
+if fj is Error then print("fetchJson error") else print("unexpected")
+"#));
+    assert_eq!(out, vec![
+        "example.com 8443 x=1 https://user:pw@example.com:8443/a/b?x=1#frag",
+        r#"{"scheme": "", "userinfo": null, "host": "", "port": null, "path": "/rel/path", "query": null, "fragment": null}"#,
+        "url error",
+        "0 hi",
+        "3 oops",
+        "exec error",
+        "true",
+        "200 {}",
+        "200",
+        "200",
+        "fetch error",
+        "fetchJson error",
+    ]);
+    // UDP/TCP on loopback.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { udpBind, udpSendTo, udpRecvFrom, udpClose, tcpListen, tcpConnect, tcpAccept, tcpClose } from "std/net"
+
+val sock = udpBind(39427)
+if sock is Error then print("udp err") else
+  udpSendTo(sock, "127.0.0.1", 39427, [72, 105, 33])
+  val buf: UInt8[] = [0, 0, 0, 0, 0, 0, 0, 0]
+  val d = udpRecvFrom(sock, buf)
+  if d is Error then print("recv err") else if d == null then print("none") else print("${toString(d["len"])} ${d["addr"]} ${toString(d["port"])}")
+  udpClose(sock)
+val l = tcpListen(39428)
+if l is Error then print("listen err") else
+  val c = tcpConnect("127.0.0.1", 39428)
+  val p = tcpAccept(l)
+  if p is Error then print("accept err") else if p == null then print("none") else print("peer ${p["addr"]} ${toString(p["fd"] > 0)}")
+  if c is Error then null else tcpClose(c)
+  tcpClose(l)
+"#);
+    assert_eq!(out, vec!["3 127.0.0.1 39427", "peer 127.0.0.1 true"]);
+    let prog = |n: u32| format!(r#"import {{ fetch, parse }} from "std/http"
+import {{ exec, memInfo }} from "std/process"
+import {{ range, for }} from "std/iter"
+
+range(0, {n}).for(i => parse("https://u@h.example:8/p?q#f"))
+range(0, {n}).for(i => parse("http://[::1"))
+range(0, {n}).for(i => memInfo())
+range(0, {n}).for(i => fetch("http://127.0.0.1:{port}/x"))
+range(0, {n} / 10).for(i => exec("true", []))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "rt_records2_a"),
+        live_allocs_with_leak_runtime(&prog(200), "rt_records2_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
+}

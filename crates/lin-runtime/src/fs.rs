@@ -192,8 +192,7 @@ unsafe fn make_filestat(
         ("isSymlink", tv(TAG_BOOL, is_symlink as u64)),
         ("mode", tv(TAG_INT32, mode as i64 as u64)),
     ];
-    let rec = crate::sealed::record_from_fields(&fields, named_desc, heap_desc);
-    alloc_tagged(crate::tagged::TAG_RECORD, rec as u64)
+    crate::sealed::boxed_record_from_fields(&fields, named_desc, heap_desc)
 }
 
 /// File metadata, following symlinks (reports the target). Declared `=> FileStat | Error`, so
