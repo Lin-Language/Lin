@@ -103,8 +103,7 @@ pub unsafe extern "C" fn lin_http_fetch_with(url: *const u8, opts: *const u8) ->
             TAG_RECORD => {
                 let sealed = (*tv).payload as *const u8;
                 if sealed.is_null() { return std::ptr::null_mut(); }
-                let k = crate::string::lin_string_literal(key_bytes.as_ptr(), key_bytes.len() as u32);
-                let boxed = crate::sealed::lin_record_get_field(sealed, k);
+                let boxed = crate::sealed::record_get_field_bytes(sealed, key_bytes);
                 if boxed.is_null() { return std::ptr::null_mut(); }
                 if (*(boxed as *const TaggedVal)).tag != TAG_STR {
                     crate::tagged::lin_tagged_release(boxed);
