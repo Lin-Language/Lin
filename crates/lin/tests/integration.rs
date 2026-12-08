@@ -47140,26 +47140,33 @@ print(toString(total))
 }
 
 /// #459: a sealed record read through a runtime key returns a fresh +1 box (codegen clones the slot of the
-/// materialised map). The exact ownership verifier must model it as owned, and the box must not leak.
+/// materialised map). The exact ownership verifier must model it as owned, and the box must not leak. Every key is a
+/// genuine runtime value (a parameter or a `var`), so each read stays an `Index` through to codegen
+/// (`LIN_DUMP_FINAL_IR=read` shows `Index` for them); a union-result read and a concrete-result read are both covered.
 #[test]
 fn test_sealed_dynamic_key_index_is_owned_under_exact_and_asan() {
-    let src = r#"import { print } from "std/io"
+    let src = r#"import { range, for } from "std/iter"
+import { print } from "std/io"
 type Person = { "name": String, "age": Int32 }
 val wide = { "name": "Doris", "age": 70, "wisdom": true }
 val p: Person = wide
-val present = "name"
-val absent = "wisdom"
-print(p[present])
-print(if p[absent] == null then "dyn-absent" else "dyn-present")
 val read = (r: Person, k: String): AnyVal => r[k]
+type Tag = { "a": String, "b": String }
+val tag: Tag = { "a": "x", "b": "y" }
+val readTag = (r: Tag, k: String): String | Null => r[k]
+var key = "name"
+var missing = "wisdom"
+print(read(p, key))
+print(if read(p, missing) == null then "dyn-absent" else "dyn-present")
+print(readTag(tag, "b"))
+print(readTag(tag, key))
 var n = 0
 range(0, 20).for(i => n = n + (if read(p, "age") == 70 then 1 else 0))
 print("${n}")
 "#;
-    let src = src.replace("import { print }", "import { range, for } from \"std/iter\"\nimport { print }");
-    let expected = vec!["Doris", "dyn-absent", "20"];
+    let expected = vec!["Doris", "dyn-absent", "y", "null", "20"];
     for asan in [false, true] {
-        if let Some(output) = run_asan_case(&src, asan, asan) {
+        if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, expected);
         }
     }

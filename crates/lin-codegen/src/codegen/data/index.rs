@@ -782,9 +782,17 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(self.rt.string_release, &[key_str.into()], "");
                 }
                 self.builder.call(self.rt.map_release, &[mat.into()], "");
-                // `owned` is a +1 box; the IR lowering's projection CloneBox (union result) clones it
-                // again into the binding's owned box — balanced. Match the surrounding repr.
-                return if Self::is_union_type(result_ty) { owned } else { self.unbox_tagged_val_to_type(owned, result_ty) };
+                // A union result IS the `owned` +1 box: the lowerer registers it owned with no follow-up clone
+                // (`lower::expr`, `obj_ty_is_sealed && is_union_ty(result)`; `rc_exact::index_result_fresh`).
+                // Any other result type is unboxed out of it and the lowerer then takes its own reference (a
+                // borrowed read), so the clone's +1 and its box shell are released here, after the unbox: the
+                // record (or the unboxed projection) keeps the payload alive.
+                if Self::is_union_type(result_ty) {
+                    return owned;
+                }
+                let unboxed = self.unbox_tagged_val_to_type(owned, result_ty);
+                self.builder.call(self.rt.tagged_release, &[owned.into()], "");
+                return unboxed;
             }
             return ptr_ty.const_null().into();
         }
