@@ -426,6 +426,22 @@ enum Def {
     Unknown(&'static str),
 }
 
+/// Is `t` a temp of a scalar class (never a pointer, so never an alias of a box)?
+fn is_scalar_temp(func: &LinFunction, t: Temp) -> bool {
+    func.temp_types.get(&t).is_some_and(|ty| matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar))
+}
+
+/// Is `ins` a guarded shell free that frees unconditionally (its `other` is a scalar, so never the same box) of a `val` held as a real
+/// tagged box? Only then is it equivalent to a plain `FreeBoxShell` (codegen's plain free skips nullable-record / nullable-sum
+/// representations, while the guarded path always calls `lin_tagged_free_box`). The `ReleaseIfDistinct` / `ReleaseRawIfDistinct`
+/// forms release a payload reference, not a shell, and are modelled by their own "if-distinct" reason, so they are not covered here.
+fn is_unconditional_shell_free(func: &LinFunction, ins: &Instruction) -> Option<Temp> {
+    match ins {
+        Instruction::FreeBoxShellIfDistinct { val, other } if is_scalar_temp(func, *other) && matches!(func.repr_of(*val), crate::repr::Repr::Boxed(_)) => Some(*val),
+        _ => None,
+    }
+}
+
 /// Is `ty` a raw sum or nullable sum node type?
 fn is_sum_class(ty: &Type) -> bool {
     matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
@@ -1211,6 +1227,7 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use
         match instr {
             CloneBox { src, .. } if *src == t => return Use::Borrow,
             FreeBoxShell { val } if *val == t => return Use::Borrow,
+            FreeBoxShellIfDistinct { .. } if is_unconditional_shell_free(func, instr) == Some(t) => return Use::Borrow,
             Coerce { src, from_ty, to_ty, .. } if *src == t => {
                 return match conv::convert(from_ty, to_ty) {
                     Some(p) if p.result == conv::Ownership::Value => Use::Borrow,
@@ -2036,13 +2053,17 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     }
 
     // ---- strip the hand-placed retains / releases of taken classes ----
-    for b in &mut func.blocks {
+    let uncond_free: HashSet<(usize, usize)> = func.blocks.iter().enumerate().flat_map(|(bi, b)| b.instructions.iter().enumerate().filter(|(_, i)| is_unconditional_shell_free(func, i).is_some_and(|v| taken(v))).map(move |(k, _)| (bi, k))).collect();
+    for (bi, b) in func.blocks.iter_mut().enumerate() {
         let spans = std::mem::take(&mut b.instr_spans);
         let sync = spans.len() == b.instructions.len();
         let mut out_i = Vec::with_capacity(b.instructions.len());
         let mut out_s = Vec::new();
         for (k, ins) in std::mem::take(&mut b.instructions).into_iter().enumerate() {
-            let drop_it = matches!(&ins, Instruction::Retain { val, .. } | Instruction::Release { val, .. } | Instruction::FreeBoxShell { val } if taken(*val));
+            // (a guarded shell free whose `other` is a scalar frees unconditionally: the same as a plain `FreeBoxShell`, which the
+            // pass's own end of the class replaces)
+            let scalar_other_free = uncond_free.contains(&(bi, k));
+            let drop_it = scalar_other_free || matches!(&ins, Instruction::Retain { val, .. } | Instruction::Release { val, .. } | Instruction::FreeBoxShell { val } if taken(*val));
             if drop_it {
                 stats.stripped += 1;
             } else {

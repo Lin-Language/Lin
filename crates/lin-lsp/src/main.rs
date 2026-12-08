@@ -3451,6 +3451,10 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     let exported = ast_exported_names(&ast);
 
     let mut checker = Checker::new();
+    // Same declaration identity as lin-compile (a stdlib module's tag is the hash of its `std/...`
+    // path), so same-named types from different modules stay distinct (ADR-132).
+    checker.module_tag = Type::module_tag_for(module_id);
+    checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
     checker.import_types = import_type_map;
     // Trusted stdlib: it legitimately references `lin_*` intrinsics and forwards Json (ADR-060).
     checker.lenient_json = true;
