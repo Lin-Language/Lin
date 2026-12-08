@@ -188,8 +188,16 @@ thread_local! {
     /// (The scalar-box cache in tagged.rs is a compile-time `static` because TaggedVals are
     /// plain data; literals need a runtime map because the byte data lives in the compiled module,
     /// keyed by a pointer only known at run time.)
-    static LITERAL_CACHE: RefCell<HashMap<(usize, u32), *mut LinString, FastBuildHasher>> = RefCell::new(HashMap::default());
+    ///
+    /// The map is a LEAKED `Box` held by a raw pointer in a destructor-less thread-local (`const`
+    /// init, no `Drop`): the interned strings are immortal by design, and a thread-local `HashMap`
+    /// that is dropped at thread exit would orphan them, so LeakSanitizer reported every literal
+    /// interned by a runtime caller (`pack_named_payload_from_map`'s field names) as a leak. A raw
+    /// pointer in the thread's TLS block keeps the whole map reachable for the thread's lifetime.
+    static LITERAL_CACHE: std::cell::Cell<*mut LiteralMap> = const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
+
+type LiteralMap = HashMap<(usize, u32), *mut LinString, FastBuildHasher>;
 
 /// Increment a string's refcount, leaving immortal (interned) strings untouched.
 /// All retain paths that touch a `LinString` go through this so an immortal string can never
@@ -218,8 +226,14 @@ pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut L
     // distinct non-empty literal. The length disambiguates those aliasing cases. Identical-content
     // literals that LLVM constant-merges share ptr+len and are correctly deduped.
     let key = (data as usize, len);
-    LITERAL_CACHE.with(|cache| {
-        if let Some(&s) = cache.borrow().get(&key) {
+    LITERAL_CACHE.with(|slot| {
+        let mut map = slot.get();
+        if map.is_null() {
+            map = Box::into_raw(Box::new(LiteralMap::default()));
+            slot.set(map);
+        }
+        let cache = &mut *map;
+        if let Some(&s) = cache.get(&key) {
             return s;
         }
         let ptr = lin_string_alloc(len);
@@ -230,7 +244,7 @@ pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut L
         // Precompute and cache the hash so lin_map_get/set can use it without recomputing.
         let bytes = std::slice::from_raw_parts(data, len as usize);
         (*ptr).hash = fnv1a_bytes_str(bytes);
-        cache.borrow_mut().insert(key, ptr);
+        cache.insert(key, ptr);
         ptr
     })
 }

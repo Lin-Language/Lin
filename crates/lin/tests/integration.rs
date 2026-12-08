@@ -47402,3 +47402,29 @@ print(toString(p))
 "#);
     assert_eq!(out[0], "2");
 }
+
+// #484: `lin_string_literal` interned into a thread-local map that was dropped at thread exit, which
+// orphaned the immortal strings it held; LeakSanitizer reported the field-name keys that
+// `pack_named_payload_from_map` interns at run time (pushing a record into a recursive-alias array).
+#[test]
+fn test_runtime_interned_field_names_do_not_leak_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+
+type L = { "v": Int32, "next": L | Null }
+
+val main = (): Null =>
+  val r: L = { "v": 1, "next": null }
+  var ls: L[] = []
+  push(ls, r)
+  print(toString(ls))
+  null
+main()
+"#;
+    let expected = vec!["[{\"v\": 1, \"next\": null}]"];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
