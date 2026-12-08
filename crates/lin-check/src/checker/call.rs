@@ -711,7 +711,19 @@ impl Checker {
                     }
                     let mut typed_args = Vec::new();
                     for arg in args {
-                        typed_args.push(self.infer_expr(arg)?);
+                        let typed = self.infer_expr(arg)?;
+                        // A WRITTEN `(AnyVal) => AnyVal` signature still has AnyVal parameters, and a
+                        // function must not widen to `AnyVal` (compat.rs; #473): called back through
+                        // it the arguments would never be checked against its real signature. Only
+                        // the bare opaque `Function` annotation takes functions.
+                        if !func_ty.is_opaque_function() && matches!(typed.ty(), Type::Function { .. }) {
+                            return Err(Diagnostic::error(
+                                arg.span(),
+                                format!("Argument has type {}, expected AnyVal", typed.ty()),
+                            )
+                            .with_help("a function cannot be passed as an `AnyVal`; give the parameter its function type".to_string()));
+                        }
+                        typed_args.push(typed);
                     }
                     self.in_tail_position = prev_tail;
                     let result_type = self.env.fresh_type_var();

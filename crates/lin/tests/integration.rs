@@ -47240,3 +47240,22 @@ print(toString(apply(f, 5)))
 "#);
     assert_eq!(out, vec!["5"]);
 }
+
+/// #473: the same rule at the other widening sites: a function in a record literal checked against
+/// `AnyVal`, and a function passed to a written `(AnyVal) => AnyVal` callee (whose call path did not
+/// check its arguments at all).
+#[test]
+fn test_a_function_cannot_widen_to_anyval_in_a_literal_or_call_argument() {
+    let field = run_expect_err(r#"import { print } from "std/io"
+val o: AnyVal = { "f": (y: Int32): Int32 => y + 1 }
+print("unreachable")
+"#);
+    assert!(field.contains("Expected type AnyVal, got (Int32) => Int32"), "unexpected error: {field}");
+    let arg = run_expect_err(r#"import { print } from "std/io"
+val g = (y: Int32): Int32 => y + 1
+val take = (a: AnyVal): AnyVal => a
+val r = take(g)
+print("unreachable")
+"#);
+    assert!(arg.contains("Argument has type (Int32) => Int32, expected AnyVal"), "unexpected error: {arg}");
+}
