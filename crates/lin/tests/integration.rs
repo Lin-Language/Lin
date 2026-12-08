@@ -43524,7 +43524,9 @@ print(toString(oddTotal))
             r#"1 2 1 2"#,
             r#"{"x": 1, "y": 2, "z": "zz"}"#,
             r#"dyn 5 6"#,
-            r#"outer 2 4"#,
+            // `in` is `{ x: 1, y: 2 }`; the reordered `PtR` child reads x = 1 (the old expectation, 2, encoded the
+            // nested pointer being copied without re-projection: it read the wrong slot).
+            r#"outer 1 4"#,
             r#"1 renamed - 1,2 no ["a", "b1"] 2 s1 1"#,
             r#"{"x": 7, "y": 7}"#,
             r#"100"#,
@@ -48098,6 +48100,114 @@ print("${toString(isNullP(s))} ${toString(isStrP(a))}")
     let expected = vec!["true false true false", "false false"];
     assert_eq!(run(&src), expected);
     if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+// #481: a packed record whose layout is narrower than a self-recursive alias (`{ v, next: Null }`
+// into `L = { v, next: L | Null }`, and the same one level down in a field) was passed through
+// with its own field offsets, so the callee read garbage / segfaulted. It is now re-projected.
+#[test]
+fn test_narrower_record_into_recursive_alias_is_reprojected() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type L = { "v": Int32, "next": L | Null }
+type W = { "w": L, "tag": String }
+
+val show = (a: L): String => toString(a)
+val mk = () => { "v": 9, "next": null }
+val retL = (): L =>
+  val r = { "v": 5, "next": null }
+  r
+val len = (a: L): Int32 =>
+  val n = a["next"]
+  match n
+    is Null => 1
+    else => 1 + len(n)
+
+val main = (): Null =>
+  val r = { "v": 1, "next": null }
+  print(show(r))
+  val a: L = r
+  print(toString(a))
+  print(show(mk()))
+  print(toString(retL()))
+  val inner = { "v": 2, "next": null }
+  val outer = { "v": 1, "next": inner }
+  print(show(outer))
+  print(toString(len(outer)))
+  val wide = { "v": 7, "next": null, "extra": "x" }
+  print(show(wide))
+  val arr: L[] = [r]
+  print(toString(arr))
+  val w: W = { "w": r, "tag": "t" }
+  print(toString(w))
+  var cur: L = a
+  cur = outer
+  print(toString(len(cur)))
+  null
+main()
+"#;
+    let expected = vec![
+        "{\"v\": 1, \"next\": null}",
+        "{\"v\": 1, \"next\": null}",
+        "{\"v\": 9, \"next\": null}",
+        "{\"v\": 5, \"next\": null}",
+        "{\"v\": 1, \"next\": {\"v\": 2, \"next\": null}}",
+        "2",
+        "{\"v\": 7, \"next\": null}",
+        "[{\"v\": 1, \"next\": null}]",
+        "{\"w\": {\"v\": 1, \"next\": null}, \"tag\": \"t\"}",
+        "2",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+// #481 review: a NESTED narrower child (`{ v, next: { v, next: null } }`) stored into a record field typed
+// `L`, a `T | Null` field, a `T | Null` binding, a call argument and a field READ returning `L | Null`
+// must be re-projected child-and-all (heap overflow / `{}` before), with each reprojection owning exactly
+// one reference (the field-read case leaked one struct per call). Looped so a leak shows under ASan.
+#[test]
+fn test_nested_narrower_child_is_reprojected_and_owned() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+type L = { "v": Int32, "next": L | Null }
+type W = { "w": L, "tag": String }
+type M = { "m": L | Null, "tag": String }
+
+val takeN = (a: L | Null): String => toString(a)
+val getN = (o: { "v": Int32, "next": { "v": Int32, "next": Null } }): L | Null => o["next"]
+val getL = (o: { "v": Int32, "next": { "v": Int32, "next": Null } }): L => o
+
+val build = (j: Int32): String =>
+  val inner = { "v": j, "next": null }
+  val outer = { "v": 1, "next": inner }
+  val w: W = { "w": outer, "tag": "t" }
+  val m: M = { "m": inner, "tag": "t" }
+  val m2: M = { "m": outer, "tag": "u" }
+  val n: L | Null = inner
+  "${toString(w)} ${toString(m)} ${toString(m2)} ${takeN(inner)} ${takeN(n)} ${toString(getN(outer))} ${toString(getL(outer))}"
+
+val main = (): Null =>
+  print(build(3))
+  range(0, 500).for(j =>
+    val s = build(j)
+    null
+  )
+  null
+main()
+"#;
+    let expected = vec![
+        "{\"w\": {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}, \"tag\": \"t\"} {\"m\": {\"v\": 3, \"next\": null}, \"tag\": \"t\"} {\"m\": {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}, \"tag\": \"u\"} {\"v\": 3, \"next\": null} {\"v\": 3, \"next\": null} {\"v\": 3, \"next\": null} {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
 }
