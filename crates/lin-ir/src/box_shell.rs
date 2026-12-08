@@ -186,8 +186,15 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
         let before = set.len();
         for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
             match i {
-                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } | Instruction::Coerce { dst, src, .. } => {
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => {
                     if set.contains(src) {
+                        set.insert(*dst);
+                    }
+                }
+                // a conversion keeps the caller's shell only between two shell-typed values: out of a shell (a payload pointer: a
+                // record, a string) and into one from a concrete value (`lin_box_*` makes a NEW shell) it cannot hand back the argument
+                Instruction::Coerce { dst, src, from_ty, to_ty } => {
+                    if set.contains(src) && can_be_shell(from_ty) && can_be_shell(to_ty) {
                         set.insert(*dst);
                     }
                 }
@@ -625,6 +632,19 @@ mod tests {
         let f = func(1, "read", vec![(Temp(0), Type::Str)], vec![Instruction::Call { dst: Temp(1), callee: CallTarget::Named("ext_read".into()), args: vec![Temp(0)], ret_ty: u.clone() }], Terminator::Return(Some(Temp(1))), u);
         let m = module(vec![f]);
         assert_eq!(ret_may_alias_param(&m, &HashMap::new(), true).get(&FuncId(1)), Some(&false));
+    }
+
+    /// Narrowing a union parameter to a record and boxing it back (`match p is Failure => p`) builds a NEW shell (`lin_box_record`),
+    /// so it is not an alias of the caller's; a union-to-union conversion keeps the shell and is.
+    #[test]
+    fn a_record_round_trip_of_a_union_parameter_is_not_an_alias() {
+        let u = Type::TypeVar(u32::MAX);
+        let rec = Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]), sealed: true, name: None };
+        let coerce = |from: &Type, to: &Type, dst: u32, src: u32| Instruction::Coerce { dst: Temp(dst), src: Temp(src), from_ty: from.clone(), to_ty: to.clone() };
+        let f = func(1, "round", vec![(Temp(0), u.clone())], vec![coerce(&u, &rec, 1, 0), coerce(&rec, &u, 2, 1)], Terminator::Return(Some(Temp(2))), u.clone());
+        assert_eq!(ret_may_alias_param(&module(vec![f]), &HashMap::new(), true).get(&FuncId(1)), Some(&false));
+        let g = func(1, "same", vec![(Temp(0), u.clone())], vec![coerce(&u, &u, 1, 0)], Terminator::Return(Some(Temp(1))), u.clone());
+        assert_eq!(ret_may_alias_param(&module(vec![g]), &HashMap::new(), true).get(&FuncId(1)), Some(&true));
     }
 
     /// Review of #346: an import is compiled before the modules that import it, so its indirect calls may reach a closure of a
