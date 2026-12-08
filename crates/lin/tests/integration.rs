@@ -9242,6 +9242,33 @@ close(w)
     }
 }
 
+// Stream `sliding`/`pairwise` build each window with `window_array_from`, which pushed a clone of
+// every held item and never freed the clone's box shell: one leaked box per item per window. Live
+// allocations must not grow with the number of lines.
+#[test]
+fn test_stream_sliding_and_pairwise_do_not_leak_per_window() {
+    let ws = workspace_root();
+    for (op, tag) in [("sliding(3)", "sliding"), ("pairwise()", "pairwise")] {
+        let prog = |n: u32| {
+            let path = ws.join(format!("target/lin_leak_stream_{tag}_{n}.txt"));
+            let text: Vec<String> = (0..n).map(|i| format!("line{i}")).collect();
+            fs::write(&path, text.join("\n")).unwrap();
+            format!(r#"import {{ readStream, lines, drain }} from "std/stream"
+import {{ sliding, pairwise }} from "std/iter"
+
+readStream("{}").lines().{op}.drain()
+"#, path.display())
+        };
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime(&prog(5), &format!("stream_{tag}_a")),
+            live_allocs_with_leak_runtime(&prog(50), &format!("stream_{tag}_b")),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{op}: live allocations grew with line count ({a} -> {b}): per-window leak");
+    }
+}
+
 #[test]
 fn test_worker_forwarded_reply_carries_its_own_payload_reference() {
     // `reply == msg`: a forwarding handler returns the message's own box shell with the payload
