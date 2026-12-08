@@ -9616,7 +9616,25 @@ range(0, {n}).for(i => rd(b))
 }
 
 #[test]
-#[ignore = "pre-existing LOWERER leak (4 allocations per call, also with the pass off: LIN_RC_INSERT_ONLY=none): a sum-typed literal with a spread"]
+fn test_entries_of_an_anyval_map_neither_double_frees_nor_leaks_per_call() {
+    // `entries$String_AnyVal` boxes a key/value pair per entry and hands the callee a guarded shell free whose `other` is a scalar:
+    // the pass and the lowerer must not both free that alias box (a double free), and nothing may leak per call.
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+import {{ entries }} from "std/object"
+import {{ length }} from "std/array"
+
+val m: {{String: AnyVal}} = {{ "a": 1, "b": "two", "c": [3] }}
+range(0, {n}).for(i => length(entries(m)))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "entries_anyval_a"),
+        live_allocs_with_leak_runtime(&prog(240), "entries_anyval_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+#[test]
+#[ignore = "pre-existing LOWERER leak (4 allocations per call, also with the pass off: LIN_RC_INSERT_ONLY=none): a sum-typed literal with a spread (issue #453)"]
 fn test_a_sum_literal_that_falls_back_to_a_boxed_object_does_not_leak_its_children() {
     // With a spread the literal cannot be a `*SumNode` (`make_object_repr`): it is a boxed object that RETAINS what it
     // stores, so a sum child must not be treated as consumed.
