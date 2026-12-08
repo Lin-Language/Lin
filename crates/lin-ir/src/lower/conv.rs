@@ -493,8 +493,11 @@ pub fn repr_conversions(src: &crate::repr::Repr, from: &Type, to: &Type) -> Vec<
 /// `NullableRecordTarget` on a packed sealed-struct source whose layout is exactly the destination record's: codegen
 /// hands back the SAME pointer (no new reference). A different layout is re-projected into a fresh struct. Shared by
 /// codegen's executor and by `rc_insert`, so the two cannot drift.
+/// The destination record is resolved by `Type::nullable_record_fields`: the inline `{..} | Null` form or a
+/// self-recursive `Named("T") | Null` alias (#495), so a reordered/narrower source into the alias form is a
+/// re-projection here too, not an identity.
 pub fn nullable_record_target_is_identity(src: &crate::repr::Repr, to: &Type) -> bool {
-    src.packed_struct_fields().is_some_and(|sf| crate::repr::nullable_sealed_record(to).is_none_or(|tf| Type::same_layout(sf, tf)))
+    src.packed_struct_fields().is_some_and(|sf| Type::nullable_record_fields(to).is_none_or(|tf| Type::same_layout(sf, &tf)))
 }
 
 /// Whether a crossing the type table calls a fresh projection (`SealedRecordBox`, `NullableRecordProject`,

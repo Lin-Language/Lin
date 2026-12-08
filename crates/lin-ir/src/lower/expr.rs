@@ -15,6 +15,7 @@ fn type_is_concrete(ty: &Type) -> bool {
         Type::Union(vs) => vs.iter().all(type_is_concrete),
         Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner)
         | Type::Promise(inner) | Type::Shared(inner) => type_is_concrete(inner),
+        Type::Opaque(_, args) => args.iter().all(type_is_concrete),
         Type::FixedArray(elems) => elems.iter().all(type_is_concrete),
         Type::Map { key, value, .. } => type_is_concrete(key) && type_is_concrete(value),
         Type::Object { fields, .. } => fields.values().all(type_is_concrete),
@@ -2063,7 +2064,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // MOVED into the array: the push raw-copies its 16-byte box and the array owns the
                     // inner reference, so the now-unregistered SOURCE shell is an orphan — reclaim it
                     // (shell-only) after the array is built, or it leaks one box per element (#170).
-                    let fresh_handle_shell = matches!(ety, Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(_))
+                    let fresh_handle_shell = matches!(ety, Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(..))
                         && is_union_ty(&elem_ty)
                         && expr_is_fresh_alloc(e);
                     if fresh_handle_shell {
@@ -2777,8 +2778,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if sum_raw {
                 let never_a_record = match pattern {
                     TypedPattern::Array { .. } => true,
-                    TypedPattern::Literal(e) => !could_hold_record(&e.ty()),
-                    TypedPattern::TypeCheck(ty, _) => !could_hold_record(ty),
+                    TypedPattern::Literal(e) => !super::match_::could_hold_record(&e.ty()),
+                    TypedPattern::TypeCheck(ty, _) => !super::match_::could_hold_record(ty),
                     _ => false,
                 };
                 if never_a_record {
@@ -3299,16 +3300,6 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
 /// independent value (a packed record or sum materialised to an object) owns what it made, so the
 /// box is released in full. It leaked one box per `x is T` over a concrete `x` (found by the exact
 /// ownership verifier).
-/// Whether a value of type `ty` can be a record: an object or map type, the dynamic `AnyVal` / a type
-/// variable, a `Named` reference, or a union with such a member.
-fn could_hold_record(ty: &Type) -> bool {
-    match ty {
-        Type::Object { .. } | Type::Map { .. } | Type::TypeVar(_) | Type::Named(_) => true,
-        Type::Union(ms) => ms.iter().any(could_hold_record),
-        _ => false,
-    }
-}
-
 pub(crate) fn free_transient_test_box(raw: Temp, val_temp: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
     if val_temp == raw {
         return;

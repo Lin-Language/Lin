@@ -456,7 +456,7 @@ Several names that appear in prose and in conceptual signatures are **not** reso
 | `Number` | conceptual union over numeric families; not resolvable | `AnyVal`, or a concrete family (`Int32`, `Float64`, …) |
 | `Iterable<T>` | conceptual ("arrays and iterators"); not resolvable | `Iterator<T>`, or `AnyVal[]` for arrays |
 | `ThreadPool` | nominal opaque handle type from `std/async`; does not convert to `AnyVal` | `ThreadPool` (see §24.5) |
-| `Worker<Msg, Reply>` | conceptual notation; the resolvable type is the nominal opaque `Worker` from `std/async` (no `Msg`/`Reply` parameters; does not convert to `AnyVal`) | `Worker` (see §24.6) |
+| `Worker<Msg, Reply>` | the nominal opaque `Worker` from `std/async`, parameterised by the handler's message and reply types (invariant; bare `Worker` is an error; does not convert to `AnyVal`) | `Worker<String, Int32>` (see §24.6) |
 
 `Unknown` and `Never` are not built-in types.
 
@@ -2421,7 +2421,7 @@ Closures capture bindings from their defining scope. Mutable bindings are captur
 
 Concurrency in Lin follows the same pattern as iteration: opaque runtime values constructed with built-in functions, consumed by built-in functions. No new syntax is introduced. Functions do not carry an "async" colour — whether a function runs synchronously or on a separate thread is decided at the call site, not in the function's definition.
 
-The concurrency runtime values — promises, thread pools, and workers — are **opaque** handles. `Promise<T>` is a first-class, resolvable opaque type (like `Shared<T>` and `Stream<T>`): `async` returns `Promise<T>`, `await` consumes it, and the checker tracks the payload `T` through the combinators (`race`/`timeout`/`retry`/`poolAsync`). It does not widen to `AnyVal`. `ThreadPool` and `Worker` are likewise nominal opaque handle types, exported by `std/async` (and `Emitter`, an alias of `Worker`, by `std/event`), so they can be named in annotations. They are declared in the standard library with `type Name = opaque`: an opaque type has no structure, is equal only to itself (two `opaque` declarations are distinct even with the same shape), takes no type parameters, does not widen to or from `AnyVal`, and can only be declared by the trusted stdlib (user code declaring one is a compile error). The only operations on a handle are the stdlib functions that take or return it (`request`, `message`, `close`, `poolAsync`, …).
+The concurrency runtime values — promises, thread pools, and workers — are **opaque** handles. `Promise<T>` is a first-class, resolvable opaque type (like `Shared<T>` and `Stream<T>`): `async` returns `Promise<T>`, `await` consumes it, and the checker tracks the payload `T` through the combinators (`race`/`timeout`/`retry`/`poolAsync`). It does not widen to `AnyVal`. `ThreadPool` and `Worker` are likewise nominal opaque handle types, exported by `std/async` (and `Emitter`, an alias of `Worker`, by `std/event`), so they can be named in annotations. They are declared in the standard library with `type Name = opaque`: an opaque type has no structure, is equal only to itself (two `opaque` declarations are distinct even with the same shape), may take type parameters (`type Worker<Msg, Reply> = opaque`; ADR-137: the arguments are compared nominally and invariantly, and a bare `Worker` without them is an error), does not widen to or from `AnyVal`, and can only be declared by the trusted stdlib (user code declaring one is a compile error). The only operations on a handle are the stdlib functions that take or return it (`request`, `message`, `close`, `poolAsync`, …).
 
 ### 24.2 Promises
 
@@ -2613,10 +2613,10 @@ A worker (the nominal opaque `Worker` type) is a long-lived OS thread that proce
 worker: <Msg, Reply>(
   (Msg) => Reply,
   () => Null
-) => Worker
+) => Worker<Msg, Reply>
 ```
 
-The first argument is the message handler. The second is a shutdown handler called once when `close()` is invoked. Both run on the worker's thread.
+The first argument is the message handler. The handle's type records the handler's message and reply types: `request(w, msg)` requires `msg: Msg` and returns `Reply | Error`, and `message`/`close` take any `Worker<Msg, Reply>`. The second is a shutdown handler called once when `close()` is invoked. Both run on the worker's thread.
 
 ```txt
 val onMessage = (msg: String): Null =>
@@ -3617,7 +3617,7 @@ val parseAge = (input: String): Result<Int32, String> =>
 ### B.2 Known Gaps and Deferred Work
 
 - **`Float8` / `Float16`.** Listed in earlier drafts; not implemented. Only `Float32`/`Float64` exist.
-- **Parameterised `Worker<Msg, Reply>`.** `ThreadPool` and `Worker` are nominal opaque types (§24.1, ADR-132), but `Worker` carries no `Msg`/`Reply` parameters: the handler's message and reply types are not tracked through `request`/`message`.
+- **Parameterised `Worker<Msg, Reply>`** is implemented (§24.1, ADR-137). `ThreadPool` stays non-parameterised.
 - **`Number` / `Iterable<T>` as resolvable names.** Conceptual only; use `AnyVal` or concrete families / `Iterator<T>`.
 - **Mutual tail-call optimisation.** Only direct self-recursive tail calls are optimised (§28.3).
 - **Bytecode or JIT target.** Native code via LLVM only.

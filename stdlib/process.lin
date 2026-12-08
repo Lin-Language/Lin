@@ -26,7 +26,7 @@ import foreign "lin-runtime"
   val lin_process_shell: (String) => AnyVal
   val lin_process_cwd: () => String
   val lin_process_chdir: (String) => Null | Error
-  val lin_process_spawn: (String, String[]) => AnyVal
+  val lin_process_spawn: (String, String[]) => Int64 | Error
   val lin_process_read_stdout: (Int64, UInt8[]) => Int32 | Error
   val lin_process_kill: (Int64) => Null | Error
   val lin_process_wait: (Int64) => Int32 | Error
