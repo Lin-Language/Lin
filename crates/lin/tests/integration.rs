@@ -41555,6 +41555,7 @@ print(total)
 fn test_map_null_narrowing_of_boxed_record_materialises_a_map() {
     let out = run(r##"import { print } from "std/io"
 import { keys } from "std/object"
+import { fromJson } from "std/json"
 type Q = { "a": Int32, "b": Int32 }
 val q: Q = { "a": 1, "b": 2 }
 val j: AnyVal = q
@@ -41563,11 +41564,16 @@ val f = (mm: { String: Int32 } | Null): Int32 =>
   print(keys(m))
   m["a"] ?? 0
 print(f(j))
-val g = (o: { "x": { String: Int32 } | Null }): Int32 =>
+// An AnyVal record reaches a record with a typed optional field only through a decode (ADR-138).
+type G = { "x": { String: Int32 } | Null }
+val g = (o: G): Int32 =>
   val m = o["x"] ?? {}
   m["b"] ?? 0
 val w: AnyVal = { "x": q }
-print(g(w))
+val gw = fromJson(G, w)
+match gw
+  is Error => print("decode error")
+  else => print(g(gw))
 val real: { String: Int32 } = { "a": 7 }
 print(f(real))
 "##);
@@ -48115,6 +48121,104 @@ print(toString(bs[0]["id"]))
     assert_eq!(out, vec!["1", "1"]);
 }
 
+// #492 / ADR-138: an OPEN record type (an unsealed `{}` annotation, an anonymous-record parameter)
+// may be a widened view of a record that carries a field of ANOTHER type, so it must not fill a
+// missing optional field of a target record: `f(e)` used to read the String "hello" as an Int32.
+#[test]
+fn test_open_record_does_not_fill_a_missing_optional_field() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+val e: {} = { "a": "hello" }
+print(toString(f(e)))
+"#);
+    assert!(err.contains(r#"Argument 1 has type {}, expected { "a": Int32 | Null }"#), "unexpected error: {err}");
+    assert!(err.contains("open record type"), "missing explanation: {err}");
+    // The same hole through an anonymous-record parameter (open, ADR D3a).
+    let err2 = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+val h = (m: { "b": Int32 }): Int32 => f(m)
+print(toString(h({ "a": "x", "b": 1 })))
+"#);
+    assert!(err2.contains(r#"Argument 1 has type { "b": Int32 }, expected { "a": Int32 | Null }"#), "unexpected error: {err2}");
+}
+
+// #505 review: an EMPTY named record (`type E = {}`) resolves sealed but is never packed (a packed
+// struct needs a field), so it is an open boxed object that may carry extra fields: not exact.
+// Covers a binding, a return annotation, and the hint naming the value's real fields.
+#[test]
+fn test_empty_named_record_does_not_fill_a_missing_optional_field() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type E = {}
+type P = { "a": Int32 | Null }
+val f = (p: P): Int32 => p["a"] ?? 0
+val e: E = { "a": "hello" }
+print(toString(f(e)))
+"#);
+    assert!(err.contains("Argument 1 has type E, expected P"), "unexpected error: {err}");
+    assert!(err.contains("open record type"), "missing explanation: {err}");
+    let err2 = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type E = {}
+type P = { "a": Int32 | Null }
+val f = (p: P): Int32 => p["a"] ?? 0
+val g = (o: {}): E => o
+print(toString(f(g({ "a": "hello" }))))
+"#);
+    assert!(err2.contains("Argument 1 has type E, expected P"), "unexpected error: {err2}");
+    let err3 = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "a": Int32 | Null, "b": Int32 }
+val f = (p: P): Int32 => p["a"] ?? 0
+val g = (m: { "b": Int32 }): Int32 => f(m)
+print(toString(g({ "b": 1 })))
+"#);
+    assert!(err3.contains(r#"`{ "b": v["b"] }`"#), "hint should list the value's fields: {err3}");
+}
+
+// #505 review: an `AnyVal` into a record needing a structured decode points at `T.fromJson` / `is`.
+#[test]
+fn test_anyval_into_record_hints_fromjson() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Opts = { "a": Int32 | Null }
+val f = (p: Opts): Int32 => p["a"] ?? 0
+val j: AnyVal = { "a": 1 }
+print(toString(f(j)))
+"#);
+    assert!(err.contains("Argument 1 has type AnyVal, expected Opts"), "unexpected error: {err}");
+    assert!(err.contains("`Opts.fromJson(v)`") && err.contains("`match v is Opts"), "missing hint: {err}");
+}
+
+// #492 / ADR-138: EXACT sources still fill missing optional fields with null: a record literal
+// (empty or not, as an argument, a default, or an annotated binding) and a sealed record (a
+// literal-typed `val`, a named record type), which holds exactly its type's fields.
+#[test]
+fn test_exact_records_fill_missing_optional_fields() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Opt = { "a": Int32 | Null, "b": Int32 }
+type Only = { "b": Int32 }
+val f = (m: { "a": Int32 | Null, "b": Int32 }): Int32 => (m["a"] ?? 100) + m["b"]
+val g = (m: Opt = { "b": 5 }): Int32 => (m["a"] ?? 100) + m["b"]
+val k = (m: { "a": Int32 | Null } = {}): Int32 => m["a"] ?? 7
+print(toString(f({ "b": 1 })))
+val o = { "b": 2 }
+print(toString(f(o)))
+print(toString(g(o)))
+print(toString(g()))
+print(toString(k()))
+print(toString(k({})))
+val p: Opt = { "b": 3 }
+print(toString(f(p)))
+val q: Only = { "a": "wide", "b": 4 }
+print(toString(f(q)))
+"#);
+    assert_eq!(out, vec!["101", "102", "102", "105", "7", "7", "103", "104"]);
+}
+
 /// #488: the expression form `x is R` and the `match is R` arm share one runtime test. A sum
 /// variant with `AnyVal[]` / `AnyVal` fields (so the `is` goes through the schema walk, not a bare
 /// discriminator) used to read the raw `SumNode` as a boxed value in the expression form and
@@ -48241,6 +48345,61 @@ print("${toString(isNullP(s))} ${toString(isStrP(a))}")
     if let Some(output) = run_asan_case(&src, true, true) {
         assert_eq!(output, expected);
     }
+}
+
+// #505 review (ADR-138): sources that are NOT exact must not fill a missing optional field.
+// Each of these compiled on the first version of the fix and read the String "hello" as an Int32.
+#[test]
+fn test_inexact_record_sources_do_not_fill_a_missing_optional_field() {
+    let pre = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val e: {} = { "a": "hello" }
+"#;
+    let cases: [(&str, &str); 5] = [
+        // A spreading literal copies an open value's fields, so it is not exact.
+        (r#"type T = { "a": Int32 | Null }
+val p: T = { ...e }
+print(toString(p["a"] ?? 0))
+"#, "Expected type T, got {}"),
+        (r#"val f = (m: { "a": Int32 | Null } | Null): Int32 => if m == null then 0 else m["a"] ?? 0
+print(toString(f({ ...e })))
+"#, "Argument 1 has type {}"),
+        // Exactness covers only the literal itself, not a value nested in it (a map value here).
+        (r#"val f = (m: { String: { "a": Int32 | Null } } | Null): Int32 => 0
+val k = "key"
+print(toString(f({ [k]: e })))
+"#, "Argument 1 has type { String: {} }"),
+        // A destructuring `...rest` is an untyped (AnyVal) record that keeps the source's extra fields.
+        (r#"val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+val w = (o: { "x": Int32 }): Int32 =>
+  val { "x": x, ...rest } = o
+  f(rest) + x
+print(toString(w({ "x": 1, "a": "hello" })))
+"#, "Argument 1 has type AnyVal"),
+        // The open-record hint suggests copying into a literal.
+        (r#"val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+print(toString(f(e)))
+"#, "Copy it into a record literal"),
+    ];
+    for (body, want) in cases {
+        let err = run_expect_err(&format!("{pre}{body}"));
+        assert!(err.contains(want), "expected `{want}` in: {err}");
+    }
+}
+
+// #505 review (ADR-138): a record literal is exact for overload selection too, so `g({})` picks
+// the record overload (it was "no matching overload").
+#[test]
+fn test_overloaded_call_accepts_a_literal_omitting_an_optional_field() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val g = (o: { "a": Int32 | Null }): Int32 => o["a"] ?? 9
+val g = (o: Int32): Int32 => o
+print(toString(g({})))
+print(toString(g({ "a": 3 })))
+print(toString(g(4)))
+"#);
+    assert_eq!(out, vec!["9", "3", "4"]);
 }
 
 // #481: a packed record whose layout is narrower than a self-recursive alias (`{ v, next: Null }`

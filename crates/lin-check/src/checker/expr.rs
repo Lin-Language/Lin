@@ -696,9 +696,10 @@ impl Checker {
             }
         }
 
-        if !self.types_compatible(&actual_ty, expected) {
+        // A record literal is exact: a field it omits is absent (ADR-138).
+        if !self.expr_types_compatible(expr, &actual_ty, expected) {
             let mut msg = format!("Expected type {}, got {}", expected, actual_ty);
-            if let Some(breakdown) = self.explain_mismatch(&actual_ty, expected) {
+            if let Some(breakdown) = self.explain_mismatch_from(&actual_ty, expected, Self::is_exact_record_literal(expr)) {
                 msg.push_str(&breakdown);
             }
             let mut diag = Diagnostic::error(expr.span(), msg);
