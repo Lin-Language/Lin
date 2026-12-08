@@ -10084,12 +10084,12 @@ print("done")
 fn test_thread_pools_in_an_array_do_not_leak() {
     // Pools held in an array are released by the array's element release (the TAG_HANDLE arm), and
     // none of that leaks. Workers are detached, so the program waits for them to exit before it ends.
-    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await }} from "std/async"
+    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await, ThreadPool }} from "std/async"
 import {{ sleep }} from "std/time"
 import {{ range, for }} from "std/iter"
 
 val f = (i: Int32): Int32 =>
-  val pools: AnyVal[] = [threadPool(1), threadPool(2)]
+  val pools: ThreadPool[] = [threadPool(1), threadPool(2)]
   i
 range(0, {n}).for(i => f(i))
 sleep(400)
@@ -47411,6 +47411,35 @@ match fromJson(T2, jm)
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
+}
+
+/// #472: a function returning `AnyVal` whose match arms are object literals of different shapes coerced into a boxed
+/// union result leaked the arm's raw record (the retaining boxer takes its own reference, so the arm must release its own).
+/// Also covers an arm that returns an existing record (borrowed, must not be freed) alongside the literal arms.
+#[test]
+fn test_anyval_match_with_object_literal_arms_does_not_leak() {
+    let Some(out) = run_asan_case(r#"import { print } from "std/io"
+type P = { "x": Int32 }
+type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
+val g = (n: Int32, r: P): AnyVal =>
+  match n
+    is 1 => r
+    is 2 => { "x": n }
+    else => { "y": "s" }
+val h = (p: T2): AnyVal =>
+  match p
+    is Null => { "x": p }
+    else => { "x": 1 }
+val base: P = { "x": 7 }
+print(g(1, base))
+print(g(2, base))
+print(g(3, base))
+print(g(1, base))
+print(h(null))
+print(h({ "kind": "a", "v": 1 }))
+print(base)
+"#, true, true) else { return };
+    assert_eq!(out, vec![r#"{"x": 7}"#, r#"{"x": 2}"#, r#"{"y": "s"}"#, r#"{"x": 7}"#, r#"{"x": null}"#, r#"{"x": 1}"#, r#"{"x": 7}"#]);
 }
 
 /// #470: a nullable sum matched `is Null => p / else => p` read the Null-narrowed `p` through a `Coerce` that codegen lowers
