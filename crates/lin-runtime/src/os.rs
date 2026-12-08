@@ -13,7 +13,7 @@
 //! contract: each returns a fresh `+1` box, with every inner string/value owned by the container
 //! so a single `lin_tagged_release` frees the whole graph (verified ASan-clean).
 
-use crate::array::{lin_array_alloc, lin_array_push_tagged};
+use crate::array::{lin_flat_array_alloc_f64, lin_flat_array_push_f64};
 use crate::fs::{make_error_tagged, make_string};
 use crate::map::{LinMap, lin_map_alloc, lin_map_set};
 use crate::string::lin_string_release;
@@ -242,19 +242,17 @@ pub unsafe extern "C" fn lin_os_uptime() -> *mut u8 {
     alloc_tagged(TAG_INT64, secs as i64 as u64)
 }
 
-/// System load average over 1/5/15 minutes as a fresh 3-element Float64 array. Unix-only;
-/// returns an Error on platforms without a load-average concept (Windows). `[Float64;3] | Error`.
+/// System load average over 1/5/15 minutes as a fresh flat 3-element `Float64[]` (boxed in a
+/// `TAG_ARRAY`, like every `Float64[] | Error` return). Unix-only; returns an Error on platforms
+/// without a load-average concept (Windows).
 #[no_mangle]
 pub unsafe extern "C" fn lin_os_load_average() -> *mut u8 {
     #[cfg(unix)]
     {
         let la = sysinfo::System::load_average();
-        let arr = lin_array_alloc(3);
+        let arr = lin_flat_array_alloc_f64(3);
         for v in [la.one, la.five, la.fifteen] {
-            let boxed = alloc_tagged(TAG_FLOAT64, (v as f64).to_bits());
-            // lin_array_push_tagged TRANSFERS ownership of the inner heap value into the array
-            // slot (no retain): the array becomes the sole owner of each float box.
-            lin_array_push_tagged(arr, boxed);
+            lin_flat_array_push_f64(arr, v);
         }
         alloc_tagged(TAG_ARRAY, arr as u64)
     }
