@@ -1,10 +1,32 @@
 import { expect, toBe, toSatisfy, test, suite, run } from "std/test"
-import { contains } from "std/string"
+import { contains, lengthBytes } from "std/string"
 import { spawn, readStdout, wait, exec, shell, cwd, chdir, kill } from "std/process"
 import { hostname, platform, arch, cpuCount, pid, ppid } from "std/process"
 import { username, homeDir, tempDir, uptime, loadAverage, memInfo } from "std/process"
 import { isDir } from "std/fs"
 import { length } from "std/array"
+
+// Return-shape helpers: read each wrapper's success value at its DECLARED type, so a wrong FFI return
+// annotation (e.g. a tagged array returned where a flat `Float64[]` is promised) fails here.
+val strLen = (r: String | Error): Int32 =>
+  match r
+    is Error => -1
+    else => lengthBytes(r)
+
+val secs = (r: Int64 | Error): Int64 =>
+  match r
+    is Error => -1
+    else => r + 0
+
+// Is a load-average element a sane reading? The kernel reports multiples of 1/2048, so a real reading is
+// 0 or at least 0.0004; reading a tagged array as a flat Float64[] yields a denormal instead.
+val sane = (x: Float64): Boolean =>
+  x == 0.0 || (x >= 0.0004 && x < 100000.0)
+
+val loadSane = (r: Float64[] | Error): Boolean =>
+  match r
+    is Error => true
+    else => sane(r[0]) && sane(r[1]) && sane(r[2])
 
 // std/process over real subprocesses is deterministic. We run small `sh`/`printf`
 // commands, so this touches no stdin/TTY state and is CI-safe.
@@ -216,6 +238,23 @@ val osSuite = suite("std/process", [
         is Error => true
         else => la.length() == 3 && la[0] >= 0.0
     )
+  ]),
+
+  test("return shapes: hostname/username/homeDir are real, non-empty Strings", () => [
+    expect(strLen(hostname()) > 0).toBe(true),
+    expect(strLen(username()) > 0).toBe(true),
+    expect(strLen(homeDir()) > 0).toBe(true)
+  ]),
+
+  test("return shape: uptime is an Int64 read back as a positive number of seconds", () => [
+    expect(secs(uptime()) > 0).toBe(true),
+    expect(secs(uptime()) < 1000000000).toBe(true)
+  ]),
+
+  test("return shape: loadAverage elements read back as real Float64s", () => [
+    // Regression: the runtime used to hand back a tagged array typed as a flat Float64[], so
+    // r[0] read garbage (a denormal) and the sum was wrong.
+    expect(loadSane(loadAverage())).toBe(true)
   ]),
 
   test("memInfo reports total > free >= 0 (or Error)", () => [
