@@ -752,7 +752,15 @@ pub(crate) fn lower_function_expr_with_id(
         && !is_union_ty(&body_ty)
         && is_rc_type(&body_ty)
         && !crate::repr::sum_type_eligible(&body_ty)
-        && crate::repr::sum_type_eligible(&effective_ret);
+        && crate::repr::sum_type_eligible(&effective_ret)
+        // Representations do not exist yet at lowering time, so require a body that is PROVABLY a boxed
+        // object: the result of a `MakeObject` with a spread (`make_object_repr` can never make that a
+        // `SumNode`). A value merely TYPED as an object (a variant-narrowed binding, a `Copy`/`Phi` of a
+        // sum) may already be a `SumNode` at runtime, where the return coercion is an identity that
+        // aliases `raw_ret`, and releasing it would free the node being returned.
+        && inner_builder.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| {
+            matches!(i, Instruction::MakeObject { dst, spreads, .. } if *dst == raw_ret && !spreads.is_empty())
+        });
     let return_keep: Vec<Temp> = if void_ret {
         // A void (`: Null`/`Never`) function emits `Return(None)` — the body value is NOT returned.
         // Keep NOTHING, so an OWNED heap body value (now possible since a `: Null` body may be any
