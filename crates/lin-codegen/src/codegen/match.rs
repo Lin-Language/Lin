@@ -690,8 +690,13 @@ impl<'ctx> Codegen<'ctx> {
         // has EXACTLY `T`'s layout. A narrower or reordered record (`{ v, next: Null }` into
         // `L = { v, next: L | Null }`) has different field offsets, so it is re-projected into a
         // fresh `T` struct (#481).
-        if val.is_pointer_value() && Self::is_named_nullable_union(to_ty) {
-            if let (Some(sf), Some((_, tf))) = (Self::sealed_scalar_fields(from_ty), self.named_nullable_record(to_ty)) {
+        if val.is_pointer_value() && (Self::is_named_nullable_union(to_ty) || Self::nullable_sealed_record_type(to_ty).is_some()) {
+            let target = if Self::is_named_nullable_union(to_ty) {
+                self.named_nullable_record(to_ty).map(|(_, tf)| tf)
+            } else {
+                Self::nullable_sealed_record_type(to_ty).cloned()
+            };
+            if let (Some(sf), Some(tf)) = (Self::sealed_scalar_fields(from_ty), target) {
                 if !Type::same_layout(sf, &tf) {
                     return self.sealed_project_from(val, from_ty, &tf);
                 }

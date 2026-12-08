@@ -483,7 +483,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         // `Type` equality IGNORES the `sealed` flag, so use the representation-aware test: an unsealed
         // `{x,y}` literal must be PROJECTED into a nested packed field, never stored as a boxed map.
-        let repr_change = Self::sealed_repr_differs(val_ty, fld_ty);
+        let repr_change = self.sealed_repr_differs(val_ty, fld_ty);
         let boxed_into_nullable_record = repr_change
             && !how.raw_nullable_record
             && val.is_pointer_value()
@@ -701,7 +701,7 @@ impl<'ctx> Codegen<'ctx> {
     ///     record (same fields AND sealed). An unsealed `{x,y}` or `Json` source MUST be projected.
     ///   - String↔String, Array↔Array: same runtime pointer representation → no change.
     ///   - otherwise: a change iff the types differ.
-    pub(crate) fn sealed_repr_differs(from: &Type, to: &Type) -> bool {
+    pub(crate) fn sealed_repr_differs(&self, from: &Type, to: &Type) -> bool {
         if let Some(to_fields) = Self::sealed_fields(to) {
             // Verbatim only when `from` is the identical sealed record (same fields, sealed:true).
             return match Self::sealed_fields(from) {
@@ -718,8 +718,10 @@ impl<'ctx> Codegen<'ctx> {
             // A sealed record of EXACTLY the destination record's layout is the same pointer; a different
             // layout (width subtyping, a literal that omitted nullable fields) is projected (stage 7).
             if let Some(ff) = Self::sealed_fields(from) {
-                return match Self::nullable_sealed_record_type(to) {
-                    Some(tf) => !(Type::same_layout(ff, tf)),
+                // The destination record is the inline `{..} | Null` form or the self-recursive
+                // `Named | Null` alias's record; both hold a raw pointer to a `T` struct.
+                return match self.named_nullable_record(to) {
+                    Some((_, tf)) => !Type::same_layout(ff, &tf),
                     None => false,
                 };
             }
@@ -1064,15 +1066,19 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 let v = self.sealed_field_get(*obj, k, src_fields, fty);
                 self.note_tagged_target_shell(src_fields, k, fty, v, shells);
-                // A packed record read into a self-recursive `Named | Null` slot of a DIFFERENT layout is
-                // re-projected by `compile_ir_coerce` into a fresh +1 struct (not a borrow of the
-                // source's child), which the new struct must take verbatim (#481).
-                let reprojected = Self::is_named_nullable_union(fty)
-                    && Self::sealed_scalar_fields(&src_fty).is_some()
-                    && self.named_nullable_record(fty).is_some_and(|(_, tf)| {
-                        Self::sealed_scalar_fields(&src_fty).is_some_and(|sf| !Type::same_layout(sf, &tf))
-                    });
-                (v, fty.clone(), reprojected)
+                // A packed child record flowing into a record-shaped slot (a nested record, a nullable
+                // record, or a self-recursive `Named | Null`) of a DIFFERENT layout cannot be stored as
+                // is: its field offsets differ (#481). Report the value at its SOURCE type so
+                // `store_field_slot` sees the representation change and re-projects it through
+                // `compile_ir_coerce`; ownership (a fresh +1 vs a borrow) then follows the actual
+                // projection there, not a second copy of the layout test.
+                let record_slot = Self::sealed_fields(fty).is_some()
+                    || Self::nullable_sealed_record_type(fty).is_some()
+                    || Self::is_named_nullable_union(fty);
+                if record_slot && Self::sealed_scalar_fields(&src_fty).is_some() {
+                    return (v, src_fty, false);
+                }
+                (v, fty.clone(), false)
             }
             // A boxed `TAG_RECORD` whose layout is not statically known: by-name runtime readers.
             FieldSource::ByName { sealed_ptr } => {
