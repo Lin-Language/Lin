@@ -28,6 +28,10 @@ use crate::repr::Repr;
 /// return an alias of a union parameter. An indirect call can reach any function, so it needs the whole program.
 pub const ANY_ALIAS_KEY: &str = "\0any-alias";
 
+/// Prefix of the facts, in the same map, that say whether a symbol may mutate or free heap memory a borrowed view could
+/// point into (`true`), or provably cannot (`false`). See [`heap_mutator_facts`].
+pub const HEAP_FACT_PREFIX: &str = "\0heap:";
+
 /// Intrinsics whose result is a NEW box (or a new heap value), never one of their arguments. `Own` in the
 /// convention table only says the caller receives a +1, not that the pointer is distinct (a retaining forward of
 /// an argument is also +1), so this is an explicit allowlist.
@@ -251,10 +255,73 @@ pub fn whole_program_alias_facts(modules: &[&LinModule]) -> HashMap<String, bool
         }
         if any || !found {
             facts.insert(ANY_ALIAS_KEY.to_string(), any || found);
+            facts.extend(heap_mutator_facts(modules));
             return facts;
         }
         any = true;
     }
+}
+
+/// Which functions of the whole program may mutate or free heap memory a borrowed view could point into: they contain a
+/// field / element / slot / cell store, an intrinsic that is not purely borrowing, an indirect call, or a call of a
+/// symbol no module defines (a runtime or foreign symbol), or they call such a function (a least fixed point over the
+/// program's call graph). Keyed `HEAP_FACT_PREFIX + name`; a name two functions share is a mutator.
+pub fn heap_mutator_facts(modules: &[&LinModule]) -> HashMap<String, bool> {
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for m in modules {
+        for f in &m.functions {
+            if let Some(n) = &f.name {
+                *count.entry(n.as_str()).or_default() += 1;
+            }
+        }
+    }
+    // per function: (name, is a direct mutator, names it calls)
+    let mut info: Vec<(String, bool, Vec<String>)> = Vec::new();
+    for m in modules {
+        let id_name: HashMap<FuncId, &str> = m.functions.iter().filter_map(|f| f.name.as_deref().map(|n| (f.id, n))).collect();
+        for f in &m.functions {
+            let Some(name) = &f.name else { continue };
+            let mut direct = count[name.as_str()] > 1;
+            let mut calls = Vec::new();
+            for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                match i {
+                    Instruction::FieldSet { .. } | Instruction::IndexSet { .. } | Instruction::GlobalValSet { .. } | Instruction::CellSet { .. } => direct = true,
+                    Instruction::CallIntrinsic { .. } if crate::rc_insert::clobbers(&f.temp_types, i) => direct = true,
+                    Instruction::Call { .. } if crate::rc_insert::leaf_runtime_call(&f.temp_types, i) => {}
+                    Instruction::Call { callee, .. } => match callee {
+                        CallTarget::Indirect(_) => direct = true,
+                        CallTarget::Direct(id) => match id_name.get(id) {
+                            Some(n) => calls.push(n.to_string()),
+                            None => direct = true,
+                        },
+                        CallTarget::Named(n) => {
+                            if count.contains_key(n.as_str()) {
+                                calls.push(n.clone());
+                            } else {
+                                direct = true;
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            info.push((name.clone(), direct, calls));
+        }
+    }
+    let mut mutating: HashSet<String> = info.iter().filter(|(_, d, _)| *d).map(|(n, _, _)| n.clone()).collect();
+    loop {
+        let mut grew = false;
+        for (n, _, calls) in &info {
+            if !mutating.contains(n) && calls.iter().any(|c| mutating.contains(c)) {
+                mutating.insert(n.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    info.into_iter().map(|(n, _, _)| { let m = mutating.contains(&n); (format!("{HEAP_FACT_PREFIX}{n}"), m) }).collect()
 }
 
 /// Rewrite `FreeBoxShellIfDistinct { val, other }` to `FreeBoxShell { val }` when `other` is the result of a

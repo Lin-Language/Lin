@@ -110,7 +110,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
         named_alias: module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.ret_may_alias))).chain(imported.iter().map(|(k, v)| (k.clone(), *v))).collect(),
         any_alias: !closed_world || imported.get(crate::box_shell::ANY_ALIAS_KEY).copied().unwrap_or(false) || module.functions.iter().any(|f| f.ret_may_alias),
     };
-    let writes = crate::rc_elide::Writes::build(module);
+    let writes = crate::rc_elide::Writes::build_with(module, imported, closed_world);
     let mut residual = (0usize, 0usize, 0usize, 0usize);
     for f in &mut module.functions {
         let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
@@ -1432,6 +1432,22 @@ pub(crate) fn can_hold_code(ty: &Type) -> bool {
     }
 }
 
+/// A call of a runtime symbol (`lin_*`) whose every argument is a scalar or an (immutable) string: it is handed nothing
+/// it could mutate or free that a borrowed view into a container points at, and no code to run.
+pub(crate) fn leaf_runtime_call(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
+    match instr {
+        Instruction::Call { callee: CallTarget::Named(n), args, .. } if n.starts_with("lin_") => args.iter().all(|a| {
+            types.get(a).is_some_and(|ty| {
+                matches!(
+                    lin_check::classify::classify(ty),
+                    lin_check::classify::TypeClass::Scalar | lin_check::classify::TypeClass::Heap(lin_check::classify::HeapKind::Str)
+                )
+            })
+        }),
+        _ => false,
+    }
+}
+
 /// Whether an instruction may mutate or free what a borrowed view points into.
 pub(crate) fn clobbers(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
     use Instruction::*;
@@ -2181,7 +2197,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                     }
                     // A call of a function that provably stores nothing and makes no opaque call cannot change what a
                     // view points at; it still invalidates a view whose container the call itself consumes.
-                    let leaves_heap = writes.call_leaves_heap(&func.blocks[b].instructions[k]);
+                    let leaves_heap = writes.call_leaves_heap(&func.temp_types, &func.blocks[b].instructions[k]);
                     for c in across.iter() {
                         if classes[c].parent.is_some() {
                             let mut pin = !leaves_heap;
