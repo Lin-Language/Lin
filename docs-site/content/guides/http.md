@@ -42,9 +42,9 @@ A server is a single handler function from a request to a response. `serve(handl
 A request is `{ "method", "path", "query", "headers", "body" }`. The natural way to route is to **pattern-match** on the method and path shape:
 
 ```lin
-import { serve, json, text } from "std/http"
+import { serve, json, text, HttpRequest, HttpResponse } from "std/http"
 
-val handler = (req: AnyVal): AnyVal =>
+val handler = (req: HttpRequest): HttpResponse =>
   match req
     has { "method": "GET", "path": "/" }       => text(200, "Welcome to Lin")
     has { "method": "GET", "path": "/health" } => json(200, { "ok": true })
@@ -60,9 +60,9 @@ The `json` and `text` helpers build response records with the right `Content-Typ
 `matchPath(path, pattern)` matches a request path against a pattern with `:name` segments and returns the captured parameters as an object, or `null` if it doesn't match:
 
 ```lin
-import { json, matchPath } from "std/http"
+import { json, matchPath, HttpRequest, HttpResponse } from "std/http"
 
-val handler = (req: AnyVal): AnyVal =>
+val handler = (req: HttpRequest): HttpResponse =>
   val params = matchPath(req["path"], "/users/:id")
   if params == null then json(404, { "error": "not found" })
   else json(200, { "id": params["id"] })
@@ -73,9 +73,9 @@ val handler = (req: AnyVal): AnyVal =>
 `parseBody(req)` parses the request's body as JSON:
 
 ```lin
-import { json, parseBody } from "std/http"
+import { json, parseBody, HttpRequest, HttpResponse } from "std/http"
 
-val createUser = (req: AnyVal): AnyVal =>
+val createUser = (req: HttpRequest): HttpResponse =>
   val body = parseBody(req)
   if body["name"] == null then json(400, { "error": "name required" })
   else json(201, { "created": body["name"] })
@@ -99,13 +99,13 @@ print(html)
 Holes may use dotted paths (`{{ user.name }}`) to reach into nested objects. A missing key renders as the empty string; a malformed template returns an `Error`. Combine templating with the server to return HTML pages:
 
 ```lin
-import { text } from "std/http"
+import { text, HttpRequest, HttpResponse } from "std/http"
 import { render } from "std/template"
 
-val page = (req: AnyVal): AnyVal =>
+val page = (req: HttpRequest): HttpResponse =>
   val html = render("views/home.jinja", { "title": "Home", "year": 2026 })
   match html
-    is { "type": "error", "message": _ } => text(500, "template error")
+    is Error => text(500, "template error")
     else => text(200, html)
 ```
 

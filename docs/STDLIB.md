@@ -304,7 +304,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`json`](#json-helper) | `(Int32, AnyVal) -> HttpResponse` | Build a JSON response |
 | [`notFound`](#notFound) | `HttpResponse` | 404 response value |
 | [`parseBody`](#parseBody) | `(HttpRequest) -> AnyVal \| Error` | Parse the request body as JSON |
-| [`matchPath`](#matchPath) | `(String, String) -> { ...String } \| Null` | Match a path against a pattern, returning captured params |
+| [`matchPath`](#matchPath) | `(String, String) -> PathParams \| Null` | Match a path against a pattern, returning captured params |
 | [`redirect`](#redirect) | `(String) -> HttpResponse` | Build a 302 redirect response |
 | [`serve`](#serve) | `((HttpRequest) -> HttpResponse, Int32) -> Null` | Start a sequential HTTP server |
 | [`text`](#text-helper) | `(Int32, String) -> HttpResponse` | Build a plain-text response |
@@ -353,7 +353,7 @@ Generic over the event payload type `T`. Exported types: `Listener<T> = (T) -> N
 
 | Function | Signature | Summary |
 | --- | --- | --- |
-| [`environ`](#environ) | `() -> { ...String }` | All environment variables as an object |
+| [`environ`](#environ) | `() -> Environ` | All environment variables as an object |
 | [`getEnv`](#getEnv) | `(String) -> String \| Null` | Value of an environment variable, or Null |
 | [`setEnv`](#setEnv) | `(String, String) -> Null` | Set an environment variable for the current process |
 | [`unsetEnv`](#unsetEnv) | `(String) -> Null` | Unset an environment variable |
@@ -2635,7 +2635,7 @@ import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, map
 
 ```txt
 val entries: <K, V>(obj: { K: V }) -> [K, V][]
-val entries: <K, V>(obj: { K: V }, f: ([K, V]) -> AnyVal) -> Null
+val entries: <K, V, R>(obj: { K: V }, f: ([K, V]) -> R) -> Null
 ```
 
 Returns an array of `[key, value]` pairs, both halves in their **native** types: a `{ String: Int32 }` map gives `[String, Int32][]`, and an integer-keyed map gives integer keys — a `{ UInt8: Float64 }` map gives `[UInt8, Float64][]`, so `e[0][0] + 1` and `m[e[0][0]]` work directly. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of any key type (hash order). A plain record or an `AnyVal` object gives `[String, AnyVal][]` (a record's field types are heterogeneous in general). A null-valued entry is kept (`[k, null]`). A non-object argument is a compile error. See ADR-090.
@@ -3961,7 +3961,7 @@ badRequest("missing required field: name")
 ### matchPath
 
 ```txt
-val matchPath: (path: String, pattern: String) -> { ...String } | Null
+val matchPath: (path: String, pattern: String) -> PathParams | Null   // PathParams = { String: String }
 ```
 
 Matches `path` against `pattern`. Pattern segments beginning with `:` are named captures. Returns an object of captured parameters on match, or `Null`. The path is the first argument so the function chains naturally off a request path.
@@ -4568,7 +4568,7 @@ One rule: drain or read the body before pulling the next `TarEntry` from the par
 ### untar
 
 ```txt
-val untar: (Stream<UInt8[]>, body: (TarHeader, Stream<UInt8[]>) -> AnyVal) -> Null | Error
+val untar: <R>(Stream<UInt8[]>, body: (TarHeader, Stream<UInt8[]>) -> R) -> Null | Error
 ```
 
 The terminal driver: drives the whole archive on the calling thread, calling `body(meta, data)`
@@ -5134,7 +5134,7 @@ import { getEnv, environ } from "std/env"
 ### environ
 
 ```txt
-val environ: () -> { ...String }
+val environ: () -> Environ   // Environ = { String: String }
 ```
 
 Returns an object containing all environment variables as string key-value pairs.
@@ -5446,11 +5446,11 @@ Passes when `value` has shape `{ "type": "failure", "error": e }` and `e == mess
 ### withFixture
 
 ```txt
-val withFixture: (
-  setup: () -> AnyVal,
-  teardown: (AnyVal) -> Null,
+val withFixture: <F>(
+  setup: () -> F,
+  teardown: (F) -> Null,
   name: String,
-  body: (AnyVal) -> Assertion[]
+  body: (F) -> Assertion[]
 ) -> TestResult
 ```
 

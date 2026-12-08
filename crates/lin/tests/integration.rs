@@ -11728,8 +11728,8 @@ fn test_server_parse_body() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 
-import { parseBody } from "std/http"
-val req = { "method": "POST", "path": "/", "query": "", "headers": {}, "body": "{\"x\": 1}" }
+import { parseBody, HttpRequest } from "std/http"
+val req: HttpRequest = { "method": "POST", "path": "/", "query": "", "headers": {}, "body": "{\"x\": 1}" }
 val body = parseBody(req)
 print(toString(body["x"]))
 "#);
@@ -47904,4 +47904,42 @@ print(length(bs))
 print(toString(bs[0]["id"]))
 "#);
     assert_eq!(out, vec!["1", "1"]);
+}
+
+/// A map narrowed out of a `Map | Object` union (e.g. `E | Error` from `fromJson`) goes through `lin_to_map`, which
+/// returns a +1 map. The exact verifier modelled it as a borrow of the union, so a merge of that branch with a fresh
+/// `{}` was flagged as path-dependent (std/env `environ`).
+#[test]
+fn test_exact_verifier_models_a_union_to_map_narrowing_as_owned() {
+    let src = r#"import { fromJson } from "std/json"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+type E = { String: String }
+val raw: AnyVal = { "a": "b" }
+val f = (bad: Boolean): E =>
+  val vars = E.fromJson(if bad then 1 else raw)
+  if vars is Error then {} else vars
+range(0, 50).for(i => f(i % 2 == 0))
+print(f(false))
+print(f(true))
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, src).unwrap();
+    let mut cmd = lin_cmd();
+    cmd.env("LIN_VERIFY_RC", "exact");
+    let compile = cmd
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    let stderr = String::from_utf8_lossy(&compile.stderr).to_string();
+    assert!(compile.status.success(), "the exact verifier rejected it:\n{stderr}");
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"a\": \"b\"}\n{}\n");
 }

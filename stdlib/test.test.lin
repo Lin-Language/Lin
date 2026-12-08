@@ -5,10 +5,11 @@ import { toString, contains } from "std/string"
 // Spy cells for the withFixture lifecycle test below.
 var fxSetups = 0
 var fxTeardowns = 0
-val fxSetup = (): AnyVal =>
+type Conn = { "conn": Int32 }
+val fxSetup = (): Conn =>
   fxSetups = fxSetups + 1
   { "conn": 7 }
-val fxTeardown = (fixture: AnyVal): Null =>
+val fxTeardown = (fixture: Conn): Null =>
   fxTeardowns = fxTeardowns + 1
   null
 

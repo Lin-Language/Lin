@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { toString } from "std/string"
 import { length } from "std/array"
-import { json, text, redirect, notFound, badRequest, parseBody, matchPath, fetch, fetchWith, fetchJson, postJson, serve } from "std/http"
+import { json, text, redirect, notFound, badRequest, parseBody, matchPath, fetch, fetchWith, fetchJson, postJson, serve, HttpRequest } from "std/http"
 import { parse, build, join, withQuery, withPath } from "std/http"
 
 // std/http response-builder and path-matching helpers are pure and fully
@@ -53,7 +53,7 @@ val s = suite("std/http", [
   ),
 
   test("parseBody parses JSON body", () =>
-    val req = {
+    val req: HttpRequest = {
       "method": "POST",
       "path": "/",
       "query": "",

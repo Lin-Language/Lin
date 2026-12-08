@@ -3,7 +3,7 @@ import { runConcurrent, runWithTimeout } from "./scheduler"
 import { summarize, render } from "./report"
 import { isOk } from "./outcome"
 import { Task } from "./task"
-import { exec } from "std/process"
+import { exec, ExecResult } from "std/process"
 import { contains } from "std/string"
 import { sleep } from "std/time"
 
@@ -13,7 +13,7 @@ import { sleep } from "std/time"
 // path. `exec` is mocked so the run is deterministic and hermetic: no real
 // subprocesses, no dependence on host binaries or platform exit codes, and the
 // "command could not launch" case (an Error return) is reproduced exactly.
-replace exec = (command: String, args: String[]): AnyVal =>
+replace exec = (command: String, args: String[]): ExecResult | Error =>
   if command == "printf" then
     {
       "status": 0,
