@@ -355,16 +355,12 @@ impl<'ctx> Codegen<'ctx> {
             NullableSumTarget => Some(self.conv_nullable_sum_target(val, from_ty, to_ty, src_repr, llvm_fn)),
             NullableRecordSource => Some(self.conv_nullable_record_source(val, from_ty, to_ty, src_repr, llvm_fn)),
             NullableRecordTarget => {
-                if let Some(sf) = src_repr.packed_struct_fields() {
+                if src_repr.packed_struct_fields().is_some() {
                     // A sealed struct with EXACTLY the destination record's layout is the same pointer; a
                     // different layout (width subtyping, a literal that omitted nullable fields) is
-                    // re-projected by offset into a fresh struct (stage 7).
-                    // `named_nullable_record` resolves the inline `{..} | Null` target and the
-                    // self-recursive `Named("T") | Null` alias alike (#495).
-                    let same = self.named_nullable_record(to_ty).is_none_or(|(_, tf)| {
-                        Type::same_layout(sf, &tf)
-                    });
-                    if same {
+                    // re-projected by offset into a fresh struct (stage 7). `rc_insert` reads the same predicate, which
+                    // resolves a self-recursive `Named("T") | Null` target through the record-alias registry (#495).
+                    if lin_ir::conv_nullable_record_target_is_identity(src_repr, to_ty) {
                         return Some(val); // sealed struct ptr -> NullableRecord: identity
                     }
                     return self.project_into_nullable_record(val, from_ty, to_ty, llvm_fn);

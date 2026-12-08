@@ -2869,9 +2869,9 @@ type HttpResponse = {
 }
 
 type HttpOptions = {
-  "method":  String,
-  "headers": { ...String },
-  "body":    String
+  "method":  String | Null,
+  "headers": { String: String } | {} | Null,
+  "body":    String | Null
 }
 ```
 
@@ -2949,10 +2949,12 @@ export val notFound: HttpResponse =
 export val badRequest = (message: String): HttpResponse =>
   { "status": 400, "headers": {}, "body": message }
 
-export val parseBody = (req: HttpRequest): AnyVal | Error =>
+export val parseBody = (req: { "body": String }): AnyVal | Error =>
   __parseJson(req["body"])
 
-export val matchPath = (path: String, pattern: String): { ...String } | Null =>
+type PathParams = { String: String }
+
+export val matchPath = (path: String, pattern: String): PathParams | Null =>
   __serverPathMatch(pattern, path)
 ```
 
