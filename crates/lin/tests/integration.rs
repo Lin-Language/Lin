@@ -9578,7 +9578,7 @@ range(0, {n}).for(i => rd(b))
 }
 
 #[test]
-#[ignore = "pre-existing LOWERER leak (4 allocations per call, also with the pass off: LIN_RC_INSERT_ONLY=none): a sum-typed literal with a spread"]
+#[ignore = "pre-existing LOWERER leak (4 allocations per call, also with the pass off: LIN_RC_INSERT_ONLY=none): a sum-typed literal with a spread (issue #453)"]
 fn test_a_sum_literal_that_falls_back_to_a_boxed_object_does_not_leak_its_children() {
     // With a spread the literal cannot be a `*SumNode` (`make_object_repr`): it is a boxed object that RETAINS what it
     // stores, so a sum child must not be treated as consumed.

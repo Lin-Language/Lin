@@ -426,6 +426,11 @@ enum Def {
     Unknown(&'static str),
 }
 
+/// Is `t` a temp of a scalar class (never a pointer, so never an alias of a box)?
+fn is_scalar_temp(func: &LinFunction, t: Temp) -> bool {
+    func.temp_types.get(&t).is_some_and(|ty| matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar))
+}
+
 /// Is `ty` a raw sum or nullable sum node type?
 fn is_sum_class(ty: &Type) -> bool {
     matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
@@ -1211,6 +1216,7 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use
         match instr {
             CloneBox { src, .. } if *src == t => return Use::Borrow,
             FreeBoxShell { val } if *val == t => return Use::Borrow,
+            FreeBoxShellIfDistinct { val, other } if *val == t && is_scalar_temp(func, *other) => return Use::Borrow,
             Coerce { src, from_ty, to_ty, .. } if *src == t => {
                 return match conv::convert(from_ty, to_ty) {
                     Some(p) if p.result == conv::Ownership::Value => Use::Borrow,
@@ -2036,13 +2042,17 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     }
 
     // ---- strip the hand-placed retains / releases of taken classes ----
+    let scalar_temps: HashSet<Temp> = func.temp_types.iter().filter(|(_, ty)| matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar)).map(|(t, _)| *t).collect();
     for b in &mut func.blocks {
         let spans = std::mem::take(&mut b.instr_spans);
         let sync = spans.len() == b.instructions.len();
         let mut out_i = Vec::with_capacity(b.instructions.len());
         let mut out_s = Vec::new();
         for (k, ins) in std::mem::take(&mut b.instructions).into_iter().enumerate() {
-            let drop_it = matches!(&ins, Instruction::Retain { val, .. } | Instruction::Release { val, .. } | Instruction::FreeBoxShell { val } if taken(*val));
+            // (a guarded shell free whose `other` is a scalar frees unconditionally: the same as a plain `FreeBoxShell`, which the
+            // pass's own end of the class replaces)
+            let scalar_other_free = matches!(&ins, Instruction::FreeBoxShellIfDistinct { val, other } if taken(*val) && scalar_temps.contains(other));
+            let drop_it = scalar_other_free || matches!(&ins, Instruction::Retain { val, .. } | Instruction::Release { val, .. } | Instruction::FreeBoxShell { val } if taken(*val));
             if drop_it {
                 stats.stripped += 1;
             } else {
