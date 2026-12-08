@@ -613,7 +613,7 @@ fn an_alias_box_keeps_its_payload_alive_until_the_shell_is_freed() {
         t,
         Type::Int64,
     ));
-    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell", "release"], "{f:#?}");
     assert_exact_clean(&f);
 }
 
@@ -1481,7 +1481,7 @@ fn an_iterator_typed_flat_array_box_is_an_alias_box() {
     let mut stats = Stats::default();
     run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
     assert!(!stats.reasons.contains_key("conversion"), "the array class must not be left as an unknown conversion: {:?}", stats.reasons);
-    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell", "release"], "{f:#?}");
     assert_exact_clean(&f);
 }
 
@@ -1513,6 +1513,81 @@ fn an_iterator_typed_source_temp_box_is_an_alias_box() {
     let mut stats = Stats::default();
     run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
     assert!(!stats.reasons.contains_key("conversion"), "the array class must not be left as an unknown conversion: {:?}", stats.reasons);
-    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell", "release"], "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+// ---- packed sealed-record arrays crossing to / from their boxed-element form (`SealedArrayBox`) ----
+
+fn sealed_arr() -> Type {
+    Type::Array(Box::new(Type::sealed_object(std::iter::once(("n".to_string(), Type::Int32)).collect())))
+}
+
+/// `Coerce` of a function parameter `from -> to`, then the result is returned.
+fn sealed_array_coerce(from: Type, to: Type) -> (LinFunction, Stats) {
+    let mut f = func(
+        vec![blk(0, vec![Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: from.clone(), to_ty: to.clone() }], Terminator::Return(Some(Temp(1))))],
+        vec![(Temp(0), from.clone())],
+        vec![(Temp(0), from), (Temp(1), to.clone())],
+        to,
+    );
+    let mut stats = Stats::default();
+    run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
+    (f, stats)
+}
+
+/// A boxed-element array to a packed sealed array, and a packed sealed array to a tagged `Object[]`, build a new
+/// array (`sealed_array_project_owned` retains or rebuilds, `sealed_array_to_tagged` copies): the result is a fresh
+/// owned value, moved out by the return with no RC of its own, and the borrowed parameter source is untouched.
+#[test]
+fn a_sealed_array_conversion_builds_a_new_owned_array() {
+    assert!(crate::lower::is_sealed_scalar_array(&sealed_arr()));
+    let any_arr = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
+    let tagged = Type::Array(Box::new(Type::Union(vec![Type::Int32, Type::Str])));
+    for (from, to) in [(any_arr.clone(), sealed_arr()), (sealed_arr(), tagged)] {
+        let (f, stats) = sealed_array_coerce(from, to);
+        assert!(!stats.reasons.contains_key("conversion"), "{:?}", stats.reasons);
+        assert_eq!(count(&f, true) + count(&f, false), 0, "{f:#?}");
+        assert_exact_clean(&f);
+    }
+}
+
+/// A packed sealed array handed to an `AnyVal[]` is passed through as the SAME array (an alias, like an identity
+/// coerce): returning it takes the one reference a returned borrowed parameter needs, and nothing else.
+#[test]
+fn a_sealed_array_passed_through_as_any_val_array_pins_its_own_reference() {
+    let any_arr = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
+    let (f, stats) = sealed_array_coerce(sealed_arr(), any_arr);
+    assert!(!stats.reasons.contains_key("conversion"), "{:?}", stats.reasons);
+    assert_eq!(count(&f, true), 1, "{f:#?}");
+    assert_eq!(count(&f, false), 0, "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// The pass-through to an `AnyVal[]` of a sealed array this function owns is a VIEW of it: handed to a borrowing call
+/// (`partition(ps, ..)` / `chunk(ps, 2)` in a hot loop) it costs no retain/release pair, only the source's own release
+/// after the last use of the view.
+#[test]
+fn a_sealed_array_passed_through_to_a_borrowing_call_costs_no_rc_pair() {
+    let any_arr = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
+    let mut f = func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: sealed_arr() },
+                Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: sealed_arr(), to_ty: any_arr.clone() },
+                Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::ArrayLength, args: vec![Temp(1)], ret_ty: Type::Int64 },
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![],
+        vec![(Temp(0), sealed_arr()), (Temp(1), any_arr), (Temp(2), Type::Int64)],
+        Type::Int64,
+    );
+    let mut stats = Stats::default();
+    run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
+    assert!(!stats.reasons.contains_key("conversion"), "{:?}", stats.reasons);
+    assert_eq!(count(&f, true), 0, "{f:#?}");
+    assert_eq!(count(&f, false), 1, "{f:#?}");
     assert_exact_clean(&f);
 }

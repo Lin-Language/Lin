@@ -42,6 +42,14 @@ counts are queryable rather than a silent leak.
 
 ## Reference
 
+#### `Emitter`
+
+```lin
+type Emitter = Worker
+```
+
+An emitter handle from `emitter`: a worker handle, never a payload. Opaque and nominal.
+
 #### `Listener`
 
 ```lin
@@ -53,7 +61,7 @@ A listener over a payload of type `T`.
 #### `emitter`
 
 ```lin
-val emitter = <T, S>(reduce: (T, S) => S, initial: S, sample: T): AnyVal
+val emitter = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Emitter
 ```
 
 Spawn a subscriber worker that owns state `S` and folds each delivered `T` into it. `reduce` runs
@@ -96,7 +104,7 @@ stop(sink)
 #### `send`
 
 ```lin
-val send = <T>(e: AnyVal, value: T): Null
+val send = <T>(e: Emitter, value: T): Null
 ```
 
 Fire-and-forget: enqueue `value` and return immediately. There is no backpressure, so a fast
@@ -107,7 +115,7 @@ producer can outpace a slow reducer and grow the queue.
 #### `request`
 
 ```lin
-val request = <T, S>(e: AnyVal, value: T): S | Error
+val request = <T, S>(e: Emitter, value: T): S | Error
 ```
 
 Synchronous: enqueue `value` and block until the reducer has folded it. Gives natural backpressure.
@@ -119,7 +127,7 @@ Synchronous: enqueue `value` and block until the reducer has folded it. Gives na
 #### `drain`
 
 ```lin
-val drain = <T, S>(e: AnyVal, sample: T): S | Error
+val drain = <T, S>(e: Emitter, sample: T): S | Error
 ```
 
 Flush: block until the queue is fully processed and return the accumulated state. Because the
@@ -133,7 +141,7 @@ returned state reflects them all.
 #### `stop`
 
 ```lin
-val stop = (e: AnyVal): Null
+val stop = (e: Emitter): Null
 ```
 
 Shut the emitter's worker down (drain in-flight, run the no-op onClose, join).
