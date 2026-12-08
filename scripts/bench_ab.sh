@@ -5,7 +5,7 @@
 #
 # Builds both refs in release mode in separate worktrees, compiles every benchmark program with
 # each compiler, then times them interleaved A/B/A/B and keeps the MIN of N runs per program.
-# Prints a table (min ms for each side, delta %) and flags anything more than THRESHOLD % slower.
+# Prints a table (min ms for each side, microsecond resolution, delta %) and flags anything more than THRESHOLD % slower.
 # Exit status: 0 = no regression flagged, 1 = at least one regression flagged, 2 = usage/build error.
 #
 # Programs timed (all compiled from the NEW ref's sources, so both compilers see identical programs):
@@ -55,15 +55,15 @@ timed_phase() {
     # warm-up (page cache, dynamic loader) for both sides
     timeout 120 "$WORK/bin/A/$name" >/dev/null 2>&1 || true
     timeout 120 "$WORK/bin/B/$name" >/dev/null 2>&1 || true
-    a=999999999; b=999999999
+    a=999999999999; b=999999999999
     for ((i = 0; i < RUNS; i++)); do
       s=$EPOCHREALTIME; timeout 120 "$WORK/bin/A/$name" >/dev/null 2>&1; e=$EPOCHREALTIME
-      ms=$(( (${e/./} - ${s/./}) / 1000 )); (( ms < a )) && a=$ms
+      ms=$(( ${e/./} - ${s/./} )); (( ms < a )) && a=$ms
       s=$EPOCHREALTIME; timeout 120 "$WORK/bin/B/$name" >/dev/null 2>&1; e=$EPOCHREALTIME
-      ms=$(( (${e/./} - ${s/./}) / 1000 )); (( ms < b )) && b=$ms
+      ms=$(( ${e/./} - ${s/./} )); (( ms < b )) && b=$ms
     done
     printf '%s\t%s\t%s\t-\n' "$name" "$a" "$b" >> "$rows"
-    echo "  timed $name: A=${a}ms B=${b}ms" >&2
+    echo "  timed $name: A=$((a / 1000))ms B=$((b / 1000))ms" >&2
   done < "$plist"
 }
 
@@ -127,7 +127,7 @@ run_timed() { # $1=runs $2=progs file $3=rows file
   fi
 }
 slower() { # a b -> exit 0 when B is flaggably slower than A
-  awk -v a="$1" -v b="$2" -v t="$THRESHOLD" -v m="$MIN_MS" 'BEGIN { exit !(a >= m && b >= m && (b - a) * 100 / a > t) }'
+  awk -v a="$1" -v b="$2" -v t="$THRESHOLD" -v m="$MIN_MS" 'BEGIN { m *= 1000; exit !(a >= m && b >= m && (b - a) * 100 / a > t) }'
 }
 
 echo "Timing (RUNS=$RUNS, interleaved A/B) ..." >&2
@@ -149,7 +149,7 @@ if [[ "$CONFIRM" == "1" ]]; then
 fi
 
 printf '\nA = %s (%s)\nB = %s (%s)\nmin of %s interleaved runs; flag threshold +%s%% (programs under %sms are not flagged)\n\n' \
-  "$BASE_REF" "$(git rev-parse --short "$BASE_REF")" "$NEW_REF" "$(git rev-parse --short "$NEW_REF")" "$RUNS" "$THRESHOLD" "$MIN_MS"
+  "$BASE_REF" "$(git -C "$WORK/wtA" rev-parse --short HEAD)" "$NEW_REF" "$(git -C "$WORK/wtB" rev-parse --short HEAD)" "$RUNS" "$THRESHOLD" "$MIN_MS"
 printf '%-34s %10s %10s %9s  %s\n' program A_ms B_ms delta% flag
 flagged=0; n=0; sum=0; maxabs=0
 while IFS=$'\t' read -r name a b _; do
@@ -157,8 +157,8 @@ while IFS=$'\t' read -r name a b _; do
   d=$(awk -v a="$a" -v b="$b" 'BEGIN { if (a <= 0) print "0.0"; else printf "%.1f", (b - a) * 100 / a }')
   flag=""
   if slower "$a" "$b"; then flag="SLOWER"; flagged=$((flagged + 1)); fi
-  if awk -v a="$a" -v b="$b" -v m="$MIN_MS" 'BEGIN { exit !(a < m || b < m) }'; then flag="(short)"; fi
-  printf '%-34s %10s %10s %8s%%  %s\n' "$name" "$a" "$b" "$d" "$flag"
+  if awk -v a="$a" -v b="$b" -v m="$MIN_MS" 'BEGIN { m *= 1000; exit !(a < m || b < m) }'; then flag="(short)"; fi
+  printf '%-34s %10.1f %10.1f %8s%%  %s\n' "$name" "$(awk -v a="$a" 'BEGIN { print a / 1000 }')" "$(awk -v b="$b" 'BEGIN { print b / 1000 }')" "$d" "$flag"
   n=$((n + 1))
   sum=$(awk -v s="$sum" -v d="$d" 'BEGIN { print s + d }')
   maxabs=$(awk -v m="$maxabs" -v d="$d" 'BEGIN { if (d < 0) d = -d; print (d > m ? d : m) }')
