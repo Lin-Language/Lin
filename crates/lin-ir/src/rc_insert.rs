@@ -1772,6 +1772,10 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 {
                     vec![]
                 }
+                // a sum read out of a record the pass does not model (left to the lowerer, see `sum_read_out_of_non_sum`): the
+                // container must outlive it, and only the lowerer's scope-exit release knows how long that is
+                Instruction::FieldGet { object, obj_ty, result_ty, .. } if sum_read_out_of_non_sum(result_ty, obj_ty) => vec![*object],
+                Instruction::SealedArrayFieldGet { array, arr_ty, result_ty, .. } | Instruction::BoxedArrayFieldGet { array, arr_ty, result_ty, .. } if sum_read_out_of_non_sum(result_ty, arr_ty) => vec![*array],
                 Instruction::Index { object, result_ty, .. } | Instruction::FieldGet { object, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*object],
                 Instruction::SealedArrayFieldGet { array, result_ty, .. } | Instruction::BoxedArrayFieldGet { array, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*array],
                 Instruction::CallIntrinsic { args, ret_ty, .. }
