@@ -9213,6 +9213,34 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     Some(n)
 }
 
+// #500: `json_to_tagged` copied each array element into the array and leaked the element's 16-byte
+// box shell, one allocation per element per parse. Live allocations must not grow with the number
+// of parses. This covers top-level arrays, arrays in record fields, nested arrays and null elements.
+#[test]
+fn test_parse_json_with_arrays_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ parseBody }} from "std/http"
+import {{ range, for }} from "std/iter"
+
+range(0, {n}).for(i => parseBody({{ "body": "{{\"y\": [1, 2], \"z\": [[\"a\", null], [{{\"k\": [true]}}]]}}" }}))
+range(0, {n}).for(i => parseBody({{ "body": "[1, \"b\", null, [2.5]]" }}))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "json_arr_a"),
+        live_allocs_with_leak_runtime(&prog(500), "json_arr_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with parse count ({a} -> {b}): per-call JSON array leak");
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { parseBody } from "std/http"
+
+print(toString(parseBody({ "body": "{\"y\": [1, \"a\", null, [2, 3], {\"k\": [true]}]}" })))
+print(toString(parseBody({ "body": "[[1, 2], [], [null]]" })))
+"#);
+    assert_eq!(out, vec![r#"{"y": [1, "a", null, [2, 3], {"k": [true]}]}"#, "[[1, 2], [], [null]]"]);
+}
+
 #[test]
 fn test_worker_does_not_leak_per_message() {
     // The worker loop must release the transferred message and the reply of every request/message,
