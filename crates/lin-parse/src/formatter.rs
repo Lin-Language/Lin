@@ -1278,6 +1278,19 @@ fn fmt_tighter_than_coalesce_operand(operand: &Expr, render: impl Fn(&Expr) -> S
     }
 }
 
+/// Render the operand of a prefix `!`/`~`. A prefix operator binds tighter than every binary
+/// operator and than `is`/`has`, so any operand that is not itself a postfix-level primary (or
+/// another prefix operator) must keep its parentheses: `!(a == b)` and `!(r is T)` must not become
+/// the meaning-changing `!a == b` / `!r is T`.
+fn fmt_unary_operand(operand: &Expr, render: impl Fn(&Expr) -> String) -> String {
+    let s = render(operand);
+    if needs_postfix_parens(operand) && !matches!(operand, Expr::UnaryOp { .. }) {
+        format!("({})", s)
+    } else {
+        s
+    }
+}
+
 /// Format a `Coalesce` (`??`) operand, wrapping it in parentheses where the parse would otherwise
 /// change (ADR-065). `??` is the lowest-precedence binary rung, so ordinary tighter operands need
 /// no parens. The exceptions: a `&&`/`||` operand MUST be parenthesised (an unparenthesised mix is
@@ -1855,7 +1868,7 @@ fn fmt_inline(expr: &Expr) -> String {
             )
         }
         Expr::UnaryOp { op, operand, .. } => {
-            format!("{}{}", unaryop_symbol(op), fmt_tighter_than_coalesce_operand(operand, fmt_inline))
+            format!("{}{}", unaryop_symbol(op), fmt_unary_operand(operand, fmt_inline))
         }
         Expr::Call { func, args, partial, .. } => {
             let fs = fmt_postfix_base(func, fmt_inline);
@@ -2077,7 +2090,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
             )
         }
         Expr::UnaryOp { op, operand, .. } => {
-            format!("{}{}", unaryop_symbol(op), fmt_tighter_than_coalesce_operand(operand, |e| fmt_expr(e, false, ind)))
+            format!("{}{}", unaryop_symbol(op), fmt_unary_operand(operand, |e| fmt_expr(e, false, ind)))
         }
         Expr::Assign { target, value, .. } => {
             format!("{} = {}", target, fmt_expr(value, false, ind))
@@ -3167,6 +3180,27 @@ mod tests {
             // Idempotency: formatting the output again is a fixpoint.
             let out2 = format(&out);
             assert_eq!(out, out2, "formatter not idempotent for {src:?}");
+        }
+    }
+
+    /// A prefix `!`/`~` keeps the parentheses around a binary / `is` / `has` / `??` operand:
+    /// dropping them changed the parse (`!(a == 2)` became `!a == 2`, `!(r is T)` became `!r is T`).
+    #[test]
+    fn unary_operand_keeps_parens() {
+        let cases = [
+            ("val b = !(a == 2)\n", "!(a == 2)"),
+            ("val b = !(r is T)\n", "!(r is T)"),
+            ("val b = !(r has \"x\")\n", "!(r has \"x\")"),
+            ("val b = !(p && q)\n", "!(p && q)"),
+            ("val b = ~(x + 1)\n", "~(x + 1)"),
+            ("val b = !(x ?? false)\n", "!(x ?? false)"),
+            ("val b = !!p\n", "!!p"),
+            ("val b = !xs[0]\n", "!xs[0]"),
+        ];
+        for (src, want) in cases {
+            let out = format(src);
+            assert!(out.contains(want), "expected {want:?} in {out:?}");
+            assert_eq!(format(&out), out, "formatter not idempotent for {src:?}");
         }
     }
 
