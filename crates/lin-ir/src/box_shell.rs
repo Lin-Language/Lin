@@ -191,6 +191,8 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
                         set.insert(*dst);
                     }
                 }
+                // (relies on `can_be_shell`: a value of a scalar or plain heap type is never physically a `TaggedVal`, so converting
+                // out of or into one cannot be the caller's shell)
                 // a conversion keeps the caller's shell only between two shell-typed values: out of a shell (a payload pointer: a
                 // record, a string) and into one from a concrete value (`lin_box_*` makes a NEW shell) it cannot hand back the argument
                 Instruction::Coerce { dst, src, from_ty, to_ty } => {
@@ -645,6 +647,28 @@ mod tests {
         assert_eq!(ret_may_alias_param(&module(vec![f]), &HashMap::new(), true).get(&FuncId(1)), Some(&false));
         let g = func(1, "same", vec![(Temp(0), u.clone())], vec![coerce(&u, &u, 1, 0)], Terminator::Return(Some(Temp(1))), u.clone());
         assert_eq!(ret_may_alias_param(&module(vec![g]), &HashMap::new(), true).get(&FuncId(1)), Some(&true));
+    }
+
+    /// The identity rows over a populated representation table: a boxed named union returned through a union-to-union conversion
+    /// is an alias; the same shape held as a packed nullable record is not (it is never a `TaggedVal` the caller owns).
+    #[test]
+    fn an_identity_conversion_aliases_only_a_boxed_parameter() {
+        let rec = Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]), sealed: true, name: None };
+        let nullable = Type::Union(vec![rec.clone(), Type::Null]);
+        let mk = |repr: Repr| {
+            let mut f = func(
+                1,
+                "ident",
+                vec![(Temp(0), nullable.clone())],
+                vec![Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: nullable.clone(), to_ty: nullable.clone() }],
+                Terminator::Return(Some(Temp(1))),
+                nullable.clone(),
+            );
+            f.repr[0] = repr;
+            ret_may_alias_param(&module(vec![f]), &HashMap::new(), true)[&FuncId(1)]
+        };
+        assert!(mk(Repr::boxed_opaque()));
+        assert!(!mk(Repr::Packed(crate::repr::Layout::NullableRecord { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]) })));
     }
 
     /// Review of #346: an import is compiled before the modules that import it, so its indirect calls may reach a closure of a
