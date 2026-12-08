@@ -1648,6 +1648,44 @@ fn a_sealed_record_materialised_to_a_map_is_owned_and_its_source_only_read() {
     assert!(matches!(ins.last(), Some(Instruction::Release { val: Temp(1), .. })), "{ins:?}");
 }
 
+/// A boxed union stored into a map goes to `lin_map_set` as is, which copies the tag and retains the payload: the
+/// store only reads the box, so the class is taken and the box released after the store.
+#[test]
+fn a_boxed_union_stored_into_a_map_is_only_read() {
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    let m = Type::Map { key: Box::new(Type::Str), value: Box::new(u.clone()), name: None };
+    let mut f = func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Const { dst: Temp(1), val: Const::Int(1, Type::Int32) },
+                Instruction::Coerce { dst: Temp(2), src: Temp(1), from_ty: Type::Int32, to_ty: u.clone() },
+                Instruction::Const { dst: Temp(3), val: Const::Str("k".into()) },
+                Instruction::IndexSet { object: Temp(0), key: Temp(3), value: Temp(2), obj_ty: m.clone(), key_ty: Type::Str, val_ty: u.clone(), nonneg: false, proven_inbounds: false },
+            ],
+            Terminator::Return(None),
+        )],
+        vec![(Temp(0), m)],
+        vec![(Temp(1), Type::Int32), (Temp(2), u), (Temp(3), Type::Str)],
+        Type::Null,
+    );
+    f.repr = vec![crate::repr::Repr::boxed_opaque(); 8];
+    let f = run_one(f);
+    assert!(f.rc_taken.contains(&Temp(2)), "{f:#?}");
+    let ins = &f.blocks[0].instructions;
+    assert!(matches!(ins.last(), Some(Instruction::Release { val: Temp(2), .. })), "{ins:?}");
+}
+
+/// A temp the lowerer allocated but no instruction names (a self call rewritten to a `TailCall`) is not a class:
+/// it must not count as an untaken "not single-def" class.
+#[test]
+fn a_temp_no_instruction_names_is_not_a_class() {
+    let mut stats = Stats::default();
+    let mut f = func(vec![blk(0, vec![], Terminator::Return(None))], vec![], vec![(Temp(5), arr())], Type::Null);
+    run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
+    assert_eq!(stats.classes, 0, "{stats:?}");
+}
+
 fn rec_of(fields: &[&str]) -> Type {
     let mut rf = indexmap::IndexMap::new();
     for f in fields {

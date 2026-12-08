@@ -315,21 +315,21 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | --- | --- | --- |
 | [`async`](#async) | `<T>(() -> T) -> Promise<T>` | Run a thunk asynchronously |
 | [`await`](#await) | `<T>(Promise<T>) -> T \| Error` | Block until a promise resolves; result must handle `Error` |
-| [`close`](#close) | `(Worker) -> Null` | Shut down a worker |
+| [`close`](#close) | `<Msg, Reply>(Worker<Msg, Reply>) -> Null` | Shut down a worker |
 | [`frozen`](#frozen) | `<T>(T) -> T` | Deep-freeze a value into lock-free shared read-only state |
 | [`get`](#shared--get--set--withlock) | `<T>(Shared<T>) -> T` | Read a snapshot copy out of a `Shared` |
-| [`message`](#message) | `(Worker, Msg) -> Null` | Send a fire-and-forget message to a worker |
+| [`message`](#message) | `<Msg, Reply>(Worker<Msg, Reply>, Msg) -> Null` | Send a fire-and-forget message to a worker |
 | [`parallel`](#parallel) | `<T>((Promise<T> \| (() -> T))[]) -> (T \| Error)[]` | Run an array of thunks and/or promises concurrently, collect results |
 | [`poolAsync`](#poolAsync) | `<T>(ThreadPool, () -> T) -> Promise<T>` | Enqueue a thunk on a thread pool |
 | [`race`](#race) | `<T>(Promise<T>[]) -> Promise<T>` | Resolve with the first promise to complete |
-| [`request`](#request) | `(Worker, Msg) -> Reply` | Send a request to a worker and wait for reply |
+| [`request`](#request) | `<Msg, Reply>(Worker<Msg, Reply>, Msg) -> Reply \| Error` | Send a request to a worker and wait for reply |
 | [`retry`](#retry) | `<T>(() -> T, Int32) -> Promise<T>` | Retry a thunk up to n times on failure |
 | [`set`](#shared--get--set--withlock) | `<T>(Shared<T>, T) -> Null` | Replace a `Shared`'s value |
 | [`shared`](#shared--get--set--withlock) | `<T>(T) -> Shared<T>` | Create opt-in shared mutable state |
 | [`threadPool`](#threadPool) | `(Int32) -> ThreadPool` | Create a thread pool with n workers |
 | [`timeout`](#timeout) | `<T>(Promise<T>, Int32) -> Promise<T>` | Add a millisecond timeout to a promise |
 | [`withLock`](#shared--get--set--withlock) | `<T, R>(Shared<T>, (T) -> R) -> R` | Atomic read-modify-write on a `Shared` |
-| [`worker`](#worker) | `((Msg) -> Reply, () -> Null) -> Worker` | Create a background worker |
+| [`worker`](#worker) | `<Msg, Reply>((Msg) -> Reply, () -> Null) -> Worker<Msg, Reply>` | Create a background worker |
 
 **std/event**
 
@@ -337,11 +337,11 @@ Generic over the event payload type `T`. Exported types: `Listener<T> = (T) -> N
 
 | Function | Signature | Summary |
 | --- | --- | --- |
-| [`emitter`](#emitter) | `<T, S>((T, S) -> S, S, T) -> Emitter` | Spawn an async worker that folds each `T` into state `S` |
-| [`send`](#send) | `<T>(Emitter, T) -> Null` | Fire-and-forget a value to the emitter |
-| [`request`](#request-event) | `<T, S>(Emitter, T) -> S \| Error` | Synchronously fold a value, returning the new state |
-| [`drain`](#drain-event) | `<T, S>(Emitter, T) -> S \| Error` | Flush the queue, returning the accumulated state |
-| [`stop`](#stop) | `(Emitter) -> Null` | Shut the emitter's worker down |
+| [`emitter`](#emitter) | `<T, S>((T, S) -> S, S, T) -> Emitter<T, S>` | Spawn an async worker that folds each `T` into state `S` |
+| [`send`](#send) | `<T, S>(Emitter<T, S>, T) -> Null` | Fire-and-forget a value to the emitter |
+| [`request`](#request-event) | `<T, S>(Emitter<T, S>, T) -> S \| Error` | Synchronously fold a value, returning the new state |
+| [`drain`](#drain-event) | `<T, S>(Emitter<T, S>, T) -> S \| Error` | Flush the queue, returning the accumulated state |
+| [`stop`](#stop) | `<T, S>(Emitter<T, S>) -> Null` | Shut the emitter's worker down |
 | [`bus`](#bus) | `<T>(Listener<T>) -> Bus<T>` | A synchronous bus seeded with its first listener |
 | [`on`](#on) | `<T>(Bus<T>, Listener<T>) -> Sub` | Register a listener; returns a subscription handle |
 | [`once`](#once) | `<T>(Bus<T>, Listener<T>) -> Sub` | Register a listener that fires at most once |
@@ -3845,7 +3845,13 @@ match users
 val fetchWith: (url: String, options: HttpOptions) -> HttpResponse | Error
 ```
 
-Sends a request using the method, headers, and body in `options`.
+Sends a request using the method, headers, and body in `options`. Every field is optional (defaults: `GET`, no extra headers, no body). Each `headers` entry is sent as a request header. Strings are sent unchanged and must be visible ASCII (spaces and tabs allowed). Numbers and booleans are converted with `toString`, and a `null` value omits that header. `Content-Length`, `Transfer-Encoding` and `Host` are set by the client and can't be overridden. These return an `Error` without sending the request:
+
+- a `method` that isn't an HTTP token;
+- a structured header value (an array or object);
+- a header value with control or non-ASCII characters (the message doesn't echo the value);
+- a malformed header name or one of the reserved names;
+- two header names that differ only in case.
 
 ```txt
 val resp = fetchWith("https://api.example.com/items", {
@@ -4747,7 +4753,7 @@ primitives return live promise handles, not values.
 ### close
 
 ```txt
-val close: (w: Worker) -> Null
+val close: <Msg, Reply>(w: Worker<Msg, Reply>) -> Null
 ```
 
 Shuts down worker `w`, calling its `onClose` function and terminating its thread.
@@ -4757,7 +4763,7 @@ Shuts down worker `w`, calling its `onClose` function and terminating its thread
 ### message
 
 ```txt
-val message: (w: Worker, msg: Msg) -> Null
+val message: <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg) -> Null
 ```
 
 Sends `msg` to worker `w` without waiting for a reply (fire-and-forget).
@@ -4795,7 +4801,7 @@ Returns a promise that resolves with the value of the first promise in the array
 ### request
 
 ```txt
-val request: (w: Worker, msg: Msg) -> Reply
+val request: <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg) -> Reply | Error
 ```
 
 Sends `msg` to worker `w` and blocks until the handler returns a reply.
@@ -4933,19 +4939,30 @@ val routes = parallel(
 ### worker
 
 ```txt
-val worker: (handler: (Msg) -> Reply, onClose: () -> Null) -> Worker
+val worker: <Msg, Reply>(handler: (Msg) -> Reply, onClose: () -> Null) -> Worker<Msg, Reply>
 ```
 
 Creates a background worker thread. `handler` is called for each message received via `request` or `message`. `onClose` is called when the worker is shut down via `close`.
 
 ```txt
 val w = worker(
-  msg => msg * 2,
+  (msg: Int32): Int32 => msg * 2,
   () => null
 )
-val result = request(w, 21)   // 42
+val result = request(w, 21)   // 42 (typed Int32 | Error)
 close(w)
 ```
+
+The handle's type is `Worker<Msg, Reply>`, taken from the handler. Lin infers `Msg` and `Reply` from
+an annotated handler parameter (above), or from an annotated binding, which lets the handler stay a
+bare lambda:
+
+```txt
+val w: Worker<Int32, Int32> = worker(n => n + 1, () => null)
+```
+
+With neither (`val w = worker(n => n + 1, () => null)`) `Msg` cannot be inferred, and the
+`worker(...)` call is rejected with a message suggesting one of the two forms.
 
 The worker gets its own deep copy of everything `handler` and `onClose` capture (`val`s and `var` cells), made when `worker` is called and released by `close`. The creating thread and the worker never share captured state afterwards: a `var` the handler mutates is invisible to the creator, and the creator's later changes are invisible to the worker; the two sides communicate only through messages. `handler` and `onClose` share one private copy of a `var` they both capture. A capture that cannot cross a thread boundary (a function value that closes over a `var`, a `Stream` composed with a closure) makes `worker(...)` fail with a runtime error naming the problem. The worker handle is reference counted: when the last reference is dropped without `close`, the worker is closed for you (its `onClose` runs and its thread winds down in the background, without blocking) and its private state is freed. That background shutdown is not waited for: if the program ends first, `onClose` may not run, so call `close` when it must. A worker that holds its own handle (it received it in a message) is never released by that last reference and so is never closed implicitly; close it explicitly. `close` may be called from several threads at once.
 
@@ -4993,7 +5010,7 @@ literal directly, `val b: Bus<Int32> = { "entries": [], "nextId": 0 }`.
 ### emitter
 
 ```txt
-val emitter: <T, S>(reduce: (T, S) -> S, initial: S, sample: T) -> Emitter
+val emitter: <T, S>(reduce: (T, S) -> S, initial: S, sample: T) -> Emitter<T, S>
 ```
 
 Spawns a subscriber worker that owns state `S` (seeded `initial`) and folds each delivered `T` into it
@@ -5012,7 +5029,7 @@ val sink = emitter((x: Int32, sum: Int32) => sum + x, 0, 0)   // T=Int32, S=Int3
 ### send
 
 ```txt
-val send: <T>(e: Emitter, value: T) -> Null
+val send: <T, S>(e: Emitter<T, S>, value: T) -> Null
 ```
 
 Fire-and-forget: enqueue `value` and return immediately. No backpressure.
@@ -5020,7 +5037,7 @@ Fire-and-forget: enqueue `value` and return immediately. No backpressure.
 ### request (event) {#request-event}
 
 ```txt
-val request: <T, S>(e: Emitter, value: T) -> S | Error
+val request: <T, S>(e: Emitter<T, S>, value: T) -> S | Error
 ```
 
 Synchronous: enqueue `value`, block until the reducer folds it, and return the resulting state.
@@ -5029,7 +5046,7 @@ Gives natural backpressure (the producer waits).
 ### drain (event) {#drain-event}
 
 ```txt
-val drain: <T, S>(e: Emitter, sample: T) -> S | Error
+val drain: <T, S>(e: Emitter<T, S>, sample: T) -> S | Error
 ```
 
 Flush: block until the queue is fully processed and return the accumulated state. Served only after
@@ -5045,7 +5062,7 @@ stop(sink)
 ### stop
 
 ```txt
-val stop: (e: Emitter) -> Null
+val stop: <T, S>(e: Emitter<T, S>) -> Null
 ```
 
 Shut the emitter's worker down (drain in-flight, run onClose, join). After `stop`, sending to it is

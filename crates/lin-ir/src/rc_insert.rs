@@ -550,6 +550,10 @@ pub(crate) struct Cx<'a> {
     /// across something that may mutate or free the container (it then owns its own box), else turned into a plain
     /// alias of the read, which is what `rc_elide`'s clone elision would do for the lowerer's single release.
     clone_views: HashMap<Temp, Temp>,
+    /// Borrowed union reads (`box_parent` members) the function only ever reads at an instant (no retain, release,
+    /// clone-free store or copy into a container of the read itself): the pass takes them as `Def::Stable`, a value that
+    /// holds nothing, kept valid by the container's liveness (every use of the read is also a borrow of the container).
+    quiet_reads: HashSet<Temp>,
 }
 
 impl Cx<'_> {
@@ -815,7 +819,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
     }
     let temps: Vec<Temp> = uf.parent.keys().copied().collect();
     let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
-    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new(), clone_views: HashMap::new() };
+    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new(), clone_views: HashMap::new(), quiet_reads: HashSet::new() };
     // Union boxes of a string / array / map that are classes of their own: every use is in the union use table
     // (borrowing calls, a payload store, a return, a phi, ...), none is a guarded or unaudited one.
     let mut ubox_payload: HashMap<Temp, Temp> = HashMap::new();
@@ -864,6 +868,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
     }
     let candidates: Vec<(Temp, Temp)> = candidates.into_iter().filter(|(d, _)| !ubox_payload.contains_key(d)).collect();
     let mut box_parent = HashMap::new();
+    let mut quiet_reads: HashSet<Temp> = HashSet::new();
     'cand: for (dst, src) in candidates {
         if def_count.get(&dst) != Some(&1) {
             continue;
@@ -910,67 +915,97 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
     // Borrowed union reads: the pointer is only ever READ at an instant (cloned, retained, compared,
     // passed to a borrowing call, copied into a container), so keeping the container alive until its last
     // use is all that is needed; it must never escape (return, phi, closure capture, cell / global store).
-    'read: for (dst, container) in read_candidates {
-        if def_count.get(&dst) != Some(&1) {
-            continue;
-        }
-        for b in &func.blocks {
-            for i in &b.instructions {
-                if !crate::liveness::instr_use_def(i).0.contains(&dst) {
-                    continue;
+    'read: for (read, container) in read_candidates {
+        // the read and its `Copy` / `Bind` aliases (the same pointer): every use of every member must be an instant read
+        let mut group: Vec<Temp> = vec![read];
+        let mut k = 0;
+        while k < group.len() {
+            let t = group[k];
+            for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                if let Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } = i {
+                    if *src == t && !group.contains(dst) {
+                        group.push(*dst);
+                    }
                 }
-                let ok = match i {
-                    Instruction::CloneBox { src, .. } => *src == dst,
-                    Instruction::Retain { val, .. } | Instruction::Release { val, .. } => *val == dst,
-                    Instruction::Binary { .. } | Instruction::IsType { .. } | Instruction::SumTagEq { .. } | Instruction::HasPattern { .. } | Instruction::MatchesSchema { .. } => true,
-                    // An unbox hands back either a copy of a scalar, or a managed value the pass models (an
-                    // owned +1, or its own pin of the payload). A bare `Unbox` of a managed payload, or a
-                    // conversion the table cannot model, is an alias the lowerer frees on its own schedule: the
-                    // container could then be released before the alias's last use.
-                    Instruction::Unbox { result_ty, .. } => is_value_ty(result_ty),
-                    Instruction::Coerce { src, from_ty, to_ty, .. } => {
-                        matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox))
-                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()))
+            }
+            k += 1;
+        }
+        for &dst in &group {
+            if def_count.get(&dst) != Some(&1) {
+                continue 'read;
+            }
+            for b in &func.blocks {
+                for i in &b.instructions {
+                    if !crate::liveness::instr_use_def(i).0.contains(&dst) {
+                        continue;
                     }
-                    Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
-                    Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
-                    Instruction::Call { callee, ret_ty, args, .. } => {
-                        !matches!(ret_ty, Type::Function { .. })
-                            && match callee {
-                                CallTarget::Direct(_) => true,
-                                CallTarget::Named(n) => !n.starts_with("lin_"),
-                                CallTarget::Indirect(_) => false,
-                            }
-                            && args.contains(&dst)
+                    let ok = match i {
+                        Instruction::Copy { dst: d, .. } | Instruction::Bind { dst: d, .. } => group.contains(d),
+                        Instruction::CloneBox { src, .. } => *src == dst,
+                        Instruction::Retain { val, .. } | Instruction::Release { val, .. } => *val == dst,
+                        Instruction::Binary { .. } | Instruction::IsType { .. } | Instruction::SumTagEq { .. } | Instruction::HasPattern { .. } | Instruction::MatchesSchema { .. } => true,
+                        // An unbox hands back either a copy of a scalar, or a managed value the pass models (an
+                        // owned +1, or its own pin of the payload). A bare `Unbox` of a managed payload, or a
+                        // conversion the table cannot model, is an alias the lowerer frees on its own schedule: the
+                        // container could then be released before the alias's last use.
+                        Instruction::Unbox { result_ty, .. } => is_value_ty(result_ty),
+                        Instruction::Coerce { src, from_ty, to_ty, .. } => {
+                            matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox))
+                                && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()))
+                        }
+                        Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
+                        Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
+                        Instruction::Call { callee, ret_ty, args, .. } => {
+                            !matches!(ret_ty, Type::Function { .. })
+                                && match callee {
+                                    CallTarget::Direct(_) => true,
+                                    CallTarget::Named(n) => !n.starts_with("lin_"),
+                                    CallTarget::Indirect(_) => false,
+                                }
+                                && args.contains(&dst)
+                        }
+                        Instruction::CallIntrinsic { intrinsic, args, ret_ty, .. } => {
+                            !matches!(intrinsic, Intrinsic::Worker)
+                                && intrinsic_conventions(intrinsic).is_some_and(|c| {
+                                    // a borrowed result that is not a value the pass manages may alias the argument
+                                    (managed_ty(ret_ty) || is_value_ty(ret_ty) || c.ret == Convention::Own)
+                                        && args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
+                                })
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        continue 'read;
                     }
-                    Instruction::CallIntrinsic { intrinsic, args, ret_ty, .. } => {
-                        !matches!(intrinsic, Intrinsic::Worker)
-                            && intrinsic_conventions(intrinsic).is_some_and(|c| {
-                                // a borrowed result that is not a value the pass manages may alias the argument
-                                (managed_ty(ret_ty) || is_value_ty(ret_ty) || c.ret == Convention::Own)
-                                    && args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
-                            })
-                    }
+                }
+                let term_uses = match &b.terminator {
+                    Terminator::Return(Some(t)) => *t == dst,
+                    Terminator::CondJump { cond, .. } => *cond == dst,
+                    Terminator::Switch { val, .. } => *val == dst,
+                    Terminator::TailCall { args, .. } => args.contains(&dst),
                     _ => false,
                 };
-                if !ok {
+                if term_uses {
                     continue 'read;
                 }
             }
-            let term_uses = match &b.terminator {
-                Terminator::Return(Some(t)) => *t == dst,
-                Terminator::CondJump { cond, .. } => *cond == dst,
-                Terminator::Switch { val, .. } => *val == dst,
-                Terminator::TailCall { args, .. } => args.contains(&dst),
-                _ => false,
-            };
-            if term_uses {
+            // a phi operand
+            let phi_use = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| *t == dst)));
+            if phi_use {
                 continue 'read;
             }
         }
-        // a phi operand
-        let phi_use = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| *t == dst)));
-        if !phi_use {
+        // only read: no retain / release of it and no store of it (an array store or literal takes its payload)
+        let quiet = group.iter().all(|&t| {
+            func.blocks.iter().flat_map(|b| b.instructions.iter()).all(|i| {
+                !crate::liveness::instr_use_def(i).0.contains(&t)
+                    || !matches!(i, Instruction::Retain { .. } | Instruction::Release { .. } | Instruction::MakeArray { .. } | Instruction::IndexSet { .. })
+            })
+        });
+        if quiet {
+            quiet_reads.extend(group.iter().copied());
+        }
+        for dst in group {
             box_parent.insert(dst, container);
         }
     }
@@ -992,7 +1027,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
     owner_boxes.retain(|b| !ubox_payload.contains_key(b));
     // clones of a modelled read that are only borrowed
     let mut clone_views: HashMap<Temp, Temp> = HashMap::new();
-    let cx1 = Cx { arity, box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new() };
+    let cx1 = Cx { arity, box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new(), quiet_reads: HashSet::new() };
     'cv: for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         let Instruction::CloneBox { dst, src, .. } = i else { continue };
         let (Some(container), true) = (box_parent.get(dst).copied(), is_union(func, *dst) && is_union(func, *src) && box_parent.contains_key(src)) else { continue };
@@ -1017,7 +1052,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
         }
         clone_views.insert(*dst, container);
     }
-    Cx { arity, box_parent, shelled, alias_root, owner_boxes, ubox_payload, clone_views }
+    Cx { arity, box_parent, shelled, alias_root, owner_boxes, ubox_payload, clone_views, quiet_reads }
 }
 
 /// What the definition of a boxed-union temp gives the function.
@@ -1096,13 +1131,10 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
                 Def::Unknown("clone of a non-box")
             }
         }
-        Index { object, obj_ty, key_ty, result_ty, .. } => {
-            if crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) {
-                Def::Owned
-            } else {
-                Def::Unknown("union view")
-            }
-        }
+        Index { object, obj_ty, key_ty, result_ty, .. } if crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => Def::Owned,
+        // a borrowed read out of a container that is only read at an instant: it holds nothing, and the container outlives it
+        Index { dst, .. } | FieldGet { dst, .. } | SealedArrayFieldGet { dst, .. } | BoxedArrayFieldGet { dst, .. } if cx.quiet_reads.contains(dst) => Def::Stable,
+        Index { .. } => Def::Unknown("union view"),
         // Arithmetic on a boxed operand dispatches on the runtime tags (`lin_tagged_arith`) or unboxes, computes and re-boxes
         // (the bitwise operators): either way a new scalar box, and the operands are only read
         Binary { op, lhs, operand_ty, .. }
@@ -1303,6 +1335,12 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use
         IndexSet { value, obj_ty, .. } if *value == t => {
             if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) && base == Use::Consume {
                 Use::ConsumeP
+            } else if matches!(obj_ty, Type::Map { .. } | Type::Object { sealed: false, .. })
+                && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_))
+            {
+                // a boxed union stored into a map / open object goes to `lin_map_set{,_int,_tagged_key}`
+                // as is, which copies the tag and retains the payload: the caller keeps its box
+                Use::Borrow
             } else {
                 Use::Unknown("union stored by an element store")
             }
@@ -1492,6 +1530,9 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => {}
         CloneBox { src, .. } => v.push((*src, Use::Unknown("clone box"))),
         FreeBoxShell { val } => v.push((*val, Use::Unknown("box shell"))),
+        // codegen emits nothing for a guarded release of a value that is not a pointer (a scalar element of a combinator
+        // loop): not a use of either operand
+        ReleaseIfDistinct { val, .. } if is_value_ty(&ty_of(func, *val)) || matches!(func.repr_of(*val), crate::repr::Repr::FlatScalar(_) | crate::repr::Repr::FlatNullable { .. }) => {}
         FreeBoxShellIfDistinct { val, other } | ReleaseIfDistinct { val, other } | ReleaseRawIfDistinct { val, other, .. } => {
             v.push((*val, Use::Unknown("if-distinct")));
             v.push((*other, Use::Unknown("if-distinct")));
@@ -1512,7 +1553,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
 /// of closures, a record with a function field, a server config with a handler, a nullable inner).
 pub(crate) fn can_hold_code(ty: &Type) -> bool {
     match ty {
-        Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(_) | Type::Named(_) | Type::TypeVar(_) => true,
+        Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(..) | Type::Named(_) | Type::TypeVar(_) => true,
         Type::Array(e) => can_hold_code(e),
         Type::FixedArray(es) | Type::Union(es) => es.iter().any(can_hold_code),
         Type::Object { fields, .. } => fields.values().any(can_hold_code),
@@ -1756,7 +1797,18 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             _ => None,
         })
         .collect();
-    let mut rc_temps: Vec<Temp> = func.temp_types.keys().copied().filter(|t| is_class_temp(func, *t) && !cell_temps.contains(t)).collect();
+    // A temp no instruction names (its definition was rewritten away, e.g. a self call turned into a `TailCall`) is not a
+    // value: it would be a class with no definition.
+    let mut named: HashSet<Temp> = func.params.iter().map(|(t, _)| *t).collect();
+    for b in &func.blocks {
+        for i in &b.instructions {
+            let (u, d) = crate::liveness::instr_use_def(i);
+            named.extend(u);
+            named.extend(d);
+        }
+        named.extend(crate::liveness::terminator_uses(&b.terminator));
+    }
+    let mut rc_temps: Vec<Temp> = func.temp_types.keys().copied().filter(|t| named.contains(t) && is_class_temp(func, *t) && !cell_temps.contains(t)).collect();
     // A `null` literal flowing straight into a phi of a managed class is a null pointer: a class of its own that is immortal
     // (the runtime's clone / release / shell free of a null box are no-ops), so the phi is not left to the lowerer for it.
     let mut null_defs: HashMap<Temp, usize> = HashMap::new();
@@ -1891,6 +1943,9 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             } };
             for t in borrowed_from {
                 if let Some(c) = cls(t) {
+                    if why_on() && classes[c].bad.is_none() {
+                        eprintln!("[rc-why] container fn={} :: {}", func.name.as_deref().unwrap_or("?"), format!("{i:?}").chars().take(260).collect::<String>());
+                    }
                     mark(&mut classes[c], "container of an unmanaged borrowed read");
                 }
             }
@@ -1969,8 +2024,12 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             mark(&mut classes[c], "cell read that is consumed");
         }
     }
-    for c in classes.iter_mut() {
+    for (ci, c) in classes.iter_mut().enumerate() {
         if c.ndefs != 1 {
+            if why_on() && c.bad.is_none() {
+                let mem: Vec<String> = cls_of.iter().filter(|(_, x)| **x == ci).map(|(t, _)| format!("t{}:{}", t.0, format!("{:?}", func.temp_types.get(t)).chars().take(50).collect::<String>())).collect();
+                eprintln!("[rc-why] multidef fn={} ndefs={} members={:?}", func.name.as_deref().unwrap_or("?"), c.ndefs, mem);
+            }
             mark(c, "not single-def");
         }
     }

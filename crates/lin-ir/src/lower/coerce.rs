@@ -574,14 +574,15 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         let arg_is_null = matches!(arg_ty, Type::Null);
         let arg_is_nullable = crate::repr::nullable_sealed_record(arg_ty).is_some()
             || is_nullable_record_param(arg_ty);
-        // Different RESOLVED layouts (`{v,s} | Null` arg into a `{s} | Null` param): the raw pointer
-        // cannot be reinterpreted (field offsets differ) — re-project via a Coerce (fresh +1,
-        // registered owned so the call scope reclaims it).
+        // Different RESOLVED layouts (`{v,s} | Null` arg into a `{s} | Null` param, or the same fields in another
+        // order, #495): the raw pointer cannot be reinterpreted (field offsets differ) — re-project via a Coerce
+        // (fresh +1, registered owned so the call scope reclaims it). `same_layout`, not `!=`: a field map's
+        // equality ignores order.
         if let (Some(af), Some(pf)) = (
             crate::repr::nullable_sealed_record(arg_ty),
             crate::repr::nullable_sealed_record(param_ty),
         ) {
-            if af != pf {
+            if !Type::same_layout(af, pf) {
                 let dst = builder.alloc_temp(param_ty.clone());
                 builder.emit(Instruction::Coerce {
                     dst,

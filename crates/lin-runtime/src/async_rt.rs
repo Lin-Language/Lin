@@ -1208,6 +1208,8 @@ mod parallel_tests {
             // Passthrough: a plain scalar element flows through unchanged.
             let v3 = alloc_tagged(TAG_INT64, 3u64);
             lin_array_push_tagged(tasks, v3 as *const u8);
+            // push_tagged took the value; the box shell is still ours.
+            crate::tagged::lin_tagged_free_box(v3);
 
             let out = lin_parallel(tasks as *mut u8) as *mut crate::array::LinArray;
             assert_eq!(lin_array_length(out), 3);
