@@ -1593,8 +1593,11 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
             registered_fresh = true;
         }
     } else if made_fresh_box {
-        // The box now owns the inner's +1; the scope releases the box (freeing shell + inner).
-        builder.unregister_owned(t);
+        // The box now owns the inner's +1; the scope releases the box (freeing shell + inner). Drop only
+        // the MOST RECENT registration of the source: a read of a named binding holds the binding's own
+        // registration (its creation +1) under the read's retain, and removing every registration would
+        // lose the binding's release (one closure leaked per `val u: A | F = g`, #437).
+        builder.unregister_owned_once(t);
         builder.register_owned(coerced, slot_ty.clone());
         registered_fresh = true;
     } else if made_fresh_array && coerced != t {
