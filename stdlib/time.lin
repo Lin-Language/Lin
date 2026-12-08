@@ -18,8 +18,8 @@ import foreign "lin-runtime"
   val lin_time_elapsed: (Int64) => Int64
   val lin_time_to_iso: (Int64) => String
   val lin_time_format: (Int64, String) => String
-  val lin_time_from_iso: (String) => AnyVal
-  val lin_time_parse: (String, String) => AnyVal
+  val lin_time_from_iso: (String) => Int64 | Error
+  val lin_time_parse: (String, String) => Int64 | Error
 
 // The current wall-clock time as a Unix timestamp in milliseconds (UTC).
 // @example now()   // e.g. 1716825600000
