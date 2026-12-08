@@ -22,7 +22,7 @@ import foreign "lin-runtime"
   val lin_regex_find: (Regex, String) => AnyVal
   val lin_regex_find_all: (Regex, String) => AnyVal
   val lin_regex_replace: (Regex, String, String, Boolean) => String
-  val lin_regex_split: (Regex, String) => AnyVal
+  val lin_regex_split: (Regex, String) => String[]
 // Compile a pattern into a reusable Regex handle. This is the only fault case in the module.
 // @param pattern  the RE2 source pattern.
 // @returns the compiled Regex, or an Error (detect with `is Error`) if the pattern is not valid

@@ -1114,9 +1114,9 @@ fn test_opaque_declaration_rejected_in_user_module() {
 }
 
 #[test]
-fn test_opaque_declaration_rejects_type_parameters() {
+fn test_opaque_declaration_allows_type_parameters_in_a_trusted_module() {
     let msg = error_messages("type Handle<T> = opaque");
-    assert!(msg.contains("cannot take type parameters"), "got: {msg}");
+    assert!(msg.is_empty(), "a parameterised opaque type is accepted in a trusted module (ADR-137): {msg}");
 }
 
 #[test]
@@ -1161,8 +1161,8 @@ fn test_is_on_untestable_opaque_is_rejected() {
 #[test]
 fn test_same_named_opaque_types_display_distinctly() {
     use lin_check::types::Type;
-    let a = Type::Opaque("ZzzHandle@aaaa".to_string());
-    let b = Type::Opaque("ZzzHandle@bbbb".to_string());
+    let a = Type::Opaque("ZzzHandle@aaaa".to_string(), vec![]);
+    let b = Type::Opaque("ZzzHandle@bbbb".to_string(), vec![]);
     Type::register_opaque_id("ZzzHandle@aaaa");
     assert_eq!(a.to_string(), "ZzzHandle");
     Type::register_opaque_id("ZzzHandle@bbbb");
@@ -1176,8 +1176,8 @@ fn test_cache_loaded_opaque_ids_are_registered_for_display() {
     use lin_check::types::Type;
     use lin_check::ModuleSignature;
     use std::collections::HashMap;
-    let a = Type::Opaque("YyyHandle@aaaa".to_string());
-    let b = Type::Opaque("YyyHandle@bbbb".to_string());
+    let a = Type::Opaque("YyyHandle@aaaa".to_string(), vec![]);
+    let b = Type::Opaque("YyyHandle@bbbb".to_string(), vec![]);
     let sig = |t: &Type| ModuleSignature {
         exports: HashMap::from([("open".to_string(), Type::func(vec![], Type::Array(Box::new(t.clone()))))]),
         type_exports: HashMap::new(),

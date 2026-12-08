@@ -362,7 +362,7 @@ impl<'ctx> Codegen<'ctx> {
             // unchanged. is_union_type() returns true for all of these, so call sites that guard
             // with is_union_type() never reach here; the pass-through is the safety net for any
             // site that doesn't guard.
-            Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
+            Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..)
             | Type::Named(_) | Type::Never => val,
             // Any Type variant that reaches here was not expected to be boxed. In a release build
             // the old fall-through behaviour is preserved (return val unchanged) so existing
@@ -451,7 +451,7 @@ impl<'ctx> Codegen<'ctx> {
             // Already tagged — return as-is.
             Type::Union(_) | Type::TypeVar(_) => ptr,
             // Opaque handle types: their runtime value IS the tagged box pointer.
-            Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
+            Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..)
             | Type::Named(_) | Type::Never => ptr,
             // Sum type: project from the boxed LinMap back to a fresh *SumNode.
             _ if Self::is_sum_type(target_ty) => {
@@ -811,7 +811,7 @@ impl<'ctx> Codegen<'ctx> {
             // whose runtime rep IS a tagged box), Named aliases, and Never (unreachable in
             // practice).
             Type::Union(_) | Type::TypeVar(_)
-            | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
+            | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..)
             | Type::Named(_) | Type::Never => tagged,
             // Any Type variant that reaches here was not expected to be unboxed via this entry
             // point. Preserve old fall-through in release builds; panic in debug/test so the

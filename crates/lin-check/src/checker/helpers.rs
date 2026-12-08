@@ -171,6 +171,9 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         (Type::Shared(pt), Type::Shared(at)) => collect_type_subs(pt, at, subs),
         (Type::Stream(pt), Type::Stream(at)) => collect_type_subs(pt, at, subs),
         (Type::Promise(pt), Type::Promise(at)) => collect_type_subs(pt, at, subs),
+        (Type::Opaque(pn, pa), Type::Opaque(an, aa)) if pn == an => {
+            for (p, a) in pa.iter().zip(aa.iter()) { collect_type_subs(p, a, subs); }
+        }
         // Index-signature map unification (`{ String: T }` vs `{ String: UInt32 }`): bind the
         // value type parameter element-wise. Needed for expected-result-type-driven inference of a
         // return-only generic whose `T` lives in a map value — `fromEntries<T>(…): { String: T }`
@@ -318,7 +321,7 @@ pub(crate) fn occurs_in(id: u32, ty: &Type, subs: &std::collections::HashMap<u32
             | Type::Shared(t)
             | Type::Stream(t)
             | Type::Promise(t) => go(id, t, subs, seen),
-            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(|t| go(id, t, subs, seen)),
+            Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(|t| go(id, t, subs, seen)),
             Type::Map { key, value, .. } => {
                 go(id, key, subs, seen) || go(id, value, subs, seen)
             }
@@ -342,6 +345,7 @@ pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, T
         Type::Shared(t) => Type::Shared(Box::new(apply_type_subs(t, subs))),
         Type::Stream(t) => Type::Stream(Box::new(apply_type_subs(t, subs))),
         Type::Promise(t) => Type::Promise(Box::new(apply_type_subs(t, subs))),
+        Type::Opaque(n, args) => Type::Opaque(n.clone(), args.iter().map(|a| apply_type_subs(a, subs)).collect()),
         Type::Map { key, value, .. } => Type::Map { key: Box::new(apply_type_subs(key, subs)), value: Box::new(apply_type_subs(value, subs)), name: None },
         // Substituting a union's members can DUPLICATE or collapse it: `<T, D>(…): T | D` with
         // `T = D` (e.g. `at(ints, i, 0)` over `Int32[]`, both members `Int32`) naively becomes the
@@ -404,7 +408,7 @@ pub(crate) fn integer_range(ty: &Type) -> Option<(i128, i128)> {
 pub(crate) fn is_definitely_non_transferable(ty: &Type) -> bool {
     match ty {
         Type::Function { .. } | Type::Iterator(_) | Type::Stream(_) | Type::Never => true,
-        Type::Opaque(n) if n == "TarEntry" => true,
+        Type::Opaque(n, _) if n == "TarEntry" => true,
         Type::Array(inner) => is_definitely_non_transferable(inner),
         Type::Union(ts) => ts.iter().any(is_definitely_non_transferable),
         _ => false,
@@ -483,7 +487,7 @@ pub(crate) fn is_legal_ffi_type(ty: &Type) -> bool {
 fn is_non_transferable_capture_ty(ty: &Type) -> bool {
     match ty {
         Type::Iterator(_) => true,
-        Type::Opaque(n) if n == "TarEntry" => true,
+        Type::Opaque(n, _) if n == "TarEntry" => true,
         Type::Array(inner) => is_non_transferable_capture_ty(inner),
         Type::Union(ts) => ts.iter().any(is_non_transferable_capture_ty),
         _ => false,

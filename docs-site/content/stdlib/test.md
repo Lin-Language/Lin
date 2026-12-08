@@ -212,7 +212,7 @@ Define a test: eagerly run its body and store the result alongside the name.
 #### `withFixture`
 
 ```lin
-val withFixture = (setup: () => AnyVal, teardown: (AnyVal) => Null, name: String, body: (AnyVal) => Assertion[]): TestResult
+val withFixture = <F>(setup: () => F, teardown: (F) => Null, name: String, body: (F) => Assertion[]): TestResult
 ```
 
 Run a test with per-test setup/teardown and dependency injection: build a fixture, inject it into
