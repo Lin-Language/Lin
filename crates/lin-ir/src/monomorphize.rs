@@ -2335,7 +2335,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         collect_subs(&p.ty, &a.ty(), &mut subs);
                     }
                     collect_subs(&ret_type, result_type, &mut subs);
-                    // A bare `AnyVal` argument against a generic tuple/function param binds its
+                    // A bare `AnyVal` argument against a generic tuple param binds its
                     // still-unbound type parameters to `AnyVal`, after everything else and never
                     // overriding a binding — the same last pass as the checker (ADR-133).
                     for (p, a) in params.iter().zip(args.iter()) {

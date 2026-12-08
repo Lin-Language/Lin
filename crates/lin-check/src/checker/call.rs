@@ -1177,7 +1177,7 @@ impl Checker {
                 }
                 self.in_tail_position = prev_tail;
 
-                // A bare `AnyVal` argument against a generic tuple/function param binds its still
+                // A bare `AnyVal` argument against a generic tuple param binds its still
                 // unbound type parameters to `AnyVal`, AFTER every other argument (ADR-133).
                 for (p, a) in params.iter().zip(typed_args.iter()) {
                     weak_anyval_bind(p, &a.ty(), &mut subs);
