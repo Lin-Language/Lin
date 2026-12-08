@@ -37,7 +37,7 @@ val s = suite("std/async", [
   ),
 
   test("worker request/reply", () =>
-    val w = worker(msg => msg * 2, () => null)
+    val w = worker((msg: Int32): Int32 => msg * 2, () => null)
     val reply = request(w, 21)
     close(w)
     [
@@ -48,7 +48,7 @@ val s = suite("std/async", [
   test("worker holds confined var state across requests", () =>
     var total = 0
     val acc = worker(
-      n =>
+      (n: Int32): Int32 =>
         total = total + n
         total,
       () => null
@@ -64,7 +64,7 @@ val s = suite("std/async", [
 
   test("worker handler fault surfaces as Error", () =>
     val z = 0
-    val w = worker(n => n / z, () => null)
+    val w = worker((n: Int32): Int32 => n / z, () => null)
     val r = request(w, 5)
     close(w)
     [

@@ -192,7 +192,7 @@ impl Checker {
     /// The first opaque type inside `ty` (directly, or as a union member) that has no runtime test.
     fn untestable_opaque(ty: &Type) -> Option<String> {
         match ty {
-            Type::Opaque(id) => match Type::decl_display_name(id) {
+            Type::Opaque(id, _) => match Type::decl_display_name(id) {
                 "Worker" | "ThreadPool" | "BigInt" | "Decimal" | "TarEntry" => None,
                 other => Some(other.to_string()),
             },
@@ -288,11 +288,29 @@ impl Checker {
     ) -> Result<TypedPattern, Diagnostic> {
         match pattern {
             Pattern::TypeName(name, span) => {
-                let ty = resolve_type(
-                    &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
-                    &self.env,
-                )
-                .map_err(|e| Diagnostic::error(*span, e))?;
+                // `is Worker` (ADR-137): a parameterised opaque handle needs no arguments in an `is`
+                // test, which only checks the handle kind at runtime. Take the arguments from the
+                // scrutinee's matching union member (else `AnyVal`).
+                let bare_opaque = self.env.lookup_type(name).and_then(|d| match &d.body {
+                    Type::Opaque(id, _) if !d.params.is_empty() => Some((id.clone(), d.params.len())),
+                    _ => None,
+                });
+                let ty = if let Some((id, n)) = bare_opaque {
+                    let from_scrutinee = match scrutinee_ty {
+                        Type::Union(ms) => ms.iter().find(|m| matches!(m, Type::Opaque(i, _) if *i == id)).cloned(),
+                        t @ Type::Opaque(i, _) if *i == id => Some(t.clone()),
+                        _ => None,
+                    };
+                    from_scrutinee.unwrap_or_else(|| {
+                        Type::Opaque(id, (0..n).map(|_| crate::resolve::any_val_type()).collect())
+                    })
+                } else {
+                    resolve_type(
+                        &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
+                        &self.env,
+                    )
+                    .map_err(|e| Diagnostic::error(*span, e))?
+                };
                 // `is Error` / `match | is Error` (ADR-031): `Error` is a structural object
                 // alias `{ "type": String, "message": String }`. A bare tag check would match
                 // ANY object (e.g. a successfully-decoded `Person`), so `is Error` could not
@@ -897,7 +915,7 @@ impl Checker {
 fn literal_can_match(lit: &TypedExpr, field: &Type) -> bool {
     match field {
         Type::Union(ms) => return ms.iter().any(|m| literal_can_match(lit, m)),
-        Type::TypeVar(_) | Type::Named(_) | Type::Opaque(_) | Type::Never => return true,
+        Type::TypeVar(_) | Type::Named(_) | Type::Opaque(..) | Type::Never => return true,
         _ => {}
     }
     let is_num = matches!(

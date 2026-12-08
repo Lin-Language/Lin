@@ -3825,7 +3825,7 @@ pub(crate) fn type_mentions_named(ty: &Type, name: &str) -> bool {
         Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => {
             type_mentions_named(inner, name)
         }
-        Type::FixedArray(elems) | Type::Union(elems) => elems.iter().any(|e| type_mentions_named(e, name)),
+        Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(|e| type_mentions_named(e, name)),
         Type::Object { fields, .. } => fields.values().any(|f| type_mentions_named(f, name)),
         Type::Map { value, .. } => type_mentions_named(value, name),
         _ => false,
@@ -3849,7 +3849,7 @@ pub(crate) fn type_mentions_strlit(ty: &Type) -> bool {
     match ty {
         Type::StrLit(_) => true,
         Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => type_mentions_strlit(inner),
-        Type::FixedArray(elems) => elems.iter().any(type_mentions_strlit),
+        Type::FixedArray(elems) | Type::Opaque(_, elems) => elems.iter().any(type_mentions_strlit),
         Type::Union(variants) => variants.iter().any(type_mentions_strlit),
         Type::Object { fields, .. } => fields.values().any(type_mentions_strlit),
         Type::Function { params, ret, .. } => {
@@ -3928,6 +3928,7 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
         Type::Shared(t) => Type::Shared(Box::new(erase_generic_type_vars(t))),
         Type::Stream(t) => Type::Stream(Box::new(erase_generic_type_vars(t))),
         Type::Promise(t) => Type::Promise(Box::new(erase_generic_type_vars(t))),
+        Type::Opaque(n, args) => Type::Opaque(n.clone(), args.iter().map(erase_generic_type_vars).collect()),
         Type::Map { key, value, .. } => Type::Map { key: Box::new(erase_generic_type_vars(key)), value: Box::new(erase_generic_type_vars(value)), name: None },
         Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(erase_generic_type_vars).collect()),
         Type::Union(ts) => Type::Union(ts.iter().map(erase_generic_type_vars).collect()),
@@ -3954,7 +3955,7 @@ pub(crate) fn type_mentions_generic_tv(ty: &Type) -> bool {
         Type::TypeVar(id) => *id != u32::MAX,
         Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => type_mentions_generic_tv(inner),
         Type::Map { key, value, .. } => type_mentions_generic_tv(key) || type_mentions_generic_tv(value),
-        Type::FixedArray(elems) => elems.iter().any(type_mentions_generic_tv),
+        Type::FixedArray(elems) | Type::Opaque(_, elems) => elems.iter().any(type_mentions_generic_tv),
         Type::Union(variants) => variants.iter().any(type_mentions_generic_tv),
         Type::Object { fields, .. } => fields.values().any(type_mentions_generic_tv),
         Type::Function { params, ret, .. } => {

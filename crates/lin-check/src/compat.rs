@@ -122,16 +122,29 @@ pub fn is_compatible_env(
         // `Opaque(name)` — nominal opaque handles (TarEntry and future registered names).
         // Only compatible with itself (same name), or a TypeVar wildcard for generic contexts.
         // Never widens to Json. Mismatched names are hard-rejected.
-        (Type::Opaque(a), Type::Opaque(b)) if a == b => true,
-        (Type::Opaque(_), Type::Opaque(_)) => false,
-        (Type::Opaque(_), Type::TypeVar(n)) if *n == u32::MAX => false,
-        (Type::TypeVar(n), Type::Opaque(_)) if *n == u32::MAX => false,
-        (Type::Opaque(_), Type::TypeVar(_)) | (Type::TypeVar(_), Type::Opaque(_)) => true,
-        (Type::Opaque(_), Type::Union(_)) | (Type::Union(_), Type::Opaque(_)) => {
+        // Type arguments (`Worker<Msg, Reply>`, ADR-137) are INVARIANT: each pair must be
+        // compatible in both directions. A handle is mutable-capability-like (you send `Msg` in and
+        // read `Reply` out), so neither direction of widening is sound.
+        (Type::Opaque(a, xa), Type::Opaque(b, xb)) if a == b => {
+            xa.len() == xb.len()
+                && xa.iter().zip(xb.iter()).all(|(x, y)| {
+                    // `AnyVal` is compatible both ways with everything, so invariance also demands that
+                    // neither side is `AnyVal` where the other is concrete (else `Worker<AnyVal, AnyVal>`
+                    // would let any message reach a `Worker<String, String>`).
+                    is_compatible_env(x, y, env, lenient_json, depth)
+                        && is_compatible_env(y, x, env, lenient_json, depth)
+                        && mentions_anyval(x, env, false, 0) == mentions_anyval(y, env, false, 0)
+                })
+        }
+        (Type::Opaque(..), Type::Opaque(..)) => false,
+        (Type::Opaque(..), Type::TypeVar(n)) if *n == u32::MAX => false,
+        (Type::TypeVar(n), Type::Opaque(..)) if *n == u32::MAX => false,
+        (Type::Opaque(..), Type::TypeVar(_)) | (Type::TypeVar(_), Type::Opaque(..)) => true,
+        (Type::Opaque(..), Type::Union(_)) | (Type::Union(_), Type::Opaque(..)) => {
             return union_compat(value_type, target_type, env, lenient_json, depth);
         }
-        (Type::Opaque(_), _) => false,
-        (_, Type::Opaque(_)) => false,
+        (Type::Opaque(..), _) => false,
+        (_, Type::Opaque(..)) => false,
 
         // `Function` — a callable value. A `Function` must NOT silently widen to `AnyVal`
         // (TypeVar(u32::MAX)). If allowed, stdlib authors could declare params as `AnyVal`

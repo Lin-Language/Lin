@@ -34,7 +34,7 @@ to `AnyVal`). The handle is atomically reference-counted, so it can be shared wi
 #### `Worker`
 
 ```lin
-type Worker = opaque
+type Worker<Msg, Reply> = opaque
 ```
 
 A long-lived worker thread with thread-confined state, from `worker`. An opaque, nominal handle:
@@ -176,7 +176,7 @@ val result = await(pool.poolAsync(() => heavyWork()))
 #### `worker`
 
 ```lin
-val worker = (handler: (AnyVal) => AnyVal, onClose: () => Null): Worker
+val worker = <Msg, Reply>(handler: (Msg) => Reply, onClose: () => Null): Worker<Msg, Reply>
 ```
 
 Spawn a long-lived worker thread that owns thread-confined state.
@@ -212,7 +212,7 @@ close(w)
 #### `request`
 
 ```lin
-val request = (w: Worker, msg: AnyVal): AnyVal
+val request = <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg): Reply | Error
 ```
 
 Send `msg` to a worker and block until it replies. This is synchronous and gives backpressure.
@@ -223,7 +223,7 @@ Send `msg` to a worker and block until it replies. This is synchronous and gives
 #### `message`
 
 ```lin
-val message = (w: Worker, msg: AnyVal): Null
+val message = <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg): Null
 ```
 
 Send `msg` to a worker, fire-and-forget: enqueue it and return immediately, with no reply.
@@ -233,7 +233,7 @@ Send `msg` to a worker, fire-and-forget: enqueue it and return immediately, with
 #### `close`
 
 ```lin
-val close = (w: Worker): Null
+val close = <Msg, Reply>(w: Worker<Msg, Reply>): Null
 ```
 
 Shut a worker down (drain in-flight work, run its `onClose`, join the thread).

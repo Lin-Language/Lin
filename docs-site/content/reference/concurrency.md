@@ -96,7 +96,7 @@ val data = await(retry(() => unstableNetwork(), 3))
 
 ## `Worker`
 
-A long-lived OS thread processing messages sequentially. `Worker` (like `ThreadPool`) is a nominal opaque type exported by `std/async`; it does not convert to `AnyVal`, so annotate handles as `Worker` / `ThreadPool`.
+A long-lived OS thread processing messages sequentially. `Worker` (like `ThreadPool`) is a nominal opaque type exported by `std/async`; it does not convert to `AnyVal`, so annotate handles as `Worker<Msg, Reply>` / `ThreadPool`. `Worker` carries the handler's message type `Msg` and reply type `Reply` (checked nominally and invariantly); `request(w, msg)` requires a `Msg` and returns `Reply | Error`. A bare `Worker` without arguments is a compile error.
 
 ### `worker(handler, onClose)`
 

@@ -54,7 +54,7 @@ impl<'ctx> Codegen<'ctx> {
             // Promise<T> is a boxed TaggedVal*(TAG_PROMISE) at runtime — an opaque pointer.
             Type::Promise(_) => self.context.ptr_type(AddressSpace::default()).into(),
             // Opaque handles (e.g. TarEntry) are all boxed TaggedVal* pointers at runtime.
-            Type::Opaque(_) => self.context.ptr_type(AddressSpace::default()).into(),
+            Type::Opaque(..) => self.context.ptr_type(AddressSpace::default()).into(),
             Type::Never => self.context.i8_type().into(), // unreachable
             Type::TypeVar(_) => {
                 // Unresolved type var — use opaque pointer (Json/"any" type at runtime)
@@ -116,7 +116,7 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn result_is_heap_pointer(ty: &Type) -> bool {
         matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_)
             | Type::Object { .. } | Type::Map { .. } | Type::Function { .. }
-            | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_))
+            | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..))
     }
 
     // ── VA.1 CPR flat-union return ─────────────────────────────────────────────────────────────

@@ -819,7 +819,7 @@ impl Checker {
         match ty {
             Type::TypeVar(id) => { out.insert(*id); }
             Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => Self::collect_typevar_ids(t, out),
-            Type::FixedArray(ts) => { for t in ts { Self::collect_typevar_ids(t, out); } }
+            Type::FixedArray(ts) | Type::Opaque(_, ts) => { for t in ts { Self::collect_typevar_ids(t, out); } }
             Type::Union(ts) => { for t in ts { Self::collect_typevar_ids(t, out); } }
             Type::Function { params, ret, .. } => {
                 for p in params { Self::collect_typevar_ids(p, out); }
@@ -922,15 +922,12 @@ impl Checker {
                         "`opaque` types can only be declared by the standard library".to_string(),
                     ));
                 }
-                if !params.is_empty() {
-                    return Err(Diagnostic::error(
-                        *span,
-                        "an `opaque` type cannot take type parameters".to_string(),
-                    ));
-                }
                 let id = Type::decl_id(name, &self.module_tag);
                 Type::register_opaque_id(&id);
-                return Ok(Type::Opaque(id));
+                // A parameterised handle (`type Worker<Msg, Reply> = opaque`) keeps each declared param as
+                // a `Named(param)` argument; `substitute` replaces them at each use-site (ADR-137).
+                let args = params.iter().map(|p| Type::Named(p.clone())).collect();
+                return Ok(Type::Opaque(id, args));
             }
         }
         let map_resolve_err = |(s, e, help): (Span, String, Option<String>)| {
