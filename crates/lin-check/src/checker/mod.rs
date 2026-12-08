@@ -11,6 +11,7 @@ mod call;
 mod expr;
 mod function;
 mod helpers;
+pub use helpers::weak_anyval_bind;
 mod intrinsics;
 mod ops;
 mod pattern;
