@@ -47329,6 +47329,26 @@ main()
     );
 }
 
+// ADR-135 (#476 re-review): the union-leftover binding arm (`T | Null` against a union field) must
+// rebind like the plain TypeVar arm: `{ "a": 1, "b": x }` with `x: Float64 | Null` is `T = Float64`
+// in the checker, and the monomorphizer used to keep `Int32` (first wins) for the specialisation.
+#[test]
+fn test_generic_union_leftover_binding_rebinds_like_the_checker() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val f = <T>(r: { "a": T, "b": T | Null }): String => "${toString(r["a"])}|${toString(r["b"])}"
+val mk = (): Float64 | Null => 2.5
+
+val main = (): Null =>
+  val x = mk()
+  print(f({ "a": 1, "b": x }))
+  null
+main()
+"#);
+    assert_eq!(output, vec!["1.0|2.5"]);
+}
+
 // ADR-134: a generic function named as a call argument is instantiated at the use site against
 // the callee's expected function type. Before, it was eta-expanded over its own unbound type
 // parameter and silently miscompiled (`filter(xs, isBig)` gave `[]`, `map(xs, id)` gave nulls).

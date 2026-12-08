@@ -422,10 +422,11 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
                     // false and spuriously trips the "cannot infer" error for a param whose value
                     // is genuinely determined elsewhere (or legitimately erased to `$Json`).
                     if !mentions_generic_tv(&bound) {
-                        // Union-leftover bindings stay first-wins (no widening): they also arrive
-                        // from the expected-result seed, where widening would corrupt `T`.
+                        // Same rule as the plain TypeVar arm (the checker rebinds here too); the
+                        // expected-result seed goes through `seed_subs`, which never overrides.
                         if let Type::TypeVar(id) = pt {
-                            subs.entry(*id).or_insert(bound);
+                            let next = lin_check::compat::rebind_type_var(subs.get(id), &bound);
+                            subs.insert(*id, next);
                         }
                     }
                 } else if let Some(at) = best_union_match(pt, ats) {
@@ -1062,6 +1063,7 @@ fn monomorphize_inner(
     let direct_callable_fn_slots = collect_direct_callable_fn_slots(module);
     let no_capture_fn_slots = collect_no_capture_fn_slots(module);
 
+    let module_lenient = module.lenient_json;
     let mut bind_env = lin_check::env::TypeEnv::new();
     for (id, params, body) in module.decls.iter().chain(imports.values().flat_map(|m| m.decls.iter())) {
         bind_env.define_foreign_decl(id, params, body);
@@ -1143,8 +1145,15 @@ fn monomorphize_inner(
         if let Some(cb) = &callback_devirt {
             apply_callback_devirt(&mut func, cb, &mut state);
         }
-        // Re-monomorphize calls inside the now-concrete body (worklist fixpoint).
+        // Re-monomorphize calls inside the now-concrete body (worklist fixpoint). The calls in a
+        // re-homed body were checked in its ORIGIN module (stdlib bodies with `lenient_json`), so
+        // merge their argument bindings under that module's flag, not the importer's.
+        state.lenient_json = match &origin {
+            Some(path) => state.imports.get(path).map_or(module_lenient, |m| m.lenient_json),
+            None => module_lenient,
+        };
         rewrite_expr(&mut func, &mut state);
+        state.lenient_json = module_lenient;
         let ty = func.ty();
         // Coverage: a CROSS-MODULE specialization's body was cloned from `origin`; its block spans
         // index into the ORIGIN module's source, not the importer's. Record the origin path so
