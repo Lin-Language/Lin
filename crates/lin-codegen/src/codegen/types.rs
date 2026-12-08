@@ -855,8 +855,10 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// True when `ty` is `Union([Named(n), Null])` — a self-recursive Named alias union where the
-    /// sealed fields cannot be resolved (Named isn't an inlined Object). Used to treat a
-    /// PackedStruct → Named-nullable coerce as a pass-through identity.
+    /// sealed fields cannot be resolved (Named isn't an inlined Object). A PackedStruct → Named-nullable
+    /// coerce is a pass-through ONLY when the source has exactly the named record's layout;
+    /// otherwise `compile_ir_coerce` re-projects it into a fresh struct (#481). The layout lives in
+    /// codegen's `named_records`, so the conversion table cannot tell the two apart.
     pub(crate) fn is_named_nullable_union(ty: &Type) -> bool {
         lin_check::classify::is_named_nullable_union(ty)
     }

@@ -1436,6 +1436,11 @@ pub(crate) fn is_fresh_nr_projection(value_ty: &Type, slot_ty: &Type) -> bool {
     {
         return true;
     }
+    // A nullable record of another layout (`PtR | Null` into `Pt | Null`: reordered or narrower) is
+    // re-projected into a fresh struct (or stays null), never the source pointer (#490).
+    if matches!(super::conv::boundary(value_ty, slot_ty), Some(super::conv::ConvKind::NullableRecordReproject)) {
+        return true;
+    }
     // Stage 7: an UNSEALED object (a map: `{}`, or a literal that did not adopt the expected sealed
     // type) into a `T | Null` record slot is projected into a fresh packed struct as well.
     if is_nullable_sealed_record(slot_ty) && matches!(value_ty, Type::Object { sealed: false, .. }) {
