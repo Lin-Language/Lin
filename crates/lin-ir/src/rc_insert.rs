@@ -438,7 +438,7 @@ fn is_nullable_record(ty: &Type) -> bool {
 /// the lowerer for now.
 fn managed_ty(ty: &Type) -> bool {
     let c = lin_check::classify::classify(ty);
-    c.is_plain_rc() || matches!(c, lin_check::classify::TypeClass::NullableRecord)
+    c.is_plain_rc() || matches!(c, lin_check::classify::TypeClass::NullableRecord | lin_check::classify::TypeClass::NullableSum | lin_check::classify::TypeClass::Sum)
 }
 
 fn ty_of(func: &LinFunction, t: Temp) -> Type {
@@ -1284,6 +1284,9 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             for (i, a) in args.iter().enumerate() {
                 let u = if may_capture {
                     Use::Unknown("argument of a call that may be a partial application")
+                } else if matches!(callee, CallTarget::Named(n) if n == "lin_box_sumnode") {
+                    // the box takes no reference of its own (the node's +1 moves into the box, which the lowerer ends)
+                    Use::Unknown("sum node boxed without a reference")
                 } else if consumed.contains(&i) {
                     Use::Consume
                 } else if matches!(ty_of(func, *a), Type::Function { .. }) {
@@ -1323,9 +1326,17 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 v.push((*t, if k != CaptureRelease::None { Use::Consume } else { Use::Borrow }));
             }
         }
-        MakeObject { fields, spreads, computed_fields, .. } => {
+        MakeObject { fields, spreads, computed_fields, ty, .. } => {
+            // A sum node (`*SumNode`) takes over its recursive children: the node owns +1 of each, with no retain at the
+            // store (the lowerer's transfer), unlike a record or map literal, which retains what it stores.
+            let builds_sum_node = matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum);
             for (_, t) in fields {
-                v.push((*t, Use::Borrow));
+                let child = builds_sum_node
+                    && matches!(
+                        func.temp_types.get(t).map(lin_check::classify::classify),
+                        Some(lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
+                    );
+                v.push((*t, if child { Use::Consume } else { Use::Borrow }));
             }
             for t in spreads {
                 v.push((*t, Use::Borrow));
