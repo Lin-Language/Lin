@@ -456,6 +456,25 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
                 collect_subs(pt, actual, subs);
             }
         }
+        // A bare `AnyVal` argument against a generic container/callable param other than the
+        // `T[]` / `Iterator<T>` / map cases above (a tuple or a function): bind every type parameter inside the pattern to
+        // the `AnyVal` wildcard so the specialization is keyed at the tagged representation rather
+        // than failing "cannot infer a concrete type" (ADR-133; mirrors lin-check).
+        (Type::FixedArray(_) | Type::Function { .. }, Type::TypeVar(id))
+            if *id == u32::MAX =>
+        {
+            let any = Type::TypeVar(u32::MAX);
+            match pattern {
+                Type::FixedArray(ps) => {
+                    for p in ps { collect_subs(p, &any, subs); }
+                }
+                Type::Function { params, ret, .. } => {
+                    for p in params { collect_subs(p, &any, subs); }
+                    collect_subs(ret, &any, subs);
+                }
+                _ => {}
+            }
+        }
         _ => {}
     }
 }

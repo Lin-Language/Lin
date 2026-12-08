@@ -255,6 +255,32 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
             for (p, a) in pp.iter().zip(ap.iter()) { collect_type_subs(p, a, subs); }
             collect_type_subs(pr, ar, subs);
         }
+        // A bare `AnyVal` argument against ANY other generic container/callable param (a tuple
+        // `[String, T]`, a function `(T) => U`; `Stream`/`Shared`/`Promise` never widen to `AnyVal`): bind every type
+        // parameter inside the pattern to the `AnyVal` wildcard, exactly as the `T[]` / `Iterator<T>`
+        // arms above do. The call then monomorphizes at the tagged `AnyVal` representation instead
+        // of leaving `T` unresolved ("cannot infer a concrete type", ADR-133).
+        (Type::FixedArray(_) | Type::Function { .. }, Type::TypeVar(id))
+            if *id == u32::MAX =>
+        {
+            bind_inner_to_anyval(pattern, subs)
+        }
+        _ => {}
+    }
+}
+
+/// Bind every quantified type parameter mentioned inside `pattern`'s container/callable shape to
+/// the `AnyVal` wildcard (the argument was a bare `AnyVal`, so nothing narrower is known).
+fn bind_inner_to_anyval(pattern: &Type, subs: &mut std::collections::HashMap<u32, Type>) {
+    let any = Type::TypeVar(u32::MAX);
+    match pattern {
+        Type::FixedArray(ps) => {
+            for p in ps { collect_type_subs(p, &any, subs); }
+        }
+        Type::Function { params, ret, .. } => {
+            for p in params { collect_type_subs(p, &any, subs); }
+            collect_type_subs(ret, &any, subs);
+        }
         _ => {}
     }
 }

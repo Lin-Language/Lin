@@ -47199,3 +47199,40 @@ match fromJson(T2, jm)
         assert_eq!(output, expected);
     }
 }
+
+// ADR-133: a bare `AnyVal` argument binds the type parameters of a generic container / callable
+// param (tuple, function, array, plain `T`) to `AnyVal` instead of failing "cannot infer a concrete
+// type" at monomorphization.
+#[test]
+fn test_bare_anyval_binds_generic_params() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+
+val tup = <T>(p: [String, T]): T => p[1]
+val swap = <T, U>(p: [T, U]): [U, T] => [p[1], p[0]]
+val apply = <T, U>(f: (T) => U, x: T): U => f(x)
+val nullary = <T>(f: () => T): T => f()
+val first = <T>(xs: T[]): T => xs[0]
+val ident = <T>(x: T): T => x
+
+val main = (): Null =>
+  val t: AnyVal = ["k", 7]
+  val f: AnyVal = (x: AnyVal): AnyVal => x
+  val g: AnyVal = (): AnyVal => 9
+  val xs: AnyVal = [{ "k": 2 }, { "k": 1 }]
+  print(toString(tup(t)))
+  print(toString(swap(t)))
+  print(toString(apply(f, 5)))
+  print(toString(nullary(g)))
+  print(toString(first(xs)))
+  print(toString(ident(xs)))
+  print(toString(sort(xs, (a: AnyVal, b: AnyVal): Int32 => a["k"] - b["k"])))
+  null
+main()
+"#);
+    assert_eq!(
+        output,
+        vec!["7", "[7, \"k\"]", "5", "9", "{\"k\": 2}", "[{\"k\": 2}, {\"k\": 1}]", "[{\"k\": 1}, {\"k\": 2}]"]
+    );
+}
