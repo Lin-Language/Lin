@@ -510,7 +510,9 @@ fn mangle_type(ty: &Type) -> String {
         Type::Stream(t) => format!("Stream_{}", mangle_type(t)),
         Type::Promise(t) => format!("Promise_{}", mangle_type(t)),
         Type::Opaque(n, ts) if !ts.is_empty() => {
-            format!("{}_{}", Type::decl_display_name(n), ts.iter().map(mangle_type).collect::<Vec<_>>().join("_"))
+            // The full declaration id (name + module tag), so two same-named opaque types from
+            // different modules cannot mint the same specialization name.
+            format!("{}_{}", n.replace('@', "_"), ts.iter().map(mangle_type).collect::<Vec<_>>().join("_"))
         }
         // Object records must mangle by SHAPE, not collapse to a single `Object`. Two distinct
         // record types instantiated at the same generic param (e.g. `push(Route[], route)` and

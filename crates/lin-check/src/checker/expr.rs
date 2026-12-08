@@ -825,11 +825,13 @@ impl Checker {
             Expr::Call { func, args, partial, span, .. }  => {
                 let r = self.infer_call(func, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
+                if let Ok(t) = &r { self.note_handle_call(*span, &t.ty()); }
                 r
             }
             Expr::DotCall { receiver, method, method_span, args, partial, span, .. } => {
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
+                if let Ok(t) = &r { self.note_handle_call(*span, &t.ty()); }
                 r
             }
             Expr::Index { object, key, span, .. }         => self.infer_index(object, key, *span),
@@ -1603,11 +1605,12 @@ impl Checker {
                     _ => return None,
                 };
                 let matched = match pattern.as_ref() {
-                    lin_parse::ast::Pattern::TypeName(name, span) => resolve_type(
-                        &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
-                        &self.env,
-                    )
-                    .ok()?,
+                    // Same resolution as the `match` arm path, so a bare `is Worker` (ADR-137)
+                    // takes its arguments from the binding's matching union member.
+                    lin_parse::ast::Pattern::TypeName(name, span) => {
+                        let place_ty = self.narrow_place_type(&NarrowPlace::Ident(ident.clone()))?;
+                        self.resolve_is_type_name(name, *span, &place_ty).ok()?
+                    }
                     lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                         Type::Null
                     }

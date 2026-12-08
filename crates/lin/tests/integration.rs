@@ -9676,8 +9676,21 @@ range(0, {n}).for(i =>
 fn test_narrowing_a_non_sum_anyval_to_a_sum_reports_a_type_error() {
     // #410: projecting an AnyVal whose discriminant matches no variant used to read the last
     // variant's fields out of a foreign map and recurse until the stack overflowed (segfault).
-    // (The original reproduction obtained the AnyVal from an untyped `request`; workers are typed
-    // now (ADR-137), so the AnyVal is built directly.)
+    // The original reproduction: the AnyVal is the Error reply of a request to a closed worker
+    // (typed `AnyVal` handler since ADR-137).
+    let err = run_expect_err(r#"import { worker, request, close } from "std/async"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+val t: Ex = { "k": "num", "v": 3 }
+val w = worker((m: AnyVal): AnyVal => m, () => null)
+close(w)
+val r: AnyVal = request(w, t)
+val e: Ex = r
+"#);
+    assert!(err.contains("not of the expected sum type"), "unexpected error: {err}");
+    // The same projection from an AnyVal built directly.
     let err2 = run_expect_err(r#"import { print } from "std/io"
 
 type Num = { "k": "num", "v": Int32 }
@@ -47982,4 +47995,94 @@ print(length(bs))
 print(toString(bs[0]["id"]))
 "#);
     assert_eq!(out, vec!["1", "1"]);
+}
+
+// ADR-137 review: a bare `is Worker` over a union of two Worker instantiations cannot tell them
+// apart at runtime, so it must be rejected rather than narrowing to the first member (which sent
+// a String to the Int32 handler and printed garbage).
+#[test]
+fn test_bare_is_worker_over_two_instantiations_is_rejected() {
+    let err = run_expect_err(r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val ws = worker((s: String): String => "${s}!", () => null)
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<String, String> | Worker<Int32, Int32> => if b then wi else ws
+val x = pick(true)
+match x
+  is Worker => print(toString(request(x, "s")))
+  else => print("else")
+close(ws)
+close(wi)
+"#);
+    assert!(err.contains("`is Worker` cannot tell"), "unexpected error: {err}");
+    assert!(err.contains("Worker<String, String>") && err.contains("Worker<Int32, Int32>"), "{err}");
+    // The `if` form is rejected the same way.
+    let err2 = run_expect_err(r#"import { worker, close, Worker } from "std/async"
+import { print } from "std/io"
+val ws = worker((s: String): String => "${s}!", () => null)
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<String, String> | Worker<Int32, Int32> => if b then wi else ws
+val x = pick(true)
+if x is Worker then print("w")
+close(ws)
+close(wi)
+"#);
+    assert!(err2.contains("`is Worker` cannot tell"), "unexpected error: {err2}");
+}
+
+// ADR-137 review: `if x is Worker then ...` narrows `Worker<..> | Null` to the Worker member (the
+// `if` path used to resolve the bare name, fail, and silently drop the narrowing), and an `is` on
+// a generic alias of a Worker (`type W1<T> = Worker<T, T>`) fills the opaque's two arguments.
+#[test]
+fn test_if_is_worker_narrows_to_the_matching_member() {
+    let out = run(r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+type W1<T> = Worker<T, T>
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<Int32, Int32> | Null => if b then wi else null
+val x = pick(true)
+if x is Worker then print(toString(request(x, 41)))
+match x
+  is Worker => print(toString(request(x, 1)))
+  else => print("null")
+match x
+  is W1 => print(toString(request(x, 2)))
+  else => print("null")
+if x is W1 then print(toString(request(x, 3)))
+val kind = (y: String | Worker<Int32, Int32>): String => if y is Worker then "w" else "s"
+print(kind("a"))
+print(kind(wi))
+val none = pick(false)
+if none is Worker then print("unreachable") else print("none")
+close(wi)
+"#);
+    assert_eq!(out, vec!["42", "2", "3", "4", "s", "w", "none"]);
+}
+
+// ADR-137 review: an annotated binding seeds a bare-lambda handler's `Msg`/`Reply`; with no
+// annotation at all, the error is reported at the `worker(...)` call (not a later `request`).
+#[test]
+fn test_worker_handler_types_infer_from_binding_annotation() {
+    let out = run(r#"import { worker, request, message, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val w: Worker<Int32, Int32> = worker(n => n + 1, () => null)
+message(w, 5)
+print(toString(request(w, 41)))
+close(w)
+"#);
+    assert_eq!(out, vec!["42"]);
+    let err = run_expect_err(r#"import { worker, request, close } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val w = worker(n => n + 1, () => null)
+print(toString(request(w, 1)))
+close(w)
+"#);
+    assert!(err.contains("cannot infer the type arguments of this `Worker` handle"), "unexpected error: {err}");
+    assert!(err.contains("val w: Worker<Int32, Int32> = worker("), "missing annotation hint: {err}");
+    assert!(err.contains(":4:"), "error should point at the worker(...) call on line 4: {err}");
+    assert!(!err.contains("generic function 'request'"), "error leaked to the request call: {err}");
 }

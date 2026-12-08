@@ -4940,12 +4940,23 @@ Creates a background worker thread. `handler` is called for each message receive
 
 ```txt
 val w = worker(
-  msg => msg * 2,
+  (msg: Int32): Int32 => msg * 2,
   () => null
 )
-val result = request(w, 21)   // 42
+val result = request(w, 21)   // 42 (typed Int32 | Error)
 close(w)
 ```
+
+The handle's type is `Worker<Msg, Reply>`, taken from the handler. Lin infers `Msg` and `Reply` from
+an annotated handler parameter (above), or from an annotated binding, which lets the handler stay a
+bare lambda:
+
+```txt
+val w: Worker<Int32, Int32> = worker(n => n + 1, () => null)
+```
+
+With neither (`val w = worker(n => n + 1, () => null)`) `Msg` cannot be inferred, and the
+`worker(...)` call is rejected with a message suggesting one of the two forms.
 
 The worker gets its own deep copy of everything `handler` and `onClose` capture (`val`s and `var` cells), made when `worker` is called and released by `close`. The creating thread and the worker never share captured state afterwards: a `var` the handler mutates is invisible to the creator, and the creator's later changes are invisible to the worker; the two sides communicate only through messages. `handler` and `onClose` share one private copy of a `var` they both capture. A capture that cannot cross a thread boundary (a function value that closes over a `var`, a `Stream` composed with a closure) makes `worker(...)` fail with a runtime error naming the problem. The worker handle is reference counted: when the last reference is dropped without `close`, the worker is closed for you (its `onClose` runs and its thread winds down in the background, without blocking) and its private state is freed. That background shutdown is not waited for: if the program ends first, `onClose` may not run, so call `close` when it must. A worker that holds its own handle (it received it in a message) is never released by that last reference and so is never closed implicitly; close it explicitly. `close` may be called from several threads at once.
 

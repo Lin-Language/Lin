@@ -25,6 +25,7 @@ pub(crate) struct CheckerSnapshot {
     current_function: Option<String>,
     in_tail_position: bool,
     param_def_span_types: usize,
+    handle_calls: usize,
     diagnostics: usize,
     expr_type_records: usize,
     span_type_map: usize,
@@ -190,6 +191,11 @@ pub struct Checker {
     /// directly at its name span for LSP inlay hints, including UNUSED unannotated params (which
     /// `infer_ident` never records, since only USES populate `span_type_map`). Metadata-only.
     param_def_span_types: Vec<(Span, Type)>,
+    /// (call span, result type) of every call whose result is a parameterised opaque handle
+    /// (`worker(...)` → `Worker<Msg, Reply>`, ADR-137) with a type-variable argument. Re-checked
+    /// after inference finishes: an argument still unsolved then (`val w = worker(n => n + 1, ...)`)
+    /// can never be specialised, so it is reported AT the call rather than at a later `request`.
+    handle_calls: Vec<(Span, Type)>,
     /// Definition-site (`name_span`, inferred `Type`) entry for every simple `val`/`var` binding.
     /// Pushed in `check_stmt` once the binding's final type is known (after `typed_value.ty()`
     /// and any annotation reconciliation). At end of `check_module` each `Type` is zonked and
@@ -290,6 +296,7 @@ impl Checker {
             own_decls: Vec::new(),
             stream_only_calls: Vec::new(),
             param_def_span_types: Vec::new(),
+            handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
             next_lambda_id: 1,
             index_narrowings: Vec::new(),
@@ -442,6 +449,8 @@ impl Checker {
             self.expr_types_raw.push((span, full_span, zonked));
         }
 
+        self.report_uninferred_handle_calls();
+
         if self.diagnostics.iter().any(|d| d.severity == lin_common::Severity::Error) {
             Err(self.diagnostics.clone())
         } else {
@@ -519,6 +528,57 @@ impl Checker {
                 self.span_type_map.push((name_span, resolved.to_string(), Some(name_span)));
             }
             Ok(typed_module)
+        }
+    }
+
+    /// Record a call whose result is a parameterised opaque handle with a type-variable argument
+    /// (see `handle_calls`). Only in user code: the trusted stdlib wraps `worker` generically.
+    pub(crate) fn note_handle_call(&mut self, span: Span, ty: &Type) {
+        if !self.lenient_json && matches!(ty, Type::Opaque(_, args) if args.iter().any(Type::contains_type_var)) {
+            self.handle_calls.push((span, ty.clone()));
+        }
+    }
+
+    /// Report each `handle_calls` entry whose handle still has an unsolved INFERENCE variable
+    /// argument once the module is checked (quantified generic params, ids >= 9000, are fine: the
+    /// enclosing generic is specialised per call site). The handle's `Msg` was never pinned, so no
+    /// `request`/`message` on it can be specialised; say so at the `worker(...)` call.
+    fn report_uninferred_handle_calls(&mut self) {
+        fn unsolved(ty: &Type, protected: &std::collections::HashSet<u32>) -> bool {
+            match ty {
+                Type::TypeVar(id) => *id < 9000 && !protected.contains(id),
+                Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => {
+                    unsolved(t, protected)
+                }
+                Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(|t| unsolved(t, protected)),
+                Type::Object { fields, .. } => fields.values().any(|t| unsolved(t, protected)),
+                Type::Map { key, value, .. } => unsolved(key, protected) || unsolved(value, protected),
+                Type::Function { params, ret, .. } => {
+                    params.iter().any(|t| unsolved(t, protected)) || unsolved(ret, protected)
+                }
+                _ => false,
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (span, ty) in std::mem::take(&mut self.handle_calls) {
+            if !seen.insert((span.start, span.end)) {
+                continue;
+            }
+            let zonked = crate::zonk::zonk_type(&ty, &self.solved_type_vars);
+            let Type::Opaque(id, args) = &zonked else { continue };
+            if !args.iter().any(|a| unsolved(a, &self.protected_type_vars)) {
+                continue;
+            }
+            let name = Type::decl_display_name(id);
+            let hint = if name == "Worker" {
+                "annotate the handler's parameter (`worker((n: Int32): Int32 => n + 1, ...)`) or the binding (`val w: Worker<Int32, Int32> = worker(n => n + 1, ...)`)".to_string()
+            } else {
+                format!("annotate the binding with its full `{name}<...>` type, or annotate the callback's parameters")
+            };
+            self.diagnostics.push(
+                Diagnostic::error(span, format!("cannot infer the type arguments of this `{name}` handle: nothing pins down its message type"))
+                    .with_help(hint),
+            );
         }
     }
 
@@ -681,6 +741,7 @@ impl Checker {
             // Drop param def-site entries pushed by the discarded attempt, so a failed hint can't
             // leave a wrongly-typed parameter entry — only the kept attempt's params are recorded.
             param_def_span_types: self.param_def_span_types.len(),
+            handle_calls: self.handle_calls.len(),
             // Drop shadow-error diagnostics pushed by a discarded check. `reported_shadow_spans` is
             // intentionally NOT rolled back: keeping a site marked reported prevents a double report.
             diagnostics: self.diagnostics.len(),
@@ -708,6 +769,7 @@ impl Checker {
         self.current_function = snap.current_function;
         self.in_tail_position = snap.in_tail_position;
         self.param_def_span_types.truncate(snap.param_def_span_types);
+        self.handle_calls.truncate(snap.handle_calls);
         self.diagnostics.truncate(snap.diagnostics);
         self.expr_type_records.truncate(snap.expr_type_records);
         self.span_type_map.truncate(snap.span_type_map);

@@ -1,5 +1,5 @@
 use indexmap::IndexMap;
-use lin_common::Diagnostic;
+use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{MatchPattern, Pattern};
 
 use super::Checker;
@@ -281,6 +281,42 @@ impl Checker {
         })
     }
 
+    /// The type an `is <Name>` test checks for. Usually just the named type, but `is Worker`
+    /// (ADR-137) names a parameterised opaque handle without its arguments: the runtime test only
+    /// checks the handle kind, so the arguments come from the scrutinee's matching union member
+    /// (else `AnyVal`). When the scrutinee holds more than one instantiation of that handle
+    /// (`Worker<String, String> | Worker<Int32, Int32>`) the runtime test cannot tell them apart,
+    /// so narrowing to either would be unsound: that is an error. Shared by the `match` and the
+    /// `if x is ...` narrowing paths.
+    pub(crate) fn resolve_is_type_name(&self, name: &str, span: Span, scrutinee_ty: &Type) -> Result<Type, String> {
+        // A bare generic alias whose body is a parameterised opaque handle: `Worker` itself, or an
+        // alias such as `type W1<T> = Worker<T, T>`. The argument count is the opaque's, not the
+        // alias's.
+        let bare_opaque = self.env.lookup_type(name).and_then(|d| match &d.body {
+            Type::Opaque(id, args) if !d.params.is_empty() && !args.is_empty() => Some((id.clone(), args.len())),
+            _ => None,
+        });
+        let Some((id, n)) = bare_opaque else {
+            return resolve_type(&lin_parse::ast::TypeExpr::Named(name.to_string(), span), &self.env);
+        };
+        let same_handle = |m: &&Type| matches!(m, Type::Opaque(i, _) if *i == id);
+        let members: Vec<&Type> = match scrutinee_ty {
+            Type::Union(ms) => ms.iter().filter(same_handle).collect(),
+            t @ Type::Opaque(..) => std::iter::once(t).filter(same_handle).collect(),
+            _ => vec![],
+        };
+        match members.as_slice() {
+            [] => Ok(Type::Opaque(id, (0..n).map(|_| crate::resolve::any_val_type()).collect())),
+            [one] => Ok((*one).clone()),
+            many => Err(format!(
+                "`is {name}` cannot tell {} apart at runtime: the test only checks that the value is a {}, not its type arguments. Give the value a single {} type, or keep the instantiations in separate bindings",
+                many.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(" and "),
+                Type::decl_display_name(&id),
+                Type::decl_display_name(&id),
+            )),
+        }
+    }
+
     pub(crate) fn check_pattern(
         &mut self,
         pattern: &Pattern,
@@ -288,29 +324,7 @@ impl Checker {
     ) -> Result<TypedPattern, Diagnostic> {
         match pattern {
             Pattern::TypeName(name, span) => {
-                // `is Worker` (ADR-137): a parameterised opaque handle needs no arguments in an `is`
-                // test, which only checks the handle kind at runtime. Take the arguments from the
-                // scrutinee's matching union member (else `AnyVal`).
-                let bare_opaque = self.env.lookup_type(name).and_then(|d| match &d.body {
-                    Type::Opaque(id, _) if !d.params.is_empty() => Some((id.clone(), d.params.len())),
-                    _ => None,
-                });
-                let ty = if let Some((id, n)) = bare_opaque {
-                    let from_scrutinee = match scrutinee_ty {
-                        Type::Union(ms) => ms.iter().find(|m| matches!(m, Type::Opaque(i, _) if *i == id)).cloned(),
-                        t @ Type::Opaque(i, _) if *i == id => Some(t.clone()),
-                        _ => None,
-                    };
-                    from_scrutinee.unwrap_or_else(|| {
-                        Type::Opaque(id, (0..n).map(|_| crate::resolve::any_val_type()).collect())
-                    })
-                } else {
-                    resolve_type(
-                        &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
-                        &self.env,
-                    )
-                    .map_err(|e| Diagnostic::error(*span, e))?
-                };
+                let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
                 // `is Error` / `match | is Error` (ADR-031): `Error` is a structural object
                 // alias `{ "type": String, "message": String }`. A bare tag check would match
                 // ANY object (e.g. a successfully-decoded `Person`), so `is Error` could not

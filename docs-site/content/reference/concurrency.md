@@ -109,6 +109,14 @@ val w = worker(
 )
 ```
 
+`Msg` and `Reply` are inferred from the handler's annotated parameter (above), or from an annotated binding, so the handler can stay a bare lambda:
+
+```lin
+val counter: Worker<Int32, Int32> = worker(n => n + 1, () => null)
+```
+
+With neither annotation (`val w = worker(n => n + 1, () => null)`) the message type cannot be inferred and the `worker(...)` call is a compile error that suggests one of the two forms.
+
 ### `request(worker, msg)`
 
 Send a message, wait for the reply:

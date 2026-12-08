@@ -15,6 +15,7 @@ fn type_is_concrete(ty: &Type) -> bool {
         Type::Union(vs) => vs.iter().all(type_is_concrete),
         Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner)
         | Type::Promise(inner) | Type::Shared(inner) => type_is_concrete(inner),
+        Type::Opaque(_, args) => args.iter().all(type_is_concrete),
         Type::FixedArray(elems) => elems.iter().all(type_is_concrete),
         Type::Map { key, value, .. } => type_is_concrete(key) && type_is_concrete(value),
         Type::Object { fields, .. } => fields.values().all(type_is_concrete),
