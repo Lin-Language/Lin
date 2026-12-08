@@ -4727,9 +4727,9 @@ fn test_imported_generic_object_message_across_worker() {
     let dir = std::env::temp_dir().join(format!("lin_genmsg_xmod_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("emit.lin"),
-        "import { worker, message, request } from \"std/async\"\n\
+        "import { worker, message, request, Worker } from \"std/async\"\n\
          type Msg<T> = { \"kind\": String, \"value\": T }\n\
-         export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): AnyVal =>\n\
+         export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Worker =>\n\
         \x20 var state = initial\n\
         \x20 worker(\n\
         \x20   (m: Msg<T>): S =>\n\
@@ -4740,9 +4740,9 @@ fn test_imported_generic_object_message_across_worker() {
         \x20         state,\n\
         \x20   (): Null => null\n\
         \x20 )\n\
-         export val send = <T>(e: AnyVal, value: T): Null =>\n\
+         export val send = <T>(e: Worker, value: T): Null =>\n\
         \x20 message(e, { \"kind\": \"event\", \"value\": value })\n\
-         export val drainSink = <T, S>(e: AnyVal, sample: T): S | Error =>\n\
+         export val drainSink = <T, S>(e: Worker, sample: T): S | Error =>\n\
         \x20 request(e, { \"kind\": \"drain\", \"value\": sample })\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
@@ -8528,9 +8528,9 @@ fn test_worker_handler_inside_a_for_callback_keeps_a_private_var_cell() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { range, for } from "std/iter"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
-val mk = (w: AnyVal): (Int32) => Null => (i: Int32) => null
+val mk = (w: Worker): (Int32) => Null => (i: Int32) => null
 
 val run = (): Int32 =>
   var total = 0
@@ -8562,7 +8562,7 @@ fn test_worker_stateful_var_capture() {
     // the worker thread and updated across sequential requests. onShutdown sees the final state.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
 var total = 0
 val acc = worker(
@@ -8589,9 +8589,9 @@ fn test_worker_captured_var_factory_escape() {
     // onClose closures, released only in `close` after the thread joins.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
-val makeCounter = (): AnyVal =>
+val makeCounter = (): Worker =>
   var count = 0
   val onMsg = (msg: String): Int32 =>
     count = count + 1
@@ -8612,7 +8612,7 @@ close(c)
 const WORKER_PRIVATE_STATE_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push, length } from "std/array"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
 type Rec = { "id": Int32, "tags": String[] }
 
@@ -9616,7 +9616,25 @@ range(0, {n}).for(i => rd(b))
 }
 
 #[test]
-#[ignore = "pre-existing LOWERER leak (4 allocations per call, also with the pass off: LIN_RC_INSERT_ONLY=none): a sum-typed literal with a spread"]
+fn test_entries_of_an_anyval_map_neither_double_frees_nor_leaks_per_call() {
+    // `entries$String_AnyVal` boxes a key/value pair per entry and hands the callee a guarded shell free whose `other` is a scalar:
+    // the pass and the lowerer must not both free that alias box (a double free), and nothing may leak per call.
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+import {{ entries }} from "std/object"
+import {{ length }} from "std/array"
+
+val m: {{String: AnyVal}} = {{ "a": 1, "b": "two", "c": [3] }}
+range(0, {n}).for(i => length(entries(m)))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "entries_anyval_a"),
+        live_allocs_with_leak_runtime(&prog(240), "entries_anyval_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+#[test]
+#[ignore = "pre-existing LOWERER leak (4 allocations per call, also with the pass off: LIN_RC_INSERT_ONLY=none): a sum-typed literal with a spread (issue #453)"]
 fn test_a_sum_literal_that_falls_back_to_a_boxed_object_does_not_leak_its_children() {
     // With a spread the literal cannot be a `*SumNode` (`make_object_repr`): it is a boxed object that RETAINS what it
     // stores, so a sum child must not be treated as consumed.
@@ -47181,6 +47199,31 @@ print(m.mapValues(v => v))
             assert_eq!(output, expected);
         }
     }
+}
+
+// ADR-132: `is Worker` / `is ThreadPool` are real runtime tests that tell the handle kinds apart.
+#[test]
+fn test_is_opaque_handle_kinds_at_runtime() {
+    let output = run(r#"import { print } from "std/io"
+import { worker, close, threadPool, Worker, ThreadPool } from "std/async"
+
+val isW = (x: Worker | ThreadPool): Boolean => x is Worker
+val isP = (x: Worker | ThreadPool): Boolean => x is ThreadPool
+val isWorkerOrStr = (x: Worker | String): Boolean => x is Worker
+val kind = (x: Worker | String): String =>
+  match x
+    is Worker => "worker"
+    is String => "string"
+
+val w = worker((m: String): String => m, (): Null => null)
+val p = threadPool(1)
+print("${isW(w)} ${isW(p)} ${isP(w)} ${isP(p)}")
+print("${isWorkerOrStr(w)} ${isWorkerOrStr("s")}")
+print(kind(w))
+print(kind("s"))
+close(w)
+"#);
+    assert_eq!(output, vec!["true false false true", "true false", "worker", "string"]);
 }
 
 /// #455: `match x is R` over a sum-eligible record union fell back to the schema walk with the raw

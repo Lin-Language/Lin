@@ -189,6 +189,18 @@ impl Checker {
         }
     }
 
+    /// The first opaque type inside `ty` (directly, or as a union member) that has no runtime test.
+    fn untestable_opaque(ty: &Type) -> Option<String> {
+        match ty {
+            Type::Opaque(id) => match Type::decl_display_name(id) {
+                "Worker" | "ThreadPool" | "BigInt" | "Decimal" | "TarEntry" => None,
+                other => Some(other.to_string()),
+            },
+            Type::Union(ms) => ms.iter().find_map(Self::untestable_opaque),
+            _ => None,
+        }
+    }
+
     fn is_error_pattern(pat: &Pattern) -> bool {
         matches!(pat, Pattern::TypeName(name, _) if name == "Error")
     }
@@ -291,6 +303,16 @@ impl Checker {
                 // carries `"type": "error"`; a decoded value of any other shape does not.
                 if name == "Error" {
                     return Ok(self.error_discriminant_pattern(*span));
+                }
+                // `is <Opaque>` (ADR-132): only the handle kinds the runtime can tell apart (`Worker`,
+                // `ThreadPool`) and the boxed numeric/archive kinds have a runtime test. Any other
+                // opaque type (e.g. `Regex`, a boxed Int64) has no tag, so the test could never
+                // succeed; reject it rather than silently evaluating to false.
+                if let Some(bad) = Self::untestable_opaque(&ty) {
+                    return Err(Diagnostic::error(
+                        *span,
+                        format!("`is {}` is not supported: a `{}` value has no runtime tag to test", bad, bad),
+                    ));
                 }
                 // `is <Name>` resolving to a non-empty object type (ADR-036): validate field
                 // TYPES recursively at runtime, not just the field presence the earlier rule
