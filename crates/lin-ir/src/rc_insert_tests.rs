@@ -613,7 +613,7 @@ fn an_alias_box_keeps_its_payload_alive_until_the_shell_is_freed() {
         t,
         Type::Int64,
     ));
-    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell", "release"], "{f:#?}");
     assert_exact_clean(&f);
 }
 
@@ -1481,7 +1481,7 @@ fn an_iterator_typed_flat_array_box_is_an_alias_box() {
     let mut stats = Stats::default();
     run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
     assert!(!stats.reasons.contains_key("conversion"), "the array class must not be left as an unknown conversion: {:?}", stats.reasons);
-    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell", "release"], "{f:#?}");
     assert_exact_clean(&f);
 }
 
@@ -1513,7 +1513,7 @@ fn an_iterator_typed_source_temp_box_is_an_alias_box() {
     let mut stats = Stats::default();
     run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
     assert!(!stats.reasons.contains_key("conversion"), "the array class must not be left as an unknown conversion: {:?}", stats.reasons);
-    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell", "release"], "{f:#?}");
     assert_exact_clean(&f);
 }
 
