@@ -52,7 +52,9 @@ val s = suite("raptor/raptor-algorithm", [
       expect(raptor["timetable"]["stops"]["transfers"]).toBe(transfers),
       expect(raptor["timetable"]["stops"]["interchange"]).toBe(interchange),
       expect(raptor["queueFactory"]).toBe(queueFactory),
-      expect(raptor["routeScannerFactory"]).toBe(routeScannerFactory)
+      // A function value is compared by identity; `expect` takes data (`AnyVal`), which a function does
+      // not widen into, so assert the equality as a Boolean.
+      expect(raptor["routeScannerFactory"] == routeScannerFactory).toBe(true)
     ]
   )
 ])
