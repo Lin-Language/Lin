@@ -1302,3 +1302,128 @@ fn a_union_cell_read_that_is_consumed_stays_with_the_lowerer() {
     assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(1) | Temp(2), .. })), 0, "{f:#?}");
     assert_eq!(count(&f, true), 0, "{f:#?}");
 }
+
+// ---- the call-leaves-heap rule: a call pins views of its borrowed containers unless the callee provably stores nothing ----
+
+fn callee(id: u32, body: Vec<Instruction>, extra_params: usize) -> LinFunction {
+    let mut params = vec![(Temp(0), arr())];
+    for k in 0..extra_params {
+        params.push((Temp(1 + k as u32), arr()));
+    }
+    let mut t = temps(8, Type::Int64);
+    t.retain(|(x, _)| x.0 >= 5);
+    let mut f = func(vec![blk(0, body, Terminator::Return(Some(Temp(5))))], params, t, Type::Int64);
+    f.id = FuncId(id);
+    f.name = Some(format!("callee{id}"));
+    f.param_conventions = if extra_params == 0 { vec![Convention::Borrow] } else { vec![Convention::Own, Convention::Borrow] };
+    f
+}
+
+/// caller: parent array of arrays, a view of its element, then `callee(args)`; returns how many retains the pass placed.
+fn retains_around_call(callees: Vec<LinFunction>, parent_also_passed: bool) -> usize {
+    let mut t = temps(1, Type::Array(Box::new(arr())));
+    t.push((Temp(1), arr()));
+    t.push((Temp(2), Type::Int64));
+    t.push((Temp(3), Type::Int64));
+    t.push((Temp(4), Type::Int64));
+    let args = if parent_also_passed { vec![Temp(0), Temp(1)] } else { vec![Temp(1)] };
+    let caller = func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: arr() },
+                Instruction::Const { dst: Temp(3), val: Const::Int(0, Type::Int64) },
+                index0(1, 0, 3, arr()),
+                Instruction::Call { dst: Temp(2), callee: CallTarget::Direct(FuncId(1)), args, ret_ty: Type::Int64 },
+                len(4, 1),
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![],
+        t,
+        Type::Int64,
+    );
+    let mut functions = vec![caller];
+    functions.extend(callees);
+    let m = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let writes = crate::rc_elide::Writes::build(&m);
+    let mut f = m.functions[0].clone();
+    let mut stats = Stats::default();
+    run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &writes);
+    assert_exact_clean(&f);
+    count(&f, true)
+}
+
+fn call_to(dst: u32, id: u32) -> Instruction {
+    Instruction::Call { dst: Temp(dst), callee: CallTarget::Direct(FuncId(id)), args: vec![Temp(0)], ret_ty: Type::Int64 }
+}
+
+fn store_into_param() -> Instruction {
+    Instruction::IndexSet { object: Temp(0), key: Temp(6), value: Temp(7), obj_ty: arr(), key_ty: Type::Int64, val_ty: Type::Str, nonneg: false, proven_inbounds: false }
+}
+
+fn const1() -> Instruction {
+    Instruction::Const { dst: Temp(5), val: Const::Int(1, Type::Int64) }
+}
+
+#[test]
+fn a_call_of_a_pure_callee_leaves_the_view_unpinned() {
+    assert_eq!(retains_around_call(vec![callee(1, vec![const1()], 0)], false), 0);
+}
+
+#[test]
+fn a_call_of_a_callee_that_stores_through_something_it_calls_pins_the_view() {
+    let writer = callee(2, vec![store_into_param(), const1()], 0);
+    let via = callee(1, vec![call_to(5, 2)], 0);
+    assert_eq!(retains_around_call(vec![via, writer], false), 1);
+}
+
+#[test]
+fn a_call_of_a_callee_that_makes_an_indirect_call_pins_the_view() {
+    let opaque = callee(1, vec![Instruction::Call { dst: Temp(5), callee: CallTarget::Indirect(Temp(0)), args: vec![], ret_ty: Type::Int64 }], 0);
+    assert_eq!(retains_around_call(vec![opaque], false), 1);
+}
+
+#[test]
+fn a_call_of_a_runtime_symbol_or_an_unresolved_name_pins_the_view() {
+    // every call of a Lin function borrows its arguments (only a few runtime symbols consume), so the container can only
+    // be consumed by a call the analysis cannot see into, which is never trusted
+    let mut t = temps(1, Type::Array(Box::new(arr())));
+    t.push((Temp(1), arr()));
+    t.push((Temp(2), Type::Int64));
+    t.push((Temp(3), Type::Int64));
+    t.push((Temp(4), Type::Int64));
+    let caller = func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: arr() },
+                Instruction::Const { dst: Temp(3), val: Const::Int(0, Type::Int64) },
+                index0(1, 0, 3, arr()),
+                Instruction::Call { dst: Temp(2), callee: CallTarget::Named("lin_somewhere".into()), args: vec![Temp(0), Temp(1)], ret_ty: Type::Int64 },
+                len(4, 1),
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![],
+        t,
+        Type::Int64,
+    );
+    let m = LinModule { functions: vec![caller], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let writes = crate::rc_elide::Writes::build(&m);
+    let mut f = m.functions[0].clone();
+    run_fn(&mut f, &mut Stats::default(), &crate::rc_insert::Env::default(), &writes);
+    assert_eq!(count(&f, true), 1);
+}
+
+#[test]
+fn a_named_call_to_a_name_two_functions_share_is_not_trusted() {
+    let mut a = callee(1, vec![const1()], 0);
+    let mut b = callee(2, vec![store_into_param(), const1()], 0);
+    a.name = Some("dup".into());
+    b.name = Some("dup".into());
+    let m = LinModule { functions: vec![a, b], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let w = crate::rc_elide::Writes::build(&m);
+    let named = Instruction::Call { dst: Temp(5), callee: CallTarget::Named("dup".into()), args: vec![], ret_ty: Type::Int64 };
+    assert!(!w.call_leaves_heap(&named));
+}

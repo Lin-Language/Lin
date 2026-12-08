@@ -850,13 +850,26 @@ pub(crate) struct Writes {
     may_write: HashMap<usize, HashSet<FuncId>>,
     /// per variable: a closure that assigns it may be created, so an opaque call may run it
     closure_writer: HashMap<usize, bool>,
+    /// the functions that may mutate or free heap memory a borrowed view could point into (a field or element store,
+    /// a module-slot or cell write, a mutating or unaudited intrinsic, an opaque or unresolved call), closed over callers
+    heap_mutators: HashSet<FuncId>,
+    /// the functions of the module the analysis ran over
+    known: HashSet<FuncId>,
 }
 
 impl Writes {
     pub(crate) const CELL: usize = usize::MAX;
 
     pub(crate) fn build(module: &LinModule) -> Writes {
-        let by_name: HashMap<String, FuncId> = module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.id))).collect();
+        // A name two functions share names no single callee: leave it out, so a `Named` call to it is unresolved (and so
+        // conservative everywhere below) instead of silently meaning whichever function was collected last.
+        let mut name_count: HashMap<&str, usize> = HashMap::new();
+        for f in &module.functions {
+            if let Some(n) = &f.name {
+                *name_count.entry(n.as_str()).or_default() += 1;
+            }
+        }
+        let by_name: HashMap<String, FuncId> = module.functions.iter().filter_map(|f| f.name.clone().filter(|n| name_count[n.as_str()] == 1).map(|n| (n, f.id))).collect();
         let resolve = |c: &CallTarget| match c {
             CallTarget::Direct(id) => Some(*id),
             CallTarget::Named(n) => by_name.get(n).copied(),
@@ -866,8 +879,22 @@ impl Writes {
         let mut callers: HashMap<FuncId, Vec<FuncId>> = HashMap::new();
         let mut opaque: HashSet<FuncId> = HashSet::new();
         let mut closure_targets: HashSet<FuncId> = HashSet::new();
+        let mut heap_seed: HashSet<FuncId> = HashSet::new();
         for f in &module.functions {
             for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                match i {
+                    Instruction::FieldSet { .. } | Instruction::IndexSet { .. } | Instruction::GlobalValSet { .. } | Instruction::CellSet { .. } => {
+                        heap_seed.insert(f.id);
+                    }
+                    Instruction::CallIntrinsic { .. } if crate::rc_insert::clobbers(&f.temp_types, i) => {
+                        heap_seed.insert(f.id);
+                    }
+                    // (a closure handed to a resolved callee can only run through an opaque call or an intrinsic inside it, which seed it)
+                    Instruction::Call { callee, .. } if resolve(callee).is_none() => {
+                        heap_seed.insert(f.id);
+                    }
+                    _ => {}
+                }
                 match i {
                     Instruction::GlobalValSet { slot, .. } => {
                         direct.entry(*slot).or_default().insert(f.id);
@@ -912,6 +939,7 @@ impl Writes {
             }
             set
         };
+        let heap_mutators = close(heap_seed);
         let mut may_write = HashMap::new();
         let mut closure_writer = HashMap::new();
         for (key, seed) in direct {
@@ -922,7 +950,24 @@ impl Writes {
             may_write.insert(key, set);
             closure_writer.insert(key, flag);
         }
-        Writes { by_name, may_write, closure_writer }
+        Writes { by_name, may_write, closure_writer, heap_mutators, known: module.functions.iter().map(|f| f.id).collect() }
+    }
+
+    /// Can this call neither mutate nor free memory a borrowed view into a container points at? Only a call of a
+    /// function of this module that (transitively) stores no field, element, slot or cell, runs no unaudited
+    /// intrinsic and makes no opaque call.
+    pub(crate) fn call_leaves_heap(&self, instr: &Instruction) -> bool {
+        match instr {
+            Instruction::Call { callee, .. } => {
+                let target = match callee {
+                    CallTarget::Direct(id) => Some(*id),
+                    CallTarget::Named(n) => self.by_name.get(n).copied(),
+                    CallTarget::Indirect(_) => None,
+                };
+                target.is_some_and(|g| self.known.contains(&g) && !self.heap_mutators.contains(&g))
+            }
+            _ => false,
+        }
     }
 
     /// May `instr` assign variable `key`, or run code that does? `types` are the temp types of its function.
