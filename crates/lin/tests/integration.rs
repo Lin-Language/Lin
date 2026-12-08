@@ -47428,3 +47428,41 @@ main()
         assert_eq!(output, expected);
     }
 }
+
+// #484 (review): the intern map must not be owned by a thread-local, or every worker thread that
+// interns (each `async` call is its own OS thread, and LeakSanitizer does not scan exited threads)
+// leaks its map and strings. Here the record is pushed and printed INSIDE worker threads.
+#[test]
+fn test_runtime_interned_names_in_async_workers_do_not_leak_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { async, await } from "std/async"
+
+type L = { "v": Int32, "next": L | Null }
+
+val render = (): String =>
+  val r: L = { "v": 1, "next": null }
+  var ls: L[] = []
+  push(ls, r)
+  toString(ls)
+
+val main = (): Null =>
+  val a = async(() => render())
+  val b = async(() => render())
+  print(toString(await(a)))
+  print(toString(await(b)))
+  print(render())
+  null
+main()
+"#;
+    let expected = vec![
+        "[{\"v\": 1, \"next\": null}]",
+        "[{\"v\": 1, \"next\": null}]",
+        "[{\"v\": 1, \"next\": null}]",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
