@@ -109,7 +109,7 @@ val s = suite("std/event", [
   ),
 
   test("emitter built by a factory that RETURNS it keeps its var state (spec §24.6.4)", () =>
-    val mkSink = (): Emitter =>
+    val mkSink = (): Emitter<Int32, Int32> =>
       emitter((x: Int32, n: Int32): Int32 => n + 1, 0, 0)
     val sink = mkSink()
     send(sink, 0)

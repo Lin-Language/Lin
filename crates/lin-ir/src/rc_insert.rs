@@ -1553,7 +1553,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
 /// of closures, a record with a function field, a server config with a handler, a nullable inner).
 pub(crate) fn can_hold_code(ty: &Type) -> bool {
     match ty {
-        Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(_) | Type::Named(_) | Type::TypeVar(_) => true,
+        Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(..) | Type::Named(_) | Type::TypeVar(_) => true,
         Type::Array(e) => can_hold_code(e),
         Type::FixedArray(es) | Type::Union(es) => es.iter().any(can_hold_code),
         Type::Object { fields, .. } => fields.values().any(can_hold_code),

@@ -725,8 +725,10 @@ impl<'ctx> Codegen<'ctx> {
                     None => false,
                 };
             }
-            if Self::is_named_nullable_union(from) { return false; }
-            if Self::nullable_sealed_record_type(from).is_some() { return false; }
+            // A raw nullable record is the same pointer only with the same record layout (#495).
+            if Self::is_named_nullable_union(from) || Self::nullable_sealed_record_type(from).is_some() {
+                return self.nullable_record_layouts_differ(from, to);
+            }
             return true; // boxed/union source needs coerce
         }
         if from.is_string_ish() && to.is_string_ish() { return false; }
@@ -951,6 +953,11 @@ impl<'ctx> Codegen<'ctx> {
         }
         let Type::Union(ms) = fty else { return None };
         let n = ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n.clone()) } else { None })?;
+        // The shared resolver first (the record-alias registry the lowering passes read too, #495);
+        // the codegen-harvested table covers a named record the registry does not hold.
+        if let Some(f) = Type::nullable_record_fields(fty) {
+            return Some((n, f));
+        }
         let f = self.named_records.get(&n)?.clone();
         Some((n, f))
     }

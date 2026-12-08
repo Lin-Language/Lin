@@ -15,6 +15,7 @@ fn type_is_concrete(ty: &Type) -> bool {
         Type::Union(vs) => vs.iter().all(type_is_concrete),
         Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner)
         | Type::Promise(inner) | Type::Shared(inner) => type_is_concrete(inner),
+        Type::Opaque(_, args) => args.iter().all(type_is_concrete),
         Type::FixedArray(elems) => elems.iter().all(type_is_concrete),
         Type::Map { key, value, .. } => type_is_concrete(key) && type_is_concrete(value),
         Type::Object { fields, .. } => fields.values().all(type_is_concrete),
@@ -2063,7 +2064,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // MOVED into the array: the push raw-copies its 16-byte box and the array owns the
                     // inner reference, so the now-unregistered SOURCE shell is an orphan — reclaim it
                     // (shell-only) after the array is built, or it leaks one box per element (#170).
-                    let fresh_handle_shell = matches!(ety, Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(_))
+                    let fresh_handle_shell = matches!(ety, Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(..))
                         && is_union_ty(&elem_ty)
                         && expr_is_fresh_alloc(e);
                     if fresh_handle_shell {
