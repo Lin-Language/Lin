@@ -1031,9 +1031,14 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
                     // `Error` reply instead of killing the process.
                     let mut original: *mut u8 = std::ptr::null_mut();
                     // A plain scalar reply (null/bool/int/float box, tag <= TAG_FLOAT64) owns no heap
-                    // payload, so nothing in it can alias worker-private state: the fresh owned box
-                    // itself crosses (no copy, no free), saving an allocation per request. A reply that
-                    // IS the message box (a forwarding handler) keeps the full path.
+                    // payload, so nothing in it can alias worker-private state, and the box SHELL is
+                    // exclusively ours: the handler returns an OWNED box (the lowerer `CloneBox`es a
+                    // returned capture or parameter, so a returned var/param is never the cell's or the
+                    // caller's own box). That owned box itself crosses (no copy, no free), saving an
+                    // allocation per request; a cached static box is immutable and freed by no one.
+                    // The one exception, `v != msg_ptr`, is the forwarding convention: a handler may
+                    // return the message's own box shell (its payload retained), which the message
+                    // release below also frees, so that reply keeps the full copy-then-release path.
                     let mut moved = false;
                     let outcome = crate::fault::with_async_boundary(|| {
                         let v = call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr);

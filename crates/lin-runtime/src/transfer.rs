@@ -10,7 +10,9 @@
 //!   * `lin_transfer_clone(TaggedVal*)` — deep-copies a transferable value graph (scalars,
 //!     strings, arrays, objects, recursively). Used for the closure's captured `val`s and
 //!     (defensively) for results. Immortal/interned strings are shared, not copied (never
-//!     mutated or freed). `Shared`/`Frozen` boxes (Phases 6-7) will be shared by
+//!     mutated or freed). A CACHED scalar box (a small int or a bool: an immutable static that no
+//!     release frees) is returned as the SAME pointer rather than a fresh `alloc_tagged`; every
+//!     other box is a new allocation. `Shared`/`Frozen` boxes (Phases 6-7) will be shared by
 //!     atomic-refcount bump, not copied through — handled when those types land.
 //!   * `transfer_clone_env(env_ptr, desc)` — deep-copies a closure's env allocation using the
 //!     codegen-emitted capture descriptor (passed in from the closure's offset-40 slot, ADR-041)
