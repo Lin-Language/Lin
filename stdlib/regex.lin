@@ -14,7 +14,7 @@
 // A single match. `groups` is the array of positional capture groups: participating groups are
 // `String`, and non-participating positional holes are `Null`, so `m["groups"][1]` indexes it
 // directly. `named` is an object of named capture groups; an absent named group reads as `Null`.
-export type Match = { "text": String, "start": Int32, "end": Int32, "groups": AnyVal, "named": AnyVal }
+export type Match = { "text": String, "start": Int32, "end": Int32, "groups": (String | Null)[], "named": { String: String } }
 
 import foreign "lin-runtime"
   val lin_regex_compile: (String) => Regex | Error

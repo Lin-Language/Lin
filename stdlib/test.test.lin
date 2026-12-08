@@ -1,5 +1,5 @@
 import { expect, toBe, toBeNull, toSatisfy, toSucceed, toFail, toFailWith, test, suite, run } from "std/test"
-import { withFixture, report } from "std/test"
+import { withFixture, report, Assertion, Asserter } from "std/test"
 import { toString, contains } from "std/string"
 
 // Spy cells for the withFixture lifecycle test below.
@@ -11,6 +11,19 @@ val fxSetup = (): AnyVal =>
 val fxTeardown = (fixture: AnyVal): Null =>
   fxTeardowns = fxTeardowns + 1
   null
+
+// A custom matcher: take the `Asserter`, return an `Assertion`. A pass is `{ "type": "pass" }`; a fail is
+// a `Fail` record and passes `null` for `expected`/`actual` when it has no pair to show.
+val toBePositive = (asserter: Asserter): Assertion =>
+  if asserter["value"] > 0 then
+    { "type": "pass" }
+  else
+    {
+      "type": "fail",
+      "message": "expected a positive number",
+      "expected": null,
+      "actual": null
+    }
 
 val s = suite("std/test", [
   test("toBe passes when equal", () => [
@@ -157,6 +170,30 @@ val s = suite("std/test", [
       test("bad", () => [expect(1).toBe(2)])
     ])
     [expect(report(sub)).toBe(1)]
+  ),
+
+  test("a failing assertion makes its test fail and report() non-zero", () =>
+    val bad = test("bad", () => [
+      expect(1).toBe(2),
+      expect(3).toBe(3)
+    ])
+    val ok = test("ok", () => [expect(1).toBe(1)])
+    [
+      expect(bad["type"]).toBe("fail"),
+      expect(ok["type"]).toBe("pass"),
+      expect(report(suite("only-failing", [bad])) > 0).toBe(true),
+      expect(report(suite("only-passing", [ok]))).toBe(0)
+    ]
+  ),
+
+  test("a custom matcher returning a pass or a null-pair fail is classified correctly", () =>
+    val good = test("g", () => [expect(5).toBePositive()])
+    val bad = test("b", () => [expect(-1).toBePositive()])
+    [
+      expect(good["type"]).toBe("pass"),
+      expect(bad["type"]).toBe("fail"),
+      expect(report(suite("custom", [bad]))).toBe(1)
+    ]
   ),
 
   test("report over an array of suites totals the failures of every suite", () =>

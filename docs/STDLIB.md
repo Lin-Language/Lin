@@ -101,7 +101,7 @@ below show the array/iterator (eager) form; the per-function reference notes the
 | [`find`](#find-iter) | `<T>(T[], (T) -> Boolean) -> T \| Null` | First matching element, or null |
 | [`flatMap`](#flatMap-iter) | `(AnyVal[], (AnyVal) -> AnyVal[]) -> AnyVal[]` | Map then flatten one level |
 | [`flatten`](#flatten-iter) | `<T>(T[][]) -> T[]` | Flatten one level of nesting |
-| [`for`](#for-iter) | `(Iterable, (AnyVal) -> AnyVal) -> Null` | Iterate over array, iterator, or stream |
+| [`for`](#for-iter) | `<T, U>(Iterable<T>, (T, Int32) -> U) -> Null` | Iterate over array, iterator, or stream |
 | [`iter`](#iter) | `(() -> S, (S) -> Boolean, (S) -> S, (S) -> T) -> Iterator` | Build a custom iterator |
 | [`iterOf`](#iterOf) | `(AnyVal[]) -> Iterator` | Iterator over an array (element type erased into the iterator) |
 | [`map`](#map-iter) | `<T, U>(T[], (T) -> U) -> U[]` | Transform each element |
@@ -416,8 +416,8 @@ incrementally (constant memory) and threads decode errors in-band like every oth
 | --- | --- | --- |
 | [`expect`](#expect) | `(AnyVal) -> Asserter` | Begin an assertion chain |
 | [`run`](#run-test) | `(Suite) -> Null` or `(Suite[]) -> Null` | Execute one or more suites, print results, exit non-zero on failure |
-| [`suite`](#suite) | `(String, Test[]) -> Suite` | Group tests under a name |
-| [`test`](#test) | `(String, () -> Assertion[]) -> Test` | Declare a single test case |
+| [`suite`](#suite) | `(String, TestResult[]) -> Suite` | Group tests under a name |
+| [`test`](#test) | `(String, () -> Assertion[]) -> TestResult` | Declare a single test case |
 
 **std/time**
 
@@ -1077,7 +1077,7 @@ val n = readStream("nums.txt")
 ### for (iter) {#for-iter}
 
 ```txt
-val for: (src: AnyVal[] | Iterator | Stream, f: (AnyVal[, i: Int32]) -> AnyVal) -> Null | (Null | Error)
+val for: <T, U>(src: T[] | Iterator | Stream, f: (T[, i: Int32]) -> U) -> Null | (Null | Error)
 ```
 
 Iterates over each element, calling `f` (its return value is discarded). `f` optionally receives the
@@ -4977,7 +4977,7 @@ propagate its parameter back to a generic consumer. So **annotate the bus bindin
 `val b: Bus<Int32> = bus(firstListener)` — and every other call resolves `T` from that binding or a
 value argument. The async layer takes a representative `sample: T` argument on `emitter`/`drain`
 purely to pin `T` (a worker handler cannot otherwise recover it); the worker handle itself is the
-one opaque value (a `Worker`, erased to `AnyVal` — that is the runtime handle, never your
+one opaque value (an `Emitter`, a nominal handle type that does not widen to `AnyVal` — that is the runtime handle, never your
 payload).
 
 The module exports the types `Listener<T>` (`= (T) => Null`), `Bus<T>`, and `Sub`.
@@ -4998,8 +4998,8 @@ val emitter: <T, S>(reduce: (T, S) -> S, initial: S, sample: T) -> Emitter
 
 Spawns a subscriber worker that owns state `S` (seeded `initial`) and folds each delivered `T` into it
 via `reduce`, on the worker thread. `sample: T` is a representative payload that pins `T` for the
-internal transfer envelope; it is never delivered to `reduce`. The returned handle is opaque (a
-`Worker`, erased to `AnyVal` — the runtime handle, never a payload).
+internal transfer envelope; it is never delivered to `reduce`. The returned handle is opaque (an
+`Emitter`, a nominal handle that does not widen to `AnyVal` — the runtime handle, never a payload).
 
 The worker runs on a private deep copy of whatever `reduce` captures. A reducer that closes over a
 `var` (directly, or through a function value that does) cannot be copied, so `emitter(...)` fails at
@@ -5324,16 +5324,20 @@ test("sorts ascending", () =>
 ### Types
 
 ```txt
-type Assertion = { "type": "pass" } | { "type": "fail", "message": String }
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type Assertion = Pass | Fail          // `expected`/`actual` are null when the matcher has no pair
+type Asserter = { "value": AnyVal }   // what `expect(value)` returns
 
-type Test = {
-  "name": String,
-  "run": () -> Assertion[]
-}
+// The result of one `test` (what `suite` groups and `report` prints)
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
 
 type Suite = {
   "name": String,
-  "tests": Test[]
+  "tests": TestResult[]
 }
 ```
 
@@ -5342,10 +5346,10 @@ type Suite = {
 ### suite
 
 ```txt
-val suite: (name: String, tests: Test[]) -> Suite
+val suite: (name: String, tests: TestResult[]) -> Suite
 ```
 
-Groups a list of `Test` values under a name.
+Groups a list of `TestResult` values under a name.
 
 ```txt
 val myTests = suite("math", [
@@ -5358,7 +5362,7 @@ val myTests = suite("math", [
 ### test
 
 ```txt
-val test: (name: String, body: () -> Assertion[]) -> Test
+val test: (name: String, body: () -> Assertion[]) -> TestResult
 ```
 
 Declares a single test case. All assertions in the body are evaluated before the test is marked failed.
@@ -5447,7 +5451,7 @@ val withFixture: (
   teardown: (AnyVal) -> Null,
   name: String,
   body: (AnyVal) -> Assertion[]
-) -> Test
+) -> TestResult
 ```
 
 Per-test setup/teardown with dependency injection. Builds a fixture with `setup`,

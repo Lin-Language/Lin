@@ -23,7 +23,7 @@ mod expr;
 mod call;
 mod combinator;
 mod conv;
-pub use conv::{map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
+pub use conv::{aliases_source, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
 mod func;
 pub use func::cell_content_kind;
@@ -1088,6 +1088,9 @@ pub(crate) struct FuncBuilder {
     current_span: Option<lin_common::Span>,
     temp_count: u32,
     temp_types: HashMap<Temp, Type>,
+    /// A raw `SumNode` match scrutinee -> its boxed copy, materialised once per match for the
+    /// `is R` schema-walk fallback (`MatchesSchema` needs a `TaggedVal*`).
+    sum_scrut_box: HashMap<Temp, Temp>,
     block_counter: u32,
     /// Lin slot → temp mapping for the current scope.
     slots: HashMap<usize, Temp>,
@@ -1186,6 +1189,7 @@ impl FuncBuilder {
             current_span: None,
             temp_count,
             temp_types,
+            sum_scrut_box: HashMap::new(),
             block_counter: 1,
             slots: HashMap::new(),
             intrinsic_slots,
@@ -1520,8 +1524,8 @@ impl FuncBuilder {
                 match i {
                     Instruction::Call { dst, .. } | Instruction::CloneBox { dst, .. } | Instruction::CallIntrinsic { dst, .. }
                         if *dst == t => return true,
-                    Instruction::Index { dst, obj_ty, key_ty, .. } if *dst == t => {
-                        return crate::ownership_verify::index_result_convention(obj_ty, key_ty) == Convention::Own;
+                    Instruction::Index { dst, obj_ty, key_ty, result_ty, .. } if *dst == t => {
+                        return crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty);
                     }
                     // A box built by coercing `Null` or a record into a union (`R` / `Null` -> `R | Null`; a
                     // String may alias, so is excluded) is a fresh +1 box when the box takes its own

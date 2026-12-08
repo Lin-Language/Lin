@@ -6,7 +6,7 @@
 //
 //   import { print, readLine, args, exit } from "std/io"
 import foreign "lin-runtime"
-  val lin_io_read_line: () => AnyVal
+  val lin_io_read_line: () => String | Null
   val lin_io_read_all: () => String
   val lin_io_lines: () => String[]
   val lin_io_print_err: (String) => Null

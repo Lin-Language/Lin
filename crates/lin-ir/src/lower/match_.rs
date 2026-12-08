@@ -883,6 +883,25 @@ pub(crate) fn lower_match(
     } else {
         raw_scrut
     };
+    // A raw (non-nullable) `SumNode` scrutinee whose `is R` arm cannot use the tag fast path falls
+    // back to the schema walk, which needs a boxed value: materialise it ONCE for the whole match
+    // (owned by the match scope), not once per arm.
+    if scrut_temp == raw_scrut
+        && crate::repr::sum_type_eligible(&scrut_ty)
+        && builder.temp_types.get(&scrut_temp).is_some_and(|t| *t == scrut_ty)
+        && arms.iter().any(|arm| match &arm.pattern {
+            TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
+                !matches!(target, Type::Map { .. }) && union_discriminator(&scrut_ty, target, named_defs).is_none()
+            }
+            _ => false,
+        })
+    {
+        let json_ty = Type::TypeVar(u32::MAX);
+        let boxed = builder.alloc_temp(json_ty.clone());
+        builder.emit(Instruction::Coerce { dst: boxed, src: scrut_temp, from_ty: scrut_ty.clone(), to_ty: json_ty.clone() });
+        builder.register_owned(boxed, json_ty);
+        builder.sum_scrut_box.insert(scrut_temp, boxed);
+    }
     let merge_block = builder.alloc_block("match_merge");
     let result_dst = builder.alloc_temp(result_type.clone());
     // Collect (arm_result, predecessor_block) for a Phi in the merge block — a shared
@@ -1096,6 +1115,16 @@ pub(crate) fn lower_match(
                     Type::Null | Type::Str | Type::Array(_) | Type::Map { .. }
                     | Type::Object { sealed: false, .. });
             let nr_box_arm = nr_boxed_result && !branch_owned && arm_val != arm_raw && is_nullable_sealed_record(&arm_ty);
+            // A fresh sealed-scalar record literal coerced into a boxed union result (`{ "x": 1 }` into an `AnyVal`/union):
+            // the retaining boxer takes its OWN reference, so the arm's raw literal is still owned by this arm and must be
+            // released with it (the `if` lowering does the same); keeping it leaked the record per evaluation (#472).
+            let sealed_box_arm = !branch_owned
+                && !nr_boxed_result
+                && arm_val != arm_raw
+                && is_sealed_scalar_repr(&arm_ty)
+                && !crate::repr::sum_type_eligible(&arm_ty)
+                && is_union_ty(result_type)
+                && !crate::repr::sum_type_eligible(result_type);
             let nr_fresh_scalar_arm = nr_boxed_result
                 && !branch_owned
                 && arm_val != arm_raw
@@ -1116,7 +1145,7 @@ pub(crate) fn lower_match(
                 let mut k = vec![arm_val];
                 k.extend(reassigned_keep);
                 builder.pop_scope_releasing_keep(&k);
-            } else if nr_box_arm {
+            } else if nr_box_arm || sealed_box_arm {
                 // the box owns its own +1: release the arm's raw read with the arm
                 let mut k = vec![arm_val];
                 k.extend(reassigned_keep);
@@ -1320,10 +1349,13 @@ pub(crate) fn lower_match_pattern(
                 let cond = emit_discriminator(&disc, scrut, scrut_ty, builder);
                 return PatternTest::Cond(cond);
             }
+            // A raw `SumNode` scrutinee is not a `TaggedVal*`: `lower_match` materialised one boxed
+            // copy for the whole match (`sum_scrut_box`), walked here.
+            let val = builder.sum_scrut_box.get(&scrut).copied().unwrap_or(scrut);
             let dst = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::MatchesSchema {
                 dst,
-                val: scrut,
+                val,
                 target: target.clone(),
                 named_defs: named_defs.clone(),
             });

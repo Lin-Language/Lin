@@ -1,0 +1,3 @@
+__lin_fn_2: lin_box_bool=1 lin_panic=1
+main: lin_alloc=2 lin_array_alloc=2 lin_array_get=1 lin_array_get_tagged=5 lin_array_length=8 lin_array_push=2 lin_array_release=8 lin_box_int64=1 lin_box_str=1 lin_closure_release=2 lin_get_tag=3 lin_map_get=6 lin_map_release=3 lin_named_desc_same=3 lin_record_read_i64=6 lin_sealed_alloc=7 lin_sealed_drop_at_zero=4 lin_sealed_ptr_array_alloc=4 lin_sealed_ptr_array_push=3 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_release=6 lin_unbox_int32=6 lin_unbox_ptr=6 lin_union_force_to_map=3
+push$SObj_a_Int32_b_Int32: lin_sealed_drop_at_zero=1 lin_sealed_ptr_array_push=1
