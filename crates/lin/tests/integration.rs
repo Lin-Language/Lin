@@ -48005,6 +48005,54 @@ print(toString(h({ "a": "x", "b": 1 })))
     assert!(err2.contains(r#"Argument 1 has type { "b": Int32 }, expected { "a": Int32 | Null }"#), "unexpected error: {err2}");
 }
 
+// #505 review: an EMPTY named record (`type E = {}`) resolves sealed but is never packed (a packed
+// struct needs a field), so it is an open boxed object that may carry extra fields: not exact.
+// Covers a binding, a return annotation, and the hint naming the value's real fields.
+#[test]
+fn test_empty_named_record_does_not_fill_a_missing_optional_field() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type E = {}
+type P = { "a": Int32 | Null }
+val f = (p: P): Int32 => p["a"] ?? 0
+val e: E = { "a": "hello" }
+print(toString(f(e)))
+"#);
+    assert!(err.contains("Argument 1 has type E, expected P"), "unexpected error: {err}");
+    assert!(err.contains("open record type"), "missing explanation: {err}");
+    let err2 = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type E = {}
+type P = { "a": Int32 | Null }
+val f = (p: P): Int32 => p["a"] ?? 0
+val g = (o: {}): E => o
+print(toString(f(g({ "a": "hello" }))))
+"#);
+    assert!(err2.contains("Argument 1 has type E, expected P"), "unexpected error: {err2}");
+    let err3 = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "a": Int32 | Null, "b": Int32 }
+val f = (p: P): Int32 => p["a"] ?? 0
+val g = (m: { "b": Int32 }): Int32 => f(m)
+print(toString(g({ "b": 1 })))
+"#);
+    assert!(err3.contains(r#"`{ "b": v["b"] }`"#), "hint should list the value's fields: {err3}");
+}
+
+// #505 review: an `AnyVal` into a record needing a structured decode points at `T.fromJson` / `is`.
+#[test]
+fn test_anyval_into_record_hints_fromjson() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Opts = { "a": Int32 | Null }
+val f = (p: Opts): Int32 => p["a"] ?? 0
+val j: AnyVal = { "a": 1 }
+print(toString(f(j)))
+"#);
+    assert!(err.contains("Argument 1 has type AnyVal, expected Opts"), "unexpected error: {err}");
+    assert!(err.contains("`Opts.fromJson(v)`") && err.contains("`match v is Opts"), "missing hint: {err}");
+}
+
 // #492 / ADR-138: EXACT sources still fill missing optional fields with null: a record literal
 // (empty or not, as an argument, a default, or an annotated binding) and a sealed record (a
 // literal-typed `val`, a named record type), which holds exactly its type's fields.

@@ -300,8 +300,8 @@ fn compat_impl(
         // type is expected. See ADR-057 (sealed = representation-only).
         //
         // A missing field is allowed when the target field type includes Null AND the value is
-        // EXACT (ADR-138, #492): a sealed record (a packed struct holding exactly its type's
-        // fields: a wider value is projected into it, ADR-057) or a record literal (see
+        // EXACT (ADR-138, #492): a packed sealed record (holding exactly its type's fields: a
+        // wider value is projected into it, ADR-057; see `value_is_exact`) or a record literal (see
         // `is_compatible_record_literal`). An open (unsealed) record type may be a WIDENED view of a
         // record that does carry the field, with any type (`val e: {} = { "a": "hello" }` or an
         // `(o: { "b": Int32 })` parameter), so letting it fill `"a": Int32 | Null` would read a
@@ -309,7 +309,7 @@ fn compat_impl(
         (Type::Object { fields: value_fields, sealed: value_sealed, .. }, Type::Object { fields: target_fields, .. }) => {
             // Field values are ordinary values (`is_compatible_env` below): the literal exemption
             // covers only this record.
-            let exact = *value_sealed || exact_literal;
+            let exact = value_is_exact(value_type, *value_sealed, exact_literal);
             target_fields.iter().all(|(key, target_ty)| {
                 match value_fields.get(key) {
                     // Record fields are not converted either (ADR-093).
@@ -587,6 +587,26 @@ fn includes_null(t: &Type) -> bool {
 /// style "...because..."). Returns an EMPTY vec when no structural sub-part can be named beyond
 /// what the caller already prints (pure scalar-vs-scalar, or a leaf vs a union-of-leaves) — the
 /// caller then appends nothing, keeping such messages byte-identical to today.
+/// Is a record value EXACT (ADR-138): does it hold no fields beyond its type's? A record literal
+/// is, and so is a value that is physically PACKED, because a wider value is projected into a
+/// packed struct (ADR-057). `sealed` alone is not enough: an empty named record (`type E = {}`)
+/// resolves sealed but is never packed (`Type::sealed_fields`, the predicate codegen packs by,
+/// requires a field), so it stays a boxed object that may carry any extra fields.
+fn value_is_exact(value: &Type, sealed: bool, exact_literal: bool) -> bool {
+    exact_literal || (sealed && Type::sealed_fields(value).is_some())
+}
+
+/// The record literal the open-record hint suggests copying the value into: `{ "f": v["f"], ... }`
+/// over the given fields, or `{ ... }` when the value has none of the target's fields.
+fn record_copy_example<'a>(fields: impl Iterator<Item = &'a String>) -> String {
+    let parts: Vec<String> = fields.take(3).map(|f| format!("\"{f}\": v[\"{f}\"]")).collect();
+    if parts.is_empty() {
+        "{ ... }".to_string()
+    } else {
+        format!("{{ {} }}", parts.join(", "))
+    }
+}
+
 pub fn explain_incompatibility(
     value: &Type,
     target: &Type,
@@ -623,6 +643,25 @@ fn explain_walk(
             }
         }
         // Named without env or with params: no useful sub-explanation.
+        return;
+    }
+    // An `AnyVal` into a record that needs a structured decode (a required field, or an optional
+    // field of a checked type, ADR-045/ADR-138): point at the two ways to get there.
+    if matches!(value, Type::TypeVar(s) if *s == u32::MAX)
+        && !lenient_json
+        && requires_structured_decode(target, env, &mut 0)
+    {
+        // The display form (a named record's alias, without its module qualifier).
+        let name = matches!(target, Type::Named(_) | Type::Object { name: Some(_), .. }).then(|| target.to_string());
+        let hint = match name {
+            Some(n) => format!(
+                "an `AnyVal` value is not converted to `{n}` implicitly, as its fields are unchecked; decode it with `{n}.fromJson(v)` (an `Error` on a mismatch) or narrow it with `match v is {n} => ...`"
+            ),
+            None => format!(
+                "an `AnyVal` value is not converted to `{target}` implicitly, as its fields are unchecked; declare a named type for it and decode with `T.fromJson(v)` or narrow with `match v is T => ...`"
+            ),
+        };
+        out.push(hint);
         return;
     }
     if let Type::Named(n) = target {
@@ -680,7 +719,7 @@ fn explain_walk(
             Type::Object { fields: value_fields, sealed: value_sealed, .. },
             Type::Object { fields: target_fields, .. },
         ) => {
-            let exact = *value_sealed || exact_literal;
+            let exact = value_is_exact(value, *value_sealed, exact_literal);
             for (k, tf) in target_fields {
                 let value_field_ty = value_fields.get(k).cloned().unwrap_or(Type::Null);
                 if field_numeric_widened(&value_field_ty, tf) {
@@ -692,8 +731,9 @@ fn explain_walk(
                         continue;
                     }
                     // An open (unsealed, non-literal) value: ADR-138.
+                    let copy = record_copy_example(target_fields.keys().filter(|f| value_fields.contains_key(*f)));
                     out.push(format!(
-                        "the optional field \"{k}\" (type `{tf}`) is not in `{value}`, but `{value}` is an open record type: the value may be a wider record that does have a \"{k}\" of another type. Copy it into a record literal (e.g. `{{ \"b\": m[\"b\"] }}` listing the fields you need), pass a named-type value, or add \"{k}\" to the source's type"
+                        "the optional field \"{k}\" (type `{tf}`) is not in `{value}`, but `{value}` is an open record type: the value may be a wider record that does have a \"{k}\" of another type. Copy it into a record literal listing the fields you need (e.g. `{copy}` for a value `v`), pass a named-type value, or add \"{k}\" to the source's type"
                     ));
                     return;
                 }
