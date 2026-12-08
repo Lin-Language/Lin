@@ -47242,3 +47242,32 @@ match fromJson(T2, jm)
         assert_eq!(output, expected);
     }
 }
+
+/// #472: a function returning `AnyVal` whose match arms are object literals of different shapes coerced into a boxed
+/// union result leaked the arm's raw record (the retaining boxer takes its own reference, so the arm must release its own).
+/// Also covers an arm that returns an existing record (borrowed, must not be freed) alongside the literal arms.
+#[test]
+fn test_anyval_match_with_object_literal_arms_does_not_leak() {
+    let Some(out) = run_asan_case(r#"import { print } from "std/io"
+type P = { "x": Int32 }
+type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
+val g = (n: Int32, r: P): AnyVal =>
+  match n
+    is 1 => r
+    is 2 => { "x": n }
+    else => { "y": "s" }
+val h = (p: T2): AnyVal =>
+  match p
+    is Null => { "x": p }
+    else => { "x": 1 }
+val base: P = { "x": 7 }
+print(g(1, base))
+print(g(2, base))
+print(g(3, base))
+print(g(1, base))
+print(h(null))
+print(h({ "kind": "a", "v": 1 }))
+print(base)
+"#, true, true) else { return };
+    assert_eq!(out, vec![r#"{"x": 7}"#, r#"{"x": 2}"#, r#"{"y": "s"}"#, r#"{"x": 7}"#, r#"{"x": null}"#, r#"{"x": 1}"#, r#"{"x": 7}"#]);
+}
