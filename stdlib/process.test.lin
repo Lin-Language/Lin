@@ -6,8 +6,6 @@ import { username, homeDir, tempDir, uptime, loadAverage, memInfo } from "std/pr
 import { isDir } from "std/fs"
 import { length } from "std/array"
 
-// std/process over real subprocesses is deterministic. We run small `sh`/`printf`
-// commands, so this touches no stdin/TTY state and is CI-safe.
 // Return-shape helpers: read each wrapper's success value at its DECLARED type, so a wrong FFI return
 // annotation (e.g. a tagged array returned where a flat `Float64[]` is promised) fails here.
 val strLen = (r: String | Error): Int32 =>
@@ -20,8 +18,8 @@ val secs = (r: Int64 | Error): Int64 =>
     is Error => -1
     else => r + 0
 
-// Is every load-average element a sane reading? A real reading is 0 or a multiple of 1/2048 (>= 0.0004);
-// reading a tagged array as a flat Float64[] yields denormals/garbage instead. `true` when unavailable.
+// Is a load-average element a sane reading? The kernel reports multiples of 1/2048, so a real reading is
+// 0 or at least 0.0004; reading a tagged array as a flat Float64[] yields a denormal instead.
 val sane = (x: Float64): Boolean =>
   x == 0.0 || (x >= 0.0004 && x < 100000.0)
 
@@ -30,6 +28,8 @@ val loadSane = (r: Float64[] | Error): Boolean =>
     is Error => true
     else => sane(r[0]) && sane(r[1]) && sane(r[2])
 
+// std/process over real subprocesses is deterministic. We run small `sh`/`printf`
+// commands, so this touches no stdin/TTY state and is CI-safe.
 val s = suite("std/process", [
   // --- streaming: spawn / readStdout / wait ---
   test("spawn + readStdout returns the child's output bytes", () =>
@@ -240,14 +240,14 @@ val osSuite = suite("std/process", [
     )
   ]),
 
-  test("return shapes: hostname/username/homeDir are real Strings (or Error)", () => [
-    expect(strLen(hostname()) != 0).toBe(true),
-    expect(strLen(username()) != 0).toBe(true),
-    expect(strLen(homeDir()) != 0).toBe(true)
+  test("return shapes: hostname/username/homeDir are real, non-empty Strings", () => [
+    expect(strLen(hostname()) > 0).toBe(true),
+    expect(strLen(username()) > 0).toBe(true),
+    expect(strLen(homeDir()) > 0).toBe(true)
   ]),
 
-  test("return shape: uptime is an Int64 read back as a number (or Error)", () => [
-    expect(secs(uptime()) != 0).toBe(true),
+  test("return shape: uptime is an Int64 read back as a positive number of seconds", () => [
+    expect(secs(uptime()) > 0).toBe(true),
     expect(secs(uptime()) < 1000000000).toBe(true)
   ]),
 

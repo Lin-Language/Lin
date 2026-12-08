@@ -33,6 +33,14 @@ val byteSum = (r: UInt8[] | Error): Int32 =>
       val b: Int32 = r[1]
       a + b
 
+// Best-effort removal of a test artifact (file or directory); the result is ignored.
+val rmQuietly = (path: String | Error): Null =>
+  match path
+    is Error => null
+    else =>
+      rm(path, { "recursive": true })
+      null
+
 val nullOrError = (r: Null | Error): String =>
   match r
     is Error => "error"
@@ -45,7 +53,7 @@ val s = suite("std/fs", [
     "/tmp/lin_test_fs_shape.txt".writeFile("abcd")
     val tf = tempFile(null)
     val td = tempDir()
-    [
+    val results = [
       expect(strLen(readFile("/tmp/lin_test_fs_shape.txt"))).toBe(4),
       expect(strLen(realpath("/tmp/lin_test_fs_shape.txt")) > 0).toBe(true),
       expect(strLen(tf) > 0).toBe(true),
@@ -54,16 +62,22 @@ val s = suite("std/fs", [
       expect(strLen(realpath("/nonexistent/lin/shape"))).toBe(-1),
       expect(strLen(readlink("/tmp/lin_test_fs_shape.txt"))).toBe(-1)
     ]
+    rmQuietly("/tmp/lin_test_fs_shape.txt")
+    rmQuietly(tf)
+    rmQuietly(td)
+    results
   ),
 
   test("String[] | Error wrappers return a real String array and an Error on failure", () =>
     "/tmp/lin_test_fs_shape_lines.txt".writeLines(["one", "two"])
-    [
+    val results = [
       expect(firstOf(readLines("/tmp/lin_test_fs_shape_lines.txt"))).toBe("one!"),
       expect(firstOf(readLines("/nonexistent/lin/shape"))).toBe("ERR"),
       expect(firstOf(ls("/tmp/lin_test_fs_shape_lines_nodir", null))).toBe("ERR"),
       expect(firstOf(glob("/nonexistent/lin/shape/*.txt"))).toBe("EMPTY")
     ]
+    rmQuietly("/tmp/lin_test_fs_shape_lines.txt")
+    results
   ),
 
   test("ls and glob return typed String arrays on success", () =>
@@ -83,10 +97,12 @@ val s = suite("std/fs", [
 
   test("UInt8[] | Error: readFileBytes returns a flat byte array and an Error on failure", () =>
     "/tmp/lin_test_fs_shape.bin".writeFileBytes([3, 4, 5])
-    [
+    val results = [
       expect(byteSum(readFileBytes("/tmp/lin_test_fs_shape.bin"))).toBe(7),
       expect(byteSum(readFileBytes("/nonexistent/lin/shape.bin"))).toBe(-1)
     ]
+    rmQuietly("/tmp/lin_test_fs_shape.bin")
+    results
   ),
 
   test("Null | Error wrappers return null on success and an Error on failure", () =>

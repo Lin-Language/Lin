@@ -21,7 +21,7 @@ import foreign "lin-runtime"
   val lin_os_home_dir: () => String | Error
   val lin_os_temp_dir: () => String
   val lin_os_uptime: () => Int64 | Error
-  val lin_os_load_average: () => AnyVal
+  val lin_os_load_average: () => Float64[] | Error
   val lin_os_mem_info: () => AnyVal
   val lin_process_shell: (String) => AnyVal
   val lin_process_cwd: () => String
@@ -177,16 +177,7 @@ export val uptime = (): Int64 | Error =>
 //   load-average concept (e.g. Windows) — treat the Error as "not available", not a transient
 //   failure.
 export val loadAverage = (): Float64[] | Error =>
-  // The runtime returns a TAGGED array of boxed Float64s, not the flat `Float64[]` this signature
-  // promises, so rebuild it element by element (returning it as-is read back as garbage).
-  val r = lin_os_load_average()
-  if r is Error then
-    { "type": r["type"], "message": r["message"] }
-  else
-    val one: Float64 = r[0]
-    val five: Float64 = r[1]
-    val fifteen: Float64 = r[2]
-    [one, five, fifteen]
+  lin_os_load_average()
 
 // A snapshot of physical memory, in bytes.
 // @returns a MemInfo with `total` (installed RAM) and `free` (memory the OS reports as

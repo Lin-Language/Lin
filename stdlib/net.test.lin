@@ -55,6 +55,8 @@ val s = suite("std/net", [
     udpClose(first)
     tcpClose(lis)
     [
+      expect(first >= 0).toBe(true),
+      expect(lis >= 0).toBe(true),
       expect(again is Error).toBe(true),
       expect(lisAgain is Error).toBe(true)
     ]
@@ -70,6 +72,8 @@ val s = suite("std/net", [
     udpClose(sock)
     tcpClose(lis)
     [
+      expect(sock >= 0).toBe(true),
+      expect(lis >= 0).toBe(true),
       expect(okUdp == null).toBe(true),
       expect(okTcp == null).toBe(true),
       expect(badUdp is Error).toBe(true),
