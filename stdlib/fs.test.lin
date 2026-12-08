@@ -4,6 +4,9 @@ import { length } from "std/array"
 import { readFile, writeFile, appendFile, readLines, readJson, writeJson, exists, isFile, isDir, stat, ls, mkdir, rm, cp, mv, readFileBytes, writeFileBytes, writeLines } from "std/fs"
 import { glob, withTempFile, withTempDir, tempFile, tempDir, chmod, symlink, readlink, isSymlink, lstat, touch, realpath } from "std/fs"
 
+// An `Error` that also names the path it is about (what the cleanup test returns).
+type PathError = { "type": "error", "message": String, "path": String }
+
 val tmpRead = "/tmp/lin_test_fs_read.txt"
 val tmpExists = "/tmp/lin_test_fs_exists.txt"
 val tmpAppend = "/tmp/lin_test_fs_append.txt"
@@ -606,7 +609,7 @@ val s = suite("std/fs", [
   ),
 
   test("withTempFile cleans up even when fn returns an Error", () =>
-    val pathCell = withTempFile((tmp: String): AnyVal =>
+    val pathCell = withTempFile((tmp: String): PathError =>
       tmp.writeFile("x")
       {
         "type": "error",
