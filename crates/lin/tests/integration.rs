@@ -47138,3 +47138,29 @@ print(toString(total))
         }
     }
 }
+
+/// #459: a sealed record read through a runtime key returns a fresh +1 box (codegen clones the slot of the
+/// materialised map). The exact ownership verifier must model it as owned, and the box must not leak.
+#[test]
+fn test_sealed_dynamic_key_index_is_owned_under_exact_and_asan() {
+    let src = r#"import { print } from "std/io"
+type Person = { "name": String, "age": Int32 }
+val wide = { "name": "Doris", "age": 70, "wisdom": true }
+val p: Person = wide
+val present = "name"
+val absent = "wisdom"
+print(p[present])
+print(if p[absent] == null then "dyn-absent" else "dyn-present")
+val read = (r: Person, k: String): AnyVal => r[k]
+var n = 0
+range(0, 20).for(i => n = n + (if read(p, "age") == 70 then 1 else 0))
+print("${n}")
+"#;
+    let src = src.replace("import { print }", "import { range, for } from \"std/iter\"\nimport { print }");
+    let expected = vec!["Doris", "dyn-absent", "20"];
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(&src, asan, asan) {
+            assert_eq!(output, expected);
+        }
+    }
+}

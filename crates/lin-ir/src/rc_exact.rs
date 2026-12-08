@@ -657,6 +657,13 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         return true;
     }
     if lin_check::classify::classify(result_ty).is_boxed_union() {
+        // A packed sealed record that still reaches `Index` is read through a RUNTIME key (a constant
+        // key was fused to a field read): codegen materialises it to a map, looks the key up and CLONES
+        // the slot into a fresh +1 box (`compile_ir_index`, `sealed_dynk_clone`). The lowerer registers
+        // it owned on the same condition (`lower::expr`, `obj_ty_is_sealed && is_union_ty(result)`).
+        if crate::lower::is_sealed_scalar_repr(obj_ty) {
+            return true;
+        }
         return index_result_convention(obj_ty, key_ty) == Convention::Own;
     }
     (is_sealed_scalar_repr(result_ty) && index_result_convention(obj_ty, key_ty) == Convention::Own)
