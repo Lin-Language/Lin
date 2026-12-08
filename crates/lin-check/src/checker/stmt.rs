@@ -163,7 +163,17 @@ impl Checker {
                                 "a generic function literal cannot be bound to a concrete function type annotation",
                             ).with_help("drop the annotation (the generic function infers its own type) or make the literal non-generic".to_string()));
                         }
-                        self.infer_function(type_params, params, return_type, body, *span, Some(name), sig.as_ref().map(|(p, r)| (p.as_slice(), r)))?
+                        let typed = self.infer_function(type_params, params, return_type, body, *span, Some(name), sig.as_ref().map(|(p, r)| (p.as_slice(), r)))?;
+                        // A function literal must not widen to `AnyVal` (as a named function must not: `compat`'s
+                        // Function -> AnyVal rule): called back through the `AnyVal` its arguments are never checked
+                        // against the signature (#468, #473).
+                        if expected.as_ref().is_some_and(|t| t.is_any_val()) && matches!(typed.ty(), Type::Function { .. }) {
+                            return Err(Diagnostic::error(
+                                value.span(),
+                                format!("Expected type AnyVal, got {}", typed.ty()),
+                            ).with_help("annotate the binding with the function type, or drop the annotation".to_string()));
+                        }
+                        typed
                     }
                     _ => {
                         if let Some(ref hint_ty) = alloc_hint_elem {

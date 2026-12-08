@@ -47199,3 +47199,44 @@ match fromJson(T2, jm)
         assert_eq!(output, expected);
     }
 }
+
+/// #468 / #473: a function LITERAL bound to an `AnyVal` is rejected, as a named function already is. Called back through
+/// the `AnyVal` its arguments are never checked against the signature: the module-level form segfaulted (#468) and
+/// `h("str")` on a `(Int32) => Int32` returned garbage integers (#473).
+#[test]
+fn test_a_function_literal_cannot_be_bound_to_anyval() {
+    let global = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val apply = (f: (AnyVal) => AnyVal, x: AnyVal): AnyVal => f(x)
+
+val f: AnyVal = (x: AnyVal): AnyVal => x
+print(toString(apply(f, 5)))
+"#);
+    assert!(global.contains("Expected type AnyVal, got (AnyVal) => AnyVal"), "unexpected error: {global}");
+    let typed = run_expect_err(r#"import { print } from "std/io"
+val h: AnyVal = (y: Int32): Int32 => y + 1
+print("unreachable")
+"#);
+    assert!(typed.contains("Expected type AnyVal, got (Int32) => Int32"), "unexpected error: {typed}");
+    let in_fn = run_expect_err(r#"import { print } from "std/io"
+val main = (): Null =>
+  val h: AnyVal = (y: Int32): Int32 => y + 1
+  print("unreachable")
+"#);
+    assert!(in_fn.contains("Expected type AnyVal"), "unexpected error: {in_fn}");
+}
+
+/// The supported spelling of #468: bind the function at its own type and pass it to the function-typed parameter.
+#[test]
+fn test_a_typed_function_value_passed_to_a_function_parameter_runs() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val apply = (f: (AnyVal) => AnyVal, x: AnyVal): AnyVal => f(x)
+
+val f = (x: AnyVal): AnyVal => x
+print(toString(apply(f, 5)))
+"#);
+    assert_eq!(out, vec!["5"]);
+}
