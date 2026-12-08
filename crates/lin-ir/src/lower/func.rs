@@ -743,6 +743,16 @@ pub(crate) fn lower_function_expr_with_id(
         && is_sealed_scalar_repr(&body_ty)
         && matches!(effective_ret, Type::Object { .. })
         && !is_sealed_scalar_repr(&effective_ret);
+    // BOXED OBJECT -> SUM: a concrete boxed object body (a sum-typed literal that fell back from the
+    // `SumNode` fast path, e.g. one with a spread) returned as a declared unboxed sum is PROJECTED
+    // into a fresh `SumNode` (`sumnode_project_from_boxed`, a deep copy). `ret_temp` does not alias
+    // `raw_ret`, so the object keeps its own +1 and must be released at scope exit, not kept (it
+    // leaked the object and everything it retained on every call, #453).
+    let sum_projection_from_object = ret_coerced
+        && !is_union_ty(&body_ty)
+        && is_rc_type(&body_ty)
+        && !crate::repr::sum_type_eligible(&body_ty)
+        && crate::repr::sum_type_eligible(&effective_ret);
     let return_keep: Vec<Temp> = if void_ret {
         // A void (`: Null`/`Never`) function emits `Return(None)` — the body value is NOT returned.
         // Keep NOTHING, so an OWNED heap body value (now possible since a `: Null` body may be any
@@ -758,6 +768,7 @@ pub(crate) fn lower_function_expr_with_id(
         || nullable_record_boxed_return
         || sealed_record_boxed_return
         || sealed_to_boxed_object_return
+        || sum_projection_from_object
     {
         // For these cases `raw_ret` does not alias `ret_temp`: release it via scope-exit. For
         // `sealed_array_projection_from_union`, `raw_ret` is a union box whose full release
