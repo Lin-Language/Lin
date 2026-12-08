@@ -48325,3 +48325,96 @@ print(f(true))
     assert!(out.status.success(), "binary failed");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"a\": \"b\"}\n{}\n");
 }
+
+/// #507: an anon-layout specialisation (`(o: { "b": Int32 }) => o` called with a wider packed record)
+/// returns the function's declared open record, not the caller's packed layout. It used to hand back
+/// the packed `{ "b", "a" }` struct to call sites typed as a boxed `{ "b": Int32 }` object, so every
+/// store into a sealed slot (a local / global / captured `var`, an `if` join, an array literal, a map
+/// value, `push`, a binding, a return) read it as the wrong representation and segfaulted.
+const OPEN_INTO_PACKED_507: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type P = { "b": Int32 }
+val id = (o: { "b": Int32 }) => o
+val x = id({ "b": 1, "a": "s" })
+print(toString(x["b"]))
+var g: P = { "b": 0 }
+g = id({ "b": 2, "a": "s" })
+print(toString(g["b"]))
+val f = (): Int32 =>
+  var l: P = { "b": 0 }
+  l = id({ "b": 3, "a": "s" })
+  l["b"]
+print(toString(f()))
+val cap = (): Int32 =>
+  var c: P = { "b": 0 }
+  val set = () =>
+    c = id({ "b": 4, "a": "s" })
+  set()
+  c["b"]
+print(toString(cap()))
+val t = true
+val j: P = if t then id({ "b": 5, "a": "s" }) else { "b": 0 }
+print(toString(j["b"]))
+val arr: P[] = [{ "b": 0 }, id({ "b": 6, "a": "s" })]
+print(toString(arr[1]["b"]))
+val m: { String: P } = {}
+m["k"] = id({ "b": 7, "a": "s" })
+val mk2: P = m["k"]
+print(toString(mk2["b"]))
+val ps: P[] = []
+ps.push(id({ "b": 8, "a": "s" }))
+print(toString(ps[0]["b"]))
+val r = (): P => id({ "b": 9, "a": "s" })
+print(toString(r()["b"]))
+val same = id({ "b": 10 })
+print(toString(same["b"]))
+val mk = (o: { "b": Int32 }) => () => o
+print(toString(mk({ "b": 11, "a": "s" })()["b"]))
+var w = { "b": 1 }
+w = id({ "b": 12, "a": "s" })
+val k = if t then id({ "b": 13, "a": "x" }) else { "b": 3 }
+val arr2 = [{ "b": 4 }, id({ "b": 14, "a": "y" })]
+print(toString(w["b"] + k["b"] + arr2[1]["b"]))
+"#;
+
+#[test]
+fn test_open_record_result_stored_into_sealed_slots() {
+    let expected: Vec<String> = (1..=11).map(|n| n.to_string()).chain(["39".to_string()]).collect();
+    assert_eq!(run(OPEN_INTO_PACKED_507), expected);
+    assert_eq!(run_env(OPEN_INTO_PACKED_507, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(OPEN_INTO_PACKED_507, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #507: the specialisation's boxed result and each sealed-slot projection of it are released.
+#[test]
+fn test_open_record_result_stored_into_sealed_slots_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+import {{ push }} from "std/array"
+type P = {{ "b": Int32 }}
+val id = (o: {{ "b": Int32 }}) => o
+var g: P = {{ "b": 0 }}
+val m: {{ String: P }} = {{}}
+range(0, {n}).for(i =>
+  var l: P = {{ "b": 0 }}
+  l = id({{ "b": i, "a": "s" }})
+  g = id({{ "b": i, "a": "s" }})
+  val set = () =>
+    l = id({{ "b": i, "a": "s" }})
+  set()
+  val j: P = if i % 2 == 0 then id({{ "b": i, "a": "s" }}) else {{ "b": 0 }}
+  val arr: P[] = [{{ "b": 0 }}, id({{ "b": i, "a": "s" }})]
+  m["k"] = id({{ "b": i, "a": "s" }})
+  val ps: P[] = []
+  ps.push(id({{ "b": i, "a": "s" }}))
+  l["b"] + j["b"] + arr[1]["b"] + ps[0]["b"] + g["b"]
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "open507_a"),
+        live_allocs_with_leak_runtime(&prog(240), "open507_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}

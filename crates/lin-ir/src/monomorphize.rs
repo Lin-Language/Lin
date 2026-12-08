@@ -1193,10 +1193,22 @@ fn monomorphize_inner(
         } else {
             HashMap::new()
         };
+        // The callers' view of the result: every call repointed here keeps its original result type.
+        let original_ret = if let TypedExpr::Function { ret_type, .. } = &func { Some(ret_type.clone()) } else { None };
         // Substitute the anon types throughout the body.
         subst_expr_anon(&mut func, &anon_subs);
-        if let TypedExpr::Function { name, body, .. } = &mut func {
+        if let TypedExpr::Function { name, body, ret_type, .. } = &mut func {
             *name = Some(spec_name.clone());
+            // The specialisation RETURNS the original (open) result type, not the substituted one (#507).
+            // Only the parameters take the caller's concrete layout; a result mentioning an anon param
+            // type (`(o: { "b": Int32 }) => o`) would otherwise hand back the caller's packed
+            // `{ "b", "a" }` struct to call sites typed (and lowered) as a boxed `{ "b": Int32 }`
+            // object, and every later conversion (a `var`/`if`/array store into a sealed slot, a
+            // field read) would read the packed struct as a `LinObject`. With the original type the
+            // function's return lowering converts the body value at the boundary (`conv::boundary`).
+            if let Some(orig) = original_ret {
+                *ret_type = orig;
+            }
             // Rename inner named functions (nested closures/lambdas) with the spec's layout
             // suffix so they get distinct LLVM symbol names from the original body's inner
             // functions. Without this, the spec's `val get = () => …` and the original's `val
@@ -2698,7 +2710,9 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         }
                     };
                     // Repoint the call to the specialisation. The specialised function's param types
-                    // ARE the concrete arg types, so no coercion is inserted by lower_coerce_arg.
+                    // ARE the concrete arg types, so no coercion is inserted by lower_coerce_arg. Its
+                    // return type is the original one (see the anon worklist drain), so the call's
+                    // result type is unchanged.
                     let anon_fn = &state.anon_fns[&fn_slot];
                     let TypedExpr::Function { params, ret_type, .. } = &anon_fn.func else { return };
                     // Build the specialised param types (anon params replaced by concrete, rest unchanged).
