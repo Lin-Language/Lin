@@ -5,7 +5,7 @@ use inkwell::{AddressSpace, IntPredicate};
 use lin_check::types::Type;
 use lin_ir::ir as lir;
 use super::Codegen;
-use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP, TAG_FLOAT32, TAG_FLOAT64};
+use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP, TAG_FLOAT32, TAG_FLOAT64, TAG_BIGNUM, TAG_DECIMAL, TAG_TAR_ENTRY};
 
 impl<'ctx> Codegen<'ctx> {
     pub(crate) fn compile_ir_is_type(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
@@ -40,6 +40,10 @@ impl<'ctx> Codegen<'ctx> {
                 return self.builder.int_truncate_or_bit_cast(r, bool_ty, "ir_is_smap_b");
             }
         }
+        // `is <Opaque>` (ADR-132): a real runtime test on the handle's kind / tag.
+        if let Type::Opaque(_) = ty {
+            return self.compile_ir_is_opaque(val, ty);
+        }
         let tag = self
             .builder
             .call(self.rt.get_tag, &[val.into()], "ir_tag")
@@ -56,12 +60,50 @@ impl<'ctx> Codegen<'ctx> {
                 if matches!(m, Type::TypeVar(_) | Type::Union(_)) {
                     continue;
                 }
-                let eq = self.compile_ir_is_type_single(tag, m);
+                let eq = if let Type::Opaque(_) = m {
+                    self.compile_ir_is_opaque(val, m)
+                } else {
+                    self.compile_ir_is_type_single(tag, m)
+                };
                 acc = self.builder.or(acc, eq, "ir_is_union_acc");
             }
             return acc;
         }
         self.compile_ir_is_type_single(tag, ty)
+    }
+
+    /// `is <Opaque>`: `Worker` / `ThreadPool` are both `TAG_HANDLE` boxes told apart by the kind word
+    /// in the handle header (`lin_is_handle_kind`); `BigInt` / `Decimal` / `TarEntry` have their own
+    /// tag. (The checker rejects `is` on any other opaque type, so none reaches here.)
+    fn compile_ir_is_opaque(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
+        let bool_ty = self.context.bool_type();
+        let Type::Opaque(id) = ty else { return bool_ty.const_zero() };
+        let i8_ty = self.context.i8_type();
+        let kind = match Type::decl_display_name(id) {
+            "ThreadPool" => Some(1u64),
+            "Worker" => Some(2u64),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let f = self.get_or_declare_fn(
+                "lin_is_handle_kind",
+                i8_ty.fn_type(&[ptr_ty.into(), self.context.i32_type().into()], false),
+            );
+            let r = self.builder
+                .call(f, &[val.into(), self.context.i32_type().const_int(kind, false).into()], "ir_is_handle")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            return self.builder.int_truncate_or_bit_cast(r, bool_ty, "ir_is_handle_b");
+        }
+        let want = match Type::decl_display_name(id) {
+            "BigInt" => TAG_BIGNUM,
+            "Decimal" => TAG_DECIMAL,
+            "TarEntry" => TAG_TAR_ENTRY,
+            _ => return bool_ty.const_zero(),
+        };
+        let tag = self.builder.call(self.rt.get_tag, &[val.into()], "ir_tag")
+            .try_as_basic_value().unwrap_basic().into_int_value();
+        self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(want as u64, false), "ir_is_opq")
     }
 
     /// Test a single concrete type `ty` against an already-extracted tag integer. Returns an i1.
