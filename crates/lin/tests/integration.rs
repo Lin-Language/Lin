@@ -48151,3 +48151,58 @@ print("${toString(isNullP(s))} ${toString(isStrP(a))}")
         assert_eq!(output, expected);
     }
 }
+
+// #505 review (ADR-138): sources that are NOT exact must not fill a missing optional field.
+// Each of these compiled on the first version of the fix and read the String "hello" as an Int32.
+#[test]
+fn test_inexact_record_sources_do_not_fill_a_missing_optional_field() {
+    let pre = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val e: {} = { "a": "hello" }
+"#;
+    let cases: [(&str, &str); 5] = [
+        // A spreading literal copies an open value's fields, so it is not exact.
+        (r#"type T = { "a": Int32 | Null }
+val p: T = { ...e }
+print(toString(p["a"] ?? 0))
+"#, "Expected type T, got {}"),
+        (r#"val f = (m: { "a": Int32 | Null } | Null): Int32 => if m == null then 0 else m["a"] ?? 0
+print(toString(f({ ...e })))
+"#, "Argument 1 has type {}"),
+        // Exactness covers only the literal itself, not a value nested in it (a map value here).
+        (r#"val f = (m: { String: { "a": Int32 | Null } } | Null): Int32 => 0
+val k = "key"
+print(toString(f({ [k]: e })))
+"#, "Argument 1 has type { String: {} }"),
+        // A destructuring `...rest` is an untyped (AnyVal) record that keeps the source's extra fields.
+        (r#"val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+val w = (o: { "x": Int32 }): Int32 =>
+  val { "x": x, ...rest } = o
+  f(rest) + x
+print(toString(w({ "x": 1, "a": "hello" })))
+"#, "Argument 1 has type AnyVal"),
+        // The open-record hint suggests copying into a literal.
+        (r#"val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+print(toString(f(e)))
+"#, "Copy it into a record literal"),
+    ];
+    for (body, want) in cases {
+        let err = run_expect_err(&format!("{pre}{body}"));
+        assert!(err.contains(want), "expected `{want}` in: {err}");
+    }
+}
+
+// #505 review (ADR-138): a record literal is exact for overload selection too, so `g({})` picks
+// the record overload (it was "no matching overload").
+#[test]
+fn test_overloaded_call_accepts_a_literal_omitting_an_optional_field() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val g = (o: { "a": Int32 | Null }): Int32 => o["a"] ?? 9
+val g = (o: Int32): Int32 => o
+print(toString(g({})))
+print(toString(g({ "a": 3 })))
+print(toString(g(4)))
+"#);
+    assert_eq!(out, vec!["9", "3", "4"]);
+}

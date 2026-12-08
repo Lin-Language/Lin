@@ -1869,10 +1869,20 @@ impl Checker {
         // An argument that failed inference on its own (e.g. an undefined variable) has a genuine
         // error independent of the overload: if selection can't proceed, report THAT instead of a
         // misleading "no matching overload" (#85).
-        match self.select_overload(&candidates, &arg_tys, partial, name, span) {
+        // A record-literal argument is exact (ADR-138): `g({})` fits a `{ "a": Int32 | Null }`
+        // overload, as it does when the call is not overloaded.
+        let arg_exact: Vec<bool> = args.iter().map(Self::is_exact_record_literal).collect();
+        match self.select_overload(&candidates, &arg_tys, &arg_exact, partial, name, span) {
             Err(_) if arg_diag.is_some() => Err(arg_diag.unwrap()),
             r => r,
         }
+    }
+
+    /// Overload applicability of one argument: `arg_compatible`, or for an exact record literal
+    /// (`exact`) the literal rule of ADR-138, so an omitted field may fill an optional parameter field.
+    fn overload_arg_compatible(&self, at: &Type, param: &Type, exact: bool) -> bool {
+        self.arg_compatible(at, param)
+            || (exact && crate::compat::is_compatible_record_literal(at, param, Some(&self.env), self.lenient_json))
     }
 
     /// Pure overload-resolution core (ADR-074): pick the unique most-specific applicable candidate.
@@ -1880,6 +1890,7 @@ impl Checker {
         &self,
         candidates: &[(usize, Type)],
         arg_tys: &[Option<Type>],
+        arg_exact: &[bool],
         partial: bool,
         name: &str,
         span: Span,
@@ -1908,9 +1919,9 @@ impl Checker {
                         super::helpers::collect_type_subs(param, at, &mut subs);
                     }
                 }
-                arg_tys.iter().zip(params.iter()).all(|(arg, param)| match arg {
+                arg_tys.iter().zip(params.iter()).enumerate().all(|(i, (arg, param))| match arg {
                     Some(at) => {
-                        self.arg_compatible(at, param)
+                        self.overload_arg_compatible(at, param, arg_exact.get(i).copied().unwrap_or(false))
                             || (matches!(param, Type::Map { .. })
                                 && self.arg_compatible(at, &apply_type_subs(param, &subs)))
                     }
@@ -1937,9 +1948,9 @@ impl Checker {
                     if n > params.len() || (!partial && n < *required) {
                         return false;
                     }
-                    arg_tys.iter().zip(params.iter()).all(|(a, param)| match a {
+                    arg_tys.iter().zip(params.iter()).enumerate().all(|(j, (a, param))| match a {
                         Some(at) if at.is_any_val() => true,
-                        Some(at) => self.arg_compatible(at, param),
+                        Some(at) => self.overload_arg_compatible(at, param, arg_exact.get(j).copied().unwrap_or(false)),
                         None => matches!(param, Type::Function { .. }),
                     })
                 })

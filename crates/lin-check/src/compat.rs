@@ -1,22 +1,6 @@
 use crate::env::TypeEnv;
 use crate::types::Type;
 
-thread_local! {
-    /// Set while the value being checked is a record LITERAL (see [`with_exact_record_source`]).
-    static EXACT_RECORD_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Run `f` with the top-level record value treated as EXACT: it is a record literal, so it
-/// carries no field beyond the ones its type lists, and a field missing from it is truly absent
-/// (`Null` when read). Only the outermost record compare uses this: its field values are checked
-/// as ordinary (possibly widened) values. See the Object arm of [`is_compatible_env`] (#492).
-pub fn with_exact_record_source<R>(f: impl FnOnce() -> R) -> R {
-    let prev = EXACT_RECORD_SOURCE.with(|c| c.replace(true));
-    let r = f();
-    EXACT_RECORD_SOURCE.with(|c| c.set(prev));
-    r
-}
-
 /// Check if `value_type` is structurally compatible with `target_type`.
 /// This implements the `has`-style compatibility used for function arguments and assignments.
 /// Named types are not unfolded here; use `is_compatible_env` when an env is available.
@@ -37,6 +21,26 @@ pub fn is_compatible_env(
     env: Option<&TypeEnv>,
     lenient_json: bool,
     depth: &mut usize,
+) -> bool {
+    compat_impl(value_type, target_type, env, lenient_json, depth, false)
+}
+
+/// [`is_compatible_env`] for a value that is a record LITERAL (no spread) at the point it is
+/// checked: the literal is EXACT, so a field it omits is truly absent and may fill a target field
+/// whose type includes `Null` (ADR-138). Exactness covers only the literal's own record: it is
+/// kept while the TARGET is unfolded (a `Named` alias, a union's members) and dropped for every
+/// nested value (fields, map values, ...), which are ordinary, possibly widened values.
+pub fn is_compatible_record_literal(value_type: &Type, target_type: &Type, env: Option<&TypeEnv>, lenient_json: bool) -> bool {
+    compat_impl(value_type, target_type, env, lenient_json, &mut 0, true)
+}
+
+fn compat_impl(
+    value_type: &Type,
+    target_type: &Type,
+    env: Option<&TypeEnv>,
+    lenient_json: bool,
+    depth: &mut usize,
+    exact_literal: bool,
 ) -> bool {
     // Guard against infinite recursion in deeply nested recursive types.
     if *depth > 32 {
@@ -67,7 +71,7 @@ pub fn is_compatible_env(
             if let Some(decl) = env.lookup_type(n) {
                 if decl.params.is_empty() {
                     *depth += 1;
-                    let result = is_compatible_env(value_type, &decl.body.clone(), Some(env), lenient_json, depth);
+                    let result = compat_impl(value_type, &decl.body.clone(), Some(env), lenient_json, depth, exact_literal);
                     *depth -= 1;
                     return result;
                 }
@@ -246,7 +250,7 @@ pub fn is_compatible_env(
 
         // Union on the target side: value must be compatible with at least one variant
         (value, Type::Union(variants)) => {
-            variants.iter().any(|v| is_compatible_env(value, v, env, lenient_json, depth))
+            variants.iter().any(|v| compat_impl(value, v, env, lenient_json, depth, exact_literal))
         }
 
         // Array covariance
@@ -298,15 +302,15 @@ pub fn is_compatible_env(
         // A missing field is allowed when the target field type includes Null AND the value is
         // EXACT (ADR-138, #492): a sealed record (a packed struct holding exactly its type's
         // fields: a wider value is projected into it, ADR-057) or a record literal (see
-        // `with_exact_record_source`). An open (unsealed) record type may be a WIDENED view of a
+        // `is_compatible_record_literal`). An open (unsealed) record type may be a WIDENED view of a
         // record that does carry the field, with any type (`val e: {} = { "a": "hello" }` or an
         // `(o: { "b": Int32 })` parameter), so letting it fill `"a": Int32 | Null` would read a
         // String as an Int32.
         (Type::Object { fields: value_fields, sealed: value_sealed, .. }, Type::Object { fields: target_fields, .. }) => {
-            let exact = *value_sealed || EXACT_RECORD_SOURCE.with(|c| c.get());
-            // Field values are ordinary values: the literal exemption covers only this record.
-            let prev = EXACT_RECORD_SOURCE.with(|c| c.replace(false));
-            let r = target_fields.iter().all(|(key, target_ty)| {
+            // Field values are ordinary values (`is_compatible_env` below): the literal exemption
+            // covers only this record.
+            let exact = *value_sealed || exact_literal;
+            target_fields.iter().all(|(key, target_ty)| {
                 match value_fields.get(key) {
                     // Record fields are not converted either (ADR-093).
                     Some(vt) if anyval_into_concrete(vt, target_ty, env) => false,
@@ -316,9 +320,7 @@ pub fn is_compatible_env(
                     Some(vt) => is_compatible_env(vt, target_ty, env, lenient_json, depth),
                     None => exact && is_compatible_env(&Type::Null, target_ty, env, lenient_json, depth),
                 }
-            });
-            EXACT_RECORD_SOURCE.with(|c| c.set(prev));
-            r
+            })
         }
 
         // Function compatibility: contravariant params, covariant return
@@ -531,7 +533,11 @@ fn requires_structured_decode(target: &Type, env: Option<&TypeEnv>, depth: &mut 
         return false;
     }
     match target {
-        Type::Object { fields, .. } => fields.values().any(|t| !includes_null(t)),
+        // A required field needs a decode. So does an optional field of a concrete type
+        // (ADR-138): an `AnyVal` record (a decoded value, a destructuring `...rest`) may carry that
+        // field with any type, and nothing checks it on the way in. Only a field that is itself
+        // dynamic (`AnyVal`, `AnyVal | Null`) or just `Null` can take an unchecked value.
+        Type::Object { fields, .. } => fields.values().any(|t| !includes_null(t) || !accepts_unchecked(t)),
         // A typed index-signature map (`{ String: T }`, ADR-055) is a structured decode target:
         // a raw `Json` must be decoded via `fromJson`/narrowing, never silently assigned (parity
         // with the §6.3 Json-conversion rule). NOTE: `Json -> Map` is now rejected unconditionally
@@ -556,6 +562,17 @@ fn requires_structured_decode(target: &Type, env: Option<&TypeEnv>, depth: &mut 
     }
 }
 
+/// True if any runtime value of an `AnyVal` record field is a valid `t`: `t` is `Null`, `AnyVal`,
+/// or a union of those (ADR-138).
+fn accepts_unchecked(t: &Type) -> bool {
+    match t {
+        Type::Null => true,
+        Type::TypeVar(n) => *n == u32::MAX,
+        Type::Union(vs) => vs.iter().all(accepts_unchecked) || vs.iter().any(|v| matches!(v, Type::TypeVar(n) if *n == u32::MAX)),
+        _ => false,
+    }
+}
+
 /// True if `t` is `Null`, or a union that includes `Null` (an optional field type).
 fn includes_null(t: &Type) -> bool {
     match t {
@@ -575,9 +592,10 @@ pub fn explain_incompatibility(
     target: &Type,
     env: Option<&TypeEnv>,
     lenient_json: bool,
+    exact_literal: bool,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
-    explain_walk(value, target, env, lenient_json, 0, &mut reasons);
+    explain_walk(value, target, env, lenient_json, 0, &mut reasons, exact_literal);
     reasons
 }
 
@@ -588,6 +606,7 @@ fn explain_walk(
     lenient_json: bool,
     depth: usize,
     out: &mut Vec<String>,
+    exact_literal: bool,
 ) {
     if depth > 32 {
         return;
@@ -598,7 +617,7 @@ fn explain_walk(
         if let Some(env) = env {
             if let Some(decl) = env.lookup_type(n) {
                 if decl.params.is_empty() {
-                    explain_walk(&decl.body.clone(), target, Some(env), lenient_json, depth + 1, out);
+                    explain_walk(&decl.body.clone(), target, Some(env), lenient_json, depth + 1, out, false);
                     return;
                 }
             }
@@ -610,7 +629,7 @@ fn explain_walk(
         if let Some(env) = env {
             if let Some(decl) = env.lookup_type(n) {
                 if decl.params.is_empty() {
-                    explain_walk(value, &decl.body.clone(), Some(env), lenient_json, depth + 1, out);
+                    explain_walk(value, &decl.body.clone(), Some(env), lenient_json, depth + 1, out, exact_literal);
                     return;
                 }
             }
@@ -640,7 +659,7 @@ fn explain_walk(
                             | Type::Iterator(_)
                     );
                     if is_structural {
-                        explain_walk(b, target, env, lenient_json, depth + 1, out);
+                        explain_walk(b, target, env, lenient_json, depth + 1, out, false);
                     }
                 }
             }
@@ -661,7 +680,7 @@ fn explain_walk(
             Type::Object { fields: value_fields, sealed: value_sealed, .. },
             Type::Object { fields: target_fields, .. },
         ) => {
-            let exact = *value_sealed || EXACT_RECORD_SOURCE.with(|c| c.replace(false));
+            let exact = *value_sealed || exact_literal;
             for (k, tf) in target_fields {
                 let value_field_ty = value_fields.get(k).cloned().unwrap_or(Type::Null);
                 if field_numeric_widened(&value_field_ty, tf) {
@@ -674,7 +693,7 @@ fn explain_walk(
                     }
                     // An open (unsealed, non-literal) value: ADR-138.
                     out.push(format!(
-                        "the optional field \"{k}\" (type `{tf}`) is not in `{value}`, but `{value}` is an open record type: the value may be a wider record that does have a \"{k}\" of another type. Pass a record literal or a named-type value, or add \"{k}\" to the source's type"
+                        "the optional field \"{k}\" (type `{tf}`) is not in `{value}`, but `{value}` is an open record type: the value may be a wider record that does have a \"{k}\" of another type. Copy it into a record literal (e.g. `{{ \"b\": m[\"b\"] }}` listing the fields you need), pass a named-type value, or add \"{k}\" to the source's type"
                     ));
                     return;
                 }
@@ -685,7 +704,7 @@ fn explain_walk(
                         ));
                     } else {
                         out.push(format!("field \"{k}\" doesn't match:"));
-                        explain_walk(&value_field_ty, tf, env, lenient_json, depth + 1, out);
+                        explain_walk(&value_field_ty, tf, env, lenient_json, depth + 1, out, false);
                     }
                     return;
                 }
@@ -707,7 +726,7 @@ fn explain_walk(
                     out.push(format!("a map of `AnyVal` values is not converted to `{v2}` values; decode it with `fromJson` or narrow each value (no implicit AnyVal -> concrete container coercion)"));
                 }
                 out.push("the map value type doesn't match:".to_string());
-                explain_walk(v1, v2, env, lenient_json, depth + 1, out);
+                explain_walk(v1, v2, env, lenient_json, depth + 1, out, false);
             }
         }
 
@@ -720,7 +739,7 @@ fn explain_walk(
                 out.push(format!("an `AnyVal` array is not converted to `{b}` elements; decode it with `fromJson` or narrow each element (no implicit AnyVal -> concrete container coercion)"));
             }
             out.push("the element type doesn't match:".to_string());
-            explain_walk(a, b, env, lenient_json, depth + 1, out);
+            explain_walk(a, b, env, lenient_json, depth + 1, out, false);
         }
 
         // FixedArray → Array: find the first element that doesn't match
@@ -730,7 +749,7 @@ fn explain_walk(
                 .find(|e| !is_compatible_env(e, elem_ty, env, lenient_json, &mut 0))
             {
                 out.push("the element type doesn't match:".to_string());
-                explain_walk(e, elem_ty, env, lenient_json, depth + 1, out);
+                explain_walk(e, elem_ty, env, lenient_json, depth + 1, out, false);
             }
         }
 
@@ -746,7 +765,7 @@ fn explain_walk(
                 for (i, (av, bv)) in a.iter().zip(b.iter()).enumerate() {
                     if !is_compatible_env(av, bv, env, lenient_json, &mut 0) {
                         out.push(format!("element {i} doesn't match:"));
-                        explain_walk(av, bv, env, lenient_json, depth + 1, out);
+                        explain_walk(av, bv, env, lenient_json, depth + 1, out, false);
                         return;
                     }
                 }
@@ -756,13 +775,13 @@ fn explain_walk(
         // Iterator / Iterator
         (Type::Iterator(a), Type::Iterator(b)) => {
             out.push("the element type doesn't match:".to_string());
-            explain_walk(a, b, env, lenient_json, depth + 1, out);
+            explain_walk(a, b, env, lenient_json, depth + 1, out, false);
         }
 
         // Iterator value vs Array target
         (Type::Iterator(v_elem), Type::Array(t_elem)) => {
             out.push("the element type doesn't match:".to_string());
-            explain_walk(v_elem, t_elem, env, lenient_json, depth + 1, out);
+            explain_walk(v_elem, t_elem, env, lenient_json, depth + 1, out, false);
         }
 
         // Both Function
@@ -782,14 +801,14 @@ fn explain_walk(
                 for (i, (vpi, tpi)) in vp.iter().zip(tp.iter()).enumerate() {
                     if !is_compatible_env(tpi, vpi, env, lenient_json, &mut 0) {
                         out.push(format!("parameter {} doesn't match:", i + 1));
-                        explain_walk(tpi, vpi, env, lenient_json, depth + 1, out);
+                        explain_walk(tpi, vpi, env, lenient_json, depth + 1, out, false);
                         return;
                     }
                 }
                 // Check return (covariant)
                 if !is_compatible_env(vr, tr, env, lenient_json, &mut 0) {
                     out.push("the return type doesn't match:".to_string());
-                    explain_walk(vr, tr, env, lenient_json, depth + 1, out);
+                    explain_walk(vr, tr, env, lenient_json, depth + 1, out, false);
                 }
             }
         }
@@ -832,7 +851,7 @@ mod tests {
             map_type(Type::Str, Type::TypeVar(u32::MAX)),
             Type::Object { fields: indexmap::IndexMap::new(), sealed: false, name: None },
         ]);
-        let reasons = explain_incompatibility(&value, &target, None, false);
+        let reasons = explain_incompatibility(&value, &target, None, false, false);
         assert!(!reasons.is_empty(), "expected a reason for union-with-Null mismatch");
         assert!(
             reasons.iter().any(|r| r.contains("Null")),
@@ -846,7 +865,7 @@ mod tests {
         // { "x": Int32 } into { "x": String }
         let value = object(vec![("x", Type::Int32)]);
         let target = object(vec![("x", Type::Str)]);
-        let reasons = explain_incompatibility(&value, &target, None, false);
+        let reasons = explain_incompatibility(&value, &target, None, false, false);
         assert!(!reasons.is_empty(), "expected reason for field mismatch");
         assert!(
             reasons[0].contains('"') && reasons[0].contains('x'),
@@ -860,7 +879,7 @@ mod tests {
         // {} into { "name": String }
         let value = object(vec![]);
         let target = object(vec![("name", Type::Str)]);
-        let reasons = explain_incompatibility(&value, &target, None, false);
+        let reasons = explain_incompatibility(&value, &target, None, false, false);
         assert!(!reasons.is_empty());
         assert!(
             reasons[0].contains("required but missing"),
@@ -874,7 +893,7 @@ mod tests {
         // { String: Int32 } into { String: String }
         let value = map_type(Type::Str, Type::Int32);
         let target = map_type(Type::Str, Type::Str);
-        let reasons = explain_incompatibility(&value, &target, None, false);
+        let reasons = explain_incompatibility(&value, &target, None, false, false);
         assert!(!reasons.is_empty());
         assert!(
             reasons[0].contains("map value"),
@@ -888,7 +907,7 @@ mod tests {
         // Int32[] into String[]
         let value = Type::Array(Box::new(Type::Int32));
         let target = Type::Array(Box::new(Type::Str));
-        let reasons = explain_incompatibility(&value, &target, None, false);
+        let reasons = explain_incompatibility(&value, &target, None, false, false);
         assert!(!reasons.is_empty());
         assert!(
             reasons[0].contains("element type"),
@@ -902,7 +921,7 @@ mod tests {
         // [Int32, Int32] into [String, String, String]
         let value = Type::FixedArray(vec![Type::Int32, Type::Int32]);
         let target = Type::FixedArray(vec![Type::Str, Type::Str, Type::Str]);
-        let reasons = explain_incompatibility(&value, &target, None, false);
+        let reasons = explain_incompatibility(&value, &target, None, false, false);
         assert!(!reasons.is_empty());
         assert!(
             reasons[0].contains("tuple"),
@@ -914,7 +933,7 @@ mod tests {
     #[test]
     fn test_explain_scalar_vs_scalar_empty() {
         // Int32 into String: no structural sub-reason
-        let reasons = explain_incompatibility(&Type::Int32, &Type::Str, None, false);
+        let reasons = explain_incompatibility(&Type::Int32, &Type::Str, None, false, false);
         assert!(
             reasons.is_empty(),
             "expected empty reasons for scalar-vs-scalar, got: {:?}",

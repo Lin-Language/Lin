@@ -734,6 +734,22 @@ impl Checker {
         is_compatible_env(value, target, Some(&self.env), self.lenient_json, &mut 0)
     }
 
+    /// `types_compatible` for the value of EXPRESSION `expr`: a record literal without a spread is
+    /// exact, so a field it omits may fill an optional target field (ADR-138). A spread copies an
+    /// arbitrary, possibly widened, value's fields, so a spreading literal is not exact.
+    pub(crate) fn expr_types_compatible(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
+        if Self::is_exact_record_literal(expr) {
+            crate::compat::is_compatible_record_literal(value, target, Some(&self.env), self.lenient_json)
+        } else {
+            self.types_compatible(value, target)
+        }
+    }
+
+    /// A record literal with no `...spread` field: every field it has is written out.
+    pub(crate) fn is_exact_record_literal(expr: &Expr) -> bool {
+        matches!(expr, Expr::Object(fs, _, _) if !fs.iter().any(|f| matches!(f, lin_parse::ast::ObjectField::Spread(_))))
+    }
+
     /// Argument compatibility for a (non-dot) function call. Identical to `types_compatible`
     /// except it additionally accepts an `Iterator<T>` argument where an `Array<U>` parameter
     /// is expected (elements compatible). The standard iterator functions (`map`/`filter`/
@@ -779,8 +795,8 @@ impl Checker {
                 })
             }
             (Expr::Array(..) | Expr::Object(..), _, Type::Union(vs)) => {
-                let whole = if matches!(expr, Expr::Object(..)) {
-                    crate::compat::with_exact_record_source(|| self.arg_compatible(value, target))
+                let whole = if Self::is_exact_record_literal(expr) {
+                    crate::compat::is_compatible_record_literal(value, target, Some(&self.env), self.lenient_json)
                 } else {
                     self.arg_compatible(value, target)
                 };
@@ -798,11 +814,17 @@ impl Checker {
     /// tree to append to a mismatch diagnostic message. Returns None when there is no useful
     /// structural breakdown (caller appends nothing).
     pub(crate) fn explain_mismatch(&self, value: &Type, target: &Type) -> Option<String> {
+        self.explain_mismatch_from(value, target, false)
+    }
+
+    /// `explain_mismatch`, for a value that may be a record literal (`exact_literal`, ADR-138).
+    pub(crate) fn explain_mismatch_from(&self, value: &Type, target: &Type, exact_literal: bool) -> Option<String> {
         let reasons = crate::compat::explain_incompatibility(
             value,
             target,
             Some(&self.env),
             self.lenient_json,
+            exact_literal,
         );
         if reasons.is_empty() {
             return None;
