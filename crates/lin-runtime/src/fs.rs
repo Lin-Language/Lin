@@ -155,35 +155,14 @@ pub unsafe extern "C" fn lin_fs_is_dir(path: *const u8) -> u8 {
     std::path::Path::new(&path_str).is_dir() as u8
 }
 
-/// Set an Int64 field on a LinMap; returns the map.
-unsafe fn map_set_int64(map: *mut LinMap, key: &str, val: i64) -> *mut LinMap {
-    let k = make_string(key);
-    let tv = TaggedVal { tag: crate::tagged::TAG_INT64, _pad: [0;7], payload: val as u64 };
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-    map
-}
-
-/// Set an Int32 field on a LinMap; returns the map.
-unsafe fn map_set_int32(map: *mut LinMap, key: &str, val: i32) -> *mut LinMap {
-    let k = make_string(key);
-    let tv = TaggedVal { tag: crate::tagged::TAG_INT32, _pad: [0;7], payload: val as i64 as u64 };
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-    map
-}
-
-/// Set a Bool field on a LinMap; returns the map.
-unsafe fn map_set_bool(map: *mut LinMap, key: &str, val: bool) -> *mut LinMap {
-    let k = make_string(key);
-    let tv = TaggedVal { tag: crate::tagged::TAG_BOOL, _pad: [0;7], payload: val as u64 };
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-    map
-}
-
-/// Build a +1 FileStat LinMap from a std::fs::Metadata.
-unsafe fn filestat_map(meta: &std::fs::Metadata, is_symlink: bool) -> *mut LinMap {
+/// A `FileStat | Error` success value (ADR-139): the sealed `FileStat` in the caller's layout,
+/// boxed as `TaggedVal(TAG_RECORD)` (the box takes the struct's only reference).
+unsafe fn make_filestat(
+    meta: &std::fs::Metadata,
+    is_symlink: bool,
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
     use std::time::UNIX_EPOCH;
     let modified = meta.modified().ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -202,27 +181,18 @@ unsafe fn filestat_map(meta: &std::fs::Metadata, is_symlink: bool) -> *mut LinMa
     #[cfg(not(unix))]
     let mode: i32 = 0i32;
 
-    let map = lin_map_alloc(8, 0);
-    map_set_int64(map, "size", size);
-    map_set_int64(map, "modified", modified);
-    map_set_int64(map, "created", created);
-    map_set_bool(map, "isFile", is_file);
-    map_set_bool(map, "isDir", is_dir);
-    map_set_bool(map, "isSymlink", is_symlink);
-    map_set_int32(map, "mode", mode);
-    map
-}
-
-/// A `FileStat | Error` success value (ADR-139): the sealed `FileStat` in the caller's layout,
-/// boxed as `TaggedVal(TAG_RECORD)` (the box takes the struct's only reference).
-unsafe fn make_filestat(
-    meta: &std::fs::Metadata,
-    is_symlink: bool,
-    named_desc: *const u8,
-    heap_desc: *const u8,
-) -> *mut u8 {
-    let map = filestat_map(meta, is_symlink);
-    let rec = crate::sealed::record_from_runtime_map(map, named_desc, heap_desc);
+    use crate::tagged::{TAG_BOOL, TAG_INT32, TAG_INT64};
+    let tv = |tag: u8, payload: u64| TaggedVal { tag, _pad: [0; 7], payload };
+    let fields = [
+        ("size", tv(TAG_INT64, size as u64)),
+        ("modified", tv(TAG_INT64, modified as u64)),
+        ("created", tv(TAG_INT64, created as u64)),
+        ("isFile", tv(TAG_BOOL, is_file as u64)),
+        ("isDir", tv(TAG_BOOL, is_dir as u64)),
+        ("isSymlink", tv(TAG_BOOL, is_symlink as u64)),
+        ("mode", tv(TAG_INT32, mode as i64 as u64)),
+    ];
+    let rec = crate::sealed::record_from_fields(&fields, named_desc, heap_desc);
     alloc_tagged(crate::tagged::TAG_RECORD, rec as u64)
 }
 

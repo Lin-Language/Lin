@@ -565,7 +565,7 @@ unsafe fn pack_nested_record(p: *mut u8, tv: *const crate::tagged::TaggedVal, ne
 unsafe fn pack_named_payload_impl(
     slot: *mut u8,
     named_desc: *const u8,
-    get_tv: impl Fn(*const crate::string::LinString) -> *const crate::tagged::TaggedVal,
+    get_tv: impl Fn(&'static str) -> *const crate::tagged::TaggedVal,
 ) {
     use crate::tagged::{
         TAG_NULL, TAG_INT32, TAG_INT64, TAG_UINT64, TAG_FLOAT32, TAG_FLOAT64, TAG_BOOL,
@@ -582,9 +582,7 @@ unsafe fn pack_named_payload_impl(
         let (offset, nkind, nested, name, next) = read_named_field(named_desc, cur);
         cur = next;
         let dst = slot.add(offset as usize - SEALED_HEADER);
-        // Intern the field-name string once per type (same rationale as materialize_named_payload_to_map).
-        let key = crate::string::lin_string_literal(name.as_ptr(), name.len() as u32);
-        let tv = get_tv(key);
+        let tv = get_tv(name);
         let (tag, payload) = if tv.is_null() { (TAG_NULL, 0u64) } else { ((*tv).tag, (*tv).payload) };
         match NKind::from_u32(nkind) {
             Some(NKind::Int32) => {
@@ -770,7 +768,9 @@ pub unsafe fn pack_named_payload_from_map(
     map: *const crate::map::LinMap,
     named_desc: *const u8,
 ) {
-    pack_named_payload_impl(slot, named_desc, |key| {
+    pack_named_payload_impl(slot, named_desc, |name| {
+        // Intern the field-name string once per type (same rationale as materialize_named_payload_to_map).
+        let key = crate::string::lin_string_literal(name.as_ptr(), name.len() as u32);
         crate::map::lin_map_get(map, key)
     });
 }
@@ -908,30 +908,43 @@ pub unsafe fn alloc_sealed_struct_from_map(
     sptr
 }
 
-/// The sealed record a `lin-runtime` FFI decl returns (ADR-139), built from the `LinMap` the runtime
-/// assembled. `named_desc`/`heap_desc` are the caller's static descriptors, passed as the call's
-/// hidden trailing arguments, so the struct has exactly the layout the caller's codegen reads.
-/// CONSUMES the map's +1 and returns the struct at rc 1.
-pub unsafe fn record_from_runtime_map(
-    map: *mut crate::map::LinMap,
+/// The sealed record a `lin-runtime` FFI decl returns (ADR-139), packed straight from its field
+/// values (no intermediate map). `named_desc`/`heap_desc` are the caller's static descriptors,
+/// passed as the call's hidden trailing arguments, so the struct has exactly the layout the caller's
+/// codegen reads. Each field is written with the same per-kind conversion as a map-sourced pack, so
+/// a value may be given at any compatible tag (an `Int64` count into an `Int32` field, ...); a field
+/// the record declares but `fields` omits reads as null / zero, and an extra name is ignored.
+/// CONSUMES each field value's payload reference and returns the struct at rc 1.
+pub unsafe fn record_from_fields(
+    fields: &[(&str, crate::tagged::TaggedVal)],
     named_desc: *const u8,
     heap_desc: *const u8,
 ) -> *mut u8 {
-    let sptr = alloc_sealed_struct_from_map(map, named_desc, heap_desc);
-    crate::map::lin_map_release(map);
+    let size = struct_size_from_named_desc(named_desc);
+    let sptr = lin_sealed_alloc(size, heap_desc, named_desc);
+    // The pack takes its own reference to every heap payload it stores.
+    pack_named_payload_impl(sptr.add(SEALED_HEADER), named_desc, |name| {
+        fields
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map_or(std::ptr::null(), |(_, tv)| tv as *const crate::tagged::TaggedVal)
+    });
+    for (_, tv) in fields {
+        crate::tagged::release_tagged_payload_pub(tv);
+    }
     sptr
 }
 
-/// An `R[]` FFI result (ADR-139): a pointer-backed (0xFD) sealed array of records built from
-/// `maps`, each consumed as by `record_from_runtime_map`. Returns the raw array at rc 1.
-pub unsafe fn record_array_from_runtime_maps(
-    maps: impl Iterator<Item = *mut crate::map::LinMap>,
+/// An `R[]` FFI result (ADR-139): a pointer-backed (0xFD) sealed array of `records`, each built as
+/// by `record_from_fields`. Returns the raw array at rc 1.
+pub unsafe fn record_array_from_fields<'a>(
+    records: impl Iterator<Item = Vec<(&'a str, crate::tagged::TaggedVal)>>,
     named_desc: *const u8,
     heap_desc: *const u8,
 ) -> *mut crate::array::LinArray {
-    let arr = crate::array::lin_sealed_ptr_array_alloc(4, named_desc);
-    for map in maps {
-        let sptr = record_from_runtime_map(map, named_desc, heap_desc);
+    let arr = crate::array::lin_sealed_ptr_array_alloc_with(4, named_desc, heap_desc);
+    for fields in records {
+        let sptr = record_from_fields(&fields, named_desc, heap_desc);
         // The push retains the struct; drop the local +1 so the array holds the only reference.
         crate::array::lin_sealed_ptr_array_push(arr, sptr);
         lin_sealed_release_self(sptr);
@@ -1413,9 +1426,8 @@ pub unsafe extern "C" fn lin_record_set_field(sealed: *mut u8, key: *const crate
     // takes no reference), then swap its bytes in after releasing the old value.
     let mut scratch = vec![0u8; total];
     let tv = val as *const crate::tagged::TaggedVal;
-    pack_named_payload_impl(scratch.as_mut_ptr().add(0), named_desc, |k| {
-        let kb = std::slice::from_raw_parts((*k).data.as_ptr(), (*k).len as usize);
-        if kb == key_bytes { tv } else { std::ptr::null() }
+    pack_named_payload_impl(scratch.as_mut_ptr().add(0), named_desc, |name| {
+        if name.as_bytes() == key_bytes { tv } else { std::ptr::null() }
     });
     // `pack_named_payload_impl` addresses a row at `slot + offset - SEALED_HEADER`.
     let new_row = scratch.as_ptr().add(offset as usize - SEALED_HEADER);
