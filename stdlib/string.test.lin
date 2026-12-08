@@ -1,9 +1,37 @@
 import { expect, toBe, test, suite, run } from "std/test"
-import { toString, trim, trimStart, trimEnd, toUpper, toLower, substring, indexOf, lastIndexOf, isBlank, contains, startsWith, endsWith, split, join, replace, replaceAll, repeat, at, lines, codePointAt, fromCodePoints, padStart, padEnd, byteAt, charCode, lengthBytes, substringBytes } from "std/string"
+import { toString, trim, trimStart, trimEnd, toUpper, toLower, substring, indexOf, lastIndexOf, isBlank, contains, startsWith, endsWith, split, join, replace, replaceAll, repeat, at, lines, codePointAt, fromCodePoints, padStart, padEnd, byteAt, charCode, lengthBytes, substringBytes, fromUtf8 } from "std/string"
 import { map, range, for } from "std/iter"
 import { length, push } from "std/array"
 
+val utf8Len = (r: String | Error): Int32 =>
+  match r
+    is Error => -1
+    else => lengthBytes(r)
+
+val utf8Upper = (r: String | Error): String =>
+  match r
+    is Error => "ERR"
+    else => toUpper(r)
+
 val s = suite("std/string", [
+  // ── fromUtf8: String | Error read back at its declared type ──
+  test("fromUtf8 returns a real String for valid UTF-8 and an Error for invalid bytes", () =>
+    val good: UInt8[] = [
+      104,
+      105,
+      226,
+      130,
+      172
+    ]
+    val bad: UInt8[] = [255, 254, 253]
+    [
+      expect(utf8Len(fromUtf8(good))).toBe(5),
+      expect(utf8Upper(fromUtf8(good))).toBe("HI€"),
+      expect(utf8Len(fromUtf8(bad))).toBe(-1),
+      expect(utf8Upper(fromUtf8(bad))).toBe("ERR")
+    ]
+  ),
+
   test("interpolation of typed containers matches toString", () =>
     val m: { String: Int32 } = { "a": 1, "b": 2 }
     val ms: { String: String } = { "a": "x" }
