@@ -48090,3 +48090,77 @@ range(0, {n}).for(i =>
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
+
+/// #495: a reordered nullable record (`PR | Null`) passed to a `P | Null` parameter, or stored into a
+/// self-recursive `Node | Null` slot (a literal field, a field set, a nested literal, a recursive call's
+/// `Named | Null` parameter), is re-projected into the destination layout instead of being reinterpreted.
+#[test]
+fn test_reordered_nullable_record_into_param_and_recursive_slot_is_reprojected() {
+    let src = r#"import { print } from "std/io"
+type P = { "name": String, "n": Int32 }
+type PR = { "n": Int32, "name": String }
+type Node = { "v": Int32, "name": String, "next": Node | Null }
+type NodeR = { "name": String, "next": Node | Null, "v": Int32 }
+val mkP = (i: Int32): PR | Null => if i > 0 then { "n": i, "name": "nm${i}" } else null
+val takeP = (p: P | Null): String => if p == null then "none" else p["name"]
+val mk = (i: Int32): NodeR => { "name": "n${i}", "next": null, "v": i }
+val mkN = (i: Int32): NodeR | Null => if i > 0 then mk(i) else null
+val wrap = (i: Int32): Node => { "v": 0, "name": "head", "next": mkN(i) }
+val show = (n: Node): String =>
+  val nx = n["next"]
+  if nx == null then "${n["name"]}:end" else "${n["name"]}->${nx["name"]}/${nx["v"]}"
+val len = (n: Node | Null, acc: Int32): Int32 => if n == null then acc else len(n["next"], acc + n["v"])
+val chain = (i: Int32): Node => { "v": 100, "name": "c", "next": { "v": 10, "name": "m", "next": mkN(i) } }
+val asField = (i: Int32): String =>
+  var h: Node = { "v": 1, "name": "h", "next": null }
+  h["next"] = mkN(i)
+  val nx = h["next"]
+  if nx == null then "nil" else nx["name"]
+val viaVar = (i: Int32): String =>
+  var x: Node | Null = null
+  x = mkN(i)
+  if x == null then "nil" else "${x["name"]}:${x["v"]}"
+print(takeP(mkP(5)))
+print(takeP(mkP(0)))
+print(show(wrap(6)))
+print(show(wrap(0)))
+print(len(mkN(3), 0))
+print(len(chain(4), 0))
+print(asField(2))
+print(asField(0))
+print(viaVar(6))
+print(viaVar(0))
+"#;
+    let expected = vec!["nm5", "none", "head->n6/6", "head:end", "3", "114", "n2", "nil", "n6:6", "nil"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #495: the re-projected records (call argument, record field, field set) are released (no per-call leak).
+#[test]
+fn test_reordered_nullable_record_arg_and_field_reprojection_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type P = {{ "name": String, "n": Int32 }}
+type PR = {{ "n": Int32, "name": String }}
+type Node = {{ "v": Int32, "name": String, "next": Node | Null }}
+type NodeR = {{ "name": String, "next": Node | Null, "v": Int32 }}
+val mkP = (i: Int32): PR | Null => if i % 3 > 0 then {{ "n": i, "name": "nm${{i}}" }} else null
+val takeP = (p: P | Null): Int32 => if p == null then 0 else p["n"]
+val mkN = (i: Int32): NodeR | Null => if i % 3 > 0 then {{ "name": "n${{i}}", "next": null, "v": i }} else null
+val len = (n: Node | Null, acc: Int32): Int32 => if n == null then acc else len(n["next"], acc + n["v"])
+val chain = (i: Int32): Node => {{ "v": 1, "name": "c", "next": {{ "v": 2, "name": "m", "next": mkN(i) }} }}
+val asField = (i: Int32): Int32 =>
+  var h: Node = {{ "v": 1, "name": "h", "next": null }}
+  h["next"] = mkN(i)
+  len(h, 0)
+range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asField(i))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "nrr495_a"),
+        live_allocs_with_leak_runtime(&prog(240), "nrr495_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
