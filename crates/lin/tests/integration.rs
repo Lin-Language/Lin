@@ -41416,6 +41416,7 @@ print(total)
 fn test_map_null_narrowing_of_boxed_record_materialises_a_map() {
     let out = run(r##"import { print } from "std/io"
 import { keys } from "std/object"
+import { fromJson } from "std/json"
 type Q = { "a": Int32, "b": Int32 }
 val q: Q = { "a": 1, "b": 2 }
 val j: AnyVal = q
@@ -41424,11 +41425,16 @@ val f = (mm: { String: Int32 } | Null): Int32 =>
   print(keys(m))
   m["a"] ?? 0
 print(f(j))
-val g = (o: { "x": { String: Int32 } | Null }): Int32 =>
+// An AnyVal record reaches a record with a typed optional field only through a decode (ADR-138).
+type G = { "x": { String: Int32 } | Null }
+val g = (o: G): Int32 =>
   val m = o["x"] ?? {}
   m["b"] ?? 0
 val w: AnyVal = { "x": q }
-print(g(w))
+val gw = fromJson(G, w)
+match gw
+  is Error => print("decode error")
+  else => print(g(gw))
 val real: { String: Int32 } = { "a": 7 }
 print(f(real))
 "##);
