@@ -510,9 +510,12 @@ fn mangle_type(ty: &Type) -> String {
         Type::Stream(t) => format!("Stream_{}", mangle_type(t)),
         Type::Promise(t) => format!("Promise_{}", mangle_type(t)),
         Type::Opaque(n, ts) if !ts.is_empty() => {
-            // The full declaration id (name + module tag), so two same-named opaque types from
-            // different modules cannot mint the same specialization name.
-            format!("{}_{}", n.replace('@', "_"), ts.iter().map(mangle_type).collect::<Vec<_>>().join("_"))
+            // The full declaration id (`Name@<hex module tag>`), so two same-named opaque types
+            // from different modules cannot mint the same specialization name. The name is
+            // length-prefixed and the tag is hex (no `_`), so `Opq<len>_<name>_<tag>_<args>`
+            // decodes one way only.
+            let (name, tag) = n.split_once('@').unwrap_or((n.as_str(), ""));
+            format!("Opq{}_{}_{}_{}", name.len(), name, tag, ts.iter().map(mangle_type).collect::<Vec<_>>().join("_"))
         }
         // Object records must mangle by SHAPE, not collapse to a single `Object`. Two distinct
         // record types instantiated at the same generic param (e.g. `push(Route[], route)` and

@@ -284,10 +284,15 @@ impl Checker {
     /// The type an `is <Name>` test checks for. Usually just the named type, but `is Worker`
     /// (ADR-137) names a parameterised opaque handle without its arguments: the runtime test only
     /// checks the handle kind, so the arguments come from the scrutinee's matching union member
-    /// (else `AnyVal`). When the scrutinee holds more than one instantiation of that handle
+    /// (else `AnyVal`, which is only reachable when no member can be that handle, so the arm is
+    /// dead). When the scrutinee holds more than one instantiation of that handle
     /// (`Worker<String, String> | Worker<Int32, Int32>`) the runtime test cannot tell them apart,
-    /// so narrowing to either would be unsound: that is an error. Shared by the `match` and the
-    /// `if x is ...` narrowing paths.
+    /// so narrowing to either would be unsound: that is an error. A type-variable member (`T` in
+    /// `<T>(x: T | Worker<Int32, Int32>)`, or an unannotated lambda parameter) is ambiguous the
+    /// same way: it may be specialised to a Worker with OTHER arguments, and the monomorphizer
+    /// does not re-check the narrowing, so it is also an error. (`AnyVal` is not such a member: a
+    /// handle never converts to `AnyVal`, ADR-132.) Shared by the `match` arm, the `if x is ...`
+    /// and the match-complement narrowing paths.
     pub(crate) fn resolve_is_type_name(&self, name: &str, span: Span, scrutinee_ty: &Type) -> Result<Type, String> {
         // A bare generic alias whose body is a parameterised opaque handle: `Worker` itself, or an
         // alias such as `type W1<T> = Worker<T, T>`. The argument count is the opaque's, not the
@@ -299,12 +304,18 @@ impl Checker {
         let Some((id, n)) = bare_opaque else {
             return resolve_type(&lin_parse::ast::TypeExpr::Named(name.to_string(), span), &self.env);
         };
-        let same_handle = |m: &&Type| matches!(m, Type::Opaque(i, _) if *i == id);
-        let members: Vec<&Type> = match scrutinee_ty {
-            Type::Union(ms) => ms.iter().filter(same_handle).collect(),
-            t @ Type::Opaque(..) => std::iter::once(t).filter(same_handle).collect(),
-            _ => vec![],
+        let handle = Type::decl_display_name(&id).to_string();
+        let all: Vec<&Type> = match scrutinee_ty {
+            Type::Union(ms) => ms.iter().collect(),
+            t => vec![t],
         };
+        // A type variable (not the `AnyVal` marker) could be instantiated at any Worker.
+        if all.iter().any(|m| matches!(m, Type::TypeVar(i) if *i != u32::MAX)) {
+            return Err(format!(
+                "`is {name}` cannot be checked on a value whose type is (or includes) a type parameter or an uninferred type: it may be a {handle} with different type arguments, which the runtime test cannot tell apart. Give the value a concrete type (e.g. a `{handle}<...>` annotation) before testing it"
+            ));
+        }
+        let members: Vec<&Type> = all.into_iter().filter(|m| matches!(m, Type::Opaque(i, _) if *i == id)).collect();
         match members.as_slice() {
             [] => Ok(Type::Opaque(id, (0..n).map(|_| crate::resolve::any_val_type()).collect())),
             [one] => Ok((*one).clone()),

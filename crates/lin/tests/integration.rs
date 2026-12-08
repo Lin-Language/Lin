@@ -48091,3 +48091,74 @@ close(w)
     assert!(err.contains(":4:"), "error should point at the worker(...) call on line 4: {err}");
     assert!(!err.contains("generic function 'request'"), "error leaked to the request call: {err}");
 }
+
+// ADR-137 re-review: a bare `is Worker` on a value whose type is (or includes) a type parameter
+// is rejected. `T` may be specialised to a Worker with OTHER arguments, which the runtime test
+// cannot tell apart, and the monomorphizer does not re-check the narrowing: these used to
+// narrow to `Worker<Int32, Int32>` (or fall back to `Worker<AnyVal, AnyVal>`) and send the wrong
+// message type to the handler (segfault / garbage).
+#[test]
+fn test_bare_is_worker_on_a_type_parameter_is_rejected() {
+    let cases = [
+        // `T | Worker<Int32, Int32>`, `match` form, called with a String worker.
+        r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(x: T | Worker<Int32, Int32>): Int32 =>
+  match x
+    is Worker =>
+      match request(x, 1)
+        is Int32 => 1
+        else => 2
+    else => 0
+val ws = worker((s: String): String => "${s}!", () => null)
+print(toString(f(ws)))
+close(ws)
+"#,
+        // `T | Worker<Int32, Int32>`, `if` form.
+        r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(x: T | Worker<Int32, Int32>): Null =>
+  if x is Worker then print(toString(request(x, 41))) else null
+val ws = worker((s: String): String => "${s}!", () => null)
+f(ws)
+close(ws)
+"#,
+        // A bare `T`: the `Worker<AnyVal, AnyVal>` fallback would accept any message.
+        r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(x: T): Null =>
+  if x is Worker then print(toString(request(x, "str"))) else null
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+f(wi)
+close(wi)
+"#,
+    ];
+    for src in cases {
+        let err = run_expect_err(src);
+        assert!(err.contains("`is Worker` cannot be checked on a value whose type is (or includes) a type parameter"), "unexpected error: {err}");
+    }
+}
+
+// ADR-137 re-review: a guard-free `is Worker` arm removes the Worker member from later arms, so
+// the `else` arm of `Worker<Int32, Int32> | String` sees a `String`.
+#[test]
+fn test_is_worker_arm_excludes_the_worker_member_from_else() {
+    let out = run(r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<Int32, Int32> | String => if b then wi else "s"
+val needS = (s: String): String => "${s}!"
+val show = (x: Worker<Int32, Int32> | String): String =>
+  match x
+    is Worker => toString(request(x, 1))
+    else => needS(x)
+print(show(pick(true)))
+print(show(pick(false)))
+close(wi)
+"#);
+    assert_eq!(out, vec!["2", "s!"]);
+}

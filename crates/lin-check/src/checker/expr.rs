@@ -2306,8 +2306,8 @@ impl Checker {
             if arm.guard.is_some() {
                 continue;
             }
-            let Some(excluded) = self.arm_excluded_type(arm) else { continue };
             let base = narrowed.as_ref().unwrap_or(scrutinee_ty);
+            let Some(excluded) = self.arm_excluded_type(arm, base) else { continue };
             // A literal arm (`is "r"`, `is StopId`) removes its literal members (ADR-128).
             if self.literal_members(&excluded).is_some() {
                 if let Some((_, Some(next))) = self.literal_test_narrowing(base, &excluded) {
@@ -2329,7 +2329,7 @@ impl Checker {
     /// `{ "type": String, "message": String }` (so it subtracts the union's Error member);
     /// `is Int32` / `is <Name>` → the resolved named/scalar type. Soundness for the resolved type
     /// is delegated to `without_variant`, which only subtracts an exactly-matching union member.
-    fn arm_excluded_type(&self, arm: &MatchArm) -> Option<Type> {
+    fn arm_excluded_type(&self, arm: &MatchArm, scrutinee_ty: &Type) -> Option<Type> {
         let lin_parse::ast::MatchPattern::Is(pat) = &arm.pattern else { return None };
         match pat {
             lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
@@ -2338,12 +2338,9 @@ impl Checker {
             lin_parse::ast::Pattern::Literal(e) => Self::literal_pattern_type(e),
             lin_parse::ast::Pattern::TypeName(name, span) => {
                 // `is Error` resolves to the structural Error alias; resolving "Error" via the
-                // env yields exactly `error_type()`, which is the union member to subtract.
-                resolve_type(
-                    &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
-                    &self.env,
-                )
-                .ok()
+                // env yields exactly `error_type()`, which is the union member to subtract. A bare
+                // `is Worker` (ADR-137) resolves to the scrutinee's matching Worker member.
+                self.resolve_is_type_name(name, *span, scrutinee_ty).ok()
             }
             _ => None,
         }
