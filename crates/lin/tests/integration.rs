@@ -47582,6 +47582,74 @@ print(toString(takes(isBig)))
     assert!(err.contains("used as a first-class value"), "got: {err}");
 }
 
+// ADR-133: a bare `AnyVal` argument binds the type parameters of a generic container
+// param (tuple, array, plain `T`) to `AnyVal` instead of failing "cannot infer a concrete
+// type" at monomorphization. (A bare `AnyVal` holding a FUNCTION can no longer be built: #474 rejects
+// widening a function to `AnyVal`, so the callable param forms are unreachable from user code.)
+#[test]
+fn test_bare_anyval_binds_generic_params() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+
+val tup = <T>(p: [String, T]): T => p[1]
+val swap = <T, U>(p: [T, U]): [U, T] => [p[1], p[0]]
+val first = <T>(xs: T[]): T => xs[0]
+val ident = <T>(x: T): T => x
+
+val main = (): Null =>
+  val t: AnyVal = ["k", 7]
+  val xs: AnyVal = [{ "k": 2 }, { "k": 1 }]
+  print(toString(tup(t)))
+  print(toString(swap(t)))
+  print(toString(first(xs)))
+  print(toString(ident(xs)))
+  print(toString(sort(xs, (a: AnyVal, b: AnyVal): Int32 => a["k"] - b["k"])))
+  null
+main()
+"#);
+    assert_eq!(
+        output,
+        vec!["7", "[7, \"k\"]", "{\"k\": 2}", "[{\"k\": 2}, {\"k\": 1}]", "[{\"k\": 1}, {\"k\": 2}]"]
+    );
+}
+
+// ADR-133: the AnyVal binding never overrides a concrete sibling binding, in either argument order,
+// so the checker and the monomorphizer agree on `T` (a disagreement stored a string as 0).
+#[test]
+fn test_bare_anyval_tuple_does_not_override_a_concrete_binding() {
+    let err = run_expect_err(
+        r#"import { print } from "std/io"
+import { push } from "std/array"
+val twiceT = <T>(x: T, p: [T, Int32]): T[] => [x, x]
+val main = (): Null =>
+  val ft: AnyVal = [1, 2]
+  val b = twiceT(5, ft)
+  b.push("x")
+  print("unreachable")
+  null
+main()
+"#,
+    );
+    assert!(err.contains("expected"), "got: {err}");
+}
+
+#[test]
+fn test_bare_anyval_tuple_first_then_concrete_is_rejected_too() {
+    let err = run_expect_err(
+        r#"import { push } from "std/array"
+val twiceT = <T>(p: [T, Int32], x: T): T[] => [x, x]
+val main = (): Null =>
+  val ft: AnyVal = [1, 2]
+  val b = twiceT(ft, 5)
+  b.push("x")
+  null
+main()
+"#,
+    );
+    assert!(err.contains("expected"), "got: {err}");
+}
+
 /// #472: a function returning `AnyVal` whose match arms are object literals of different shapes coerced into a boxed
 /// union result leaked the arm's raw record (the retaining boxer takes its own reference, so the arm must release its own).
 /// Also covers an arm that returns an existing record (borrowed, must not be freed) alongside the literal arms.
@@ -47906,6 +47974,134 @@ print(length(bs))
 print(toString(bs[0]["id"]))
 "#);
     assert_eq!(out, vec!["1", "1"]);
+}
+
+/// #488: the expression form `x is R` and the `match is R` arm share one runtime test. A sum
+/// variant with `AnyVal[]` / `AnyVal` fields (so the `is` goes through the schema walk, not a bare
+/// discriminator) used to read the raw `SumNode` as a boxed value in the expression form and
+/// answer `false`.
+#[test]
+fn test_is_expression_agrees_with_match_arm_for_sum_variants() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { filter, map } from "std/iter"
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type Assertion = Pass | Fail
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
+val mk = (n: String, fs: Assertion[]): TestResult =>
+  if length(fs) == 0 then { "type": "pass", "name": n, "ms": 1 } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
+val f: Fail = { "type": "fail", "message": "m", "expected": 1, "actual": null }
+val r1 = mk("a", [f])
+val r3 = mk("c", [])
+val viaMatch = (r: TestResult): Boolean =>
+  match r
+    is TestFail => true
+    else => false
+val viaIs = (r: TestResult): Boolean => r is TestFail
+print("${toString(viaMatch(r1))} ${toString(viaIs(r1))} ${toString(viaMatch(r3))} ${toString(viaIs(r3))}")
+print("${toString(r1 is TestFail)} ${toString(r3 is TestPass)} ${toString(r3 is TestSkip)}")
+val all: TestResult[] = [r1, r3]
+print(toString(length(all.filter(r => r is TestFail))))
+print(toString(all.map(r => r is TestPass)))
+"#);
+    assert_eq!(out, vec!["true true false false", "true true false", "1", "[false, true]"]);
+}
+
+/// #488: the materialised box behind `x is R` over a raw sum value is released (no per-call leak).
+#[test]
+fn test_is_expression_over_a_sum_value_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type Pass = {{ "type": "pass" }}
+type Fail = {{ "type": "fail", "message": String, "expected": AnyVal }}
+type A = Pass | Fail
+type TP = {{ "type": "pass", "name": String }}
+type TF = {{ "type": "fail", "name": String, "failures": A[] }}
+type R = TP | TF
+val mk = (i: Int32): R =>
+  if i > 1000000 then {{ "type": "pass", "name": "x" }} else {{ "type": "fail", "name": "y", "failures": [{{ "type": "fail", "message": "m", "expected": null }}] }}
+range(0, {n}).for(i =>
+  val r = mk(i)
+  val b = r is TF
+  b
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "is488_a"),
+        live_allocs_with_leak_runtime(&prog(240), "is488_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+const SUM_491_TYPES: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type Assertion = Pass | Fail
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
+type SM = { String: String }
+val f: Fail = { "type": "fail", "message": "m", "expected": 1, "actual": null }
+val mk = (n: String, fs: Assertion[]): TestResult =>
+  if n == "s" then { "type": "skip", "name": n } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
+"#;
+
+/// #491 review: a `match` on a raw sum builds one boxed copy for its schema walks, owned by the
+/// match's scope. An `x is R` after that scope (here: the match sits in an `if` branch) must not reuse
+/// that already-released box; it read freed memory and answered `false`.
+#[test]
+fn test_is_after_branch_local_match_does_not_reuse_its_released_box() {
+    let src = format!(
+        "{SUM_491_TYPES}{}",
+        r#"val g = (r: TestResult, c: Boolean): Boolean =>
+  val a = if c then (match r
+    is TestFail => true
+    else => false) else false
+  a && r is TestFail
+print(toString(g(mk("a", [f]), true)))
+print(toString(g(mk("a", [f]), false)))
+print(toString(g(mk("s", []), true)))
+"#
+    );
+    let expected = vec!["true", "false", "false"];
+    assert_eq!(run(&src), expected);
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #491 review: a map-typed target (`is SM`, `SM = { String: String }`) on a raw sum goes through the
+/// schema walk, which needs a boxed value (it read the raw node's refcount as a tag and answered
+/// `false`), in the expression form and in a match arm. A test no record can pass (`is Null`,
+/// `is String`) is answered without a box.
+#[test]
+fn test_is_map_target_and_non_record_tests_over_a_raw_sum() {
+    let src = format!(
+        "{SUM_491_TYPES}{}",
+        r#"val isSM = (r: TestResult): Boolean => r is SM
+val isSMm = (r: TestResult): Boolean =>
+  match r
+    is SM => true
+    else => false
+val isNullP = (r: TestResult): Boolean => r is Null
+val isStrP = (r: TestResult): Boolean => r is String
+val s = mk("s", [])
+val a = mk("a", [f])
+print("${toString(isSM(s))} ${toString(isSM(a))} ${toString(isSMm(s))} ${toString(isSMm(a))}")
+print("${toString(isNullP(s))} ${toString(isStrP(a))}")
+"#
+    );
+    let expected = vec!["true false true false", "false false"];
+    assert_eq!(run(&src), expected);
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, expected);
+    }
 }
 
 // #481: a packed record whose layout is narrower than a self-recursive alias (`{ v, next: Null }`

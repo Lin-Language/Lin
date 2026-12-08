@@ -70,28 +70,6 @@ export type TestSkip = { "type": "skip", "name": String }
 // The outcome of one `test`, as grouped by `suite` and printed by `report`.
 export type TestResult = TestPass | TestFail | TestSkip
 
-// Discriminators over the assertion / result records. These use a `match ... is` arm (the supported
-// form) rather than the boolean expression `x is T`, which does not match these records yet.
-val _isFail = (a: Assertion): Boolean =>
-  match a
-    is Fail => true
-    else => false
-
-val _isPass = (r: TestResult): Boolean =>
-  match r
-    is TestPass => true
-    else => false
-
-val _isTestFail = (r: TestResult): Boolean =>
-  match r
-    is TestFail => true
-    else => false
-
-val _isSkip = (r: TestResult): Boolean =>
-  match r
-    is TestSkip => true
-    else => false
-
 val _pass = (): Assertion =>
   { "type": "pass" }
 
@@ -114,7 +92,7 @@ val _failCompare = (message: String, expected: AnyVal, actual: AnyVal): Assertio
   }
 
 val _evalResult = (name: String, results: Assertion[], ms: Int64): TestResult =>
-  val failures = results.filter(a => _isFail(a))
+  val failures = results.filter(a => a is Fail)
   if length(failures) == 0 then
     {
       "type": "pass",
@@ -137,9 +115,9 @@ val _printFail = (r: TestResult): Null =>
 val _printSuiteResults = (name: String, results: TestResult[]): Null =>
   print(name)
   results.for(r =>
-    if _isPass(r) then
+    if r is TestPass then
       print("  ok  ${r["name"]}")
-    else if _isTestFail(r) then
+    else if r is TestFail then
       _printFail(r)
   )
 
@@ -317,11 +295,11 @@ val _reportFailJson = (r: TestResult): Null =>
     )
 
 val _reportJsonResult = (r: TestResult): Null =>
-  if _isPass(r) then
+  if r is TestPass then
     print(
       "##LINTEST## {\"event\":\"test\",\"name\":${toJsonString(r["name"])},\"status\":\"pass\",\"ms\":${toString(r["ms"])}}"
     )
-  else if _isTestFail(r) then
+  else if r is TestFail then
     _reportFailJson(r)
 
 // Print a suite's results and return the failure count. Unlike `run`, does not call `exit`, so
@@ -333,8 +311,8 @@ val _reportJsonResult = (r: TestResult): Null =>
 //   are suppressed and one NDJSON record is emitted per test (for `lin test --reporter json`); the
 //   return value is identical in both modes.
 export val report = (s: Suite): Int32 =>
-  val failed = s["tests"].filter(r => _isTestFail(r))
-  val skipped = s["tests"].filter(r => _isSkip(r))
+  val failed = s["tests"].filter(r => r is TestFail)
+  val skipped = s["tests"].filter(r => r is TestSkip)
   val passCount = length(s["tests"]) - length(failed) - length(skipped)
   val failCount = length(failed)
   print(
@@ -343,7 +321,7 @@ export val report = (s: Suite): Int32 =>
   if getEnv("LIN_TEST_JSON") != null then
     s["tests"].for(r => _reportJsonResult(r))
   else
-    val shown = s["tests"].filter(r => !_isSkip(r))
+    val shown = s["tests"].filter(r => !(r is TestSkip))
     _printSuiteResults(s["name"], shown)
     if failCount == 0 then
       print("${toString(passCount)} passed")
