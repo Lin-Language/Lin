@@ -4,7 +4,11 @@ import { keys, values, entries, fromEntries, invert, merge, pick, omit, mapValue
 import { length } from "std/array"
 import { range, for } from "std/iter"
 import { error, isOk, isError, isNull, unwrapOr } from "std/object"
-import { filter } from "std/iter"
+import { filter, map } from "std/iter"
+
+// A generic body passing `isError` by name: `isError` stays a plain (non-generic) function so this
+// compiles (ADR-134).
+val countErrors = <T>(xs: T[]): Int32 => xs.filter(isError).length()
 
 val s = suite("std/object", [
   test("keys returns object keys", () =>
@@ -845,6 +849,29 @@ val resultSuite = suite("std/object", [
     ]
     val errs = xs.filter(isError)
     [expect(errs.length()).toBe(1)]
+  ),
+
+  test("isError works as a callback inside a generic body (stays a plain function value)", () =>
+    val results: (Int32 | Error)[] = [
+      1,
+      error("x"),
+      3,
+      error("y")
+    ]
+    [
+      expect(countErrors(results)).toBe(2)
+    ]
+  ),
+
+  test("isOk / isNull / isError work as combinator callbacks over typed arrays", () =>
+    val maybe: (String | Null)[] = ["a", null, "b", null]
+    val results: (Int32 | Error)[] = [1, error("x"), 3]
+    [
+      expect(maybe.filter(isNull).length()).toBe(2),
+      expect(results.filter(isOk).length()).toBe(2),
+      expect(results.filter(isError).length()).toBe(1),
+      expect(maybe.map(isNull).toString()).toBe("[false, true, false, true]")
+    ]
   )
 ])
 

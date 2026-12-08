@@ -319,7 +319,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`frozen`](#frozen) | `<T>(T) -> T` | Deep-freeze a value into lock-free shared read-only state |
 | [`get`](#shared--get--set--withlock) | `<T>(Shared<T>) -> T` | Read a snapshot copy out of a `Shared` |
 | [`message`](#message) | `(Worker, Msg) -> Null` | Send a fire-and-forget message to a worker |
-| [`parallel`](#parallel) | `((() -> T)[]) -> T[]` | Run an array of thunks concurrently, collect results |
+| [`parallel`](#parallel) | `<T>((Promise<T> \| (() -> T))[]) -> (T \| Error)[]` | Run an array of thunks and/or promises concurrently, collect results |
 | [`poolAsync`](#poolAsync) | `<T>(ThreadPool, () -> T) -> Promise<T>` | Enqueue a thunk on a thread pool |
 | [`race`](#race) | `<T>(Promise<T>[]) -> Promise<T>` | Resolve with the first promise to complete |
 | [`request`](#request) | `(Worker, Msg) -> Reply` | Send a request to a worker and wait for reply |
@@ -4767,10 +4767,10 @@ Sends `msg` to worker `w` without waiting for a reply (fire-and-forget).
 ### parallel
 
 ```txt
-val parallel: ((() -> T)[]) -> T[]
+val parallel: <T>((Promise<T> | (() -> T))[]) -> (T | Error)[]
 ```
 
-Runs an array of zero-argument thunks concurrently and returns an array of their results in the same order. Blocks until all thunks complete.
+Runs an array of zero-argument thunks (and/or already-spawned promises, which may be mixed in) concurrently and returns an array of their results in the same order. Blocks until all complete. A task that faulted yields an `Error` in its slot, so match on `Error` before using a result.
 
 ```txt
 val results = parallel([

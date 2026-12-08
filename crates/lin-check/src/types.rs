@@ -1282,6 +1282,30 @@ impl Type {
         });
     }
 
+    /// Register every opaque type id reachable inside `self` (see [`Type::register_opaque_id`]). A module loaded from
+    /// `.lin-cache` never re-resolves its `type Name = opaque` declarations, so the display registry would otherwise miss
+    /// its opaque ids and a diagnostic mixing it with a freshly checked same-named opaque type would print "Handle vs
+    /// Handle" (#466).
+    pub fn register_opaque_ids_in(&self) {
+        match self {
+            Type::Opaque(id) => Type::register_opaque_id(id),
+            Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) | Type::Promise(inner) => {
+                inner.register_opaque_ids_in()
+            }
+            Type::FixedArray(elems) | Type::Union(elems) => elems.iter().for_each(|t| t.register_opaque_ids_in()),
+            Type::Object { fields, .. } => fields.values().for_each(|t| t.register_opaque_ids_in()),
+            Type::Map { key, value, .. } => {
+                key.register_opaque_ids_in();
+                value.register_opaque_ids_in();
+            }
+            Type::Function { params, ret, .. } => {
+                params.iter().for_each(|t| t.register_opaque_ids_in());
+                ret.register_opaque_ids_in();
+            }
+            _ => {}
+        }
+    }
+
     /// How an opaque type prints: the bare name, or `Name@<tag>` when two distinct opaque types
     /// share that name (so a diagnostic never says "Handle vs Handle").
     fn opaque_display(id: &str) -> String {
