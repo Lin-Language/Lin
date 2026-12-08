@@ -389,7 +389,7 @@ impl Checker {
         //   lin_stream_tar_entries: (Stream<UInt8[]>) -> Stream<TarEntry>
         //   lin_tar_header: (TarEntry) -> TarHeader
         //   lin_tar_body: (TarEntry) -> Stream<UInt8[]>
-        let tar_entry_ty = || Type::Opaque("TarEntry".to_string());
+        let tar_entry_ty = || Type::Opaque("TarEntry".to_string(), vec![]);
         let byte_chunk_stream = || Type::Stream(Box::new(byte_chunk()));
         self.define_intrinsic("lin_stream_tar_entries",
             Type::func(vec![byte_chunk_stream()], Type::Stream(Box::new(tar_entry_ty()))));

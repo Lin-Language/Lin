@@ -95,7 +95,7 @@ pub fn classify(ty: &Type) -> TypeClass {
         Type::Shared(_) => TypeClass::Boxed(BoxedKind::Shared),
         Type::Stream(_) => TypeClass::Boxed(BoxedKind::Stream),
         Type::Promise(_) => TypeClass::Boxed(BoxedKind::Promise),
-        Type::Opaque(_) => TypeClass::Boxed(BoxedKind::Opaque),
+        Type::Opaque(..) => TypeClass::Boxed(BoxedKind::Opaque),
         Type::Str | Type::StrLit(_) => TypeClass::Heap(HeapKind::Str),
         Type::Array(_) => TypeClass::Heap(HeapKind::Array),
         Type::FixedArray(_) => TypeClass::Heap(HeapKind::FixedArray),

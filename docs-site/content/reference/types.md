@@ -286,7 +286,7 @@ So `Int32 | String[]` parses as `Int32 | (String[])`, and `(Int32) => String[]` 
 | `Iterator<T>` | Stateful traversal producing `T` |
 | `Iterable<T>` | Any value that can produce `Iterator<T>` |
 | `Promise<T>` | Value being computed on another thread |
-| `Worker` | Long-lived background thread (opaque handle from `std/async`; does not convert to `AnyVal`) |
+| `Worker<Msg, Reply>` | Long-lived background thread (opaque handle from `std/async`, parameterised by message and reply types; does not convert to `AnyVal`) |
 | `ThreadPool` | Fixed-size thread pool (opaque handle from `std/async`; does not convert to `AnyVal`) |
 | `Function` | Opaque function reference |
 
