@@ -629,6 +629,14 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
     }
 }
 
+fn freeze_def(func: &LinFunction, args: &[Temp]) -> Def {
+    let Some(&a) = args.first() else { return Def::Unknown("freeze") };
+    match crate::box_shell::freeze_result(&ty_of(func, a), &func.repr_of(a)) {
+        crate::box_shell::FreezeResult::Immortal => Def::Immortal,
+        crate::box_shell::FreezeResult::FreshBox | crate::box_shell::FreezeResult::Retained => Def::Owned,
+    }
+}
+
 /// A `CloneBox` that codegen executes as a retain of the SAME pointer: a packed source (a `*SumNode`, a nullable sum node,
 /// a nullable or plain sealed record, `Repr::Packed`) or a concrete heap value, into a managed non-union temp. To the pass it is
 /// an alias of its source (a `Copy` plus the lowerer's +1, which the pass derives itself).
@@ -1107,7 +1115,9 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
         },
         CallIntrinsic { intrinsic, args, .. } => {
             if matches!(intrinsic, Intrinsic::Freeze) {
-                return Def::Unknown("freeze");
+                // `box_shell::freeze_result`: an owned +1 (a new box, or a retained closure), or the argument's
+                // own pointer sealed immortal (no count to manage)
+                return freeze_def(func, args);
             }
             match intrinsic_conventions(intrinsic).map(|c| c.ret) {
                 // `BoxStr` / `BoxArray` / `BoxObject` / `BoxFunction` wrap their argument in a new shell WITHOUT taking a
@@ -1192,12 +1202,14 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
                 _ => one(*dst, Def::Owned),
             }
         }
-        CallIntrinsic { dst, intrinsic, ret_ty, .. } => {
+        CallIntrinsic { dst, intrinsic, args, ret_ty } => {
             if !managed_ty(ret_ty) {
                 return vec![];
             }
             if matches!(intrinsic, Intrinsic::Freeze) {
-                return one(*dst, Def::Unknown("freeze"));
+                // `box_shell::freeze_result`: an owned +1 (a new box, or a retained closure), or the argument's
+                // own pointer sealed immortal (no count to manage)
+                return one(*dst, freeze_def(func, args));
             }
             match intrinsic_conventions(intrinsic).map(|c| c.ret) {
                 Some(Convention::Own) => one(*dst, Def::Owned),
@@ -1428,9 +1440,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             }
             Some(c) => {
                 for (i, a) in args.iter().enumerate() {
-                    let u = if matches!(intrinsic, Intrinsic::Worker) {
-                        Use::Unknown("worker")
-                    } else if crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
+                    let u = if crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
                         // Whether a packed record handed to an owning parameter is copied or moved
                         // depends on the container's element slot, which the intrinsic does not state.
                         Use::Unknown("packed record stored by an intrinsic")

@@ -936,7 +936,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 let conv_ = intrinsic_conventions(intrinsic);
                 if let Some(c) = &conv_ {
                     for (i, a) in args.iter().enumerate() {
-                        if !matches!(intrinsic, Intrinsic::Worker) && !crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
+                        if !crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
                             consume_if_heap(cx, &mut st, *a, block, sink, &format!("an owned intrinsic argument ({intrinsic:?})"));
                         }
                     }
@@ -1020,6 +1020,15 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
     // ---- terminator ----
     match &block.terminator {
         Terminator::Return(Some(t)) => {
+            // A Lin function returns an OWNED box: the caller frees the result's shell as its own (`box_shell`'s
+            // convention, which drops the caller's `*IfDistinct` guards). A boxed union the function holds only as a
+            // view (a parameter, a borrowed read, retained or not) is a shell someone else owns: a `Retain` takes the
+            // payload's reference, not a second shell, so returning it hands the caller a shell that is freed twice.
+            if matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_)) && lin_check::classify::classify(&ty_of(func, *t)).is_boxed_union() {
+                if let Some(Acct::View(_) | Acct::Alias(_, _)) = st.get(&cx.rep(*t)).copied() {
+                    sink.push(func, block.id, *t, ExactKind::ConsumeUnowned, format!("t{} is a boxed union the function does not own (a borrowed shell) but it is returned: a callee returns an owned box", t.0));
+                }
+            }
             if is_tracked_temp(func, *t) {
                 take(cx, &mut st, *t, block, sink, "Return (a callee returns an owned reference)", false);
             }
