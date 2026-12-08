@@ -110,7 +110,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
         named_alias: module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.ret_may_alias))).chain(imported.iter().map(|(k, v)| (k.clone(), *v))).collect(),
         any_alias: !closed_world || imported.get(crate::box_shell::ANY_ALIAS_KEY).copied().unwrap_or(false) || module.functions.iter().any(|f| f.ret_may_alias),
     };
-    let writes = crate::rc_elide::Writes::build(module);
+    let writes = crate::rc_elide::Writes::build_with(module, imported, closed_world);
     let mut residual = (0usize, 0usize, 0usize, 0usize);
     for f in &mut module.functions {
         let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
@@ -426,19 +426,38 @@ enum Def {
     Unknown(&'static str),
 }
 
-/// A raw nullable sealed record (`R | Null` as one nullable pointer). A read of one out of a container the pass does not
-/// manage (a sum node, say) is left to the lowerer, as before they were classes: pinning it here would add a retain and
-/// a release the lowerer's borrow never paid.
+/// Is `ty` a raw sum or nullable sum node type?
+fn is_sum_class(ty: &Type) -> bool {
+    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
+}
+
+/// A read of a sum (or nullable sum) out of a TAGGED slot of a record (or of the records of an array): the lowerer
+/// registers the result as a FRESH +1 (`own_tagged_field_read`; codegen projects a new node with
+/// `sumnode_project_from_boxed`). The pass does not model that definition, so the read stays with the lowerer. A sum
+/// held in a RAW slot (an ordinary sealed record field, or a sum node's child slot) is a borrowed read.
+fn sum_read_out_of_non_sum(result_ty: &Type, container_ty: &Type, field: &str) -> bool {
+    let record = match container_ty {
+        Type::Array(e) => &**e,
+        t => t,
+    };
+    is_sum_class(result_ty)
+        && !is_sum_class(container_ty)
+        && matches!(record, Type::Object { fields, .. } if fields.get(field).is_some_and(|t| t.is_sealed_tagged_field()))
+}
+
+/// A raw nullable sealed record (`R | Null` as one nullable pointer). Only a read out of a container the pass manages is
+/// modelled; a read out of one it does not (a sum node, say) is left to the lowerer, as before nullable records were
+/// classes: pinning it here would add a retain and a release the lowerer's borrow never paid.
 fn is_nullable_record(ty: &Type) -> bool {
     matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::NullableRecord)
 }
 
-/// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records, maps,
-/// closures) and raw nullable sealed records (null-guarded retain/release). Raw sum nodes and flat arrays stay with
-/// the lowerer for now.
+/// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records, maps, closures),
+/// raw nullable sealed records and raw sum / nullable sum nodes (null-guarded retain/release). Flat arrays stay with the
+/// lowerer for now.
 fn managed_ty(ty: &Type) -> bool {
     let c = lin_check::classify::classify(ty);
-    c.is_plain_rc() || matches!(c, lin_check::classify::TypeClass::NullableRecord)
+    c.is_plain_rc() || matches!(c, lin_check::classify::TypeClass::NullableRecord | lin_check::classify::TypeClass::NullableSum | lin_check::classify::TypeClass::Sum)
 }
 
 fn ty_of(func: &LinFunction, t: Temp) -> Type {
@@ -975,14 +994,7 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
                 // ... or when it cannot have derived its result from an argument at all: every argument is a scalar or a
                 // string (neither is a `TaggedVal` box, and a string has no boxed children to point into)
                 // (a temp with no recorded type is not known to be a leaf)
-                let args_are_leaves = args.iter().all(|a| {
-                    func.temp_types.get(a).is_some_and(|ty| {
-                        matches!(
-                            lin_check::classify::classify(ty),
-                            lin_check::classify::TypeClass::Scalar | lin_check::classify::TypeClass::Heap(lin_check::classify::HeapKind::Str)
-                        )
-                    })
-                });
+                let args_are_leaves = all_args_scalar_or_str(&func.temp_types, args);
                 if crate::box_shell::RUNTIME_FRESH_RESULT.contains(&n.as_str()) || RUNTIME_FRESH_UNION_RESULT.contains(&n.as_str()) || args_are_leaves {
                     Def::Owned
                 } else {
@@ -1112,14 +1124,14 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
                 one(*dst, Def::RetainAtDef)
             }
         }
-        FieldGet { dst, object, result_ty, .. } => {
-            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) {
+        FieldGet { dst, object, obj_ty, result_ty, field, .. } => {
+            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) || sum_read_out_of_non_sum(result_ty, obj_ty, field) {
                 return vec![];
             }
             if is_rc(func, *object) { one(*dst, Def::View(*object)) } else { one(*dst, Def::RetainAtDef) }
         }
-        SealedArrayFieldGet { dst, array, result_ty, .. } | BoxedArrayFieldGet { dst, array, result_ty, .. } => {
-            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *array)) {
+        SealedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } | BoxedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } => {
+            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *array)) || sum_read_out_of_non_sum(result_ty, arr_ty, field) {
                 return vec![];
             }
             if is_rc(func, *array) { one(*dst, Def::View(*array)) } else { one(*dst, Def::RetainAtDef) }
@@ -1284,6 +1296,9 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             for (i, a) in args.iter().enumerate() {
                 let u = if may_capture {
                     Use::Unknown("argument of a call that may be a partial application")
+                } else if matches!(callee, CallTarget::Named(n) if n == "lin_box_sumnode") {
+                    // the box takes no reference of its own (the node's +1 moves into the box, which the lowerer ends)
+                    Use::Unknown("sum node boxed without a reference")
                 } else if consumed.contains(&i) {
                     Use::Consume
                 } else if matches!(ty_of(func, *a), Type::Function { .. }) {
@@ -1323,9 +1338,19 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 v.push((*t, if k != CaptureRelease::None { Use::Consume } else { Use::Borrow }));
             }
         }
-        MakeObject { fields, spreads, computed_fields, .. } => {
+        MakeObject { dst, fields, spreads, computed_fields, .. } => {
+            // A sum node (`*SumNode`) takes over its recursive children: the node owns +1 of each, with no retain at the
+            // store (the lowerer's transfer), unlike a record or map literal, which retains what it stores.
+            // (the same decision as `repr::make_object_repr`: an eligible sum and no spreads; on the boxed fallback the literal
+            // retains what it stores)
+            let builds_sum_node = func.repr_of(*dst).sumnode_sum_ty().is_some();
             for (_, t) in fields {
-                v.push((*t, Use::Borrow));
+                let child = builds_sum_node
+                    && matches!(
+                        func.temp_types.get(t).map(lin_check::classify::classify),
+                        Some(lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
+                    );
+                v.push((*t, if child { Use::Consume } else { Use::Borrow }));
             }
             for t in spreads {
                 v.push((*t, Use::Borrow));
@@ -1418,6 +1443,43 @@ pub(crate) fn can_hold_code(ty: &Type) -> bool {
         Type::Object { fields, .. } => fields.values().any(can_hold_code),
         Type::Map { value, .. } => can_hold_code(value),
         _ => matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Boxed(_)),
+    }
+}
+
+/// Is every argument a scalar or a string (neither is a `TaggedVal` box, and a string has no boxed children to point into)?
+/// A temp with no recorded type is not known to be one.
+pub(crate) fn all_args_scalar_or_str(types: &HashMap<Temp, Type>, args: &[Temp]) -> bool {
+    args.iter().all(|a| {
+        types.get(a).is_some_and(|ty| {
+            matches!(
+                lin_check::classify::classify(ty),
+                lin_check::classify::TypeClass::Scalar | lin_check::classify::TypeClass::Heap(lin_check::classify::HeapKind::Str)
+            )
+        })
+    })
+}
+
+/// Runtime symbols audited in `lin-runtime` to only READ their (scalar / string) arguments: they free nothing, store
+/// nothing and run no code. Deliberately an allowlist: a symbol that consumes its argument (`lin_strbuf_push_owned`,
+/// `lin_strbuf_finish`) or acts on a raw handle passed as an integer (`lin_ffi_poke_*`, `lin_ffi_free`) takes only
+/// scalars and strings too, and still mutates or frees.
+const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
+    "lin_parse_int32",
+    "lin_parse_int64",
+    "lin_parse_uint8",
+    "lin_parse_uint16",
+    "lin_parse_uint32",
+    "lin_parse_uint64",
+    "lin_parse_float32",
+    "lin_parse_float64",
+];
+
+/// A call of an audited read-only runtime symbol ([`LEAF_RUNTIME_SYMBOLS`]) on scalar / string arguments: it is handed
+/// nothing a borrowed view into a container could point at, and no code to run.
+pub(crate) fn leaf_runtime_call(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
+    match instr {
+        Instruction::Call { callee: CallTarget::Named(n), args, .. } => LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args),
+        _ => false,
     }
 }
 
@@ -1716,6 +1778,10 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 {
                     vec![]
                 }
+                // a sum read out of a record the pass does not model (left to the lowerer, see `sum_read_out_of_non_sum`): the
+                // container must outlive it, and only the lowerer's scope-exit release knows how long that is
+                Instruction::FieldGet { object, obj_ty, result_ty, field, .. } if sum_read_out_of_non_sum(result_ty, obj_ty, field) => vec![*object],
+                Instruction::SealedArrayFieldGet { array, arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { array, arr_ty, result_ty, field, .. } if sum_read_out_of_non_sum(result_ty, arr_ty, field) => vec![*array],
                 Instruction::Index { object, result_ty, .. } | Instruction::FieldGet { object, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*object],
                 Instruction::SealedArrayFieldGet { array, result_ty, .. } | Instruction::BoxedArrayFieldGet { array, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*array],
                 Instruction::CallIntrinsic { args, ret_ty, .. }
@@ -2170,7 +2236,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                     }
                     // A call of a function that provably stores nothing and makes no opaque call cannot change what a
                     // view points at; it still invalidates a view whose container the call itself consumes.
-                    let leaves_heap = writes.call_leaves_heap(&func.blocks[b].instructions[k]);
+                    let leaves_heap = writes.call_leaves_heap(&func.temp_types, &func.blocks[b].instructions[k]);
                     for c in across.iter() {
                         if classes[c].parent.is_some() {
                             let mut pin = !leaves_heap;
