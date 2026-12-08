@@ -495,6 +495,7 @@ impl Checker {
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
                 module_tag: self.module_tag.clone(),
                 decls: self.collect_own_decls(module),
+                lenient_json: self.lenient_json,
             };
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
             let subs = self.solved_type_vars.clone();
@@ -781,12 +782,7 @@ impl Checker {
     }
 
     pub(crate) fn arg_compatible(&self, value: &Type, target: &Type) -> bool {
-        if let (Type::Iterator(v_elem), Type::Array(t_elem)) = (value, target) {
-            if self.types_compatible(v_elem, t_elem) {
-                return true;
-            }
-        }
-        self.types_compatible(value, target)
+        crate::compat::arg_compatible_env(value, target, Some(&self.env), self.lenient_json)
     }
 
     /// Render a drill-down breakdown of why `value` is not assignable to `target`, as an indented
