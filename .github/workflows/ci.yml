@@ -9,10 +9,13 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# A new push to the same branch or PR supersedes the previous run.
+# A new push to the same PR branch supersedes the previous run. Pushes to master are NOT cancelled:
+# merges land in quick succession, and cancelling the in-flight run meant the slow macOS leg of most
+# master commits never finished (it often had not even been given a runner yet), so master had no
+# complete result for them.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
