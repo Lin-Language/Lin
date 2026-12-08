@@ -315,7 +315,7 @@ pub(crate) fn lower_call(
             // the call.
             let mut full_release_boxes: Vec<(Temp, Type)> = Vec::new();
             let mut escape_lits: Vec<Temp> = Vec::new();
-            let lowered_args: Vec<Temp> = args
+            let mut lowered_args: Vec<Temp> = args
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
@@ -340,6 +340,10 @@ pub(crate) fn lower_call(
                     arg
                 })
                 .collect();
+            // A `lin-runtime` decl returning a sealed record gets its descriptors (ADR-139).
+            if let Some(rec) = ctx.runtime_record_ret_slots.get(slot) {
+                runtime_ffi::push_desc_args(rec, &mut lowered_args, builder);
+            }
             // A default-fill call targets the import's `{sym}$default{k}` adapter, which fills
             // the remaining defaults and tail-calls the real export.
             let callee_sym = if is_default_fill {

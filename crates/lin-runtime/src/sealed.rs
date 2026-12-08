@@ -908,6 +908,37 @@ pub unsafe fn alloc_sealed_struct_from_map(
     sptr
 }
 
+/// The sealed record a `lin-runtime` FFI decl returns (ADR-139), built from the `LinMap` the runtime
+/// assembled. `named_desc`/`heap_desc` are the caller's static descriptors, passed as the call's
+/// hidden trailing arguments, so the struct has exactly the layout the caller's codegen reads.
+/// CONSUMES the map's +1 and returns the struct at rc 1.
+pub unsafe fn record_from_runtime_map(
+    map: *mut crate::map::LinMap,
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
+    let sptr = alloc_sealed_struct_from_map(map, named_desc, heap_desc);
+    crate::map::lin_map_release(map);
+    sptr
+}
+
+/// An `R[]` FFI result (ADR-139): a pointer-backed (0xFD) sealed array of records built from
+/// `maps`, each consumed as by `record_from_runtime_map`. Returns the raw array at rc 1.
+pub unsafe fn record_array_from_runtime_maps(
+    maps: impl Iterator<Item = *mut crate::map::LinMap>,
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut crate::array::LinArray {
+    let arr = crate::array::lin_sealed_ptr_array_alloc(4, named_desc);
+    for map in maps {
+        let sptr = record_from_runtime_map(map, named_desc, heap_desc);
+        // The push retains the struct; drop the local +1 so the array holds the only reference.
+        crate::array::lin_sealed_ptr_array_push(arr, sptr);
+        lin_sealed_release_self(sptr);
+    }
+    arr
+}
+
 /// Box one field of a sealed struct (identified by its struct-relative `offset`, `nkind`, and
 /// `nested` named-desc pointer) into a fresh +1-owned TaggedVal*. The caller OWNS the returned
 /// box and must `lin_tagged_release` it.

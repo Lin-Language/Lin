@@ -1510,6 +1510,20 @@ impl<'ctx> Codegen<'ctx> {
                     .try_as_basic_value()
                     .unwrap_basic()
             }
+            // The static descriptor of a sealed record, as an i64 address: a hidden argument of a
+            // `lin-runtime` FFI call that builds that record (ADR-139). The SAME globals the
+            // record's own allocations use, so the runtime-built value takes the fast pointer-equal
+            // descriptor path wherever it is narrowed or projected.
+            Intrinsic::SealedDesc { record, heap } => {
+                let desc = match Self::sealed_fields(record) {
+                    Some(fields) => {
+                        let fields = fields.clone();
+                        if *heap { self.sealed_descriptor(&fields) } else { self.sealed_named_descriptor(&fields) }
+                    }
+                    None => ptr_ty.const_null(),
+                };
+                self.builder.ptr_to_int(desc, self.context.i64_type(), "sealed_desc").into()
+            }
             _ => ptr_ty.const_null().into(),
         }
     }

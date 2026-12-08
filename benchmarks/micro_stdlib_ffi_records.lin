@@ -1,0 +1,27 @@
+// Micro: stdlib FFI results that are records built by the runtime (regex Match, fs FileStat). The
+// runtime now builds them in the caller's sealed layout (ADR-139) instead of returning AnyVal maps.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+import { compile, find, findAll } from "std/regex"
+import { stat } from "std/fs"
+
+val re = compile("(?P<word>[a-z]+)(\\d+)?")
+var total = 0
+range(0, 100000).for(i =>
+  if re is Error then
+    null
+  else
+    val m = find(re, "  token42 and more")
+    if m == null then
+      null
+    else
+      total = total + m["end"] - m["start"] + length(m["groups"])
+    findAll(re, "ab1 cd ef22 gh").for(x => total = total + x["end"])
+)
+range(0, 20000).for(i =>
+  val s = stat("benchmarks/micro_stdlib_ffi_records.lin")
+  if s is Error then null else if s["isFile"] then total = total + 1 else null
+)
+print(toString(total))

@@ -210,13 +210,18 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 }
             }
         }
-        TypedStmt::ForeignImport { bindings, .. } => {
+        TypedStmt::ForeignImport { path, bindings, .. } => {
             // Foreign (FFI) functions are declared as external LLVM symbols under their
             // own unmangled name; resolve valid function bindings to a `Named` target.
             for b in bindings {
-                if let Type::Function { params, .. } = &b.ty {
+                if let Type::Function { params, ret, .. } = &b.ty {
                     if b.valid {
                         ctx.import_fn_slots.insert(b.slot, (b.name.clone(), params.clone()));
+                        if path == "lin-runtime" {
+                            if let Some(rec) = super::runtime_ffi::record_return_target(ret) {
+                                ctx.runtime_record_ret_slots.insert(b.slot, rec);
+                            }
+                        }
                     }
                 }
             }

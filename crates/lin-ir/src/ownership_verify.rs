@@ -383,6 +383,10 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // (lower.rs:5844 lower_from_json, decode.rs:289).
         FromJson { .. } => IntrinsicConv::new(vec![Borrow], Own),
 
+        // SealedDesc → the address of a static descriptor global, carried as an Int64 scalar (no
+        // args, nothing to own or release). CONFIDENT (codegen `Intrinsic::SealedDesc`).
+        SealedDesc { .. } => IntrinsicConv::new(vec![], Own),
+
         // The match is now EXHAUSTIVE over `Intrinsic` — every intrinsic is individually audited, so
         // there is no longer a conservative all-Own blanket / gap fall-through. The return type stays
         // `Option` so the verifier's gap-enumeration (and Wave-2 consumers) keep their existing shape,
