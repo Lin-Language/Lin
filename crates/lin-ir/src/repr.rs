@@ -940,7 +940,13 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
         // STEP 1 and dst inherits the class.
         Instruction::Coerce { dst, to_ty, from_ty, .. } => {
             if !carry::coerce_is_carry(from_ty, to_ty) {
-                set(seeds, *dst, type_seed(to_ty));
+                // A `S | Null` sum read at the narrowed type `Null` (a `match p is Null => p` arm) lowers to the
+                // RAW null pointer (`conv_nullable_sum_source`), not a boxed `Null`: it is physically a
+                // NullableSumNode, so it can merge with the `S | Null` arms of the result phi (#470).
+                match (to_ty, nullable_sum(from_ty)) {
+                    (Type::Null, Some(sum_ty)) => set(seeds, *dst, Repr::Packed(Layout::NullableSumNode { sum_ty })),
+                    _ => set(seeds, *dst, type_seed(to_ty)),
+                }
             }
         }
         // Box / Unbox: explicit representation changes. Box → Boxed; Unbox → the unboxed type repr.

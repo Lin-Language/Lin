@@ -47199,3 +47199,31 @@ match fromJson(T2, jm)
         assert_eq!(output, expected);
     }
 }
+
+/// #470: a nullable sum matched `is Null => p / else => p` read the Null-narrowed `p` through a `Coerce` that codegen lowers
+/// to the raw null pointer, but the repr pass declared it a boxed `Null`, so the merge phi (a `NullableSumNode`) tripped the
+/// declared-vs-resolved check and the compiler panicked.
+#[test]
+fn test_nullable_sum_null_narrowed_arm_merges_with_the_sum_arm() {
+    let src = r#"import { print } from "std/io"
+type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
+val keepT = (p: T2): T2 =>
+  match p
+    is Null => p
+    else => p
+val label = (p: T2): String =>
+  match keepT(p)
+    is Null => "null"
+    else => "value"
+val a: T2 = { "kind": "a", "v": 1 }
+val b: T2 = { "kind": "b", "s": "x" }
+print(label(a))
+print(label(b))
+print(label(null))
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["value", "value", "null"]);
+        }
+    }
+}
