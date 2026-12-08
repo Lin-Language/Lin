@@ -2010,3 +2010,44 @@ mod repr_invariant_tests {
         }
     }
 }
+
+// ── Pointer map for cycle-safe deep re-projection (#501) ─────────────────────────────────────────
+// A record value of a self-recursive type can form a reference cycle (`a["next"] = a` on a `var`).
+// The compiler's deep re-projection of such a value into another record layout keeps a map from each
+// source struct it has copied to its copy, so a cycle in the source becomes the same cycle in the copy
+// and the walk terminates. Only emitted for recursive record types; the map lives for one conversion.
+
+/// A fresh, empty source→copy pointer map.
+#[no_mangle]
+pub extern "C" fn lin_ptrmap_new() -> *mut u8 {
+    Box::into_raw(Box::new(HashMap::<usize, usize>::new())) as *mut u8
+}
+
+/// The copy recorded for `key`, or null.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not yet be freed.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_get(map: *mut u8, key: *const u8) -> *mut u8 {
+    let m = &*(map as *const HashMap<usize, usize>);
+    m.get(&(key as usize)).map_or(std::ptr::null_mut(), |v| *v as *mut u8)
+}
+
+/// Record `value` as the copy of `key`.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not yet be freed.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_insert(map: *mut u8, key: *const u8, value: *const u8) {
+    let m = &mut *(map as *mut HashMap<usize, usize>);
+    m.insert(key as usize, value as usize);
+}
+
+/// Free a map from `lin_ptrmap_new`. It holds no references, so nothing else is released.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_free(map: *mut u8) {
+    drop(Box::from_raw(map as *mut HashMap<usize, usize>));
+}
