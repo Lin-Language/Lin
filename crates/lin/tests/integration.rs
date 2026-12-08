@@ -9322,6 +9322,15 @@ const BOXED_FN_UNION_BODY: &str = r#"val store = (i: Int32): Int32 =>
   val h = (x: Int32): Int32 => call(u, x)
   h(1)"#;
 
+// #437: the closure is bound to a union AND partially applied; boxing a read of a named binding used to
+// drop the binding's own scope release.
+const BOXED_FN_UNION_PARTIAL_BODY: &str = r#"val store = (i: Int32): Int32 =>
+  val k = i + 1
+  val g: F = (x: Int32): Int32 => x + k
+  val u: Int32 | F = g
+  val part = apply(g,)
+  part(1) + 1"#;
+
 const BOXED_FN_PARTIAL_BODY: &str = r#"val store = (i: Int32): Int32 =>
   val k = i + 1
   val g: F = (x: Int32): Int32 => x + k
@@ -9330,7 +9339,7 @@ const BOXED_FN_PARTIAL_BODY: &str = r#"val store = (i: Int32): Int32 =>
 
 #[test]
 fn test_boxed_function_values_do_not_leak_per_iteration() {
-    for (body, tag) in [(BOXED_FN_UNION_BODY, "union"), (BOXED_FN_PARTIAL_BODY, "partial")] {
+    for (body, tag) in [(BOXED_FN_UNION_BODY, "union"), (BOXED_FN_PARTIAL_BODY, "partial"), (BOXED_FN_UNION_PARTIAL_BODY, "union_partial")] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime(&boxed_function_leak_prog(body, 50), &format!("boxfn_a_{tag}")),
             live_allocs_with_leak_runtime(&boxed_function_leak_prog(body, 400), &format!("boxfn_b_{tag}")),
@@ -9366,7 +9375,7 @@ print(toString(t))
 
 #[test]
 fn test_boxed_function_values_under_asan_and_leak_detector() {
-    for body in [BOXED_FN_UNION_BODY, BOXED_FN_PARTIAL_BODY] {
+    for body in [BOXED_FN_UNION_BODY, BOXED_FN_PARTIAL_BODY, BOXED_FN_UNION_PARTIAL_BODY] {
         for asan in [false, true] {
             if let Some(out) = run_asan_case(&boxed_function_leak_prog(body, 200), asan, asan) {
                 assert_eq!(out, vec!["true"], "asan={asan}");
