@@ -155,8 +155,9 @@ exceptions), teardown always runs:
 ```lin
 import { withFixture } from "std/test"
 
-val openConn = (): AnyVal => { "rows": [] }
-val closeConn = (c: AnyVal): Null => null
+type Conn = { "rows": Int32[] }
+val openConn = (): Conn => { "rows": [] }
+val closeConn = (c: Conn): Null => null
 
 // Partial application builds a reusable per-fixture helper:
 val withConn = withFixture(openConn, closeConn,)

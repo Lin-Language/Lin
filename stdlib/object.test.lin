@@ -59,6 +59,18 @@ val s = suite("std/object", [
     ]
   ),
 
+  test("entries with a callback discards a non-null callback result", () =>
+    val obj = { "a": 1, "b": 2 }
+    var total = 0
+    obj.entries(pair =>
+      total = total + pair[1]
+      "seen ${pair[0]}"
+    )
+    [
+      expect(total).toBe(3)
+    ]
+  ),
+
   // ADR-086 (revised): keys over a non-String-keyed map returns the keys in their NATIVE type
   // (a `{ UInt8: V }` map yields a `UInt8[]` of integers), usable to re-index the map and in
   // arithmetic. `entries` keys are native too (ADR-090).

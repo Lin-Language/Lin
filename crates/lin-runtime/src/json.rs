@@ -304,21 +304,7 @@ unsafe fn json_object_to_sealed(map: &serde_json::Map<String, serde_json::Value>
             NKIND_ARRAY => {
                 // Build a LinArray containing the JSON array elements.
                 let la: *mut LinArray = if let serde_json::Value::Array(arr) = v {
-                    let la = lin_array_alloc(arr.len().max(4) as u64);
-                    for item in arr {
-                        let tv_ptr = json_to_tagged(item);
-                        if tv_ptr.is_null() {
-                            let tv: TaggedVal = std::mem::zeroed();
-                            crate::array::lin_array_push_tagged(la, &tv as *const TaggedVal as *const u8);
-                        } else {
-                            crate::array::lin_array_push_tagged(la, tv_ptr);
-                            // Pre-existing: tv_ptr box is NOT freed here (same pattern as the
-                            // outer Array arm of json_to_tagged). The inner payload's +1 is now
-                            // owned by the array slot; the box shell is intentionally leaked
-                            // (matches the historical Object arm's val_ptr leak).
-                        }
-                    }
-                    la
+                    json_array_to_lin_array(arr)
                 } else {
                     std::ptr::null_mut()
                 };
@@ -341,6 +327,23 @@ unsafe fn json_object_to_sealed(map: &serde_json::Map<String, serde_json::Value>
 }
 
 /// Convert a serde_json Value to a TaggedVal*.
+/// Build an owned (rc=1) tagged `LinArray` from a JSON array.
+///
+/// Each element comes back from `json_to_tagged` as a fresh `TaggedVal*` box that owns its payload.
+/// `lin_array_push_tagged` copies the 16-byte value into the slot and takes over the payload's +1,
+/// but it does not free the box shell. So the shell is freed here, and only the shell (#500: it used
+/// to leak one 16-byte box per element). `lin_tagged_free_box` is null-safe, so a JSON `null`
+/// element (a null box, stored as TAG_NULL) needs no special case.
+unsafe fn json_array_to_lin_array(arr: &[serde_json::Value]) -> *mut LinArray {
+    let la = lin_array_alloc(arr.len().max(4) as u64);
+    for item in arr {
+        let tv_ptr = json_to_tagged(item);
+        crate::array::lin_array_push_tagged(la, tv_ptr);
+        crate::tagged::lin_tagged_free_box(tv_ptr);
+    }
+    la
+}
+
 pub unsafe fn json_to_tagged(val: &serde_json::Value) -> *mut u8 {
     match val {
         serde_json::Value::Null => std::ptr::null_mut(),
@@ -363,16 +366,7 @@ pub unsafe fn json_to_tagged(val: &serde_json::Value) -> *mut u8 {
             alloc_tagged(TAG_STR, ls as u64)
         }
         serde_json::Value::Array(arr) => {
-            let la = lin_array_alloc(arr.len().max(4) as u64);
-            for item in arr {
-                let tv_ptr = json_to_tagged(item);
-                if tv_ptr.is_null() {
-                    let tv: TaggedVal = std::mem::zeroed();
-                    crate::array::lin_array_push_tagged(la, &tv as *const TaggedVal as *const u8);
-                } else {
-                    crate::array::lin_array_push_tagged(la, tv_ptr);
-                }
-            }
+            let la = json_array_to_lin_array(arr);
             alloc_tagged(TAG_ARRAY, la as u64)
         }
         serde_json::Value::Object(map) => {
