@@ -47333,3 +47333,39 @@ print(toString(p))
 "#);
     assert_eq!(out[0], "2");
 }
+
+/// #477 review: the stdlib exemption for a function-containing value reaching an `AnyVal` parameter is a NAMED allowlist of
+/// pure observers (`length`, `toString`, `print`, ...). A std function that returns or forwards its `AnyVal` argument
+/// (`unwrapOr`, `request`) must still reject it, or the closure is called back with unchecked arguments / sent to another thread.
+#[test]
+fn test_a_std_function_that_forwards_its_anyval_rejects_a_function_containing_value() {
+    let unwrap = run_expect_err(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+val hs: AnyVal = unwrapOr([(y: Int32): Int32 => y + 1], 0)
+print("unreachable")
+"#);
+    assert!(unwrap.contains("Argument 1 has type ((Int32) => Int32)[], expected AnyVal"), "unexpected error: {unwrap}");
+    let request = run_expect_err(r#"import { print } from "std/io"
+import { worker, request, close } from "std/async"
+val cb = (y: Int32): Int32 => y + 1
+val w = worker(msg => msg, () => null)
+val r = request(w, { "cb": cb })
+close(w)
+print("unreachable")
+"#);
+    assert!(request.contains("expected AnyVal"), "unexpected error: {request}");
+}
+
+/// The observers still take a function-containing value (an array of records with a closure field).
+#[test]
+fn test_std_observers_still_accept_a_function_containing_value() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+type B = { "id": Int32, "f": (Int32) => Int32 }
+val bs: B[] = [{ "id": 1, "f": (x: Int32) => x + 1 }]
+print(length(bs))
+print(toString(bs[0]["id"]))
+"#);
+    assert_eq!(out, vec!["1", "1"]);
+}
