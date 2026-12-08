@@ -959,6 +959,11 @@ pub(crate) fn lower_match(
             }));
 
     for (i, arm) in arms.iter().enumerate() {
+        // An arm that can never match a raw sum (#493) is not lowered at all: its bindings would read
+        // the node as an array/box. Control falls through to the next arm from the current block.
+        if raw_sum_pattern_never_matches(&arm.pattern, scrut_temp, &scrut_ty, builder) {
+            continue;
+        }
         let is_last = i == arms.len() - 1;
         let body_block = builder.alloc_block(format!("arm_{}_body", i));
         // Tag the arm body block with its source span for coverage. next/nofall blocks
@@ -1221,6 +1226,48 @@ pub enum PatternTest {
     Cond(Temp),
 }
 
+/// Whether a value of type `ty` can be a record: an object or map type, the dynamic `AnyVal` / a type
+/// variable, a `Named` reference, or a union with such a member.
+pub(crate) fn could_hold_record(ty: &Type) -> bool {
+    match ty {
+        Type::Object { .. } | Type::Map { .. } | Type::TypeVar(_) | Type::Named(_) => true,
+        Type::Union(ms) => ms.iter().any(could_hold_record),
+        _ => false,
+    }
+}
+
+fn could_be_null(ty: &Type) -> bool {
+    match ty {
+        Type::Null | Type::TypeVar(_) => true,
+        Type::Union(ms) => ms.iter().any(could_be_null),
+        _ => false,
+    }
+}
+
+/// #493: a raw sum scrutinee (`*SumNode`, or the nullable `S | Null` form) is always a record (or
+/// null), so an array pattern, a literal of a non-record type, or a type check for a non-record type
+/// can never match it. Those tests need a boxed `TaggedVal*` the raw node is not (an array pattern
+/// fed it to `lin_map_get`, and `is Boolean` read the node as a tag and always matched): decide
+/// them statically, as the `x is P` expression does (#491). `Null` still matches a nullable sum.
+fn raw_sum_pattern_never_matches(pattern: &TypedMatchPattern, scrut: Temp, scrut_ty: &Type, builder: &FuncBuilder) -> bool {
+    let raw_sum = |t: &Type| crate::repr::sum_type_eligible(t) || is_nullable_sum(t);
+    if !raw_sum(scrut_ty) || !builder.temp_types.get(&scrut).is_some_and(|t| raw_sum(t)) {
+        return false;
+    }
+    let nullable = is_nullable_sum(scrut_ty);
+    let tp = match pattern {
+        TypedMatchPattern::Is(tp) | TypedMatchPattern::Has(tp) => tp,
+        TypedMatchPattern::Else => return false,
+    };
+    let never = |ty: &Type| !could_hold_record(ty) && !(nullable && could_be_null(ty));
+    match tp {
+        TypedPattern::Array { .. } => true,
+        TypedPattern::Literal(e) => never(&e.ty()),
+        TypedPattern::TypeCheck(ty, _) => never(ty),
+        _ => false,
+    }
+}
+
 pub(crate) fn lower_match_pattern(
     pattern: &TypedMatchPattern,
     scrut: Temp,
@@ -1229,6 +1276,9 @@ pub(crate) fn lower_match_pattern(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> PatternTest {
+    if raw_sum_pattern_never_matches(pattern, scrut, scrut_ty, builder) {
+        return PatternTest::Cond(builder.const_temp(Const::Bool(false)));
+    }
     match pattern {
         TypedMatchPattern::Else => PatternTest::Always,
         // A literal pattern matches by VALUE, not type: compare the scrutinee to the
