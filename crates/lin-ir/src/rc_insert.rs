@@ -34,6 +34,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lin_check::types::Type;
+use lin_parse::ast::BinOp as Op;
 
 use crate::ir::*;
 use crate::lower as conv;
@@ -581,7 +582,7 @@ impl Cx<'_> {
 /// * `SealedArrayBox` builds a new array (`Fresh`: a retained keep-packed buffer, a rebuild or a tagged copy) except
 ///   for a packed sealed array handed to an `AnyVal[]`, which is the SAME array (`conv::aliases_source`, an alias like
 ///   an identity coerce, so it never reaches this table).
-fn conv_def(cx: &Cx, src: Temp, src_is_class: bool, from: &Type, to: &Type) -> Option<Def> {
+fn conv_def(cx: &Cx, src: Temp, src_is_class: bool, src_is_union: bool, from: &Type, to: &Type) -> Option<Def> {
     use conv::{ConvKind::*, Ownership::*};
     let p = conv::convert(from, to)?;
     if !managed_ty(to) {
@@ -607,8 +608,33 @@ fn conv_def(cx: &Cx, src: Temp, src_is_class: bool, from: &Type, to: &Type) -> O
         (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
         // a packed sealed array to/from its boxed-element form builds a new array (a retain of the keep-packed buffer, a rebuild or a tagged copy)
         (SealedArrayBox, Fresh) if managed_ty(from) => Some(Def::Owned),
+        // a packed record / sum projected into a new layout (a sealed record materialised to a map or projected out of one, a
+        // record or boxed value projected into a raw nullable record, a value re-projected into a `*SumNode` layout): codegen
+        // builds a new +1 value (retaining whatever it copies, `sumnode_project_from_boxed` retains a kept-packed node it
+        // unwraps) and only reads its source
+        (SealedRecordBox | NullableRecordProject | SumReproject, Fresh) if managed_ty(from) || src_is_union => Some(Def::Owned),
         _ => None,
     }
+}
+
+/// A `CloneBox` that codegen executes as a retain of the SAME pointer: a packed source (a `*SumNode`, a nullable sum node,
+/// a nullable or plain sealed record, `Repr::Packed`) or a concrete heap value, into a managed non-union temp. To the pass it is
+/// an alias of its source (a `Copy` plus the lowerer's +1, which the pass derives itself).
+fn is_retain_clone(func: &LinFunction, dst: Temp, src: Temp) -> bool {
+    is_rc(func, dst) && is_rc(func, src) && !is_union(func, dst) && !is_union(func, src) && (func.repr_of(src).is_packed_pointer() || crate::ir::is_concrete_rc_ty(&ty_of(func, src)))
+}
+
+/// A `Box` of a packed sealed record into a union: `lin_box_record`, which retains the record (the box owns its own reference).
+fn sealed_record_box(from: &Type, to: &Type) -> bool {
+    matches!(from, Type::Object { .. }) && crate::lower::is_sealed_scalar_repr(from) && matches!(conv::plan(from, to), Some(conv::ConvKind::Box))
+}
+
+/// A `*SumNode` re-projected into a boxed union / `AnyVal` / generic: codegen (`conv_sumnode_source`) materialises the node
+/// into a new map and boxes it (`box_map_of`), a fresh +1 box; the node is only read.
+fn sum_materialised_box(func: &LinFunction, src: Temp, from: &Type, to: &Type) -> bool {
+    matches!(conv::convert(from, to), Some(conv::ConvPlan { kind: conv::ConvKind::SumReproject, result: conv::Ownership::Fresh }))
+        && func.repr_of(src).sumnode_sum_ty().is_some()
+        && (lin_check::classify::classify(to).is_boxed_union())
 }
 
 /// Payload types whose boxing by codegen wraps the raw pointer in a fresh 16-byte shell WITHOUT taking a reference
@@ -896,7 +922,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
                     Instruction::Unbox { result_ty, .. } => is_value_ty(result_ty),
                     Instruction::Coerce { src, from_ty, to_ty, .. } => {
                         matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox))
-                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, is_class_temp(func, *src), from_ty, to_ty).is_some()))
+                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()))
                     }
                     Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
                     Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
@@ -999,13 +1025,14 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
                     Def::AliasBox
                 } else if borrowing_box(from_ty) {
                     Def::Unknown("alias box with an unaudited use")
-                } else if matches!(lin_check::classify::classify(from_ty), lin_check::classify::TypeClass::Scalar) || (matches!(from_ty, Type::Object { .. }) && crate::lower::is_sealed_scalar_repr(from_ty)) {
+                } else if matches!(lin_check::classify::classify(from_ty), lin_check::classify::TypeClass::Scalar) || sealed_record_box(from_ty, to_ty) {
                     // a scalar box has no payload to release; `lin_box_record` retains its sealed record
                     Def::Owned
                 } else {
                     Def::Unknown("box of a heap value")
                 }
             }
+            _ if sum_materialised_box(func, *src, from_ty, to_ty) => Def::Owned,
             _ => Def::Unknown("union conversion"),
         },
         Call { callee, args, .. } => match callee {
@@ -1068,6 +1095,15 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
                 Def::Unknown("union view")
             }
         }
+        // Arithmetic on a boxed operand dispatches on the runtime tags (`lin_tagged_arith`) or unboxes, computes and re-boxes
+        // (the bitwise operators): either way a new scalar box, and the operands are only read
+        Binary { op, lhs, operand_ty, .. }
+            if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::BAnd | Op::BOr | Op::BXor | Op::Shl | Op::Shr)
+                && lin_check::classify::classify(operand_ty).is_boxed_union_codegen()
+                && matches!(func.repr_of(*lhs), crate::repr::Repr::Boxed(_)) =>
+        {
+            Def::Owned
+        }
         EnvCapture { .. } => Def::Stable,
         GlobalValGet { immutable: true, .. } => Def::Stable,
         // A union cell holds its own box: a read is a borrowed view of it, valid until the cell is assigned or freed. The
@@ -1098,7 +1134,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             } else if cx.box_parent.contains_key(dst) {
                 // the box is an unmanaged temp whose payload is kept alive through `box_parent`
                 vec![]
-            } else if let Some(d) = conv_def(cx, *src, is_class_temp(func, *src), from_ty, to_ty) {
+            } else if let Some(d) = conv_def(cx, *src, is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty) {
                 one(*dst, d)
             } else {
                 if why_on() && is_class_temp(func, *dst) {
@@ -1178,6 +1214,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
         }
         CellSet { .. } | FreeCell { .. } | IndexSet { .. } | FieldSet { .. } => vec![],
         Retain { .. } | Release { .. } | FreeBoxShell { .. } | FreeBoxShellIfDistinct { .. } | ReleaseIfDistinct { .. } | ReleaseRawIfDistinct { .. } => vec![],
+        CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => one(*dst, Def::Alias),
         CloneBox { dst, .. } => one(*dst, Def::Unknown("clone box")),
         IsType { .. } | SumTagEq { .. } | HasPattern { .. } | MatchesSchema { .. } => vec![],
         Box { dst, .. } => one(*dst, Def::Unknown("box")),
@@ -1233,9 +1270,11 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use
             CloneBox { src, .. } if *src == t => return Use::Borrow,
             FreeBoxShell { val } if *val == t => return Use::Borrow,
             FreeBoxShellIfDistinct { .. } if is_unconditional_shell_free(func, instr) == Some(t) => return Use::Borrow,
-            Coerce { src, from_ty, to_ty, .. } if *src == t => {
+            Coerce { dst, src, from_ty, to_ty } if *src == t => {
                 return match conv::convert(from_ty, to_ty) {
                     Some(p) if p.result == conv::Ownership::Value => Use::Borrow,
+                    // an identity between two spellings of a boxed union: the same box, one class (see the class union-find)
+                    None if is_union(func, *dst) => Use::Borrow,
                     _ => base,
                 };
             }
@@ -1283,7 +1322,11 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         }
         Coerce { dst, src, from_ty, to_ty } => {
             if !is_alias_coerce(from_ty, to_ty) {
-                let modelled = cx.box_parent.contains_key(dst) || cx.ubox_payload.contains_key(dst) || conv_def(cx, *src, is_class_temp(func, *src), from_ty, to_ty).is_some();
+                let modelled = cx.box_parent.contains_key(dst)
+                    || cx.ubox_payload.contains_key(dst)
+                    || conv_def(cx, *src, is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()
+                    // `lin_box_record` retains the sealed record it boxes (the box is an owner, `union_def`): the record is only read
+                    || (is_union(func, *dst) && (sealed_record_box(from_ty, to_ty) || sum_materialised_box(func, *src, from_ty, to_ty)));
                 if modelled {
                     v.push((*src, Use::Borrow));
                 } else if cx.owning_box(dst, from_ty, to_ty) {
@@ -1437,6 +1480,8 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             // not a use of a class (stripped for taken ones), but a read of an alias box / union read
             v.push((*val, Use::Borrow));
         }
+        // a retaining clone is an alias of its source (one class); the pass rewrites it to a `Copy` when it takes the class
+        CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => {}
         CloneBox { src, .. } => v.push((*src, Use::Unknown("clone box"))),
         FreeBoxShell { val } => v.push((*val, Use::Unknown("box shell"))),
         FreeBoxShellIfDistinct { val, other } | ReleaseIfDistinct { val, other } | ReleaseRawIfDistinct { val, other, .. } => {
@@ -1686,6 +1731,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         for i in &b.instructions {
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
+                Instruction::CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => uf.union(*dst, *src),
                 Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(from_ty, to_ty) || (conv::plan(from_ty, to_ty).is_none() && is_union(func, *dst) && is_union(func, *src)) => uf.union(*dst, *src),
                 _ => {}
             }
@@ -1769,7 +1815,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 match d {
                     Def::Alias => {}
                     Def::Unknown(why) => {
-                        if why_on() && classes[c].is_union && classes[c].bad.is_none() {
+                        if why_on() && classes[c].bad.is_none() {
                             let d = format!("{i:?}");
                             let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
                             let extra = match i {
@@ -1779,7 +1825,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                                 Instruction::CallIntrinsic { intrinsic, .. } => format!(" {intrinsic:?}"),
                                 _ => String::new(),
                             };
-                            eprintln!("[rc-why] def {why} :: {head}{extra}");
+                            eprintln!("[rc-why] def {why} :: {head}{extra} fn={}", func.name.as_deref().unwrap_or("?"));
                         }
                         mark(&mut classes[c], why)
                     }
@@ -1859,7 +1905,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
             for (t, u) in uses_of(func, i, cx) {
                 if let (Some(c), Use::Unknown(why)) = (cls(t), u) {
-                    if why_on() && classes[c].is_union && classes[c].bad.is_none() {
+                    if why_on() && classes[c].bad.is_none() {
                         let d = format!("{i:?}");
                         let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
                         let extra = match i {
@@ -1867,7 +1913,11 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                             Instruction::CallIntrinsic { intrinsic, .. } => format!(" {intrinsic:?}").chars().take_while(|c| *c != ' ' || true).take(30).collect::<String>(),
                             _ => String::new(),
                         };
-                        eprintln!("[rc-why] use {why} :: {head}{extra}");
+                        let extra = match i {
+                            Instruction::Coerce { from_ty, to_ty, .. } => format!(" {:?} {} -> {}", conv::convert(from_ty, to_ty).map(|p| (p.kind, p.result)), format!("{from_ty:?}").chars().take(70).collect::<String>(), format!("{to_ty:?}").chars().take(70).collect::<String>()),
+                            _ => extra,
+                        };
+                        eprintln!("[rc-why] use {why} :: {head}{extra} fn={}", func.name.as_deref().unwrap_or("?"));
                     }
                     mark(&mut classes[c], why);
                 }
@@ -2780,12 +2830,19 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     stats.releases += n_rel;
     func.rc_inserted = true;
     func.read_parent = cx.box_parent.clone();
+    let retain_clones: HashSet<Temp> = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter_map(|i| match i {
+        Instruction::CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => Some(*dst),
+        _ => None,
+    }).collect();
     // A clone that is only read and is not live across a mutation / free of its container is just the read: an alias,
     // no box of its own (the class holds no token; every use of it is also a use of the container).
     for b in func.blocks.iter_mut() {
         for i in b.instructions.iter_mut() {
             if let Instruction::CloneBox { dst, src, .. } = i {
                 if cls(*dst).is_some_and(|c| classes[c].ok() && classes[c].clone_view && !classes[c].pinned) {
+                    *i = Instruction::Copy { dst: *dst, src: *src };
+                } else if retain_clones.contains(dst) && cls(*dst).is_some_and(|c| classes[c].ok()) {
+                    // a retaining clone of a taken class: the pass placed its own retain where one is needed
                     *i = Instruction::Copy { dst: *dst, src: *src };
                 }
             }
