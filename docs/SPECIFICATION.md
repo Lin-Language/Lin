@@ -688,24 +688,31 @@ type ParseInt32Result = Result<Int32, String>
 
 **Inferring a type parameter inside a union.** When a parameter's type is a union of a type variable and concrete members (`T | Null`, `T | Error`, `(T | Null)[]`) and the argument is a union, the concrete members the two share cancel first and the variable binds the rest (ADR-129): `compact<T>(arr: (T | Null)[]): T[]` applied to an `(Int32 | Null)[]` binds `T = Int32`, and `<T>(x: T | String): T` applied to an `Int32 | String` binds `T = Int32`. With nothing shared, the variable binds the whole argument type.
 
-**A generic function body is checked for every instantiation (ADR-141, #508).** Inside its own
-body, a type parameter `T` stands for *any* type: it is not specialised to the call site's argument
-when the body is checked. So the body may pass a `T` value where the target is itself generic (a
-`T`, `T[]`, `T | Null` or `(T) => U` parameter, a type-parameter-typed field, `AnyVal`), compare it
-with `==`/`!=`, or hand it to a generic function, but it is a compile error to use it as a concrete
-type: passing it to a concrete parameter, binding it to a concretely annotated `val`, returning it
-from a function declared to return a concrete type, putting it in an array or record literal checked
-against concrete element or field types, or applying an arithmetic, bitwise, shift, `!` or `~`
-operator to it. A `Number`-bounded parameter (§3.2) permits arithmetic. Each rule holds whatever the
-call site passes, so a call can never instantiate a body into one that does not type-check:
+**A generic function body must be valid for every instantiation (ADR-141, #508).** Inside its own
+body, a type parameter `T` stands for *any* type the caller may choose. So the body may pass a `T`
+value where the target is that same `T` (a `T`, `T | Null` or `(T) => U` parameter of a generic
+callee, a `T`-typed field), `AnyVal`, or another generic function; compare it with `==`/`!=`, or
+order two values of the same `T`. It is a compile error to use a `T` as anything else: a concrete
+type, a different type parameter, or `T[]`; to use a concrete value (a literal, a default) as a `T`;
+to apply any other operator to it; or to call it. A `Number` parameter (§3.2) permits arithmetic,
+but a `Number` value cannot be used where one concrete numeric type is expected. These errors are
+reported at the generic definition:
 
 ```txt
 val f = (r: { "a": Int32 | Null }): Int32 => r["a"] ?? 0
 val g = <T>(x: T): Int32 => f(x)               // error: `T` can be any type, `f` wants a record
 val h = <T>(x: T): Int32 => x + 1              // error: `+` on an unbounded type parameter
+val n = <T>(x: T): T => 1                      // error: the caller chooses `T`, `1` is an `Int32`
 val k = (x: Number): Number => x + 1           // ok: the `Number` bound permits arithmetic
 val m = <T>(x: T): T | Null => x               // ok: the target is generic
 ```
+
+As a backstop, `lin build` re-checks every specialisation after its type parameters are
+substituted (call arguments, returns, bindings, literal entries, branches, operator operands and
+numeric conversions). A specialisation that does not type-check is a compile error at the call that
+instantiates it, naming the type arguments, so a program that builds never runs an ill-typed
+instantiation. A `match` arm that cannot apply to an instantiation (`is Int32` when `T = String`) is
+dropped from it. Indexing, field access and destructuring on a `T` remain dynamic, as on `AnyVal`.
 
 Outside its own body, a type parameter is not rigid: passing a generic function by name where a
 concrete function type is expected instantiates it there (ADR-134), and an argument-less type

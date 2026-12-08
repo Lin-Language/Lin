@@ -86,6 +86,17 @@ fn compat_impl(
         (Type::Never, _) => true,
         (_, Type::Never) => false,
 
+        // A RIGID type parameter (one of the generic function whose body is being checked, #508,
+        // ADR-141) stands for any type, so the body must type-check for EVERY instantiation:
+        // `f(x)` with `f: ({ "a": Int32 | Null }) => …` is wrong for `T = String`, `x` returned as
+        // `T[]` or as another parameter `U` is wrong for most choices, and so is `1` returned as `T`.
+        // A rigid `T` only flows into `T` itself, a union with a member that admits it, `AnyVal`, or
+        // a non-rigid type variable (an inference var, or a callee's leftover parameter); and only
+        // `T` (or such a variable, or `Never`) flows into it. Kept ahead of the opaque/`Shared`/
+        // `Promise` arms so none of them decides first.
+        (Type::TypeVar(id), target) if is_rigid_type_param(*id) => rigid_admits(target, *id),
+        (value, Type::TypeVar(id)) if is_rigid_type_param(*id) => fits_rigid(value, *id, lenient_json),
+
         // `Shared<T>` is opaque and INVARIANT: it is compatible ONLY with another `Shared<U>`
         // (with compatible inner types). Crucially these arms come BEFORE the TypeVar/`Json`
         // wildcard below, so a `Shared<T>` does NOT silently widen to `Json` (which would let it
@@ -215,12 +226,6 @@ fn compat_impl(
         (Type::TypeVar(s), target) if *s == u32::MAX => {
             lenient_json || !requires_structured_decode(target, env, depth)
         }
-        // A RIGID type parameter (one of the generic function whose body is being checked, #508,
-        // ADR-141) into a fully concrete target is rejected: the body must type-check for EVERY
-        // instantiation, and `f(x)` with `f: ({ "a": Int32 | Null }) => …` is wrong for `T = String`.
-        // Outside its own body a quantified var is an inference leftover (an unbound `E` of
-        // `ok(1)`) or a by-name generic being instantiated, and stays permissive below.
-        (Type::TypeVar(id), target) if is_rigid_type_param(*id) && !contains_type_var(target) => false,
         // Non-MAX inference / generic / intrinsic TypeVars stay bidirectionally permissive.
         (_, Type::TypeVar(_)) | (Type::TypeVar(_), _) => true,
 
@@ -1098,6 +1103,30 @@ thread_local! {
     static RIGID_TYPE_PARAMS: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Rigid ids temporarily treated as free (`RigidSuspend`).
+    static RIGID_SUSPENDED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII scope in which one rigid type parameter is treated as free: while checking the default of
+/// a parameter that the default itself binds (`default: D = null`).
+pub(crate) struct RigidSuspend;
+
+impl RigidSuspend {
+    pub(crate) fn new(id: u32) -> Self {
+        RIGID_SUSPENDED.with(|r| r.borrow_mut().push(id));
+        RigidSuspend
+    }
+}
+
+impl Drop for RigidSuspend {
+    fn drop(&mut self) {
+        RIGID_SUSPENDED.with(|r| {
+            r.borrow_mut().pop();
+        });
+    }
+}
+
 /// RAII scope marking a generic function's own type parameters as rigid while its body (and
 /// declared return) is checked. Restores the stack to its entry length on drop, so an early
 /// error return inside the body cannot leak rigid ids.
@@ -1123,8 +1152,16 @@ impl Drop for RigidTypeParams {
     }
 }
 
+/// Add rigid parameters to the innermost `RigidTypeParams` scope (popped with it).
+pub(crate) fn push_rigid_type_params(ids: &[(u32, String)]) {
+    RIGID_TYPE_PARAMS.with(|r| r.borrow_mut().extend_from_slice(ids));
+}
+
 /// True when `id` is a type parameter of a generic function whose body is being checked.
 pub(crate) fn is_rigid_type_param(id: u32) -> bool {
+    if RIGID_SUSPENDED.with(|r| r.borrow().contains(&id)) {
+        return false;
+    }
     RIGID_TYPE_PARAMS.with(|r| r.borrow().iter().any(|(i, _)| *i == id))
 }
 
@@ -1133,16 +1170,68 @@ pub(crate) fn rigid_type_param_name(id: u32) -> Option<String> {
     RIGID_TYPE_PARAMS.with(|r| r.borrow().iter().rev().find(|(i, _)| *i == id).map(|(_, n)| n.clone()))
 }
 
-/// True when `t` still mentions a type variable (a type parameter, an inference var or `AnyVal`):
-/// such a target is generic itself and is matched by the permissive TypeVar rules.
-pub(crate) fn contains_type_var(t: &Type) -> bool {
+/// Whether a value of rigid type parameter `id` may flow into `target` (see the compat arm).
+fn rigid_admits(target: &Type, id: u32) -> bool {
+    match target {
+        Type::TypeVar(x) => *x == id || !is_rigid_type_param(*x),
+        Type::Union(ms) => ms.iter().any(|m| rigid_admits(m, id)),
+        _ => false,
+    }
+}
+
+/// Whether `value` may flow into rigid type parameter `id`: only `id` itself, a non-rigid type
+/// variable (`AnyVal`, an inference var), `Never`, or a union of those. The trusted stdlib
+/// (`lenient`) may also pass a `Null` member: its map walks read `obj[k]` (`V | Null`) for a key
+/// it just took from `keys(obj)`.
+fn fits_rigid(value: &Type, id: u32, lenient: bool) -> bool {
+    match value {
+        Type::TypeVar(x) => *x == id || !is_rigid_type_param(*x),
+        Type::Never => true,
+        Type::Null => lenient,
+        Type::Union(ms) => ms.iter().all(|m| fits_rigid(m, id, lenient)),
+        // A concrete number into a `Number` parameter is a numeric conversion the backend performs
+        // (`xs.reduce(0, ...)` over `Number[]`); a narrowing one is caught after monomorphization.
+        // Only the opposite direction, `Number` into a concrete type, is unsound here.
+        t if t.is_numeric() => rigid_type_param_name(id).is_some_and(|n| n == "Number"),
+        _ => false,
+    }
+}
+
+/// `msg` with each rigid type parameter's display form (`?T9001`) replaced by its source name.
+pub(crate) fn name_rigid_type_params(msg: &str) -> String {
+    RIGID_TYPE_PARAMS.with(|r| {
+        let mut out = msg.to_string();
+        for (id, name) in r.borrow().iter().rev() {
+            let pat = format!("?T{id}");
+            let mut res = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            while let Some(i) = rest.find(&pat) {
+                let after = &rest[i + pat.len()..];
+                res.push_str(&rest[..i]);
+                if after.starts_with(|c: char| c.is_ascii_digit()) {
+                    res.push_str(&pat);
+                } else {
+                    res.push_str(name);
+                }
+                rest = after;
+            }
+            res.push_str(rest);
+            out = res;
+        }
+        out
+    })
+}
+
+/// True when `t` mentions a type variable that is not a rigid type parameter of the generic body
+/// being checked (an inference var, a callee's unbound parameter, or `AnyVal`).
+pub(crate) fn contains_free_type_var(t: &Type) -> bool {
     match t {
-        Type::TypeVar(_) => true,
-        Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => contains_type_var(e),
-        Type::FixedArray(es) | Type::Union(es) => es.iter().any(contains_type_var),
-        Type::Map { key, value, .. } => contains_type_var(key) || contains_type_var(value),
-        Type::Object { fields, .. } => fields.values().any(contains_type_var),
-        Type::Function { params, ret, .. } => params.iter().any(contains_type_var) || contains_type_var(ret),
+        Type::TypeVar(id) => !is_rigid_type_param(*id),
+        Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => contains_free_type_var(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(contains_free_type_var),
+        Type::Map { key, value, .. } => contains_free_type_var(key) || contains_free_type_var(value),
+        Type::Object { fields, .. } => fields.values().any(contains_free_type_var),
+        Type::Function { params, ret, .. } => params.iter().any(contains_free_type_var) || contains_free_type_var(ret),
         _ => false,
     }
 }

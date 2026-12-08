@@ -254,13 +254,19 @@ impl Checker {
         // An UNBOUNDED type parameter of the generic body being checked (#508) supports no
         // arithmetic, bitwise or shift operator: the body must be valid for EVERY instantiation,
         // and `x + 1` is not valid for `T = String`. A `Number` bound (`numeric_tvs`) is what
-        // licenses arithmetic. Equality, ordering and `&&`/`||` are left to their own rules.
-        if !matches!(
-            op,
-            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq | BinOp::And | BinOp::Or
-        ) {
+        // licenses arithmetic. `==`/`!=` and the orderings (`<` …, which the stdlib's generic
+        // `sort` relies on) are defined over every runtime value.
+        if !matches!(op, BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) {
             for ty in [&left_ty, &right_ty] {
                 if self.is_unbounded_rigid(ty) {
+                    return Err(Self::unbounded_operand_error(op, ty, span));
+                }
+            }
+        } else if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) {
+            // An ordering is defined between two values of one type parameter (the stdlib's
+            // generic `sort`), not between a `T` and some other type (`x < 1` for `T = String`).
+            for (ty, other) in [(&left_ty, &right_ty), (&right_ty, &left_ty)] {
+                if self.is_unbounded_rigid(ty) && ty != other && !other.is_any_val() {
                     return Err(Self::unbounded_operand_error(op, ty, span));
                 }
             }
@@ -405,7 +411,27 @@ impl Checker {
     }
 
     fn unbounded_operand_error(op: BinOp, ty: &Type, span: Span) -> Diagnostic {
-        Self::unbounded_operand_diag(&format!("{:?}", op), ty, span)
+        let sym = match op {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::BAnd => "&",
+            BinOp::BOr => "|",
+            BinOp::BXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
+            BinOp::Lt => "<",
+            BinOp::LtEq => "<=",
+            BinOp::Gt => ">",
+            BinOp::GtEq => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+            BinOp::Eq => "==",
+            BinOp::NotEq => "!=",
+        };
+        Self::unbounded_operand_diag(sym, ty, span)
     }
 
     fn unbounded_operand_diag(op: &str, ty: &Type, span: Span) -> Diagnostic {

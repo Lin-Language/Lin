@@ -106,7 +106,10 @@ fn overload_signature(ty: &Type) -> String {
 fn expected_fn_params_fully_pinned(expected: &Type) -> bool {
     match expected {
         Type::Function { params, .. } => {
-            params.iter().all(|p| !p.contains_type_var() && !type_contains_never(p))
+            // A rigid type parameter of the enclosing generic body (#508) is as pinned as a
+            // concrete type: the callback's `x` really is that `T`, so a body error is genuine and
+            // must not be retried hint-free (which typed `x` as a free var and hid `f(x)`).
+            params.iter().all(|p| !crate::compat::contains_free_type_var(p) && !type_contains_never(p))
         }
         _ => false,
     }
@@ -1552,7 +1555,7 @@ impl Checker {
                         if let Some(breakdown) = self.explain_mismatch(&arg_ty, param_ty) {
                             msg.push_str(&breakdown);
                         }
-                        return Err(self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty));
+                        return Err(self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty, param_ty));
                     }
                 }
 
@@ -1651,6 +1654,16 @@ impl Checker {
                     typed_args.push(self.infer_expr(arg)?);
                 }
                 self.in_tail_position = prev_tail;
+                if let Type::TypeVar(id) = func_ty {
+                    if crate::compat::is_rigid_type_param(id) {
+                        let name = crate::compat::rigid_type_param_name(id).unwrap_or_default();
+                        return Err(Diagnostic::error(
+                            span,
+                            format!("Cannot call a value of type `{name}`, a type parameter of this generic function that can be any type"),
+                        )
+                        .with_help(format!("take a function parameter instead, e.g. `f: ({name}) => U`")));
+                    }
+                }
                 if matches!(func_ty, Type::TypeVar(_)) {
                     let result_type = self.env.fresh_type_var();
                     (typed_args, result_type)

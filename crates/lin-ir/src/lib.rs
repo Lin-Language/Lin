@@ -7,6 +7,7 @@ pub mod ir;
 pub mod lower;
 pub mod liveness;
 pub mod monomorphize;
+mod mono_verify;
 pub mod ownership_verify;
 pub mod rc_elide;
 pub mod rc_exact;

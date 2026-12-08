@@ -36,16 +36,19 @@ val pair = <A, B>(a: A, b: B): { "first": A, "second": B } =>
 
 A generic body type-checks against the *bound* the parameters give it — `T` is an opaque type with no operations beyond what the parameter types allow — so the same compiled logic is valid for every instantiation.
 
-Concretely, inside the body a `T` value can only go where the target is generic too: a `T`, `T[]`, `T | Null` or `(T) => U` parameter, another generic function, `AnyVal`, or an `==`/`!=` comparison. Using it as a concrete type is a compile error, even if every call site happens to pass a suitable value:
+Concretely, inside the body a `T` value can only go where the target is that same `T` (a `T`, `T | Null` or `(T) => U` parameter, another generic function), to `AnyVal`, or into an `==`/`!=` comparison or an ordering against another `T`. Using it as a concrete type, using a concrete value as a `T`, applying another operator to it, or calling it is a compile error, even if every call site happens to pass a suitable value:
 
 ```lin
 val f = (r: { "a": Int32 | Null }): Int32 => r["a"] ?? 0
 val g = <T>(x: T): Int32 => f(x)    // error: `T` can be any type, `f` wants a record
 val h = <T>(x: T): Int32 => x + 1   // error: `+` needs a number
+val n = <T>(x: T): T => 1           // error: the caller chooses `T`
 val k = (x: Number): Number => x + 1  // ok: `Number` is a numerically bounded type parameter
 ```
 
-The fix is to make the target generic, bound the parameter (`Number` permits arithmetic), or take the concrete type instead of `T`.
+The fix is to make the target generic, bound the parameter (`Number` permits arithmetic), or take the concrete type instead of `T`. A `Number` value cannot be used where one concrete numeric type such as `Int32` is expected either, because it may be a `Float64`.
+
+As a backstop, `lin build` re-checks each specialisation after substituting the type arguments. A body that the rules above let through but that is ill-typed for one particular call (`(x: Number): Number => if x > 0 then 1000 else x` called with an `Int8`) is reported at that call, naming the type arguments.
 
 ## Type-argument inference is argument-driven
 

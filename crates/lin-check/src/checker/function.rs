@@ -91,6 +91,37 @@ impl Checker {
         guard
     }
 
+    /// Mark the `Number`-bounded variables in a parameter type rigid for the rest of the function
+    /// being checked (the enclosing `RigidTypeParams` guard pops them).
+    fn make_number_params_rigid(&self, ty: &Type) {
+        fn walk(t: &Type, numeric: &std::collections::HashSet<u32>, out: &mut Vec<(u32, String)>) {
+            match t {
+                Type::TypeVar(id) if numeric.contains(id) && !crate::compat::is_rigid_type_param(*id) => {
+                    out.push((*id, "Number".to_string()))
+                }
+                Type::Array(e) | Type::Iterator(e) => walk(e, numeric, out),
+                Type::Union(ms) | Type::FixedArray(ms) => ms.iter().for_each(|m| walk(m, numeric, out)),
+                _ => {}
+            }
+        }
+        let mut ids = Vec::new();
+        walk(ty, &self.numeric_tvs, &mut ids);
+        crate::compat::push_rigid_type_params(&ids);
+    }
+
+    /// A parameter typed by a bare type parameter that no OTHER parameter mentions
+    /// (`default: D = null` in `at`) is bound by its default when the argument is omitted, so the
+    /// default is not checked as a value of the rigid parameter (#508). Returns that parameter's id.
+    fn default_pins_type_param(ty: &Type, params: &[Param], idx: usize) -> Option<u32> {
+        let Type::TypeVar(id) = ty else { return None };
+        let name = crate::compat::rigid_type_param_name(*id)?;
+        let needle = format!("Named({name:?},");
+        let elsewhere = params.iter().enumerate().any(|(j, p)| {
+            j != idx && p.type_ann.as_ref().is_some_and(|t| format!("{t:?}").contains(&needle))
+        });
+        if elsewhere { None } else { Some(*id) }
+    }
+
     /// Restore the `type_decls` entries shadowed by a prior `bind_type_params`, removing the
     /// generic param bindings (or reinstating an outer alias of the same name).
     pub(crate) fn unbind_type_params(&mut self, guard: TypeParamGuard) {
@@ -551,6 +582,9 @@ impl Checker {
                 self.env.fresh_type_var()
             };
 
+            // A `Number` parameter is a bounded type parameter: rigid in this body like `<T>` (#508
+            // review), so `(x: Number): Int32 => x` cannot pass a `Float64` off as an `Int32`.
+            self.make_number_params_rigid(&ty);
             let (name, name_span) = match &param.pattern {
                 Pattern::Ident(name, span) => (name.clone(), Some(*span)),
                 _ => (format!("__param_{}", i), None),
@@ -561,6 +595,7 @@ impl Checker {
             // optional-last rule: a required parameter may not follow an optional one.
             let typed_default = match &param.default {
                 Some(default_expr) => {
+                    let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
                     let typed = self.check_expr(default_expr, &ty)?;
                     seen_default = true;
                     Some(Box::new(typed))
@@ -916,7 +951,7 @@ impl Checker {
                 if let Some(breakdown) = self.explain_mismatch(&body_ty, &declared) {
                     msg.push_str(&breakdown);
                 }
-                return Err(self.with_rigid_type_param_help(Diagnostic::error(span, msg), &body_ty));
+                return Err(self.with_rigid_type_param_help(Diagnostic::error(span, msg), &body_ty, &declared));
             }
             // When the declared return is an unsealed object but the body inferred a structurally
             // identical SEALED object, prefer the sealed type: the sealed repr is strictly better
@@ -1023,7 +1058,12 @@ impl Checker {
                 } else {
                     self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param()
                 }
-            } else if i < expected_params.len() && !matches!(expected_params[i], Type::TypeVar(_)) {
+            } else if i < expected_params.len()
+                && (!matches!(expected_params[i], Type::TypeVar(_))
+                    || matches!(expected_params[i], Type::TypeVar(n) if crate::compat::is_rigid_type_param(n)))
+            {
+                // A rigid type parameter of the enclosing generic body (#508) is a known type too:
+                // the untyped `x` of `xs.map(x => f(x))` over `xs: T[]` IS a `T`.
                 expected_params[i].clone()
             } else if i < expected_params.len()
                 && matches!(expected_params[i], Type::TypeVar(n) if n == u32::MAX)
@@ -1041,6 +1081,9 @@ impl Checker {
                 self.env.fresh_type_var()
             };
 
+            // A `Number` parameter is a bounded type parameter: rigid in this body like `<T>` (#508
+            // review), so `(x: Number): Int32 => x` cannot pass a `Float64` off as an `Int32`.
+            self.make_number_params_rigid(&ty);
             let (name, name_span) = match &param.pattern {
                 Pattern::Ident(name, span) => (name.clone(), Some(*span)),
                 _ => (format!("__param_{}", i), None),
@@ -1050,6 +1093,7 @@ impl Checker {
             // are in scope; self-reference is not). Enforce optional-last.
             let typed_default = match &param.default {
                 Some(default_expr) => {
+                    let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
                     let typed = self.check_expr(default_expr, &ty)?;
                     seen_default = true;
                     Some(Box::new(typed))
@@ -1402,7 +1446,7 @@ impl Checker {
                 if let Some(breakdown) = self.explain_mismatch(&body_ty, &declared) {
                     msg.push_str(&breakdown);
                 }
-                return Err(self.with_rigid_type_param_help(Diagnostic::error(span, msg), &body_ty));
+                return Err(self.with_rigid_type_param_help(Diagnostic::error(span, msg), &body_ty, &declared));
             }
             declared
         } else if matches!(expected_ret, Type::TypeVar(id)

@@ -829,7 +829,7 @@ fn check_module_with_imports(
         }
     }
     let mut checker = Checker::new();
-    checker.module_tag = tag.to_string();
+    checker.set_module_tag(tag.to_string());
     checker.import_module_tags = import_module_tags;
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
@@ -905,7 +905,7 @@ fn check_module_with_seeded_imports(
         import_type_decls.insert((path.clone(), name.clone()), decl.clone());
     }
     let mut checker = Checker::new();
-    checker.module_tag = tag.to_string();
+    checker.set_module_tag(tag.to_string());
     checker.import_module_tags = import_module_tags;
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
@@ -1573,7 +1573,7 @@ fn check_scc(
         let before = provisional_types.clone();
         for m in &members {
             let mut checker = Checker::new();
-            checker.module_tag = m.tag.clone();
+            checker.set_module_tag(m.tag.clone());
             checker.seed_foreign_decls(cache.values().flat_map(|t| t.decls.iter()));
             checker.import_module_tags = acyclic_tags.clone();
             checker.import_module_tags.extend(peer_tags.clone());

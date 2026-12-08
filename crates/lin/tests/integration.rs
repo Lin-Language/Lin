@@ -28092,7 +28092,7 @@ val err = <T, E>(e: E): Result<T, E> => { "type": "failure", "error": e }
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
   match r
     has { "type": "success", value } => ok(f(value))
-    else => err(r["error"])
+    has { "type": "failure", error } => err(error)
 val dbl = (n: Int32): Int32 => n * 2
 val r: Result<Int32, String> = ok(21)
 print(mapOk(r, dbl))
@@ -31221,7 +31221,7 @@ val err = <T, E>(e: E): Result<T, E> => { "type": "failure", "error": e }
 val andThen = <T, U, E>(r: Result<T, E>, f: (T) => Result<U, E>): Result<U, E> =>
   match r
     has { "type": "success", value } => f(value)
-    else => err(r["error"])
+    has { "type": "failure", error } => err(error)
 val checkPos = (n: Int32): Result<Int32, String> => if n > 0 then ok(n) else err("neg")
 val out: Result<Int32, String> = andThen(ok(5), checkPos)
 print(out["type"])
@@ -48663,7 +48663,7 @@ fn test_generic_body_rejects_type_param_as_concrete_type() {
         ("val g = <T>(x: T): Int32 => x\nprint(g(\"s\"))\n", "declared return type is Int32", "`T` is a type parameter"),
         ("val g = <T>(x: T): Int32 =>\n  val y: Int32 = x\n  y\nprint(g(\"s\"))\n", "Expected type Int32", "`T` is a type parameter"),
         ("val g = <T>(x: T): Int32 => fa([x])\nprint(g(\"s\"))\n", "Expected type Int32", "`T` is a type parameter"),
-        ("val g = <T>(x: T): Int32 => x + 1\nprint(g(\"s\"))\n", "Cannot apply operator Add to `T`", "bound it"),
+        ("val g = <T>(x: T): Int32 => x + 1\nprint(g(\"s\"))\n", "Cannot apply operator + to `T`", "bound it"),
         ("val g = <K>(x: K): Boolean => !x\nprint(g(1))\n", "Cannot apply operator ! to `K`", "bound it"),
     ];
     for (body, msg, help) in cases {
@@ -48673,6 +48673,84 @@ fn test_generic_body_rejects_type_param_as_concrete_type() {
     }
 }
 
+/// #508 review: the holes the first rigid rule missed are compile errors at the definition, with
+/// the type parameter shown by its source name (`T`, not a `?T` id) and operators as symbols.
+#[test]
+fn test_generic_body_rigid_rule_review_holes() {
+    let header = "import { print } from \"std/io\"\nimport { map, reduce } from \"std/iter\"\nval f = (n: Int32): Int32 => n + 1\n";
+    let cases: &[(&str, &str)] = &[
+        // An untyped lambda parameter inside the body takes `T` from its hint.
+        ("val g = <T>(xs: T[]) => xs.map(x => f(x))\nprint(g([\"a\"]))\n", "Argument 1 has type T, expected Int32"),
+        // A target that merely mentions a type variable is not a free pass.
+        ("val g = <T>(x: T): T[] => x\nprint(g(5))\n", "declared return type is T[]"),
+        ("val g = <T, U>(x: T, y: U): U => x\nprint(g(1, \"s\"))\n", "declared return type is U"),
+        // A concrete value cannot stand in for `T`, including a default.
+        ("val g = <T>(x: T): T => 1\nprint(g(\"s\"))\n", "Function body has type Int32, declared return type is T"),
+        ("val g = <T>(x: T, y: T = 1): T => y\nprint(g(\"s\"))\n", "Expected type T, got Int32"),
+        // Ordering against a concrete type, `&&`, and calling a `T`.
+        ("val g = <T>(x: T): Boolean => x < 3\nprint(g(\"s\"))\n", "Cannot apply operator < to `T`"),
+        ("val g = <T>(x: T): Boolean => x && true\nprint(g(\"s\"))\n", "Cannot apply operator && to `T`"),
+        ("val g = <T>(x: T) => x(1)\nprint(g(5))\n", "Cannot call a value of type `T`"),
+        // `Number` is rigid too: it may be a `Float64`.
+        ("val g = (x: Number): Int32 => x\nprint(g(2.5))\n", "Function body has type Number, declared return type is Int32"),
+        ("val g = (xs: Number[]): Number => xs.reduce(0, (a, b, i) => a + b)\nprint(g([1.5]))\n", "a `Number` parameter can be any numeric type"),
+    ];
+    for (body, msg) in cases {
+        let err = run_expect_err(&format!("{header}{body}"));
+        assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
+        assert!(!err.contains("?T"), "raw type-variable id in:\n{err}");
+    }
+}
+
+/// #508 review: generic ids are module-unique, so an imported generic's leftover parameter (`E` of
+/// `ok`) is not mistaken for the importer's own rigid parameter with the same per-module number.
+#[test]
+fn test_generic_rigid_ids_do_not_collide_across_modules() {
+    let dir = std::env::temp_dir().join(format!("lin_rigid_xmod_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("res.lin"),
+        "export type Result<T, E> = { \"type\": \"success\", \"value\": T } | { \"type\": \"failure\", \"error\": E }\nexport val ok = <A, E>(v: A): Result<A, E> => { \"type\": \"success\", \"value\": v }\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ ok, Result }} from "{}/res"
+val g = <P, Q>(x: P, y: Q): Int32 =>
+  val r: Result<Int32, String> = ok(1)
+  1
+print(g("s", 2))
+"#, dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["1"]);
+}
+
+/// #508 review: a `match` arm that is impossible for an instantiation (`is Int32` at `T = String`)
+/// is dropped from that specialisation rather than compiled at the wrong type (a codegen panic).
+#[test]
+fn test_generic_match_arm_impossible_for_instantiation_is_pruned() {
+    let src = r#"import { print } from "std/io"
+val g = <T>(x: T): Int32 => match x
+  is Int32 => x + 1
+  else => 0
+print(g(1))
+print(g("s"))
+"#;
+    assert_eq!(run(src), vec!["2", "0"]);
+}
+
+/// #508 review, the soundness backstop: a body the checker accepts but that is ill-typed for one
+/// instantiation is rejected after monomorphization, at the instantiating call, naming the
+/// specialisation. Here `1000` cannot be the `Int8` result of `f` at `Number = Int8`.
+#[test]
+fn test_generic_specialisation_verifier_rejects_ill_typed_instantiation() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toInt8 } from "std/number"
+val f = (x: Number): Number => if x > 0 then 1000 else x
+print(f(2.5))
+print(f(toInt8(5)))
+"#);
+    assert!(err.contains("This call instantiates `f` with type arguments [Int8]"), "got:\n{err}");
+    assert!(err.contains("a branch has type Int32, expected Int8"), "got:\n{err}");
+}
+
 /// #508 (ADR-141): the rigid rule only applies inside the function's own body and only to concrete
 /// targets. Generic targets, `AnyVal`, `==`, `Number` arithmetic, a callee's leftover unbound
 /// parameter (`E` of `ok(1)`) and a generic function passed by name keep working.
@@ -48680,6 +48758,7 @@ fn test_generic_body_rejects_type_param_as_concrete_type() {
 fn test_generic_body_rigid_params_keep_generic_uses_working() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
+import { reduce } from "std/iter"
 type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
 val ok = <T, E>(v: T): Result<T, E> => { "type": "success", "value": v }
 val idf = <T>(x: T): T => x
@@ -48690,6 +48769,8 @@ val same = <T>(a: T, b: T): Boolean => a == b
 val show = <T>(x: T): String => toString(x)
 val dyn = <T>(x: T): AnyVal => x
 val inc = (x: Number): Number => x + 1
+val clamp = (x: Number): Number => if x > 1 then 1 else x
+val total = (xs: Number[]): Number => xs.reduce(xs[0] - xs[0], (a, b, i) => a + b)
 val ap2 = (g: (Int32, Int32) => Int32, v: Int32): Int32 => g(v, v)
 val first = <T>(a: T, b: T): T => a
 val r: Result<Int32, String> = ok(1)
@@ -48699,10 +48780,12 @@ print(show(same(2, 2)))
 print(show(orNull(5)))
 print(show(dyn(6)))
 print(show(inc(7)))
+print(show(clamp(2.5)))
+print(show(total([1.5, 2.25])))
 print(show(ap2(first, 8)))
 print(match r
   is { "type": "success", "value": Int32 } => "ok"
   else => "err")
 "#;
-    assert_eq!(run(src), vec!["4", "[\"w\"]", "true", "5", "6", "8", "8", "ok"]);
+    assert_eq!(run(src), vec!["4", "[\"w\"]", "true", "5", "6", "8", "1.0", "3.75", "8", "ok"]);
 }

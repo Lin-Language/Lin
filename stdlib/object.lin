@@ -218,11 +218,8 @@ export val mapValues = <V, W>(obj: { String: V }, f: (V) => W): { String: W } =>
 // @example counts.get("missing", 0)  // 0
 // @example counts.get("z", "n/a")    // "n/a"   (independent default type -> Int32 | String)
 export val get = <T, D>(m: { String: T }, key: String, default: D = null): T | D =>
-  match m[key]
-    is Null =>
-      default
-    else =>
-      m[key]
+  val v = m[key]
+  if v == null then default else v
 
 // Test whether an object, map, array, or string is empty.
 // @param x  any object, map, array, or string.

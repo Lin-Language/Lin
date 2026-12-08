@@ -245,6 +245,27 @@ impl Default for Checker {
 }
 
 impl Checker {
+    /// Set the module's identity tag and give its quantified type parameters a module-unique id
+    /// range (#508 review). Every module used to number them from 9001, so an imported generic's
+    /// leftover parameter (`E` of an imported `ok`) had the same id as the importer's own rigid
+    /// parameter and was mistaken for it. The base is a pure function of the tag, so cached modules
+    /// keep their ids; 65536 ids per module, below the `AnyVal` wildcard `u32::MAX`.
+    pub fn set_module_tag(&mut self, tag: impl Into<String>) {
+        self.module_tag = tag.into();
+        self.next_generic_tv = Self::generic_tv_base(&self.module_tag);
+    }
+
+    fn generic_tv_base(tag: &str) -> u32 {
+        if tag.is_empty() {
+            return 9001;
+        }
+        let mut h: u32 = 0x811c_9dc5;
+        for b in tag.bytes() {
+            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+        9001 + (h % 65000) * 65536
+    }
+
     pub fn new() -> Self {
         Self {
             env: TypeEnv::new(),
@@ -814,27 +835,42 @@ impl Checker {
     /// function being checked (#508, ADR-141): it may be any type, so it cannot stand in for a
     /// concrete one. `None` for any other mismatch.
     pub(crate) fn rigid_type_param_help(&self, value: &Type) -> Option<String> {
-        fn find(t: &Type) -> Option<u32> {
-            match t {
-                Type::TypeVar(id) if crate::compat::is_rigid_type_param(*id) => Some(*id),
-                Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => find(e),
-                Type::FixedArray(es) | Type::Union(es) => es.iter().find_map(find),
-                Type::Map { key, value, .. } => find(key).or_else(|| find(value)),
-                Type::Object { fields, .. } => fields.values().find_map(find),
-                _ => None,
-            }
-        }
-        let id = find(value)?;
+        let id = Self::find_rigid(value)?;
         let name = crate::compat::rigid_type_param_name(id)?;
+        if name == "Number" {
+            return Some(
+                "a `Number` parameter can be any numeric type (an `Int32` here, a `Float64` there), so its value cannot be used where one concrete numeric type is expected. Declare the target `Number` too, or convert it explicitly with a `std/number` conversion. A literal such as `0` is an `Int32`: to seed a `Number` accumulator, derive it from a `Number` value instead".to_string(),
+            );
+        }
         Some(format!(
             "`{name}` is a type parameter of this generic function, so it can be any type and cannot be used where a concrete type is expected. Make the target generic too (a type parameter, or a `{name}`-typed parameter), bound it (`Number` permits arithmetic), or take a concrete type instead of `{name}`"
         ))
     }
 
-    /// Attach `rigid_type_param_help` to a mismatch diagnostic when it applies.
-    pub(crate) fn with_rigid_type_param_help(&self, diag: Diagnostic, value: &Type) -> Diagnostic {
-        match self.rigid_type_param_help(value) {
-            Some(h) => diag.with_help(h),
+    /// The first rigid type parameter (#508) mentioned in `t`.
+    fn find_rigid(t: &Type) -> Option<u32> {
+        match t {
+            Type::TypeVar(id) if crate::compat::is_rigid_type_param(*id) => Some(*id),
+            Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => Self::find_rigid(e),
+            Type::FixedArray(es) | Type::Union(es) => es.iter().find_map(Self::find_rigid),
+            Type::Map { key, value, .. } => Self::find_rigid(key).or_else(|| Self::find_rigid(value)),
+            Type::Object { fields, .. } => fields.values().find_map(Self::find_rigid),
+            Type::Function { params, ret, .. } => params.iter().find_map(Self::find_rigid).or_else(|| Self::find_rigid(ret)),
+            _ => None,
+        }
+    }
+
+    /// Attach `rigid_type_param_help` to a mismatch diagnostic of `value` into `target` when it
+    /// applies, and show rigid type parameters by their source names rather than `?T` ids.
+    pub(crate) fn with_rigid_type_param_help(&self, mut diag: Diagnostic, value: &Type, target: &Type) -> Diagnostic {
+        diag.message = crate::compat::name_rigid_type_params(&diag.message);
+        if let Some(h) = self.rigid_type_param_help(value) {
+            return diag.with_help(h);
+        }
+        match Self::find_rigid(target).and_then(crate::compat::rigid_type_param_name) {
+            Some(name) => diag.with_help(format!(
+                "`{name}` is a type parameter of this generic function: each caller chooses it, so a value of one concrete type cannot stand in for it. Use a `{name}`-typed value here, or declare the target with a concrete type"
+            )),
             None => diag,
         }
     }

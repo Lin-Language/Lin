@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use lin_check::typed_ir::*;
 use lin_check::types::Type;
-use lin_common::Diagnostic;
+use lin_common::{Diagnostic, Span};
 
 /// Maximum number of distinct *native* (unboxed) specializations minted per generic function.
 /// Beyond this, further distinct instantiations fall back to a single shared boxed/type-erased
@@ -1081,6 +1081,7 @@ fn monomorphize_inner(
         next_slot,
         used_generic_slots: std::collections::HashSet::new(),
         diagnostics: Vec::new(),
+        current_spec: None,
         budget: specialization_budget(),
         imports,
         rehomed_imports: Vec::new(),
@@ -1116,6 +1117,7 @@ fn monomorphize_inner(
         let mut func = state.generics[&generic_slot].func.clone();
         let span = func.span();
         subst_expr(&mut func, &subs);
+        prune_dead_type_arms(&mut func);
         if let TypedExpr::Function { name, body, .. } = &mut func {
             *name = Some(spec_name.clone());
             // Rename inner named closures (e.g. `val inner = () => …` inside the generic body) so
@@ -1152,7 +1154,15 @@ fn monomorphize_inner(
             Some(path) => state.imports.get(path).map_or(module_lenient, |m| m.lenient_json),
             None => module_lenient,
         };
+        state.current_spec = Some(key.clone());
         rewrite_expr(&mut func, &mut state);
+        state.current_spec = None;
+        // #508 backstop: the substituted body must be well typed at its concrete types. A violation
+        // is a type error at the outermost instantiating call in this module.
+        if let Some(v) = crate::mono_verify::verify_specialisation(&func, &state.bind_env, state.lenient_json) {
+            let d = instantiation_error(&state, &key, origin.is_none(), v);
+            state.diagnostics.push(d);
+        }
         state.lenient_json = module_lenient;
         let ty = func.ty();
         // Coverage: a CROSS-MODULE specialization's body was cloned from `origin`; its block spans
@@ -1925,6 +1935,9 @@ struct MonoState<'a> {
     /// Generic slots still referenced as plain first-class values (kept, not dropped).
     used_generic_slots: std::collections::HashSet<usize>,
     diagnostics: Vec<Diagnostic>,
+    /// The specialisation whose body is being rewritten (worklist drain), so a specialisation it
+    /// instantiates records where it came from (the instantiation chain of a #508 diagnostic).
+    current_spec: Option<SpecKey>,
     /// Per-generic native-specialization cap (see `specialization_budget`).
     budget: usize,
     /// Imported TypedModules, keyed by import path — the source of cross-module generic bodies
@@ -1972,6 +1985,10 @@ struct SpecInfo {
     slot: usize,
     name: String,
     subs: HashMap<u32, Type>,
+    /// The call that first instantiated this specialisation, and the specialisation that call sits
+    /// in (`None`: the module's own code). Reported when the body fails `mono_verify`.
+    site: Span,
+    parent: Option<SpecKey>,
     /// Wave C callback devirt: when set, this specialization binds the callback parameter at
     /// `(param_index)` to the top-level no-capture function symbol at module slot `L_slot`. During
     /// materialization the cloned body's callback-param references are rewritten to `L_slot` (a
@@ -2604,7 +2621,8 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         let count = *state.per_generic_count.get(&gslot).unwrap_or(&0);
                         if known || count < state.budget || object_never_boxed {
                             let base_name = g_name(state, gslot);
-                            let spec_slot = native_spec_slot(state, gslot, &base_name, key, subs.clone(), callback_devirt.clone());
+                            let site = expr.span();
+                            let spec_slot = native_spec_slot(state, gslot, &base_name, key, subs.clone(), callback_devirt.clone(), site);
                             repoint_call_native(expr, &params, &ret_type, &body, &subs, spec_slot, call_is_partial_app);
                         } else {
                             // Budget exceeded: fall back to one shared boxed copy of the original.
@@ -2910,6 +2928,45 @@ fn g_name(state: &MonoState<'_>, gslot: usize) -> String {
 
 /// Mint (or look up) a native specialization for `gslot` at `subs`, returning its slot. New specs
 /// bump the per-generic budget counter and are pushed onto the worklist for materialization.
+/// The #508 diagnostic for a specialisation whose substituted body failed `mono_verify`: reported at
+/// the outermost call in this module that (transitively) instantiated it, naming each
+/// specialisation in the chain with its type arguments. For a generic defined in this module the
+/// offending expression gets a note of its own (its span is in this file).
+fn instantiation_error(state: &MonoState<'_>, key: &SpecKey, local: bool, v: crate::mono_verify::Violation) -> Diagnostic {
+    let describe = |info: &SpecInfo| {
+        let base = g_name(state, info.generic_slot);
+        let mut args: Vec<(u32, String)> = info.subs.iter().map(|(id, t)| (*id, t.to_string())).collect();
+        args.sort();
+        let args: Vec<String> = args.into_iter().map(|(_, t)| t).collect();
+        format!("`{}` with type arguments [{}]", base, args.join(", "))
+    };
+    let mut chain = Vec::new();
+    let mut cur = Some(key.clone());
+    let mut site = v.span;
+    while let Some(k) = cur {
+        let Some(info) = state.specs.get(&k) else { break };
+        chain.push(describe(info));
+        site = info.site;
+        cur = info.parent.clone();
+    }
+    let mut d = Diagnostic::error(
+        site,
+        format!(
+            "This call instantiates {} into a body that does not type-check: {}",
+            chain.join(", instantiated by "),
+            v.message
+        ),
+    )
+    .with_help(
+        "a generic body must be valid for every type it is called with; add a bound (`Number` for arithmetic) or make the parameter concrete"
+            .to_string(),
+    );
+    if local && chain.len() == 1 {
+        d = d.with_note(v.span, format!("here: {}", v.message));
+    }
+    d
+}
+
 fn native_spec_slot(
     state: &mut MonoState<'_>,
     gslot: usize,
@@ -2917,6 +2974,7 @@ fn native_spec_slot(
     key: SpecKey,
     subs: HashMap<u32, Type>,
     callback_devirt: Option<CallbackDevirt>,
+    site: Span,
 ) -> usize {
     if let Some(info) = state.specs.get(&key) {
         return info.slot;
@@ -2942,7 +3000,7 @@ fn native_spec_slot(
     }
     state.specs.insert(
         key.clone(),
-        SpecInfo { generic_slot: gslot, slot: s, name, subs, callback_devirt },
+        SpecInfo { generic_slot: gslot, slot: s, name, subs, site, parent: state.current_spec.clone(), callback_devirt },
     );
     *state.per_generic_count.entry(gslot).or_insert(0) += 1;
     state.worklist.push(key);
@@ -3858,6 +3916,40 @@ fn for_each_child_stmt(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
         TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => f(value),
         TypedStmt::Expr(e) => f(e),
         _ => {}
+    }
+}
+
+/// The coarse runtime kind of a concrete type, for `prune_dead_type_arms`. `None`: not a single
+/// known kind (a union, a type variable, `AnyVal`, a named or opaque type).
+fn coarse_kind(t: &Type) -> Option<u8> {
+    match t {
+        _ if t.is_numeric() => Some(0),
+        Type::Bool => Some(1),
+        Type::Str | Type::StrLit(_) => Some(2),
+        Type::Null => Some(3),
+        Type::Array(_) | Type::FixedArray(_) => Some(4),
+        Type::Object { .. } | Type::Map { .. } => Some(5),
+        Type::Function { .. } => Some(6),
+        _ => None,
+    }
+}
+
+/// A specialised `match` on a value of one concrete kind drops `is K` arms of another kind (#508
+/// review): `<T>(x: T) => match x  is Int32 => x + 1  else => 0` at `T = String` would otherwise
+/// compile the `x + 1` arm with `x` a `String`, which codegen cannot (the arm can never run). Only
+/// arms whose kind provably differs are dropped, and only while another arm remains.
+fn prune_dead_type_arms(expr: &mut TypedExpr) {
+    for_each_child_mut(expr, &mut |c| prune_dead_type_arms(c));
+    if let TypedExpr::Match { scrutinee, arms, .. } = expr {
+        let Some(sk) = coarse_kind(&scrutinee.ty()) else { return };
+        let dead = |arm: &TypedMatchArm| match &arm.pattern {
+            TypedMatchPattern::Is(TypedPattern::TypeCheck(pt, _)) => coarse_kind(pt).is_some_and(|pk| pk != sk),
+            _ => false,
+        };
+        while arms.len() > 1 {
+            let Some(i) = arms.iter().position(|a| dead(a)) else { break };
+            arms.remove(i);
+        }
     }
 }
 

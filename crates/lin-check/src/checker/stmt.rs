@@ -679,7 +679,13 @@ impl Checker {
                 let typed_value = match &expected {
                     Some(ty) => {
                         let tv = self.check_expr(value, ty)?;
-                        let actual = tv.ty();
+                        // A generic mock has its own type parameters (this module's id range), the
+                        // export its own: compare up to renaming them, by binding the mock's
+                        // parameters to the export's positionally first.
+                        let mut renames = std::collections::HashMap::new();
+                        super::helpers::collect_type_subs(&tv.ty(), ty, &mut renames);
+                        renames.retain(|_, v| matches!(v, Type::TypeVar(_)));
+                        let actual = super::helpers::apply_type_subs(&tv.ty(), &renames);
                         if !self.types_compatible(&actual, ty) {
                             return Err(Diagnostic::error(
                                 *span,
