@@ -231,6 +231,7 @@ export val get = <T, D>(m: { String: T }, key: String, default: D = null): T | D
 // @example isEmpty([])        // true
 // @example isEmpty({ "a": 1 })   // false
 export val isEmpty = (x: AnyVal): Boolean =>
+  // `(x: AnyVal)` like `length`, which has no type for "string, array, map or record" (see `length`).
   length(x) == 0
 
 // Result/Option ergonomics for the two fallible-value conventions: `T | Error` and `T | Null`.
@@ -256,6 +257,8 @@ export val error = (message: String): Error =>
 // @param x  any value (typed `AnyVal`, the supertype any union flows into).
 // @returns `true` iff `x` is the canonical Error.
 export val isError = (x: AnyVal): Boolean =>
+  // Stays `(x: AnyVal)` rather than `<T>(x: T)`: a generic function is not yet a first-class value
+  // (`val p = isError`, `if c then isError else isOk`, `[isNull, isError]`), ADR-134.
   match x
     is Error => true
     else => false
@@ -265,6 +268,8 @@ export val isError = (x: AnyVal): Boolean =>
 // @param x  any value (typed `AnyVal`).
 // @returns `true` unless `x` is the canonical Error.
 export val isOk = (x: AnyVal): Boolean =>
+  // Stays `(x: AnyVal)` rather than `<T>(x: T)`: a generic function is not yet a first-class value
+  // (`val p = isError`, `if c then isError else isOk`, `[isNull, isError]`), ADR-134.
   match x
     is Error => false
     else => true
@@ -273,6 +278,8 @@ export val isOk = (x: AnyVal): Boolean =>
 // @param x  any value (typed `AnyVal`).
 // @returns `true` iff `x` is `null`.
 export val isNull = (x: AnyVal): Boolean =>
+  // Stays `(x: AnyVal)` rather than `<T>(x: T)`: a generic function is not yet a first-class value
+  // (`val p = isError`, `if c then isError else isOk`, `[isNull, isError]`), ADR-134.
   match x
     is Null => true
     else => false
@@ -281,10 +288,10 @@ export val isNull = (x: AnyVal): Boolean =>
 // success value is returned when `x` is neither an `Error` nor `Null`, otherwise `default`.
 // @example val port: Int32 = parsePort(input).unwrapOr(8080)    // T | Error -> T
 // @example val name: String = config["name"].unwrapOr("anon")   // T | Null  -> T
-// @param x        any value (typed `AnyVal`, so any `T | Error` / `T | Null` union flows in).
-// @param default  the fallback returned for the `Error`/`Null` arms; pins `D`.
-// @returns the success value, or `default`, typed `AnyVal | D` (the static success type is recovered via `D`, as in `at`/`get`).
-export val unwrapOr = <D>(x: AnyVal, default: D): AnyVal | D =>
+// @param x        a `T | Error`, `T | Null` or `T | Error | Null` value.
+// @param default  the fallback returned for the `Error`/`Null` arms; must be a `T`.
+// @returns the success value, or `default`, typed `T`.
+export val unwrapOr = <T>(x: T | Error | Null, default: T): T =>
   match x
     is Error => default
     is Null => default

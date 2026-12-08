@@ -48981,3 +48981,52 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
+
+/// ADR-142: `unwrapOr` returns the success type `T`; a default of another type is a compile error.
+#[test]
+fn test_unwrapor_is_typed_as_the_success_type() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unwrapOr, error } from "std/object"
+val parse = (s: String): Int32 | Error => if s == "1" then 1 else error("bad")
+val m: { String: String } = { "a": "x" }
+val n = parse("1").unwrapOr(9)
+val d = parse("2").unwrapOr(9)
+val s = m["b"].unwrapOr("anon")
+val j: AnyVal = 5
+print(toString(n + d))
+print(s)
+print(toString(j.unwrapOr(0)))
+"#;
+    assert_eq!(run(src), vec!["10", "anon", "5"]);
+    let err = run_expect_err(r#"import { unwrapOr, error } from "std/object"
+val parse = (s: String): Int32 | Error => if s == "1" then 1 else error("bad")
+val n = parse("2").unwrapOr("none")
+"#);
+    assert!(err.contains("Argument 1 has type"), "expected a mismatch on the default's type: {err}");
+}
+
+/// ADR-142: a generic predicate passed to a combinator inside a generic body is instantiated in each
+/// specialisation; the dropped generic original is not reported as a first-class use. (A genuinely
+/// unanchored value use is still reported: `test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error`.)
+#[test]
+fn test_generic_predicate_passed_inside_a_specialised_generic_body() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter } from "std/iter"
+import { length } from "std/array"
+val isErr = <T>(x: T): Boolean =>
+  match x
+    is Error => true
+    else => false
+val countErrors = <T>(xs: T[]): Int32 => xs.filter(isErr).length()
+val e: Int32 | Error = { "type": "error", "message": "m" }
+val xs: (Int32 | Error)[] = [1, e, 3, e]
+val se: String | Error = { "type": "error", "message": "s" }
+val ys: (String | Error)[] = ["a", se]
+print(toString(countErrors(xs)))
+print(toString(countErrors(ys)))
+"#;
+    assert_eq!(run(src), vec!["2", "1"]);
+}
+

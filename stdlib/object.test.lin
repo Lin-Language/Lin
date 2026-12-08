@@ -842,6 +842,25 @@ val resultSuite = suite("std/object", [
     [expect(d).toBe("anon")]
   ),
 
+  test("unwrapOr is typed as the success type without an annotation", () =>
+    val n = parsePort("80").unwrapOr(1)
+    val name = cfgGet("missing").unwrapOr("anon")
+    [
+      expect(n + 1).toBe(8081),
+      expect(name.length()).toBe(4)
+    ]
+  ),
+
+  test("unwrapOr over T | Error | Null", () =>
+    val both = (k: String): Int32 | Error | Null =>
+      if k == "e" then error("bad") else if k == "n" then null else 3
+    [
+      expect(both("e").unwrapOr(0)).toBe(0),
+      expect(both("n").unwrapOr(0)).toBe(0),
+      expect(both("x").unwrapOr(0)).toBe(3)
+    ]
+  ),
+
   // ── predicate use in a filter callback ────────────────────────────────────
   test("isOk filters successes out of a mixed AnyVal array", () =>
     val xs: AnyVal = [

@@ -374,7 +374,7 @@ Test whether `x` is the `Null` value (the absence arm of a `T | Null`).
 #### `unwrapOr`
 
 ```lin
-val unwrapOr = <D>(x: AnyVal, default: D): AnyVal | D
+val unwrapOr = <T>(x: T | Error | Null, default: T): T
 ```
 
 Collapse the failure arm of a fallible value with a default. Handles both conventions: the
@@ -391,6 +391,6 @@ val port: Int32 = parsePort(input).unwrapOr(8080)    // T | Error -> T
 ```lin
 val name: String = config["name"].unwrapOr("anon")   // T | Null  -> T
 ```
-- **`x`** — any value (typed `AnyVal`, so any `T | Error` / `T | Null` union flows in).
-- **`default`** — the fallback returned for the `Error`/`Null` arms; pins `D`.
-- **Returns** the success value, or `default`, typed `AnyVal | D` (the static success type is recovered via `D`, as in `at`/`get`).
+- **`x`** — a `T | Error`, `T | Null` or `T | Error | Null` value.
+- **`default`** — the fallback returned for the `Error`/`Null` arms; must be a `T`.
+- **Returns** the success value, or `default`, typed `T`.
