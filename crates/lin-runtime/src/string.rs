@@ -169,27 +169,34 @@ pub extern "C" fn lin_csv_intern_report() {
 }
 
 thread_local! {
-    /// Interning cache for string literals, keyed by the literal's global data pointer.
+    /// Per-thread front cache for string literals, keyed by the literal's `(data pointer, len)`.
     ///
     /// Each distinct string literal in the program has a unique, stable `@str_data` global; codegen
-    /// passes that pointer to `lin_string_literal`. The first call for a given pointer allocates the
-    /// `LinString` once (copying the bytes, refcount = IMMORTAL_RC) and caches it; subsequent calls
-    /// return the same pointer. Net: one allocation per distinct literal per run.
+    /// (and the runtime's descriptor walkers) pass that pointer to `lin_string_literal`. A hit is a
+    /// plain thread-local read plus a hash lookup: no lock, no atomics. The map holds only
+    /// POINTERS; it does not own the strings, so it is freed at thread exit like any thread-local
+    /// table (every worker thread started by `async`/`.promise()` frees its own on exit).
     ///
-    /// Thread-safe without any locking: because the cache is `thread_local!`, each thread interns
-    /// into its OWN map — there is no shared map for concurrent threads to race on, so a plain
-    /// `RefCell` is sufficient on the hot path. Interned strings are immortal (refcount =
+    /// Ownership lives in [`GLOBAL_LITERALS`]. Interned strings are immortal (refcount =
     /// IMMORTAL_RC) and immutable; both retain (`lin_string_inc_ref`) and release
-    /// (`lin_string_release`) no-op on them. So even though an immortal literal POINTER can escape
-    /// its originating thread (e.g. `transfer::clone_string` passes immortal strings through by
-    /// pointer instead of deep-copying), sharing it across threads is benign: nothing ever mutates
-    /// its bytes or refcount — the same safety basis as `Frozen<T>`. Two threads may each intern
-    /// distinct boxes for the same literal, which only wastes a little memory.
-    /// (The scalar-box cache in tagged.rs is a compile-time `static` because TaggedVals are
-    /// plain data; literals need a runtime map because the byte data lives in the compiled module,
-    /// keyed by a pointer only known at run time.)
-    static LITERAL_CACHE: RefCell<HashMap<(usize, u32), *mut LinString, FastBuildHasher>> = RefCell::new(HashMap::default());
+    /// (`lin_string_release`) no-op on them, so an immortal literal pointer may freely escape its
+    /// originating thread (e.g. `transfer::clone_string` passes immortal strings through by
+    /// pointer): nothing ever mutates its bytes or refcount, and the global table keeps it alive.
+    static LITERAL_CACHE: RefCell<LiteralMap> = RefCell::new(HashMap::default());
 }
+
+/// The process-wide owner of every interned literal. Consulted only on a thread-local miss (once
+/// per distinct literal per thread), so the lock is off the hot path. Being a `static`, it is
+/// always reachable, so LeakSanitizer sees the strings as reachable rather than leaked no matter
+/// which (possibly already exited) thread interned them. Values are `*mut LinString` stored as
+/// `usize` so the map is `Send`. Entries are keyed by
+/// the literal's `(data pointer, length)`, so growth tracks the number of distinct literal
+/// addresses interned, not the number of threads or calls; entries are never freed (immortal).
+/// Callers must only pass pointers that stay valid for the program's lifetime.
+static GLOBAL_LITERALS: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, u32), usize, FastBuildHasher>>> =
+    std::sync::OnceLock::new();
+
+type LiteralMap = HashMap<(usize, u32), *mut LinString, FastBuildHasher>;
 
 /// Increment a string's refcount, leaving immortal (interned) strings untouched.
 /// All retain paths that touch a `LinString` go through this so an immortal string can never
@@ -222,14 +229,25 @@ pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut L
         if let Some(&s) = cache.borrow().get(&key) {
             return s;
         }
-        let ptr = lin_string_alloc(len);
-        (*ptr).refcount = IMMORTAL_RC;
-        if len > 0 {
-            std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
-        }
-        // Precompute and cache the hash so lin_map_get/set can use it without recomputing.
-        let bytes = std::slice::from_raw_parts(data, len as usize);
-        (*ptr).hash = fnv1a_bytes_str(bytes);
+        // Thread-local miss: consult (or populate) the process-wide owner, then remember it locally.
+        let global = GLOBAL_LITERALS.get_or_init(|| std::sync::Mutex::new(HashMap::default()));
+        let mut g = global.lock().unwrap_or_else(|e| e.into_inner());
+        let ptr = match g.get(&key) {
+            Some(&p) => p as *mut LinString,
+            None => {
+                let ptr = lin_string_alloc(len);
+                (*ptr).refcount = IMMORTAL_RC;
+                if len > 0 {
+                    std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
+                }
+                // Precompute and cache the hash so lin_map_get/set can use it without recomputing.
+                let bytes = std::slice::from_raw_parts(data, len as usize);
+                (*ptr).hash = fnv1a_bytes_str(bytes);
+                g.insert(key, ptr as usize);
+                ptr
+            }
+        };
+        drop(g);
         cache.borrow_mut().insert(key, ptr);
         ptr
     })

@@ -47780,6 +47780,70 @@ print(toString(p))
     assert_eq!(out[0], "2");
 }
 
+// #484: `lin_string_literal` interned into a thread-local map that was dropped at thread exit, which
+// orphaned the immortal strings it held; LeakSanitizer reported the field-name keys that
+// `pack_named_payload_from_map` interns at run time (pushing a record into a recursive-alias array).
+#[test]
+fn test_runtime_interned_field_names_do_not_leak_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+
+type L = { "v": Int32, "next": L | Null }
+
+val main = (): Null =>
+  val r: L = { "v": 1, "next": null }
+  var ls: L[] = []
+  push(ls, r)
+  print(toString(ls))
+  null
+main()
+"#;
+    let expected = vec!["[{\"v\": 1, \"next\": null}]"];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+// #484 (review): the intern map must not be owned by a thread-local, or every worker thread that
+// interns (each `async` call is its own OS thread, and LeakSanitizer does not scan exited threads)
+// leaks its map and strings. Here the record is pushed and printed INSIDE worker threads.
+#[test]
+fn test_runtime_interned_names_in_async_workers_do_not_leak_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { async, await } from "std/async"
+
+type L = { "v": Int32, "next": L | Null }
+
+val render = (): String =>
+  val r: L = { "v": 1, "next": null }
+  var ls: L[] = []
+  push(ls, r)
+  toString(ls)
+
+val main = (): Null =>
+  val a = async(() => render())
+  val b = async(() => render())
+  print(toString(await(a)))
+  print(toString(await(b)))
+  print(render())
+  null
+main()
+"#;
+    let expected = vec![
+        "[{\"v\": 1, \"next\": null}]",
+        "[{\"v\": 1, \"next\": null}]",
+        "[{\"v\": 1, \"next\": null}]",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
 /// #477 review: the stdlib exemption for a function-containing value reaching an `AnyVal` parameter is a NAMED allowlist of
 /// pure observers (`length`, `toString`, `print`, ...). A std function that returns or forwards its `AnyVal` argument
 /// (`unwrapOr`, `request`) must still reject it, or the closure is called back with unchecked arguments / sent to another thread.
