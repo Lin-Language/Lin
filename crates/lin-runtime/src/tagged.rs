@@ -895,6 +895,10 @@ unsafe fn lin_tagged_release_slow(p: *mut u8) {
         TAG_SUMNODE => crate::sumnode::lin_sumnode_release_self(payload as *mut u8),
         // Stage 6a: TAG_RECORD wraps a sealed-struct by-pointer (same header shape as a SumNode).
         TAG_RECORD => crate::sealed::lin_sealed_release_self(payload as *mut u8),
+        // A boxed function OWNS its closure reference, like a boxed string/array: `lin_tagged_clone`
+        // retains it, so the owning release must drop it (#422). An alias box (`lin_box_function`
+        // over a borrowed closure) is freed shell-only with `lin_tagged_free_box`, never here.
+        TAG_FUNCTION => crate::memory::lin_closure_release(payload as *mut u8),
         TAG_SHARED => crate::shared::lin_shared_release_box(payload as *const u8),
         TAG_PROMISE => crate::async_rt::lin_promise_release(payload as *const u8),
         TAG_HANDLE => crate::async_rt::handle_release(payload as *const u8),

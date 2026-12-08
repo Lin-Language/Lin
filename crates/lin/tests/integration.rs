@@ -9153,7 +9153,10 @@ close(w)
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime(&prog(50), &format!("worker_a_{tag}")),
             live_allocs_with_leak_runtime(&prog(400), &format!("worker_b_{tag}")),
-        ) else { return };
+        ) else {
+            eprintln!("skipped {tag}: leak-count runtime not built");
+            continue;
+        };
         assert_eq!(a, b, "{tag}: live allocations grew with message count ({a} -> {b}): per-message leak");
     }
 }
@@ -9285,6 +9288,91 @@ range(0, {n}).for(i => withLock(c, a => a))
         live_allocs_with_leak_runtime(&prog(400), "shared_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): per-call leak");
+}
+
+/// #422: closures stored in union slots, cloned into arrays, records and closure environments, and a
+/// partial application over a closure, in a loop. A boxed function owns its closure reference (clone
+/// retains, release drops). `body` defines `store(i: Int32): Int32`.
+fn boxed_function_leak_prog(body: &str, n: u32) -> String {
+    format!(r#"import {{ range, for }} from "std/iter"
+import {{ push }} from "std/array"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+type F = (Int32) => Int32
+val apply = (f: F, x: Int32): Int32 => f(x)
+val call = (u: Int32 | F, x: Int32): Int32 =>
+  match u
+    is Int32 => u
+    else => u(x)
+{body}
+var t = 0
+range(0, {n}).for(i => t = t + store(i))
+print(toString(t > 0))
+"#)
+}
+
+const BOXED_FN_UNION_BODY: &str = r#"val store = (i: Int32): Int32 =>
+  val k = i + 1
+  val g: F = (x: Int32): Int32 => x + k
+  val u: Int32 | F = g
+  var us: (Int32 | F)[] = []
+  us.push(u)
+  us.push(u)
+  val rec = { "f": u, "n": 1 }
+  val h = (x: Int32): Int32 => call(u, x)
+  h(1)"#;
+
+const BOXED_FN_PARTIAL_BODY: &str = r#"val store = (i: Int32): Int32 =>
+  val k = i + 1
+  val g: F = (x: Int32): Int32 => x + k
+  val part = apply(g,)
+  part(1) + 1"#;
+
+#[test]
+fn test_boxed_function_values_do_not_leak_per_iteration() {
+    for (body, tag) in [(BOXED_FN_UNION_BODY, "union"), (BOXED_FN_PARTIAL_BODY, "partial")] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime(&boxed_function_leak_prog(body, 50), &format!("boxfn_a_{tag}")),
+            live_allocs_with_leak_runtime(&boxed_function_leak_prog(body, 400), &format!("boxfn_b_{tag}")),
+        ) else { return };
+        assert_eq!(a, b, "{tag}: live allocations grew with iteration count ({a} -> {b}): a boxed function leaked its closure");
+    }
+}
+
+#[test]
+fn test_frozen_closure_in_a_loop_does_not_over_release() {
+    // `frozen(f)` boxes the closure transiently; freeing that box must not release the closure's
+    // reference (the box never owned it): the refcount underflowed in a loop (#442 review).
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { frozen } from "std/async"
+import { toString } from "std/string"
+type F = (Int32) => Int32
+val one = (i: Int32): Int32 =>
+  val k = i + 1
+  val g: F = (x: Int32): Int32 => x + k
+  val h = frozen(g)
+  h(1)
+var t = 0
+range(0, 300).for(i => t = t + one(i))
+print(toString(t))
+"#;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, vec!["45450"], "asan={asan}");
+        }
+    }
+}
+
+#[test]
+fn test_boxed_function_values_under_asan_and_leak_detector() {
+    for body in [BOXED_FN_UNION_BODY, BOXED_FN_PARTIAL_BODY] {
+        for asan in [false, true] {
+            if let Some(out) = run_asan_case(&boxed_function_leak_prog(body, 200), asan, asan) {
+                assert_eq!(out, vec!["true"], "asan={asan}");
+            }
+        }
+    }
 }
 
 #[test]

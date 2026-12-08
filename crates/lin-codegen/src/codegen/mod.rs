@@ -2355,7 +2355,6 @@ impl<'ctx> Codegen<'ctx> {
                                                 // the inner closure under the uniform all-ptr boxed
                                                 // ABI (the inner closure's stored fn_ptr is itself a
                                                 // boxed-ABI wrapper expecting boxed args).
-                                                let mut extra_closures: Vec<BasicValueEnum> = Vec::new();
                                                 let (partials, partial_kinds): (Vec<BasicValueEnum>, Vec<u8>) = arg_vals
                                                     .iter()
                                                     .zip(arg_temps.iter())
@@ -2390,14 +2389,6 @@ impl<'ctx> Codegen<'ctx> {
                                                         // take the one the closure releases with the box.
                                                         let borrows_payload = matches!(&arg_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Map { .. } | Type::Function { .. })
                                                             || (matches!(&arg_ty, Type::Object { .. }) && Self::sealed_scalar_fields(&arg_ty).is_none());
-                                                        if matches!(&arg_ty, Type::Function { .. }) {
-                                                            // a boxed function does not own its closure: keep it alive with its own env slot
-                                                            if let BasicMetadataValueEnum::PointerValue(cp) = *a {
-                                                                self.emit_rc_retain_inline(cp);
-                                                                extra_closures.push(cp.into());
-                                                            }
-                                                            return (boxed, 5);
-                                                        }
                                                         if borrows_payload {
                                                             let retain_fn = self.get_or_declare_fn("lin_tagged_retain", self.context.void_type().fn_type(&[ptr_ty.into()], false));
                                                             self.builder.call(retain_fn, &[boxed.into()], "");
@@ -2406,7 +2397,7 @@ impl<'ctx> Codegen<'ctx> {
                                                     })
                                                     .unzip();
                                                 let r = self.build_closure_partial_application_values(
-                                                    cls_ptr.into_pointer_value(), &partials, &partial_kinds, &extra_closures, remaining);
+                                                    cls_ptr.into_pointer_value(), &partials, &partial_kinds, remaining);
                                                 temp_map.insert(*dst, r);
                                                 continue;
                                               }

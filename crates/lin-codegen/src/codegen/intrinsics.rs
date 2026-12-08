@@ -734,7 +734,22 @@ impl<'ctx> Codegen<'ctx> {
                     let boxed = self.box_value(v, &v_ty);
                     self.builder.call(freeze_fn, &[boxed.into()], "ir_freeze");
                     if boxed.is_pointer_value() {
-                        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        if Self::box_value_yields_fresh_owned(&v_ty) {
+                            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        } else {
+                            // The box only borrows `v`'s payload (`lin_box_function` / `box_str` / ... take
+                            // no reference), so free the shell alone: a full release would drop a
+                            // reference the box never owned (a closure's refcount underflows, #422).
+                            let free_shell = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                            self.builder.call(free_shell, &[boxed.into()], "");
+                        }
+                    }
+                    // The result is an independent owner of the same value. Freezing seals a string /
+                    // array / map graph IMMORTAL (so a second release is a no-op), but a closure is not
+                    // sealed: give the result its own reference, or the caller's binding and the result
+                    // both release the one the closure has (refcount underflow in a loop).
+                    if matches!(v_ty, Type::Function { .. }) {
+                        self.emit_rc_retain_inline(v.into_pointer_value());
                     }
                     v
                 } else {
