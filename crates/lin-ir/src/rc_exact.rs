@@ -657,6 +657,16 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         return true;
     }
     if lin_check::classify::classify(result_ty).is_boxed_union() {
+        // A packed sealed record that still reaches `Index` is read through a RUNTIME key (a constant
+        // key was fused to a field read): codegen materialises it to a map, looks the key up and CLONES
+        // the slot into a fresh +1 box (`compile_ir_index`, `sealed_dynk_clone`). The lowerer registers
+        // it owned on the same condition (`lower::expr`, `obj_ty_is_sealed && is_union_ty(result)`).
+        // This is the TYPE-level fact, for the passes that run before representations exist (lowerer,
+        // redundant-read). Passes that have `func.repr` (rc_insert, rc_exact) use `index_instr_fresh`,
+        // which gates the same case on the repr codegen actually dispatches on.
+        if is_sealed_scalar_repr(obj_ty) {
+            return true;
+        }
         return index_result_convention(obj_ty, key_ty) == Convention::Own;
     }
     (is_sealed_scalar_repr(result_ty) && index_result_convention(obj_ty, key_ty) == Convention::Own)
@@ -668,6 +678,19 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         || crate::repr::sum_type_eligible(result_ty)
         || (lin_check::classify::classify(obj_ty).is_boxed_union()
             && open_object_key_ty(key_ty))
+}
+
+/// [`index_result_fresh`] for a concrete `Index` instruction, for the passes that run on a function with representations
+/// (`rc_insert` classes, the `rc_exact` verifier). The sealed runtime-key read is fresh only when codegen takes the
+/// materialise-and-clone path, which it selects from the object's REPR (`obj_repr.packed_struct_fields()`, `compile_ir_index`):
+/// a sealed-typed receiver that is boxed or map-backed at runtime goes through `lin_map_get`, which BORROWS its slot, so
+/// calling that fresh would have `rc_insert` free the map's own slot. `rc_insert` depends on this agreeing with codegen.
+pub(crate) fn index_instr_fresh(func: &LinFunction, object: Temp, obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
+    use crate::lower::is_sealed_scalar_repr;
+    if is_sealed_scalar_repr(obj_ty) && lin_check::classify::classify(result_ty).is_boxed_union() {
+        return func.repr_of(object).packed_struct_fields().is_some();
+    }
+    index_result_fresh(obj_ty, key_ty, result_ty)
 }
 
 /// The key types of an OPEN-object field read: every NON-numeric key (`String`, a literal, a union of literals, `AnyVal`, a boxed
@@ -942,9 +965,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     define(cx, &mut st, *dst, Acct::View(0), block, sink);
                 }
             }
-            Instruction::Index { dst, obj_ty, key_ty, result_ty, .. } => {
+            Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } => {
                 if is_tracked_temp(func, *dst) {
-                    let a = if index_result_fresh(obj_ty, key_ty, result_ty) { Acct::Held(1) } else { Acct::View(0) };
+                    let a = if index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) { Acct::Held(1) } else { Acct::View(0) };
                     define(cx, &mut st, *dst, a, block, sink);
                 }
             }

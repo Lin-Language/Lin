@@ -1056,8 +1056,8 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
                 Def::Unknown("clone of a non-box")
             }
         }
-        Index { obj_ty, key_ty, result_ty, .. } => {
-            if crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty) {
+        Index { object, obj_ty, key_ty, result_ty, .. } => {
+            if crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) {
                 Def::Owned
             } else {
                 Def::Unknown("union view")
@@ -1132,7 +1132,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) {
                 return vec![];
             }
-            if crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty) {
+            if crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) {
                 one(*dst, Def::Owned)
             } else if is_rc(func, *object) {
                 one(*dst, Def::View(*object))
