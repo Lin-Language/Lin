@@ -1088,6 +1088,9 @@ pub(crate) struct FuncBuilder {
     current_span: Option<lin_common::Span>,
     temp_count: u32,
     temp_types: HashMap<Temp, Type>,
+    /// A raw `SumNode` match scrutinee -> its boxed copy, materialised once per match for the
+    /// `is R` schema-walk fallback (`MatchesSchema` needs a `TaggedVal*`).
+    sum_scrut_box: HashMap<Temp, Temp>,
     block_counter: u32,
     /// Lin slot → temp mapping for the current scope.
     slots: HashMap<usize, Temp>,
@@ -1186,6 +1189,7 @@ impl FuncBuilder {
             current_span: None,
             temp_count,
             temp_types,
+            sum_scrut_box: HashMap::new(),
             block_counter: 1,
             slots: HashMap::new(),
             intrinsic_slots,

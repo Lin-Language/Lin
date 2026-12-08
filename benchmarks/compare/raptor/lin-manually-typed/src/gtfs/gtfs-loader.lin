@@ -5,7 +5,7 @@ import { createTimeParser } from "./time-parser"
 import { gunzip } from "std/compress"
 import { entries, header, body } from "std/archive"
 import { readStream, drain } from "std/stream"
-import { for, push, map } from "std/iter"
+import { for, map } from "std/iter"
 import { parseFloat32, parseUInt32, parseUInt16 } from "std/number"
 import { push } from "std/array"
 import { values } from "std/object"
@@ -28,6 +28,13 @@ val emptyService: Service = {
   },
   "dates": {}
 }
+
+// One CSV record from `recordRows`: column name -> field text (an absent column reads as Null).
+type Row = { String: String }
+
+// A required column of a CSV row. A missing column reads as "" (it never happens in a consistent feed).
+val col = (row: Row, key: String): String =>
+  row[key] ?? ""
 
 //
 // Returns trips, transfers, interchange time and calendars from a GTFS zip.
@@ -128,73 +135,81 @@ export val loadGtfs = (path: String): GtfsData =>
           e.body().drain()
       )
 
-  val addLink = (row: AnyVal) =>
-    transfers[row["from_stop_id"]] = transfers[row["from_stop_id"]] ?? []
-    transfers[row["from_stop_id"]].push({
-      "origin": row["from_stop_id"],
-      "destination": row["to_stop_id"],
-      "duration": row["duration"].parseUInt16(),
-      "startTime": row["start_time"].parseTime(),
-      "endTime": row["end_time"].parseTime()
+  val addLink = (row: Row) =>
+    val origin = col(row, "from_stop_id")
+    val list = transfers[origin] ?? []
+    list.push({
+      "origin": origin,
+      "destination": col(row, "to_stop_id"),
+      "duration": col(row, "duration").parseUInt16(),
+      "startTime": col(row, "start_time").parseTime(),
+      "endTime": col(row, "end_time").parseTime()
     })
+    transfers[origin] = list
 
-  val addCalendar = (row: AnyVal) =>
-    calendars[row["service_id"]] = {
-      "serviceId": row["service_id"],
-      "startDate": row["start_date"].parseUInt32(),
-      "endDate": row["end_date"].parseUInt32(),
+  val addCalendar = (row: Row) =>
+    calendars[col(row, "service_id")] = {
+      "serviceId": col(row, "service_id"),
+      "startDate": col(row, "start_date").parseUInt32(),
+      "endDate": col(row, "end_date").parseUInt32(),
       "days": {
-        0: row["sunday"] == "1",
-        1: row["monday"] == "1",
-        2: row["tuesday"] == "1",
-        3: row["wednesday"] == "1",
-        4: row["thursday"] == "1",
-        5: row["friday"] == "1",
-        6: row["saturday"] == "1"
+        0: col(row, "sunday") == "1",
+        1: col(row, "monday") == "1",
+        2: col(row, "tuesday") == "1",
+        3: col(row, "wednesday") == "1",
+        4: col(row, "thursday") == "1",
+        5: col(row, "friday") == "1",
+        6: col(row, "saturday") == "1"
       },
       "include": {},
       "exclude": {}
     }
 
-  val addDate = (row: AnyVal) =>
-    dates[row["service_id"]] = dates[row["service_id"]] ?? {}
-    dates[row["service_id"]][row["date"].parseUInt32()] = row["exception_type"] == "1"
+  val addDate = (row: Row) =>
+    val serviceId = col(row, "service_id")
+    val byDate = dates[serviceId] ?? {}
+    byDate[col(row, "date").parseUInt32()] = col(row, "exception_type") == "1"
+    dates[serviceId] = byDate
 
-  val addTrip = (row: AnyVal) =>
-    trips.push({ "serviceId": row["service_id"], "tripId": row["trip_id"], "stopTimes": [] })
+  val addTrip = (row: Row) =>
+    trips.push({ "serviceId": col(row, "service_id"), "tripId": col(row, "trip_id"), "stopTimes": [] })
 
-  val addStopTimes = (row: AnyVal) =>
-    stopTimes[row["trip_id"]] = stopTimes[row["trip_id"]] ?? []
-    stopTimes[row["trip_id"]].push({
-      "stop": row["stop_id"],
-      "departureTime": row["departure_time"].parseTime(),
-      "arrivalTime": row["arrival_time"].parseTime(),
+  val addStopTimes = (row: Row) =>
+    val tripId = col(row, "trip_id")
+    val list = stopTimes[tripId] ?? []
+    list.push({
+      "stop": col(row, "stop_id"),
+      "departureTime": col(row, "departure_time").parseTime(),
+      "arrivalTime": col(row, "arrival_time").parseTime(),
       "pickUp": row["pickup_type"] == "0" || row["pickup_type"] == null,
       "dropOff": row["drop_off_type"] == "0" || row["drop_off_type"] == null
     })
+    stopTimes[tripId] = list
 
-  val addTransfer = (row: AnyVal) =>
-    if row["from_stop_id"] == row["to_stop_id"] then
-      interchange[row["from_stop_id"]] = row["min_transfer_time"].parseUInt32()
+  val addTransfer = (row: Row) =>
+    val origin = col(row, "from_stop_id")
+    if origin == col(row, "to_stop_id") then
+      interchange[origin] = col(row, "min_transfer_time").parseUInt32()
     else
-      transfers[row["from_stop_id"]] = transfers[row["from_stop_id"]] ?? []
-      transfers[row["from_stop_id"]].push({
-        "origin": row["from_stop_id"],
-        "destination": row["to_stop_id"],
-        "duration": row["min_transfer_time"].parseUInt16(),
+      val list = transfers[origin] ?? []
+      list.push({
+        "origin": origin,
+        "destination": col(row, "to_stop_id"),
+        "duration": col(row, "min_transfer_time").parseUInt16(),
         "startTime": 0,
         "endTime": MAX_TIME
       })
+      transfers[origin] = list
 
-  val addStop = (row: AnyVal) =>
-    stops[row["stop_id"]] = {
-      "id": row["stop_id"],
-      "code": row["stop_code"],
-      "name": row["stop_name"],
-      "description": row["stop_desc"],
-      "latitude": row["stop_lat"].parseFloat32(),
-      "longitude": row["stop_lon"].parseFloat32(),
-      "timezone": row["zone_id"]
+  val addStop = (row: Row) =>
+    stops[col(row, "stop_id")] = {
+      "id": col(row, "stop_id"),
+      "code": col(row, "stop_code"),
+      "name": col(row, "stop_name"),
+      "description": col(row, "stop_desc"),
+      "latitude": col(row, "stop_lat").parseFloat32(),
+      "longitude": col(row, "stop_lon").parseFloat32(),
+      "timezone": col(row, "zone_id")
     }
 
   val addCalendarsAndStopTimesToTrips = () =>

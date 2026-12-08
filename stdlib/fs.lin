@@ -8,38 +8,38 @@
 //
 //   import { readFile, writeFile, readJson, ls, mkdir, exists, isFile, isDir } from "std/fs"
 import foreign "lin-runtime"
-  val lin_fs_read_file: (String) => AnyVal
-  val lin_fs_write_file: (String, String) => AnyVal
-  val lin_fs_append_file: (String, String) => AnyVal
-  val lin_fs_read_lines: (String) => AnyVal
+  val lin_fs_read_file: (String) => String | Error
+  val lin_fs_write_file: (String, String) => Null | Error
+  val lin_fs_append_file: (String, String) => Null | Error
+  val lin_fs_read_lines: (String) => String[] | Error
   val lin_fs_read_json: (String) => AnyVal
-  val lin_fs_write_json: (String, AnyVal) => AnyVal
-  val lin_fs_write_json_compact: (String, AnyVal) => AnyVal
+  val lin_fs_write_json: (String, AnyVal) => Null | Error
+  val lin_fs_write_json_compact: (String, AnyVal) => Null | Error
   val lin_fs_exists: (String) => Boolean
   val lin_fs_is_file: (String) => Boolean
   val lin_fs_is_dir: (String) => Boolean
   val lin_fs_stat: (String) => AnyVal
-  val lin_fs_list_dir: (String) => AnyVal
-  val lin_fs_list_dir_all: (String) => AnyVal
-  val lin_fs_mkdir: (String) => AnyVal
-  val lin_fs_mkdir_all: (String) => AnyVal
-  val lin_fs_delete_file: (String) => AnyVal
-  val lin_fs_rename: (String, String) => AnyVal
-  val lin_fs_cp: (String, String) => AnyVal
-  val lin_fs_rm: (String, Int32) => AnyVal
-  val lin_fs_read_file_bytes: (String) => AnyVal
-  val lin_fs_write_file_bytes: (String, UInt8[]) => AnyVal
-  val lin_fs_write_lines: (String, String[]) => AnyVal
-  val lin_fs_glob: (String) => AnyVal
-  val lin_fs_temp_file: (String, String) => AnyVal
-  val lin_fs_temp_dir: () => AnyVal
-  val lin_fs_chmod: (String, Int32) => AnyVal
-  val lin_fs_symlink: (String, String) => AnyVal
-  val lin_fs_readlink: (String) => AnyVal
+  val lin_fs_list_dir: (String) => String[] | Error
+  val lin_fs_list_dir_all: (String) => String[] | Error
+  val lin_fs_mkdir: (String) => Null | Error
+  val lin_fs_mkdir_all: (String) => Null | Error
+  val lin_fs_delete_file: (String) => Null | Error
+  val lin_fs_rename: (String, String) => Null | Error
+  val lin_fs_cp: (String, String) => Null | Error
+  val lin_fs_rm: (String, Int32) => Null | Error
+  val lin_fs_read_file_bytes: (String) => UInt8[] | Error
+  val lin_fs_write_file_bytes: (String, UInt8[]) => Null | Error
+  val lin_fs_write_lines: (String, String[]) => Null | Error
+  val lin_fs_glob: (String) => String[] | Error
+  val lin_fs_temp_file: (String, String) => String | Error
+  val lin_fs_temp_dir: () => String | Error
+  val lin_fs_chmod: (String, Int32) => Null | Error
+  val lin_fs_symlink: (String, String) => Null | Error
+  val lin_fs_readlink: (String) => String | Error
   val lin_fs_is_symlink: (String) => Boolean
   val lin_fs_lstat: (String) => AnyVal
-  val lin_fs_touch: (String) => AnyVal
-  val lin_fs_realpath: (String) => AnyVal
+  val lin_fs_touch: (String) => Null | Error
+  val lin_fs_realpath: (String) => String | Error
 
 // Option records for the filesystem operations. Every field is optional — an omitted key reads as
 // `Null` (the same as not passing it), so `{}` and a partial literal like `{ "recursive": true }`
