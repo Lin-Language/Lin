@@ -431,12 +431,18 @@ fn is_sum_class(ty: &Type) -> bool {
     matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
 }
 
-/// A read of a sum (or nullable sum) out of anything but a sum node: out of a record's tagged slot (or an array of
-/// records), the lowerer registers the result as a FRESH +1 (`own_tagged_field_read`; codegen projects a new node with
-/// `sumnode_project_from_boxed`). The pass does not model that definition, so the read stays with the lowerer; only a
-/// child slot of a sum node is a borrowed read.
-fn sum_read_out_of_non_sum(result_ty: &Type, container_ty: &Type) -> bool {
-    is_sum_class(result_ty) && !is_sum_class(container_ty)
+/// A read of a sum (or nullable sum) out of a TAGGED slot of a record (or of the records of an array): the lowerer
+/// registers the result as a FRESH +1 (`own_tagged_field_read`; codegen projects a new node with
+/// `sumnode_project_from_boxed`). The pass does not model that definition, so the read stays with the lowerer. A sum
+/// held in a RAW slot (an ordinary sealed record field, or a sum node's child slot) is a borrowed read.
+fn sum_read_out_of_non_sum(result_ty: &Type, container_ty: &Type, field: &str) -> bool {
+    let record = match container_ty {
+        Type::Array(e) => &**e,
+        t => t,
+    };
+    is_sum_class(result_ty)
+        && !is_sum_class(container_ty)
+        && matches!(record, Type::Object { fields, .. } if fields.get(field).is_some_and(|t| t.is_sealed_tagged_field()))
 }
 
 /// A raw nullable sealed record (`R | Null` as one nullable pointer). Only a read out of a container the pass manages is
@@ -1118,14 +1124,14 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
                 one(*dst, Def::RetainAtDef)
             }
         }
-        FieldGet { dst, object, obj_ty, result_ty, .. } => {
-            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) || sum_read_out_of_non_sum(result_ty, obj_ty) {
+        FieldGet { dst, object, obj_ty, result_ty, field, .. } => {
+            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) || sum_read_out_of_non_sum(result_ty, obj_ty, field) {
                 return vec![];
             }
             if is_rc(func, *object) { one(*dst, Def::View(*object)) } else { one(*dst, Def::RetainAtDef) }
         }
-        SealedArrayFieldGet { dst, array, arr_ty, result_ty, .. } | BoxedArrayFieldGet { dst, array, arr_ty, result_ty, .. } => {
-            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *array)) || sum_read_out_of_non_sum(result_ty, arr_ty) {
+        SealedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } | BoxedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } => {
+            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *array)) || sum_read_out_of_non_sum(result_ty, arr_ty, field) {
                 return vec![];
             }
             if is_rc(func, *array) { one(*dst, Def::View(*array)) } else { one(*dst, Def::RetainAtDef) }
@@ -1774,8 +1780,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 }
                 // a sum read out of a record the pass does not model (left to the lowerer, see `sum_read_out_of_non_sum`): the
                 // container must outlive it, and only the lowerer's scope-exit release knows how long that is
-                Instruction::FieldGet { object, obj_ty, result_ty, .. } if sum_read_out_of_non_sum(result_ty, obj_ty) => vec![*object],
-                Instruction::SealedArrayFieldGet { array, arr_ty, result_ty, .. } | Instruction::BoxedArrayFieldGet { array, arr_ty, result_ty, .. } if sum_read_out_of_non_sum(result_ty, arr_ty) => vec![*array],
+                Instruction::FieldGet { object, obj_ty, result_ty, field, .. } if sum_read_out_of_non_sum(result_ty, obj_ty, field) => vec![*object],
+                Instruction::SealedArrayFieldGet { array, arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { array, arr_ty, result_ty, field, .. } if sum_read_out_of_non_sum(result_ty, arr_ty, field) => vec![*array],
                 Instruction::Index { object, result_ty, .. } | Instruction::FieldGet { object, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*object],
                 Instruction::SealedArrayFieldGet { array, result_ty, .. } | Instruction::BoxedArrayFieldGet { array, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*array],
                 Instruction::CallIntrinsic { args, ret_ty, .. }
