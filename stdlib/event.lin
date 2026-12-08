@@ -37,19 +37,23 @@ import { push } from "std/array"
 import { for } from "std/iter"
 import { worker, message, request as workerRequest, close, Worker } from "std/async"
 
-// An emitter handle from `emitter`: a worker handle, never a payload. Opaque and nominal.
-export type Emitter = Worker
-
-// A listener over a payload of type `T`.
-export type Listener<T> = (T) => Null
-
-// ══ Layer 1 — async, worker-backed emitter ════════════════════════════════════════════════════
 // Internal channel envelope. Every message to the worker carries the same object shape — a `kind`
 // discriminant plus the typed payload `value: T` — so the cross-thread transfer never mixes a
 // scalar `T` with a control sentinel. `kind` is "event" for a real payload and "drain" for the
 // flush request (whose `value` is ignored). This envelope is module-internal: callers only ever
 // pass and receive a `T`.
 type Msg<T> = { "kind": String, "value": T }
+
+// An emitter handle from `emitter`: a worker handle, never a payload. Opaque and nominal, and
+// parameterised by the event payload `T` and the accumulated state `S` (ADR-137), so `send`,
+// `request` and `drain` check the payload against the emitter instead of accepting any value.
+// (`Msg<T>` is the module-internal channel envelope.)
+export type Emitter<T, S> = Worker<Msg<T>, S>
+
+// A listener over a payload of type `T`.
+export type Listener<T> = (T) => Null
+
+// ══ Layer 1 — async, worker-backed emitter ════════════════════════════════════════════════════
 
 // Spawn a subscriber worker that owns state `S` and folds each delivered `T` into it. `reduce` runs
 // on the worker thread, sequentially, one event at a time, so the state is thread-confined and
@@ -67,7 +71,7 @@ type Msg<T> = { "kind": String, "value": T }
 // @example send(sink, 10)   // send(sink, 5); fire-and-forget
 // @example val total: Int32 | Error = drain(sink, 0)   // 15 (once the Error arm is handled)
 // @example stop(sink)
-export val emitter = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Emitter =>
+export val emitter = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Emitter<T, S> =>
   var state = initial
   worker(
     (m: Msg<T>): S =>
@@ -84,7 +88,7 @@ export val emitter = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Emitter
 // producer can outpace a slow reducer and grow the queue.
 // @param e      an emitter handle from `emitter`.
 // @param value  the payload `T` to deliver (pins `T`).
-export val send = <T>(e: Emitter, value: T): Null =>
+export val send = <T, S>(e: Emitter<T, S>, value: T): Null =>
   message(e, { "kind": "event", "value": value })
 
 // Synchronous: enqueue `value` and block until the reducer has folded it. Gives natural backpressure.
@@ -92,7 +96,7 @@ export val send = <T>(e: Emitter, value: T): Null =>
 // @param value  the payload `T` to deliver.
 // @returns the resulting state `S`, or an `Error` injected at the worker boundary on a reducer
 //   fault. Annotate and handle the union accordingly.
-export val request = <T, S>(e: Emitter, value: T): S | Error =>
+export val request = <T, S>(e: Emitter<T, S>, value: T): S | Error =>
   workerRequest(e, { "kind": "event", "value": value })
 
 // Flush: block until the queue is fully processed and return the accumulated state. Because the
@@ -102,12 +106,12 @@ export val request = <T, S>(e: Emitter, value: T): S | Error =>
 // @param sample  a representative `T` that pins the envelope type (its `value` is ignored).
 // @returns the accumulated state `S`, or an `Error`. Annotate the result, e.g.
 //   `val s: Sum | Error = drain(e, 0)`.
-export val drain = <T, S>(e: Emitter, sample: T): S | Error =>
+export val drain = <T, S>(e: Emitter<T, S>, sample: T): S | Error =>
   workerRequest(e, { "kind": "drain", "value": sample })
 
 // Shut the emitter's worker down (drain in-flight, run the no-op onClose, join).
 // @param e  the emitter handle to stop. After `stop`, sending to the emitter is an error.
-export val stop = (e: Emitter): Null =>
+export val stop = <T, S>(e: Emitter<T, S>): Null =>
   close(e)
 
 // ══ Layer 2 — synchronous in-process bus ══════════════════════════════════════════════════════

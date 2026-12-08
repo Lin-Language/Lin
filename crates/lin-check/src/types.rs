@@ -195,7 +195,7 @@ pub enum Type {
     ///     (shares a live cursor into the parent byte stream).
     ///
     /// Spellable in source as the bare name (e.g. `TarEntry`); see `resolve.rs` for the registry.
-    Opaque(String),
+    Opaque(String, Vec<Type>),
     TypeVar(u32),
     Never,
     /// A named type alias reference (used for recursive types that cannot be eagerly expanded).
@@ -250,7 +250,7 @@ impl PartialEq for Type {
             (Shared(a), Shared(b)) => a == b,
             (Stream(a), Stream(b)) => a == b,
             (Promise(a), Promise(b)) => a == b,
-            (Opaque(a), Opaque(b)) => a == b,
+            (Opaque(a, xa), Opaque(b, xb)) => a == b && xa == xb,
             (TypeVar(a), TypeVar(b)) => a == b,
             (Named(a), Named(b)) => a == b,
             _ => false,
@@ -369,6 +369,7 @@ impl Type {
             Type::Stream(t) => Type::Stream(Box::new(t.erase_lambda_sets())),
             Type::Shared(t) => Type::Shared(Box::new(t.erase_lambda_sets())),
             Type::Promise(t) => Type::Promise(Box::new(t.erase_lambda_sets())),
+            Type::Opaque(n, args) => Type::Opaque(n.clone(), args.iter().map(|t| t.erase_lambda_sets()).collect()),
             Type::Map { key, value, .. } => Type::Map { key: Box::new(key.erase_lambda_sets()), value: Box::new(value.erase_lambda_sets()), name: None },
             Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(|t| t.erase_lambda_sets()).collect()),
             Type::Union(ts) => Type::Union(ts.iter().map(|t| t.erase_lambda_sets()).collect()),
@@ -578,7 +579,7 @@ impl Type {
         match self {
             Type::TypeVar(_) => true,
             Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) | Type::Promise(inner) => inner.contains_type_var(),
-            Type::FixedArray(elems) => elems.iter().any(|t| t.contains_type_var()),
+            Type::FixedArray(elems) | Type::Opaque(_, elems) => elems.iter().any(|t| t.contains_type_var()),
             Type::Union(variants) => variants.iter().any(|t| t.contains_type_var()),
             Type::Object { fields, .. } => fields.values().any(|t| t.contains_type_var()),
             Type::Map { key, value, .. } => key.contains_type_var() || value.contains_type_var(),
@@ -797,7 +798,7 @@ impl Type {
                 | Type::Shared(_)
                 | Type::Stream(_)
                 | Type::Promise(_)
-                | Type::Opaque(_)
+                | Type::Opaque(..)
                 | Type::Null
                 | Type::Object { .. }
         )
@@ -814,7 +815,7 @@ impl Type {
             | Type::Stream(inner)
             | Type::Shared(inner)
             | Type::Promise(inner) => inner.mentions_generic_or_named(),
-            Type::FixedArray(elems) | Type::Union(elems) => elems.iter().any(|t| t.mentions_generic_or_named()),
+            Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(|t| t.mentions_generic_or_named()),
             Type::Object { fields, .. } => fields.values().any(|t| t.mentions_generic_or_named()),
             Type::Map { key, value, .. } => key.mentions_generic_or_named() || value.mentions_generic_or_named(),
             Type::Function { params, ret, .. } => {
@@ -1250,7 +1251,7 @@ impl Type {
             Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => {
                 Type::mentions_named(t, name)
             }
-            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(|t| Type::mentions_named(t, name)),
+            Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(|t| Type::mentions_named(t, name)),
             Type::Object { fields, .. } => fields.values().any(|t| Type::mentions_named(t, name)),
             Type::Map { key, value, .. } => Type::mentions_named(key, name) || Type::mentions_named(value, name),
             _ => false,
@@ -1308,7 +1309,10 @@ impl Type {
     /// Handle" (#466).
     pub fn register_opaque_ids_in(&self) {
         match self {
-            Type::Opaque(id) => Type::register_opaque_id(id),
+            Type::Opaque(id, args) => {
+                Type::register_opaque_id(id);
+                args.iter().for_each(|t| t.register_opaque_ids_in());
+            }
             Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) | Type::Promise(inner) => {
                 inner.register_opaque_ids_in()
             }
@@ -1692,7 +1696,18 @@ impl fmt::Display for Type {
             Type::Shared(inner) => write!(f, "Shared<{}>", inner),
             Type::Stream(inner) => write!(f, "Stream<{}>", inner),
             Type::Promise(inner) => write!(f, "Promise<{}>", inner),
-            Type::Opaque(name) => write!(f, "{}", Type::opaque_display(name)),
+            Type::Opaque(name, args) => {
+                write!(f, "{}", Type::opaque_display(name))?;
+                if !args.is_empty() {
+                    write!(f, "<")?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 { write!(f, ", ")?; }
+                        write!(f, "{}", a)?;
+                    }
+                    write!(f, ">")?;
+                }
+                Ok(())
+            }
             // `TypeVar(u32::MAX)` is the dynamic `AnyVal` marker — render it as `AnyVal` (the former
             // `Json`; reset §2.5), not a raw id. Other ids are unresolved generic/inference variables;
             // they render as `?T<id>` so the LSP's `clean_type_string` can assign distinct positional

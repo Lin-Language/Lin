@@ -41,7 +41,7 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         // `is <Opaque>` (ADR-132): a real runtime test on the handle's kind / tag.
-        if let Type::Opaque(_) = ty {
+        if let Type::Opaque(..) = ty {
             return self.compile_ir_is_opaque(val, ty);
         }
         let tag = self
@@ -60,7 +60,7 @@ impl<'ctx> Codegen<'ctx> {
                 if matches!(m, Type::TypeVar(_) | Type::Union(_)) {
                     continue;
                 }
-                let eq = if let Type::Opaque(_) = m {
+                let eq = if let Type::Opaque(..) = m {
                     self.compile_ir_is_opaque(val, m)
                 } else {
                     self.compile_ir_is_type_single(tag, m)
@@ -77,7 +77,7 @@ impl<'ctx> Codegen<'ctx> {
     /// tag. (The checker rejects `is` on any other opaque type, so none reaches here.)
     fn compile_ir_is_opaque(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
         let bool_ty = self.context.bool_type();
-        let Type::Opaque(id) = ty else { return bool_ty.const_zero() };
+        let Type::Opaque(id, _) = ty else { return bool_ty.const_zero() };
         let i8_ty = self.context.i8_type();
         let kind = match Type::decl_display_name(id) {
             "ThreadPool" => Some(1u64),

@@ -1,5 +1,5 @@
 use indexmap::IndexMap;
-use lin_common::Diagnostic;
+use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{MatchPattern, Pattern};
 
 use super::Checker;
@@ -192,7 +192,7 @@ impl Checker {
     /// The first opaque type inside `ty` (directly, or as a union member) that has no runtime test.
     fn untestable_opaque(ty: &Type) -> Option<String> {
         match ty {
-            Type::Opaque(id) => match Type::decl_display_name(id) {
+            Type::Opaque(id, _) => match Type::decl_display_name(id) {
                 "Worker" | "ThreadPool" | "BigInt" | "Decimal" | "TarEntry" => None,
                 other => Some(other.to_string()),
             },
@@ -281,6 +281,53 @@ impl Checker {
         })
     }
 
+    /// The type an `is <Name>` test checks for. Usually just the named type, but `is Worker`
+    /// (ADR-137) names a parameterised opaque handle without its arguments: the runtime test only
+    /// checks the handle kind, so the arguments come from the scrutinee's matching union member
+    /// (else `AnyVal`, which is only reachable when no member can be that handle, so the arm is
+    /// dead). When the scrutinee holds more than one instantiation of that handle
+    /// (`Worker<String, String> | Worker<Int32, Int32>`) the runtime test cannot tell them apart,
+    /// so narrowing to either would be unsound: that is an error. A type-variable member (`T` in
+    /// `<T>(x: T | Worker<Int32, Int32>)`, or an unannotated lambda parameter) is ambiguous the
+    /// same way: it may be specialised to a Worker with OTHER arguments, and the monomorphizer
+    /// does not re-check the narrowing, so it is also an error. (`AnyVal` is not such a member: a
+    /// handle never converts to `AnyVal`, ADR-132.) Shared by the `match` arm, the `if x is ...`
+    /// and the match-complement narrowing paths.
+    pub(crate) fn resolve_is_type_name(&self, name: &str, span: Span, scrutinee_ty: &Type) -> Result<Type, String> {
+        // A bare generic alias whose body is a parameterised opaque handle: `Worker` itself, or an
+        // alias such as `type W1<T> = Worker<T, T>`. The argument count is the opaque's, not the
+        // alias's.
+        let bare_opaque = self.env.lookup_type(name).and_then(|d| match &d.body {
+            Type::Opaque(id, args) if !d.params.is_empty() && !args.is_empty() => Some((id.clone(), args.len())),
+            _ => None,
+        });
+        let Some((id, n)) = bare_opaque else {
+            return resolve_type(&lin_parse::ast::TypeExpr::Named(name.to_string(), span), &self.env);
+        };
+        let handle = Type::decl_display_name(&id).to_string();
+        let all: Vec<&Type> = match scrutinee_ty {
+            Type::Union(ms) => ms.iter().collect(),
+            t => vec![t],
+        };
+        // A type variable (not the `AnyVal` marker) could be instantiated at any Worker.
+        if all.iter().any(|m| matches!(m, Type::TypeVar(i) if *i != u32::MAX)) {
+            return Err(format!(
+                "`is {name}` cannot be checked on a value whose type is (or includes) a type parameter or an uninferred type: it may be a {handle} with different type arguments, which the runtime test cannot tell apart. Give the value a concrete type (e.g. a `{handle}<...>` annotation) before testing it"
+            ));
+        }
+        let members: Vec<&Type> = all.into_iter().filter(|m| matches!(m, Type::Opaque(i, _) if *i == id)).collect();
+        match members.as_slice() {
+            [] => Ok(Type::Opaque(id, (0..n).map(|_| crate::resolve::any_val_type()).collect())),
+            [one] => Ok((*one).clone()),
+            many => Err(format!(
+                "`is {name}` cannot tell {} apart at runtime: the test only checks that the value is a {}, not its type arguments. Give the value a single {} type, or keep the instantiations in separate bindings",
+                many.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(" and "),
+                Type::decl_display_name(&id),
+                Type::decl_display_name(&id),
+            )),
+        }
+    }
+
     pub(crate) fn check_pattern(
         &mut self,
         pattern: &Pattern,
@@ -288,11 +335,7 @@ impl Checker {
     ) -> Result<TypedPattern, Diagnostic> {
         match pattern {
             Pattern::TypeName(name, span) => {
-                let ty = resolve_type(
-                    &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
-                    &self.env,
-                )
-                .map_err(|e| Diagnostic::error(*span, e))?;
+                let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
                 // `is Error` / `match | is Error` (ADR-031): `Error` is a structural object
                 // alias `{ "type": String, "message": String }`. A bare tag check would match
                 // ANY object (e.g. a successfully-decoded `Person`), so `is Error` could not
@@ -867,7 +910,7 @@ impl Checker {
 fn literal_can_match(lit: &TypedExpr, field: &Type) -> bool {
     match field {
         Type::Union(ms) => return ms.iter().any(|m| literal_can_match(lit, m)),
-        Type::TypeVar(_) | Type::Named(_) | Type::Opaque(_) | Type::Never => return true,
+        Type::TypeVar(_) | Type::Named(_) | Type::Opaque(..) | Type::Never => return true,
         _ => {}
     }
     let is_num = matches!(

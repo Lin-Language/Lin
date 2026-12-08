@@ -22,7 +22,7 @@ export type ThreadPool = opaque
 
 // A long-lived worker thread with thread-confined state, from `worker`. An opaque, nominal handle:
 // the only operations are `request`, `message` and `close`, and it does not widen to `AnyVal`.
-export type Worker = opaque
+export type Worker<Msg, Reply> = opaque
 
 // `async` runs thunk `f` concurrently and returns an opaque `Promise<T>` handle; resolve it with
 // `await`. The value materialises only at the await site, where any fault is injected as an
@@ -99,25 +99,25 @@ export val poolAsync = <T>(pool: ThreadPool, f: () => T): Promise<T> =>
 // @example val reply = request(w, "hello")   // "echo: hello"
 // @example message(w, "fire-and-forget")
 // @example close(w)
-export val worker = (handler: (AnyVal) => AnyVal, onClose: () => Null): Worker =>
+export val worker = <Msg, Reply>(handler: (Msg) => Reply, onClose: () => Null): Worker<Msg, Reply> =>
   lin_worker(handler, onClose)
 
 // Send `msg` to a worker and block until it replies. This is synchronous and gives backpressure.
 // @param w    a worker handle from `worker`.
 // @param msg  the message payload.
 // @returns the worker's reply (or an `Error` injected at the worker boundary on a handler fault).
-export val request = (w: Worker, msg: AnyVal): AnyVal =>
+export val request = <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg): Reply | Error =>
   lin_request(w, msg)
 
 // Send `msg` to a worker, fire-and-forget: enqueue it and return immediately, with no reply.
 // @param w    a worker handle from `worker`.
 // @param msg  the message payload.
-export val message = (w: Worker, msg: AnyVal): Null =>
+export val message = <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg): Null =>
   lin_message(w, msg)
 
 // Shut a worker down (drain in-flight work, run its `onClose`, join the thread).
 // @param w  the worker handle to close.
-export val close = (w: Worker): Null =>
+export val close = <Msg, Reply>(w: Worker<Msg, Reply>): Null =>
   lin_close(w)
 
 // Box a value into opt-in shared mutable state.
