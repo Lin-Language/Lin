@@ -76,6 +76,9 @@ export val arrayAllocateFilled = <T>(n: Int32, fill: T): T[] =>
 // @example length("hello")       // 5
 // @example length({ "a": 1 })    // 1
 export val length = (x: AnyVal): Int32 =>
+  // Stays `(x: AnyVal)` rather than `<T>(x: T)`: a generic `length` is monomorphised into one call per
+  // argument type (`length$String`, `length$Arr_Int64`, ...) instead of an inlined `lin_length`, a
+  // measurable cost on every `length(x)` hot loop (ir_snapshot rises).
   lin_length(x)
 
 // Non-generic AnyVal wrappers over the lin_map/lin_filter/lin_reduce intrinsics, used internally by the

@@ -4413,7 +4413,8 @@ fn test_objlit_field_closure_captures_var_escapes() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 
-val mk = (): AnyVal =>
+type Counter = { "inc": () => Int32 }
+val mk = (): Counter =>
   var n = 0
   { "inc": (): Int32 =>
              n = n + 1
@@ -9634,7 +9635,6 @@ range(0, {n}).for(i => length(entries(m)))
 }
 
 #[test]
-#[ignore = "pre-existing LOWERER leak (4 allocations per call, also with the pass off: LIN_RC_INSERT_ONLY=none): a sum-typed literal with a spread (issue #453)"]
 fn test_a_sum_literal_that_falls_back_to_a_boxed_object_does_not_leak_its_children() {
     // With a spread the literal cannot be a `*SumNode` (`make_object_repr`): it is a boxed object that RETAINS what it
     // stores, so a sum child must not be treated as consumed.
@@ -10084,12 +10084,12 @@ print("done")
 fn test_thread_pools_in_an_array_do_not_leak() {
     // Pools held in an array are released by the array's element release (the TAG_HANDLE arm), and
     // none of that leaks. Workers are detached, so the program waits for them to exit before it ends.
-    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await }} from "std/async"
+    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await, ThreadPool }} from "std/async"
 import {{ sleep }} from "std/time"
 import {{ range, for }} from "std/iter"
 
 val f = (i: Int32): Int32 =>
-  val pools: AnyVal[] = [threadPool(1), threadPool(2)]
+  val pools: ThreadPool[] = [threadPool(1), threadPool(2)]
   i
 range(0, {n}).for(i => f(i))
 sleep(400)
@@ -24579,8 +24579,7 @@ val main = () =>
   val j: AnyVal = r
   r["x"] = 99
   print("packed=${j["x"]}")
-  val f = (n: Int32): Int32 => n + 1
-  val b = { "fn": f, "x": 1 }
+  val b = { "tag": "t", "x": 1 }
   val jb: AnyVal = b
   b["x"] = 99
   print("boxed=${jb["x"]}")
@@ -24922,11 +24921,11 @@ main()
     assert_eq!(out, vec!["captured=orig wide=changed"]);
 }
 
-// D2 pin: a record with a Function field can be widened into AnyVal TODAY. Stage 6 flips this to a
-// compile error (AnyVal transitivity rule: only transitively value-shaped records widen).
+// D2: a record with a Function field must not widen into AnyVal (AnyVal transitivity rule: only transitively
+// value-shaped records widen; #468, #473).
 #[test]
 fn test_reset_pin_d2_handle_record_widens_into_json_today() {
-    let out = run(r#"import { print } from "std/io"
+    let err = run_expect_err(r#"import { print } from "std/io"
 val main = () =>
   val f = (n: Int32): Int32 => n + 1
   val h = { "fn": f, "n": 1 }
@@ -24934,7 +24933,7 @@ val main = () =>
   print("n=${jh["n"]}")
 main()
 "#);
-    assert_eq!(out, vec!["n=1"]);
+    assert!(err.contains("Expected type AnyVal, got { \"fn\": (Int32) => Int32, \"n\": Int32 }"), "unexpected error: {err}");
 }
 
 // §5.7 invariant (NOT a pin — must hold at every stage): a typed (packed) record compares equal
@@ -36746,19 +36745,13 @@ print(bl)
 
 #[test]
 fn test_anyval_literal_regressions_compile_and_run_as_before() {
-    // Review of the checker-level attempt at #154: none of these may change. Thunk / promise
-    // literals in an AnyVal context compile, `parallel` still runs, an opaque `Function` callee
+    // Review of the checker-level attempt at #154: none of these may change. (Thunk literals bound to a user
+    // `AnyVal` are now rejected, #473; the stdlib's own `parallel` AnyVal parameter still takes them.) `parallel` still runs, an opaque `Function` callee
     // still reads its `Int32[]` argument flat, and `[1, 2.5]` keeps its unified Float64 values.
     let output = run(r#"import { print } from "std/io"
 import { length } from "std/array"
 import { toString } from "std/string"
 import { parallel, async, await } from "std/async"
-val a = (): Int32 => 1
-val b = (): Int32 => 2
-val tasks: AnyVal = [() => a(), () => b()]
-print(tasks.length())
-val ret = (): AnyVal => [() => 1]
-print(ret().length())
 val tk = [() => 10, () => 20]
 print(toString(parallel(tk)))
 val ps = [async(() => 7)]
@@ -36770,7 +36763,7 @@ print(mixed)
 val mx: AnyVal = [1, 2.5]
 print(mx)
 "#);
-    assert_eq!(output, vec!["2", "1", "[10, 20]", "7", "6", "[1.0, 2.5]", "[1.0, 2.5]"]);
+    assert_eq!(output, vec!["[10, 20]", "7", "6", "[1.0, 2.5]", "[1.0, 2.5]"]);
 }
 
 #[test]
@@ -42057,19 +42050,18 @@ fn test_s7_boxed_record_narrowed_to_a_layout_that_differs_reads_by_name() {
     // type's offsets.
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { toString } from "std/string"
-type A = { "extra": Int32, "x": Int32, "f": (Int32) => Int32, "m": { String: Int32 } }
-type R = { "x": Int32, "f": (Int32) => Int32, "m": { String: Int32 } }
-val inc = (v: Int32): Int32 => v + 1
-val a: A = { "extra": 5, "x": 3, "f": inc, "m": { "k": 9 } }
+type A = { "extra": Int32, "x": Int32, "f": Float64, "m": { String: Int32 } }
+type R = { "x": Int32, "f": Float64, "m": { String: Int32 } }
+val a: A = { "extra": 5, "x": 3, "f": 2.5, "m": { "k": 9 } }
 val j: AnyVal = a
 match j
   is R =>
-    print(j["f"](41))
+    print(j["f"])
     print(toString(j["m"]))
     print(j["x"])
   else => print("no")
 "#);
-    assert_eq!(output, vec!["42", r#"{"k": 9}"#, "3"]);
+    assert_eq!(output, vec!["2.5", r#"{"k": 9}"#, "3"]);
 }
 
 #[test]
@@ -43148,7 +43140,7 @@ print(toString(h["q"]))
 fn test_slot_kinds_every_field_class_round_trips_stage8() {
     // Stage 8: one slot classifier (`Codegen::field_slot`) drives every per-field decision. One record
     // with a field of every slot class (scalar widths, string, nullable string/int/bool/array, map,
-    // nested and nullable-nested record, closure, AnyVal), written, read, aliased, boxed through
+    // nested and nullable-nested record, AnyVal), written, read, aliased, boxed through
     // AnyVal and back, stored in an array and reordered.
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -43167,7 +43159,6 @@ type Mix = {
   "m": { String: Int32 },
   "inner": Z,
   "ninner": Z | Null,
-  "f": (Int32) => Int32,
   "any": AnyVal,
   "u": UInt16,
   "fl": Float32,
@@ -43185,7 +43176,6 @@ val mk = (n: Int32, withNulls: Boolean): Mix =>
     "m": { "k": n },
     "inner": { "z": n },
     "ninner": if withNulls then null else { "z": n + 1 },
-    "f": (x: Int32) => x + n,
     "any": if withNulls then "str" else n,
     "u": 7u16,
     "fl": 1.5f32,
@@ -43193,7 +43183,7 @@ val mk = (n: Int32, withNulls: Boolean): Mix =>
   }
 
 val show = (r: Mix): String =>
-  "${r["s"]} ${r["ns"] ?? "-"} ${r["i"]} ${r["ni"] ?? -1} ${length(r["arr"])} ${length(r["narr"] ?? [])} ${r["m"]["k"]} ${r["inner"]["z"]} ${(r["ninner"] ?? { "z": -1 })["z"]} ${r["f"](10)} ${r["any"]} ${r["u"]} ${r["fl"]} ${r["ok"]}"
+  "${r["s"]} ${r["ns"] ?? "-"} ${r["i"]} ${r["ni"] ?? -1} ${length(r["arr"])} ${length(r["narr"] ?? [])} ${r["m"]["k"]} ${r["inner"]["z"]} ${(r["ninner"] ?? { "z": -1 })["z"]} ${r["any"]} ${r["u"]} ${r["fl"]} ${r["ok"]}"
 
 val a = mk(1, false)
 val b = mk(2, true)
@@ -43240,13 +43230,13 @@ print(toString(a["ni"] ?? 0))
     assert_eq!(
         output,
         vec![
-            r#"s1 ns1 3 1 3 2 1 1 2 11 1 7 1.5 true"#,
-            r#"s2 - 3 -1 3 0 2 2 -1 12 str 7 1.5 null"#,
-            r#"s1 - 3 1 3 2 1 1 2 11 1 7 1.5 true"#,
-            r#"changed now 3 -1 3 0 2 2 -1 12 str 7 1.5 null"#,
+            r#"s1 ns1 3 1 3 2 1 1 2 1 7 1.5 true"#,
+            r#"s2 - 3 -1 3 0 2 2 -1 str 7 1.5 null"#,
+            r#"s1 - 3 1 3 2 1 1 2 1 7 1.5 true"#,
+            r#"changed now 3 -1 3 0 2 2 -1 str 7 1.5 null"#,
             r#"[1, 2, 3]"#,
-            r#"{"s": "s1", "ns": null, "i": 3, "ni": 1, "arr": [1, 2, 7], "narr": ["x", "y"], "m": {"k": 1}, "inner": {"z": 1}, "ninner": {"z": 2}, "f": [object], "any": 1, "u": 7, "fl": 1.5, "ok": true}"#,
-            r#"s1 - 3 1 3 2 1 1 2 11 1 7 1.5 true"#,
+            r#"{"s": "s1", "ns": null, "i": 3, "ni": 1, "arr": [1, 2, 7], "narr": ["x", "y"], "m": {"k": 1}, "inner": {"z": 1}, "ninner": {"z": 2}, "any": 1, "u": 7, "fl": 1.5, "ok": true}"#,
+            r#"s1 - 3 1 3 2 1 1 2 1 7 1.5 true"#,
             r#"true"#,
             r#"89"#,
             r#"alias"#,
@@ -43443,16 +43433,16 @@ type PtR = { "y": Int32, "x": Int32 }
 type Wide = { "x": Int32, "y": Int32, "z": String }
 type Dice = 1 | 2 | 3
 type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32 }
-type Row = { "id": Int32, "name": String, "nick": String | Null, "pt": Pt, "opt": Pt | Null, "tags": String[], "pts": Pt[], "any": AnyVal, "f": (Int32) => Int32, "m": { String: Int32 } }
+type Row = { "id": Int32, "name": String, "nick": String | Null, "pt": Pt, "opt": Pt | Null, "tags": String[], "pts": Pt[], "any": AnyVal, "m": { String: Int32 } }
 
 val mk = (n: Int32): Row =>
   { "id": n, "name": "r${n}", "nick": if n % 2 == 0 then "k${n}" else null, "pt": { "x": n, "y": n + 1 },
     "opt": if n % 3 == 0 then { "x": 9, "y": 8 } else null, "tags": ["a", "b${n}"],
     "pts": [{ "x": 1, "y": 2 }, { "x": n, "y": n }], "any": if n % 2 == 0 then n else "s${n}",
-    "f": (x: Int32) => x + n, "m": { "a": n } }
+    "m": { "a": n } }
 
 val show = (r: Row): String =>
-  "${r["id"]} ${r["name"]} ${r["nick"] ?? "-"} ${r["pt"]["x"]},${r["pt"]["y"]} ${if r["opt"] == null then "no" else "yes"} ${toString(r["tags"])} ${length(r["pts"])} ${toString(r["any"])} ${r["f"](1)} ${r["m"]["a"]}"
+  "${r["id"]} ${r["name"]} ${r["nick"] ?? "-"} ${r["pt"]["x"]},${r["pt"]["y"]} ${if r["opt"] == null then "no" else "yes"} ${toString(r["tags"])} ${length(r["pts"])} ${toString(r["any"])} ${r["m"]["a"]}"
 
 // 1. through AnyVal and back to the same type (by-name read of every slot class)
 val roundTrip = (r: Row): String =>
@@ -43500,9 +43490,9 @@ print("${od2["d"]} ${od2["n"]} ${toString(od2["shape"])}")
 
 // 7. BY-NAME projection: an AnyVal holding a record of ANOTHER layout (extra and reordered fields) narrowed
 // back into Row / Odd; every field of the target is read through the descriptor by name.
-type RowW = { "extra": Int32, "m": { String: Int32 }, "f": (Int32) => Int32, "any": AnyVal, "pts": Pt[], "tags": String[],
+type RowW = { "extra": Int32, "m": { String: Int32 }, "any": AnyVal, "pts": Pt[], "tags": String[],
               "opt": Pt | Null, "pt": Pt, "nick": String | Null, "name": String, "id": Int32 }
-val rw: RowW = { "extra": 99, "m": { "a": 4 }, "f": (x: Int32) => x * 3, "any": "wild", "pts": [{ "x": 5, "y": 6 }], "tags": ["t"],
+val rw: RowW = { "extra": 99, "m": { "a": 4 }, "any": "wild", "pts": [{ "x": 5, "y": 6 }], "tags": ["t"],
                  "opt": { "x": 1, "y": 1 }, "pt": { "x": 2, "y": 3 }, "nick": "nn", "name": "wide", "id": 42 }
 val rwd: AnyVal = rw
 val narrowRow = (d: AnyVal): String =>
@@ -43525,18 +43515,18 @@ print(toString(oddTotal))
     assert_eq!(
         output,
         vec![
-            r#"1 r1 - 1,2 no ["a", "b1"] 2 s1 2 1 | {"id": 1, "name": "r1", "nick": null, "pt": {"x": 1, "y": 2}, "opt": null, "tags": ["a", "b1"], "pts": [{"x": 1, "y": 2}, {"x": 1, "y": 1}], "any": "s1", "f": [object], "m": {"a": 1}}"#,
-            r#"6 r6 k6 6,7 yes ["a", "b6"] 2 6 7 6 | {"id": 6, "name": "r6", "nick": "k6", "pt": {"x": 6, "y": 7}, "opt": {"x": 9, "y": 8}, "tags": ["a", "b6"], "pts": [{"x": 1, "y": 2}, {"x": 6, "y": 6}], "any": 6, "f": [object], "m": {"a": 6}}"#,
+            r#"1 r1 - 1,2 no ["a", "b1"] 2 s1 1 | {"id": 1, "name": "r1", "nick": null, "pt": {"x": 1, "y": 2}, "opt": null, "tags": ["a", "b1"], "pts": [{"x": 1, "y": 2}, {"x": 1, "y": 1}], "any": "s1", "m": {"a": 1}}"#,
+            r#"6 r6 k6 6,7 yes ["a", "b6"] 2 6 6 | {"id": 6, "name": "r6", "nick": "k6", "pt": {"x": 6, "y": 7}, "opt": {"x": 9, "y": 8}, "tags": ["a", "b6"], "pts": [{"x": 1, "y": 2}, {"x": 6, "y": 6}], "any": 6, "m": {"a": 6}}"#,
             r#"1 2 1 2"#,
             r#"{"x": 1, "y": 2, "z": "zz"}"#,
             r#"dyn 5 6"#,
             r#"outer 2 4"#,
-            r#"1 renamed - 1,2 no ["a", "b1"] 2 s1 2 1"#,
+            r#"1 renamed - 1,2 no ["a", "b1"] 2 s1 1"#,
             r#"{"x": 7, "y": 7}"#,
             r#"100"#,
             r#"{"d": 3, "shape": {"kind": "s", "w": 4, "h": 5}, "n": 1}"#,
             r#"1 2 {"kind": "s", "w": 4, "h": 5}"#,
-            r#"42 wide nn 2,3 yes ["t"] 1 wild 3 4"#,
+            r#"42 wide nn 2,3 yes ["t"] 1 wild 4"#,
             r#"5 3 {"kind": "s", "w": 1, "h": 2}"#,
             r#"66000"#,
         ]
@@ -43929,24 +43919,24 @@ print(toString(xs.flatMap(a => [a["v"], a["pt"]["y"]])))
 #[test]
 fn test_boxed_array_field_read_of_null_or_foreign_element_and_heap_kinds_330() {
     // #331 review: a Null element or a record of another shape in the slot reads scalar fields as 0 / false
-    // (no unbox of a NULL box); Map / FixedArray / Function / unsealed Object fields read through the fused path.
+    // (no unbox of a NULL box); Map / FixedArray / unsealed Object fields read through the fused path.
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push } from "std/array"
 import { for, range } from "std/iter"
 
-type A = { "v": Int32, "f": Float64, "ok": Boolean, "name": String, "m": { String: Int32 }, "fx": [Int32, String], "fn": (Int32) => Int32, "o": { "k": AnyVal }, "b": Bb | Null }
+type A = { "v": Int32, "f": Float64, "ok": Boolean, "name": String, "m": { String: Int32 }, "fx": [Int32, String], "o": { "k": AnyVal }, "b": Bb | Null }
 type Bb = { "w": Int32, "a": A | Null }
 
 val mk = (i: Int32): A =>
-  { "v": i, "f": 2.5, "ok": true, "name": "a${i}", "m": { "k": i }, "fx": [i, "z"], "fn": (x: Int32) => x + i, "o": { "k": i }, "b": null }
+  { "v": i, "f": 2.5, "ok": true, "name": "a${i}", "m": { "k": i }, "fx": [i, "z"], "o": { "k": i }, "b": null }
 
 var xs: A[] = []
 range(0, 3).for(i => push(xs, mk(i)))
 var j: AnyVal = xs
 j[2] = mk(20)
 val show = (k: Int32): String =>
-  "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["m"])} ${toString(xs[k]["fx"])} ${xs[k]["fn"](1)} ${toString(xs[k]["o"])}"
+  "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["m"])} ${toString(xs[k]["fx"])} ${toString(xs[k]["o"])}"
 range(0, 3).for(k => print(show(k)))
 // null element, then a typed record of the wrong shape written into the slot: reads give 0 / false / null
 j[0] = null
@@ -43958,9 +43948,9 @@ print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
     assert_eq!(
         output,
         vec![
-            r#"0 2.5 true a0 {"k": 0} [0, "z"] 1 {"k": 0}"#,
-            r#"1 2.5 true a1 {"k": 1} [1, "z"] 2 {"k": 1}"#,
-            r#"20 2.5 true a20 {"k": 20} [20, "z"] 21 {"k": 20}"#,
+            r#"0 2.5 true a0 {"k": 0} [0, "z"] {"k": 0}"#,
+            r#"1 2.5 true a1 {"k": 1} [1, "z"] {"k": 1}"#,
+            r#"20 2.5 true a20 {"k": 20} [20, "z"] {"k": 20}"#,
             r#"0 0.0 false"#,
             r#"0 0.0 false"#,
         ]
@@ -47157,6 +47147,186 @@ print(toString(total))
     }
 }
 
+/// #460: `entries(...)` over a typed map walks the slots with `lin_map_raw_key_at`/`lin_map_raw_value_at`; the pair
+/// takes each box's payload, so the two 16-byte box shells must be freed (they leaked per iteration). Covers the
+/// closure, destructured, named-function and integer-key callbacks plus `keys`/`values`/`entries()`/`mapValues`.
+#[test]
+fn test_typed_map_entries_callbacks_free_raw_box_shells() {
+    let src = r#"import { print } from "std/io"
+import { entries, keys, values, mapValues } from "std/object"
+import { push, length } from "std/array"
+val m: { String: String } = { "a": "1", "b": "2" }
+val im: { UInt8: Int32 } = { 1: 10, 2: 20 }
+val seen: String[] = []
+m.entries(kv => seen.push("${kv[0]}=${kv[1]}"))
+m.entries(([k, v]) => seen.push("${k}:${v}"))
+val show = (kv: [String, String]): Null => seen.push("${kv[0]}/${kv[1]}")
+m.entries(show)
+var total = 0
+im.entries(kv => total = total + kv[1])
+im.entries(([k, v]) => total = total + v)
+print(seen)
+print("${total}")
+print(m.keys())
+print(m.values())
+print(im.keys())
+print(im.values())
+print(m.entries())
+print(m.mapValues(v => v))
+"#;
+    let expected = vec![
+        r#"["a=1", "b=2", "a:1", "b:2", "a/1", "b/2"]"#,
+        "60",
+        r#"["a", "b"]"#,
+        r#"["1", "2"]"#,
+        "[1, 2]",
+        "[10, 20]",
+        r#"[["a", "1"], ["b", "2"]]"#,
+        r#"{"a": "1", "b": "2"}"#,
+    ];
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, expected);
+        }
+    }
+}
+
+/// #453 review: a sum value returned through a variant-narrowed (object-typed) temp is already a `SumNode`, so the
+/// return coercion aliases it; only a PROVABLY boxed spread literal may be released after its projection.
+#[test]
+fn test_returning_a_sum_through_an_object_typed_temp_is_not_released_early() {
+    let src = r#"import { range, for } from "std/iter"
+import { print } from "std/io"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+val t: Ex = { "k": "num", "v": 3 }
+val base: Neg = { "k": "neg", "x": t }
+val mk = (e: Ex): Ex => { ...base, "x": e }
+val narrowed = (e: Ex): Ex =>
+  match e
+    is Neg => e
+    else => e
+var total = 0
+range(0, 50).for(i =>
+  val r = narrowed(mk(t))
+  match r
+    is Num => total = total + 0
+    else => total = total + 1
+)
+print("${total}")
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["50"]);
+        }
+    }
+}
+
+#[test]
+fn test_sealed_record_array_conversions_are_clean_under_asan() {
+    // Packed sealed-record arrays crossing to and from their boxed-element form (`SealedArrayBox`):
+    // reverse / partition / chunk / concat / slice build new arrays or pass the same one through. The
+    // ownership pass models these conversions (a fresh +1, or a pinned alias for an `AnyVal[]` target) and
+    // the exact verifier follows them; ASan + LSan catch a leak or double free.
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, reduce, concat } from "std/iter"
+import { push, length, reverse, partition, chunk, slice } from "std/array"
+
+type Pt = { "x": Int32, "y": Int32 }
+
+val mk = (n: Int32): Pt[] =>
+  var a: Pt[] = []
+  range(0, n).for(i => a.push({ "x": i, "y": i * 2 }))
+  a
+
+val store = (i: Int32): Int32 =>
+  val ps = mk(i % 5 + 1)
+  val r = reverse(ps)
+  val parts = partition(ps, (p: Pt, k: Int32) => p["x"] % 2 == 0)
+  val chunks = chunk(ps, 2)
+  val both = concat(ps, r)
+  val sl = slice(both, 0, 2)
+  val kept: Pt[][] = []
+  kept.push(ps)
+  kept.push(r)
+  length(r) + length(parts[0]) + length(parts[1]) + length(chunks) + length(both) + length(sl) + length(kept) + r.reduce(0, (s: Int32, p: Pt, k: Int32) => s + p["y"])
+var t = 0
+range(0, 40).for(i => t = t + store(i))
+print(toString(t))
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["1032"]);
+        }
+    }
+}
+
+/// #453: the same spread-literal repro under ASan's leak detector. The leak-count variant
+/// (`test_a_sum_literal_that_falls_back_to_a_boxed_object_does_not_leak_its_children`) skips when the counting runtime is
+/// not built, which CI only builds AFTER the workspace test step; CI's ASan leg builds the ASan runtime first and runs this.
+#[test]
+fn test_a_spread_sum_literal_return_is_leak_free_under_asan() {
+    let src = r#"import { range, for } from "std/iter"
+import { print } from "std/io"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+val t: Ex = { "k": "num", "v": 3 }
+val base: Neg = { "k": "neg", "x": t }
+val mk = (e: Ex): Ex => { ...base, "x": e }
+var total = 0
+range(0, 100).for(i =>
+  val r = mk(t)
+  match r
+    is Num => total = total + 0
+    else => total = total + 1
+)
+print("${total}")
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["100"]);
+        }
+    }
+}
+
+/// #459: a sealed record read through a runtime key returns a fresh +1 box (codegen clones the slot of the
+/// materialised map). The exact ownership verifier must model it as owned, and the box must not leak. Every key is a
+/// genuine runtime value (a parameter or a `var`), so each read stays an `Index` through to codegen
+/// (`LIN_DUMP_FINAL_IR=read` shows `Index` for them); a union-result read and a concrete-result read are both covered.
+#[test]
+fn test_sealed_dynamic_key_index_is_owned_under_exact_and_asan() {
+    let src = r#"import { range, for } from "std/iter"
+import { print } from "std/io"
+type Person = { "name": String, "age": Int32 }
+val wide = { "name": "Doris", "age": 70, "wisdom": true }
+val p: Person = wide
+val read = (r: Person, k: String): AnyVal => r[k]
+type Tag = { "a": String, "b": String }
+val tag: Tag = { "a": "x", "b": "y" }
+val readTag = (r: Tag, k: String): String | Null => r[k]
+var key = "name"
+var missing = "wisdom"
+print(read(p, key))
+print(if read(p, missing) == null then "dyn-absent" else "dyn-present")
+print(readTag(tag, "b"))
+print(readTag(tag, key))
+var n = 0
+range(0, 20).for(i => n = n + (if read(p, "age") == 70 then 1 else 0))
+print("${n}")
+"#;
+    let expected = vec!["Doris", "dyn-absent", "y", "null", "20"];
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, expected);
+        }
+    }
+}
+
 // ADR-132: `is Worker` / `is ThreadPool` are real runtime tests that tell the handle kinds apart.
 #[test]
 fn test_is_opaque_handle_kinds_at_runtime() {
@@ -47241,4 +47411,204 @@ match fromJson(T2, jm)
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
+}
+
+/// #472: a function returning `AnyVal` whose match arms are object literals of different shapes coerced into a boxed
+/// union result leaked the arm's raw record (the retaining boxer takes its own reference, so the arm must release its own).
+/// Also covers an arm that returns an existing record (borrowed, must not be freed) alongside the literal arms.
+#[test]
+fn test_anyval_match_with_object_literal_arms_does_not_leak() {
+    let Some(out) = run_asan_case(r#"import { print } from "std/io"
+type P = { "x": Int32 }
+type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
+val g = (n: Int32, r: P): AnyVal =>
+  match n
+    is 1 => r
+    is 2 => { "x": n }
+    else => { "y": "s" }
+val h = (p: T2): AnyVal =>
+  match p
+    is Null => { "x": p }
+    else => { "x": 1 }
+val base: P = { "x": 7 }
+print(g(1, base))
+print(g(2, base))
+print(g(3, base))
+print(g(1, base))
+print(h(null))
+print(h({ "kind": "a", "v": 1 }))
+print(base)
+"#, true, true) else { return };
+    assert_eq!(out, vec![r#"{"x": 7}"#, r#"{"x": 2}"#, r#"{"y": "s"}"#, r#"{"x": 7}"#, r#"{"x": null}"#, r#"{"x": 1}"#, r#"{"x": 7}"#]);
+}
+
+/// #470: a nullable sum matched `is Null => p / else => p` read the Null-narrowed `p` through a `Coerce` that codegen lowers
+/// to the raw null pointer, but the repr pass declared it a boxed `Null`, so the merge phi (a `NullableSumNode`) tripped the
+/// declared-vs-resolved check and the compiler panicked.
+#[test]
+fn test_nullable_sum_null_narrowed_arm_merges_with_the_sum_arm() {
+    let src = r#"import { print } from "std/io"
+type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
+val keepT = (p: T2): T2 =>
+  match p
+    is Null => p
+    else => p
+val label = (p: T2): String =>
+  match keepT(p)
+    is Null => "null"
+    else => "value"
+val a: T2 = { "kind": "a", "v": 1 }
+val b: T2 = { "kind": "b", "s": "x" }
+print(label(a))
+print(label(b))
+print(label(null))
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["value", "value", "null"]);
+        }
+    }
+}
+
+/// #470 (review): a `Null`-typed arm value that is PRODUCED (a call returning `Null`, a generic identity narrowed to `Null`)
+/// rather than a `null` literal or a `Null`-narrowed read, merging into a nullable sum / nullable record result, took the same
+/// declared-Boxed-vs-NullableSumNode panic. The lowerer now widens it explicitly at the merge.
+#[test]
+fn test_a_null_producing_call_merges_into_a_nullable_sum_and_record() {
+    let sum = r#"import { print } from "std/io"
+type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
+val mkNull = (): Null => null
+val viaCall = (p: T2): T2 =>
+  match p
+    is Null => mkNull()
+    else => p
+val idG = <X>(x: X): X => x
+val viaGen = (p: T2): T2 =>
+  match p
+    is Null => idG(p)
+    else => p
+val a: T2 = { "kind": "a", "v": 1 }
+print(if viaCall(a) == null then "null" else "val")
+print(if viaCall(null) == null then "null" else "val")
+print(if viaGen(a) == null then "null" else "val")
+print(if viaGen(null) == null then "null" else "val")
+"#;
+    let rec = r#"import { print } from "std/io"
+type R = { "kind": "a", "v": Int32 } | Null
+val mkNull = (): Null => null
+val viaCall = (p: R): R =>
+  match p
+    is Null => mkNull()
+    else => p
+val viaIf = (p: R, c: Boolean): R => if c then mkNull() else p
+val a: R = { "kind": "a", "v": 1 }
+print(if viaCall(a) == null then "null" else "val")
+print(if viaCall(null) == null then "null" else "val")
+print(if viaIf(a, true) == null then "null" else "val")
+print(if viaIf(a, false) == null then "null" else "val")
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(sum, asan, asan) {
+            assert_eq!(output, vec!["val", "null", "val", "null"]);
+        }
+        if let Some(output) = run_asan_case(rec, asan, asan) {
+            assert_eq!(output, vec!["val", "null", "null", "val"]);
+        }
+    }
+}
+
+/// #468 / #473: a function LITERAL bound to an `AnyVal` is rejected, as a named function already is. Called back through
+/// the `AnyVal` its arguments are never checked against the signature: the module-level form segfaulted (#468) and
+/// `h("str")` on a `(Int32) => Int32` returned garbage integers (#473).
+#[test]
+fn test_a_function_literal_cannot_be_bound_to_anyval() {
+    let global = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val apply = (f: (AnyVal) => AnyVal, x: AnyVal): AnyVal => f(x)
+
+val f: AnyVal = (x: AnyVal): AnyVal => x
+print(toString(apply(f, 5)))
+"#);
+    assert!(global.contains("Expected type AnyVal, got (AnyVal) => AnyVal"), "unexpected error: {global}");
+    let typed = run_expect_err(r#"import { print } from "std/io"
+val h: AnyVal = (y: Int32): Int32 => y + 1
+print("unreachable")
+"#);
+    assert!(typed.contains("Expected type AnyVal, got (Int32) => Int32"), "unexpected error: {typed}");
+    let in_fn = run_expect_err(r#"import { print } from "std/io"
+val main = (): Null =>
+  val h: AnyVal = (y: Int32): Int32 => y + 1
+  print("unreachable")
+"#);
+    assert!(in_fn.contains("Expected type AnyVal"), "unexpected error: {in_fn}");
+}
+
+/// The supported spelling of #468: bind the function at its own type and pass it to the function-typed parameter.
+#[test]
+fn test_a_typed_function_value_passed_to_a_function_parameter_runs() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val apply = (f: (AnyVal) => AnyVal, x: AnyVal): AnyVal => f(x)
+
+val f = (x: AnyVal): AnyVal => x
+print(toString(apply(f, 5)))
+"#);
+    assert_eq!(out, vec!["5"]);
+}
+
+/// #473: the same rule at the other widening sites: a function in a record literal checked against
+/// `AnyVal`, and a function passed to a written `(AnyVal) => AnyVal` callee (whose call path did not
+/// check its arguments at all).
+#[test]
+fn test_a_function_cannot_widen_to_anyval_in_a_literal_or_call_argument() {
+    let field = run_expect_err(r#"import { print } from "std/io"
+val o: AnyVal = { "f": (y: Int32): Int32 => y + 1 }
+print("unreachable")
+"#);
+    assert!(field.contains("Expected type AnyVal, got { \"f\": (Int32) => Int32 }"), "unexpected error: {field}");
+    let arg = run_expect_err(r#"import { print } from "std/io"
+val g = (y: Int32): Int32 => y + 1
+val take = (a: AnyVal): AnyVal => a
+val r = take(g)
+print("unreachable")
+"#);
+    assert!(arg.contains("Argument has type (Int32) => Int32, expected AnyVal"), "unexpected error: {arg}");
+}
+
+/// #473: the rule lives in compat.rs: a source type that CONTAINS a function (record field, array element, nested,
+/// via a spread, or through a typed binding) must not widen to `AnyVal`.
+#[test]
+fn test_a_value_containing_a_function_cannot_widen_to_anyval() {
+    let head = "import { print } from \"std/io\"\nval g = (y: Int32): Int32 => y + 1\nval take = (a: AnyVal): AnyVal => a\nval base = { \"f\": g }\n";
+    for (case, want) in [
+        ("val o = take({ \"f\": g })", "Argument has type { \"f\": (Int32) => Int32 }, expected AnyVal"),
+        ("val o = take([g])", "Argument has type ((Int32) => Int32)[], expected AnyVal"),
+        ("val o: AnyVal = { ...base }", "Expected type AnyVal, got { \"f\": (Int32) => Int32 }"),
+        ("val o: AnyVal = [[g]]", "Expected type AnyVal, got ((Int32) => Int32)[][]"),
+        ("val r = { \"f\": g }\nval o: AnyVal = r", "Expected type AnyVal, got { \"f\": (Int32) => Int32 }"),
+    ] {
+        let err = run_expect_err(&format!("{head}{case}\nprint(\"unreachable\")\n"));
+        assert!(err.contains(want), "case `{case}`: unexpected error: {err}");
+    }
+}
+
+/// A function that is only USED while building an `AnyVal` literal (called, not stored) is fine: the literal's own
+/// type holds no function. The check must not leak into nested calls/lambdas.
+#[test]
+fn test_a_function_used_inside_an_anyval_literal_is_not_rejected() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val g = (y: Int32): Int32 => y + 1
+val id = <T>(x: T): T => x
+val o: AnyVal = { "x": id({ "cb": g })["cb"](1), "ys": [(() => 3)()] }
+val p: AnyVal = [((): Int32 =>
+  val z = { "k": g }
+  z["k"](5)
+)()]
+print(toString(o["x"]))
+print(toString(p))
+"#);
+    assert_eq!(out[0], "2");
 }
