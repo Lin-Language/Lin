@@ -33,7 +33,7 @@
 // present (an async reducer fault is isolated at the worker boundary). Unsubscribe by handle, not
 // by fragile closure identity. One typed payload per event, not positional varargs. Listener
 // counts are queryable rather than a silent leak.
-import { push, length } from "std/array"
+import { push } from "std/array"
 import { for } from "std/iter"
 import { worker, message, request as workerRequest, close, Worker } from "std/async"
 
@@ -165,9 +165,9 @@ export val once = <T>(b: Bus<T>, handler: Listener<T>): Sub =>
 // @param sub  the subscription handle returned by `on`/`once`.
 // @returns `true` if a listener was removed, `false` if none matched.
 export val off = <T>(b: Bus<T>, sub: Sub): Boolean =>
-  val before = length(b["entries"])
+  val before = lin_length(b["entries"])
   b["entries"] = keepOthers(b["entries"], sub["id"])
-  length(b["entries"]) < before
+  lin_length(b["entries"]) < before
 
 // Synchronously invoke every listener with `value`, in registration order; `once` listeners are
 // removed after firing.
@@ -195,7 +195,7 @@ export val emit = <T>(b: Bus<T>, value: T): Int32 =>
 // @param b  the bus.
 // @returns the number of registered listeners.
 export val listenerCount = <T>(b: Bus<T>): Int32 =>
-  length(b["entries"])
+  lin_length(b["entries"])
 
 // ── Layer-2 internals ─────────────────────────────────────────────────────────────────────────
 // Every entry whose id differs from `id` (i.e. remove the matching one).

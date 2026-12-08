@@ -305,27 +305,13 @@ fn erase_nonconcrete_typevars(ty: &Type) -> Type {
 
 /// Unify a generic `pattern` type against a concrete `actual` type, accumulating
 /// `TypeVar id -> concrete` bindings. Only quantified ids (≥ base) are recorded.
-/// True when `wide` is exactly `narrow | Null` (the only widening the two binding passes agree on).
-fn is_nullable_of(wide: &Type, narrow: &Type) -> bool {
-    matches!(wide, Type::Union(ms) if ms.len() == 2
-        && ms.iter().any(|m| matches!(m, Type::Null))
-        && ms.iter().any(|m| m == narrow))
-}
-
 fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
     match (pattern, actual) {
         (Type::TypeVar(id), t) if *id >= GENERIC_TV_BASE && *id != u32::MAX => {
-            // First-wins, except a later binding that WIDENS the first (`Int32` then
-            // `Int32 | Null`) replaces it — the same rule as the checker's `collect_type_subs`.
-            match subs.get(id) {
-                Some(Type::Union(_)) | None => {}
-                Some(prev) if is_nullable_of(t, prev) => {
-                    subs.insert(*id, t.clone());
-                    return;
-                }
-                _ => return,
-            }
-            subs.entry(*id).or_insert_with(|| t.clone());
+            // Within one unification the later binding wins (a `T | Null` is never narrowed back):
+            // the checker's rule, shared via `compat::rebind_type_var` so the passes cannot drift.
+            let next = lin_check::compat::rebind_type_var(subs.get(id), t);
+            subs.insert(*id, next);
         }
         (Type::Array(p), Type::Array(a)) => collect_subs(p, a, subs),
         (Type::Array(p), Type::FixedArray(ats)) => {
@@ -436,10 +422,11 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
                     // false and spuriously trips the "cannot infer" error for a param whose value
                     // is genuinely determined elsewhere (or legitimately erased to `$Json`).
                     if !mentions_generic_tv(&bound) {
-                        // Union-leftover bindings stay first-wins (no widening): they also arrive
-                        // from the expected-result seed, where widening would corrupt `T`.
+                        // Same rule as the plain TypeVar arm (the checker rebinds here too); the
+                        // expected-result seed goes through `seed_subs`, which never overrides.
                         if let Type::TypeVar(id) = pt {
-                            subs.entry(*id).or_insert(bound);
+                            let next = lin_check::compat::rebind_type_var(subs.get(id), &bound);
+                            subs.insert(*id, next);
                         }
                     }
                 } else if let Some(at) = best_union_match(pt, ats) {
@@ -1076,7 +1063,14 @@ fn monomorphize_inner(
     let direct_callable_fn_slots = collect_direct_callable_fn_slots(module);
     let no_capture_fn_slots = collect_no_capture_fn_slots(module);
 
+    let module_lenient = module.lenient_json;
+    let mut bind_env = lin_check::env::TypeEnv::new();
+    for (id, params, body) in module.decls.iter().chain(imports.values().flat_map(|m| m.decls.iter())) {
+        bind_env.define_foreign_decl(id, params, body);
+    }
     let mut state = MonoState {
+        bind_env,
+        lenient_json: module.lenient_json,
         generics,
         aliases,
         specs: HashMap::new(),
@@ -1151,8 +1145,15 @@ fn monomorphize_inner(
         if let Some(cb) = &callback_devirt {
             apply_callback_devirt(&mut func, cb, &mut state);
         }
-        // Re-monomorphize calls inside the now-concrete body (worklist fixpoint).
+        // Re-monomorphize calls inside the now-concrete body (worklist fixpoint). The calls in a
+        // re-homed body were checked in its ORIGIN module (stdlib bodies with `lenient_json`), so
+        // merge their argument bindings under that module's flag, not the importer's.
+        state.lenient_json = match &origin {
+            Some(path) => state.imports.get(path).map_or(module_lenient, |m| m.lenient_json),
+            None => module_lenient,
+        };
         rewrite_expr(&mut func, &mut state);
+        state.lenient_json = module_lenient;
         let ty = func.ty();
         // Coverage: a CROSS-MODULE specialization's body was cloned from `origin`; its block spans
         // index into the ORIGIN module's source, not the importer's. Record the origin path so
@@ -1901,6 +1902,11 @@ fn rehome_stmt_slots(
 
 /// Mutable working state threaded through the rewrite/worklist passes.
 struct MonoState<'a> {
+    /// Type declarations of this module and its imports, for the checker-identical compatibility
+    /// rule used when merging generic argument bindings (`merge_arg_subs`).
+    bind_env: lin_check::env::TypeEnv,
+    /// The module's checker ran in trusted-stdlib `lenient_json` mode.
+    lenient_json: bool,
     /// Top-level generic functions, keyed by their `val` slot.
     generics: HashMap<usize, GenericFn>,
     /// Alias slot -> underlying generic slot (`val f = id`).
@@ -2271,6 +2277,13 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
         None
     };
 
+    // A generic function passed BY NAME as a call argument (`xs.filter(isBig)`): instantiate it at
+    // the use site against the callee's expected function type (ADR-134), or leave it for the
+    // "first-class value" diagnostic below.
+    if let TypedExpr::Call { func, args, result_type, .. } = expr {
+        instantiate_generic_value_args(func, args, result_type, callee_generic_slot, state);
+    }
+
     // LITERAL-LAMBDA INLINE (the zero-box win, ADR-044): if the callee is a thin intrinsic-combinator
     // wrapper (`map`/`filter`/`reduce` = `lin_map`/… forwarding its params) AND the callback argument
     // is a LITERAL lambda (capturing OR capture-less), inline the wrapper at THIS call site —
@@ -2332,9 +2345,9 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // Unify the generic signature against the concrete call types.
                     let mut subs: HashMap<u32, Type> = HashMap::new();
                     for (p, a) in params.iter().zip(args.iter()) {
-                        collect_subs(&p.ty, &a.ty(), &mut subs);
+                        merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
                     }
-                    collect_subs(&ret_type, result_type, &mut subs);
+                    seed_subs(&ret_type, result_type, &mut subs);
                     // A bare `AnyVal` argument against a generic tuple param binds its
                     // still-unbound type parameters to `AnyVal`, after everything else and never
                     // overriding a binding — the same last pass as the checker (ADR-133).
@@ -2711,6 +2724,182 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                 }
             }
         }
+    }
+}
+
+/// Seed bindings from the call's EXPECTED result type: only fills type parameters the arguments
+/// left unbound, never overrides one (the result type is a hint, not evidence — letting it widen
+/// or replace an argument's binding would corrupt `T`).
+fn seed_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
+    let mut fresh: HashMap<u32, Type> = HashMap::new();
+    collect_subs(pattern, actual, &mut fresh);
+    for (id, ty) in fresh {
+        subs.entry(id).or_insert(ty);
+    }
+}
+
+/// Unify one argument against its parameter and merge the bindings into `subs` with the checker's
+/// precedence (ADR-135, #476): the SAME rule the checker applies across arguments
+/// (`compat::keep_established_binding`, evaluated against the module's type env and `lenient_json`
+/// flag, so `Named` aliases are compared structurally exactly as the checker does). An established
+/// binding survives a later argument assignable to it; otherwise the later argument wins. So
+/// `twoP(1, e)` with `e: Int32 | Error` binds `T = Int32 | Error`, and `twoP(1, 2.5)` binds
+/// `T = Float64`. Plain first-wins specialised at `T = Int32` while the typed arguments carried the
+/// wider type, reading a boxed union/Float64 as a raw `Int32` (garbage).
+fn merge_arg_subs(
+    pattern: &Type,
+    actual: &Type,
+    subs: &mut HashMap<u32, Type>,
+    env: &lin_check::env::TypeEnv,
+    lenient_json: bool,
+) {
+    let mut fresh: HashMap<u32, Type> = HashMap::new();
+    collect_subs(pattern, actual, &mut fresh);
+    for (id, ty) in fresh {
+        match subs.get(&id) {
+            Some(prev) if *prev == ty => {}
+            Some(prev) if lin_check::compat::keep_established_binding(prev, &ty, Some(env), lenient_json) => {}
+            _ => {
+                subs.insert(id, ty);
+            }
+        }
+    }
+}
+
+/// ADR-134: a generic function named as a call ARGUMENT (`xs.filter(isBig)`, `apply(isBig, 3)`)
+/// is instantiated at the use site. The callee's parameter type for that argument, with the type
+/// parameters pinned by the other arguments (and the expected result) substituted, is the expected
+/// function type; when its parameter types are concrete the argument is replaced by the lambda
+/// `(p0, p1, ..) => g(p0, p1, ..)` over those types, and the inner call is specialised by the usual
+/// call rewrite. When the expected type is not concrete (or has fewer parameters than `g`), the
+/// argument is left untouched and the first-class-value diagnostic reports it: before this, such an
+/// argument was eta-expanded over `g`'s own unbound type parameters and silently miscompiled.
+fn instantiate_generic_value_args(
+    func: &TypedExpr,
+    args: &mut [TypedExpr],
+    result_type: &Type,
+    callee_generic_slot: Option<usize>,
+    state: &mut MonoState<'_>,
+) {
+    let value_indices: Vec<usize> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| match a {
+            TypedExpr::LocalGet { slot, .. } => {
+                state.generics.contains_key(slot) || state.aliases.contains_key(slot)
+            }
+            _ => false,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    for i in value_indices {
+        let TypedExpr::LocalGet { slot: arg_slot, .. } = &args[i] else { continue };
+        let gslot = if state.generics.contains_key(arg_slot) {
+            *arg_slot
+        } else {
+            match state.aliases.get(arg_slot) {
+                Some(g) => *g,
+                None => continue,
+            }
+        };
+        // The expected function type of argument `i`.
+        let expected: Option<Type> = match callee_generic_slot {
+            Some(cg) => {
+                let Some(TypedExpr::Function { params, ret_type, .. }) =
+                    state.generics.get(&cg).map(|g| &g.func)
+                else {
+                    continue;
+                };
+                let mut subs: HashMap<u32, Type> = HashMap::new();
+                for (j, (p, a)) in params.iter().zip(args.iter()).enumerate() {
+                    let is_value_arg = matches!(a, TypedExpr::LocalGet { slot, .. }
+                        if state.generics.contains_key(slot) || state.aliases.contains_key(slot));
+                    if is_value_arg {
+                        continue;
+                    }
+                    merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
+                }
+                seed_subs(ret_type, result_type, &mut subs);
+                params.get(i).map(|p| subst_type(&p.ty, &subs))
+            }
+            None => match func.ty() {
+                Type::Function { params, .. } => params.get(i).cloned(),
+                _ => None,
+            },
+        };
+        let Some(Type::Function { params: exp_params, ret: exp_ret, .. }) = expected else { continue };
+        let (g_params, g_ret, g_ty) = match state.generics.get(&gslot).map(|g| &g.func) {
+            Some(f @ TypedExpr::Function { params, ret_type, .. }) => {
+                (params.clone(), ret_type.clone(), f.ty())
+            }
+            _ => continue,
+        };
+        if g_params.len() > exp_params.len()
+            || exp_params.iter().take(g_params.len()).any(mentions_generic_tv)
+        {
+            continue;
+        }
+        let mut gsubs: HashMap<u32, Type> = HashMap::new();
+        for (gp, e) in g_params.iter().zip(exp_params.iter()) {
+            collect_subs(&gp.ty, e, &mut gsubs);
+        }
+        let ret = subst_type(&g_ret, &gsubs);
+        if mentions_generic_tv(&ret)
+            || g_params.iter().any(|gp| mentions_generic_tv(&subst_type(&gp.ty, &gsubs)))
+        {
+            continue;
+        }
+        // The wrapper must return the callee's EXPECTED return type, not just the generic's
+        // substituted one: `id` passed where `(Int32) => Int32 | Null` is expected returns a boxed
+        // union there, so a raw `Int32` would be misread. Coerce when the expected type is concrete
+        // and the generic's result is assignable to it; leave the argument to the first-class-value
+        // diagnostic when it is not.
+        let exp_ret_concrete = !mentions_generic_tv(&exp_ret);
+        if exp_ret_concrete && *exp_ret != ret && !lin_check::compat::is_compatible(&ret, &exp_ret) {
+            continue;
+        }
+        let span = args[i].span();
+        // The lambda takes EVERY expected parameter (the generic consumes the leading ones), so its
+        // type is exactly the expected function type.
+        let lam_params: Vec<TypedParam> = (0..exp_params.len())
+            .map(|k| {
+                let sl = state.next_slot;
+                state.next_slot += 1;
+                TypedParam { slot: sl, name: format!("__gv{}", k), ty: exp_params[k].clone(), default: None }
+            })
+            .collect();
+        let call_args: Vec<TypedExpr> = lam_params
+            .iter()
+            .take(g_params.len())
+            .map(|p| TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span })
+            .collect();
+        let call = TypedExpr::Call {
+            func: Box::new(TypedExpr::LocalGet { slot: gslot, ty: g_ty, span }),
+            args: call_args,
+            result_type: ret.clone(),
+            is_tail: false,
+            partial: false,
+            span,
+        };
+        let (body, lam_ret) = if exp_ret_concrete && *exp_ret != ret {
+            (
+                TypedExpr::Coerce { span, from: ret.clone(), to: (*exp_ret).clone(), expr: Box::new(call) },
+                (*exp_ret).clone(),
+            )
+        } else {
+            (call, ret)
+        };
+        let mut lam = TypedExpr::Function {
+            name: None,
+            params: lam_params,
+            body: Box::new(body),
+            ret_type: lam_ret,
+            captures: vec![],
+            span,
+            lambda_id: 0,
+        };
+        rewrite_expr(&mut lam, state);
+        args[i] = lam;
     }
 }
 

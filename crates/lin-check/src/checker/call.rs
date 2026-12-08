@@ -440,16 +440,23 @@ impl Checker {
         }
     }
 
-    /// True when `func` is a direct reference to one of std/number's numeric cast functions.
-    /// True when `func` is an import from a trusted stdlib module (`std/...`). The stdlib dispatches the
-    /// functions it receives through an `AnyVal` parameter dynamically (`parallel(tasks)`, event
-    /// registration), so such a parameter may take a function-containing value; user-defined `AnyVal`
-    /// sinks may not (compat.rs `contains_function`, #468, #473).
-    fn callee_is_stdlib_import(&self, func: &Expr) -> bool {
+    /// True when `func` is one of the stdlib's pure OBSERVERS of an `AnyVal`: it reads the value (a count, a string
+    /// rendering, a tag test) and neither hands it back out nor forwards it to another thread or to code that could
+    /// call a function inside it. Only these may take a function-containing value through an `AnyVal` parameter
+    /// (compat.rs `contains_function`, #468, #473). Deliberately a NAMED allowlist: `unwrapOr`/`request`/`message`/
+    /// `jq`/`fromJson`/... return or forward their argument, so a closure passed through them would be called back
+    /// with unchecked arguments (or sent to another thread).
+    fn callee_is_stdlib_observer(&self, func: &Expr) -> bool {
         let Expr::Ident(name, _) = func else { return false };
-        matches!(self.import_origins.get(name), Some((m, _)) if m.starts_with("std/"))
+        matches!(self.import_origins.get(name),
+            Some((m, e)) if matches!((m.as_str(), e.as_str()),
+                ("std/array", "length")
+                | ("std/string", "toString")
+                | ("std/io", "print" | "printErr")
+                | ("std/object", "isEmpty" | "isError" | "isOk" | "isNull")))
     }
 
+    /// True when `func` is a direct reference to one of std/number's numeric cast functions.
     fn callee_is_numeric_cast(&self, func: &Expr) -> bool {
         let Expr::Ident(name, _) = func else { return false };
         matches!(self.import_origins.get(name),
@@ -583,6 +590,42 @@ impl Checker {
     ) {
         use super::helpers::EmptyLiteralKind;
         for i in 0..typed_args.len().min(args.len()).min(params.len()) {
+            // A NON-empty record literal bound for a generic param that a LATER argument widened
+            // (`twoP({ "v": 1, "next": null }, l)` with `l: L`, so `T = L`) was typed bottom-up at its
+            // own narrower shape; passed as-is it would be read at `L`'s layout (#476). Re-check it
+            // against the settled param type so it is built at that type, as `val a: L = { .. }` is.
+            if matches!(&args[i], Expr::Object(fs, _, _) if !fs.is_empty())
+                && super::expr::type_mentions_generic_tv(&params[i])
+                && !super::expr::type_mentions_generic_tv(&concrete_params[i])
+            {
+                let arg_ty = typed_args[i].ty();
+                let target = concrete_params[i].clone();
+                if arg_ty != target && matches!(&arg_ty, Type::Object { .. }) && self.arg_compatible(&arg_ty, &target) {
+                    let before = self.diagnostics.len();
+                    let snap = self.checker_state_snapshot();
+                    match self.check_expr(&args[i], &target) {
+                        Ok(t) => {
+                            typed_args[i] = t;
+                            // The first (bottom-up) check already reported this literal's own
+                            // diagnostics; the re-check reports them again. Drop the earlier copies.
+                            // (matched by span + message: an object literal's own span is only its
+                            // opening brace, so a containment test would miss nested diagnostics).
+                            let fresh: Vec<(lin_common::Span, String)> = self.diagnostics[before.min(self.diagnostics.len())..]
+                                .iter()
+                                .map(|d| (d.span, d.message.clone()))
+                                .collect();
+                            let mut idx = 0usize;
+                            self.diagnostics.retain(|d| {
+                                let i0 = idx;
+                                idx += 1;
+                                !(i0 < before && fresh.iter().any(|(sp, m)| *sp == d.span && *m == d.message))
+                            });
+                        }
+                        Err(_) => self.restore_checker_state(snap),
+                    }
+                }
+                continue;
+            }
             let Some(kind) = empty_literal_kind(&args[i]) else { continue };
             let declared = &params[i];
             let concrete = &concrete_params[i];
@@ -724,7 +767,7 @@ impl Checker {
                         // A WRITTEN `(AnyVal) => AnyVal` signature still has AnyVal parameters, so each
                         // argument must be assignable to `AnyVal`: a function (or a value containing one)
                         // is not (compat.rs; #468, #473). Only the bare opaque `Function` annotation skips it.
-                        if !func_ty.is_opaque_function() && !self.callee_is_stdlib_import(func) && !self.types_compatible(&typed.ty(), &Type::TypeVar(u32::MAX)) {
+                        if !func_ty.is_opaque_function() && !self.callee_is_stdlib_observer(func) && !self.types_compatible(&typed.ty(), &Type::TypeVar(u32::MAX)) {
                             return Err(Diagnostic::error(
                                 arg.span(),
                                 format!("Argument has type {}, expected AnyVal", typed.ty()),
@@ -1486,7 +1529,7 @@ impl Checker {
                     }
                     if param_ty.is_any_val()
                         && super::super::compat::contains_function(&arg_ty, Some(&self.env), 0)
-                        && self.callee_is_stdlib_import(func)
+                        && self.callee_is_stdlib_observer(func)
                     {
                         continue;
                     }

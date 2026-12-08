@@ -121,13 +121,9 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         (Type::TypeVar(id), t) => {
             if !occurs_in(*id, t, subs) {
                 // A second binding for the same variable that WIDENS the first (`Int32` then
-                // `Int32 | Null`) keeps the wider type, so the checker agrees with the
-                // monomorphizer (`widen_binding` in lin-ir). Otherwise last-wins as before.
-                let next = match subs.get(id) {
-                    Some(prev) if union_contains(t, prev) => t.clone(),
-                    Some(prev) if union_contains(prev, t) => prev.clone(),
-                    _ => t.clone(),
-                };
+                // `Int32 | Null`) keeps the wider type; otherwise last-wins. The rule is shared with lin-ir's
+                // `collect_subs` (compat::rebind_type_var) so the two passes cannot drift.
+                let next = crate::compat::rebind_type_var(subs.get(id), t);
                 subs.insert(*id, next);
             }
         }
@@ -281,13 +277,6 @@ pub fn weak_anyval_bind(pattern: &Type, actual: &Type, subs: &mut std::collectio
     for (id, ty) in fresh {
         subs.entry(id).or_insert(ty);
     }
-}
-
-/// True when `wide` is exactly `narrow | Null` (the only widening both binding passes agree on).
-pub(crate) fn union_contains(wide: &Type, narrow: &Type) -> bool {
-    matches!(wide, Type::Union(ms) if ms.len() == 2
-        && ms.iter().any(|m| matches!(m, Type::Null))
-        && ms.iter().any(|m| m == narrow))
 }
 
 /// True for a QUANTIFIED generic type parameter (`TypeVar` in the ≥9001 range, excluding the
