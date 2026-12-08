@@ -286,7 +286,7 @@ So `Int32 | String[]` parses as `Int32 | (String[])`, and `(Int32) => String[]` 
 | `Iterator<T>` | Stateful traversal producing `T` |
 | `Iterable<T>` | Any value that can produce `Iterator<T>` |
 | `Promise<T>` | Value being computed on another thread |
-| `Worker` | Long-lived background thread (opaque handle from `std/async`; does not convert to `AnyVal`) |
+| `Worker<Msg, Reply>` | Long-lived background thread (opaque handle from `std/async`, parameterised by message and reply types; does not convert to `AnyVal`) |
 | `ThreadPool` | Fixed-size thread pool (opaque handle from `std/async`; does not convert to `AnyVal`) |
 | `Function` | Opaque function reference |
 
@@ -303,6 +303,15 @@ val greet = (x: Named): String => "Hello ${x["name"]}"
 
 // Works — the value has at least the "name" field
 greet({ "name": "Alice", "age": 30 })
+```
+
+A value may omit a field whose type includes `Null` (it reads as `null`), but only when the value can't secretly have that field. A record literal and a sealed record (a named record type, or a `val` bound to a literal) qualify. An *open* record type, such as an anonymous record parameter `(o: { "b": Int32 })` or a `{}` annotation, does not, because it may be a wider record seen through a narrower type:
+
+```lin
+val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+f({})                        // OK
+val e: {} = { "a": "hello" }
+f(e)                         // compile error: e may still have an "a" that is not an Int32
 ```
 
 ## Numeric widening

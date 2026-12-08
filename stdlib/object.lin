@@ -84,7 +84,7 @@ export val entries = <K, V>(obj: { K: V }): [K, V][] =>
 // @param obj  a record, an index-signature map, or an `AnyVal` object.
 // @param f    callback receiving each `[key, value]` pair; its result is discarded.
 // @example { "a": 1, "b": 2 }.entries(([k, v]) => print("${ k }=${ v + 1 }"))
-export val entries = <K, V>(obj: { K: V }, f: ([K, V]) => AnyVal): Null =>
+export val entries = <K, V, R>(obj: { K: V }, f: ([K, V]) => R): Null =>
   lin_keys(obj).for(k =>
     val pair: [K, V] = [k, obj[k]]
     f(pair)
