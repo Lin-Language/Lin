@@ -2729,8 +2729,73 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     return dst;
                 }
             }
-            // The tag check needs a boxed TaggedVal*; box a concrete value first.
-            let val_temp = box_to_json(raw, &val_ty, builder);
+            let sum_raw = crate::repr::sum_type_eligible(&val_ty);
+            // `is <Named>` (TypeCheckDeep): the SAME runtime test as a `match ... is R =>` arm, via
+            // `lower_match_pattern` (#488). A raw `SumNode` scrutinee (a sum-eligible record union) is
+            // not a `TaggedVal*` even though its type is a union: the arm test reads the discriminator
+            // off the raw node, and only a schema walk needs a boxed copy, which is materialised here
+            // and handed over through `sum_scrut_box` exactly as `lower_match` does for the whole match.
+            // Reading the raw node as a box made `x is R` answer false where the arm matched.
+            if let TypedPattern::TypeCheckDeep(target, named_defs, _) = pattern {
+                let (scrut, sum_box) = if sum_raw {
+                    let needs_box = super::match_::sum_deep_test_needs_box(&val_ty, target, named_defs)
+                        && !builder.sum_scrut_box.contains_key(&raw);
+                    let sum_box = needs_box.then(|| {
+                        let json = Type::TypeVar(u32::MAX);
+                        let boxed = builder.alloc_temp(json.clone());
+                        builder.emit(Instruction::Coerce { dst: boxed, src: raw, from_ty: val_ty.clone(), to_ty: json });
+                        builder.sum_scrut_box.insert(raw, boxed);
+                        boxed
+                    });
+                    (raw, sum_box)
+                } else {
+                    (box_to_json(raw, &val_ty, builder), None)
+                };
+                let test = super::match_::lower_match_pattern(
+                    &TypedMatchPattern::Is(pattern.clone()),
+                    scrut,
+                    &val_ty,
+                    &TypedExpr::NullLit(lin_common::Span::dummy()),
+                    builder,
+                    ctx,
+                );
+                let r = match test {
+                    PatternTest::Cond(t) => t,
+                    PatternTest::Always => builder.const_temp(Const::Bool(true)),
+                };
+                if let Some(boxed) = sum_box {
+                    builder.sum_scrut_box.remove(&raw);
+                    free_transient_test_box(raw, boxed, &val_ty, builder);
+                } else {
+                    free_transient_test_box(raw, scrut, &val_ty, builder);
+                }
+                return r;
+            }
+            // A raw `SumNode` is always a record, so a test no record can pass is answered statically
+            // (no box per test, #491 review): an array pattern, a scalar literal, or a type with no
+            // record-shaped member (`is Null`, `is String`, a literal type).
+            if sum_raw {
+                let never_a_record = match pattern {
+                    TypedPattern::Array { .. } => true,
+                    TypedPattern::Literal(e) => !super::match_::could_hold_record(&e.ty()),
+                    TypedPattern::TypeCheck(ty, _) => !super::match_::could_hold_record(ty),
+                    _ => false,
+                };
+                if never_a_record {
+                    return builder.const_temp(Const::Bool(false));
+                }
+            }
+            // Every other test needs a boxed TaggedVal*; box a concrete value first. A raw `SumNode`
+            // is materialised (as `Has` does): `box_to_json` would forward the raw node unchanged. An
+            // object pattern takes the raw node: `lower_object_pattern_test` materialises it itself.
+            let val_temp = if sum_raw && !matches!(pattern, TypedPattern::Object { .. }) {
+                let json = Type::TypeVar(u32::MAX);
+                let boxed = builder.alloc_temp(json.clone());
+                builder.emit(Instruction::Coerce { dst: boxed, src: raw, from_ty: val_ty.clone(), to_ty: json });
+                boxed
+            } else {
+                box_to_json(raw, &val_ty, builder)
+            };
             // An object pattern (`is { .. }`, and the desugared `is Error`) is a structural
             // shape + value-constraint check, NOT a bare tag check. `pattern_type_check` maps
             // an object pattern to `Type::Never` (tag 0xFF) which would never match — route it
@@ -2752,34 +2817,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 };
                 free_transient_test_box(raw, val_temp, &val_ty, builder);
                 return r;
-            }
-            // `is <Named>` resolving to a non-empty object shape (e.g. a user object-type alias
-            // like `Person`): a bare tag check (or the mere field-presence the earlier rule folded
-            // into ADR-036 checked) matches objects
-            // with the WRONG field types, which is unsound — the arm then narrows the binding and
-            // a subsequent field access operates on the wrong runtime type. Deep-validate field
-            // types recursively via the `fromJson` structural walker (ADR-036). `MatchesSchema`
-            // borrows the boxed value and reads a static descriptor — no ownership change, so the
-            // `val_temp` boxing is the same one the former HasPattern path used.
-            if let TypedPattern::TypeCheckDeep(target, named_defs, _) = pattern {
-                // FAST PATH (same soundness rule as the match-arm case): a closed
-                // concrete union scrutinee guarantees the value conforms to exactly
-                // one variant, so a cheap discriminator selects V without the
-                // recursive `MatchesSchema` re-validation. Falls back otherwise.
-                if let Some(disc) = union_discriminator(&val_ty, target, named_defs) {
-                    let r = emit_discriminator(&disc, val_temp, &val_ty, builder);
-                    free_transient_test_box(raw, val_temp, &val_ty, builder);
-                    return r;
-                }
-                let dst = builder.alloc_temp(Type::Bool);
-                builder.emit(Instruction::MatchesSchema {
-                    dst,
-                    val: val_temp,
-                    target: target.clone(),
-                    named_defs: named_defs.clone(),
-                });
-                free_transient_test_box(raw, val_temp, &val_ty, builder);
-                return dst;
             }
             // A literal pattern or a literal type (`x is "r"`, `x is StopId` with
             // `StopId = "r" | "o"`) compares by VALUE (ADR-128) — see `lower_literal_type_test`.

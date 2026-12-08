@@ -81,14 +81,8 @@ export val length = (x: AnyVal): Int32 =>
   // measurable cost on every `length(x)` hot loop (ir_snapshot rises).
   lin_length(x)
 
-// Non-generic AnyVal wrappers over the lin_map/lin_filter/lin_reduce intrinsics, used internally by the
-// heterogeneous stdlib combinators (sortBy/minBy/maxBy/compact/sum/...) that operate on `AnyVal[]`.
-val _mapJ = (arr: AnyVal, f: Function): AnyVal =>
-  lin_map(arr, f)
-
-val _filterJ = (arr: AnyVal, f: Function): AnyVal =>
-  lin_filter(arr, f)
-
+// Non-generic AnyVal wrapper over the lin_reduce intrinsic, used internally by the heterogeneous
+// stdlib combinators (minBy/maxBy/sum/product) that fold an `AnyVal[]` with an `AnyVal` accumulator.
 val _reduceJ = (arr: AnyVal, init: AnyVal, f: (AnyVal, AnyVal) => AnyVal): AnyVal =>
   lin_reduce(arr, init, f)
 
@@ -284,32 +278,12 @@ export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
     )
     _mergePass(buf, work, n, 1, cmp)
 
-// AnyVal-internal sort used by `sortBy` (and any heterogeneous helper that sorts `AnyVal` pair
-// arrays). It does NOT route through the generic `sort`: passing a bare `AnyVal` value to
-// `<T>(arr: T[], …)` leaves `T` unresolved at monomorphization (the bare-`AnyVal`-to-generic
-// inference gap also documented in bench.lin). Pinning `T = AnyVal` explicitly here (via the
-// `AnyVal` signature, so the `arrayAllocateFilled` fill and the `_mergePass` element type are all
-// `AnyVal` → a tagged buffer matching the tagged pair elements) keeps the merge sound.
-val _sortJ = (arr: AnyVal, cmp: (AnyVal, AnyVal) => Int32): AnyVal =>
-  val n = length(arr)
-  if n <= 1 then
-    concat(arr, [])
-  else
-    val buf: AnyVal = arrayAllocateFilled(n, arr[0])
-    val work: AnyVal = arrayAllocateFilled(n, arr[0])
-    var i = 0
-    arr.for(item =>
-      set(buf, i, item)
-      i = i + 1
-    )
-    _mergePass(buf, work, n, 1, cmp)
-
 // Build the heterogeneous `[key, item]` pair array for the keyed helpers (`sortBy`/`minBy`/
 // `maxBy`). Generic over `T` so `keyFn` is element-type-checked AND so `keyFn(item)`/the stored
 // `item` see `T`'s native representation. The pairs themselves are a `AnyVal` array (a `[AnyVal, T]`
 // literal infers a `AnyVal` element), which the helpers then sort/reduce via the boxed-`AnyVal` path.
-// It maps with the RAW `lin_map` builtin (NOT the `_mapJ` wrapper, whose `Function`/`AnyVal`-typed
-// params would coerce the generic `keyFn`/`item` into the boxed-`AnyVal` ABI — sound for object `T`
+// It maps with the RAW `lin_map` builtin (not an `AnyVal`/`Function`-typed wrapper, whose params
+// would coerce the generic `keyFn`/`item` into the boxed-`AnyVal` ABI — sound for object `T`
 // but a misaligned read for a scalar `T`). Calling `lin_map` from this generic body keeps `arr`
 // at `T[]` and the lambda's `item` at `T`, so `keyFn(item)` is invoked on the `T` ABI; `lin_map`
 // boxes each result `[key, item]` pair into the returned tagged `AnyVal` array itself.
@@ -347,12 +321,14 @@ export val sortBy = <T, K>(arr: T[], keyFn: (T) => K): T[] =>
   // here. That comparator (not the `<` operator's `lin_tagged_cmp`) also orders booleans and arrays
   // (ADR-127); the checker rejects object keys at the call site.
   val pairs = _keyedPairs(arr, keyFn)
-  val sorted = _sortJ(pairs, (a, b) => lin_tagged_sort_cmp(a[0], b[0]))
+  // `pairs` is a bare `AnyVal` array, so the generic `sort` binds `T = AnyVal` (tagged buffers that
+  // match the tagged pair elements) — no AnyVal-specific copy of the merge sort is needed.
+  val sorted = sort(pairs, (a: AnyVal, b: AnyVal): Int32 => lin_tagged_sort_cmp(a[0], b[0]))
   // Unpack the sorted `[key, item]` pairs back to a `T[]` in THIS generic body (each `pair[1]` is
   // the original element, restored to the `T` representation in the annotated `result`). Building
-  // the result here rather than via `_mapJ(sorted, pair => pair[1])` keeps the returned array a
-  // real `T[]`: the `AnyVal` `_mapJ` result, bound to the `T[]` return, read back element-by-element
-  // is the same erasure hazard that affects a `AnyVal`-returning function consumed as a typed array.
+  // the result here, rather than mapping the sorted `AnyVal` array and binding that to the `T[]`
+  // return, keeps the returned array a real `T[]` (reading an `AnyVal` result back element-by-element
+  // is the erasure hazard that affects any `AnyVal`-returning function consumed as a typed array).
   val result: T[] = []
   sorted.for(pair => push(result, pair[1]))
   result
@@ -642,12 +618,9 @@ export val findLastIndex = <T>(arr: T[], f: (T, Int32) => Boolean): Int32 =>
 // @returns a `T[][]` of the consecutive runs (`[]` for an empty input).
 export val dedupBy = <T, K>(arr: T[], f: (T) => K): T[][] =>
   val result: T[][] = []
-  // `prevKey` stays `AnyVal` (not `K`): it must hold a `null` sentinel before the first element, which
-  // a bare `K` cannot. The first comparison is guarded by `have`, so the `null` is never compared.
-  // `prevKey != key` is then a AnyVal-vs-`K` compare; codegen's order-symmetric tagged-equality arm
-  // boxes the concrete `K` operand by its static type before `lin_tagged_eq`, so a flat-scalar `K`
-  // is correctly boxed (no flat-vs-tagged read hazard).
-  var prevKey: AnyVal = null
+  // `prevKey` is `K | Null`: it holds a `null` sentinel before the first element. The first comparison
+  // is guarded by `have`, so the sentinel is never compared.
+  var prevKey: K | Null = null
   var have = false
   arr.for(item =>
     val key = f(item)
