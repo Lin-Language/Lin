@@ -47351,6 +47351,81 @@ match fromJson(T2, jm)
     }
 }
 
+/// #470: a nullable sum matched `is Null => p / else => p` read the Null-narrowed `p` through a `Coerce` that codegen lowers
+/// to the raw null pointer, but the repr pass declared it a boxed `Null`, so the merge phi (a `NullableSumNode`) tripped the
+/// declared-vs-resolved check and the compiler panicked.
+#[test]
+fn test_nullable_sum_null_narrowed_arm_merges_with_the_sum_arm() {
+    let src = r#"import { print } from "std/io"
+type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
+val keepT = (p: T2): T2 =>
+  match p
+    is Null => p
+    else => p
+val label = (p: T2): String =>
+  match keepT(p)
+    is Null => "null"
+    else => "value"
+val a: T2 = { "kind": "a", "v": 1 }
+val b: T2 = { "kind": "b", "s": "x" }
+print(label(a))
+print(label(b))
+print(label(null))
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["value", "value", "null"]);
+        }
+    }
+}
+
+/// #470 (review): a `Null`-typed arm value that is PRODUCED (a call returning `Null`, a generic identity narrowed to `Null`)
+/// rather than a `null` literal or a `Null`-narrowed read, merging into a nullable sum / nullable record result, took the same
+/// declared-Boxed-vs-NullableSumNode panic. The lowerer now widens it explicitly at the merge.
+#[test]
+fn test_a_null_producing_call_merges_into_a_nullable_sum_and_record() {
+    let sum = r#"import { print } from "std/io"
+type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
+val mkNull = (): Null => null
+val viaCall = (p: T2): T2 =>
+  match p
+    is Null => mkNull()
+    else => p
+val idG = <X>(x: X): X => x
+val viaGen = (p: T2): T2 =>
+  match p
+    is Null => idG(p)
+    else => p
+val a: T2 = { "kind": "a", "v": 1 }
+print(if viaCall(a) == null then "null" else "val")
+print(if viaCall(null) == null then "null" else "val")
+print(if viaGen(a) == null then "null" else "val")
+print(if viaGen(null) == null then "null" else "val")
+"#;
+    let rec = r#"import { print } from "std/io"
+type R = { "kind": "a", "v": Int32 } | Null
+val mkNull = (): Null => null
+val viaCall = (p: R): R =>
+  match p
+    is Null => mkNull()
+    else => p
+val viaIf = (p: R, c: Boolean): R => if c then mkNull() else p
+val a: R = { "kind": "a", "v": 1 }
+print(if viaCall(a) == null then "null" else "val")
+print(if viaCall(null) == null then "null" else "val")
+print(if viaIf(a, true) == null then "null" else "val")
+print(if viaIf(a, false) == null then "null" else "val")
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(sum, asan, asan) {
+            assert_eq!(output, vec!["val", "null", "val", "null"]);
+        }
+        if let Some(output) = run_asan_case(rec, asan, asan) {
+            assert_eq!(output, vec!["val", "null", "null", "val"]);
+        }
+    }
+}
+
 /// #468 / #473: a function LITERAL bound to an `AnyVal` is rejected, as a named function already is. Called back through
 /// the `AnyVal` its arguments are never checked against the signature: the module-level form segfaulted (#468) and
 /// `h("str")` on a `(Int32) => Int32` returned garbage integers (#473).
