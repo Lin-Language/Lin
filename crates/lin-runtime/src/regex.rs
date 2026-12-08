@@ -61,20 +61,15 @@ fn byte_to_cp(s: &str, byte_off: usize) -> i32 {
     s[..byte_off].chars().count() as i32
 }
 
-/// Build a `Match` object as a +1-owned `*mut LinObject` from a `regex::Captures`.
+/// Build a `Match` from a `regex::Captures`.
 /// Shape (per the proposal):
-///   { text:String, start:Int32, end:Int32, groups:(String|Null)[], named:AnyVal }
+///   { text:String, start:Int32, end:Int32, groups:(String|Null)[], named:{ String: String } }
 /// `groups[0]` is the whole match; a non-participating positional group is a genuine `Null`
-/// hole. `named` is a LinMap (TAG_MAP) carrying only the named groups that matched —
-/// an absent named group reads back as `Null` via ordinary map indexing. `named` is stored
-/// as AnyVal in the Match type so the consumer uses the union tag-dispatch path (TAG_MAP-safe).
+/// hole. `named` is a LinMap carrying only the named groups that matched (the `{ String: String }`
+/// field), so an absent named group reads back as `Null` via ordinary map indexing.
 ///
-/// Returns the bare object pointer (NOT a tagged wrapper): `find` boxes it once with
-/// `alloc_tagged`, while `find_all` pushes it via a stack `TaggedVal` (transfer semantics),
-/// so neither path leaks a 16-byte wrapper shell.
-///
-/// Phase 2: `Match` is an unsealed open type (has AnyVal fields), so it is now backed by
-/// LinMap (TAG_MAP). Returns a +1-owned `*mut LinMap`.
+/// Returns a +1-owned `*mut LinMap` keyed by the `Match` field names; `lin_regex_find`/`_all` pack
+/// it into the caller's sealed `Match` layout (ADR-139).
 unsafe fn build_match(s: &str, re: &Regex, caps: &regex::Captures) -> *mut crate::map::LinMap {
     let whole = caps.get(0).expect("captures always have group 0");
     let obj = lin_map_alloc(5, 0); // 5 fields: text, start, end, groups, named
@@ -286,7 +281,7 @@ pub unsafe extern "C" fn lin_regex_split(handle: *const u8, s: *const u8) -> *mu
 mod tests {
     use super::*;
     use crate::string::lin_string_from_bytes;
-    use crate::tagged::{lin_tagged_release, TAG_INT32};
+    use crate::tagged::{alloc_tagged, lin_tagged_release, TAG_INT32};
 
     unsafe fn lin_str(s: &str) -> *mut u8 {
         alloc_tagged(
