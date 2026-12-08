@@ -305,6 +305,15 @@ val greet = (x: Named): String => "Hello ${x["name"]}"
 greet({ "name": "Alice", "age": 30 })
 ```
 
+A value may omit a field whose type includes `Null` (it reads as `null`), but only when the value can't secretly have that field. A record literal and a sealed record (a named record type, or a `val` bound to a literal) qualify. An *open* record type, such as an anonymous record parameter `(o: { "b": Int32 })` or a `{}` annotation, does not, because it may be a wider record seen through a narrower type:
+
+```lin
+val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+f({})                        // OK
+val e: {} = { "a": "hello" }
+f(e)                         // compile error: e may still have an "a" that is not an Int32
+```
+
 ## Numeric widening
 
 Numeric types widen automatically in arithmetic. The result type is the smallest type that can fully represent **every value of both operands** (ADR-072). When operands differ in width *or* signedness, the result widens past both — because neither operand's type can represent the full range of the other:

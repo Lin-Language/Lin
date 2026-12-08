@@ -355,14 +355,12 @@ impl<'ctx> Codegen<'ctx> {
             NullableSumTarget => Some(self.conv_nullable_sum_target(val, from_ty, to_ty, src_repr, llvm_fn)),
             NullableRecordSource => Some(self.conv_nullable_record_source(val, from_ty, to_ty, src_repr, llvm_fn)),
             NullableRecordTarget => {
-                if let Some(sf) = src_repr.packed_struct_fields() {
+                if src_repr.packed_struct_fields().is_some() {
                     // A sealed struct with EXACTLY the destination record's layout is the same pointer; a
                     // different layout (width subtyping, a literal that omitted nullable fields) is
-                    // re-projected by offset into a fresh struct (stage 7).
-                    let same = Self::nullable_sealed_record_type(to_ty).is_none_or(|tf| {
-                        Type::same_layout(sf, tf)
-                    });
-                    if same {
+                    // re-projected by offset into a fresh struct (stage 7). `rc_insert` reads the same predicate, which
+                    // resolves a self-recursive `Named("T") | Null` target through the record-alias registry (#495).
+                    if lin_ir::conv_nullable_record_target_is_identity(src_repr, to_ty) {
                         return Some(val); // sealed struct ptr -> NullableRecord: identity
                     }
                     return self.project_into_nullable_record(val, from_ty, to_ty, llvm_fn);
@@ -460,44 +458,66 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Stage 3 NullableRecord: the source is a raw nullable sealed struct pointer.
+    /// The record layouts of two raw nullable-record types (`R | Null` inline, or the self-recursive
+    /// `Named("R") | Null` alias resolved through `named_records`), when both resolve.
+    fn nullable_record_layouts(&self, from_ty: &Type, to_ty: &Type) -> Option<(indexmap::IndexMap<String, Type>, indexmap::IndexMap<String, Type>)> {
+        let (_, f) = self.named_nullable_record(from_ty)?;
+        let (_, t) = self.named_nullable_record(to_ty)?;
+        Some((f, t))
+    }
+
+    /// True when a raw nullable record of `from_ty` cannot be reinterpreted as `to_ty` (another
+    /// raw nullable record) because the two records' field layouts differ.
+    pub(crate) fn nullable_record_layouts_differ(&self, from_ty: &Type, to_ty: &Type) -> bool {
+        self.nullable_record_layouts(from_ty, to_ty).is_some_and(|(f, t)| !Type::same_layout(&f, &t))
+    }
+
+    /// A raw nullable record into a raw nullable-record slot of ANOTHER layout (narrower, or the same
+    /// fields in another order; inline `R | Null` or the `Named("R") | Null` alias on either side):
+    /// null stays null, otherwise the record is re-projected by offset into a fresh struct of the
+    /// destination layout (+1; the source keeps its own reference). `None` when the layouts are the
+    /// same (the pointer carries over) or do not resolve. `same_layout`, not `!=`: field-map equality
+    /// ignores ORDER, so a reordered record compared equal and was read from the wrong slots (#490,
+    /// #495).
+    pub(crate) fn reproject_nullable_record(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type, llvm_fn: inkwell::values::FunctionValue<'ctx>) -> Option<BasicValueEnum<'ctx>> {
+        if !val.is_pointer_value() {
+            return None;
+        }
+        let (from_fields, to_fields) = self.nullable_record_layouts(from_ty, to_ty)?;
+        if Type::same_layout(&from_fields, &to_fields) {
+            return None;
+        }
+        let inner_from = Type::sealed_object(from_fields);
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let pv = val.into_pointer_value();
+        let pi = self.builder.ptr_to_int(pv, i64_ty, "nr_rp_p2i");
+        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nr_rp_isnull");
+        let null_bb = self.context.append_basic_block(llvm_fn, "nr_rp_null");
+        let nn_bb = self.context.append_basic_block(llvm_fn, "nr_rp_nn");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "nr_rp_merge");
+        self.builder.conditional_branch(is_null, null_bb, nn_bb);
+        self.builder.position_at_end(null_bb);
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(nn_bb);
+        let proj = self.sealed_project_from_hint(val, &inner_from, &to_fields, None);
+        let nn_pred = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty, "nr_rp_phi");
+        phi.add_incoming(&[(&ptr_ty.const_null(), null_bb), (&proj, nn_pred)]);
+        Some(phi.as_basic_value())
+    }
+
     fn conv_nullable_record_source(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type, src_repr: &lin_ir::repr::Repr, llvm_fn: inkwell::values::FunctionValue<'ctx>) -> BasicValueEnum<'ctx> {
         // to_ty = another NullableRecord form (`Named("T")|Null` -> `T|Null`, the unrolled
         // recursive field read): the same raw nullable pointer carries over unchanged.
         if Self::nullable_sealed_record_type(to_ty).is_some() || Self::is_named_nullable_union(to_ty) {
-            // Both layouts resolved and DIFFERENT (`{v,s} | Null` -> `{s} | Null`): the raw
-            // pointer cannot be reinterpreted. Box null-guarded, then re-project into the
-            // destination layout (a fresh struct), and drop the transient box.
-            let differs = match (Self::nullable_sealed_record_type(from_ty), Self::nullable_sealed_record_type(to_ty)) {
-                (Some(f), Some(t)) => f != t,
-                _ => false,
-            } && val.is_pointer_value();
-            if !differs {
-                return val;
-            }
-            let to_fields = Self::nullable_sealed_record_type(to_ty).unwrap().clone();
-            let inner_from = match from_ty {
-                Type::Union(ms) => ms.iter().find(|m| !matches!(m, Type::Null)).cloned().unwrap(),
-                other => other.clone(),
-            };
-            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
-            let i64_ty = self.context.i64_type();
-            let pv = val.into_pointer_value();
-            let pi = self.builder.ptr_to_int(pv, i64_ty, "nr_rp_p2i");
-            let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nr_rp_isnull");
-            let null_bb = self.context.append_basic_block(llvm_fn, "nr_rp_null");
-            let nn_bb = self.context.append_basic_block(llvm_fn, "nr_rp_nn");
-            let merge_bb = self.context.append_basic_block(llvm_fn, "nr_rp_merge");
-            self.builder.conditional_branch(is_null, null_bb, nn_bb);
-            self.builder.position_at_end(null_bb);
-            self.builder.unconditional_branch(merge_bb);
-            self.builder.position_at_end(nn_bb);
-            let proj = self.sealed_project_from_hint(val, &inner_from, &to_fields, None);
-            let nn_pred = self.builder.get_insert_block().unwrap();
-            self.builder.unconditional_branch(merge_bb);
-            self.builder.position_at_end(merge_bb);
-            let phi = self.builder.phi(ptr_ty, "nr_rp_phi");
-            phi.add_incoming(&[(&ptr_ty.const_null(), null_bb), (&proj, nn_pred)]);
-            return phi.as_basic_value();
+            // Both layouts resolved and DIFFERENT (`{v,s} | Null` -> `{s} | Null`, or the same fields
+            // in another order, `{y,x} | Null` -> `{x,y} | Null`): the raw pointer cannot be
+            // reinterpreted, so it is re-projected (#490). This is the conversion table's
+            // `NullableRecordReproject`, which the table already calls a fresh value.
+            return self.reproject_nullable_record(val, from_ty, to_ty, llvm_fn).unwrap_or(val);
         }
         // to_ty = sealed T → identity (non-null guaranteed by the match branch)
         if Self::sealed_fields(to_ty).is_some() {
@@ -685,6 +705,31 @@ impl<'ctx> Codegen<'ctx> {
 
     pub(crate) fn compile_ir_coerce(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        // A packed sealed record flowing into a self-recursive `Named("T") | Null` slot / param (the
+        // raw nullable pointer of a record `T`): the pointer is only the same value when the source
+        // has EXACTLY `T`'s layout. A narrower or reordered record (`{ v, next: Null }` into
+        // `L = { v, next: L | Null }`) has different field offsets, so it is re-projected into a
+        // fresh `T` struct (#481).
+        if val.is_pointer_value() && (Self::is_named_nullable_union(to_ty) || Self::nullable_sealed_record_type(to_ty).is_some()) {
+            let target = if Self::is_named_nullable_union(to_ty) {
+                self.named_nullable_record(to_ty).map(|(_, tf)| tf)
+            } else {
+                Self::nullable_sealed_record_type(to_ty).cloned()
+            };
+            if let (Some(sf), Some(tf)) = (Self::sealed_scalar_fields(from_ty), target) {
+                if !Type::same_layout(sf, &tf) {
+                    return self.sealed_project_from(val, from_ty, &tf);
+                }
+            }
+            // A raw nullable record of another layout (`RR | Null` into `R | Null` / `Named("R") | Null`,
+            // a narrower or reordered record; #495): null-guarded re-projection into a fresh `R`.
+            if Self::is_named_nullable_union(from_ty) || Self::nullable_sealed_record_type(from_ty).is_some() {
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                if let Some(v) = self.reproject_nullable_record(val, from_ty, to_ty, llvm_fn) {
+                    return v;
+                }
+            }
+        }
         // A raw unsealed object / Json value stored into a NullableRecord slot (a nested object literal
         // in a recursive record field, #181) must be PROJECTED into the slot's sealed pointer form.
         if val.is_pointer_value()

@@ -2,7 +2,7 @@ import { expect, toBe, toSatisfy, test, suite, run } from "std/test"
 import { contains, lengthBytes } from "std/string"
 import { spawn, readStdout, wait, exec, shell, cwd, chdir, kill } from "std/process"
 import { hostname, platform, arch, cpuCount, pid, ppid } from "std/process"
-import { username, homeDir, tempDir, uptime, loadAverage, memInfo } from "std/process"
+import { username, homeDir, tempDir, uptime, loadAverage, memInfo, MemInfo } from "std/process"
 import { isDir } from "std/fs"
 import { length } from "std/array"
 
@@ -148,11 +148,11 @@ val s = suite("std/process", [
 // in the documented closed set, is positive, is non-empty, names a real directory) rather than
 // exact machine values, so the suite passes on any host/CI runner regardless of platform.
 // platform() must be one of the documented closed set.
-val knownPlatform = (p: AnyVal): Boolean =>
+val knownPlatform = (p: String): Boolean =>
   p == "linux" || p == "macos" || p == "windows" || p == "freebsd" || p == "openbsd" || p == "netbsd" || p == "unknown"
 
 // arch() must be one of the documented closed set.
-val knownArch = (a: AnyVal): Boolean =>
+val knownArch = (a: String): Boolean =>
   a == "x86_64" || a == "aarch64" || a == "arm" || a == "x86" || a == "riscv64" || a == "wasm32" || a == "unknown"
 
 val osSuite = suite("std/process", [
@@ -193,7 +193,7 @@ val osSuite = suite("std/process", [
   ]),
 
   test("hostname is a non-empty string (or Error)", () => [
-    expect(hostname()).toSatisfy((h: AnyVal) =>
+    expect(hostname()).toSatisfy((h: String | Error) =>
       match h
         is Error => true
         else => length(h) > 0
@@ -201,7 +201,7 @@ val osSuite = suite("std/process", [
   ]),
 
   test("username resolves to a non-empty string (or Error)", () => [
-    expect(username()).toSatisfy((u: AnyVal) =>
+    expect(username()).toSatisfy((u: String | Error) =>
       match u
         is Error => true
         else => length(u) > 0
@@ -209,7 +209,7 @@ val osSuite = suite("std/process", [
   ]),
 
   test("homeDir resolves to a non-empty path (or Error)", () => [
-    expect(homeDir()).toSatisfy((h: AnyVal) =>
+    expect(homeDir()).toSatisfy((h: String | Error) =>
       match h
         is Error => true
         else => length(h) > 0
@@ -225,7 +225,7 @@ val osSuite = suite("std/process", [
   ]),
 
   test("uptime is a positive whole number of seconds (or Error)", () => [
-    expect(uptime()).toSatisfy((u: AnyVal) =>
+    expect(uptime()).toSatisfy((u: Int64 | Error) =>
       match u
         is Error => true
         else => u >= 0
@@ -233,7 +233,7 @@ val osSuite = suite("std/process", [
   ]),
 
   test("loadAverage is a 3-element array on Unix, Error elsewhere", () => [
-    expect(loadAverage()).toSatisfy((la: AnyVal) =>
+    expect(loadAverage()).toSatisfy((la: Float64[] | Error) =>
       match la
         is Error => true
         else => la.length() == 3 && la[0] >= 0.0
@@ -258,7 +258,7 @@ val osSuite = suite("std/process", [
   ]),
 
   test("memInfo reports total > free >= 0 (or Error)", () => [
-    expect(memInfo()).toSatisfy((m: AnyVal) =>
+    expect(memInfo()).toSatisfy((m: MemInfo | Error) =>
       match m
         is Error => true
         else => m["total"] > 0 && m["free"] >= 0
