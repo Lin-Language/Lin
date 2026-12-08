@@ -47580,6 +47580,74 @@ print(toString(takes(isBig)))
     assert!(err.contains("used as a first-class value"), "got: {err}");
 }
 
+// ADR-133: a bare `AnyVal` argument binds the type parameters of a generic container
+// param (tuple, array, plain `T`) to `AnyVal` instead of failing "cannot infer a concrete
+// type" at monomorphization. (A bare `AnyVal` holding a FUNCTION can no longer be built: #474 rejects
+// widening a function to `AnyVal`, so the callable param forms are unreachable from user code.)
+#[test]
+fn test_bare_anyval_binds_generic_params() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+
+val tup = <T>(p: [String, T]): T => p[1]
+val swap = <T, U>(p: [T, U]): [U, T] => [p[1], p[0]]
+val first = <T>(xs: T[]): T => xs[0]
+val ident = <T>(x: T): T => x
+
+val main = (): Null =>
+  val t: AnyVal = ["k", 7]
+  val xs: AnyVal = [{ "k": 2 }, { "k": 1 }]
+  print(toString(tup(t)))
+  print(toString(swap(t)))
+  print(toString(first(xs)))
+  print(toString(ident(xs)))
+  print(toString(sort(xs, (a: AnyVal, b: AnyVal): Int32 => a["k"] - b["k"])))
+  null
+main()
+"#);
+    assert_eq!(
+        output,
+        vec!["7", "[7, \"k\"]", "{\"k\": 2}", "[{\"k\": 2}, {\"k\": 1}]", "[{\"k\": 1}, {\"k\": 2}]"]
+    );
+}
+
+// ADR-133: the AnyVal binding never overrides a concrete sibling binding, in either argument order,
+// so the checker and the monomorphizer agree on `T` (a disagreement stored a string as 0).
+#[test]
+fn test_bare_anyval_tuple_does_not_override_a_concrete_binding() {
+    let err = run_expect_err(
+        r#"import { print } from "std/io"
+import { push } from "std/array"
+val twiceT = <T>(x: T, p: [T, Int32]): T[] => [x, x]
+val main = (): Null =>
+  val ft: AnyVal = [1, 2]
+  val b = twiceT(5, ft)
+  b.push("x")
+  print("unreachable")
+  null
+main()
+"#,
+    );
+    assert!(err.contains("expected"), "got: {err}");
+}
+
+#[test]
+fn test_bare_anyval_tuple_first_then_concrete_is_rejected_too() {
+    let err = run_expect_err(
+        r#"import { push } from "std/array"
+val twiceT = <T>(p: [T, Int32], x: T): T[] => [x, x]
+val main = (): Null =>
+  val ft: AnyVal = [1, 2]
+  val b = twiceT(ft, 5)
+  b.push("x")
+  null
+main()
+"#,
+    );
+    assert!(err.contains("expected"), "got: {err}");
+}
+
 /// #472: a function returning `AnyVal` whose match arms are object literals of different shapes coerced into a boxed
 /// union result leaked the arm's raw record (the retaining boxer takes its own reference, so the arm must release its own).
 /// Also covers an arm that returns an existing record (borrowed, must not be freed) alongside the literal arms.
