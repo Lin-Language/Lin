@@ -1656,7 +1656,15 @@ pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty:
 /// differ (box concrete → union, or unbox union → concrete). Returns the (possibly new)
 /// temp; a no-op when representations match.
 pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
-    if type_repr_differs(value_ty, slot_ty)
+    // A `Null`-typed value PRODUCED by an instruction (a call returning `Null`, a narrowed read) flowing into a
+    // `S | Null` / `R | Null` slot: the slot's physical form is a raw nullable pointer, so widen it explicitly (the
+    // conversion yields the null pointer) rather than letting the merge join a boxed-`Null` producer with the nullable
+    // class (#470). A `Const Null` already inherits the slot's class and needs no coerce.
+    let null_into_nullable_ptr = matches!(value_ty, Type::Null)
+        && (is_nullable_sum(slot_ty) || is_nullable_sealed_record(slot_ty))
+        && !builder.is_const_def(t);
+    if null_into_nullable_ptr
+        || type_repr_differs(value_ty, slot_ty)
         || scalar_numeric_repr_differs(value_ty, slot_ty)
         || int_width_repr_differs(value_ty, slot_ty)
         || flat_scalar_array_repr_differs(value_ty, slot_ty)

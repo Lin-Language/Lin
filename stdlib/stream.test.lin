@@ -2,6 +2,7 @@ import { expect, toBe, test, suite, run } from "std/test"
 import { readStream, lines, linesMax, chunks, writeStream, writeLines, drain, collect, readText, close } from "std/stream"
 import { writeFile, readFile } from "std/fs"
 import { length } from "std/array"
+import { isEmpty } from "std/object"
 import { split, join } from "std/string"
 // Generic combinators now come from std/iter and dispatch to the lazy stream backend on a stream
 // receiver (std/iter unification, Stage 3/4). `map as amap` is the array map used inside quoteFields.
@@ -129,6 +130,18 @@ val s = suite("std/stream", [
     // non-empty lines x,y,z = 3 elements
     [
       expect(length(out)).toBe(3)
+    ]
+  ),
+
+  test("a generic std/object predicate works as a stream filter callback", () =>
+    writeFile(fixture, "x\n\ny\n\nz")
+    val out = readStream(fixture)
+      .lines()
+      .filter(isEmpty)
+      .collect()
+    // empty lines: two
+    [
+      expect(length(out)).toBe(2)
     ]
   ),
 

@@ -146,7 +146,10 @@ pub fn is_compatible_env(
         // comment in the lenient-decode arm explicitly lists "functions" as a permissive
         // AnyVal→concrete category. Rejecting that direction would break the stdlib's internal
         // plumbing. The `(TypeVar(MAX), target)` arm below governs that path.
-        (Type::Function { .. }, Type::TypeVar(n)) if *n == u32::MAX => false,
+        // The rule covers any source that CONTAINS a function (record field, array element, map value,
+        // union member, nested to any depth): the value would be read back dynamically and its
+        // functions called with unchecked arguments (#468, #473).
+        (v, Type::TypeVar(n)) if *n == u32::MAX && !lenient_json && contains_function(v, env, 0) => false,
 
         // Anything is assignable INTO Json (covariant sink): concrete T -> Json. (ADR-045)
         // This INCLUDES a typed index-signature map `{ String: T }` -> Json: a `LinMap` widened to
@@ -964,4 +967,25 @@ pub fn omits_required_field(candidate: &Type, existing: &Type) -> bool {
 /// field of it; otherwise the later candidate replaces it (last wins).
 pub fn keep_established_binding(existing: &Type, fresh: &Type, env: Option<&TypeEnv>, lenient_json: bool) -> bool {
     arg_compatible_env(fresh, existing, env, lenient_json) || omits_required_field(fresh, existing)
+}
+
+/// True when `ty` is, or structurally contains, a function type (through records, arrays, maps,
+/// unions and named aliases). Such a value must not widen to `AnyVal`.
+pub(crate) fn contains_function(ty: &Type, env: Option<&TypeEnv>, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let d = depth + 1;
+    match ty {
+        Type::Function { .. } => true,
+        Type::Array(e) => contains_function(e, env, d),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(|e| contains_function(e, env, d)),
+        Type::Object { fields, .. } => fields.values().any(|e| contains_function(e, env, d)),
+        Type::Map { value, .. } => contains_function(value, env, d),
+        Type::Named(n) => match env.and_then(|e| e.lookup_type(n)) {
+            Some(decl) if decl.params.is_empty() => contains_function(&decl.body, env, d),
+            _ => false,
+        },
+        _ => false,
+    }
 }

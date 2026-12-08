@@ -1,0 +1,17 @@
+// Micro: a packed sealed-record array handed to generic array combinators in a hot loop (the pass-through to an
+// `AnyVal[]` must cost no retain/release pair; `partition`/`chunk`/`slice` build their own results).
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length, partition, chunk, slice } from "std/array"
+import { for, range } from "std/iter"
+type P = { "a": Int32, "b": Int32 }
+val ps: P[] = []
+range(0, 64).for(i => push(ps, { "a": i, "b": 1 }))
+var total: Int64 = 0
+range(0, 200000).for(r =>
+  val parts = partition(ps, (p: P, i: Int32) => p["a"] % 2 == 0)
+  val cs = chunk(ps, 8)
+  val sl = slice(ps, 0, 16)
+  total = total + length(parts[0]) + length(cs) + length(sl)
+)
+print(toString(total))

@@ -23,7 +23,7 @@ mod expr;
 mod call;
 mod combinator;
 mod conv;
-pub use conv::{map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
+pub use conv::{aliases_source, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
 mod func;
 pub use func::cell_content_kind;
@@ -1524,8 +1524,8 @@ impl FuncBuilder {
                 match i {
                     Instruction::Call { dst, .. } | Instruction::CloneBox { dst, .. } | Instruction::CallIntrinsic { dst, .. }
                         if *dst == t => return true,
-                    Instruction::Index { dst, obj_ty, key_ty, .. } if *dst == t => {
-                        return crate::ownership_verify::index_result_convention(obj_ty, key_ty) == Convention::Own;
+                    Instruction::Index { dst, obj_ty, key_ty, result_ty, .. } if *dst == t => {
+                        return crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty);
                     }
                     // A box built by coercing `Null` or a record into a union (`R` / `Null` -> `R | Null`; a
                     // String may alias, so is excluded) is a fresh +1 box when the box takes its own

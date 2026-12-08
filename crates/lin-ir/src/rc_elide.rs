@@ -1115,7 +1115,7 @@ fn aliased_temps(func: &LinFunction) -> HashSet<Temp> {
             Instruction::Copy { src, .. } | Instruction::Bind { src, .. } => {
                 out.insert(*src);
             }
-            Instruction::Coerce { src, from_ty, to_ty, .. } if crate::lower::plan(from_ty, to_ty).is_none() => {
+            Instruction::Coerce { src, from_ty, to_ty, .. } if crate::lower::aliases_source(from_ty, to_ty) => {
                 out.insert(*src);
             }
             Instruction::Phi { incomings, .. } => {
@@ -1175,7 +1175,7 @@ fn alias_roots(func: &LinFunction) -> HashMap<Temp, Temp> {
     for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         let (a, b) = match i {
             Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => (*dst, *src),
-            Instruction::Coerce { dst, src, from_ty, to_ty } if crate::lower::plan(from_ty, to_ty).is_none() => (*dst, *src),
+            Instruction::Coerce { dst, src, from_ty, to_ty } if crate::lower::aliases_source(from_ty, to_ty) => (*dst, *src),
             _ => continue,
         };
         let (ra, rb) = (find(&mut p, a), find(&mut p, b));
