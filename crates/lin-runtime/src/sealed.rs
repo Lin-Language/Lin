@@ -1280,6 +1280,18 @@ pub unsafe extern "C" fn lin_record_get_field(sealed: *const u8, key: *const cra
         return std::ptr::null_mut();
     }
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
+    record_get_field_bytes(sealed, key_bytes)
+}
+
+/// [`lin_record_get_field`] keyed by raw bytes (no `LinString` needed): an OWNED +1 box, or null.
+pub unsafe fn record_get_field_bytes(sealed: *const u8, key_bytes: &[u8]) -> *mut u8 {
+    if sealed.is_null() {
+        return std::ptr::null_mut();
+    }
+    let named_desc = *((sealed.add(16)) as *const *const u8);
+    if named_desc.is_null() {
+        return std::ptr::null_mut();
+    }
     let mut result: *mut u8 = std::ptr::null_mut();
     let mut found = false;
     record_walk_fields(named_desc, |name, offset, nkind, nested| {

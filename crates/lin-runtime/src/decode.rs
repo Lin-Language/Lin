@@ -269,7 +269,8 @@ unsafe fn validate(
                         };
                         let field_present = !field.is_null() && (*field).tag != TAG_NULL;
                         if !field_present {
-                            if nullable { continue; }
+                            // A key that is present with the value `null` satisfies an `AnyVal` field.
+                            if nullable || (!field.is_null() && desc.u8_at(val_off) == KIND_JSON) { continue; }
                             return Err(format!("missing required field \"{}\" at {}", key, path));
                         }
                         let base_len = path.len();
@@ -298,13 +299,14 @@ unsafe fn validate(
                         let val_off = desc.u32_at(cur + 2 + klen + 1) as usize;
                         cur += 2 + klen + 1 + 4;
                         // lin_record_get_field returns OWNED +1 box (or null for missing/null field).
-                        let k = crate::string::lin_string_literal(key.as_ptr(), key.len() as u32);
-                        let field_box = crate::sealed::lin_record_get_field(sealed, k);
+                        let field_box = crate::sealed::record_get_field_bytes(sealed, key.as_bytes());
                         let field_present = !field_box.is_null()
                             && (*(field_box as *const TaggedVal)).tag != TAG_NULL;
                         if !field_present {
                             if !field_box.is_null() { crate::tagged::lin_tagged_release(field_box); }
-                            if nullable { continue; }
+                            // A sealed record always carries its declared fields, so a null read of an
+                            // `AnyVal` field is the value `null`, not an absent key.
+                            if nullable || desc.u8_at(val_off) == KIND_JSON { continue; }
                             return Err(format!("missing required field \"{}\" at {}", key, path));
                         }
                         let base_len = path.len();
