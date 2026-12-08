@@ -1,0 +1,24 @@
+import { expect, toBe, test, suite, run } from "std/test"
+import { toString } from "std/string"
+
+val id = <T>(x: T): T => x
+val ap = (g: (Int32) => Int32 | Null, v: Int32): String =>
+  match g(v)
+    is Null => "null"
+    else => "int"
+val ap64 = (g: (Int32) => Int64, v: Int32): Int64 => g(v) + 1i64
+val apF = (g: (Int32) => Float64, v: Int32): Float64 => g(v) + 0.5
+val ap2 = (g: (Int32, Int32) => Int32, v: Int32): Int32 => g(v, v)
+
+val main = suite("generic function by name", [
+  test("result is coerced to the callee's expected return type", () =>
+    [
+      expect(ap(id, 3)).toBe("int"),
+      expect(ap64(id, 7)).toBe(8i64),
+      expect(apF(id, 7)).toBe(7.5),
+      expect(ap2(id, 7)).toBe(7)
+    ]
+  )
+])
+
+run(main)
