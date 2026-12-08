@@ -31,6 +31,8 @@ fn literal_tail_candidate(body: &Expr) -> bool {
 #[derive(Default)]
 pub(crate) struct TypeParamGuard {
     saved: Vec<(String, Option<TypeDecl>)>,
+    /// The quantified ids bound here — rigid inside the body (see `compat::RigidTypeParams`).
+    pub(crate) rigid: Vec<(u32, String)>,
 }
 
 impl Checker {
@@ -71,6 +73,7 @@ impl Checker {
             Some(assign) => {
                 for (name, id) in assign {
                     guard.saved.push((name.clone(), self.env.type_decls.get(&name).cloned()));
+                    guard.rigid.push((id, name.clone()));
                     self.env.define_type(name, Vec::new(), Type::TypeVar(id));
                 }
             }
@@ -81,6 +84,7 @@ impl Checker {
                     self.next_generic_tv += 1;
                     guard.saved.push((tp.clone(), self.env.type_decls.get(tp).cloned()));
                     self.env.define_type(tp.clone(), Vec::new(), Type::TypeVar(id));
+                    guard.rigid.push((id, tp.clone()));
                 }
             }
         }
@@ -481,6 +485,9 @@ impl Checker {
         // globally solved — each call site instantiates them locally (Phase 0 monomorphization).
         // The guard is restored after the body so the param names don't leak (hygiene).
         let type_param_guard = self.bind_type_params(type_params, fn_name, span);
+        // Held to the end of the function so the body AND the declared-return check see the
+        // type params as rigid (#508); dropped on every exit path.
+        let _rigid = crate::compat::RigidTypeParams::enter(&type_param_guard.rigid);
 
         let mut typed_params = Vec::new();
         // Destructuring stmts for params with non-Ident patterns (e.g. `{ name, age }: Json`).
@@ -909,7 +916,7 @@ impl Checker {
                 if let Some(breakdown) = self.explain_mismatch(&body_ty, &declared) {
                     msg.push_str(&breakdown);
                 }
-                return Err(Diagnostic::error(span, msg));
+                return Err(self.with_rigid_type_param_help(Diagnostic::error(span, msg), &body_ty));
             }
             // When the declared return is an unsealed object but the body inferred a structurally
             // identical SEALED object, prefer the sealed type: the sealed repr is strictly better
@@ -988,6 +995,9 @@ impl Checker {
 
         // Bind generic type params (see `infer_function` for rationale).
         let type_param_guard = self.bind_type_params(type_params, fn_name, span);
+        // Held to the end of the function so the body AND the declared-return check see the
+        // type params as rigid (#508); dropped on every exit path.
+        let _rigid = crate::compat::RigidTypeParams::enter(&type_param_guard.rigid);
 
         let mut typed_params = Vec::new();
         let mut param_destr_stmts: Vec<TypedStmt> = Vec::new();
@@ -1392,7 +1402,7 @@ impl Checker {
                 if let Some(breakdown) = self.explain_mismatch(&body_ty, &declared) {
                     msg.push_str(&breakdown);
                 }
-                return Err(Diagnostic::error(span, msg));
+                return Err(self.with_rigid_type_param_help(Diagnostic::error(span, msg), &body_ty));
             }
             declared
         } else if matches!(expected_ret, Type::TypeVar(id)

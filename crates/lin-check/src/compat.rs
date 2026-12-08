@@ -215,6 +215,12 @@ fn compat_impl(
         (Type::TypeVar(s), target) if *s == u32::MAX => {
             lenient_json || !requires_structured_decode(target, env, depth)
         }
+        // A RIGID type parameter (one of the generic function whose body is being checked, #508,
+        // ADR-140) into a fully concrete target is rejected: the body must type-check for EVERY
+        // instantiation, and `f(x)` with `f: ({ "a": Int32 | Null }) => …` is wrong for `T = String`.
+        // Outside its own body a quantified var is an inference leftover (an unbound `E` of
+        // `ok(1)`) or a by-name generic being instantiated, and stays permissive below.
+        (Type::TypeVar(id), target) if is_rigid_type_param(*id) && !contains_type_var(target) => false,
         // Non-MAX inference / generic / intrinsic TypeVars stay bidirectionally permissive.
         (_, Type::TypeVar(_)) | (Type::TypeVar(_), _) => true,
 
@@ -1083,6 +1089,60 @@ pub(crate) fn contains_function(ty: &Type, env: Option<&TypeEnv>, depth: usize) 
             Some(decl) if decl.params.is_empty() => contains_function(&decl.body, env, d),
             _ => false,
         },
+        _ => false,
+    }
+}
+
+thread_local! {
+    /// The quantified ids of every generic function whose body is being checked (innermost last).
+    static RIGID_TYPE_PARAMS: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII scope marking a generic function's own type parameters as rigid while its body (and
+/// declared return) is checked. Restores the stack to its entry length on drop, so an early
+/// error return inside the body cannot leak rigid ids.
+pub(crate) struct RigidTypeParams {
+    mark: usize,
+}
+
+impl RigidTypeParams {
+    pub(crate) fn enter(ids: &[(u32, String)]) -> Self {
+        let mark = RIGID_TYPE_PARAMS.with(|r| {
+            let mut r = r.borrow_mut();
+            let mark = r.len();
+            r.extend_from_slice(ids);
+            mark
+        });
+        RigidTypeParams { mark }
+    }
+}
+
+impl Drop for RigidTypeParams {
+    fn drop(&mut self) {
+        RIGID_TYPE_PARAMS.with(|r| r.borrow_mut().truncate(self.mark));
+    }
+}
+
+/// True when `id` is a type parameter of a generic function whose body is being checked.
+pub(crate) fn is_rigid_type_param(id: u32) -> bool {
+    RIGID_TYPE_PARAMS.with(|r| r.borrow().iter().any(|(i, _)| *i == id))
+}
+
+/// The source name of rigid type parameter `id` (`T`), if it is one.
+pub(crate) fn rigid_type_param_name(id: u32) -> Option<String> {
+    RIGID_TYPE_PARAMS.with(|r| r.borrow().iter().rev().find(|(i, _)| *i == id).map(|(_, n)| n.clone()))
+}
+
+/// True when `t` still mentions a type variable (a type parameter, an inference var or `AnyVal`):
+/// such a target is generic itself and is matched by the permissive TypeVar rules.
+pub(crate) fn contains_type_var(t: &Type) -> bool {
+    match t {
+        Type::TypeVar(_) => true,
+        Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => contains_type_var(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(contains_type_var),
+        Type::Map { key, value, .. } => contains_type_var(key) || contains_type_var(value),
+        Type::Object { fields, .. } => fields.values().any(contains_type_var),
+        Type::Function { params, ret, .. } => params.iter().any(contains_type_var) || contains_type_var(ret),
         _ => false,
     }
 }

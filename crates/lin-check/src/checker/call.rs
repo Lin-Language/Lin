@@ -1552,7 +1552,7 @@ impl Checker {
                         if let Some(breakdown) = self.explain_mismatch(&arg_ty, param_ty) {
                             msg.push_str(&breakdown);
                         }
-                        return Err(Diagnostic::error(args[i].span(), msg));
+                        return Err(self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty));
                     }
                 }
 

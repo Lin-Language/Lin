@@ -48512,3 +48512,59 @@ print(f(true))
     assert!(out.status.success(), "binary failed");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"a\": \"b\"}\n{}\n");
 }
+
+/// #508 (ADR-140): inside its own body an unbounded type parameter is rigid. Using a `T` as a
+/// concrete type is a compile error at the generic definition: a concrete argument, a concrete
+/// declared return, an annotated binding, an array element, and an arithmetic / logical operator.
+/// Before, these monomorphized into garbage output, an LLVM verifier failure or a codegen panic.
+#[test]
+fn test_generic_body_rejects_type_param_as_concrete_type() {
+    let header = "import { print } from \"std/io\"\nval f = (r: { \"a\": Int32 | Null }): Int32 => r[\"a\"] ?? 0\nval fa = (a: Int32[]): Int32 => a[0]\n";
+    let cases: &[(&str, &str, &str)] = &[
+        ("val g = <T>(x: T): Int32 => f(x)\nval v: { \"a\": String } = { \"a\": \"hi\" }\nprint(g(v))\n", "Argument 1 has type", "`T` is a type parameter of this generic function"),
+        ("val g = <T>(x: T): Int32 => x\nprint(g(\"s\"))\n", "declared return type is Int32", "`T` is a type parameter"),
+        ("val g = <T>(x: T): Int32 =>\n  val y: Int32 = x\n  y\nprint(g(\"s\"))\n", "Expected type Int32", "`T` is a type parameter"),
+        ("val g = <T>(x: T): Int32 => fa([x])\nprint(g(\"s\"))\n", "Expected type Int32", "`T` is a type parameter"),
+        ("val g = <T>(x: T): Int32 => x + 1\nprint(g(\"s\"))\n", "Cannot apply operator Add to `T`", "bound it"),
+        ("val g = <K>(x: K): Boolean => !x\nprint(g(1))\n", "Cannot apply operator ! to `K`", "bound it"),
+    ];
+    for (body, msg, help) in cases {
+        let err = run_expect_err(&format!("{header}{body}"));
+        assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains(help), "expected help {help:?} for:\n{body}\ngot:\n{err}");
+    }
+}
+
+/// #508 (ADR-140): the rigid rule only applies inside the function's own body and only to concrete
+/// targets. Generic targets, `AnyVal`, `==`, `Number` arithmetic, a callee's leftover unbound
+/// parameter (`E` of `ok(1)`) and a generic function passed by name keep working.
+#[test]
+fn test_generic_body_rigid_params_keep_generic_uses_working() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val ok = <T, E>(v: T): Result<T, E> => { "type": "success", "value": v }
+val idf = <T>(x: T): T => x
+val orNull = <T>(x: T): T | Null => x
+val app = <T, U>(x: T, f: (T) => U): U => f(x)
+val wrap = <T>(x: T): T[] => [idf(x)]
+val same = <T>(a: T, b: T): Boolean => a == b
+val show = <T>(x: T): String => toString(x)
+val dyn = <T>(x: T): AnyVal => x
+val inc = (x: Number): Number => x + 1
+val ap2 = (g: (Int32, Int32) => Int32, v: Int32): Int32 => g(v, v)
+val first = <T>(a: T, b: T): T => a
+val r: Result<Int32, String> = ok(1)
+print(show(app(3, n => n + 1)))
+print(show(wrap("w")))
+print(show(same(2, 2)))
+print(show(orNull(5)))
+print(show(dyn(6)))
+print(show(inc(7)))
+print(show(ap2(first, 8)))
+print(match r
+  is { "type": "success", "value": Int32 } => "ok"
+  else => "err")
+"#;
+    assert_eq!(run(src), vec!["4", "[\"w\"]", "true", "5", "6", "8", "8", "ok"]);
+}

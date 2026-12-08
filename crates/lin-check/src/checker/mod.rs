@@ -810,6 +810,35 @@ impl Checker {
         crate::compat::arg_compatible_env(value, target, Some(&self.env), self.lenient_json)
     }
 
+    /// The help for a mismatch whose value is (or holds) a rigid type parameter of the generic
+    /// function being checked (#508, ADR-140): it may be any type, so it cannot stand in for a
+    /// concrete one. `None` for any other mismatch.
+    pub(crate) fn rigid_type_param_help(&self, value: &Type) -> Option<String> {
+        fn find(t: &Type) -> Option<u32> {
+            match t {
+                Type::TypeVar(id) if crate::compat::is_rigid_type_param(*id) => Some(*id),
+                Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => find(e),
+                Type::FixedArray(es) | Type::Union(es) => es.iter().find_map(find),
+                Type::Map { key, value, .. } => find(key).or_else(|| find(value)),
+                Type::Object { fields, .. } => fields.values().find_map(find),
+                _ => None,
+            }
+        }
+        let id = find(value)?;
+        let name = crate::compat::rigid_type_param_name(id)?;
+        Some(format!(
+            "`{name}` is a type parameter of this generic function, so it can be any type and cannot be used where a concrete type is expected. Make the target generic too (a type parameter, or a `{name}`-typed parameter), bound it (`Number` permits arithmetic), or take a concrete type instead of `{name}`"
+        ))
+    }
+
+    /// Attach `rigid_type_param_help` to a mismatch diagnostic when it applies.
+    pub(crate) fn with_rigid_type_param_help(&self, diag: Diagnostic, value: &Type) -> Diagnostic {
+        match self.rigid_type_param_help(value) {
+            Some(h) => diag.with_help(h),
+            None => diag,
+        }
+    }
+
     /// Render a drill-down breakdown of why `value` is not assignable to `target`, as an indented
     /// tree to append to a mismatch diagnostic message. Returns None when there is no useful
     /// structural breakdown (caller appends nothing).

@@ -251,6 +251,21 @@ impl Checker {
         let left_num_tv = matches!(left_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id));
         let right_num_tv = matches!(right_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id));
 
+        // An UNBOUNDED type parameter of the generic body being checked (#508) supports no
+        // arithmetic, bitwise or shift operator: the body must be valid for EVERY instantiation,
+        // and `x + 1` is not valid for `T = String`. A `Number` bound (`numeric_tvs`) is what
+        // licenses arithmetic. Equality, ordering and `&&`/`||` are left to their own rules.
+        if !matches!(
+            op,
+            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq | BinOp::And | BinOp::Or
+        ) {
+            for ty in [&left_ty, &right_ty] {
+                if self.is_unbounded_rigid(ty) {
+                    return Err(Self::unbounded_operand_error(op, ty, span));
+                }
+            }
+        }
+
         let result_type = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                 let left_is_any = matches!(left_ty, Type::TypeVar(_));
@@ -382,6 +397,31 @@ impl Checker {
         })
     }
 
+    /// True for a quantified type parameter of the generic function whose body is being checked
+    /// that carries no `Number` bound (#508).
+    fn is_unbounded_rigid(&self, ty: &Type) -> bool {
+        matches!(ty, Type::TypeVar(id)
+            if crate::compat::is_rigid_type_param(*id) && !self.numeric_tvs.contains(id))
+    }
+
+    fn unbounded_operand_error(op: BinOp, ty: &Type, span: Span) -> Diagnostic {
+        Self::unbounded_operand_diag(&format!("{:?}", op), ty, span)
+    }
+
+    fn unbounded_operand_diag(op: &str, ty: &Type, span: Span) -> Diagnostic {
+        let name = match ty {
+            Type::TypeVar(id) => crate::compat::rigid_type_param_name(*id).unwrap_or_else(|| ty.to_string()),
+            _ => ty.to_string(),
+        };
+        Diagnostic::error(
+            span,
+            format!("Cannot apply operator {op} to `{name}`, a type parameter of this generic function that can be any type"),
+        )
+        .with_help(format!(
+            "a generic body must type-check for every instantiation; bound it (`Number` permits arithmetic: `(x: Number)`) or take a concrete type instead of `{name}`"
+        ))
+    }
+
     // Unary `~` (bitwise not, §27.2): operand must be integer; result is the operand's type.
     pub(crate) fn infer_unary_op(
         &mut self,
@@ -396,6 +436,10 @@ impl Checker {
         let typed_operand = self.infer_expr(operand)?;
         self.in_tail_position = prev_tail;
         let operand_ty = typed_operand.ty();
+        if self.is_unbounded_rigid(&operand_ty) {
+            let sym = if op == UnaryOp::Not { "!" } else { "~" };
+            return Err(Self::unbounded_operand_diag(sym, &operand_ty, span));
+        }
 
         let result_type = match op {
             UnaryOp::BNot => {

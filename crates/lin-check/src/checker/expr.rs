@@ -702,7 +702,7 @@ impl Checker {
             if let Some(breakdown) = self.explain_mismatch_from(&actual_ty, expected, Self::is_exact_record_literal(expr)) {
                 msg.push_str(&breakdown);
             }
-            let mut diag = Diagnostic::error(expr.span(), msg);
+            let mut diag = self.with_rigid_type_param_help(Diagnostic::error(expr.span(), msg), &actual_ty);
             // Hint for the common slip of a SCALAR annotation on an ARRAY literal value
             // (`val x: UInt8 = [1, 2, 3]`). The annotation describes one scalar but the value
             // is an array; if the array's elements are compatible with the scalar, the user
@@ -2265,7 +2265,7 @@ impl Checker {
             if let Some(breakdown) = self.explain_mismatch(&ty, expected) {
                 msg.push_str(&breakdown);
             }
-            Err(Diagnostic::error(body.span(), msg))
+            Err(self.with_rigid_type_param_help(Diagnostic::error(body.span(), msg), &ty))
         }
     }
 

@@ -36,6 +36,17 @@ val pair = <A, B>(a: A, b: B): { "first": A, "second": B } =>
 
 A generic body type-checks against the *bound* the parameters give it — `T` is an opaque type with no operations beyond what the parameter types allow — so the same compiled logic is valid for every instantiation.
 
+Concretely, inside the body a `T` value can only go where the target is generic too: a `T`, `T[]`, `T | Null` or `(T) => U` parameter, another generic function, `AnyVal`, or an `==`/`!=` comparison. Using it as a concrete type is a compile error, even if every call site happens to pass a suitable value:
+
+```lin
+val f = (r: { "a": Int32 | Null }): Int32 => r["a"] ?? 0
+val g = <T>(x: T): Int32 => f(x)    // error: `T` can be any type, `f` wants a record
+val h = <T>(x: T): Int32 => x + 1   // error: `+` needs a number
+val k = (x: Number): Number => x + 1  // ok: `Number` is a numerically bounded type parameter
+```
+
+The fix is to make the target generic, bound the parameter (`Number` permits arithmetic), or take the concrete type instead of `T`.
+
 ## Type-argument inference is argument-driven
 
 Type arguments are **never written explicitly at the call site**. There is no turbofish syntax — `identity<Int32>(42)` does not work (it parses as the comparison `identity < Int32 > (42)`, and `Int32` is then an undefined variable). Instead, the compiler infers each type parameter from the **types of the arguments** at the call site:
