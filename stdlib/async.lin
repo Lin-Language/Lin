@@ -16,6 +16,14 @@
 // give opt-in shared mutable state safe across threads; `frozen` deep-freezes a value into
 // lock-free read-only state any thread can share without copying.
 
+// A bounded pool of worker threads, from `threadPool`. An opaque, nominal handle (it does not widen
+// to `AnyVal`); it is not transferable across async boundaries.
+export type ThreadPool = opaque
+
+// A long-lived worker thread with thread-confined state, from `worker`. An opaque, nominal handle:
+// the only operations are `request`, `message` and `close`, and it does not widen to `AnyVal`.
+export type Worker = opaque
+
 // `async` runs thunk `f` concurrently and returns an opaque `Promise<T>` handle; resolve it with
 // `await`. The value materialises only at the await site, where any fault is injected as an
 // `Error`. Example:
@@ -46,7 +54,7 @@ export val parallel = (tasks: AnyVal): AnyVal[] =>
   lin_parallel(tasks)
 
 // Return a promise that resolves to the first of `promises` to settle.
-// @param promises  an array of `Promise` handles (passed as `AnyVal`).
+// @param promises  an array of `Promise` handles .
 // @returns an opaque `Promise` handle for the first settled result; resolve with `await`.
 // @example val fastest = await(race([async(() => fetchFrom("a")), async(() => fetchFrom("b"))]))
 export val race = <T>(promises: Promise<T>[]): Promise<T> =>
@@ -61,7 +69,7 @@ export val timeout = <T>(p: Promise<T>, ms: Int32): Promise<T> =>
   lin_timeout(p, ms)
 
 // Retry a faulting thunk up to `times` attempts.
-// @param f      a zero-argument thunk `() => T` (passed as `AnyVal`).
+// @param f      a zero-argument thunk `() => T` .
 // @param times  the maximum number of attempts.
 // @returns an opaque `Promise` handle; awaiting it yields the first success, or the last `Error`.
 // @example val data = await(retry(() => unstableFetch(), 3))
@@ -71,18 +79,18 @@ export val retry = <T>(f: () => T, times: Int32): Promise<T> =>
 // Create a fixed-size pool of worker threads.
 // @param size  the number of worker threads in the pool.
 // @returns an opaque pool handle for `poolAsync`.
-export val threadPool = (size: Int32): AnyVal =>
+export val threadPool = (size: Int32): ThreadPool =>
   lin_thread_pool(size)
 
 // Submit thunk `f` to a thread pool for execution. A pool bounds concurrency: at most `n` thunks
 // run at once, and excess work queues until a worker frees up. Designed for the dot-call form
 // `pool.poolAsync(thunk)`.
-// @param pool  a pool handle from `threadPool`.
-// @param f     a zero-argument thunk `() => T` (passed as `AnyVal`).
+// @param pool  a `ThreadPool` from `threadPool`.
+// @param f     a zero-argument thunk `() => T` .
 // @returns an opaque `Promise` handle for the result; resolve with `await`.
 // @example val pool = threadPool(8)
 // @example val result = await(pool.poolAsync(() => heavyWork()))
-export val poolAsync = <T>(pool: AnyVal, f: () => T): Promise<T> =>
+export val poolAsync = <T>(pool: ThreadPool, f: () => T): Promise<T> =>
   lin_pool_async(pool, f)
 
 // Spawn a long-lived worker thread that owns thread-confined state.
@@ -94,25 +102,25 @@ export val poolAsync = <T>(pool: AnyVal, f: () => T): Promise<T> =>
 // @example val reply = request(w, "hello")   // "echo: hello"
 // @example message(w, "fire-and-forget")
 // @example close(w)
-export val worker = (handler: (AnyVal) => AnyVal, onClose: () => Null): AnyVal =>
+export val worker = (handler: (AnyVal) => AnyVal, onClose: () => Null): Worker =>
   lin_worker(handler, onClose)
 
 // Send `msg` to a worker and block until it replies. This is synchronous and gives backpressure.
 // @param w    a worker handle from `worker`.
 // @param msg  the message payload.
 // @returns the worker's reply (or an `Error` injected at the worker boundary on a handler fault).
-export val request = (w: AnyVal, msg: AnyVal): AnyVal =>
+export val request = (w: Worker, msg: AnyVal): AnyVal =>
   lin_request(w, msg)
 
 // Send `msg` to a worker, fire-and-forget: enqueue it and return immediately, with no reply.
 // @param w    a worker handle from `worker`.
 // @param msg  the message payload.
-export val message = (w: AnyVal, msg: AnyVal): Null =>
+export val message = (w: Worker, msg: AnyVal): Null =>
   lin_message(w, msg)
 
 // Shut a worker down (drain in-flight work, run its `onClose`, join the thread).
 // @param w  the worker handle to close.
-export val close = (w: AnyVal): Null =>
+export val close = (w: Worker): Null =>
   lin_close(w)
 
 // Box a value into opt-in shared mutable state.

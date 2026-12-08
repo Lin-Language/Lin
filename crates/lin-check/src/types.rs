@@ -1628,7 +1628,7 @@ impl fmt::Display for Type {
             Type::Shared(inner) => write!(f, "Shared<{}>", inner),
             Type::Stream(inner) => write!(f, "Stream<{}>", inner),
             Type::Promise(inner) => write!(f, "Promise<{}>", inner),
-            Type::Opaque(name) => write!(f, "{}", name),
+            Type::Opaque(name) => write!(f, "{}", Type::decl_display_name(name)),
             // `TypeVar(u32::MAX)` is the dynamic `AnyVal` marker — render it as `AnyVal` (the former
             // `Json`; reset §2.5), not a raw id. Other ids are unresolved generic/inference variables;
             // they render as `?T<id>` so the LSP's `clean_type_string` can assign distinct positional
