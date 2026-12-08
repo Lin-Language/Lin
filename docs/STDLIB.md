@@ -303,7 +303,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`badRequest`](#badRequest) | `(String) -> HttpResponse` | Build a 400 response with a message |
 | [`json`](#json-helper) | `(Int32, AnyVal) -> HttpResponse` | Build a JSON response |
 | [`notFound`](#notFound) | `HttpResponse` | 404 response value |
-| [`parseBody`](#parseBody) | `(HttpRequest) -> AnyVal \| Error` | Parse the request body as JSON |
+| [`parseBody`](#parseBody) | `({ "body": String }) -> AnyVal \| Error` | Parse the request body as JSON |
 | [`matchPath`](#matchPath) | `(String, String) -> PathParams \| Null` | Match a path against a pattern, returning captured params |
 | [`redirect`](#redirect) | `(String) -> HttpResponse` | Build a 302 redirect response |
 | [`serve`](#serve) | `((HttpRequest) -> HttpResponse, Int32) -> Null` | Start a sequential HTTP server |
@@ -353,7 +353,7 @@ Generic over the event payload type `T`. Exported types: `Listener<T> = (T) -> N
 
 | Function | Signature | Summary |
 | --- | --- | --- |
-| [`environ`](#environ) | `() -> Environ` | All environment variables as an object |
+| [`environ`](#environ) | `() -> Environ` | All environment variables, as a `{ String: String }` map |
 | [`getEnv`](#getEnv) | `(String) -> String \| Null` | Value of an environment variable, or Null |
 | [`setEnv`](#setEnv) | `(String, String) -> Null` | Set an environment variable for the current process |
 | [`unsetEnv`](#unsetEnv) | `(String) -> Null` | Unset an environment variable |
@@ -3795,13 +3795,13 @@ type HttpResponse = {
 }
 
 type HttpOptions = {
-  "method":  String,
-  "headers": { String: String },
-  "body":    String
+  "method":  String | Null,
+  "headers": { String: String } | {} | Null,
+  "body":    String | Null
 }
 ```
 
-`HttpOptions` fields are all optional — omitted fields use defaults (`"GET"`, empty headers, empty body).
+`HttpOptions` fields are all optional — omitted fields use defaults (`"GET"`, empty headers, empty body). `headers` takes a `{ String: String }` map or a header record such as `{ "Content-Type": "application/json" }`, so an options record bound to a `val` first also fits.
 
 ---
 
@@ -3981,7 +3981,7 @@ req["path"].matchPath("/users/:id")
 ### parseBody
 
 ```txt
-val parseBody: (req: HttpRequest) -> AnyVal | Error
+val parseBody: (req: { "body": String }) -> AnyVal | Error   // an HttpRequest, or any record with a String body
 ```
 
 Parses `req["body"]` as JSON.
@@ -5137,7 +5137,7 @@ import { getEnv, environ } from "std/env"
 val environ: () -> Environ   // Environ = { String: String }
 ```
 
-Returns an object containing all environment variables as string key-value pairs.
+Returns every environment variable as a `{ String: String }` map from name to value. Reading a missing name gives `null`.
 
 ```txt
 val env = environ()

@@ -38,10 +38,12 @@ An HTTP response: numeric status, header map, and body string. Built by `json`/`
 #### `HttpOptions`
 
 ```lin
-type HttpOptions = { "method": String, "headers": { String: String }, "body": String }
+type HttpOptions = { "method": String | Null, "headers": { String: String } | {} | Null, "body": String | Null }
 ```
 
-Options for `fetchWith`: HTTP method, request headers, and body.
+Options for `fetchWith`: HTTP method, request headers, and body. Every field is optional; a
+missing one takes the runtime default (`GET`, no extra headers, no body). `headers` takes a
+`{ String: String }` map or a header record literal such as `{ "Content-Type": "application/json" }`.
 
 #### `fetch`
 
@@ -73,7 +75,7 @@ Issue a request to `url` with a custom method/headers/body.
 **Example:**
 
 ```lin
-fetchWith("https://api.example.com/items", { "method": "DELETE", "headers": {}, "body": "" })
+fetchWith("https://api.example.com/items", { "method": "DELETE" })
 ```
 
 #### `fetchJson`
@@ -163,11 +165,11 @@ Build a 400 Bad Request response carrying `message` as the body.
 #### `parseBody`
 
 ```lin
-val parseBody = (req: HttpRequest): AnyVal | Error
+val parseBody = (req: { "body": String }): AnyVal | Error
 ```
 
 Parse a request's body as JSON.
-- **`req`** — the `HttpRequest` (its `body` field is parsed).
+- **`req`** — the `HttpRequest`, or any record with a String `body` field (that field is parsed).
 - **Returns** the parsed JSON value, or an `Error` if the body is not valid JSON.
 
 #### `PathParams`

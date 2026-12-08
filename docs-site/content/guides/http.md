@@ -33,7 +33,16 @@ import { postJson } from "std/http"
 val created = postJson("https://api.example.com/users", { "name": "Ada", "age": 36 })
 ```
 
-For full control over method, headers, and body, use `fetchWith(url, options)` where `options` is `{ "method", "headers", "body" }`.
+For full control over method, headers, and body, use `fetchWith(url, options)`. `options` is an `HttpOptions` record, `{ "method", "headers", "body" }`. Every field is optional, and a missing one takes the default (`GET`, no extra headers, no body):
+
+```lin
+import { fetchWith } from "std/http"
+
+val removed = fetchWith("https://api.example.com/items/7", { "method": "DELETE" })
+
+val opts = { "method": "PUT", "headers": { "Content-Type": "application/json" }, "body": "{\"done\": true}" }
+val updated = fetchWith("https://api.example.com/items/7", opts)
+```
 
 ## A server
 
@@ -57,7 +66,7 @@ The `json` and `text` helpers build response records with the right `Content-Typ
 
 ## Path parameters
 
-`matchPath(path, pattern)` matches a request path against a pattern with `:name` segments and returns the captured parameters as an object, or `null` if it doesn't match:
+`matchPath(path, pattern)` matches a request path against a pattern with `:name` segments and returns the captured parameters as a `PathParams` map (`{ String: String }`), or `null` if it doesn't match:
 
 ```lin
 import { json, matchPath, HttpRequest, HttpResponse } from "std/http"

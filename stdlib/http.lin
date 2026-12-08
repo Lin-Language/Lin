@@ -16,9 +16,7 @@ import foreign "lin-runtime"
   val lin_url_join: (String, String) => String
   val lin_http_fetch_with: (String, AnyVal) => AnyVal
   val lin_parse_json: (String) => AnyVal
-  val lin_server_path_match: (String, String) => AnyVal
-
-import { fromJson } from "std/json"
+  val lin_server_path_match: (String, String) => { String: String } | Null
 
 // An incoming HTTP request passed to a `serve` handler: method, path, raw query string,
 // header map, and the raw request body.
@@ -28,8 +26,10 @@ export type HttpRequest = { "method": String, "path": String, "query": String, "
 // `redirect`/`badRequest`/`notFound` or constructed directly.
 export type HttpResponse = { "status": Int32, "headers": { String: String }, "body": String }
 
-// Options for `fetchWith`: HTTP method, request headers, and body.
-export type HttpOptions = { "method": String, "headers": { String: String }, "body": String }
+// Options for `fetchWith`: HTTP method, request headers, and body. Every field is optional; a
+// missing one takes the runtime default (`GET`, no extra headers, no body). `headers` takes a
+// `{ String: String }` map or a header record literal such as `{ "Content-Type": "application/json" }`.
+export type HttpOptions = { "method": String | Null, "headers": { String: String } | {} | Null, "body": String | Null }
 
 // GET `url`.
 // @param url  the URL to fetch.
@@ -50,7 +50,7 @@ export val fetch = (url: String): HttpResponse | Error =>
 // @param url  the URL to request.
 // @param options  an `HttpOptions`-shaped record (method, headers, body).
 // @returns an `HttpResponse`, or an `Error` if the request fails.
-// @example fetchWith("https://api.example.com/items", { "method": "DELETE", "headers": {}, "body": "" })
+// @example fetchWith("https://api.example.com/items", { "method": "DELETE" })
 export val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error =>
   val r = lin_http_fetch_with(url, options)
   if r is Error then
@@ -144,9 +144,9 @@ export val badRequest = (message: String): HttpResponse =>
   }
 
 // Parse a request's body as JSON.
-// @param req  the `HttpRequest` (its `body` field is parsed).
+// @param req  the `HttpRequest`, or any record with a String `body` field (that field is parsed).
 // @returns the parsed JSON value, or an `Error` if the body is not valid JSON.
-export val parseBody = (req: HttpRequest): AnyVal | Error =>
+export val parseBody = (req: { "body": String }): AnyVal | Error =>
   lin_parse_json(req["body"])
 
 // The path parameters `matchPath` captures, by name.
@@ -158,12 +158,7 @@ export type PathParams = { String: String }
 // @returns the captured params by name if the path matches (`{}` for a paramless match), or `null`.
 // @example matchPath("/users/42", "/users/:id")   // { "id": "42" }
 export val matchPath = (path: String, pattern: String): PathParams | Null =>
-  val m = lin_server_path_match(pattern, path)
-  if m == null then
-    null
-  else
-    val params = PathParams.fromJson(m)
-    if params is Error then null else params
+  lin_server_path_match(pattern, path)
 
 // Start a blocking HTTP server on `port`, dispatching each request to `handler`.
 // @param handler  a function `(HttpRequest) -> HttpResponse`.

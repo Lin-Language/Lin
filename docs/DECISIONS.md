@@ -1097,10 +1097,11 @@ test-only + intrinsic/unused diagnostics).
 - **Type drift** is caught by an explicit `types_compatible` check after `check_expr` — the
   function-hint path treats expected param types as hints, so an annotation could otherwise override
   them silently.
-- **`withFixture` is `AnyVal`-typed**, not generic: `(() => AnyVal, (AnyVal) => Null, String, (AnyVal) =>
-  Assertion[]) => Test`. A generic stdlib export taking function params + returning a concrete type
-  hit a monomorphization edge (resolved as a `__val` wrapper, link error); the `AnyVal` fixture type
-  sidesteps it and is sufficient for a test helper.
+- **`withFixture` is generic over the fixture** (`<F>(() => F, (F) => Null, String, (F) =>
+  Assertion[]) => TestResult`). It was first `AnyVal`-typed, because a generic stdlib export taking
+  function params and returning a concrete type hit a monomorphization edge (resolved as a `__val`
+  wrapper, link error). That edge is gone; direct calls and the partially applied
+  `withFixture(setup, teardown)` form are both covered by `stdlib/test.test.lin`.
 - **`run` now delegates to `report`**, the non-exiting variant (`(Suite) => Int32`) added for
   guaranteed afterAll teardown — `run(s) = if report(s) > 0 then exit(1) else null`.
 - Worked examples: `examples/processes/` (mock `exec`), `examples/dijkstra/` (mock `std/fs`), and

@@ -11728,8 +11728,8 @@ fn test_server_parse_body() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 
-import { parseBody, HttpRequest } from "std/http"
-val req: HttpRequest = { "method": "POST", "path": "/", "query": "", "headers": {}, "body": "{\"x\": 1}" }
+import { parseBody } from "std/http"
+val req = { "method": "POST", "path": "/", "query": "", "headers": {}, "body": "{\"x\": 1}" }
 val body = parseBody(req)
 print(toString(body["x"]))
 "#);
