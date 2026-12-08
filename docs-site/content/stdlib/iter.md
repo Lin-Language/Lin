@@ -38,7 +38,7 @@ function.
 #### `for`
 
 ```lin
-val for = <T>(iterable: T[] | Iterator | Stream | Null, f: (T, Int32) => AnyVal): Null
+val for = <T, U>(iterable: T[] | Iterator | Stream | Null, f: (T, Int32) => U): Null
 ```
 
 Run `f` over every item of any iterable (the universal iteration driver). For side effects only.
