@@ -1076,6 +1076,20 @@ impl<'ctx> Codegen<'ctx> {
                     let v = self.sealed_field_get(*obj, k, src_fields, &src_fty);
                     return (v, src_fty, false);
                 }
+                // A nested NULLABLE record of another layout (the `next` of a reordered recursive
+                // list, #501) cannot be reinterpreted either: read the raw pointer at its source type
+                // and re-project it here, deeply, through the per-layout-pair helper. The result is a
+                // fresh +1 the new struct takes over (`owned`).
+                if record_slot
+                    && (Self::nullable_sealed_record_type(&src_fty).is_some() || Self::is_named_nullable_union(&src_fty))
+                    && self.nullable_record_layouts_differ(&src_fty, fty)
+                {
+                    let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    if let Some(v) = self.reproject_nullable_record(raw, &src_fty, fty, llvm_fn) {
+                        return (v, fty.clone(), true);
+                    }
+                }
                 let v = self.sealed_field_get(*obj, k, src_fields, fty);
                 self.note_tagged_target_shell(src_fields, k, fty, v, shells);
                 (v, fty.clone(), false)
