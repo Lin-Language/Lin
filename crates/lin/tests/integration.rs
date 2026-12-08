@@ -12241,6 +12241,9 @@ fn spawn_header_echo_server() -> u16 {
 // `{ String: String }` map, or inside an options value built ahead of time (the http guide example).
 // `postJson` sends its JSON `Content-Type`. Numbers and booleans are stringified, a null value omits
 // the header, and a structured value or a CR/LF value is rejected as an Error instead of being sent.
+// The framing/routing headers (Content-Length, Transfer-Encoding, Host), case-only duplicate names,
+// a method that isn't a token (request-line injection) and a non-ASCII value are rejected too, and
+// the value is never echoed in the error.
 #[test]
 fn test_http_fetch_with_sends_headers() {
     let port = spawn_header_echo_server();
@@ -12260,6 +12263,14 @@ print(show(postJson(url, {{ "name": "Ada" }})))
 print(show(fetchWith(url, {{ "headers": {{ "X-N": 5, "X-B": true, "X-Gone": null }} }})))
 print(show(fetchWith(url, {{ "headers": {{ "X-Bad": [1, 2] }} }})))
 print(show(fetchWith(url, {{ "headers": {{ "X-Inject": "a\r\nX-Evil: 1" }} }})))
+print(show(fetchWith(url, {{ "method": "POST", "headers": {{ "Content-Length": "2" }}, "body": "12345678" }})))
+print(show(fetchWith(url, {{ "headers": {{ "transfer-encoding": "chunked" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "Host": "evil.example" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Dup": "1", "x-dup": "2" }} }})))
+print(show(fetchWith(url, {{ "method": "GET /evil HTTP/1.1\r\nX-Evil: 1\r\n\r\nGET" }})))
+print(show(fetchWith(url, {{ "method": "GET /x" }})))
+print(show(fetchWith(url, {{ "headers": {{ "Authorization": "Bearer sécret" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Spaced": "a b\tc" }} }})))
 "#));
     assert_eq!(output, vec![
         "GET x-one=1|x-two=two",
@@ -12270,7 +12281,17 @@ print(show(fetchWith(url, {{ "headers": {{ "X-Inject": "a\r\nX-Evil: 1" }} }})))
         "GET x-b=true|x-n=5",
         "error: header \"X-Bad\" must be a String",
         "error: header \"X-Inject\" contains a line break or NUL",
+        "error: header \"Content-Length\" is set by the HTTP client and cannot be overridden",
+        "error: header \"transfer-encoding\" is set by the HTTP client and cannot be overridden",
+        "error: header \"Host\" is set by the HTTP client and cannot be overridden",
+        "error: duplicate header \"x-dup\" (header names are case-insensitive)",
+        "error: invalid HTTP method: it must be a token such as GET or POST",
+        "error: invalid HTTP method: it must be a token such as GET or POST",
+        "error: header \"Authorization\" must contain only visible ASCII characters",
+        "GET x-spaced=a b\tc",
     ]);
+    // The secret in the rejected Authorization value must not be echoed anywhere in the output.
+    assert!(!output.iter().any(|l| l.contains("cret")), "{output:?}");
 }
 
 // End-to-end FFI test

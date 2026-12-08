@@ -3845,7 +3845,13 @@ match users
 val fetchWith: (url: String, options: HttpOptions) -> HttpResponse | Error
 ```
 
-Sends a request using the method, headers, and body in `options`. Every field is optional (defaults: `GET`, no extra headers, no body). Each `headers` entry is sent as a request header: strings as-is, numbers and booleans converted with `toString`, and a `null` value omits that header. Any other value (an array or object), a line break or NUL in a value, or an invalid header name returns an `Error` without sending the request.
+Sends a request using the method, headers, and body in `options`. Every field is optional (defaults: `GET`, no extra headers, no body). Each `headers` entry is sent as a request header. Strings are sent unchanged and must be visible ASCII (spaces and tabs allowed). Numbers and booleans are converted with `toString`, and a `null` value omits that header. `Content-Length`, `Transfer-Encoding` and `Host` are set by the client and can't be overridden. These return an `Error` without sending the request:
+
+- a `method` that isn't an HTTP token;
+- a structured header value (an array or object);
+- a header value with control or non-ASCII characters (the message doesn't echo the value);
+- a malformed header name or one of the reserved names;
+- two header names that differ only in case.
 
 ```txt
 val resp = fetchWith("https://api.example.com/items", {

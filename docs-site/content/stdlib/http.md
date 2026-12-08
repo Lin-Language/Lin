@@ -68,12 +68,16 @@ val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error
 ```
 
 Issue a request to `url` with a custom method/headers/body.
-Every entry in `headers` is sent as a request header. String values are sent as-is, numbers
-and booleans are converted with `toString`, and a `null` value omits that header.
+Every entry in `headers` is sent as a request header. String values are sent unchanged and
+must be visible ASCII (spaces and tabs allowed). Numbers and booleans are converted with
+`toString`, and a `null` value omits that header. The client sets `Content-Length`,
+`Transfer-Encoding` and `Host` itself, so they can't be overridden.
 - **`url`** — the URL to request.
 - **`options`** — an `HttpOptions`-shaped record (method, headers, body).
-- **Returns** an `HttpResponse`, or an `Error` if the request fails or a header is invalid (a
-         structured value such as an array, a line break in a value, or a malformed name).
+- **Returns** an `HttpResponse`, or an `Error` if the request fails or the method or a header is
+         invalid: a method that isn't a token, a structured header value such as an array, a
+         value with control or non-ASCII characters, a malformed or reserved name, or two names
+         that differ only in case.
 
 **Example:**
 

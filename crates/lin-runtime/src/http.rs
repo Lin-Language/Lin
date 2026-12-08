@@ -46,11 +46,17 @@ unsafe fn make_error_object(msg: &str) -> *mut u8 {
     crate::fs::make_error_tagged(msg)
 }
 
-/// True for an RFC 9110 header field name: one or more `tchar`s.
-fn is_valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+/// True for an RFC 9110 `token` (one or more `tchar`s): the grammar of both header field names
+/// and request methods.
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
+
+/// Headers the HTTP client owns. They frame the message (`Content-Length`, `Transfer-Encoding`) or
+/// route it (`Host`). Letting a caller set them would allow request smuggling, for example a short
+/// `Content-Length` that leaves the rest of the body on the wire as a second request. It would also
+/// allow redirecting the request, or sending two conflicting `Host` lines.
+const RESERVED_HEADERS: [&str; 3] = ["content-length", "transfer-encoding", "host"];
 
 /// Render one header value. Strings are sent as-is, and numbers and booleans are converted the
 /// way `toString` would. A `null` value means "no header" (`Ok(None)`). Any other value (an array,
@@ -76,6 +82,11 @@ unsafe fn header_value_string(name: &str, v: *const TaggedVal) -> Result<Option<
     if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
         return Err(format!("header \"{name}\" contains a line break or NUL"));
     }
+    // Only visible ASCII, space and tab are allowed. The message never echoes the value, which may
+    // be a secret such as an `Authorization` token.
+    if !value.bytes().all(|b| b == b' ' || b == b'\t' || (0x21..=0x7e).contains(&b)) {
+        return Err(format!("header \"{name}\" must contain only visible ASCII characters"));
+    }
     Ok(Some(value))
 }
 
@@ -97,6 +108,7 @@ unsafe fn opts_headers(opts: *const TaggedVal) -> Result<Vec<(String, String)>, 
             None => Err("options.headers must be a { String: String } map".to_string()),
             Some((hmap, hmap_owned)) => {
                 let mut out = Vec::new();
+                let mut seen = std::collections::HashSet::new();
                 let mut err = None;
                 if (*hmap).len > 0 && (*hmap).key_kind != KEY_KIND_STRING {
                     err = Some("options.headers must be a { String: String } map".to_string());
@@ -107,8 +119,17 @@ unsafe fn opts_headers(opts: *const TaggedVal) -> Result<Vec<(String, String)>, 
                             continue;
                         }
                         let name = String::from_utf8_lossy(std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize)).into_owned();
-                        if !is_valid_header_name(&name) {
+                        if !is_http_token(&name) {
                             err = Some(format!("invalid header name \"{name}\""));
+                            break;
+                        }
+                        let lower = name.to_ascii_lowercase();
+                        if RESERVED_HEADERS.contains(&lower.as_str()) {
+                            err = Some(format!("header \"{name}\" is set by the HTTP client and cannot be overridden"));
+                            break;
+                        }
+                        if !seen.insert(lower) {
+                            err = Some(format!("duplicate header \"{name}\" (header names are case-insensitive)"));
                             break;
                         }
                         match header_value_string(&name, lin_map_get(hmap, key)) {
@@ -163,7 +184,8 @@ pub unsafe extern "C" fn lin_http_fetch(url: *const u8) -> *mut u8 {
 /// HTTP fetch with options. url is LinString* or TaggedVal*(Str).
 /// opts is a TaggedVal*(Object) with optional fields: method (Str), body (Str), headers (a
 /// `{ String: String }` map or header record; see `opts_headers`). Returns same as lin_http_fetch,
-/// or an error object for an invalid header (non-scalar value, bad name, CR/LF in a value).
+/// or an error object for an invalid method or header (non-scalar value, bad name, a reserved or
+/// duplicate header, or a value with anything but visible ASCII, space and tab).
 #[no_mangle]
 pub unsafe extern "C" fn lin_http_fetch_with(url: *const u8, opts: *const u8) -> *mut u8 {
     let url_str = match resolve_lin_str(url) {
@@ -221,6 +243,11 @@ pub unsafe extern "C" fn lin_http_fetch_with(url: *const u8, opts: *const u8) ->
             s
         }
     };
+    // The method is written into the request line verbatim, so anything other than a token (a
+    // space, CR/LF) could inject a different request line or extra headers.
+    if !is_http_token(&method) {
+        return make_error_object("invalid HTTP method: it must be a token such as GET or POST");
+    }
 
     let body_str: Option<String> = {
         let boxed = opts_get_str_field(opts_tv, b"body");
