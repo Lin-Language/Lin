@@ -55,8 +55,13 @@ with 2x runs before being flagged (`CONFIRM=1`). Exit status is 1 if anything is
 `lin-orch/heavy` and timing holds `lin-orch/bench` when those wrappers exist.
 
 Noise floor (origin/master vs itself, two separate builds, 24-core box): programs of 30 ms or more stay within
-about +-3% (mean delta about -1%); worker/thread-pool benchmarks (`worker_roundtrip`, `async_await`) wander up to about
-10%, and sub-30 ms programs swing by tens of percent, so read those rows as noise.
+about +-3% (mean delta about -1%), and sub-30 ms programs swing by tens of percent, so read those rows as noise.
+Thread-heavy programs (name contains `worker`, `async` or `thread`) are bimodal when the scheduler places the
+cooperating threads freely (`worker_roundtrip` ranges 150-240 ms for one binary), so the script times them
+automatically pinned to two CPUs (`taskset -c 2,3`, `PIN_CPUS`), with 21 interleaved samples (`PIN_RUNS`), and
+compares the 25th percentile instead of the min; their rows are marked `(pin,p25)` and are stable to about 1%.
+`NO_PIN=1` turns this off; `PIN_PATTERN` adds more names. For a one-off look at another program use
+`taskset -c 2,3` yourself and compare p25 or the median.
 
 ## Comparing before/after a change
 

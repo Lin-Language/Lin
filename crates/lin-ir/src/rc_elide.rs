@@ -855,12 +855,27 @@ pub(crate) struct Writes {
     heap_mutators: HashSet<FuncId>,
     /// the functions of the module the analysis ran over
     known: HashSet<FuncId>,
+    /// symbols of OTHER modules (imports) the whole-program analysis found unable to mutate the heap; empty unless the
+    /// program is a closed world
+    imported_pure: HashSet<String>,
 }
 
 impl Writes {
     pub(crate) const CELL: usize = usize::MAX;
 
     pub(crate) fn build(module: &LinModule) -> Writes {
+        Self::build_with(module, &HashMap::new(), false)
+    }
+
+    /// `imported` holds the whole-program facts of `box_shell::whole_program_alias_facts`: the `HEAP_FACT_PREFIX` keys say
+    /// which functions of other modules provably mutate nothing (`false`). A symbol absent from the facts, such as a runtime
+    /// symbol, is never trusted by name. Only used when `closed_world`.
+    pub(crate) fn build_with(module: &LinModule, imported: &HashMap<String, bool>, closed_world: bool) -> Writes {
+        let imported_pure: HashSet<String> = if closed_world {
+            imported.iter().filter_map(|(k, v)| (!*v).then(|| k.strip_prefix(crate::box_shell::HEAP_FACT_PREFIX)).flatten().map(|n| n.to_string())).collect()
+        } else {
+            HashSet::new()
+        };
         // A name two functions share names no single callee: leave it out, so a `Named` call to it is unresolved (and so
         // conservative everywhere below) instead of silently meaning whichever function was collected last.
         let mut name_count: HashMap<&str, usize> = HashMap::new();
@@ -890,7 +905,7 @@ impl Writes {
                         heap_seed.insert(f.id);
                     }
                     // (a closure handed to a resolved callee can only run through an opaque call or an intrinsic inside it, which seed it)
-                    Instruction::Call { callee, .. } if resolve(callee).is_none() => {
+                    Instruction::Call { callee, .. } if resolve(callee).is_none() && !matches!(callee, CallTarget::Named(n) if imported_pure.contains(n.as_str())) && !crate::rc_insert::leaf_runtime_call(&f.temp_types, i) => {
                         heap_seed.insert(f.id);
                     }
                     _ => {}
@@ -950,18 +965,28 @@ impl Writes {
             may_write.insert(key, set);
             closure_writer.insert(key, flag);
         }
-        Writes { by_name, may_write, closure_writer, heap_mutators, known: module.functions.iter().map(|f| f.id).collect() }
+        Writes { by_name, may_write, closure_writer, heap_mutators, known: module.functions.iter().map(|f| f.id).collect(), imported_pure }
     }
 
-    /// Can this call neither mutate nor free memory a borrowed view into a container points at? Only a call of a
-    /// function of this module that (transitively) stores no field, element, slot or cell, runs no unaudited
-    /// intrinsic and makes no opaque call.
-    pub(crate) fn call_leaves_heap(&self, instr: &Instruction) -> bool {
+    /// Can this call neither mutate nor free memory a borrowed view into a container points at? A call of a function of
+    /// this module that (transitively) stores no field, element, slot or cell, runs no unaudited intrinsic and makes no
+    /// opaque call; a call of another module's function (or a runtime symbol) the whole-program facts proved the same of
+    /// (`imported_pure`, closed world only); or a call of an audited read-only runtime symbol on scalar / string arguments
+    /// (`rc_insert::leaf_runtime_call`).
+    pub(crate) fn call_leaves_heap(&self, types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
+        if crate::rc_insert::leaf_runtime_call(types, instr) {
+            return true;
+        }
         match instr {
             Instruction::Call { callee, .. } => {
                 let target = match callee {
                     CallTarget::Direct(id) => Some(*id),
-                    CallTarget::Named(n) => self.by_name.get(n).copied(),
+                    CallTarget::Named(n) => {
+                        if !self.by_name.contains_key(n) && self.imported_pure.contains(n.as_str()) {
+                            return true;
+                        }
+                        self.by_name.get(n).copied()
+                    }
                     CallTarget::Indirect(_) => None,
                 };
                 target.is_some_and(|g| self.known.contains(&g) && !self.heap_mutators.contains(&g))
