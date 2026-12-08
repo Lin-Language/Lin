@@ -162,7 +162,7 @@ fn terminator_successors(term: &Terminator) -> Vec<BlockId> {
     }
 }
 
-fn terminator_uses(term: &Terminator) -> Vec<Temp> {
+pub(crate) fn terminator_uses(term: &Terminator) -> Vec<Temp> {
     match term {
         Terminator::Return(Some(t)) => vec![*t],
         Terminator::CondJump { cond, .. } => vec![*cond],
