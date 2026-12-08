@@ -332,6 +332,35 @@ pub unsafe extern "C" fn lin_unbox_int64(p: *const u8) -> i64 {
     (*(p as *const TaggedVal)).payload as i64
 }
 
+/// Does the integer boxed in `p` (any integer tag) fit the target integer type `kind`?
+/// `kind`: 0=Int8 1=Int16 2=Int32 3=Int64 4=UInt8 5=UInt16 6=UInt32 7=UInt64. Used by the AnyVal->sum
+/// projector so a payload is range-checked instead of silently truncated to the field width (#429).
+/// Signed tags carry a sign-extended payload; unsigned tags (and TAG_INT64, which also holds the
+/// zero-extended UInt8/16/32) are read as the tag says. A non-integer tag returns 0.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_int_fits(p: *const u8, kind: u32) -> u8 {
+    if p.is_null() {
+        return 0;
+    }
+    let tv = &*(p as *const TaggedVal);
+    let v: i128 = match tv.tag {
+        TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 => tv.payload as i64 as i128,
+        TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64 => tv.payload as i128,
+        _ => return 0,
+    };
+    let (lo, hi): (i128, i128) = match kind {
+        0 => (i8::MIN as i128, i8::MAX as i128),
+        1 => (i16::MIN as i128, i16::MAX as i128),
+        2 => (i32::MIN as i128, i32::MAX as i128),
+        3 => (i64::MIN as i128, i64::MAX as i128),
+        4 => (0, u8::MAX as i128),
+        5 => (0, u16::MAX as i128),
+        6 => (0, u32::MAX as i128),
+        _ => (0, u64::MAX as i128),
+    };
+    (v >= lo && v <= hi) as u8
+}
+
 /// Unbox a UInt64 value (assumes tag is TAG_UINT64).
 #[no_mangle]
 pub unsafe extern "C" fn lin_unbox_uint64(p: *const u8) -> u64 {
