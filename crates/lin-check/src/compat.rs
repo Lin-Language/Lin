@@ -148,7 +148,7 @@ pub fn is_compatible_env(
         // The rule covers any source that CONTAINS a function (record field, array element, map value,
         // union member, nested to any depth): the value would be read back dynamically and its
         // functions called with unchecked arguments (#468, #473).
-        (v, Type::TypeVar(n)) if *n == u32::MAX && contains_function(v, env, 0) => false,
+        (v, Type::TypeVar(n)) if *n == u32::MAX && !lenient_json && contains_function(v, env, 0) => false,
 
         // Anything is assignable INTO Json (covariant sink): concrete T -> Json. (ADR-045)
         // This INCLUDES a typed index-signature map `{ String: T }` -> Json: a `LinMap` widened to

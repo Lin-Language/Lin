@@ -47,7 +47,7 @@ export val await = <T>(p: Promise<T>): T | Error =>
 // @returns a `(T | Error)[]` of the results, one per task, in input order. A task that faulted
 //   yields an `Error` in its slot, so handle it (`match … is Error => … else => …`) before using the value.
 // @example val [a, b, c] = parallel([() => fetchUsers(), () => fetchPosts(), () => fetchComments()])
-export val parallel = <T>(tasks: (Promise<T> | (() => T))[]): (T | Error)[] =>
+export val parallel = <T>(tasks: (Promise<T> | () => T)[]): (T | Error)[] =>
   lin_parallel(tasks)
 
 // Return a promise that resolves to the first of `promises` to settle.

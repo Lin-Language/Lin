@@ -10085,12 +10085,12 @@ print("done")
 fn test_thread_pools_in_an_array_do_not_leak() {
     // Pools held in an array are released by the array's element release (the TAG_HANDLE arm), and
     // none of that leaks. Workers are detached, so the program waits for them to exit before it ends.
-    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await }} from "std/async"
+    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await, ThreadPool }} from "std/async"
 import {{ sleep }} from "std/time"
 import {{ range, for }} from "std/iter"
 
 val f = (i: Int32): Int32 =>
-  val pools: AnyVal[] = [threadPool(1), threadPool(2)]
+  val pools: ThreadPool[] = [threadPool(1), threadPool(2)]
   i
 range(0, {n}).for(i => f(i))
 sleep(400)
@@ -10163,7 +10163,11 @@ val results = parallel([
   () => 1, () => 2, () => 3, () => 4, () => 5, () => 6,
   () => 7, () => 8, () => 9, () => 10, () => 11, () => 12
 ])
-print(toString(reduce(results, 0, (a, b) => a + b)))
+val add = (acc: Int32, r: Int32 | Error): Int32 =>
+  match r
+    is Error => acc
+    else => acc + r
+print(toString(reduce(results, 0, add)))
 "#);
     // 1+2+...+12 = 78
     assert_eq!(output, vec!["78"]);
