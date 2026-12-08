@@ -48723,6 +48723,7 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
         live_allocs_with_leak_runtime(&prog(240), "nrr495_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
 
 // ADR-139: `lin-runtime` FFI decls returning a sealed record get the record's descriptors as hidden
 // trailing args and build it in the caller's layout. regex `find`/`findAll` (`Match | Null`,
