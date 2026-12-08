@@ -10168,7 +10168,11 @@ val results = parallel([
   () => 1, () => 2, () => 3, () => 4, () => 5, () => 6,
   () => 7, () => 8, () => 9, () => 10, () => 11, () => 12
 ])
-print(toString(reduce(results, 0, (a, b) => a + b)))
+val add = (acc: Int32, r: Int32 | Error): Int32 =>
+  match r
+    is Error => acc
+    else => acc + r
+print(toString(reduce(results, 0, add)))
 "#);
     // 1+2+...+12 = 78
     assert_eq!(output, vec!["78"]);
@@ -18019,19 +18023,19 @@ print(twice("hi"))
 }
 
 #[test]
-fn test_generic_used_as_first_class_value_errors() {
-    // A generic (or an alias of one) passed as a first-class value that escapes — here `f` is
-    // handed to `apply` and called inside it — cannot be monomorphized. This must produce a clear
-    // diagnostic, not the historical malformed IR / "Call parameter type does not match" crash.
-    let err = run_expect_err(r#"import { print } from "std/io"
+fn test_generic_alias_passed_to_a_concrete_function_param_is_instantiated() {
+    // A generic (or an alias of one) handed to a parameter with a CONCRETE function type is
+    // instantiated at that use site (ADR-134); it used to be the "first-class value" diagnostic.
+    // The diagnostic remains for an expected type that is not concrete (see
+    // `test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error`).
+    let out = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 val id = <T>(x: T): T => x
 val f = id
 val apply = (g: (Int32) => Int32, x: Int32): Int32 => g(x)
 print(toString(apply(f, 5)))
 "#);
-    assert!(err.contains("used as a first-class value"),
-        "expected a first-class-value diagnostic, got:\n{}", err);
+    assert_eq!(out, vec!["5"]);
 }
 
 #[test]
@@ -47422,6 +47426,198 @@ match fromJson(T2, jm)
     }
 }
 
+// ADR-135 (#476): a generic `T` bound from the first argument and widened by a later one must
+// specialise at the SAME type the checker chose; the monomorphizer used to keep the first binding
+// and read a boxed union / Float64 argument as a raw Int32 (garbage, lost fractions).
+#[test]
+fn test_generic_later_wider_argument_widens_t_consistently() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+
+val twoP = <T>(a: T, b: T): String => "${a}|${b}"
+val pair = <T>(a: T, b: T): T[] => [a, b]
+val mkE = (): Int32 | Error => error("boom")
+val mkS = (): Int32 | String => "s"
+
+val main = (): Null =>
+  val e = mkE()
+  val s = mkS()
+  print(twoP(1, e))
+  print(twoP(1, s))
+  print(twoP(1, 2.5))
+  print(twoP(2.5, 1))
+  print(toString(pair(1, 2.5)))
+  print(toString(pair(1, s)))
+  print(toString(pair(e, 1)))
+  null
+main()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "1|{\"type\": \"error\", \"message\": \"boom\"}",
+            "1|s",
+            "1.0|2.5",
+            "2.5|1.0",
+            "[1.0, 2.5]",
+            "[1, \"s\"]",
+            "[{\"type\": \"error\", \"message\": \"boom\"}, 1]",
+        ]
+    );
+}
+
+// ADR-135 (#476 review): the two binding passes must agree in every position — across a function
+// argument (`apply2`/`map2` with the #475 instantiation of `show`/`half`), through a recursive alias
+// (compatibility is evaluated against the type env, not env-less), and WITHIN one argument
+// (`rec2({ "x": 1, "y": 2.5 })`, the later field widens `T`).
+#[test]
+fn test_generic_bindings_agree_across_function_args_recursive_aliases_and_one_argument() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+
+type L = { "v": Int32, "next": L | Null }
+
+val twoP = <T>(a: T, b: T): String => "${toString(a)}|${toString(b)}"
+val apply2 = <T, R>(a: T, b: T, f: (T) => R): String => "${f(a)},${f(b)}"
+val map2 = <T>(a: T, b: T, f: (T) => T): T[] => [f(a), f(b)]
+val show = <T>(x: T): String => toString(x)
+val half = (x: Float64): Float64 => x / 2.0
+val rec2 = <T>(r: { "x": T, "y": T }): String => "${r["x"]}|${r["y"]}"
+val mkE = (): Int32 | Error => error("boom")
+
+val main = (): Null =>
+  print(apply2(1, 2.5, show))
+  print(toString(map2(1, 2.5, half)))
+  val l: L = { "v": 2, "next": { "v": 3, "next": null } }
+  print(twoP({ "v": 1, "next": null }, l))
+  print(twoP(l, { "v": 1, "next": null }))
+  print(rec2({ "x": 1, "y": 2.5 }))
+  val e = mkE()
+  print(rec2({ "x": 1, "y": e }))
+  null
+main()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "1.0,2.5",
+            "[0.5, 1.25]",
+            "{\"v\": 1, \"next\": null}|{\"v\": 2, \"next\": {\"v\": 3, \"next\": null}}",
+            "{\"v\": 2, \"next\": {\"v\": 3, \"next\": null}}|{\"v\": 1, \"next\": null}",
+            "1.0|2.5",
+            "1|{\"type\": \"error\", \"message\": \"boom\"}",
+        ]
+    );
+}
+
+// ADR-135 (#476 re-review): the union-leftover binding arm (`T | Null` against a union field) must
+// rebind like the plain TypeVar arm: `{ "a": 1, "b": x }` with `x: Float64 | Null` is `T = Float64`
+// in the checker, and the monomorphizer used to keep `Int32` (first wins) for the specialisation.
+#[test]
+fn test_generic_union_leftover_binding_rebinds_like_the_checker() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val f = <T>(r: { "a": T, "b": T | Null }): String => "${toString(r["a"])}|${toString(r["b"])}"
+val mk = (): Float64 | Null => 2.5
+
+val main = (): Null =>
+  val x = mk()
+  print(f({ "a": 1, "b": x }))
+  null
+main()
+"#);
+    assert_eq!(output, vec!["1.0|2.5"]);
+}
+
+// ADR-134: a generic function named as a call argument is instantiated at the use site against
+// the callee's expected function type. Before, it was eta-expanded over its own unbound type
+// parameter and silently miscompiled (`filter(xs, isBig)` gave `[]`, `map(xs, id)` gave nulls).
+#[test]
+fn test_generic_function_passed_by_name_is_instantiated_at_the_use_site() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, map, reduce, some } from "std/iter"
+import { sortBy } from "std/array"
+
+val isBig = <T>(x: T): Boolean => x != null
+val dbl = <T>(x: T): T[] => [x, x]
+val plus = <T>(a: T, b: T): T => a + b
+val key = <T>(x: T): T => x
+val show = <T>(x: T): String => toString(x)
+val takesInt = (g: (Int32) => Boolean, v: Int32): Boolean => g(v)
+
+val main = (): Null =>
+  val xs: Int32[] = [3, 1, 2]
+  val ss: String[] = ["b", "a"]
+  print(toString(filter(xs, isBig)))
+  print(toString(map(xs, key)))
+  print(toString(map(ss, dbl)))
+  print(toString(reduce(xs, 0, plus)))
+  print(toString(sortBy(xs, key)))
+  print(toString(map(xs, show)))
+  print(toString(some(ss, isBig)))
+  print(toString(takesInt(isBig, 4)))
+  null
+main()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[3, 1, 2]",
+            "[3, 1, 2]",
+            "[[\"b\", \"b\"], [\"a\", \"a\"]]",
+            "6",
+            "[1, 2, 3]",
+            "[\"3\", \"1\", \"2\"]",
+            "true",
+            "true",
+        ]
+    );
+}
+
+#[test]
+fn test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val isBig = <T>(x: T): Boolean => x != null
+val takes = <T>(f: (T) => Boolean): Int32 => 1
+print(toString(takes(isBig)))
+"#);
+    assert!(err.contains("used as a first-class value"), "got: {err}");
+}
+
+/// #472: a function returning `AnyVal` whose match arms are object literals of different shapes coerced into a boxed
+/// union result leaked the arm's raw record (the retaining boxer takes its own reference, so the arm must release its own).
+/// Also covers an arm that returns an existing record (borrowed, must not be freed) alongside the literal arms.
+#[test]
+fn test_anyval_match_with_object_literal_arms_does_not_leak() {
+    let Some(out) = run_asan_case(r#"import { print } from "std/io"
+type P = { "x": Int32 }
+type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
+val g = (n: Int32, r: P): AnyVal =>
+  match n
+    is 1 => r
+    is 2 => { "x": n }
+    else => { "y": "s" }
+val h = (p: T2): AnyVal =>
+  match p
+    is Null => { "x": p }
+    else => { "x": 1 }
+val base: P = { "x": 7 }
+print(g(1, base))
+print(g(2, base))
+print(g(3, base))
+print(g(1, base))
+print(h(null))
+print(h({ "kind": "a", "v": 1 }))
+print(base)
+"#, true, true) else { return };
+    assert_eq!(out, vec![r#"{"x": 7}"#, r#"{"x": 2}"#, r#"{"y": "s"}"#, r#"{"x": 7}"#, r#"{"x": null}"#, r#"{"x": 1}"#, r#"{"x": 7}"#]);
+}
+
 /// #470: a nullable sum matched `is Null => p / else => p` read the Null-narrowed `p` through a `Coerce` that codegen lowers
 /// to the raw null pointer, but the repr pass declared it a boxed `Null`, so the merge phi (a `NullableSumNode`) tripped the
 /// declared-vs-resolved check and the compiler panicked.
@@ -47660,4 +47856,130 @@ val sink = emitter((x: Int32, n: Int32): Int32 => n + x, 0, 0)
 send(sink, "not an int")
 "#);
     assert!(bad.contains("Int32"), "{bad}");
+}
+
+/// #454 follow-up: `std/test` discriminates its assertion and result records with `is Fail` /
+/// `match ... is Fail` / `is TestPass` / `is TestFail` / `is TestSkip` (the `x["type"] == ...` workaround for #455 is
+/// gone). A failing assertion that carries `null` expected/actual fields, and one that carries
+/// real pairs, must both be reported as failures, and the pass/fail counts must be exact.
+#[test]
+fn test_std_test_reports_failures_via_is_checks() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { expect, toBe, toSatisfy, test, suite, report } from "std/test"
+
+val s = suite("is-checks", [
+  test("passes", () => [expect(1).toBe(1)]),
+  test("fails with a pair", () => [expect(1).toBe(2)]),
+  test("fails with null fields", () => [expect(5).toSatisfy(x => false)]),
+  test("passes again", () => [expect("a").toBe("a")])
+])
+val failures = report(s)
+print("failures=${toString(failures)}")
+"#);
+    assert!(out.iter().any(|l| l == "2 failed, 2 passed"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  FAIL  fails with a pair"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  FAIL  fails with null fields"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  ok  passes again"), "{out:?}");
+    assert_eq!(out.last().map(String::as_str), Some("failures=2"));
+}
+
+// #484: `lin_string_literal` interned into a thread-local map that was dropped at thread exit, which
+// orphaned the immortal strings it held; LeakSanitizer reported the field-name keys that
+// `pack_named_payload_from_map` interns at run time (pushing a record into a recursive-alias array).
+#[test]
+fn test_runtime_interned_field_names_do_not_leak_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+
+type L = { "v": Int32, "next": L | Null }
+
+val main = (): Null =>
+  val r: L = { "v": 1, "next": null }
+  var ls: L[] = []
+  push(ls, r)
+  print(toString(ls))
+  null
+main()
+"#;
+    let expected = vec!["[{\"v\": 1, \"next\": null}]"];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+// #484 (review): the intern map must not be owned by a thread-local, or every worker thread that
+// interns (each `async` call is its own OS thread, and LeakSanitizer does not scan exited threads)
+// leaks its map and strings. Here the record is pushed and printed INSIDE worker threads.
+#[test]
+fn test_runtime_interned_names_in_async_workers_do_not_leak_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { async, await } from "std/async"
+
+type L = { "v": Int32, "next": L | Null }
+
+val render = (): String =>
+  val r: L = { "v": 1, "next": null }
+  var ls: L[] = []
+  push(ls, r)
+  toString(ls)
+
+val main = (): Null =>
+  val a = async(() => render())
+  val b = async(() => render())
+  print(toString(await(a)))
+  print(toString(await(b)))
+  print(render())
+  null
+main()
+"#;
+    let expected = vec![
+        "[{\"v\": 1, \"next\": null}]",
+        "[{\"v\": 1, \"next\": null}]",
+        "[{\"v\": 1, \"next\": null}]",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #477 review: the stdlib exemption for a function-containing value reaching an `AnyVal` parameter is a NAMED allowlist of
+/// pure observers (`length`, `toString`, `print`, ...). A std function that returns or forwards its `AnyVal` argument
+/// (`unwrapOr`, `request`) must still reject it, or the closure is called back with unchecked arguments / sent to another thread.
+#[test]
+fn test_a_std_function_that_forwards_its_anyval_rejects_a_function_containing_value() {
+    let unwrap = run_expect_err(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+val hs: AnyVal = unwrapOr([(y: Int32): Int32 => y + 1], 0)
+print("unreachable")
+"#);
+    assert!(unwrap.contains("Argument 1 has type ((Int32) => Int32)[], expected AnyVal"), "unexpected error: {unwrap}");
+    let request = run_expect_err(r#"import { print } from "std/io"
+import { worker, request, close } from "std/async"
+val cb = (y: Int32): Int32 => y + 1
+val w = worker(msg => msg, () => null)
+val r = request(w, { "cb": cb })
+close(w)
+print("unreachable")
+"#);
+    assert!(request.contains("expected AnyVal"), "unexpected error: {request}");
+}
+
+/// The observers still take a function-containing value (an array of records with a closure field).
+#[test]
+fn test_std_observers_still_accept_a_function_containing_value() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+type B = { "id": Int32, "f": (Int32) => Int32 }
+val bs: B[] = [{ "id": 1, "f": (x: Int32) => x + 1 }]
+print(length(bs))
+print(toString(bs[0]["id"]))
+"#);
+    assert_eq!(out, vec!["1", "1"]);
 }

@@ -1115,6 +1115,16 @@ pub(crate) fn lower_match(
                     Type::Null | Type::Str | Type::Array(_) | Type::Map { .. }
                     | Type::Object { sealed: false, .. });
             let nr_box_arm = nr_boxed_result && !branch_owned && arm_val != arm_raw && is_nullable_sealed_record(&arm_ty);
+            // A fresh sealed-scalar record literal coerced into a boxed union result (`{ "x": 1 }` into an `AnyVal`/union):
+            // the retaining boxer takes its OWN reference, so the arm's raw literal is still owned by this arm and must be
+            // released with it (the `if` lowering does the same); keeping it leaked the record per evaluation (#472).
+            let sealed_box_arm = !branch_owned
+                && !nr_boxed_result
+                && arm_val != arm_raw
+                && is_sealed_scalar_repr(&arm_ty)
+                && !crate::repr::sum_type_eligible(&arm_ty)
+                && is_union_ty(result_type)
+                && !crate::repr::sum_type_eligible(result_type);
             let nr_fresh_scalar_arm = nr_boxed_result
                 && !branch_owned
                 && arm_val != arm_raw
@@ -1135,7 +1145,7 @@ pub(crate) fn lower_match(
                 let mut k = vec![arm_val];
                 k.extend(reassigned_keep);
                 builder.pop_scope_releasing_keep(&k);
-            } else if nr_box_arm {
+            } else if nr_box_arm || sealed_box_arm {
                 // the box owns its own +1: release the arm's raw read with the arm
                 let mut k = vec![arm_val];
                 k.extend(reassigned_keep);

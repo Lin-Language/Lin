@@ -52,6 +52,11 @@ pub struct TypedModule {
     /// through a re-export or an imported function's signature (stage 3).
     #[serde(default)]
     pub decls: Vec<(String, Vec<String>, Type)>,
+    /// Whether the checker ran in the trusted-stdlib `lenient_json` mode. The monomorphizer merges
+    /// generic argument bindings with the checker's compatibility rule (`compat::keep_established_binding`)
+    /// and must evaluate it under the same flag.
+    #[serde(default)]
+    pub lenient_json: bool,
 }
 
 /// One `replace <name> = <expr>` override (ADR-046). See `TypedModule::replacements`.

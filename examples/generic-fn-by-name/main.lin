@@ -1,0 +1,20 @@
+// A generic function can be passed BY NAME where a concrete function type is expected (ADR-134):
+// the checker instantiates it at the use site against the callee's expected parameter type.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, map, reduce } from "std/iter"
+import { sortBy } from "std/array"
+
+val isPresent = <T>(x: T): Boolean => x != null
+val key = <T>(x: T): T => x
+val plus = <T>(a: T, b: T): T => a + b
+val show = <T>(x: T): String => toString(x)
+
+val main = (): Null =>
+  val xs: Int32[] = [3, 1, 2]
+  print(toString(filter(xs, isPresent)))
+  print(toString(map(xs, show)))
+  print(toString(reduce(xs, 0, plus)))
+  print(toString(sortBy(xs, key)))
+  null
+main()

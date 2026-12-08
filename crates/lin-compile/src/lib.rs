@@ -1418,6 +1418,9 @@ fn resolve_singleton(
         lin_check::types::Type::restore_sum_aliases(&cached.sum_aliases);
         let sig = load_signature(&key, &m.base_dir)
             .unwrap_or_else(|| ModuleSignature::from_module(&cached));
+        // Likewise the opaque-type display registry: a cached module never re-resolves its `type Name = opaque`
+        // declarations, so register the ids its signature mentions (#466).
+        sig.register_opaque_ids();
         save_signature(&key, &sig, &m.base_dir);
         dep_hashes.insert(identity.to_string(), sig.content_hash());
         register_resolved(m, cached, cache, order, import_sources);
