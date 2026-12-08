@@ -5283,7 +5283,8 @@ fn stmt_uses_slot(slot: usize, stmt: &TypedStmt) -> bool {
 //   for i in 0..len:
 //       key_box = lin_map_raw_key_at(map, i)   // owned TaggedVal* (+1)
 //       val_box = lin_map_raw_value_at(map, i)  // owned TaggedVal* (+1)
-//       pair    = [key_box, val_box]             // pair array; MakeArray MOVES key+val in
+//       pair    = [key_box, val_box]             // pair array; MakeArray MOVES the key/val PAYLOADS in
+//       FreeBoxShell(key_box); FreeBoxShell(val_box)   // the 16-byte box shells stay with us: free them
 //       body result = inline f(pair)             // lambda body runs inline, no closure alloc
 //       Release(result)                          // discard body result
 //       Release(pair as TypeVar(MAX))            // pair release walks + releases key/val inside
@@ -5292,7 +5293,7 @@ fn stmt_uses_slot(slot: usize, stmt: &TypedStmt) -> bool {
 // RC contract:
 //   - `lin_map_raw_key_at` / `lin_map_raw_value_at` return fresh OWNED TaggedVal* boxes (+1).
 //   - `MakeArray` copies tag+payload into the array slots via `lin_array_push_tagged` (no retain);
-//     ownership moves into the array. Do NOT release key_box/val_box separately.
+//     the payload moves into the array: free only the two box SHELLS (`FreeBoxShell`), never release them.
 //   - `Coerce(pair, Array(TypeVar(MAX)) → TypeVar(MAX))` → `lin_box_array(pair)` → `pair_box`
 //     (TaggedVal*(TAG_ARRAY) shell, no extra retain on pair's refcount).
 //   - `Release(pair_box, TypeVar(MAX))` → `lin_tagged_release(pair_box)` → TAG_ARRAY →
@@ -5369,6 +5370,10 @@ pub(crate) fn lower_entries_inline(
             dst: pair, elements: vec![key_box, val_box], spreads: vec![],
             elem_ty: json.clone(),
         });
+        // `MakeArray` copies each box's tag+payload into the pair (the payload reference moves in);
+        // the 16-byte `lin_map_raw_*_at` shells stay with us: reclaim them.
+        builder.emit(Instruction::FreeBoxShell { val: key_box });
+        builder.emit(Instruction::FreeBoxShell { val: val_box });
         let pair_box = builder.alloc_temp(json.clone());
         builder.emit(Instruction::Coerce {
             dst: pair_box, src: pair, from_ty: pair_ty, to_ty: json.clone(),
@@ -5505,8 +5510,9 @@ pub(crate) fn lower_entries_inline(
 
     // STANDARD PATH: build the pair array and pass it to the callback.
     // pair = [key_box, val_box] — MakeArray emits lin_array_alloc + lin_array_push_tagged for each
-    // element. MakeArray MOVES ownership: the elements' payloads transfer into the array slots
-    // (no retain); do NOT release key_box/val_box separately.
+    // element. MakeArray MOVES the elements' PAYLOADS into the array slots (no retain), so
+    // key_box/val_box must not be released (that would drop the moved payload): only their
+    // 16-byte shells are still ours, and are freed with `FreeBoxShell` right after the pair is built.
     let pair_ty = Type::Array(Box::new(json.clone()));
     let pair = builder.alloc_temp(pair_ty.clone());
     builder.emit(Instruction::MakeArray {
@@ -5515,6 +5521,9 @@ pub(crate) fn lower_entries_inline(
         spreads: vec![],
         elem_ty: json.clone(),
     });
+    // The pair took each box's payload (it moved in); only the 16-byte shells are still ours.
+    builder.emit(Instruction::FreeBoxShell { val: key_box });
+    builder.emit(Instruction::FreeBoxShell { val: val_box });
 
     // Box pair (LinArray*) into a TaggedVal* shell so inline_lambda_body can pass it to the
     // lambda param as AnyVal (TypeVar(MAX)) without a second boxing coerce happening inside

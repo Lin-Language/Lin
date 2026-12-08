@@ -259,10 +259,11 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
     }
 }
 
-/// A bare `AnyVal` argument against a generic tuple `[String, T]` or function `(T) => U` param
-/// (ADR-133): bind every type parameter inside the pattern that is NOT already bound to the
+/// A bare `AnyVal` argument against a generic tuple `[String, T]` param (ADR-133; a function param
+/// `(T) => U` is not handled: since #474 a function cannot be widened to `AnyVal`, so a bare `AnyVal`
+/// never holds a callable and that shape is unreachable from user code): bind every type parameter inside the pattern that is NOT already bound to the
 /// `AnyVal` wildcard. This is deliberately a separate, LAST pass that never overrides an existing
-/// binding: a concrete sibling argument (`twice(5, anyvalFn)`) pins `T` first, whatever the argument
+/// binding: a concrete sibling argument (`twiceT(5, anyvalTuple)`) pins `T` first, whatever the argument
 /// order, so the checker and the monomorphizer (which runs the same pass, `weak_anyval_bind`) always
 /// agree on `T` and the call keeps rejecting an argument that conflicts with it.
 pub fn weak_anyval_bind(pattern: &Type, actual: &Type, subs: &mut std::collections::HashMap<u32, Type>) {
@@ -274,10 +275,6 @@ pub fn weak_anyval_bind(pattern: &Type, actual: &Type, subs: &mut std::collectio
     match pattern {
         Type::FixedArray(ps) => {
             for p in ps { collect_type_subs(p, &any, &mut fresh); }
-        }
-        Type::Function { params, ret, .. } => {
-            for p in params { collect_type_subs(p, &any, &mut fresh); }
-            collect_type_subs(ret, &any, &mut fresh);
         }
         _ => return,
     }
