@@ -583,6 +583,42 @@ impl Checker {
     ) {
         use super::helpers::EmptyLiteralKind;
         for i in 0..typed_args.len().min(args.len()).min(params.len()) {
+            // A NON-empty record literal bound for a generic param that a LATER argument widened
+            // (`twoP({ "v": 1, "next": null }, l)` with `l: L`, so `T = L`) was typed bottom-up at its
+            // own narrower shape; passed as-is it would be read at `L`'s layout (#476). Re-check it
+            // against the settled param type so it is built at that type, as `val a: L = { .. }` is.
+            if matches!(&args[i], Expr::Object(fs, _, _) if !fs.is_empty())
+                && super::expr::type_mentions_generic_tv(&params[i])
+                && !super::expr::type_mentions_generic_tv(&concrete_params[i])
+            {
+                let arg_ty = typed_args[i].ty();
+                let target = concrete_params[i].clone();
+                if arg_ty != target && matches!(&arg_ty, Type::Object { .. }) && self.arg_compatible(&arg_ty, &target) {
+                    let before = self.diagnostics.len();
+                    let snap = self.checker_state_snapshot();
+                    match self.check_expr(&args[i], &target) {
+                        Ok(t) => {
+                            typed_args[i] = t;
+                            // The first (bottom-up) check already reported this literal's own
+                            // diagnostics; the re-check reports them again. Drop the earlier copies.
+                            // (matched by span + message: an object literal's own span is only its
+                            // opening brace, so a containment test would miss nested diagnostics).
+                            let fresh: Vec<(lin_common::Span, String)> = self.diagnostics[before.min(self.diagnostics.len())..]
+                                .iter()
+                                .map(|d| (d.span, d.message.clone()))
+                                .collect();
+                            let mut idx = 0usize;
+                            self.diagnostics.retain(|d| {
+                                let i0 = idx;
+                                idx += 1;
+                                !(i0 < before && fresh.iter().any(|(sp, m)| *sp == d.span && *m == d.message))
+                            });
+                        }
+                        Err(_) => self.restore_checker_state(snap),
+                    }
+                }
+                continue;
+            }
             let Some(kind) = empty_literal_kind(&args[i]) else { continue };
             let declared = &params[i];
             let concrete = &concrete_params[i];
