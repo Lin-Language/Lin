@@ -47609,3 +47609,64 @@ print("failures=${toString(failures)}")
     assert!(out.iter().any(|l| l == "  ok  passes again"), "{out:?}");
     assert_eq!(out.last().map(String::as_str), Some("failures=2"));
 }
+
+/// #488: the expression form `x is R` and the `match is R` arm share one runtime test. A sum
+/// variant with `AnyVal[]` / `AnyVal` fields (so the `is` goes through the schema walk, not a bare
+/// discriminator) used to read the raw `SumNode` as a boxed value in the expression form and
+/// answer `false`.
+#[test]
+fn test_is_expression_agrees_with_match_arm_for_sum_variants() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { filter, map } from "std/iter"
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type Assertion = Pass | Fail
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
+val mk = (n: String, fs: Assertion[]): TestResult =>
+  if length(fs) == 0 then { "type": "pass", "name": n, "ms": 1 } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
+val f: Fail = { "type": "fail", "message": "m", "expected": 1, "actual": null }
+val r1 = mk("a", [f])
+val r3 = mk("c", [])
+val viaMatch = (r: TestResult): Boolean =>
+  match r
+    is TestFail => true
+    else => false
+val viaIs = (r: TestResult): Boolean => r is TestFail
+print("${toString(viaMatch(r1))} ${toString(viaIs(r1))} ${toString(viaMatch(r3))} ${toString(viaIs(r3))}")
+print("${toString(r1 is TestFail)} ${toString(r3 is TestPass)} ${toString(r3 is TestSkip)}")
+val all: TestResult[] = [r1, r3]
+print(toString(length(all.filter(r => r is TestFail))))
+print(toString(all.map(r => r is TestPass)))
+"#);
+    assert_eq!(out, vec!["true true false false", "true true false", "1", "[false, true]"]);
+}
+
+/// #488: the materialised box behind `x is R` over a raw sum value is released (no per-call leak).
+#[test]
+fn test_is_expression_over_a_sum_value_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type Pass = {{ "type": "pass" }}
+type Fail = {{ "type": "fail", "message": String, "expected": AnyVal }}
+type A = Pass | Fail
+type TP = {{ "type": "pass", "name": String }}
+type TF = {{ "type": "fail", "name": String, "failures": A[] }}
+type R = TP | TF
+val mk = (i: Int32): R =>
+  if i > 1000000 then {{ "type": "pass", "name": "x" }} else {{ "type": "fail", "name": "y", "failures": [{{ "type": "fail", "message": "m", "expected": null }}] }}
+range(0, {n}).for(i =>
+  val r = mk(i)
+  val b = r is TF
+  b
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "is488_a"),
+        live_allocs_with_leak_runtime(&prog(240), "is488_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
