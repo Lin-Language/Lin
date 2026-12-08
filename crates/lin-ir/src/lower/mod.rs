@@ -1524,8 +1524,8 @@ impl FuncBuilder {
                 match i {
                     Instruction::Call { dst, .. } | Instruction::CloneBox { dst, .. } | Instruction::CallIntrinsic { dst, .. }
                         if *dst == t => return true,
-                    Instruction::Index { dst, obj_ty, key_ty, .. } if *dst == t => {
-                        return crate::ownership_verify::index_result_convention(obj_ty, key_ty) == Convention::Own;
+                    Instruction::Index { dst, obj_ty, key_ty, result_ty, .. } if *dst == t => {
+                        return crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty);
                     }
                     // A box built by coercing `Null` or a record into a union (`R` / `Null` -> `R | Null`; a
                     // String may alias, so is excluded) is a fresh +1 box when the box takes its own
