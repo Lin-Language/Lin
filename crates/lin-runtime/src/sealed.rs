@@ -1285,12 +1285,18 @@ pub unsafe extern "C" fn lin_record_get_field(sealed: *const u8, key: *const cra
 
 /// [`lin_record_get_field`] keyed by raw bytes (no `LinString` needed): an OWNED +1 box, or null.
 pub unsafe fn record_get_field_bytes(sealed: *const u8, key_bytes: &[u8]) -> *mut u8 {
+    record_get_field_found(sealed, key_bytes).1
+}
+
+/// [`record_get_field_bytes`] that also reports whether the key is a declared field of the record
+/// (a null result is then the field's `null` value; otherwise the key is absent).
+pub unsafe fn record_get_field_found(sealed: *const u8, key_bytes: &[u8]) -> (bool, *mut u8) {
     if sealed.is_null() {
-        return std::ptr::null_mut();
+        return (false, std::ptr::null_mut());
     }
     let named_desc = *((sealed.add(16)) as *const *const u8);
     if named_desc.is_null() {
-        return std::ptr::null_mut();
+        return (false, std::ptr::null_mut());
     }
     let mut result: *mut u8 = std::ptr::null_mut();
     let mut found = false;
@@ -1301,7 +1307,7 @@ pub unsafe fn record_get_field_bytes(sealed: *const u8, key_bytes: &[u8]) -> *mu
         found = true;
         result = box_field_value(sealed, offset, nkind, nested);
     });
-    result
+    (found, result)
 }
 
 /// Panic when the value written through a runtime key is not of the target field's kind (it would be

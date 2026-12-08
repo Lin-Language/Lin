@@ -883,6 +883,25 @@ pub(crate) fn lower_match(
     } else {
         raw_scrut
     };
+    // A raw (non-nullable) `SumNode` scrutinee whose `is R` arm cannot use the tag fast path falls
+    // back to the schema walk, which needs a boxed value: materialise it ONCE for the whole match
+    // (owned by the match scope), not once per arm.
+    if scrut_temp == raw_scrut
+        && crate::repr::sum_type_eligible(&scrut_ty)
+        && builder.temp_types.get(&scrut_temp).is_some_and(|t| *t == scrut_ty)
+        && arms.iter().any(|arm| match &arm.pattern {
+            TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
+                !matches!(target, Type::Map { .. }) && union_discriminator(&scrut_ty, target, named_defs).is_none()
+            }
+            _ => false,
+        })
+    {
+        let json_ty = Type::TypeVar(u32::MAX);
+        let boxed = builder.alloc_temp(json_ty.clone());
+        builder.emit(Instruction::Coerce { dst: boxed, src: scrut_temp, from_ty: scrut_ty.clone(), to_ty: json_ty.clone() });
+        builder.register_owned(boxed, json_ty);
+        builder.sum_scrut_box.insert(scrut_temp, boxed);
+    }
     let merge_block = builder.alloc_block("match_merge");
     let result_dst = builder.alloc_temp(result_type.clone());
     // Collect (arm_result, predecessor_block) for a Phi in the merge block — a shared
@@ -1320,29 +1339,13 @@ pub(crate) fn lower_match_pattern(
                 let cond = emit_discriminator(&disc, scrut, scrut_ty, builder);
                 return PatternTest::Cond(cond);
             }
-            // A raw `SumNode` scrutinee is not a `TaggedVal*`: `lin_matches_schema` reads a tag
-            // byte, so materialise a boxed copy for the schema walk and release it right after.
-            let raw_sum = builder.temp_types.get(&scrut).is_some_and(crate::repr::sum_type_eligible);
-            if raw_sum {
-                builder.push_scope();
-                let json_ty = Type::TypeVar(u32::MAX);
-                let boxed = builder.alloc_temp(json_ty.clone());
-                builder.emit(Instruction::Coerce { dst: boxed, src: scrut, from_ty: scrut_ty.clone(), to_ty: json_ty.clone() });
-                builder.register_owned(boxed, json_ty);
-                let dst = builder.alloc_temp(Type::Bool);
-                builder.emit(Instruction::MatchesSchema {
-                    dst,
-                    val: boxed,
-                    target: target.clone(),
-                    named_defs: named_defs.clone(),
-                });
-                builder.pop_scope_releasing(Temp(u32::MAX));
-                return PatternTest::Cond(dst);
-            }
+            // A raw `SumNode` scrutinee is not a `TaggedVal*`: `lower_match` materialised one boxed
+            // copy for the whole match (`sum_scrut_box`), walked here.
+            let val = builder.sum_scrut_box.get(&scrut).copied().unwrap_or(scrut);
             let dst = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::MatchesSchema {
                 dst,
-                val: scrut,
+                val,
                 target: target.clone(),
                 named_defs: named_defs.clone(),
             });
