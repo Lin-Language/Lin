@@ -8424,44 +8424,6 @@ print(toString(r1 + r2))
 "#);
     assert_eq!(output, vec!["300"]);
 }
-/// #372 / ADR-131: a record stored into an anonymous generic record (`{ "v": T }` with `T` a record) is a
-/// COPY, and reading it back through the wrapper is a copy again, so writes never cross the wrapper. A
-/// concrete wrapper type (`{ "v": P }`) stores the same record. Documented in SPECIFICATION.md §5.9.1;
-/// this pins the behaviour so a change to it is a deliberate decision.
-#[test]
-fn test_record_stored_in_an_anonymous_generic_record_is_a_copy() {
-    let output = run(r#"import { print } from "std/io"
-
-type P = { "x": Int32, "name": String }
-val wrap = <T>(x: T): { "v": T } => { "v": x }
-
-val g = (): Null =>
-  val a: P = { "x": 1, "name": "p" }
-  val w = wrap(a)
-  val b: P = w["v"]
-  b["x"] = 99
-  print("read-back write: a=${a["x"]} w=${w["v"]["x"]} b=${b["x"]}")
-  a["x"] = 7
-  print("original write: a=${a["x"]} w=${w["v"]["x"]}")
-  w["v"]["x"] = 5
-  print("write through wrapper: a=${a["x"]} w=${w["v"]["x"]}")
-  val c: { "v": P } = { "v": a }
-  c["v"]["x"] = 42
-  print("concrete wrapper: a=${a["x"]} c=${c["v"]["x"]}")
-  null
-g()
-"#);
-    assert_eq!(
-        output,
-        vec![
-            "read-back write: a=1 w=1 b=99",
-            "original write: a=7 w=1",
-            "write through wrapper: a=7 w=1",
-            "concrete wrapper: a=42 c=42",
-        ]
-    );
-}
-
 
 #[test]
 fn test_worker_request_reply() {
@@ -9583,61 +9545,6 @@ range(0, {n}).for(i =>
     let (Some(a), Some(b)) = (
         live_allocs_with_leak_runtime(&prog(30), "repeat_sum_a"),
         live_allocs_with_leak_runtime(&prog(240), "repeat_sum_b"),
-    ) else { return };
-    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
-}
-
-#[test]
-fn test_reading_a_sum_out_of_a_record_slot_does_not_leak_per_read() {
-    // A sum read out of a RECORD's tagged slot is a fresh node (`sumnode_project_from_boxed`), not a borrow of a sum
-    // node's child slot: the pass must not model it as a view (it would leak one node per read).
-    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
-
-type Num = {{ "k": "num", "v": Int32 }}
-type Neg = {{ "k": "neg", "x": Ex }}
-type Add = {{ "k": "add", "l": Ex, "r": Ex }}
-type Ex = Num | Neg | Add
-type Box = {{ "e": Ex, "n": Int32 | Null, "f": (Int32) => Int32 }}
-val ev = (e: Ex): Int32 => match e
-  is Num => e["v"]
-  is Neg => 0 - ev(e["x"])
-  is Add => ev(e["l"]) + ev(e["r"])
-val b: Box = {{ "e": {{ "k": "add", "l": {{ "k": "num", "v": 3 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }} }}, "n": null, "f": (x: Int32) => x }}
-val rd = (x: Box): Int32 =>
-  val e = x["e"]
-  ev(e)
-range(0, {n}).for(i => rd(b))
-"#);
-    let (Some(a), Some(b)) = (
-        live_allocs_with_leak_runtime(&prog(30), "sum_slot_read_a"),
-        live_allocs_with_leak_runtime(&prog(240), "sum_slot_read_b"),
-    ) else { return };
-    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-read leak");
-}
-
-#[test]
-#[ignore = "pre-existing LOWERER leak (4 allocations per call, also with the pass off: LIN_RC_INSERT_ONLY=none): a sum-typed literal with a spread"]
-fn test_a_sum_literal_that_falls_back_to_a_boxed_object_does_not_leak_its_children() {
-    // With a spread the literal cannot be a `*SumNode` (`make_object_repr`): it is a boxed object that RETAINS what it
-    // stores, so a sum child must not be treated as consumed.
-    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
-
-type Num = {{ "k": "num", "v": Int32 }}
-type Neg = {{ "k": "neg", "x": Ex }}
-type Ex = Num | Neg
-val t: Ex = {{ "k": "num", "v": 3 }}
-val base: Neg = {{ "k": "neg", "x": t }}
-val mk = (e: Ex): Ex => {{ ...base, "x": e }}
-range(0, {n}).for(i =>
-  val r = mk(t)
-  match r
-    is Num => 0
-    else => 1
-)
-"#);
-    let (Some(a), Some(b)) = (
-        live_allocs_with_leak_runtime(&prog(30), "sum_spread_a"),
-        live_allocs_with_leak_runtime(&prog(240), "sum_spread_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }

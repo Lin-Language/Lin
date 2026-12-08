@@ -1,6 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
-import { length } from "std/array"
-import { map } from "std/iter"
+import { length, push } from "std/array"
+import { map, for } from "std/iter"
+import { keys, values, entries } from "std/object"
 import { trim } from "std/string"
 import { compile, isMatch, find, findAll, replace, replaceAll, split, matches, Match } from "std/regex"
 
@@ -105,6 +106,28 @@ val s = suite("std/regex", [
     ]
   ),
 
+  // `named` is a runtime LinMap stored boxed in the record, read here as a typed `{ String: String }`:
+  // keys/values/entries and iteration must see the same entries as indexing does.
+  test("find: m[\"named\"] works with keys, values, entries and iteration", () =>
+    val logLine = unwrapRe(compile("(?P<ip>\\d+\\.\\d+\\.\\d+\\.\\d+) (?P<method>\\w+)"))
+    val m: Match = logLine.find("127.0.0.1 GET") ?? {
+      "text": "",
+      "start": 0,
+      "end": 0,
+      "groups": [],
+      "named": {}
+    }
+    val named: { String: String } = m["named"]
+    val seen: String[] = []
+    named.entries(kv => seen.push("${kv[0]}=${kv[1]}"))
+    [
+      expect(length(named.keys())).toBe(2),
+      expect(length(named.values())).toBe(2),
+      expect(named.keys().map(k => named[k])).toBe(["127.0.0.1", "GET"]),
+      expect(length(seen)).toBe(2)
+    ]
+  ),
+
   test("find: an absent named group reads back as Null", () =>
     val re = unwrapRe(compile("(?P<a>x)?y"))
     val m = re.find("y")
@@ -153,8 +176,8 @@ val s = suite("std/regex", [
     val ms = pair.findAll("a=1&b=two")
     [
       expect(ms.length()).toBe(2),
-      expect(ms.map((m: Match): String => m["named"]["k"])).toBe(["a", "b"]),
-      expect(ms.map((m: Match): String => m["named"]["v"])).toBe(["1", "two"])
+      expect(ms.map((m: Match): String | Null => m["named"]["k"])).toBe(["a", "b"]),
+      expect(ms.map((m: Match): String | Null => m["named"]["v"])).toBe(["1", "two"])
     ]
   ),
 
