@@ -227,7 +227,7 @@ unsafe fn map_get_i32(map: *const LinMap, key: &str) -> Option<i32> {
 /// Extract the LinMap from a TaggedVal that may be TAG_MAP or TAG_RECORD (sealed struct).
 /// Returns (map ptr, owned: bool) where owned=true means caller must call lin_map_release.
 /// TAG_RECORD: builds the map inline via record_walk_fields + lin_map_set (no generic materialize).
-unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const LinMap, bool)> {
+pub(crate) unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const LinMap, bool)> {
     use crate::tagged::{TAG_RECORD, TAG_MAP};
     if tv.is_null() { return None; }
     match (*tv).tag {

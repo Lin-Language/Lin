@@ -353,7 +353,7 @@ export val sliding = <T>(src: T[] | Iterator | Stream, size: Int32): T[][] =>
   result
 
 // Private helper (std/iter self-contained): append `buf[base .. base+count]` into `window`.
-val rangeFill = (window: AnyVal, buf: AnyVal, base: Int32, count: Int32): Null =>
+val rangeFill = <T>(window: T[], buf: T[], base: Int32, count: Int32): Null =>
   lin_range(0, count).for(i => push(window, buf[base + i]))
 
 // Pair each item with its successor: `[[src[0],src[1]], [src[1],src[2]], …]`.
