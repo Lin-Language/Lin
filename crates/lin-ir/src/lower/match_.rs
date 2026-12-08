@@ -544,6 +544,17 @@ pub(crate) fn union_discriminator(
     None
 }
 
+/// Whether an `is <Named>` (TypeCheckDeep) test of a raw (non-nullable) `SumNode` scrutinee reaches
+/// the schema walk, which needs a boxed copy of the node. Mirrors the TypeCheckDeep arm of
+/// `lower_match_pattern` exactly: a map target the scrutinee statically is passes without a test, a
+/// discriminator reads the raw node, and everything else (including a map target, #491 review) walks.
+pub(crate) fn sum_deep_test_needs_box(scrut_ty: &Type, target: &Type, named_defs: &[(String, Type)]) -> bool {
+    if matches!(target, Type::Map { .. }) && is_definitely_subtype(scrut_ty, target) {
+        return false;
+    }
+    union_discriminator(scrut_ty, target, named_defs).is_none()
+}
+
 /// Emit the IR for a chosen `Discriminator` over the boxed scrutinee `scrut`,
 /// returning the Bool result temp. Reuses the existing `Index`+`Eq` machinery —
 /// no new instructions.
@@ -883,15 +894,20 @@ pub(crate) fn lower_match(
     } else {
         raw_scrut
     };
+    // The entry below is scoped to THIS match: the box is released with the scope that owns it, so a
+    // later `is`/match on the same temp outside that scope must not find it (#491 review: an `is`
+    // after a branch-local match walked the released box).
+    let mut sum_box_key: Option<Temp> = None;
     // A raw (non-nullable) `SumNode` scrutinee whose `is R` arm cannot use the tag fast path falls
     // back to the schema walk, which needs a boxed value: materialise it ONCE for the whole match
     // (owned by the match scope), not once per arm.
     if scrut_temp == raw_scrut
+        && !builder.sum_scrut_box.contains_key(&scrut_temp)
         && crate::repr::sum_type_eligible(&scrut_ty)
         && builder.temp_types.get(&scrut_temp).is_some_and(|t| *t == scrut_ty)
         && arms.iter().any(|arm| match &arm.pattern {
             TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
-                !matches!(target, Type::Map { .. }) && union_discriminator(&scrut_ty, target, named_defs).is_none()
+                sum_deep_test_needs_box(&scrut_ty, target, named_defs)
             }
             _ => false,
         })
@@ -901,6 +917,7 @@ pub(crate) fn lower_match(
         builder.emit(Instruction::Coerce { dst: boxed, src: scrut_temp, from_ty: scrut_ty.clone(), to_ty: json_ty.clone() });
         builder.register_owned(boxed, json_ty);
         builder.sum_scrut_box.insert(scrut_temp, boxed);
+        sum_box_key = Some(scrut_temp);
     }
     let merge_block = builder.alloc_block("match_merge");
     let result_dst = builder.alloc_temp(result_type.clone());
@@ -925,6 +942,12 @@ pub(crate) fn lower_match(
         && !crate::repr::is_named_nullable_union(result_type)
         && arms.iter().any(|a| is_nullable_sealed_record(&a.body.ty()));
     let mut nullable_other_arms = 0usize;
+    // A `T | Null` sealed-record result over a scrutinee that is NOT itself a nullable record: arms whose value this arm
+    // owns (a retained read, a fresh record) or that are the `null` constant, versus any other arm (#490: a
+    // `match c is 1 => r else => null` merge carried each arm's +1 but was never registered, so a return that
+    // re-projected it into another record layout leaked it).
+    let mut nr_result_owned_arms = 0usize;
+    let mut nr_result_other_arms = 0usize;
     // True while EVERY arm that reached the merge was a CONCRETE (non-union) heap/scalar value boxed
     // into the union result by `coerce_to_slot_type`: such an arm box wraps the arm's own +1 (the
     // read-retained inner is kept with it), so the merged box is solely owned here (#272: the generic
@@ -1085,6 +1108,14 @@ pub(crate) fn lower_match(
                 } else {
                     nullable_other_arms += 1;
                 }
+            } else if is_nullable_sealed_record(result_type) && !branch_owned {
+                if matches!(arm_ty, Type::Null) && builder.is_const_def(arm_val) {
+                    // the null constant: nothing to own
+                } else if builder.is_owned_in_current_scope(arm_val) || builder.is_owned_in_current_scope(arm_raw) {
+                    nr_result_owned_arms += 1;
+                } else {
+                    nr_result_other_arms += 1;
+                }
             }
             if !retaining_box
                 && (arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut)
@@ -1172,6 +1203,9 @@ pub(crate) fn lower_match(
     builder.terminate(Terminator::Unreachable);
 
     builder.switch_to(merge_block);
+    if let Some(k) = sum_box_key {
+        builder.sum_scrut_box.remove(&k);
+    }
     merge_var_slots_n(builder, &pre_slots, &arm_branches);
     // Merge the arm results via a Phi (see lower_if). If no arm fell through to the merge
     // (all diverged), the phi has no incomings — still valid as the merge is unreachable.
@@ -1188,6 +1222,13 @@ pub(crate) fn lower_match(
     } else if is_nullable_sealed_record(result_type) && is_nullable_sealed_record(&scrut_ty) && nullable_reread_arms > 0 && nullable_other_arms == 0 {
         // every arm is `null` or a re-read of the `T | Null` scrutinee, which took its own owning retain: the merge owns it
         // (a match with only `else => v0` leaked that reference per evaluation)
+        builder.register_owned(result_dst, result_type.clone());
+    } else if is_nullable_sealed_record(result_type)
+        && !is_nullable_sealed_record(&scrut_ty)
+        && nr_result_owned_arms > 0
+        && nr_result_other_arms == 0
+    {
+        // every arm handed the merge its own +1 (or is `null`): the merge owns it, as `lower_if`'s does
         builder.register_owned(result_dst, result_type.clone());
     } else if is_union_ty(result_type)
         && !crate::repr::sum_type_eligible(result_type)

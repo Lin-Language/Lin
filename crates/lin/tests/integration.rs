@@ -9213,6 +9213,34 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     Some(n)
 }
 
+// #500: `json_to_tagged` copied each array element into the array and leaked the element's 16-byte
+// box shell, one allocation per element per parse. Live allocations must not grow with the number
+// of parses. This covers top-level arrays, arrays in record fields, nested arrays and null elements.
+#[test]
+fn test_parse_json_with_arrays_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ parseBody }} from "std/http"
+import {{ range, for }} from "std/iter"
+
+range(0, {n}).for(i => parseBody({{ "body": "{{\"y\": [1, 2], \"z\": [[\"a\", null], [{{\"k\": [true]}}]]}}" }}))
+range(0, {n}).for(i => parseBody({{ "body": "[1, \"b\", null, [2.5]]" }}))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "json_arr_a"),
+        live_allocs_with_leak_runtime(&prog(500), "json_arr_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with parse count ({a} -> {b}): per-call JSON array leak");
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { parseBody } from "std/http"
+
+print(toString(parseBody({ "body": "{\"y\": [1, \"a\", null, [2, 3], {\"k\": [true]}]}" })))
+print(toString(parseBody({ "body": "[[1, 2], [], [null]]" })))
+"#);
+    assert_eq!(out, vec![r#"{"y": [1, "a", null, [2, 3], {"k": [true]}]}"#, "[[1, 2], [], [null]]"]);
+}
+
 #[test]
 fn test_worker_does_not_leak_per_message() {
     // The worker loop must release the transferred message and the reply of every request/message,
@@ -43635,7 +43663,9 @@ print(toString(oddTotal))
             r#"1 2 1 2"#,
             r#"{"x": 1, "y": 2, "z": "zz"}"#,
             r#"dyn 5 6"#,
-            r#"outer 2 4"#,
+            // `in` is `{ x: 1, y: 2 }`; the reordered `PtR` child reads x = 1 (the old expectation, 2, encoded the
+            // nested pointer being copied without re-projection: it read the wrong slot).
+            r#"outer 1 4"#,
             r#"1 renamed - 1,2 no ["a", "b1"] 2 s1 1"#,
             r#"{"x": 7, "y": 7}"#,
             r#"100"#,
@@ -47691,6 +47721,74 @@ print(toString(takes(isBig)))
     assert!(err.contains("used as a first-class value"), "got: {err}");
 }
 
+// ADR-133: a bare `AnyVal` argument binds the type parameters of a generic container
+// param (tuple, array, plain `T`) to `AnyVal` instead of failing "cannot infer a concrete
+// type" at monomorphization. (A bare `AnyVal` holding a FUNCTION can no longer be built: #474 rejects
+// widening a function to `AnyVal`, so the callable param forms are unreachable from user code.)
+#[test]
+fn test_bare_anyval_binds_generic_params() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+
+val tup = <T>(p: [String, T]): T => p[1]
+val swap = <T, U>(p: [T, U]): [U, T] => [p[1], p[0]]
+val first = <T>(xs: T[]): T => xs[0]
+val ident = <T>(x: T): T => x
+
+val main = (): Null =>
+  val t: AnyVal = ["k", 7]
+  val xs: AnyVal = [{ "k": 2 }, { "k": 1 }]
+  print(toString(tup(t)))
+  print(toString(swap(t)))
+  print(toString(first(xs)))
+  print(toString(ident(xs)))
+  print(toString(sort(xs, (a: AnyVal, b: AnyVal): Int32 => a["k"] - b["k"])))
+  null
+main()
+"#);
+    assert_eq!(
+        output,
+        vec!["7", "[7, \"k\"]", "{\"k\": 2}", "[{\"k\": 2}, {\"k\": 1}]", "[{\"k\": 1}, {\"k\": 2}]"]
+    );
+}
+
+// ADR-133: the AnyVal binding never overrides a concrete sibling binding, in either argument order,
+// so the checker and the monomorphizer agree on `T` (a disagreement stored a string as 0).
+#[test]
+fn test_bare_anyval_tuple_does_not_override_a_concrete_binding() {
+    let err = run_expect_err(
+        r#"import { print } from "std/io"
+import { push } from "std/array"
+val twiceT = <T>(x: T, p: [T, Int32]): T[] => [x, x]
+val main = (): Null =>
+  val ft: AnyVal = [1, 2]
+  val b = twiceT(5, ft)
+  b.push("x")
+  print("unreachable")
+  null
+main()
+"#,
+    );
+    assert!(err.contains("expected"), "got: {err}");
+}
+
+#[test]
+fn test_bare_anyval_tuple_first_then_concrete_is_rejected_too() {
+    let err = run_expect_err(
+        r#"import { push } from "std/array"
+val twiceT = <T>(p: [T, Int32], x: T): T[] => [x, x]
+val main = (): Null =>
+  val ft: AnyVal = [1, 2]
+  val b = twiceT(ft, 5)
+  b.push("x")
+  null
+main()
+"#,
+    );
+    assert!(err.contains("expected"), "got: {err}");
+}
+
 /// #472: a function returning `AnyVal` whose match arms are object literals of different shapes coerced into a boxed
 /// union result leaked the arm's raw record (the retaining boxer takes its own reference, so the arm must release its own).
 /// Also covers an arm that returns an existing record (borrowed, must not be freed) alongside the literal arms.
@@ -48016,6 +48114,318 @@ print(toString(bs[0]["id"]))
 "#);
     assert_eq!(out, vec!["1", "1"]);
 }
+
+/// #488: the expression form `x is R` and the `match is R` arm share one runtime test. A sum
+/// variant with `AnyVal[]` / `AnyVal` fields (so the `is` goes through the schema walk, not a bare
+/// discriminator) used to read the raw `SumNode` as a boxed value in the expression form and
+/// answer `false`.
+#[test]
+fn test_is_expression_agrees_with_match_arm_for_sum_variants() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { filter, map } from "std/iter"
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type Assertion = Pass | Fail
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
+val mk = (n: String, fs: Assertion[]): TestResult =>
+  if length(fs) == 0 then { "type": "pass", "name": n, "ms": 1 } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
+val f: Fail = { "type": "fail", "message": "m", "expected": 1, "actual": null }
+val r1 = mk("a", [f])
+val r3 = mk("c", [])
+val viaMatch = (r: TestResult): Boolean =>
+  match r
+    is TestFail => true
+    else => false
+val viaIs = (r: TestResult): Boolean => r is TestFail
+print("${toString(viaMatch(r1))} ${toString(viaIs(r1))} ${toString(viaMatch(r3))} ${toString(viaIs(r3))}")
+print("${toString(r1 is TestFail)} ${toString(r3 is TestPass)} ${toString(r3 is TestSkip)}")
+val all: TestResult[] = [r1, r3]
+print(toString(length(all.filter(r => r is TestFail))))
+print(toString(all.map(r => r is TestPass)))
+"#);
+    assert_eq!(out, vec!["true true false false", "true true false", "1", "[false, true]"]);
+}
+
+/// #488: the materialised box behind `x is R` over a raw sum value is released (no per-call leak).
+#[test]
+fn test_is_expression_over_a_sum_value_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type Pass = {{ "type": "pass" }}
+type Fail = {{ "type": "fail", "message": String, "expected": AnyVal }}
+type A = Pass | Fail
+type TP = {{ "type": "pass", "name": String }}
+type TF = {{ "type": "fail", "name": String, "failures": A[] }}
+type R = TP | TF
+val mk = (i: Int32): R =>
+  if i > 1000000 then {{ "type": "pass", "name": "x" }} else {{ "type": "fail", "name": "y", "failures": [{{ "type": "fail", "message": "m", "expected": null }}] }}
+range(0, {n}).for(i =>
+  val r = mk(i)
+  val b = r is TF
+  b
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "is488_a"),
+        live_allocs_with_leak_runtime(&prog(240), "is488_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+const SUM_491_TYPES: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type Assertion = Pass | Fail
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
+type SM = { String: String }
+val f: Fail = { "type": "fail", "message": "m", "expected": 1, "actual": null }
+val mk = (n: String, fs: Assertion[]): TestResult =>
+  if n == "s" then { "type": "skip", "name": n } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
+"#;
+
+/// #491 review: a `match` on a raw sum builds one boxed copy for its schema walks, owned by the
+/// match's scope. An `x is R` after that scope (here: the match sits in an `if` branch) must not reuse
+/// that already-released box; it read freed memory and answered `false`.
+#[test]
+fn test_is_after_branch_local_match_does_not_reuse_its_released_box() {
+    let src = format!(
+        "{SUM_491_TYPES}{}",
+        r#"val g = (r: TestResult, c: Boolean): Boolean =>
+  val a = if c then (match r
+    is TestFail => true
+    else => false) else false
+  a && r is TestFail
+print(toString(g(mk("a", [f]), true)))
+print(toString(g(mk("a", [f]), false)))
+print(toString(g(mk("s", []), true)))
+"#
+    );
+    let expected = vec!["true", "false", "false"];
+    assert_eq!(run(&src), expected);
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #491 review: a map-typed target (`is SM`, `SM = { String: String }`) on a raw sum goes through the
+/// schema walk, which needs a boxed value (it read the raw node's refcount as a tag and answered
+/// `false`), in the expression form and in a match arm. A test no record can pass (`is Null`,
+/// `is String`) is answered without a box.
+#[test]
+fn test_is_map_target_and_non_record_tests_over_a_raw_sum() {
+    let src = format!(
+        "{SUM_491_TYPES}{}",
+        r#"val isSM = (r: TestResult): Boolean => r is SM
+val isSMm = (r: TestResult): Boolean =>
+  match r
+    is SM => true
+    else => false
+val isNullP = (r: TestResult): Boolean => r is Null
+val isStrP = (r: TestResult): Boolean => r is String
+val s = mk("s", [])
+val a = mk("a", [f])
+print("${toString(isSM(s))} ${toString(isSM(a))} ${toString(isSMm(s))} ${toString(isSMm(a))}")
+print("${toString(isNullP(s))} ${toString(isStrP(a))}")
+"#
+    );
+    let expected = vec!["true false true false", "false false"];
+    assert_eq!(run(&src), expected);
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+// #481: a packed record whose layout is narrower than a self-recursive alias (`{ v, next: Null }`
+// into `L = { v, next: L | Null }`, and the same one level down in a field) was passed through
+// with its own field offsets, so the callee read garbage / segfaulted. It is now re-projected.
+#[test]
+fn test_narrower_record_into_recursive_alias_is_reprojected() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type L = { "v": Int32, "next": L | Null }
+type W = { "w": L, "tag": String }
+
+val show = (a: L): String => toString(a)
+val mk = () => { "v": 9, "next": null }
+val retL = (): L =>
+  val r = { "v": 5, "next": null }
+  r
+val len = (a: L): Int32 =>
+  val n = a["next"]
+  match n
+    is Null => 1
+    else => 1 + len(n)
+
+val main = (): Null =>
+  val r = { "v": 1, "next": null }
+  print(show(r))
+  val a: L = r
+  print(toString(a))
+  print(show(mk()))
+  print(toString(retL()))
+  val inner = { "v": 2, "next": null }
+  val outer = { "v": 1, "next": inner }
+  print(show(outer))
+  print(toString(len(outer)))
+  val wide = { "v": 7, "next": null, "extra": "x" }
+  print(show(wide))
+  val arr: L[] = [r]
+  print(toString(arr))
+  val w: W = { "w": r, "tag": "t" }
+  print(toString(w))
+  var cur: L = a
+  cur = outer
+  print(toString(len(cur)))
+  null
+main()
+"#;
+    let expected = vec![
+        "{\"v\": 1, \"next\": null}",
+        "{\"v\": 1, \"next\": null}",
+        "{\"v\": 9, \"next\": null}",
+        "{\"v\": 5, \"next\": null}",
+        "{\"v\": 1, \"next\": {\"v\": 2, \"next\": null}}",
+        "2",
+        "{\"v\": 7, \"next\": null}",
+        "[{\"v\": 1, \"next\": null}]",
+        "{\"w\": {\"v\": 1, \"next\": null}, \"tag\": \"t\"}",
+        "2",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+// #481 review: a NESTED narrower child (`{ v, next: { v, next: null } }`) stored into a record field typed
+// `L`, a `T | Null` field, a `T | Null` binding, a call argument and a field READ returning `L | Null`
+// must be re-projected child-and-all (heap overflow / `{}` before), with each reprojection owning exactly
+// one reference (the field-read case leaked one struct per call). Looped so a leak shows under ASan.
+#[test]
+fn test_nested_narrower_child_is_reprojected_and_owned() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+type L = { "v": Int32, "next": L | Null }
+type W = { "w": L, "tag": String }
+type M = { "m": L | Null, "tag": String }
+
+val takeN = (a: L | Null): String => toString(a)
+val getN = (o: { "v": Int32, "next": { "v": Int32, "next": Null } }): L | Null => o["next"]
+val getL = (o: { "v": Int32, "next": { "v": Int32, "next": Null } }): L => o
+
+val build = (j: Int32): String =>
+  val inner = { "v": j, "next": null }
+  val outer = { "v": 1, "next": inner }
+  val w: W = { "w": outer, "tag": "t" }
+  val m: M = { "m": inner, "tag": "t" }
+  val m2: M = { "m": outer, "tag": "u" }
+  val n: L | Null = inner
+  "${toString(w)} ${toString(m)} ${toString(m2)} ${takeN(inner)} ${takeN(n)} ${toString(getN(outer))} ${toString(getL(outer))}"
+
+val main = (): Null =>
+  print(build(3))
+  range(0, 500).for(j =>
+    val s = build(j)
+    null
+  )
+  null
+main()
+"#;
+    let expected = vec![
+        "{\"w\": {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}, \"tag\": \"t\"} {\"m\": {\"v\": 3, \"next\": null}, \"tag\": \"t\"} {\"m\": {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}, \"tag\": \"u\"} {\"v\": 3, \"next\": null} {\"v\": 3, \"next\": null} {\"v\": 3, \"next\": null} {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #490: a reordered (or wider) sealed record merged with `null` by an `if` / `match` is typed
+/// `PtR | Null`; returning it as `Pt | Null` must re-project it into `Pt`'s layout. The nullable-record
+/// re-projection compared the two field maps with `!=`, which ignores ORDER, so `pick(true, r)["x"]`
+/// read `y`'s slot. Also covers the match form, a wider record, a plain `PtR | Null` parameter, and
+/// the exact ownership verifier (it reported the merge as leaked; the re-projected source is now
+/// released, and a match merge whose arms all hand it a +1 is owned like an `if`'s).
+#[test]
+fn test_reordered_nullable_record_through_if_and_match_is_reprojected() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Pt = { "x": Int32, "y": Int32 }
+type PtR = { "y": Int32, "x": Int32 }
+type Pt3 = { "y": Int32, "x": Int32, "z": Int32 }
+val pick = (c: Boolean, r: PtR): Pt | Null => if c then r else null
+val pickM = (c: Int32, r: PtR): Pt | Null =>
+  match c
+    is 1 => r
+    else => null
+val wide = (c: Boolean, r: Pt3): Pt | Null => if c then r else null
+val pass = (p: PtR | Null): Pt | Null => p
+val keepM = (c: Int32, r: PtR): Int32 =>
+  val p: PtR | Null = match c
+    is 1 => r
+    else => null
+  if p == null then 0 else 1
+val r: PtR = { "y": 3, "x": 4 }
+val r3: Pt3 = { "y": 5, "x": 6, "z": 7 }
+print(toString(pick(true, r)["x"]))
+print(toString(pick(true, r)))
+print(toString(pick(false, r)))
+print(toString(pickM(1, r)["x"]))
+print(toString(pickM(2, r)))
+print(toString(wide(true, r3)["x"]))
+print(toString(wide(true, r3)))
+print(toString(pass(r)["x"]))
+print(toString(pass(null)))
+print(toString(keepM(1, r) + keepM(2, r)))
+print(toString(r))
+"#;
+    let expected = vec![
+        "4", r#"{"x": 4, "y": 3}"#, "null", "4", "null", "6", r#"{"x": 6, "y": 5}"#, "4", "null", "1",
+        r#"{"y": 3, "x": 4}"#,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #490: the re-projected record and the merged source are both released (no per-call leak).
+#[test]
+fn test_reordered_nullable_record_reprojection_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type Pt = {{ "x": Int32, "y": Int32 }}
+type PtR = {{ "y": Int32, "x": Int32 }}
+val pick = (c: Boolean, r: PtR): Pt | Null => if c then r else null
+val pickM = (c: Int32, r: PtR): Pt | Null =>
+  match c
+    is 1 => r
+    else => null
+range(0, {n}).for(i =>
+  val r: PtR = {{ "y": 1, "x": 2 }}
+  val a = pick(i % 2 == 0, r)
+  val b = pickM(i % 3, r)
+  a == null && b == null
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "nrr490_a"),
+        live_allocs_with_leak_runtime(&prog(240), "nrr490_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
 
 /// A map narrowed out of a `Map | Object` union (e.g. `E | Error` from `fromJson`) goes through `lin_to_map`, which
 /// returns a +1 map. The exact verifier modelled it as a borrow of the union, so a merge of that branch with a fresh

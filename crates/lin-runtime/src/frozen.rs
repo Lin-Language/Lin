@@ -400,7 +400,7 @@ mod tests {
 
     /// Build a NamedDesc for a scalar record P { x: Int32, y: Int32 }.
     /// Struct layout (24-byte SEALED_HEADER): x@24 (i32), y@28 (i32). Stride = 8 bytes.
-    fn scalar_named_desc() -> Vec<u8> {
+    fn scalar_named_desc() -> &'static [u8] {
         let mut b = Vec::new();
         b.extend_from_slice(&2u32.to_le_bytes()); // field count
         b.extend_from_slice(&0u32.to_le_bytes()); // header pad
@@ -414,12 +414,14 @@ mod tests {
             let pad = (8 - (row_len % 8)) % 8;
             b.extend(std::iter::repeat(0u8).take(pad));
         }
-        b
+        // Leaked: field names are interned by (ptr, len) and must outlive the program (see
+        // `lin_string_literal`), as production descriptors (rodata / leaked JSON blobs) do.
+        Box::leak(b.into_boxed_slice())
     }
 
     /// Build a NamedDesc for a heap-field record R { name: String, n: Int32 }.
     /// Struct layout (24-byte SEALED_HEADER): name@24 (8-byte ptr), n@32 (i32). Stride = 16 bytes.
-    fn heap_named_desc() -> Vec<u8> {
+    fn heap_named_desc() -> &'static [u8] {
         let mut b = Vec::new();
         b.extend_from_slice(&2u32.to_le_bytes()); // field count
         b.extend_from_slice(&0u32.to_le_bytes()); // header pad
@@ -433,7 +435,9 @@ mod tests {
             let pad = (8 - (row_len % 8)) % 8;
             b.extend(std::iter::repeat(0u8).take(pad));
         }
-        b
+        // Leaked: field names are interned by (ptr, len) and must outlive the program (see
+        // `lin_string_literal`), as production descriptors (rodata / leaked JSON blobs) do.
+        Box::leak(b.into_boxed_slice())
     }
 
     /// Build a heap-only descriptor for R { name: String } (one heap field: name@24, KIND_STRING).

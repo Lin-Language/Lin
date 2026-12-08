@@ -483,7 +483,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         // `Type` equality IGNORES the `sealed` flag, so use the representation-aware test: an unsealed
         // `{x,y}` literal must be PROJECTED into a nested packed field, never stored as a boxed map.
-        let repr_change = Self::sealed_repr_differs(val_ty, fld_ty);
+        let repr_change = self.sealed_repr_differs(val_ty, fld_ty);
         let boxed_into_nullable_record = repr_change
             && !how.raw_nullable_record
             && val.is_pointer_value()
@@ -701,7 +701,7 @@ impl<'ctx> Codegen<'ctx> {
     ///     record (same fields AND sealed). An unsealed `{x,y}` or `Json` source MUST be projected.
     ///   - String↔String, Array↔Array: same runtime pointer representation → no change.
     ///   - otherwise: a change iff the types differ.
-    pub(crate) fn sealed_repr_differs(from: &Type, to: &Type) -> bool {
+    pub(crate) fn sealed_repr_differs(&self, from: &Type, to: &Type) -> bool {
         if let Some(to_fields) = Self::sealed_fields(to) {
             // Verbatim only when `from` is the identical sealed record (same fields, sealed:true).
             return match Self::sealed_fields(from) {
@@ -718,8 +718,10 @@ impl<'ctx> Codegen<'ctx> {
             // A sealed record of EXACTLY the destination record's layout is the same pointer; a different
             // layout (width subtyping, a literal that omitted nullable fields) is projected (stage 7).
             if let Some(ff) = Self::sealed_fields(from) {
-                return match Self::nullable_sealed_record_type(to) {
-                    Some(tf) => !(Type::same_layout(ff, tf)),
+                // The destination record is the inline `{..} | Null` form or the self-recursive
+                // `Named | Null` alias's record; both hold a raw pointer to a `T` struct.
+                return match self.named_nullable_record(to) {
+                    Some((_, tf)) => !Type::same_layout(ff, &tf),
                     None => false,
                 };
             }
@@ -1048,7 +1050,9 @@ impl<'ctx> Codegen<'ctx> {
             // A known packed source: const-offset reads, BORROWED from the source struct.
             FieldSource::Offsets { obj, src_fields } => {
                 // A source literal that OMITTED a nullable field has no slot for it: it reads `null`.
-                if !src_fields.contains_key(k) {
+                // A source field typed exactly `Null` is the same: its slot is not a value the target's
+                // (nullable pointer / tagged) slot class can be read from, so the projection stores `null`.
+                if !src_fields.contains_key(k) || matches!(src_fields.get(k), Some(Type::Null)) {
                     let null = self.context.ptr_type(AddressSpace::default()).const_null();
                     return (null.into(), Type::Null, false);
                 }
@@ -1059,6 +1063,16 @@ impl<'ctx> Codegen<'ctx> {
                     let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
                     let v = self.compile_numeric_convert(raw, &src_fty, fty);
                     return (v, fty.clone(), false);
+                }
+                // A packed child record into a record-shaped slot of another layout is read RAW at its
+                // own type (a borrow): the slot store re-projects it (see below). Reading it at the
+                // slot's type would project inside `sealed_field_get` and then again in the store.
+                let record_slot = Self::sealed_fields(fty).is_some()
+                    || Self::nullable_sealed_record_type(fty).is_some()
+                    || Self::is_named_nullable_union(fty);
+                if record_slot && Self::sealed_scalar_fields(&src_fty).is_some() {
+                    let v = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    return (v, src_fty, false);
                 }
                 let v = self.sealed_field_get(*obj, k, src_fields, fty);
                 self.note_tagged_target_shell(src_fields, k, fty, v, shells);

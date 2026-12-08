@@ -1420,7 +1420,20 @@ mod named_desc_tests {
     /// `[u32 count | u32 pad | { u32 offset, u32 nkind, u64 nested_ptr, u16 name_len, name_bytes,
     ///   pad-to-8 } * count]`. The 8-byte header + per-row pad-to-8 keep every `nested_ptr` 8-aligned
     /// (macOS ld64 requires it); the runtime walks the blob byte-by-byte, rounding each row up to 8.
-    pub(super) fn build_named_desc(fields: &[(&str, u32, u32, *const u8)]) -> Vec<u8> {
+    ///
+    /// The blob is LEAKED (`&'static`), matching production descriptors (codegen rodata globals,
+    /// `json.rs`'s leaked runtime blobs): the field-name bytes inside it are handed to
+    /// `lin_string_literal`, whose intern table is keyed by `(data ptr, len)` and requires the bytes
+    /// to stay valid and unchanged for the program's lifetime. A dropped `Vec` lets a later test's
+    /// descriptor reuse the address and get an earlier test's interned name back (the flake that
+    /// followed #485). Use [`build_named_desc_vec`] only when a test needs to free the buffer.
+    pub(super) fn build_named_desc(fields: &[(&str, u32, u32, *const u8)]) -> &'static [u8] {
+        Box::leak(build_named_desc_vec(fields).into_boxed_slice())
+    }
+
+    /// Owned (freeable) variant of [`build_named_desc`]. Only for tests that never intern the
+    /// field names (e.g. the heap-descriptor memo's address-reuse test).
+    pub(super) fn build_named_desc_vec(fields: &[(&str, u32, u32, *const u8)]) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes()); // header pad → 8-byte header
@@ -1760,11 +1773,11 @@ mod named_desc_tests {
         // Shape A: { name: String, n: Int32 } → heap desc has ONE KIND_STRING entry.
         // Shape B: { x: Int32, y: Int32 }     → scalar-only, heap desc is NULL.
         // Both blobs are the SAME byte length so the allocator is most likely to reuse the slot.
-        let build_a = || build_named_desc(&[
+        let build_a = || build_named_desc_vec(&[
             ("name", 24, NKIND_STRING, std::ptr::null()),
             ("nn", 32, NKIND_INT32, std::ptr::null()),
         ]);
-        let build_b = || build_named_desc(&[
+        let build_b = || build_named_desc_vec(&[
             ("xx", 24, NKIND_INT32, std::ptr::null()),
             ("yy", 28, NKIND_INT32, std::ptr::null()),
         ]);
@@ -1814,7 +1827,7 @@ mod repr_invariant_tests {
 
     /// Build a named descriptor for a { s: String, n: Int32 } record:
     /// header 24, s@24 (8-byte ptr, NKIND_STRING), n@32 (4-byte i32, NKIND_INT32). stride = 16.
-    fn heap_string_named_desc() -> Vec<u8> {
+    fn heap_string_named_desc() -> &'static [u8] {
         build_named_desc(&[
             ("s", 24, NKIND_STRING, std::ptr::null()),
             ("n", 32, NKIND_INT32, std::ptr::null()),

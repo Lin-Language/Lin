@@ -11,7 +11,7 @@ pub mod types;
 pub mod widen;
 pub mod zonk;
 
-pub use checker::Checker;
+pub use checker::{weak_anyval_bind, Checker};
 pub use signature::ModuleSignature;
 pub use typed_ir::TypedModule;
 pub use types::Type;
