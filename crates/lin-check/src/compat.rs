@@ -141,8 +141,7 @@ pub fn is_compatible_env(
         //
         // Only the Function→AnyVal direction is rejected here (value=Function, target=AnyVal).
         // The REVERSE (AnyVal→Function, i.e. TypeVar(MAX) flowing into a function param) remains
-        // permissive: this is the stdlib's trusted internal forwarding pattern (e.g. `parallel`
-        // accepts `AnyVal[]` and passes it to `lin_parallel(tasks: (() => T)[])`). The original
+        // permissive: this is the stdlib's trusted internal forwarding pattern. The original
         // comment in the lenient-decode arm explicitly lists "functions" as a permissive
         // AnyVal→concrete category. Rejecting that direction would break the stdlib's internal
         // plumbing. The `(TypeVar(MAX), target)` arm below governs that path.

@@ -36,6 +36,34 @@ val s = suite("std/async", [
     ]
   ),
 
+  test("parallel accepts a typed thunk array and yields typed elements (#477)", () =>
+    val thunks: (() => Int32)[] = [() => 4, () => 5]
+    val results = parallel(thunks)
+    val first = results[0]
+    val sum = match first
+      is Error => -1
+      else => first + 1
+    [
+      expect(sum).toBe(5),
+      expect(length(results)).toBe(2)
+    ]
+  ),
+
+  test("parallel mixes thunks and already-spawned promises", () =>
+    val p = async(() => 10)
+    val results = parallel([() => 1, p, () => 3])
+    [
+      expect(results.toString()).toBe("[1, 10, 3]")
+    ]
+  ),
+
+  test("parallel over no tasks yields an empty array", () =>
+    val none: (() => Int32)[] = []
+    [
+      expect(length(parallel(none))).toBe(0)
+    ]
+  ),
+
   test("worker request/reply", () =>
     val w = worker(msg => msg * 2, () => null)
     val reply = request(w, 21)
