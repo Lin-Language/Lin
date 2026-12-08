@@ -216,7 +216,7 @@ fn compat_impl(
             lenient_json || !requires_structured_decode(target, env, depth)
         }
         // A RIGID type parameter (one of the generic function whose body is being checked, #508,
-        // ADR-140) into a fully concrete target is rejected: the body must type-check for EVERY
+        // ADR-141) into a fully concrete target is rejected: the body must type-check for EVERY
         // instantiation, and `f(x)` with `f: ({ "a": Int32 | Null }) => …` is wrong for `T = String`.
         // Outside its own body a quantified var is an inference leftover (an unbound `E` of
         // `ok(1)`) or a by-name generic being instantiated, and stays permissive below.

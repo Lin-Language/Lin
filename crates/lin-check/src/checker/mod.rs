@@ -811,7 +811,7 @@ impl Checker {
     }
 
     /// The help for a mismatch whose value is (or holds) a rigid type parameter of the generic
-    /// function being checked (#508, ADR-140): it may be any type, so it cannot stand in for a
+    /// function being checked (#508, ADR-141): it may be any type, so it cannot stand in for a
     /// concrete one. `None` for any other mismatch.
     pub(crate) fn rigid_type_param_help(&self, value: &Type) -> Option<String> {
         fn find(t: &Type) -> Option<u32> {

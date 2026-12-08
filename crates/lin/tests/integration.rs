@@ -47709,7 +47709,7 @@ import { sortBy } from "std/array"
 
 val isBig = <T>(x: T): Boolean => x != null
 val dbl = <T>(x: T): T[] => [x, x]
-val plus = <T>(a: T, b: T): T => a + b
+val plus = (a: Number, b: Number): Number => a + b
 val key = <T>(x: T): T => x
 val show = <T>(x: T): String => toString(x)
 val takesInt = (g: (Int32) => Boolean, v: Int32): Boolean => g(v)
@@ -48651,7 +48651,7 @@ print(f(true))
     assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"a\": \"b\"}\n{}\n");
 }
 
-/// #508 (ADR-140): inside its own body an unbounded type parameter is rigid. Using a `T` as a
+/// #508 (ADR-141): inside its own body an unbounded type parameter is rigid. Using a `T` as a
 /// concrete type is a compile error at the generic definition: a concrete argument, a concrete
 /// declared return, an annotated binding, an array element, and an arithmetic / logical operator.
 /// Before, these monomorphized into garbage output, an LLVM verifier failure or a codegen panic.
@@ -48673,7 +48673,7 @@ fn test_generic_body_rejects_type_param_as_concrete_type() {
     }
 }
 
-/// #508 (ADR-140): the rigid rule only applies inside the function's own body and only to concrete
+/// #508 (ADR-141): the rigid rule only applies inside the function's own body and only to concrete
 /// targets. Generic targets, `AnyVal`, `==`, `Number` arithmetic, a callee's leftover unbound
 /// parameter (`E` of `ok(1)`) and a generic function passed by name keep working.
 #[test]

@@ -688,7 +688,7 @@ type ParseInt32Result = Result<Int32, String>
 
 **Inferring a type parameter inside a union.** When a parameter's type is a union of a type variable and concrete members (`T | Null`, `T | Error`, `(T | Null)[]`) and the argument is a union, the concrete members the two share cancel first and the variable binds the rest (ADR-129): `compact<T>(arr: (T | Null)[]): T[]` applied to an `(Int32 | Null)[]` binds `T = Int32`, and `<T>(x: T | String): T` applied to an `Int32 | String` binds `T = Int32`. With nothing shared, the variable binds the whole argument type.
 
-**A generic function body is checked for every instantiation (ADR-140, #508).** Inside its own
+**A generic function body is checked for every instantiation (ADR-141, #508).** Inside its own
 body, a type parameter `T` stands for *any* type: it is not specialised to the call site's argument
 when the body is checked. So the body may pass a `T` value where the target is itself generic (a
 `T`, `T[]`, `T | Null` or `(T) => U` parameter, a type-parameter-typed field, `AnyVal`), compare it
