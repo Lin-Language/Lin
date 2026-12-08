@@ -1334,3 +1334,17 @@ mod parallel_tests {
         }
     }
 }
+
+/// `v is Worker` / `v is ThreadPool` (ADR-132): does the boxed value `p` hold a `TAG_HANDLE` of the
+/// given kind (1 = thread pool, 2 = worker)? Null and every other tag are false.
+#[no_mangle]
+pub unsafe extern "C" fn lin_is_handle_kind(p: *const u8, kind: u32) -> u8 {
+    if p.is_null() {
+        return 0;
+    }
+    let tv = &*(p as *const crate::tagged::TaggedVal);
+    if tv.tag != crate::tagged::TAG_HANDLE || tv.payload == 0 {
+        return 0;
+    }
+    (*(tv.payload as *const u32) == kind) as u8
+}

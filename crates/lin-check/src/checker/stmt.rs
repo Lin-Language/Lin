@@ -467,7 +467,7 @@ impl Checker {
                 // `Named(param)`); `resolve_named_cycle` then leaves it as `Named(param)` via the
                 // same cycle guard used for the alias's own self-references. Without this, a bare
                 // `T` in the body resolves as `Unknown type 'T'` and the body is never stored.
-                let resolved = self.resolve_type_decl_body(params, body)?;
+                let resolved = self.resolve_type_decl_body(name, params, body)?;
                 let id = Type::decl_id(name, &self.module_tag);
                 self.env
                     .define_type_with_id(name.clone(), id, params.clone(), resolved);
