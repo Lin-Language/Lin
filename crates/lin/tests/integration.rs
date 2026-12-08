@@ -47138,3 +47138,28 @@ print(toString(total))
         }
     }
 }
+
+// ADR-132: `is Worker` / `is ThreadPool` are real runtime tests that tell the handle kinds apart.
+#[test]
+fn test_is_opaque_handle_kinds_at_runtime() {
+    let output = run(r#"import { print } from "std/io"
+import { worker, close, threadPool, Worker, ThreadPool } from "std/async"
+
+val isW = (x: Worker | ThreadPool): Boolean => x is Worker
+val isP = (x: Worker | ThreadPool): Boolean => x is ThreadPool
+val isWorkerOrStr = (x: Worker | String): Boolean => x is Worker
+val kind = (x: Worker | String): String =>
+  match x
+    is Worker => "worker"
+    is String => "string"
+
+val w = worker((m: String): String => m, (): Null => null)
+val p = threadPool(1)
+print("${isW(w)} ${isW(p)} ${isP(w)} ${isP(p)}")
+print("${isWorkerOrStr(w)} ${isWorkerOrStr("s")}")
+print(kind(w))
+print(kind("s"))
+close(w)
+"#);
+    assert_eq!(output, vec!["true false false true", "true false", "worker", "string"]);
+}

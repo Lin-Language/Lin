@@ -455,8 +455,8 @@ Several names that appear in prose and in conceptual signatures are **not** reso
 | --- | --- | --- |
 | `Number` | conceptual union over numeric families; not resolvable | `AnyVal`, or a concrete family (`Int32`, `Float64`, …) |
 | `Iterable<T>` | conceptual ("arrays and iterators"); not resolvable | `Iterator<T>`, or `AnyVal[]` for arrays |
-| `ThreadPool` | opaque runtime value, erased to `AnyVal`; not a nominal type | annotate as `AnyVal` (see §24.5) |
-| `Worker<Msg, Reply>` | opaque runtime value, erased to `AnyVal`; not a nominal type | annotate as `AnyVal` (see §24.6) |
+| `ThreadPool` | nominal opaque handle type from `std/async`; does not convert to `AnyVal` | `ThreadPool` (see §24.5) |
+| `Worker<Msg, Reply>` | conceptual notation; the resolvable type is the nominal opaque `Worker` from `std/async` (no `Msg`/`Reply` parameters; does not convert to `AnyVal`) | `Worker` (see §24.6) |
 
 `Unknown` and `Never` are not built-in types.
 
@@ -2410,7 +2410,7 @@ The concurrency runtime values — promises, thread pools, and workers — are *
 
 A promise (`Promise<T>`) represents a value of type `T` being computed on another OS thread. At runtime it is an opaque handle.
 
-`T` must be a **transferable** type: JSON-compatible values (`String`, `Boolean`, `Null`, all numeric types, `T[]`, and object types whose fields are transferable). Functions, iterators, workers, thread pools, and promises are not transferable. Attempting to spawn a thunk that returns a non-transferable type is a compile-time error where statically detectable, and a runtime error otherwise.
+`T` must be a **transferable** type: JSON-compatible values (`String`, `Boolean`, `Null`, all numeric types, `T[]`, and object types whose fields are transferable). Functions and iterators are not transferable (worker and thread-pool handles are shared, not copied). Attempting to spawn a thunk that returns a non-transferable type is a compile-time error where statically detectable, and a runtime error otherwise.
 
 #### 24.2.1 Spawning
 
@@ -2584,11 +2584,11 @@ val results = await([() => work(1), () => work(2), () => work(3)].map(f => poolA
 
 `poolAsync` submits one thunk `() => T` to the pool and returns a `Promise<T>`; distribute an array of thunks by mapping over it (as above). The same `var`-capture restriction as `async` applies (§24.2.1).
 
-A thread pool is an opaque runtime value. It is not transferable across async boundaries.
+A thread pool is an opaque runtime value (the nominal `ThreadPool` type). Its handle is atomically reference-counted, so it can be shared with other threads.
 
 ### 24.6 Workers
 
-A worker (conceptually `Worker<Msg, Reply>`) is a long-lived OS thread that processes messages sequentially. It is the right primitive for stateful concurrency (shared counters, connection pools, caches) and for isolating long-running background tasks.
+A worker (the nominal opaque `Worker` type) is a long-lived OS thread that processes messages sequentially. It is the right primitive for stateful concurrency (shared counters, connection pools, caches) and for isolating long-running background tasks.
 
 #### 24.6.1 Construction
 
@@ -2596,7 +2596,7 @@ A worker (conceptually `Worker<Msg, Reply>`) is a long-lived OS thread that proc
 worker: <Msg, Reply>(
   (Msg) => Reply,
   () => Null
-) => Worker<Msg, Reply>
+) => Worker
 ```
 
 The first argument is the message handler. The second is a shutdown handler called once when `close()` is invoked. Both run on the worker's thread.
@@ -3598,7 +3598,7 @@ val parseAge = (input: String): Result<Int32, String> =>
 ### B.2 Known Gaps and Deferred Work
 
 - **`Float8` / `Float16`.** Listed in earlier drafts; not implemented. Only `Float32`/`Float64` exist.
-- **Nominal `ThreadPool` / `Worker<Msg,Reply>` types.** These remain opaque runtime values erased to `AnyVal` (§4.1, §24.1). (`Promise<T>` *is* now a first-class resolvable opaque type — §24.1, ADR-045 — so "forgot to `await`" is caught.)
+- **Parameterised `Worker<Msg, Reply>`.** `ThreadPool` and `Worker` are nominal opaque types (§24.1, ADR-132), but `Worker` carries no `Msg`/`Reply` parameters: the handler's message and reply types are not tracked through `request`/`message`.
 - **`Number` / `Iterable<T>` as resolvable names.** Conceptual only; use `AnyVal` or concrete families / `Iterator<T>`.
 - **Mutual tail-call optimisation.** Only direct self-recursive tail calls are optimised (§28.3).
 - **Bytecode or JIT target.** Native code via LLVM only.

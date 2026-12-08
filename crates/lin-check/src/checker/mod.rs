@@ -914,7 +914,8 @@ impl Checker {
         // `ThreadPool`, `std/event` its `Emitter`); identity is the declaration id, so two modules
         // declaring the same name stay distinct.
         if let lin_parse::ast::TypeExpr::Named(n, span) = body {
-            if n == "opaque" {
+            // A type actually named `opaque` that is in scope wins (it is an ordinary alias).
+            if n == "opaque" && self.env.lookup_type("opaque").is_none() {
                 if !self.allow_intrinsics {
                     return Err(Diagnostic::error(
                         *span,
@@ -927,7 +928,9 @@ impl Checker {
                         "an `opaque` type cannot take type parameters".to_string(),
                     ));
                 }
-                return Ok(Type::Opaque(Type::decl_id(name, &self.module_tag)));
+                let id = Type::decl_id(name, &self.module_tag);
+                Type::register_opaque_id(&id);
+                return Ok(Type::Opaque(id));
             }
         }
         let map_resolve_err = |(s, e, help): (Span, String, Option<String>)| {

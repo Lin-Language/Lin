@@ -1142,3 +1142,29 @@ fn test_opaque_alias_is_the_same_type() {
     let result = parse_and_check("type A = opaque\ntype B = A\nval f = (a: A): B => a");
     assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
 }
+
+#[test]
+fn test_user_type_named_opaque_is_an_ordinary_alias() {
+    let mut lexer = Lexer::new("type opaque = { \"a\": Int32 }\ntype Y = opaque\nval y: Y = { \"a\": 1 }", 0);
+    let tokens = lexer.tokenize();
+    let module = Parser::new(tokens).parse_module();
+    let result = Checker::new().check_module(&module);
+    assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+}
+
+#[test]
+fn test_is_on_untestable_opaque_is_rejected() {
+    let msg = error_messages("val f = (x: Regex | String): Boolean => x is Regex");
+    assert!(msg.contains("no runtime tag"), "got: {msg}");
+}
+
+#[test]
+fn test_same_named_opaque_types_display_distinctly() {
+    use lin_check::types::Type;
+    let a = Type::Opaque("ZzzHandle@aaaa".to_string());
+    let b = Type::Opaque("ZzzHandle@bbbb".to_string());
+    Type::register_opaque_id("ZzzHandle@aaaa");
+    assert_eq!(a.to_string(), "ZzzHandle");
+    Type::register_opaque_id("ZzzHandle@bbbb");
+    assert_ne!(a.to_string(), b.to_string());
+}

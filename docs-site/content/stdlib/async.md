@@ -29,7 +29,7 @@ type ThreadPool = opaque
 ```
 
 A bounded pool of worker threads, from `threadPool`. An opaque, nominal handle (it does not widen
-to `AnyVal`); it is not transferable across async boundaries.
+to `AnyVal`). The handle is atomically reference-counted, so it can be shared with other threads.
 
 #### `Worker`
 

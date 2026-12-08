@@ -1274,6 +1274,22 @@ impl Type {
         parts.join("/")
     }
 
+    /// Record a declared opaque type id (`Name@<tag>`) so `Display` can qualify it when another
+    /// opaque type with the same source name (from a different module) is also in play.
+    pub fn register_opaque_id(id: &str) {
+        OPAQUE_IDS.with(|m| {
+            m.borrow_mut().entry(Type::decl_display_name(id).to_string()).or_default().insert(id.to_string());
+        });
+    }
+
+    /// How an opaque type prints: the bare name, or `Name@<tag>` when two distinct opaque types
+    /// share that name (so a diagnostic never says "Handle vs Handle").
+    fn opaque_display(id: &str) -> String {
+        let name = Type::decl_display_name(id);
+        let ambiguous = OPAQUE_IDS.with(|m| m.borrow().get(name).is_some_and(|s| s.len() > 1));
+        if ambiguous { id.to_string() } else { name.to_string() }
+    }
+
     /// The source-level name of a declaration id (`Node@1a2b` -> `Node`), for diagnostics.
     pub fn decl_display_name(id: &str) -> &str {
         id.split_once('@').map_or(id, |(n, _)| n)
@@ -1445,6 +1461,7 @@ impl Type {
         SUM_ALIASES.with(|m| m.borrow_mut().clear());
         UNION_ALIASES.with(|m| m.borrow_mut().clear());
         RECORD_ALIASES.with(|m| m.borrow_mut().clear());
+        OPAQUE_IDS.with(|m| m.borrow_mut().clear());
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -1507,6 +1524,9 @@ impl Type {
 }
 
 thread_local! {
+    /// Declared opaque type ids grouped by source name (see `Type::register_opaque_id`).
+    static OPAQUE_IDS: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> =
+        RefCell::new(std::collections::HashMap::new());
     /// Resolved sum-type aliases (`type Ex = Num | Neg | Add`) → their discriminant lists, filled by
     /// the resolver and read by the sum gate (#163, ADR-099 item 8).
     /// A name maps to every discriminant list registered under it (two modules may each define
@@ -1628,7 +1648,7 @@ impl fmt::Display for Type {
             Type::Shared(inner) => write!(f, "Shared<{}>", inner),
             Type::Stream(inner) => write!(f, "Stream<{}>", inner),
             Type::Promise(inner) => write!(f, "Promise<{}>", inner),
-            Type::Opaque(name) => write!(f, "{}", Type::decl_display_name(name)),
+            Type::Opaque(name) => write!(f, "{}", Type::opaque_display(name)),
             // `TypeVar(u32::MAX)` is the dynamic `AnyVal` marker — render it as `AnyVal` (the former
             // `Json`; reset §2.5), not a raw id. Other ids are unresolved generic/inference variables;
             // they render as `?T<id>` so the LSP's `clean_type_string` can assign distinct positional
