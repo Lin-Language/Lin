@@ -772,12 +772,10 @@ impl Checker {
         for (id, ty) in fresh {
             match local.get(&id) {
                 // Keep the established binding when the new candidate is assignable to it
-                // (the narrower-item-widens-into-T case, e.g. UInt8 fields into an Int32 record).
-                Some(existing) if self.arg_compatible(&ty, existing) => {}
-                // Keep the established record binding when the candidate record OMITS a required
-                // field it has (the soundness guard above) — so the arg-compat gate rejects the
-                // deficient argument instead of silently rebinding `T` past it.
-                Some(existing) if Self::omits_required_field(&ty, existing) => {}
+                // (the narrower-item-widens-into-T case, e.g. UInt8 fields into an Int32 record)
+                // or omits a required field of it (the soundness guard above). The rule is shared
+                // with lin-ir's `merge_arg_subs` (compat::keep_established_binding).
+                Some(existing) if crate::compat::keep_established_binding(existing, &ty, Some(&self.env), self.lenient_json) => {}
                 _ => {
                     local.insert(id, ty.clone());
                     if id < 9000
@@ -788,34 +786,6 @@ impl Checker {
                     }
                 }
             }
-        }
-    }
-
-    /// True when `candidate` is an object that omits a required (non-nullable) field present in the
-    /// `existing` object binding — i.e. assigning `candidate` where `existing` is expected would be
-    /// the unsound width-OMISSION case (the value is missing a field the type requires). EXTRAS on
-    /// the candidate are fine (width subtyping); only a MISSING required field trips this. Non-object
-    /// pairs never trip it, so numeric/other conflicts keep their last-wins behaviour.
-    fn omits_required_field(candidate: &Type, existing: &Type) -> bool {
-        if let (
-            Type::Object { fields: cand_fields, .. },
-            Type::Object { fields: exist_fields, .. },
-        ) = (candidate, existing)
-        {
-            exist_fields.iter().any(|(key, exist_ty)| {
-                !cand_fields.contains_key(key) && !Self::type_includes_null(exist_ty)
-            })
-        } else {
-            false
-        }
-    }
-
-    /// True if `t` is `Null`, or a union that includes `Null` (an optional field type).
-    fn type_includes_null(t: &Type) -> bool {
-        match t {
-            Type::Null => true,
-            Type::Union(variants) => variants.iter().any(Self::type_includes_null),
-            _ => false,
         }
     }
 }

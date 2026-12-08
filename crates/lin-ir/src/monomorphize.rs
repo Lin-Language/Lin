@@ -305,27 +305,13 @@ fn erase_nonconcrete_typevars(ty: &Type) -> Type {
 
 /// Unify a generic `pattern` type against a concrete `actual` type, accumulating
 /// `TypeVar id -> concrete` bindings. Only quantified ids (≥ base) are recorded.
-/// True when `wide` is exactly `narrow | Null` (the only widening the two binding passes agree on).
-fn is_nullable_of(wide: &Type, narrow: &Type) -> bool {
-    matches!(wide, Type::Union(ms) if ms.len() == 2
-        && ms.iter().any(|m| matches!(m, Type::Null))
-        && ms.iter().any(|m| m == narrow))
-}
-
 fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
     match (pattern, actual) {
         (Type::TypeVar(id), t) if *id >= GENERIC_TV_BASE && *id != u32::MAX => {
-            // First-wins, except a later binding that WIDENS the first (`Int32` then
-            // `Int32 | Null`) replaces it — the same rule as the checker's `collect_type_subs`.
-            match subs.get(id) {
-                Some(Type::Union(_)) | None => {}
-                Some(prev) if is_nullable_of(t, prev) => {
-                    subs.insert(*id, t.clone());
-                    return;
-                }
-                _ => return,
-            }
-            subs.entry(*id).or_insert_with(|| t.clone());
+            // Within one unification the later binding wins (a `T | Null` is never narrowed back):
+            // the checker's rule, shared via `compat::rebind_type_var` so the passes cannot drift.
+            let next = lin_check::compat::rebind_type_var(subs.get(id), t);
+            subs.insert(*id, next);
         }
         (Type::Array(p), Type::Array(a)) => collect_subs(p, a, subs),
         (Type::Array(p), Type::FixedArray(ats)) => {
@@ -1076,7 +1062,13 @@ fn monomorphize_inner(
     let direct_callable_fn_slots = collect_direct_callable_fn_slots(module);
     let no_capture_fn_slots = collect_no_capture_fn_slots(module);
 
+    let mut bind_env = lin_check::env::TypeEnv::new();
+    for (id, params, body) in module.decls.iter().chain(imports.values().flat_map(|m| m.decls.iter())) {
+        bind_env.define_foreign_decl(id, params, body);
+    }
     let mut state = MonoState {
+        bind_env,
+        lenient_json: module.lenient_json,
         generics,
         aliases,
         specs: HashMap::new(),
@@ -1901,6 +1893,11 @@ fn rehome_stmt_slots(
 
 /// Mutable working state threaded through the rewrite/worklist passes.
 struct MonoState<'a> {
+    /// Type declarations of this module and its imports, for the checker-identical compatibility
+    /// rule used when merging generic argument bindings (`merge_arg_subs`).
+    bind_env: lin_check::env::TypeEnv,
+    /// The module's checker ran in trusted-stdlib `lenient_json` mode.
+    lenient_json: bool,
     /// Top-level generic functions, keyed by their `val` slot.
     generics: HashMap<usize, GenericFn>,
     /// Alias slot -> underlying generic slot (`val f = id`).
@@ -2339,9 +2336,9 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // Unify the generic signature against the concrete call types.
                     let mut subs: HashMap<u32, Type> = HashMap::new();
                     for (p, a) in params.iter().zip(args.iter()) {
-                        merge_arg_subs(&p.ty, &a.ty(), &mut subs);
+                        merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
                     }
-                    collect_subs(&ret_type, result_type, &mut subs);
+                    seed_subs(&ret_type, result_type, &mut subs);
 
                     // ITERABLE-UNION over a source with NO usable static element type. A combinator
                     // param of the form `T[] | Iterator | Stream` (the `for`/`while`/`map`/… iterable
@@ -2715,28 +2712,41 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     }
 }
 
+/// Seed bindings from the call's EXPECTED result type: only fills type parameters the arguments
+/// left unbound, never overrides one (the result type is a hint, not evidence — letting it widen
+/// or replace an argument's binding would corrupt `T`).
+fn seed_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
+    let mut fresh: HashMap<u32, Type> = HashMap::new();
+    collect_subs(pattern, actual, &mut fresh);
+    for (id, ty) in fresh {
+        subs.entry(id).or_insert(ty);
+    }
+}
+
 /// Unify one argument against its parameter and merge the bindings into `subs` with the checker's
-/// precedence (ADR-135, #476). The checker keeps an established binding when the later argument is
-/// assignable to it, and otherwise takes the later (wider) type, so `twoP(1, e)` with
-/// `e: Int32 | Error` binds `T = Int32 | Error` and `twoP(1, 2.5)` binds `T = Float64`. Plain
-/// first-wins here made the monomorphizer specialise at `T = Int32` while the checker (and the typed
-/// arguments) used the wider type, reading a boxed union/Float64 as a raw `Int32` (garbage).
-fn merge_arg_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
+/// precedence (ADR-135, #476): the SAME rule the checker applies across arguments
+/// (`compat::keep_established_binding`, evaluated against the module's type env and `lenient_json`
+/// flag, so `Named` aliases are compared structurally exactly as the checker does). An established
+/// binding survives a later argument assignable to it; otherwise the later argument wins. So
+/// `twoP(1, e)` with `e: Int32 | Error` binds `T = Int32 | Error`, and `twoP(1, 2.5)` binds
+/// `T = Float64`. Plain first-wins specialised at `T = Int32` while the typed arguments carried the
+/// wider type, reading a boxed union/Float64 as a raw `Int32` (garbage).
+fn merge_arg_subs(
+    pattern: &Type,
+    actual: &Type,
+    subs: &mut HashMap<u32, Type>,
+    env: &lin_check::env::TypeEnv,
+    lenient_json: bool,
+) {
     let mut fresh: HashMap<u32, Type> = HashMap::new();
     collect_subs(pattern, actual, &mut fresh);
     for (id, ty) in fresh {
         match subs.get(&id) {
-            None => {
-                subs.insert(id, ty);
-            }
             Some(prev) if *prev == ty => {}
-            // The later argument is assignable to the established binding: keep it.
-            Some(prev) if lin_check::compat::is_compatible(&ty, prev) => {}
-            // The established binding is assignable to the later (wider) argument: widen.
-            Some(prev) if lin_check::compat::is_compatible(prev, &ty) => {
+            Some(prev) if lin_check::compat::keep_established_binding(prev, &ty, Some(env), lenient_json) => {}
+            _ => {
                 subs.insert(id, ty);
             }
-            Some(_) => {}
         }
     }
 }
@@ -2792,9 +2802,9 @@ fn instantiate_generic_value_args(
                     if is_value_arg {
                         continue;
                     }
-                    merge_arg_subs(&p.ty, &a.ty(), &mut subs);
+                    merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
                 }
-                collect_subs(ret_type, result_type, &mut subs);
+                seed_subs(ret_type, result_type, &mut subs);
                 params.get(i).map(|p| subst_type(&p.ty, &subs))
             }
             None => match func.ty() {

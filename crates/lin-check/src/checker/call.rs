@@ -574,6 +574,25 @@ impl Checker {
     ) {
         use super::helpers::EmptyLiteralKind;
         for i in 0..typed_args.len().min(args.len()).min(params.len()) {
+            // A NON-empty record literal bound for a generic param that a LATER argument widened
+            // (`twoP({ "v": 1, "next": null }, l)` with `l: L`, so `T = L`) was typed bottom-up at its
+            // own narrower shape; passed as-is it would be read at `L`'s layout (#476). Re-check it
+            // against the settled param type so it is built at that type, as `val a: L = { .. }` is.
+            if matches!(&args[i], Expr::Object(fs, _, _) if !fs.is_empty())
+                && super::expr::type_mentions_generic_tv(&params[i])
+                && !super::expr::type_mentions_generic_tv(&concrete_params[i])
+            {
+                let arg_ty = typed_args[i].ty();
+                let target = concrete_params[i].clone();
+                if arg_ty != target && matches!(&arg_ty, Type::Object { .. }) && self.arg_compatible(&arg_ty, &target) {
+                    let snap = self.checker_state_snapshot();
+                    match self.check_expr(&args[i], &target) {
+                        Ok(t) => typed_args[i] = t,
+                        Err(_) => self.restore_checker_state(snap),
+                    }
+                }
+                continue;
+            }
             let Some(kind) = empty_literal_kind(&args[i]) else { continue };
             let declared = &params[i];
             let concrete = &concrete_params[i];

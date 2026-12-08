@@ -47267,6 +47267,68 @@ val main = (): Null =>
   print(toString(pair(1, 2.5)))
   print(toString(pair(1, s)))
   print(toString(pair(e, 1)))
+  null
+main()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "1|{\"type\": \"error\", \"message\": \"boom\"}",
+            "1|s",
+            "1.0|2.5",
+            "2.5|1.0",
+            "[1.0, 2.5]",
+            "[1, \"s\"]",
+            "[{\"type\": \"error\", \"message\": \"boom\"}, 1]",
+        ]
+    );
+}
+
+// ADR-135 (#476 review): the two binding passes must agree in every position — across a function
+// argument (`apply2`/`map2` with the #475 instantiation of `show`/`half`), through a recursive alias
+// (compatibility is evaluated against the type env, not env-less), and WITHIN one argument
+// (`rec2({ "x": 1, "y": 2.5 })`, the later field widens `T`).
+#[test]
+fn test_generic_bindings_agree_across_function_args_recursive_aliases_and_one_argument() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+
+type L = { "v": Int32, "next": L | Null }
+
+val twoP = <T>(a: T, b: T): String => "${toString(a)}|${toString(b)}"
+val apply2 = <T, R>(a: T, b: T, f: (T) => R): String => "${f(a)},${f(b)}"
+val map2 = <T>(a: T, b: T, f: (T) => T): T[] => [f(a), f(b)]
+val show = <T>(x: T): String => toString(x)
+val half = (x: Float64): Float64 => x / 2.0
+val rec2 = <T>(r: { "x": T, "y": T }): String => "${r["x"]}|${r["y"]}"
+val mkE = (): Int32 | Error => error("boom")
+
+val main = (): Null =>
+  print(apply2(1, 2.5, show))
+  print(toString(map2(1, 2.5, half)))
+  val l: L = { "v": 2, "next": { "v": 3, "next": null } }
+  print(twoP({ "v": 1, "next": null }, l))
+  print(twoP(l, { "v": 1, "next": null }))
+  print(rec2({ "x": 1, "y": 2.5 }))
+  val e = mkE()
+  print(rec2({ "x": 1, "y": e }))
+  null
+main()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "1.0,2.5",
+            "[0.5, 1.25]",
+            "{\"v\": 1, \"next\": null}|{\"v\": 2, \"next\": {\"v\": 3, \"next\": null}}",
+            "{\"v\": 2, \"next\": {\"v\": 3, \"next\": null}}|{\"v\": 1, \"next\": null}",
+            "1.0|2.5",
+            "1|{\"type\": \"error\", \"message\": \"boom\"}",
+        ]
+    );
+}
+
 // ADR-134: a generic function named as a call argument is instantiated at the use site against
 // the callee's expected function type. Before, it was eta-expanded over its own unbound type
 // parameter and silently miscompiled (`filter(xs, isBig)` gave `[]`, `map(xs, id)` gave nulls).
@@ -47301,16 +47363,6 @@ main()
     assert_eq!(
         output,
         vec![
-            "1|{\"type\": \"error\", \"message\": \"boom\"}",
-            "1|s",
-            "1.0|2.5",
-            "2.5|1.0",
-            "[1.0, 2.5]",
-            "[1, \"s\"]",
-            "[{\"type\": \"error\", \"message\": \"boom\"}, 1]",
-        ]
-    );
-}
             "[3, 1, 2]",
             "[3, 1, 2]",
             "[[\"b\", \"b\"], [\"a\", \"a\"]]",
