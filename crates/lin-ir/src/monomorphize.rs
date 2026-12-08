@@ -2812,7 +2812,7 @@ fn instantiate_generic_value_args(
                 _ => None,
             },
         };
-        let Some(Type::Function { params: exp_params, .. }) = expected else { continue };
+        let Some(Type::Function { params: exp_params, ret: exp_ret, .. }) = expected else { continue };
         let (g_params, g_ret, g_ty) = match state.generics.get(&gslot).map(|g| &g.func) {
             Some(f @ TypedExpr::Function { params, ret_type, .. }) => {
                 (params.clone(), ret_type.clone(), f.ty())
@@ -2834,8 +2834,19 @@ fn instantiate_generic_value_args(
         {
             continue;
         }
+        // The wrapper must return the callee's EXPECTED return type, not just the generic's
+        // substituted one: `id` passed where `(Int32) => Int32 | Null` is expected returns a boxed
+        // union there, so a raw `Int32` would be misread. Coerce when the expected type is concrete
+        // and the generic's result is assignable to it; leave the argument to the first-class-value
+        // diagnostic when it is not.
+        let exp_ret_concrete = !mentions_generic_tv(&exp_ret);
+        if exp_ret_concrete && *exp_ret != ret && !lin_check::compat::is_compatible(&ret, &exp_ret) {
+            continue;
+        }
         let span = args[i].span();
-        let lam_params: Vec<TypedParam> = (0..g_params.len())
+        // The lambda takes EVERY expected parameter (the generic consumes the leading ones), so its
+        // type is exactly the expected function type.
+        let lam_params: Vec<TypedParam> = (0..exp_params.len())
             .map(|k| {
                 let sl = state.next_slot;
                 state.next_slot += 1;
@@ -2844,9 +2855,10 @@ fn instantiate_generic_value_args(
             .collect();
         let call_args: Vec<TypedExpr> = lam_params
             .iter()
+            .take(g_params.len())
             .map(|p| TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span })
             .collect();
-        let body = TypedExpr::Call {
+        let call = TypedExpr::Call {
             func: Box::new(TypedExpr::LocalGet { slot: gslot, ty: g_ty, span }),
             args: call_args,
             result_type: ret.clone(),
@@ -2854,11 +2866,19 @@ fn instantiate_generic_value_args(
             partial: false,
             span,
         };
+        let (body, lam_ret) = if exp_ret_concrete && *exp_ret != ret {
+            (
+                TypedExpr::Coerce { span, from: ret.clone(), to: (*exp_ret).clone(), expr: Box::new(call) },
+                (*exp_ret).clone(),
+            )
+        } else {
+            (call, ret)
+        };
         let mut lam = TypedExpr::Function {
             name: None,
             params: lam_params,
             body: Box::new(body),
-            ret_type: ret,
+            ret_type: lam_ret,
             captures: vec![],
             span,
             lambda_id: 0,
