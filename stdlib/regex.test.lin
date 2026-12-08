@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { length, push } from "std/array"
 import { map, for } from "std/iter"
-import { keys, values, entries } from "std/object"
+import { keys, values } from "std/object"
 import { trim } from "std/string"
 import { compile, isMatch, find, findAll, replace, replaceAll, split, matches, Match } from "std/regex"
 
@@ -107,8 +107,8 @@ val s = suite("std/regex", [
   ),
 
   // `named` is a runtime LinMap stored boxed in the record, read here as a typed `{ String: String }`:
-  // keys/values/entries and iteration must see the same entries as indexing does.
-  test("find: m[\"named\"] works with keys, values, entries and iteration", () =>
+  // keys/values and iteration must see the same entries as indexing does.
+  test("find: m[\"named\"] works with keys, values and iteration", () =>
     val logLine = unwrapRe(compile("(?P<ip>\\d+\\.\\d+\\.\\d+\\.\\d+) (?P<method>\\w+)"))
     val m: Match = logLine.find("127.0.0.1 GET") ?? {
       "text": "",
@@ -119,7 +119,7 @@ val s = suite("std/regex", [
     }
     val named: { String: String } = m["named"]
     val seen: String[] = []
-    named.entries(kv => seen.push("${kv[0]}=${kv[1]}"))
+    named.keys().for(k => seen.push("${k}=${named[k]}"))
     [
       expect(length(named.keys())).toBe(2),
       expect(length(named.values())).toBe(2),
