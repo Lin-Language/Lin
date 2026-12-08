@@ -47227,3 +47227,50 @@ print(label(null))
         }
     }
 }
+
+/// #470 (review): a `Null`-typed arm value that is PRODUCED (a call returning `Null`, a generic identity narrowed to `Null`)
+/// rather than a `null` literal or a `Null`-narrowed read, merging into a nullable sum / nullable record result, took the same
+/// declared-Boxed-vs-NullableSumNode panic. The lowerer now widens it explicitly at the merge.
+#[test]
+fn test_a_null_producing_call_merges_into_a_nullable_sum_and_record() {
+    let sum = r#"import { print } from "std/io"
+type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
+val mkNull = (): Null => null
+val viaCall = (p: T2): T2 =>
+  match p
+    is Null => mkNull()
+    else => p
+val idG = <X>(x: X): X => x
+val viaGen = (p: T2): T2 =>
+  match p
+    is Null => idG(p)
+    else => p
+val a: T2 = { "kind": "a", "v": 1 }
+print(if viaCall(a) == null then "null" else "val")
+print(if viaCall(null) == null then "null" else "val")
+print(if viaGen(a) == null then "null" else "val")
+print(if viaGen(null) == null then "null" else "val")
+"#;
+    let rec = r#"import { print } from "std/io"
+type R = { "kind": "a", "v": Int32 } | Null
+val mkNull = (): Null => null
+val viaCall = (p: R): R =>
+  match p
+    is Null => mkNull()
+    else => p
+val viaIf = (p: R, c: Boolean): R => if c then mkNull() else p
+val a: R = { "kind": "a", "v": 1 }
+print(if viaCall(a) == null then "null" else "val")
+print(if viaCall(null) == null then "null" else "val")
+print(if viaIf(a, true) == null then "null" else "val")
+print(if viaIf(a, false) == null then "null" else "val")
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(sum, asan, asan) {
+            assert_eq!(output, vec!["val", "null", "val", "null"]);
+        }
+        if let Some(output) = run_asan_case(rec, asan, asan) {
+            assert_eq!(output, vec!["val", "null", "null", "val"]);
+        }
+    }
+}
