@@ -4,8 +4,9 @@
 //!
 //! These primitives cannot be written in Lin (block-compression rotates, OS entropy pool); the
 //! whole module lowers here. Buffer arguments and results are the runtime's packed `UInt8[]`
-//! representation (a flat `LinArray` with `elem_tag == TAG_UINT8`), declared `Json` on the foreign
-//! side and annotated `UInt8[]` in the Lin wrapper. `=> String` returns are a bare `LinString*`
+//! representation (a flat `LinArray` with `elem_tag == TAG_UINT8`), declared `UInt8[]` on the
+//! foreign side: a `=> UInt8[]` result is the bare `LinArray*`, not a boxed `TaggedVal(Array)`
+//! (see `make_byte_buf`). `=> String` returns are a bare `LinString*`
 //! (cf. `lin_process_cwd`), NOT a boxed `TaggedVal(Str)`. Errors use the canonical
 //! `{ "type":"error", "message":... }` tagged object.
 //!
@@ -15,10 +16,10 @@
 //! handing a raw pointer across the FFI boundary and reuses the proven, ASan-clean registry
 //! pattern (no `Box::into_raw`/`from_raw` lifetime hazards).
 
-use crate::array::{lin_array_length, lin_flat_array_alloc_u8, lin_flat_array_push_u8, LinArray};
+use crate::array::{lin_array_length, lin_flat_array_alloc_u8, LinArray};
 use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
 use crate::tagged::{
-    alloc_tagged, lin_box_int64, TaggedVal, TAG_ARRAY, TAG_INT8, TAG_UINT8,
+    lin_box_int64, TaggedVal, TAG_ARRAY, TAG_INT8, TAG_UINT8,
 };
 
 use std::collections::HashMap;
