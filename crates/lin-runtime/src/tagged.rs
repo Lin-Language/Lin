@@ -332,22 +332,31 @@ pub unsafe extern "C" fn lin_unbox_int64(p: *const u8) -> i64 {
     (*(p as *const TaggedVal)).payload as i64
 }
 
+/// Is `tag` one of the integer tags (the ones `crate::decode::num_as_i128` decodes exactly)?
+#[inline]
+fn is_int_tag(tag: u8) -> bool {
+    matches!(
+        tag,
+        TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 | TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64
+    )
+}
+
 /// Does the integer boxed in `p` (any integer tag) fit the target integer type `kind`?
 /// `kind`: 0=Int8 1=Int16 2=Int32 3=Int64 4=UInt8 5=UInt16 6=UInt32 7=UInt64. Used by the AnyVal->sum
 /// projector so a payload is range-checked instead of silently truncated to the field width (#429).
-/// Signed tags carry a sign-extended payload; unsigned tags (and TAG_INT64, which also holds the
-/// zero-extended UInt8/16/32) are read as the tag says. A non-integer tag returns 0.
+/// The value is decoded by `crate::decode::num_as_i128` (narrow tags truncated to their own width,
+/// unsigned zero-extended). A null pointer or non-integer tag returns 0. The generated code handles
+/// the common cases inline by tag and only calls this when the tag does not decide it (#440).
 #[no_mangle]
 pub unsafe extern "C" fn lin_tagged_int_fits(p: *const u8, kind: u32) -> u8 {
     if p.is_null() {
         return 0;
     }
     let tv = &*(p as *const TaggedVal);
-    let v: i128 = match tv.tag {
-        TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 => tv.payload as i64 as i128,
-        TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64 => tv.payload as i128,
-        _ => return 0,
-    };
+    if !is_int_tag(tv.tag) {
+        return 0;
+    }
+    let v = crate::decode::num_as_i128(tv.tag, tv.payload);
     let (lo, hi): (i128, i128) = match kind {
         0 => (i8::MIN as i128, i8::MAX as i128),
         1 => (i16::MIN as i128, i16::MAX as i128),
@@ -356,9 +365,27 @@ pub unsafe extern "C" fn lin_tagged_int_fits(p: *const u8, kind: u32) -> u8 {
         4 => (0, u8::MAX as i128),
         5 => (0, u16::MAX as i128),
         6 => (0, u32::MAX as i128),
-        _ => (0, u64::MAX as i128),
+        7 => (0, u64::MAX as i128),
+        other => {
+            debug_assert!(false, "lin_tagged_int_fits: unknown kind {other}");
+            return 0;
+        }
     };
     (v >= lo && v <= hi) as u8
+}
+
+/// Is the value boxed in `p` the integer `lit`? For an integer-literal field type (`IntLit(n)`),
+/// which accepts only that value.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_int_is(p: *const u8, lit: i64) -> u8 {
+    if p.is_null() {
+        return 0;
+    }
+    let tv = &*(p as *const TaggedVal);
+    if !is_int_tag(tv.tag) {
+        return 0;
+    }
+    (crate::decode::num_as_i128(tv.tag, tv.payload) == lit as i128) as u8
 }
 
 /// Unbox a UInt64 value (assumes tag is TAG_UINT64).
@@ -1581,5 +1608,89 @@ pub(crate) unsafe fn string_map_shape(tagged: *const u8, exclude_error: bool) ->
         }
         TAG_SUMNODE => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod int_range_tests {
+    use super::*;
+
+    /// Integer-range rule independent of `lin_tagged_int_fits`: the box's value as i128 against the
+    /// kind's bounds. The generated inline check (always-fits tag mask + TAG_INT32/INT64 bounds compare)
+    /// must agree with this for every tag the compiler can produce, and so must the slow-path function.
+    fn bounds(kind: u32) -> (i128, i128) {
+        match kind {
+            0 => (i8::MIN as i128, i8::MAX as i128),
+            1 => (i16::MIN as i128, i16::MAX as i128),
+            2 => (i32::MIN as i128, i32::MAX as i128),
+            3 => (i64::MIN as i128, i64::MAX as i128),
+            4 => (0, u8::MAX as i128),
+            5 => (0, u16::MAX as i128),
+            6 => (0, u32::MAX as i128),
+            _ => (0, u64::MAX as i128),
+        }
+    }
+
+    #[test]
+    fn fits_agrees_with_the_value_for_every_scalar_boxer_and_kind() {
+        let samples: [i128; 15] = [
+            0, 1, -1, 127, 128, -128, -129, 255, 256, 32767, 65536, 2147483647, 2147483648, -2147483649, 4294967296,
+        ];
+        unsafe {
+            for kind in 0..8u32 {
+                let (lo, hi) = bounds(kind);
+                for &v in &samples {
+                    // The boxers the compiler uses: Int8/16/32 -> TAG_INT32 (sign-extended),
+                    // UInt8/16/32 and Int64 -> TAG_INT64, UInt64 -> TAG_UINT64.
+                    if v >= i32::MIN as i128 && v <= i32::MAX as i128 {
+                        let p = lin_box_int32(v as i32);
+                        assert_eq!(lin_tagged_int_fits(p, kind) != 0, v >= lo && v <= hi, "int32 {v} kind {kind}");
+                    }
+                    if v >= i64::MIN as i128 && v <= i64::MAX as i128 {
+                        let p = lin_box_int64(v as i64);
+                        assert_eq!(lin_tagged_int_fits(p, kind) != 0, v >= lo && v <= hi, "int64 {v} kind {kind}");
+                    }
+                    if v >= 0 {
+                        let p = lin_box_uint64(v as u64);
+                        assert_eq!(lin_tagged_int_fits(p, kind) != 0, v >= lo && v <= hi, "uint64 {v} kind {kind}");
+                    }
+                }
+                // A UInt64 above i64::MAX fits only UInt64.
+                let big = lin_box_uint64(u64::MAX);
+                assert_eq!(lin_tagged_int_fits(big, kind) != 0, kind == 7, "u64::MAX kind {kind}");
+            }
+            // A null pointer never fits.
+            assert_eq!(lin_tagged_int_fits(std::ptr::null(), 2), 0);
+        }
+    }
+
+    #[test]
+    fn narrow_tags_are_read_at_their_own_width() {
+        // Flat-array element tags (no scalar boxer produces them): the value is the payload truncated
+        // to the tag's width, sign-extended for the signed tags.
+        unsafe {
+            let i8_m1 = alloc_tagged(TAG_INT8, 0xFF);
+            assert_eq!(lin_tagged_int_fits(i8_m1, 0), 1);
+            assert_eq!(lin_tagged_int_fits(i8_m1, 4), 0, "Int8 -1 does not fit UInt8");
+            let u32_big = alloc_tagged(TAG_UINT32, 70000);
+            assert_eq!(lin_tagged_int_fits(u32_big, 1), 0, "UInt32 70000 does not fit Int16");
+            assert_eq!(lin_tagged_int_fits(u32_big, 6), 1);
+            assert_eq!(lin_tagged_int_fits(u32_big, 2), 1);
+        }
+    }
+
+    #[test]
+    fn int_is_handles_negative_literals_and_uint64() {
+        unsafe {
+            assert_eq!(lin_tagged_int_is(lin_box_int32(-5), -5), 1);
+            assert_eq!(lin_tagged_int_is(lin_box_int32(-5), 5), 0);
+            assert_eq!(lin_tagged_int_is(lin_box_int64(-5_000_000_000), -5_000_000_000), 1);
+            assert_eq!(lin_tagged_int_is(lin_box_int64(i64::MIN), i64::MIN), 1);
+            assert_eq!(lin_tagged_int_is(lin_box_uint64(5), 5), 1);
+            // u64::MAX is not -1: no wraparound.
+            assert_eq!(lin_tagged_int_is(lin_box_uint64(u64::MAX), -1), 0);
+            assert_eq!(lin_tagged_int_is(lin_box_uint64(1u64 << 63), i64::MIN), 0);
+            assert_eq!(lin_tagged_int_is(std::ptr::null(), 0), 0);
+        }
     }
 }

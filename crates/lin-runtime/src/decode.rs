@@ -464,7 +464,7 @@ unsafe fn num_as_f64(tag: u8, payload: u64) -> f64 {
 
 /// Integer value of any numeric tag, sign-extending the narrow signed tags and zero-extending
 /// the unsigned ones. A float-tagged value truncates (callers check integrality first).
-unsafe fn num_as_i128(tag: u8, payload: u64) -> i128 {
+pub(crate) unsafe fn num_as_i128(tag: u8, payload: u64) -> i128 {
     match tag {
         TAG_FLOAT32 | TAG_FLOAT64 => tagged_as_f64(tag, payload) as i128,
         TAG_UINT64 => payload as u128 as i128,

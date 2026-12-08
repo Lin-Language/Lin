@@ -9555,6 +9555,67 @@ val show = (i: Item): Int64 => match i
 }
 
 #[test]
+fn test_narrowing_anyval_to_a_sum_checks_integer_literal_fields() {
+    // #440: an integer-literal field accepts only that value (it used to accept any integer).
+    let hdr = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "ver": 1 }
+type Item = A | B
+val show = (i: Item): String => match i
+  is A => toString(i["n"])
+  is B => toString(i["ver"])
+"#;
+    let lit = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"b\", \"ver\": 2 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
+    assert!(lit.contains("field \"ver\" of variant \"b\" must be the integer 1"), "unexpected error: {lit}");
+    let ok = run(&format!(
+        "{hdr}val a: AnyVal = {{ \"k\": \"a\", \"n\": -2147483648 }}\nval d: AnyVal = {{ \"k\": \"b\", \"ver\": 1 }}\nval ia: Item = a\nval id: Item = d\nprint(show(ia))\nprint(show(id))\n"
+    ));
+    assert_eq!(ok, vec!["-2147483648", "1"]);
+}
+
+#[test]
+fn test_narrowing_anyval_to_a_sum_range_check_slow_and_inline_paths_agree() {
+    // #440: the tag decides the common cases inline (TAG_INT32 / TAG_INT64 payload bounds); a UInt64
+    // source takes the runtime slow path. Both must give the same answer.
+    let hdr = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type S16 = { "k": "s16", "v": Int16 }
+type U8 = { "k": "u8", "v": UInt8 }
+type W = { "k": "w", "v": Int64 }
+type L = { "k": "l", "v": -3 }
+type T = { "k": "t", "s": String }
+type Item = S16 | U8 | W | L | T
+val show = (i: Item): Int64 => match i
+  is S16 => i["v"]
+  is U8 => i["v"]
+  is W => i["v"]
+  is L => i["v"]
+  is T => 0
+"#;
+    let narrow = |body: &str| format!("{hdr}{body}\nval e: Item = j\nprint(\"unreachable\")\n");
+    // UInt32 source (boxed as TAG_INT64) into an Int16 field: inline bounds compare rejects it.
+    let u32_into_i16 = run_expect_err(&narrow("val u: UInt32 = 70000\nval j: AnyVal = { \"k\": \"s16\", \"v\": u }"));
+    assert!(u32_into_i16.contains("field \"v\" of variant \"s16\" is out of range for Int16"), "{u32_into_i16}");
+    // Narrow signed source (Int8 -1, boxed TAG_INT32) into an unsigned field.
+    let i8_into_u8 = run_expect_err(&narrow("val n: Int8 = -1\nval j: AnyVal = { \"k\": \"u8\", \"v\": n }"));
+    assert!(i8_into_u8.contains("is out of range for UInt8"), "{i8_into_u8}");
+    // UInt64 above i64::MAX (TAG_UINT64: runtime slow path) into Int64.
+    let u64_into_i64 = run_expect_err(&narrow("val u: UInt64 = 18446744073709551615\nval j: AnyVal = { \"k\": \"w\", \"v\": u }"));
+    assert!(u64_into_i64.contains("is out of range for Int64"), "{u64_into_i64}");
+    // Negative integer literal field: inline compare rejects a different value.
+    let lit_bad = run_expect_err(&narrow("val j: AnyVal = { \"k\": \"l\", \"v\": 3 }"));
+    assert!(lit_bad.contains("field \"v\" of variant \"l\" must be the integer -3"), "{lit_bad}");
+    let ok = run(&format!(
+        "{hdr}val u32: UInt32 = 32767\nval i8: Int8 = 127\nval u64: UInt64 = 5\nval a: AnyVal = {{ \"k\": \"s16\", \"v\": u32 }}\nval b: AnyVal = {{ \"k\": \"u8\", \"v\": i8 }}\nval c: AnyVal = {{ \"k\": \"w\", \"v\": u64 }}\nval d: AnyVal = {{ \"k\": \"l\", \"v\": -3 }}\nval f: AnyVal = {{ \"k\": \"t\", \"s\": \"yes\" }}\nval ia: Item = a\nval ib: Item = b\nval ic: Item = c\nval id: Item = d\nval iff: Item = f\nprint(toString(show(ia)))\nprint(toString(show(ib)))\nprint(toString(show(ic)))\nprint(toString(show(id)))\nprint(toString(show(iff)))\n"
+    ));
+    assert_eq!(ok, vec!["32767", "127", "5", "-3", "0"]);
+}
+
+
+#[test]
 fn test_narrowing_anyval_to_a_sum_checks_payload_and_children() {
     // #412: scalar payload fields are tag-checked, a missing required child is reported by name
     // (not blamed on the discriminant), and there is no fake `0:0` location.
