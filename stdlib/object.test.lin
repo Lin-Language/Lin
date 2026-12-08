@@ -760,6 +760,40 @@ val resultSuite = suite("std/object", [
     expect(isNull(error("x"))).toBe(false)
   ]),
 
+  // The predicates are generic (`<T>(x: T)`), so they must also work as plain function values.
+  test("isError / isOk / isNull as filter callbacks over a T | Error array", () =>
+    val xs: (Int32 | Error)[] = [
+      1,
+      error("a"),
+      2,
+      error("b")
+    ]
+    [
+      expect(length(xs.filter(isError))).toBe(2),
+      expect(length(xs.filter(isOk))).toBe(2)
+    ]
+  ),
+
+  test("isNull as a filter callback over a T | Null array", () =>
+    val xs: (String | Null)[] = [
+      "a",
+      null,
+      "b",
+      null,
+      null
+    ]
+    [expect(length(xs.filter(isNull))).toBe(3)]
+  ),
+
+  test("isEmpty as a filter callback over strings and arrays", () =>
+    val ss = ["", "a", "", "bc"]
+    val aa: Int32[][] = [[], [1], [], [2, 3]]
+    [
+      expect(length(ss.filter(isEmpty))).toBe(2),
+      expect(length(aa.filter(isEmpty))).toBe(2)
+    ]
+  ),
+
   // ── unwrapOr over T | Error ──────────────────────────────────────────────
   test("unwrapOr passes the success value through (T | Error)", () =>
     val a: Int32 = unwrapOr(parsePort("80"), 1234)
