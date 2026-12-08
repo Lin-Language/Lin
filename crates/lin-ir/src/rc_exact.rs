@@ -867,7 +867,7 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
             // running code: a closure, a stream, an iterator or a handle it is given. An unaudited one may do anything.
             let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
             let runs_code = args.iter().any(|a| match func.temp_types.get(a) {
-                Some(t) => matches!(t, Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(_)),
+                Some(t) => matches!(t, Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..)),
                 None => true,
             });
             let handed = args.iter().enumerate().any(|(k, a)| cx.rep(*a) == rc && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);

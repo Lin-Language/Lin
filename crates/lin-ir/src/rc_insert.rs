@@ -869,7 +869,7 @@ pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide:
             let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
             let g = pointer_aliases(func, container);
             let handed = args.iter().enumerate().any(|(k, a)| g.contains(a) && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
-            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(|t| matches!(t, Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(_))));
+            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(|t| matches!(t, Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..))));
             handed || (runs_code && (!local || args.iter().any(|a| g.contains(a))))
         }
         _ => false,
