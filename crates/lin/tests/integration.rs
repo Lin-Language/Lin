@@ -47148,6 +47148,46 @@ print(toString(total))
     }
 }
 
+#[test]
+fn test_sealed_record_array_conversions_are_clean_under_asan() {
+    // Packed sealed-record arrays crossing to and from their boxed-element form (`SealedArrayBox`):
+    // reverse / partition / chunk / concat / slice build new arrays or pass the same one through. The
+    // ownership pass models these conversions (a fresh +1, or a pinned alias for an `AnyVal[]` target) and
+    // the exact verifier follows them; ASan + LSan catch a leak or double free.
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, reduce, concat } from "std/iter"
+import { push, length, reverse, partition, chunk, slice } from "std/array"
+
+type Pt = { "x": Int32, "y": Int32 }
+
+val mk = (n: Int32): Pt[] =>
+  var a: Pt[] = []
+  range(0, n).for(i => a.push({ "x": i, "y": i * 2 }))
+  a
+
+val store = (i: Int32): Int32 =>
+  val ps = mk(i % 5 + 1)
+  val r = reverse(ps)
+  val parts = partition(ps, (p: Pt, k: Int32) => p["x"] % 2 == 0)
+  val chunks = chunk(ps, 2)
+  val both = concat(ps, r)
+  val sl = slice(both, 0, 2)
+  val kept: Pt[][] = []
+  kept.push(ps)
+  kept.push(r)
+  length(r) + length(parts[0]) + length(parts[1]) + length(chunks) + length(both) + length(sl) + length(kept) + r.reduce(0, (s: Int32, p: Pt, k: Int32) => s + p["y"])
+var t = 0
+range(0, 40).for(i => t = t + store(i))
+print(toString(t))
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["1032"]);
+        }
+    }
+}
+
 /// #459: a sealed record read through a runtime key returns a fresh +1 box (codegen clones the slot of the
 /// materialised map). The exact ownership verifier must model it as owned, and the box must not leak. Every key is a
 /// genuine runtime value (a parameter or a `var`), so each read stays an `Index` through to codegen

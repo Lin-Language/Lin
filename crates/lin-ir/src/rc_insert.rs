@@ -503,7 +503,7 @@ fn is_value_ty(ty: &Type) -> bool {
 }
 
 fn is_alias_coerce(from_ty: &Type, to_ty: &Type) -> bool {
-    conv::plan(from_ty, to_ty).is_none() && managed_ty(from_ty) && managed_ty(to_ty)
+    conv::aliases_source(from_ty, to_ty) && managed_ty(from_ty) && managed_ty(to_ty)
 }
 
 /// Module-wide facts the tables need besides the instruction itself.
@@ -578,6 +578,9 @@ impl Cx<'_> {
 ///   to the lowerer.
 /// * The projections (`AnonObjectProject`, `SealedRecordReproject`, `FlatArrayRestride`,
 ///   `NestedArrayReproject`) build a fresh value from a borrowed source.
+/// * `SealedArrayBox` builds a new array (`Fresh`: a retained keep-packed buffer, a rebuild or a tagged copy) except
+///   for a packed sealed array handed to an `AnyVal[]`, which is the SAME array (`conv::aliases_source`, an alias like
+///   an identity coerce, so it never reaches this table).
 fn conv_def(cx: &Cx, src: Temp, src_is_class: bool, from: &Type, to: &Type) -> Option<Def> {
     use conv::{ConvKind::*, Ownership::*};
     let p = conv::convert(from, to)?;
@@ -602,6 +605,8 @@ fn conv_def(cx: &Cx, src: Temp, src_is_class: bool, from: &Type, to: &Type) -> O
         (Unbox, Borrowed) if src_is_class => Some(Def::View(src)),
         (Unbox, Borrowed) => None,
         (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
+        // a packed sealed array to/from its boxed-element form builds a new array (a retain of the keep-packed buffer, a rebuild or a tagged copy)
+        (SealedArrayBox, Fresh) if managed_ty(from) => Some(Def::Owned),
         _ => None,
     }
 }
@@ -638,7 +643,7 @@ fn owner_boxes(func: &LinFunction, box_parent: &HashMap<Temp, Temp>) -> HashSet<
         }
         match i {
             Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
-            Instruction::Coerce { dst, src, from_ty, to_ty } if conv::plan(from_ty, to_ty).is_none() => uf.union(*dst, *src),
+            Instruction::Coerce { dst, src, from_ty, to_ty } if conv::aliases_source(from_ty, to_ty) => uf.union(*dst, *src),
             Instruction::Phi { dst, incomings, .. } => {
                 for (t, _) in incomings {
                     uf.union(*dst, *t);
@@ -769,7 +774,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
         for i in &b.instructions {
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
-                Instruction::Coerce { dst, src, from_ty, to_ty } if conv::plan(from_ty, to_ty).is_none() => uf.union(*dst, *src),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if conv::aliases_source(from_ty, to_ty) => uf.union(*dst, *src),
                 _ => {}
             }
         }
@@ -811,7 +816,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
                             Instruction::CallIntrinsic { intrinsic, .. } => format!(" {intrinsic:?}"),
                             _ => String::new(),
                         };
-                        eprintln!("[rc-why] alias-box blocked by {why} :: {head}{extra}");
+                        eprintln!("[rc-why] alias-box blocked by {why} :: {head}{extra} in {}", func.name.as_deref().unwrap_or("?"));
                     }
                     continue 'ubox;
                 }
@@ -1993,6 +1998,14 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     }
     stats.classes += n;
     for c in &classes {
+        if why_on() {
+            // which array classes the pass leaves to the lowerer, and why (`LIN_RC_INSERT_WHY=1`)
+            if let (Some(why), Some(ty)) = (c.bad, c.rep.and_then(|r| func.temp_types.get(&r))) {
+                if matches!(ty, Type::Array(_) | Type::FixedArray(_)) {
+                    eprintln!("[rc-bad] {} :: {} :: {}", func.name.as_deref().unwrap_or("?"), why, format!("{ty:?}").chars().take(70).collect::<String>());
+                }
+            }
+        }
         if c.is_union {
             stats.union_classes += 1;
             if c.bad.is_none() {

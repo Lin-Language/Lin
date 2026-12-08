@@ -23,7 +23,7 @@ mod expr;
 mod call;
 mod combinator;
 mod conv;
-pub use conv::{map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
+pub use conv::{aliases_source, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
 mod func;
 pub use func::cell_content_kind;

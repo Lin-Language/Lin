@@ -214,7 +214,7 @@ fn build_classes(func: &LinFunction) -> Classes {
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => c.union(*dst, *src),
                 Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if conv::plan(from_ty, to_ty).is_none() && is_tracked_ty(from_ty) && is_tracked_ty(to_ty) =>
+                    if conv::aliases_source(from_ty, to_ty) && is_tracked_ty(from_ty) && is_tracked_ty(to_ty) =>
                 {
                     c.union(*dst, *src)
                 }
@@ -736,16 +736,15 @@ fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option
     if !is_tracked_ty(to) || crate::repr::sum_type_eligible(from) || crate::lower::is_nullable_sum(from) || crate::lower::is_nullable_sum(to) {
         return None;
     }
+    if conv::aliases_source(from, to) {
+        return None; // an alias class (identity, or a sealed array passed through as an `AnyVal[]`)
+    }
     match conv::convert(from, to) {
         None => None, // identity: handled as an alias class
         Some(p) => match p.result {
             // The box of a flat `Scalar | Null` carries no heap payload (a cached/immortal scalar box,
             // or null): nothing for the lowerer to release, so it is not tracked.
             conv::Ownership::Fresh if p.kind == conv::ConvKind::FlatUnionBox => None,
-            // A packed-record array to/from its boxed-element form copies or forwards depending on
-            // the element layout (a heap-field record array is already boxed), so the table's `Fresh`
-            // is not an IR fact; the copy is not followed.
-            conv::Ownership::Fresh if p.kind == conv::ConvKind::SealedArrayBox => None,
             conv::Ownership::Fresh => Some(Acct::Held(1)),
             // An unbox that aliases the payload of a box this function owns: if the box's shell is
             // later freed alone, the payload reference moves here (see `Acct::Alias`).
@@ -984,7 +983,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     define(cx, &mut st, *dst, Acct::Shell, block, sink);
                     continue;
                 }
-                if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box | conv::ConvKind::SealedArrayBox)) && is_concrete_rc_ty(from_ty) {
+                if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && is_concrete_rc_ty(from_ty) {
                     st.remove(&cx.rep(*src));
                 }
                 // Unboxing a union to a scalar reads the value out; a scalar box is cached/immortal, so
