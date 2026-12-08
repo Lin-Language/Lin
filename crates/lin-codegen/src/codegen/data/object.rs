@@ -2092,12 +2092,40 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// For a boxed integer at `tagged` (tag already known to be an integer tag): `(is_i32_or_i64, value)`
+    /// where `value` is the payload as an i64 -- a `TAG_INT32` payload is sign-extended from its low 32
+    /// bits (what `num_as_i128` does), a `TAG_INT64` payload is taken whole. Every scalar boxer produces
+    /// only these two tags (Int8/16/32 -> `lin_box_int32` sign-extended; UInt8/16/32 and Int64 ->
+    /// `lin_box_int64`; UInt64 -> `lin_box_uint64`), so the other integer tags (flat-array element
+    /// tags) and UInt64 take the runtime-call slow path.
+    fn emit_boxed_int_inline(
+        &mut self,
+        tagged: inkwell::values::PointerValue<'ctx>,
+    ) -> (inkwell::values::IntValue<'ctx>, inkwell::values::IntValue<'ctx>) {
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let tag = self.builder.load(i8_ty, tagged, "sumproj_itag").into_int_value();
+        let payload_p = unsafe { self.builder.gep(i8_ty, tagged, &[i64_ty.const_int(8, false)], "sumproj_ipayp") };
+        let payload = self.builder.load(i64_ty, payload_p, "sumproj_ipay").into_int_value();
+        let is32 = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_INT32 as u64, false), "sumproj_iis32");
+        let is64 = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_INT64 as u64, false), "sumproj_iis64");
+        let lo32 = self.builder.int_truncate(payload, i32_ty, "sumproj_ilo32");
+        let ext32 = self.builder.int_s_extend(lo32, i64_ty, "sumproj_iext32");
+        let value = self.builder.select(is32, ext32, payload, "sumproj_ival").into_int_value();
+        let either = self.builder.or(is32, is64, "sumproj_iok");
+        (either, value)
+    }
+
     /// After the tag check passed: reject an integer that does not fit the field's width instead of
     /// silently truncating it (#429). The tag decides the common cases INLINE (no runtime call): a tag
-    /// whose whole range fits the target (`sumproj_int_always_fits_mask`), or a `TAG_INT64` payload
-    /// compared against the target's bounds. Only the remaining cases (an unsigned tag wider than the
-    /// target, a narrow signed tag against a narrower or unsigned target) call `lin_tagged_int_fits`.
-    /// (A sum with an `Int32 | Null` field is not a `*SumNode` sum, so this projector never sees one.)
+    /// whose whole range fits the target (`sumproj_int_always_fits_mask`), or a `TAG_INT32` /
+    /// `TAG_INT64` payload compared against the target's bounds (`emit_boxed_int_inline`). Only the
+    /// remaining cases (UInt64, the flat-array element tags) call `lin_tagged_int_fits`, which must
+    /// agree with the inline path (tested). (A sum with an `Int32 | Null` field is not a `*SumNode`
+    /// sum, so this projector never sees one.)
     fn emit_int_range_check(
         &mut self,
         func: inkwell::values::FunctionValue<'ctx>,
@@ -2112,9 +2140,7 @@ impl<'ctx> Codegen<'ctx> {
         let ok_bb = self.context.append_basic_block(func, "sumproj_range_ok");
         let slow_bb = self.context.append_basic_block(func, "sumproj_range_slow");
         let fail_bb = self.context.append_basic_block(func, "sumproj_range_bad");
-        let tag_bb = self.context.append_basic_block(func, "sumproj_range_tag");
-        self.builder.unconditional_branch(tag_bb);
-        self.builder.position_at_end(tag_bb);
+        let (is_i32_or_i64, value) = self.emit_boxed_int_inline(tagged);
         let tag = self.builder.load(i8_ty, tagged, "sumproj_rtag").into_int_value();
         let tag64 = self.builder.int_z_extend(tag, i64_ty, "sumproj_rtag64");
         let in_range = self.builder.int_compare(inkwell::IntPredicate::ULT, tag64, i64_ty.const_int(64, false), "sumproj_rinrange");
@@ -2123,18 +2149,12 @@ impl<'ctx> Codegen<'ctx> {
         let low = self.builder.and(shifted, i64_ty.const_int(1, false), "sumproj_rlow");
         let hit = self.builder.int_compare(inkwell::IntPredicate::NE, low, i64_ty.const_zero(), "sumproj_rhit");
         let always = self.builder.and(hit, in_range, "sumproj_ralways");
-        // TAG_INT64 payload against the target's bounds (the representation of every UInt8/16/32 and of
-        // any Int64 in JSON-shaped data).
-        let payload_p = unsafe { self.builder.gep(i8_ty, tagged, &[i64_ty.const_int(8, false)], "sumproj_rpayp") };
-        let payload = self.builder.load(i64_ty, payload_p, "sumproj_rpay").into_int_value();
         let (lo, hi) = Self::sumproj_int_i64_range(kind);
-        let ge_lo = self.builder.int_compare(inkwell::IntPredicate::SGE, payload, i64_ty.const_int(lo as u64, true), "sumproj_rge");
-        let le_hi = self.builder.int_compare(inkwell::IntPredicate::SLE, payload, i64_ty.const_int(hi as u64, true), "sumproj_rle");
+        let ge_lo = self.builder.int_compare(inkwell::IntPredicate::SGE, value, i64_ty.const_int(lo as u64, true), "sumproj_rge");
+        let le_hi = self.builder.int_compare(inkwell::IntPredicate::SLE, value, i64_ty.const_int(hi as u64, true), "sumproj_rle");
         let in_bounds = self.builder.and(ge_lo, le_hi, "sumproj_rbounds");
-        let is_i64 = self.builder.int_compare(
-            inkwell::IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_INT64 as u64, false), "sumproj_ris64");
-        let i64_ok = self.builder.and(is_i64, in_bounds, "sumproj_ri64ok");
-        let fast = self.builder.or(always, i64_ok, "sumproj_rfast");
+        let bounds_ok = self.builder.and(is_i32_or_i64, in_bounds, "sumproj_rboundsok");
+        let fast = self.builder.or(always, bounds_ok, "sumproj_rfast");
         self.builder.conditional_branch(fast, ok_bb, slow_bb);
         self.builder.position_at_end(slow_bb);
         let fits_fn = self.get_or_declare_fn("lin_tagged_int_fits", i8_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false));
@@ -2150,7 +2170,8 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// `IntLit(n)` field: after the integer tag check, require the value to equal `n` (it used to accept
-    /// any integer, #440).
+    /// any integer, #440). A `TAG_INT32`/`TAG_INT64` payload is compared inline against the constant;
+    /// any other integer tag (UInt64, flat element tags) calls `lin_tagged_int_is`.
     fn emit_int_lit_check(
         &mut self,
         func: inkwell::values::FunctionValue<'ctx>,
@@ -2161,12 +2182,18 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i8_ty = self.context.i8_type();
         let i64_ty = self.context.i64_type();
-        let is_fn = self.get_or_declare_fn("lin_tagged_int_is", i8_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-        let eq = self.builder.call(is_fn, &[tagged.into(), i64_ty.const_int(lit as u64, true).into()], "sumproj_lit_eq")
-            .try_as_basic_value().unwrap_basic().into_int_value();
-        let ok = self.builder.int_compare(inkwell::IntPredicate::NE, eq, i8_ty.const_zero(), "sumproj_lit_ok");
-        let fail_bb = self.context.append_basic_block(func, "sumproj_lit_bad");
         let ok_bb = self.context.append_basic_block(func, "sumproj_lit_ok");
+        let slow_bb = self.context.append_basic_block(func, "sumproj_lit_slow");
+        let fail_bb = self.context.append_basic_block(func, "sumproj_lit_bad");
+        let (is_i32_or_i64, value) = self.emit_boxed_int_inline(tagged);
+        let eq = self.builder.int_compare(inkwell::IntPredicate::EQ, value, i64_ty.const_int(lit as u64, true), "sumproj_lit_eqv");
+        let fast = self.builder.and(is_i32_or_i64, eq, "sumproj_lit_fast");
+        self.builder.conditional_branch(fast, ok_bb, slow_bb);
+        self.builder.position_at_end(slow_bb);
+        let is_fn = self.get_or_declare_fn("lin_tagged_int_is", i8_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        let r = self.builder.call(is_fn, &[tagged.into(), i64_ty.const_int(lit as u64, true).into()], "sumproj_lit_eq")
+            .try_as_basic_value().unwrap_basic().into_int_value();
+        let ok = self.builder.int_compare(inkwell::IntPredicate::NE, r, i8_ty.const_zero(), "sumproj_lit_okc");
         self.builder.conditional_branch(ok, ok_bb, fail_bb);
         self.builder.position_at_end(fail_bb);
         let m = self.compile_string_lit(msg);
