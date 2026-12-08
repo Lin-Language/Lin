@@ -10084,12 +10084,12 @@ print("done")
 fn test_thread_pools_in_an_array_do_not_leak() {
     // Pools held in an array are released by the array's element release (the TAG_HANDLE arm), and
     // none of that leaks. Workers are detached, so the program waits for them to exit before it ends.
-    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await }} from "std/async"
+    let prog = |n: u32| format!(r#"import {{ threadPool, poolAsync, await, ThreadPool }} from "std/async"
 import {{ sleep }} from "std/time"
 import {{ range, for }} from "std/iter"
 
 val f = (i: Int32): Int32 =>
-  val pools: AnyVal[] = [threadPool(1), threadPool(2)]
+  val pools: ThreadPool[] = [threadPool(1), threadPool(2)]
   i
 range(0, {n}).for(i => f(i))
 sleep(400)
