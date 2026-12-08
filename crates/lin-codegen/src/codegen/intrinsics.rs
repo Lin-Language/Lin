@@ -1933,7 +1933,7 @@ impl<'a> DescEncoder<'a> {
             // `Promise<T>` is likewise opaque and never a `fromJson` target — accept-any.
             | Type::Promise(_)
             // Opaque handles (e.g. `TarEntry`) are never `fromJson` targets — accept-any.
-            | Type::Opaque(_) => self.put_u8(KIND_JSON),
+            | Type::Opaque(..) => self.put_u8(KIND_JSON),
             // String-keyed `{ String: T }` (#148): validate every value against `T` and convert.
             Type::Map { key, value, .. } => {
                 self.put_u8(KIND_MAP);

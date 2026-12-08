@@ -4730,7 +4730,7 @@ fn test_imported_generic_object_message_across_worker() {
     std::fs::write(dir.join("emit.lin"),
         "import { worker, message, request, Worker } from \"std/async\"\n\
          type Msg<T> = { \"kind\": String, \"value\": T }\n\
-         export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Worker =>\n\
+         export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Worker<Msg<T>, S> =>\n\
         \x20 var state = initial\n\
         \x20 worker(\n\
         \x20   (m: Msg<T>): S =>\n\
@@ -4741,9 +4741,9 @@ fn test_imported_generic_object_message_across_worker() {
         \x20         state,\n\
         \x20   (): Null => null\n\
         \x20 )\n\
-         export val send = <T>(e: Worker, value: T): Null =>\n\
+         export val send = <T, S>(e: Worker<Msg<T>, S>, value: T): Null =>\n\
         \x20 message(e, { \"kind\": \"event\", \"value\": value })\n\
-         export val drainSink = <T, S>(e: Worker, sample: T): S | Error =>\n\
+         export val drainSink = <T, S>(e: Worker<Msg<T>, S>, sample: T): S | Error =>\n\
         \x20 request(e, { \"kind\": \"drain\", \"value\": sample })\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
@@ -8470,7 +8470,7 @@ fn test_worker_request_reply() {
 import { toString } from "std/string"
 import { worker, request, close } from "std/async"
 
-val w = worker(msg => msg * 2, () => null)
+val w = worker((msg: Int32): Int32 => msg * 2, () => null)
 val reply = request(w, 21)
 close(w)
 print(toString(reply))
@@ -8489,15 +8489,15 @@ import { worker, request, close } from "std/async"
 import { for, range } from "std/iter"
 
 var total = 0
-val acc = worker(n =>
+val acc = worker((n: Int32): Int32 =>
   total = total + n
   total, () => null)
-val echo = worker(m => m, () => null)
-val flag = worker(n => n > 100, () => null)
-val half = worker(n => n * 0.5, () => null)
-val nothing = worker(n => null, () => null)
-val text = worker(n => "n=${toString(n)}", () => null)
-var last = 0
+val echo = worker((m: AnyVal): AnyVal => m, () => null)
+val flag = worker((n: Int32): Boolean => n > 100, () => null)
+val half = worker((n: Int32): Float64 => n * 0.5, () => null)
+val nothing = worker((n: Int32): Null => null, () => null)
+val text = worker((n: Int32): String => "n=${toString(n)}", () => null)
+var last: Int32 | Error = 0
 range(0, 300).for(i => last = request(acc, i))
 print(toString(last))
 print(toString(request(echo, 7)))
@@ -8507,7 +8507,7 @@ print(toString(request(flag, 500)))
 print(toString(request(flag, 5)))
 print(toString(request(half, 5)))
 print(toString(request(nothing, 5)))
-print(request(text, 9))
+print(toString(request(text, 9)))
 close(acc)
 close(echo)
 close(flag)
@@ -8531,19 +8531,19 @@ import { toString } from "std/string"
 import { range, for } from "std/iter"
 import { worker, request, close, Worker } from "std/async"
 
-val mk = (w: Worker): (Int32) => Null => (i: Int32) => null
+val mk = (w: Worker<Int32, Int32>): (Int32) => Null => (i: Int32) => null
 
 val run = (): Int32 =>
   var total = 0
   range(0, 2).for(i =>
-    val w = worker(n =>
+    val w = worker((n: Int32): Int32 =>
       total = total + n
       total, () => null)
     print(toString(request(w, 5)))
     print(toString(request(w, 5)))
     close(w)
   )
-  range(0, 1).for(mk(worker(n =>
+  range(0, 1).for(mk(worker((n: Int32): Int32 =>
     total = total + n
     total, () => null)))
   total
@@ -8592,7 +8592,7 @@ fn test_worker_captured_var_factory_escape() {
 import { toString } from "std/string"
 import { worker, request, close, Worker } from "std/async"
 
-val makeCounter = (): Worker =>
+val makeCounter = (): Worker<String, Int32> =>
   var count = 0
   val onMsg = (msg: String): Int32 =>
     count = count + 1
@@ -9104,19 +9104,25 @@ import { range, for } from "std/iter"
 
 var cache: Int32[] = []
 val w = worker(
-  n =>
+  (n: Int32): Int32[] =>
     push(cache, n)
     cache,
   () => null
 )
 range(0, 50).for(i =>
   val r = request(w, i)
-  push(r, 99)
-  push(r, 99)
+  match r
+    is Error => null
+    else =>
+      push(r, 99)
+      push(r, 99)
 )
 val last = request(w, 7)
 close(w)
-print(toString(length(last)))
+val lastLen = match last
+  is Error => 0
+  else => length(last)
+print(toString(lastLen))
 "#);
     assert_eq!(output, vec!["51"]);
 }
@@ -9172,11 +9178,14 @@ import { toString } from "std/string"
 import { worker, request, message, close } from "std/async"
 import { length } from "std/array"
 
-val w = worker(m => m, () => null)
+val w = worker((m: Int32[]): Int32[] => m, () => null)
 message(w, [1, 2, 3])
 val r = request(w, [4, 5])
 close(w)
-print(toString(length(r)))
+val n = match r
+  is Error => 0
+  else => length(r)
+print(toString(n))
 "#);
     assert_eq!(output, vec!["2"]);
 }
@@ -9246,9 +9255,9 @@ fn test_worker_does_not_leak_per_message() {
     // The worker loop must release the transferred message and the reply of every request/message,
     // including a forwarding handler whose reply is the message's own box (`m => m`).
     for (handler, tag) in [
-        ("n => n", "fwd"),
-        ("n => if length(n) > 1 then n else [0]", "cond"),
-        ("n => [1, 2, 3]", "fresh"),
+        ("(n: Int32[]): Int32[] => n", "fwd"),
+        ("(n: Int32[]): Int32[] => if length(n) > 1 then n else [0]", "cond"),
+        ("(n: Int32[]): Int32[] => [1, 2, 3]", "fresh"),
     ] {
         let prog = |n: u32| format!(r#"import {{ worker, request, message, close }} from "std/async"
 import {{ range, for }} from "std/iter"
@@ -9307,8 +9316,8 @@ import { toString } from "std/string"
 import { worker, request, close } from "std/async"
 import { length } from "std/array"
 
-val fwd = worker(m => m, () => null)
-val cond = worker(m => if length(m) > 1 then m else [0], () => null)
+val fwd = worker((m: Int32[]): Int32[] => m, () => null)
+val cond = worker((m: Int32[]): Int32[] => if length(m) > 1 then m else [0], () => null)
 val a = request(fwd, [1, 2, 3])
 val b = request(cond, [4, 5])
 val c = request(cond, [6])
@@ -9579,8 +9588,11 @@ print(evN(get(sn)))
 set(sn, u)
 print(evN(withLock(sn, x => x)))
 
-val w = worker(m => m, () => null)
-val r: Ex = request(w, t)
+val w = worker((m: Ex): Ex => m, () => null)
+val r0: Ex | Error = request(w, t)
+val r: Ex = match r0
+  is Error => u
+  else => r0
 print(ev(r))
 message(w, u)
 close(w)
@@ -9601,7 +9613,7 @@ val sa = shared([1, 2])
 val ss = shared("x")
 val si = shared(7)
 val sf = shared(2.5)
-val w = worker(m => m, () => null)
+val w = worker((m: AnyVal): AnyVal => m, () => null)
 range(0, {n}).for(i =>
   set(sa, [i, i])
   set(ss, "y")
@@ -9719,17 +9731,21 @@ range(0, {n}).for(i =>
 fn test_narrowing_a_non_sum_anyval_to_a_sum_reports_a_type_error() {
     // #410: projecting an AnyVal whose discriminant matches no variant used to read the last
     // variant's fields out of a foreign map and recurse until the stack overflowed (segfault).
+    // The original reproduction: the AnyVal is the Error reply of a request to a closed worker
+    // (typed `AnyVal` handler since ADR-137).
     let err = run_expect_err(r#"import { worker, request, close } from "std/async"
 
 type Num = { "k": "num", "v": Int32 }
 type Neg = { "k": "neg", "x": Ex }
 type Ex = Num | Neg
 val t: Ex = { "k": "num", "v": 3 }
-val w = worker(m => m, () => null)
+val w = worker((m: AnyVal): AnyVal => m, () => null)
 close(w)
-val r: Ex = request(w, t)
+val r: AnyVal = request(w, t)
+val e: Ex = r
 "#);
     assert!(err.contains("not of the expected sum type"), "unexpected error: {err}");
+    // The same projection from an AnyVal built directly.
     let err2 = run_expect_err(r#"import { print } from "std/io"
 
 type Num = { "k": "num", "v": Int32 }
@@ -9942,9 +9958,9 @@ import { worker, request, message, close } from "std/async"
 
 type P = { "x": Int32, "y": Int32 }
 val pick = (b: Boolean, n: Int32): P | Null => if b then { "x": n, "y": 2 } else null
-val w = worker(m => m, () => null)
-val a: P | Null = request(w, pick(true, 7))
-val b: P | Null = request(w, pick(false, 0))
+val w = worker((m: P | Null): P | Null => m, () => null)
+val a: P | Null | Error = request(w, pick(true, 7))
+val b: P | Null | Error = request(w, pick(false, 0))
 message(w, pick(true, 1))
 close(w)
 print(toString(a))
@@ -9956,10 +9972,10 @@ import {{ range, for }} from "std/iter"
 
 type P = {{ "x": Int32, "y": Int32 }}
 val pick = (b: Boolean, n: Int32): P | Null => if b then {{ "x": n, "y": 2 }} else null
-val w = worker(m => m, () => null)
+val w = worker((m: P | Null): P | Null => m, () => null)
 range(0, {n}).for(i =>
   message(w, pick(true, i))
-  val r: P | Null = request(w, pick(true, i))
+  val r: P | Null | Error = request(w, pick(true, i))
   r
 )
 close(w)
@@ -9996,12 +10012,15 @@ val evN = (e: Ex | Null): Int32 => match e
 val t: Ex = {{ "k": "add", "l": {{ "k": "num", "v": 3 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }} }}
 val s: Shared<Ex> = shared(t)
 val sn: Shared<Ex | Null> = shared(t)
-val w = worker(m => m, () => null)
+val w = worker((m: Ex): Ex => m, () => null)
 range(0, {n}).for(i =>
   set(s, t)
   set(sn, t)
   message(w, t)
-  val r: Ex = request(w, t)
+  val r0: Ex | Error = request(w, t)
+  val r: Ex = match r0
+    is Error => t
+    else => r0
   ev(get(s)) + ev(withLock(s, x => x)) + evN(get(sn)) + evN(withLock(sn, x => x)) + ev(r)
 )
 close(w)
@@ -10181,7 +10200,7 @@ fn test_worker_handler_fault_surfaces_error() {
 import { worker, request, close } from "std/async"
 
 val z = 0
-val w = worker(n => n / z, () => null)
+val w = worker((n: Int32): Int32 => n / z, () => null)
 val r = request(w, 5)
 close(w)
 print(r["type"])
@@ -10195,7 +10214,7 @@ fn test_worker_send_after_close_errors() {
     let output = run(r#"import { print } from "std/io"
 import { worker, request, close } from "std/async"
 
-val w = worker(msg => msg, () => null)
+val w = worker((msg: Int32): Int32 => msg, () => null)
 close(w)
 val r = request(w, 1)
 print(r["type"])
@@ -10260,8 +10279,11 @@ import { for, range } from "std/iter"
 
 var total = 0
 range(0, 30).for(i =>
-  val w = worker(msg => msg + 1, () => null)
-  total = total + request(w, i)
+  val w = worker((msg: Int32): Int32 => msg + 1, () => null)
+  val r: Int32 | Error = request(w, i)
+  match r
+    is Error => null
+    else => total = total + r
   close(w)
 )
 print(toString(total))
@@ -26158,7 +26180,7 @@ fn test_worker_typed_handler_regression() {
 import { toString } from "std/string"
 import { worker, request, close } from "std/async"
 
-val w = worker(msg => msg, () => null)
+val w = worker((msg: String): String => msg, () => null)
 val reply = request(w, "hello")
 close(w)
 print(toString(reply))
@@ -46528,7 +46550,7 @@ val body = (i: Int32): Int32 =>
   val s = shared([i, i + 1])
   val g = get(s)
   val n = withLock(s, a => length(a))
-  val w = worker(m => m, () => null)
+  val w = worker((m: String): String => m, () => null)
   val e = request(w, "x")
   close(w)
   match r
@@ -47511,10 +47533,10 @@ fn test_is_opaque_handle_kinds_at_runtime() {
     let output = run(r#"import { print } from "std/io"
 import { worker, close, threadPool, Worker, ThreadPool } from "std/async"
 
-val isW = (x: Worker | ThreadPool): Boolean => x is Worker
-val isP = (x: Worker | ThreadPool): Boolean => x is ThreadPool
-val isWorkerOrStr = (x: Worker | String): Boolean => x is Worker
-val kind = (x: Worker | String): String =>
+val isW = (x: Worker<String, String> | ThreadPool): Boolean => x is Worker
+val isP = (x: Worker<String, String> | ThreadPool): Boolean => x is ThreadPool
+val isWorkerOrStr = (x: Worker<String, String> | String): Boolean => x is Worker
+val kind = (x: Worker<String, String> | String): String =>
   match x
     is Worker => "worker"
     is String => "string"
@@ -48022,6 +48044,75 @@ print(toString(p))
     assert_eq!(out[0], "2");
 }
 
+// ADR-137: `type Worker<Msg, Reply> = opaque` — a worker handle records its handler's message and
+// reply types, so `request`/`message` are checked against them.
+#[test]
+fn test_parameterised_worker_types_request_and_message() {
+    let out = run(r#"import { print } from "std/io"
+import { worker, request, message, close, Worker } from "std/async"
+import { length } from "std/array"
+
+val w: Worker<String, Int32> = worker((m: String): Int32 => length(m), (): Null => null)
+val n = request(w, "hello")
+message(w, "x")
+val len: Int32 = match n
+  is Error => 0 - 1
+  else => n
+print("${len}")
+close(w)
+"#);
+    assert_eq!(out, vec!["5"]);
+}
+
+#[test]
+fn test_parameterised_worker_rejects_wrong_message_and_mismatched_args() {
+    let wrong_msg = run_expect_err(r#"import { worker, request } from "std/async"
+val w = worker((m: String): String => m, (): Null => null)
+val r = request(w, 5)
+"#);
+    assert!(wrong_msg.contains("Argument 2 has type Int32, expected String"), "{wrong_msg}");
+
+    // Invariant: a different argument is rejected, and so is widening the arguments to AnyVal.
+    let mismatch = run_expect_err(r#"import { worker, Worker } from "std/async"
+val w = worker((m: String): String => m, (): Null => null)
+val w2: Worker<Int32, String> = w
+"#);
+    assert!(mismatch.contains("Worker<Int32, String>") && mismatch.contains("Worker<String, String>"), "{mismatch}");
+
+    let into_anyval = run_expect_err(r#"import { worker, Worker } from "std/async"
+val w = worker((m: String): String => m, (): Null => null)
+val w2: Worker<AnyVal, AnyVal> = w
+"#);
+    assert!(into_anyval.contains("Worker<"), "{into_anyval}");
+
+    // A bare `Worker` (no arguments) is an error, like any generic alias.
+    let bare = run_expect_err(r#"import { worker, Worker } from "std/async"
+val w: Worker = worker((m: String): String => m, (): Null => null)
+"#);
+    assert!(bare.contains("requires 2 type argument"), "{bare}");
+}
+
+#[test]
+fn test_emitter_is_typed_by_payload_and_state() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { emitter, send, drain, stop, Emitter } from "std/event"
+
+val sink: Emitter<Int32, Int32> = emitter((x: Int32, n: Int32): Int32 => n + x, 0, 0)
+send(sink, 4)
+send(sink, 6)
+val total: Int32 | Error = drain(sink, 0)
+stop(sink)
+print(toString(total))
+"#);
+    assert_eq!(out, vec!["10"]);
+    let bad = run_expect_err(r#"import { emitter, send } from "std/event"
+val sink = emitter((x: Int32, n: Int32): Int32 => n + x, 0, 0)
+send(sink, "not an int")
+"#);
+    assert!(bad.contains("Int32"), "{bad}");
+}
+
 /// #454 follow-up: `std/test` discriminates its assertion and result records with `is Fail` /
 /// `match ... is Fail` / `is TestPass` / `is TestFail` / `is TestSkip` (the `x["type"] == ...` workaround for #455 is
 /// gone). A failing assertion that carries `null` expected/actual fields, and one that carries
@@ -48126,12 +48217,17 @@ print("unreachable")
     let request = run_expect_err(r#"import { print } from "std/io"
 import { worker, request, close } from "std/async"
 val cb = (y: Int32): Int32 => y + 1
-val w = worker(msg => msg, () => null)
+val w = worker((msg: AnyVal): AnyVal => msg, () => null)
 val r = request(w, { "cb": cb })
 close(w)
 print("unreachable")
 "#);
-    assert!(request.contains("expected AnyVal"), "unexpected error: {request}");
+    // With a typed `request` (ADR-137) the closure-carrying record cannot reach the worker's
+    // `AnyVal` message either: it is rejected against the handle's message type.
+    assert!(
+        request.contains("expected AnyVal") || request.contains(r#"expected Worker<{ "cb": (Int32) => Int32 }, AnyVal>"#),
+        "unexpected error: {request}"
+    );
 }
 
 /// The observers still take a function-containing value (an array of records with a closure field).
@@ -48146,6 +48242,167 @@ print(length(bs))
 print(toString(bs[0]["id"]))
 "#);
     assert_eq!(out, vec!["1", "1"]);
+}
+
+// ADR-137 review: a bare `is Worker` over a union of two Worker instantiations cannot tell them
+// apart at runtime, so it must be rejected rather than narrowing to the first member (which sent
+// a String to the Int32 handler and printed garbage).
+#[test]
+fn test_bare_is_worker_over_two_instantiations_is_rejected() {
+    let err = run_expect_err(r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val ws = worker((s: String): String => "${s}!", () => null)
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<String, String> | Worker<Int32, Int32> => if b then wi else ws
+val x = pick(true)
+match x
+  is Worker => print(toString(request(x, "s")))
+  else => print("else")
+close(ws)
+close(wi)
+"#);
+    assert!(err.contains("`is Worker` cannot tell"), "unexpected error: {err}");
+    assert!(err.contains("Worker<String, String>") && err.contains("Worker<Int32, Int32>"), "{err}");
+    // The `if` form is rejected the same way.
+    let err2 = run_expect_err(r#"import { worker, close, Worker } from "std/async"
+import { print } from "std/io"
+val ws = worker((s: String): String => "${s}!", () => null)
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<String, String> | Worker<Int32, Int32> => if b then wi else ws
+val x = pick(true)
+if x is Worker then print("w")
+close(ws)
+close(wi)
+"#);
+    assert!(err2.contains("`is Worker` cannot tell"), "unexpected error: {err2}");
+}
+
+// ADR-137 review: `if x is Worker then ...` narrows `Worker<..> | Null` to the Worker member (the
+// `if` path used to resolve the bare name, fail, and silently drop the narrowing), and an `is` on
+// a generic alias of a Worker (`type W1<T> = Worker<T, T>`) fills the opaque's two arguments.
+#[test]
+fn test_if_is_worker_narrows_to_the_matching_member() {
+    let out = run(r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+type W1<T> = Worker<T, T>
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<Int32, Int32> | Null => if b then wi else null
+val x = pick(true)
+if x is Worker then print(toString(request(x, 41)))
+match x
+  is Worker => print(toString(request(x, 1)))
+  else => print("null")
+match x
+  is W1 => print(toString(request(x, 2)))
+  else => print("null")
+if x is W1 then print(toString(request(x, 3)))
+val kind = (y: String | Worker<Int32, Int32>): String => if y is Worker then "w" else "s"
+print(kind("a"))
+print(kind(wi))
+val none = pick(false)
+if none is Worker then print("unreachable") else print("none")
+close(wi)
+"#);
+    assert_eq!(out, vec!["42", "2", "3", "4", "s", "w", "none"]);
+}
+
+// ADR-137 review: an annotated binding seeds a bare-lambda handler's `Msg`/`Reply`; with no
+// annotation at all, the error is reported at the `worker(...)` call (not a later `request`).
+#[test]
+fn test_worker_handler_types_infer_from_binding_annotation() {
+    let out = run(r#"import { worker, request, message, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val w: Worker<Int32, Int32> = worker(n => n + 1, () => null)
+message(w, 5)
+print(toString(request(w, 41)))
+close(w)
+"#);
+    assert_eq!(out, vec!["42"]);
+    let err = run_expect_err(r#"import { worker, request, close } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val w = worker(n => n + 1, () => null)
+print(toString(request(w, 1)))
+close(w)
+"#);
+    assert!(err.contains("cannot infer the type arguments of this `Worker` handle"), "unexpected error: {err}");
+    assert!(err.contains("val w: Worker<Int32, Int32> = worker("), "missing annotation hint: {err}");
+    assert!(err.contains(":4:"), "error should point at the worker(...) call on line 4: {err}");
+    assert!(!err.contains("generic function 'request'"), "error leaked to the request call: {err}");
+}
+
+// ADR-137 re-review: a bare `is Worker` on a value whose type is (or includes) a type parameter
+// is rejected. `T` may be specialised to a Worker with OTHER arguments, which the runtime test
+// cannot tell apart, and the monomorphizer does not re-check the narrowing: these used to
+// narrow to `Worker<Int32, Int32>` (or fall back to `Worker<AnyVal, AnyVal>`) and send the wrong
+// message type to the handler (segfault / garbage).
+#[test]
+fn test_bare_is_worker_on_a_type_parameter_is_rejected() {
+    let cases = [
+        // `T | Worker<Int32, Int32>`, `match` form, called with a String worker.
+        r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(x: T | Worker<Int32, Int32>): Int32 =>
+  match x
+    is Worker =>
+      match request(x, 1)
+        is Int32 => 1
+        else => 2
+    else => 0
+val ws = worker((s: String): String => "${s}!", () => null)
+print(toString(f(ws)))
+close(ws)
+"#,
+        // `T | Worker<Int32, Int32>`, `if` form.
+        r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(x: T | Worker<Int32, Int32>): Null =>
+  if x is Worker then print(toString(request(x, 41))) else null
+val ws = worker((s: String): String => "${s}!", () => null)
+f(ws)
+close(ws)
+"#,
+        // A bare `T`: the `Worker<AnyVal, AnyVal>` fallback would accept any message.
+        r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(x: T): Null =>
+  if x is Worker then print(toString(request(x, "str"))) else null
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+f(wi)
+close(wi)
+"#,
+    ];
+    for src in cases {
+        let err = run_expect_err(src);
+        assert!(err.contains("`is Worker` cannot be checked on a value whose type is (or includes) a type parameter"), "unexpected error: {err}");
+    }
+}
+
+// ADR-137 re-review: a guard-free `is Worker` arm removes the Worker member from later arms, so
+// the `else` arm of `Worker<Int32, Int32> | String` sees a `String`.
+#[test]
+fn test_is_worker_arm_excludes_the_worker_member_from_else() {
+    let out = run(r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<Int32, Int32> | String => if b then wi else "s"
+val needS = (s: String): String => "${s}!"
+val show = (x: Worker<Int32, Int32> | String): String =>
+  match x
+    is Worker => toString(request(x, 1))
+    else => needS(x)
+print(show(pick(true)))
+print(show(pick(false)))
+close(wi)
+"#);
+    assert_eq!(out, vec!["2", "s!"]);
 }
 
 // #492 / ADR-138: an OPEN record type (an unsealed `{}` annotation, an anonymous-record parameter)

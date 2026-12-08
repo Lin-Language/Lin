@@ -56,6 +56,7 @@ fn zonk_type_guarded(ty: &Type, subs: &HashMap<u32, Type>, expanding: &mut Vec<u
         Type::Shared(inner) => Type::Shared(Box::new(zonk_type_guarded(inner, subs, expanding))),
         Type::Stream(inner) => Type::Stream(Box::new(zonk_type_guarded(inner, subs, expanding))),
         Type::Promise(inner) => Type::Promise(Box::new(zonk_type_guarded(inner, subs, expanding))),
+        Type::Opaque(n, args) => Type::Opaque(n.clone(), args.iter().map(|t| zonk_type_guarded(t, subs, expanding)).collect()),
         Type::Union(ts) => Type::flatten_union(ts.iter().map(|t| zonk_type_guarded(t, subs, expanding)).collect()),
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(|p| zonk_type_guarded(p, subs, expanding)).collect(),
