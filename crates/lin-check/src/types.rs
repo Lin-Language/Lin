@@ -1130,6 +1130,26 @@ impl Type {
     /// True iff a sealed record alias `name` was registered with exactly the fields `variant`
     /// has (ordered names and types) — i.e. `Named(name)` inside that variant names the variant's
     /// own record (ADR-101). Layout-keyed, never a bare-name lookup.
+    /// The record fields behind a raw nullable-record type: the inline `{..} | Null` form, or the
+    /// self-recursive `Named(n) | Null` form when `n` is a registered sealed record alias with one
+    /// layout (`register_record_alias`; restored for cached modules). The ONE resolver codegen and the
+    /// lowering passes share, so a `Named | Null` crossing is classified the same way on both sides
+    /// (#495).
+    pub fn nullable_record_fields(ty: &Type) -> Option<IndexMap<String, Type>> {
+        if let Some(f) = Type::nullable_sealed_record(ty) {
+            return Some(f.clone());
+        }
+        if !crate::classify::is_named_nullable_union(ty) {
+            return None;
+        }
+        let Type::Union(ms) = ty else { return None };
+        let n = ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n) } else { None })?;
+        RECORD_ALIASES.with(|m| match m.borrow().get(n.as_str()).map(|v| v.as_slice()) {
+            Some([only]) => Some(only.clone()),
+            _ => None,
+        })
+    }
+
     pub fn record_alias_is_variant(name: &str, variant: &IndexMap<String, Type>) -> bool {
         RECORD_ALIASES.with(|m| {
             m.borrow().get(name).is_some_and(|v| v.iter().any(|f| Type::same_record_fields(f, variant)))
