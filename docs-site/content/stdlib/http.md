@@ -68,9 +68,12 @@ val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error
 ```
 
 Issue a request to `url` with a custom method/headers/body.
+Every entry in `headers` is sent as a request header. String values are sent as-is, numbers
+and booleans are converted with `toString`, and a `null` value omits that header.
 - **`url`** — the URL to request.
 - **`options`** — an `HttpOptions`-shaped record (method, headers, body).
-- **Returns** an `HttpResponse`, or an `Error` if the request fails.
+- **Returns** an `HttpResponse`, or an `Error` if the request fails or a header is invalid (a
+         structured value such as an array, a line break in a value, or a malformed name).
 
 **Example:**
 

@@ -3845,7 +3845,7 @@ match users
 val fetchWith: (url: String, options: HttpOptions) -> HttpResponse | Error
 ```
 
-Sends a request using the method, headers, and body in `options`.
+Sends a request using the method, headers, and body in `options`. Every field is optional (defaults: `GET`, no extra headers, no body). Each `headers` entry is sent as a request header: strings as-is, numbers and booleans converted with `toString`, and a `null` value omits that header. Any other value (an array or object), a line break or NUL in a value, or an invalid header name returns an `Error` without sending the request.
 
 ```txt
 val resp = fetchWith("https://api.example.com/items", {
