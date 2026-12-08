@@ -130,7 +130,7 @@ impl<'ctx> Codegen<'ctx> {
                 | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 | Type::UInt64
                 | Type::Float32 | Type::Float64 | Type::Bool
                 | Type::Str | Type::StrLit(_)
-                | Type::Array(_) | Type::FixedArray(_) | Type::Function { .. } | Type::Map { .. }
+                | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. }
         );
         if borrowing {
             let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -429,7 +429,7 @@ impl<'ctx> Codegen<'ctx> {
                 // so the TAG_RECORD arm uses const-offset GEP instead of descriptor walk.
                 self.sealed_project_from_hint(ptr, &Type::TypeVar(u32::MAX), &fields, Some(&fields))
             }
-            Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Function { .. } | Type::Map { .. } => {
+            Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. } => {
                 self.builder.call(self.rt.unbox_ptr, &[ptr_val.into()], "uptr")
                     .try_as_basic_value().unwrap_basic()
             }
@@ -452,7 +452,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Union(_) | Type::TypeVar(_) => ptr,
             // Opaque handle types: their runtime value IS the tagged box pointer.
             Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
-            | Type::Named(_) | Type::Never | Type::Iterator(_) => ptr,
+            | Type::Named(_) | Type::Never => ptr,
             // Sum type: project from the boxed LinMap back to a fresh *SumNode.
             _ if Self::is_sum_type(target_ty) => {
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -653,7 +653,7 @@ impl<'ctx> Codegen<'ctx> {
             // a fresh 16-byte shell WITHOUT taking a reference, so the shell alone is the caller's
             // to reclaim (#202: one leaked shell per element at a generic `filter` predicate call).
             // A sealed record / sum (box_record retains, materialize allocates) is NOT here.
-            | Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_)
+            | Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_)
             | Type::Function { .. } | Type::Map { .. })
             || matches!(ty, Type::Object { .. }) && Self::sealed_scalar_fields(ty).is_none()
     }
@@ -702,7 +702,7 @@ impl<'ctx> Codegen<'ctx> {
             | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 | Type::UInt64
             | Type::Float32 | Type::Float64 | Type::Bool
             | Type::Str | Type::StrLit(_)
-            | Type::Array(_) | Type::FixedArray(_) | Type::Function { .. } | Type::Map { .. } => true,
+            | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. } => true,
             Type::Object { .. } => Self::sealed_scalar_fields(ret_ty).is_none(),
             _ => false,
         };
@@ -778,7 +778,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Object { .. } => {
                 self.builder.call(self.rt.map_force, &[ptr.into()], "ir_uobj").try_as_basic_value().unwrap_basic()
             }
-            Type::Array(_) | Type::FixedArray(_) | Type::Function { .. } | Type::Map { .. } => {
+            Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. } => {
                 self.builder.call(self.rt.unbox_ptr, &[ptr.into()], "ir_uptr").try_as_basic_value().unwrap_basic()
             }
             // ADR-099: a (borrowed) box read at `S | Null` is PROJECTED into a raw nullable
@@ -813,10 +813,6 @@ impl<'ctx> Codegen<'ctx> {
             Type::Union(_) | Type::TypeVar(_)
             | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
             | Type::Named(_) | Type::Never => tagged,
-            // Iterator<T> values materialise as a LinArray* (TAG_ARRAY) at the IR boundary;
-            // unboxing to the raw pointer falls through here when Iterator is the stated target
-            // type. Pass through unchanged — the pointer IS the value.
-            Type::Iterator(_) => tagged,
             // Any Type variant that reaches here was not expected to be unboxed via this entry
             // point. Preserve old fall-through in release builds; panic in debug/test so the
             // corpus gate catches the gap immediately.

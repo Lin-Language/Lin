@@ -739,7 +739,7 @@ fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option
 }
 
 fn move_style_box(ty: &Type) -> bool {
-    matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. })
+    matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Map { .. })
 }
 
 fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> State {

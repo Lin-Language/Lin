@@ -46991,3 +46991,57 @@ print(base)
         }
     }
 }
+
+#[test]
+fn test_iterator_union_narrow_rebox_and_borrow_are_clean_under_asan() {
+    // An `Iterator` (lin_range's flat array or a lin_iter LinArray*) boxes as TAG_ARRAY without taking a
+    // reference, so unboxing a union narrowed to `Iterator` must hand back the payload pointer (not the
+    // box), the borrowed-box shell must be freed, and re-boxing must not nest a box in an array. Covers
+    // returned, stored and borrowed boxes under ASan + LSan.
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, iter, map } from "std/iter"
+import { push, length } from "std/array"
+
+val count = (it: Iterator): Int32 =>
+  var n = 0
+  it.for(x => n = n + 1)
+  n
+
+val viaUnion = (src: Int32[] | Iterator): Int32 =>
+  if src is Iterator then count(src) else 0
+
+// narrow to Iterator, then re-box into a union (returned) and use it
+val rebox = (src: Int32[] | Iterator): Int32[] | Iterator =>
+  if src is Iterator then src else src
+
+val gen = (n: Int32): Iterator => iter(() => 0, (s: Int32) => s < n, (s: Int32) => s + 1, (s: Int32) => s * 2)
+
+// AnyVal consumer: borrowed
+val anyLen = (v: AnyVal): Int32 => 1
+
+// stored into a container of unions
+val store = (n: Int32): Int32 =>
+  val box: (Int32[] | Iterator)[] = []
+  box.push(gen(n))
+  box.push(range(0, n))
+  var t = 0
+  box.for(u => t = t + viaUnion(u))
+  t
+
+var total = 0
+range(0, 50).for(i =>
+  total = total + viaUnion(rebox(gen(i % 7)))
+  total = total + viaUnion(rebox(range(0, i % 5)))
+  total = total + anyLen(gen(3))
+  total = total + anyLen(range(0, 4))
+  total = total + store(i % 6)
+)
+print(toString(total))
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["589"]);
+        }
+    }
+}
