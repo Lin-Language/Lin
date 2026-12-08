@@ -4,7 +4,7 @@
 //! prints them to stderr at process exit as
 //!
 //! ```text
-//! LEAK_COUNT: live_allocs=<n> live_bytes=<n>
+//! LEAK_COUNT: live_allocs=<n> live_bytes=<n> total_allocs=<n>
 //! ```
 //!
 //! The boundary fuzzer (`crates/lin/tests/boundary_fuzz.rs`) compares this line between a program
@@ -23,6 +23,8 @@ pub struct CountingAlloc;
 
 static LIVE_ALLOCS: AtomicI64 = AtomicI64::new(0);
 static LIVE_BYTES: AtomicI64 = AtomicI64::new(0);
+/// Every allocation ever made (a cost measure: an extra box or clone per call shows up here).
+static TOTAL_ALLOCS: AtomicI64 = AtomicI64::new(0);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 struct StackBuf {
@@ -45,9 +47,10 @@ extern "C" fn report() {
     let mut out = StackBuf { buf: [0; 160], len: 0 };
     let _ = write!(
         out,
-        "LEAK_COUNT: live_allocs={} live_bytes={}\n",
+        "LEAK_COUNT: live_allocs={} live_bytes={} total_allocs={}\n",
         LIVE_ALLOCS.load(Ordering::SeqCst),
-        LIVE_BYTES.load(Ordering::SeqCst)
+        LIVE_BYTES.load(Ordering::SeqCst),
+        TOTAL_ALLOCS.load(Ordering::SeqCst)
     );
     unsafe {
         libc::write(2, out.buf.as_ptr() as *const libc::c_void, out.len);
@@ -57,6 +60,7 @@ extern "C" fn report() {
 #[inline]
 fn note_alloc(size: usize) {
     LIVE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+    TOTAL_ALLOCS.fetch_add(1, Ordering::Relaxed);
     LIVE_BYTES.fetch_add(size as i64, Ordering::Relaxed);
     if !REGISTERED.swap(true, Ordering::Relaxed) {
         unsafe {
