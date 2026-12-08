@@ -728,6 +728,12 @@ pub(crate) fn lower_function_expr_with_id(
     let nullable_record_boxed_return = ret_coerced
         && (is_nullable_sealed_record(&body_ty) || is_nullable_sum(&body_ty))
         && is_union_ty(&effective_ret);
+    // NULLABLE-RECORD RE-PROJECTION: a `PtR | Null` body (an `if`/`match` merging a reordered or
+    // narrower record with `null`) returned as `Pt | Null` of another layout is re-projected into a
+    // fresh struct (`conv_nullable_record_source`). `ret_temp` does not alias `raw_ret`, which keeps its
+    // own +1 and must be released at scope exit (#490).
+    let nullable_record_reproject_return = ret_coerced
+        && matches!(super::conv::boundary(&body_ty, &effective_ret), Some(super::conv::ConvKind::NullableRecordReproject));
     // SEALED-RECORD BOX: a packed sealed-record body returned through a union/Json slot is wrapped by
     // codegen's sealed->union Coerce (`lin_box_record`, which RETAINS the struct, or a fresh
     // materialized map). Either way `ret_temp` owns an independent +1 and `raw_ret` (an owning
@@ -775,6 +781,7 @@ pub(crate) fn lower_function_expr_with_id(
         || sealed_array_projection_from_union
         || sum_materialized_return
         || nullable_record_boxed_return
+        || nullable_record_reproject_return
         || sealed_record_boxed_return
         || sealed_to_boxed_object_return
         || sum_projection_from_object
