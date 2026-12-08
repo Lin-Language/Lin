@@ -441,6 +441,15 @@ impl Checker {
     }
 
     /// True when `func` is a direct reference to one of std/number's numeric cast functions.
+    /// True when `func` is an import from a trusted stdlib module (`std/...`). The stdlib dispatches the
+    /// functions it receives through an `AnyVal` parameter dynamically (`parallel(tasks)`, event
+    /// registration), so such a parameter may take a function-containing value; user-defined `AnyVal`
+    /// sinks may not (compat.rs `contains_function`, #468, #473).
+    fn callee_is_stdlib_import(&self, func: &Expr) -> bool {
+        let Expr::Ident(name, _) = func else { return false };
+        matches!(self.import_origins.get(name), Some((m, _)) if m.starts_with("std/"))
+    }
+
     fn callee_is_numeric_cast(&self, func: &Expr) -> bool {
         let Expr::Ident(name, _) = func else { return false };
         matches!(self.import_origins.get(name),
@@ -712,16 +721,15 @@ impl Checker {
                     let mut typed_args = Vec::new();
                     for arg in args {
                         let typed = self.infer_expr(arg)?;
-                        // A WRITTEN `(AnyVal) => AnyVal` signature still has AnyVal parameters, and a
-                        // function must not widen to `AnyVal` (compat.rs; #473): called back through
-                        // it the arguments would never be checked against its real signature. Only
-                        // the bare opaque `Function` annotation takes functions.
-                        if !func_ty.is_opaque_function() && matches!(typed.ty(), Type::Function { .. }) {
+                        // A WRITTEN `(AnyVal) => AnyVal` signature still has AnyVal parameters, so each
+                        // argument must be assignable to `AnyVal`: a function (or a value containing one)
+                        // is not (compat.rs; #468, #473). Only the bare opaque `Function` annotation skips it.
+                        if !func_ty.is_opaque_function() && !self.callee_is_stdlib_import(func) && !self.types_compatible(&typed.ty(), &Type::TypeVar(u32::MAX)) {
                             return Err(Diagnostic::error(
                                 arg.span(),
                                 format!("Argument has type {}, expected AnyVal", typed.ty()),
                             )
-                            .with_help("a function cannot be passed as an `AnyVal`; give the parameter its function type".to_string()));
+                            .with_help("a function cannot be passed as (or inside) an `AnyVal`; give the parameter its function type".to_string()));
                         }
                         typed_args.push(typed);
                     }
@@ -1469,6 +1477,12 @@ impl Checker {
                         .with_help(
                             "a record / AnyVal value is not a map; only a direct call of std/object's keys/values/entries accepts one — pass a typed `{ String: T }` map instead".to_string(),
                         ));
+                    }
+                    if param_ty.is_any_val()
+                        && super::super::compat::contains_function(&arg_ty, Some(&self.env), 0)
+                        && self.callee_is_stdlib_import(func)
+                    {
+                        continue;
                     }
                     if !self.fresh_arg_compatible(&args[i], &arg_ty, param_ty) {
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to

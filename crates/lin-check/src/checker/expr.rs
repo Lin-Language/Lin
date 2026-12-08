@@ -2527,13 +2527,6 @@ impl Checker {
                 ObjectField::Pair(key_expr, val_expr) => {
                     let typed_val = self.infer_expr(val_expr)?;
                     let val_ty = typed_val.ty();
-                    // A function stored in a literal checked against `AnyVal` would widen to
-                    // `AnyVal` (compat.rs forbids it; #473): read back dynamically it is called
-                    // with unchecked arguments.
-                    if self.dynamic_literal && matches!(val_ty, Type::Function { .. }) {
-                        return Err(Diagnostic::error(val_expr.span(), format!("Expected type AnyVal, got {}", val_ty))
-                            .with_help("a function cannot be stored in an `AnyVal` value; give the binding a record type with a function field".to_string()));
-                    }
                     // Placement restriction (streams brief §8): a Stream may not live in an object
                     // field — confining the affine move-checker to local bindings (no container
                     // linearity). Hard ERROR.
