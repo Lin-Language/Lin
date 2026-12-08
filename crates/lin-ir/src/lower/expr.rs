@@ -2738,8 +2738,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // Reading the raw node as a box made `x is R` answer false where the arm matched.
             if let TypedPattern::TypeCheckDeep(target, named_defs, _) = pattern {
                 let (scrut, sum_box) = if sum_raw {
-                    let needs_box = !matches!(target, Type::Map { .. })
-                        && union_discriminator(&val_ty, target, named_defs).is_none()
+                    let needs_box = super::match_::sum_deep_test_needs_box(&val_ty, target, named_defs)
                         && !builder.sum_scrut_box.contains_key(&raw);
                     let sum_box = needs_box.then(|| {
                         let json = Type::TypeVar(u32::MAX);
@@ -2772,9 +2771,24 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 return r;
             }
+            // A raw `SumNode` is always a record, so a test no record can pass is answered statically
+            // (no box per test, #491 review): an array pattern, a scalar literal, or a type with no
+            // record-shaped member (`is Null`, `is String`, a literal type).
+            if sum_raw {
+                let never_a_record = match pattern {
+                    TypedPattern::Array { .. } => true,
+                    TypedPattern::Literal(e) => !could_hold_record(&e.ty()),
+                    TypedPattern::TypeCheck(ty, _) => !could_hold_record(ty),
+                    _ => false,
+                };
+                if never_a_record {
+                    return builder.const_temp(Const::Bool(false));
+                }
+            }
             // Every other test needs a boxed TaggedVal*; box a concrete value first. A raw `SumNode`
-            // is materialised (as `Has` does): `box_to_json` would forward the raw node unchanged.
-            let val_temp = if sum_raw {
+            // is materialised (as `Has` does): `box_to_json` would forward the raw node unchanged. An
+            // object pattern takes the raw node: `lower_object_pattern_test` materialises it itself.
+            let val_temp = if sum_raw && !matches!(pattern, TypedPattern::Object { .. }) {
                 let json = Type::TypeVar(u32::MAX);
                 let boxed = builder.alloc_temp(json.clone());
                 builder.emit(Instruction::Coerce { dst: boxed, src: raw, from_ty: val_ty.clone(), to_ty: json });
@@ -3285,6 +3299,16 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
 /// independent value (a packed record or sum materialised to an object) owns what it made, so the
 /// box is released in full. It leaked one box per `x is T` over a concrete `x` (found by the exact
 /// ownership verifier).
+/// Whether a value of type `ty` can be a record: an object or map type, the dynamic `AnyVal` / a type
+/// variable, a `Named` reference, or a union with such a member.
+fn could_hold_record(ty: &Type) -> bool {
+    match ty {
+        Type::Object { .. } | Type::Map { .. } | Type::TypeVar(_) | Type::Named(_) => true,
+        Type::Union(ms) => ms.iter().any(could_hold_record),
+        _ => false,
+    }
+}
+
 pub(crate) fn free_transient_test_box(raw: Temp, val_temp: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
     if val_temp == raw {
         return;

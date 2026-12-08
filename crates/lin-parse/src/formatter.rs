@@ -1264,20 +1264,6 @@ fn fmt_binop_operand(operand: &Expr, parent: &BinOp, is_right: bool, render: imp
     s
 }
 
-/// Format an operand of a construct that binds TIGHTER than `??` (unary `!`/`~`, and the left side
-/// of an `is`/`has` test, both parsed at postfix/shift level). `??` is the loosest binary rung, so a
-/// `Coalesce` here can only have come from a parenthesised source, and the parens are load-bearing:
-/// `(a ?? b) is X` reparses as `a ?? (b is X)`, `!(a ?? b)` as `(!a) ?? b`, if they are dropped.
-/// Wrap a `Coalesce` operand to preserve the parse.
-fn fmt_tighter_than_coalesce_operand(operand: &Expr, render: impl Fn(&Expr) -> String) -> String {
-    let s = render(operand);
-    if matches!(operand, Expr::Coalesce { .. }) {
-        format!("({})", s)
-    } else {
-        s
-    }
-}
-
 /// Render the operand of a prefix `!`/`~`. A prefix operator binds tighter than every binary
 /// operator and than `is`/`has`, so any operand that is not itself a postfix-level primary (or
 /// another prefix operator) must keep its parentheses: `!(a == b)` and `!(r is T)` must not become
@@ -1285,6 +1271,26 @@ fn fmt_tighter_than_coalesce_operand(operand: &Expr, render: impl Fn(&Expr) -> S
 fn fmt_unary_operand(operand: &Expr, render: impl Fn(&Expr) -> String) -> String {
     let s = render(operand);
     if needs_postfix_parens(operand) && !matches!(operand, Expr::UnaryOp { .. }) {
+        format!("({})", s)
+    } else {
+        s
+    }
+}
+
+/// Render the left operand of `is`/`has`. The parser reads that operand at the shift rung
+/// (`parse_is_has_expr` -> `parse_shift_expr`), so a shift/additive/multiplicative operator or a
+/// prefix operator needs no parentheses (`a + 1 is Int32` is `(a + 1) is Int32`), while anything that
+/// binds looser does: a comparison, equality, bitwise or logical operator, `??`, a nested `is`/`has`,
+/// and the block-like forms. Dropping them changed the parse (`(a == 2) is Boolean` became
+/// `a == 2 is Boolean`, i.e. `a == (2 is Boolean)`).
+fn fmt_is_has_operand(operand: &Expr, render: impl Fn(&Expr) -> String) -> String {
+    let s = render(operand);
+    let needs = match operand {
+        Expr::BinaryOp { op, .. } => binop_prec(op) < binop_prec(&BinOp::Shl),
+        Expr::UnaryOp { .. } => false,
+        other => needs_postfix_parens(other),
+    };
+    if needs {
         format!("({})", s)
     } else {
         s
@@ -1909,10 +1915,10 @@ fn fmt_inline(expr: &Expr) -> String {
             format!("{{ {} }}", fs.join(", "))
         }
         Expr::Is { expr, pattern, .. } => {
-            format!("{} is {}", fmt_tighter_than_coalesce_operand(expr, fmt_inline), fmt_pattern(pattern))
+            format!("{} is {}", fmt_is_has_operand(expr, fmt_inline), fmt_pattern(pattern))
         }
         Expr::Has { expr, pattern, .. } => {
-            format!("{} has {}", fmt_tighter_than_coalesce_operand(expr, fmt_inline), fmt_pattern(pattern))
+            format!("{} has {}", fmt_is_has_operand(expr, fmt_inline), fmt_pattern(pattern))
         }
         Expr::Assign { target, value, .. } => format!("{} = {}", target, fmt_inline(value)),
         Expr::IndexAssign { object, key, value, .. } => {
@@ -2108,10 +2114,10 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
             format!("{}[{}]", base, fmt_expr(key, false, ind))
         }
         Expr::Is { expr, pattern, .. } => {
-            format!("{} is {}", fmt_tighter_than_coalesce_operand(expr, |e| fmt_expr(e, false, ind)), fmt_pattern(pattern))
+            format!("{} is {}", fmt_is_has_operand(expr, |e| fmt_expr(e, false, ind)), fmt_pattern(pattern))
         }
         Expr::Has { expr, pattern, .. } => {
-            format!("{} has {}", fmt_tighter_than_coalesce_operand(expr, |e| fmt_expr(e, false, ind)), fmt_pattern(pattern))
+            format!("{} has {}", fmt_is_has_operand(expr, |e| fmt_expr(e, false, ind)), fmt_pattern(pattern))
         }
         Expr::TupleArgs(args, _) => {
             let ss: Vec<String> = args.iter().map(|a| fmt_expr(a, false, ind)).collect();
@@ -3200,6 +3206,29 @@ mod tests {
         for (src, want) in cases {
             let out = format(src);
             assert!(out.contains(want), "expected {want:?} in {out:?}");
+            assert_eq!(format(&out), out, "formatter not idempotent for {src:?}");
+        }
+    }
+
+    /// The left operand of `is`/`has` keeps its parentheses when it binds looser than the shift
+    /// rung the parser reads it at, and drops them when the parse is the same without.
+    #[test]
+    fn is_has_operand_keeps_needed_parens() {
+        let cases = [
+            ("val b = (a == 2) is Boolean\n", "(a == 2) is Boolean"),
+            ("val b = (a < 1) has \"x\"\n", "(a < 1) has \"x\""),
+            ("val b = (p && q) is Boolean\n", "(p && q) is Boolean"),
+            ("val b = (x ?? 1) is Int32\n", "(x ?? 1) is Int32"),
+            ("val b = (x is T) is Boolean\n", "(x is T) is Boolean"),
+            ("val b = (a + 1) is Int32\n", "a + 1 is Int32"),
+            ("val b = (a << 1) is Int32\n", "a << 1 is Int32"),
+            ("val b = (!p) is Boolean\n", "!p is Boolean"),
+            ("val b = xs[0] is Int32\n", "xs[0] is Int32"),
+        ];
+        for (src, want) in cases {
+            let out = format(src);
+            assert!(out.contains(want), "expected {want:?} in {out:?}");
+            assert!(parses_clean(&out), "output did not re-parse: {out:?}");
             assert_eq!(format(&out), out, "formatter not idempotent for {src:?}");
         }
     }
