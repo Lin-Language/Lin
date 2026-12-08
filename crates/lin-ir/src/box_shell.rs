@@ -40,8 +40,11 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
             | BoolToString | NullToString | StringConcat | StringBuildN | Concat
             // concurrency family, read against `async_rt.rs` / `shared.rs`: a promise is boxed into a new shell
             // (`box_promise`); `lin_await_promise` copies or moves the settled value out; `lin_shared_new` boxes a
-            // private deep copy; `lin_shared_get` / `lin_shared_with_lock` return a `lin_transfer_clone` (always a
-            // new `alloc_tagged`); `lin_worker_request` returns the worker thread's own reply value
+            // private deep copy; `lin_shared_get` / `lin_shared_with_lock` return a `lin_transfer_clone` (a new
+            // `alloc_tagged`, except that a CACHED scalar box -- a small int or bool, an immutable static no one
+            // frees -- comes back as the same static pointer, which is still safe to treat as fresh: nothing
+            // ever frees or mutates it); `lin_worker_request` returns the worker thread's own reply value (a
+            // plain scalar reply is the handler's owned box passed through uncopied, otherwise a deep copy)
             | Async | Await | Timeout | SharedNew | SharedGet | SharedWithLock | Request
             // stream family, read against `stream.rs`: every adapter / sink builds a `StreamBox::new_boxed`; the
             // terminals return `alloc_tagged` data, `make_error_tagged` or null; `lin_tar_header` builds a new metadata object (never the entry it reads)

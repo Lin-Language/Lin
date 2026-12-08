@@ -8439,6 +8439,48 @@ print(toString(reply))
     assert_eq!(output, vec!["42"]);
 }
 
+/// A worker reply that is a plain scalar box (int / float / bool / null) crosses to the requester without a
+/// copy; a forwarding handler (reply == message), a small-int message (a cached static box) and a heap reply
+/// keep working and leak nothing (ASan + LeakSanitizer).
+#[test]
+fn test_worker_scalar_and_forwarded_replies_cross_without_leaks() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+import { for, range } from "std/iter"
+
+var total = 0
+val acc = worker(n =>
+  total = total + n
+  total, () => null)
+val echo = worker(m => m, () => null)
+val flag = worker(n => n > 100, () => null)
+val half = worker(n => n * 0.5, () => null)
+val nothing = worker(n => null, () => null)
+val text = worker(n => "n=${toString(n)}", () => null)
+var last = 0
+range(0, 300).for(i => last = request(acc, i))
+print(toString(last))
+print(toString(request(echo, 7)))
+print(toString(request(echo, 123456)))
+print(toString(request(echo, "same")))
+print(toString(request(flag, 500)))
+print(toString(request(flag, 5)))
+print(toString(request(half, 5)))
+print(toString(request(nothing, 5)))
+print(request(text, 9))
+close(acc)
+close(echo)
+close(flag)
+close(half)
+close(nothing)
+close(text)
+"#;
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, vec!["44850", "7", "123456", "same", "true", "false", "2.5", "null", "n=9"]);
+    }
+}
+
 /// #433: a worker handler created inside (or as the argument of) a combinator callback must still get a
 /// PRIVATE copy of an outer `var`'s cell (CAP_CELL), never the parent's borrowed pointer (CAP_NONE). The
 /// safe-callback context is cleared inside a closure body and `for` over a call-shaped callback is a
