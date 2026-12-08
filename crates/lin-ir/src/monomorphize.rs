@@ -2332,7 +2332,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // Unify the generic signature against the concrete call types.
                     let mut subs: HashMap<u32, Type> = HashMap::new();
                     for (p, a) in params.iter().zip(args.iter()) {
-                        collect_subs(&p.ty, &a.ty(), &mut subs);
+                        merge_arg_subs(&p.ty, &a.ty(), &mut subs);
                     }
                     collect_subs(&ret_type, result_type, &mut subs);
 
@@ -2704,6 +2704,32 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Unify one argument against its parameter and merge the bindings into `subs` with the checker's
+/// precedence (ADR-135, #476). The checker keeps an established binding when the later argument is
+/// assignable to it, and otherwise takes the later (wider) type, so `twoP(1, e)` with
+/// `e: Int32 | Error` binds `T = Int32 | Error` and `twoP(1, 2.5)` binds `T = Float64`. Plain
+/// first-wins here made the monomorphizer specialise at `T = Int32` while the checker (and the typed
+/// arguments) used the wider type, reading a boxed union/Float64 as a raw `Int32` (garbage).
+fn merge_arg_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
+    let mut fresh: HashMap<u32, Type> = HashMap::new();
+    collect_subs(pattern, actual, &mut fresh);
+    for (id, ty) in fresh {
+        match subs.get(&id) {
+            None => {
+                subs.insert(id, ty);
+            }
+            Some(prev) if *prev == ty => {}
+            // The later argument is assignable to the established binding: keep it.
+            Some(prev) if lin_check::compat::is_compatible(&ty, prev) => {}
+            // The established binding is assignable to the later (wider) argument: widen.
+            Some(prev) if lin_check::compat::is_compatible(prev, &ty) => {
+                subs.insert(id, ty);
+            }
+            Some(_) => {}
         }
     }
 }

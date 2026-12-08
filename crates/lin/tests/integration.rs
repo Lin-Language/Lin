@@ -47242,3 +47242,44 @@ match fromJson(T2, jm)
         assert_eq!(output, expected);
     }
 }
+
+// ADR-135 (#476): a generic `T` bound from the first argument and widened by a later one must
+// specialise at the SAME type the checker chose; the monomorphizer used to keep the first binding
+// and read a boxed union / Float64 argument as a raw Int32 (garbage, lost fractions).
+#[test]
+fn test_generic_later_wider_argument_widens_t_consistently() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+
+val twoP = <T>(a: T, b: T): String => "${a}|${b}"
+val pair = <T>(a: T, b: T): T[] => [a, b]
+val mkE = (): Int32 | Error => error("boom")
+val mkS = (): Int32 | String => "s"
+
+val main = (): Null =>
+  val e = mkE()
+  val s = mkS()
+  print(twoP(1, e))
+  print(twoP(1, s))
+  print(twoP(1, 2.5))
+  print(twoP(2.5, 1))
+  print(toString(pair(1, 2.5)))
+  print(toString(pair(1, s)))
+  print(toString(pair(e, 1)))
+  null
+main()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "1|{\"type\": \"error\", \"message\": \"boom\"}",
+            "1|s",
+            "1.0|2.5",
+            "2.5|1.0",
+            "[1.0, 2.5]",
+            "[1, \"s\"]",
+            "[{\"type\": \"error\", \"message\": \"boom\"}, 1]",
+        ]
+    );
+}
