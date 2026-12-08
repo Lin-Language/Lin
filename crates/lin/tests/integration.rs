@@ -48425,3 +48425,47 @@ range(0, {n}).for(i => stat("{f}.missing"))
     let (Some(a), Some(b)) = counts else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
 }
+
+// #518: `compile` leaked every compiled pattern (`Box::leak`). A `Regex` is now a refcounted
+// `TAG_HANDLE`: compiling in a loop (and sharing a pattern with a worker) must not grow live
+// allocations, and a pattern stays usable while any value still refers to it.
+#[test]
+fn test_regex_handles_are_freed() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { compile, isMatch, replace } from "std/regex"
+import { map } from "std/iter"
+
+val mk = (p: String) => compile(p)
+val res = ["a+", "[0-9]+", "x"].map(p => mk(p))
+val r0 = res[0]
+if r0 is Error then print("bad") else print(toString(isMatch(r0, "baaa")))
+val r1 = res[1]
+if r1 is Error then print("bad") else print(replace(r1, "a1b22", "#"))
+val bad = compile("(")
+if bad is Error then print("error") else print("unexpected")
+"##);
+    assert_eq!(out, vec!["true", "a#b22", "error"]);
+    let prog = |n: u32| format!(r#"import {{ compile, isMatch }} from "std/regex"
+import {{ range, for }} from "std/iter"
+import {{ worker, request, close }} from "std/async"
+
+range(0, {n}).for(i =>
+  val re = compile("(?P<w>[a-z]+)[0-9]*")
+  if re is Error then null else isMatch(re, "ab12")
+)
+range(0, {n}).for(i => compile("("))
+val shared = compile("[0-9]+")
+if shared is Error then null else
+  val w = worker(s => isMatch(shared, s), () => null)
+  range(0, {n}).for(i => request(w, "a1"))
+  close(w)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(5), "regex_handles_a"),
+        live_allocs_with_leak_runtime(&prog(200), "regex_handles_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with compile count ({a} -> {b}): regex handle leak");
+}

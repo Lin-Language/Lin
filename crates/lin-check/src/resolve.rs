@@ -634,8 +634,8 @@ fn resolve_named_cycle(
         //   "TarEntry"  — TAG_TAR_ENTRY: generation-stamped archive entry; non-transferable.
         //   "BigInt"    — TAG_BIGNUM: arbitrary-precision integer; refcounted Rust box.
         //   "Decimal"   — TAG_DECIMAL: exact base-10 fixed-point; refcounted Rust box.
-        //   "Regex"     — program-lifetime immortal compiled pattern (leaked *regex::Regex boxed
-        //                 as TAG_INT64); freely shareable across threads; RC is a no-op.
+        //   "Regex"     — TAG_HANDLE (kind 3): compiled pattern, atomically refcounted, shared
+        //                 across threads by an atomic +1 (#518).
         "TarEntry" | "BigInt" | "Decimal" | "Regex" => Ok(Type::Opaque(name.to_string())),
         _ => {
             // The identity a `Named` reference to this declaration carries: its module-qualified
