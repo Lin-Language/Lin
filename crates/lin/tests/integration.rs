@@ -43530,7 +43530,9 @@ print(toString(oddTotal))
             r#"1 2 1 2"#,
             r#"{"x": 1, "y": 2, "z": "zz"}"#,
             r#"dyn 5 6"#,
-            r#"outer 2 4"#,
+            // `in` is `{ x: 1, y: 2 }`; the reordered `PtR` child reads x = 1 (the old expectation, 2, encoded the
+            // nested pointer being copied without re-projection: it read the wrong slot).
+            r#"outer 1 4"#,
             r#"1 renamed - 1,2 no ["a", "b1"] 2 s1 2 1"#,
             r#"{"x": 7, "y": 7}"#,
             r#"100"#,
@@ -47299,6 +47301,51 @@ main()
         "[{\"v\": 1, \"next\": null}]",
         "{\"w\": {\"v\": 1, \"next\": null}, \"tag\": \"t\"}",
         "2",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+// #481 review: a NESTED narrower child (`{ v, next: { v, next: null } }`) stored into a record field typed
+// `L`, a `T | Null` field, a `T | Null` binding, a call argument and a field READ returning `L | Null`
+// must be re-projected child-and-all (heap overflow / `{}` before), with each reprojection owning exactly
+// one reference (the field-read case leaked one struct per call). Looped so a leak shows under ASan.
+#[test]
+fn test_nested_narrower_child_is_reprojected_and_owned() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+type L = { "v": Int32, "next": L | Null }
+type W = { "w": L, "tag": String }
+type M = { "m": L | Null, "tag": String }
+
+val takeN = (a: L | Null): String => toString(a)
+val getN = (o: { "v": Int32, "next": { "v": Int32, "next": Null } }): L | Null => o["next"]
+val getL = (o: { "v": Int32, "next": { "v": Int32, "next": Null } }): L => o
+
+val build = (j: Int32): String =>
+  val inner = { "v": j, "next": null }
+  val outer = { "v": 1, "next": inner }
+  val w: W = { "w": outer, "tag": "t" }
+  val m: M = { "m": inner, "tag": "t" }
+  val m2: M = { "m": outer, "tag": "u" }
+  val n: L | Null = inner
+  "${toString(w)} ${toString(m)} ${toString(m2)} ${takeN(inner)} ${takeN(n)} ${toString(getN(outer))} ${toString(getL(outer))}"
+
+val main = (): Null =>
+  print(build(3))
+  range(0, 500).for(j =>
+    val s = build(j)
+    null
+  )
+  null
+main()
+"#;
+    let expected = vec![
+        "{\"w\": {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}, \"tag\": \"t\"} {\"m\": {\"v\": 3, \"next\": null}, \"tag\": \"t\"} {\"m\": {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}, \"tag\": \"u\"} {\"v\": 3, \"next\": null} {\"v\": 3, \"next\": null} {\"v\": 3, \"next\": null} {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}",
     ];
     assert_eq!(run(src), expected);
     if let Some(output) = run_asan_case(src, true, true) {

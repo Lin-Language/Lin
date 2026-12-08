@@ -1064,20 +1064,18 @@ impl<'ctx> Codegen<'ctx> {
                     let v = self.compile_numeric_convert(raw, &src_fty, fty);
                     return (v, fty.clone(), false);
                 }
-                let v = self.sealed_field_get(*obj, k, src_fields, fty);
-                self.note_tagged_target_shell(src_fields, k, fty, v, shells);
-                // A packed child record flowing into a record-shaped slot (a nested record, a nullable
-                // record, or a self-recursive `Named | Null`) of a DIFFERENT layout cannot be stored as
-                // is: its field offsets differ (#481). Report the value at its SOURCE type so
-                // `store_field_slot` sees the representation change and re-projects it through
-                // `compile_ir_coerce`; ownership (a fresh +1 vs a borrow) then follows the actual
-                // projection there, not a second copy of the layout test.
+                // A packed child record into a record-shaped slot of another layout is read RAW at its
+                // own type (a borrow): the slot store re-projects it (see below). Reading it at the
+                // slot's type would project inside `sealed_field_get` and then again in the store.
                 let record_slot = Self::sealed_fields(fty).is_some()
                     || Self::nullable_sealed_record_type(fty).is_some()
                     || Self::is_named_nullable_union(fty);
                 if record_slot && Self::sealed_scalar_fields(&src_fty).is_some() {
+                    let v = self.sealed_field_get(*obj, k, src_fields, &src_fty);
                     return (v, src_fty, false);
                 }
+                let v = self.sealed_field_get(*obj, k, src_fields, fty);
+                self.note_tagged_target_shell(src_fields, k, fty, v, shells);
                 (v, fty.clone(), false)
             }
             // A boxed `TAG_RECORD` whose layout is not statically known: by-name runtime readers.
