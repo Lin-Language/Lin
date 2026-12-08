@@ -35,6 +35,9 @@ unsafe fn make_response_object(status: u16, body: &str) -> *mut u8 {
     tv.payload = headers_map as u64;
     lin_map_set(map, k, &tv);
     lin_string_release(k);
+    // lin_map_set retains the value, so drop our allocation's +1: the response map is now the
+    // headers map's only owner (#510: it used to leak with every response).
+    crate::map::lin_map_release(headers_map);
 
     // body field (Str)
     map_set_str(map, "body", body);

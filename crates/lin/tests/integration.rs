@@ -9213,6 +9213,61 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     Some(n)
 }
 
+// #510: `make_response_object` stored a fresh empty `headers` map in the response with `lin_map_set`
+// (which retains it) and never dropped its own +1, so every `fetch`/`fetchWith`/`fetchJson`/
+// `postJson` response leaked that map (2 allocations). Live allocations must not grow with the
+// number of requests. A loopback server answers every request (blocking accept, no timeout).
+#[test]
+fn test_http_responses_do_not_leak_per_call() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read the head and any Content-Length body before answering, so the client never
+            // sees a reset.
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= i + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"ok": 1}"#;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let prog = |n: u32| format!(r#"import {{ fetch, fetchWith, fetchJson, postJson }} from "std/http"
+import {{ range, for }} from "std/iter"
+
+val url = "http://127.0.0.1:{port}/x"
+range(0, {n}).for(i => fetch(url))
+range(0, {n}).for(i => fetchWith(url, {{ "method": "PUT", "headers": {{}}, "body": "x" }}))
+range(0, {n}).for(i => fetchJson(url))
+range(0, {n}).for(i => postJson(url, {{ "a": 1 }}))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(2), "http_resp_a"),
+        live_allocs_with_leak_runtime(&prog(8), "http_resp_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with request count ({a} -> {b}): per-response leak");
+}
+
 #[test]
 fn test_worker_does_not_leak_per_message() {
     // The worker loop must release the transferred message and the reply of every request/message,
