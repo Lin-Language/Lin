@@ -253,26 +253,26 @@ export val error = (message: String): Error =>
 // in `if`/`&&` positions and combinator callbacks (e.g. `xs.filter`).
 // Note: this does not narrow the union — after `if isError(x)` the compiler still sees `x : T | Error`.
 // Use the built-in `is Error` test to unlock the success arm's fields; this is for filtering/counting/branching.
-// @param x  any value (typed `AnyVal`, the supertype any union flows into).
+// @param x  any value.
 // @returns `true` iff `x` is the canonical Error.
-export val isError = (x: AnyVal): Boolean =>
+export val isError = <T>(x: T): Boolean =>
   match x
     is Error => true
     else => false
 
 // Test whether `x` is not the canonical Error — the negation of `isError`. A `Null` `x` is "ok"
 // here (it is not an Error); use `isNull` to test absence.
-// @param x  any value (typed `AnyVal`).
+// @param x  any value.
 // @returns `true` unless `x` is the canonical Error.
-export val isOk = (x: AnyVal): Boolean =>
+export val isOk = <T>(x: T): Boolean =>
   match x
     is Error => false
     else => true
 
 // Test whether `x` is the `Null` value (the absence arm of a `T | Null`).
-// @param x  any value (typed `AnyVal`).
+// @param x  any value.
 // @returns `true` iff `x` is `null`.
-export val isNull = (x: AnyVal): Boolean =>
+export val isNull = <T>(x: T): Boolean =>
   match x
     is Null => true
     else => false
