@@ -567,6 +567,10 @@ fn conv_def(cx: &Cx, src: Temp, src_is_class: bool, from: &Type, to: &Type) -> O
         (Unbox, Borrowed) if src_is_class => Some(Def::View(src)),
         (Unbox, Borrowed) => None,
         (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
+        // a packed sealed array to/from its boxed-element form builds a new array (a retain of the keep-packed buffer, a rebuild or a tagged copy)
+        (SealedArrayBox, Fresh) if managed_ty(from) => Some(Def::Owned),
+        // a packed sealed array passed through as the same `AnyVal[]`: the pass pins its own reference
+        (SealedArrayBox, Borrowed) if managed_ty(from) => Some(Def::RetainAtDef),
         _ => None,
     }
 }

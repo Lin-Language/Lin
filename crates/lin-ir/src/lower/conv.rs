@@ -139,6 +139,17 @@ impl ConvKind {
                 }
             }
             FlatUnionUnbox => Ownership::Value,
+            // A packed sealed-record array handed to an `AnyVal[]` (generic `T[]`) target is passed THROUGH as the
+            // same array (every runtime array primitive dispatches on `elem_tag`; a throwaway copy would drop a
+            // callee's `push`): no new reference. Every other crossing builds a new array (`sealed_array_project_owned`
+            // retains or rebuilds, `sealed_array_to_tagged` copies): a fresh +1.
+            SealedArrayBox => {
+                if is_sealed_scalar_array(from) && matches!(to, Type::Array(e) if matches!(e.as_ref(), Type::TypeVar(_))) {
+                    Ownership::Borrowed
+                } else {
+                    Ownership::Fresh
+                }
+            }
             _ => Ownership::Fresh,
         }
     }
