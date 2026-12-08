@@ -837,6 +837,31 @@ once a value is typed as a named record, its extra fields are gone. Code that mu
 preserve arbitrary extra keys (a heterogeneous bag, a pass-through envelope) should
 type the value `AnyVal`, not a named record type.
 
+**A record stored in an anonymous generic record is copied (ADR-131, #372).** The rule above
+(a value whose layout is not exactly the target slot's is copied) also applies when a record is
+stored into a generic record whose field is a type parameter, such as `{ "v": T }` returned by
+`<T>(x: T): { "v": T }`. While `T` is a parameter that record is not a packed struct, so once
+`T` is bound to a record type `P` the value is stored as a **copy** of the argument and a read
+back through the wrapper (`w["v"]`) is a copy again. Mutations therefore do not cross the
+wrapper in either direction: a write to the original is not visible through the wrapper, a write
+to a value read back from the wrapper (`val b: P = w["v"]; b["x"] = 9`, or `w["v"]["x"] = 9`)
+is visible neither through the original nor through the wrapper. To keep a shared reference, use
+a record type that names the field's type (`{ "v": P }`, or a named `type Box = { "v": P }`),
+which does store the same record, or copy explicitly and treat the wrapper as a snapshot.
+
+```txt
+type P = { "x": Int32 }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val a: P = { "x": 1 }
+val w = wrap(a)            // w["v"] is a COPY of a
+a["x"] = 7
+w["v"]["x"]                // 1 -- not 7
+val c: { "v": P } = { "v": a }
+a["x"] = 8
+c["v"]["x"]                // 8 -- a concrete field type stores the same record
+```
+
 ### 5.10 Utility Types and Type Operators
 
 Lin provides a set of built-in **type operators** that derive new types from existing
