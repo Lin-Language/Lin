@@ -369,7 +369,7 @@ pub unsafe extern "C" fn lin_fs_cp(src: *const u8, dst: *const u8) -> *mut u8 {
 /// Remove a file or directory. recursive!=0 allows removing directories recursively.
 /// Returns null on success, TaggedVal*(Object error) on failure.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_rm(path: *const u8, recursive: u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_fs_rm(path: *const u8, recursive: i32) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),

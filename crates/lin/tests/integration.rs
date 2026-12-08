@@ -47045,3 +47045,64 @@ print(toString(total))
         }
     }
 }
+
+/// #455: `match x is R` over a sum-eligible record union fell back to the schema walk with the raw
+/// `SumNode` (not a boxed `TaggedVal*`) when a member held an `AnyVal` field / `Fail[]`, so a real
+/// `TestPass` reported "expected an object"; and a required `AnyVal` field holding `null` was
+/// reported as a missing field.
+#[test]
+fn test_is_record_with_anyval_fields_matches_in_unions() {
+    let src = r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Fail[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
+val q: TestResult = { "type": "pass", "name": "x", "ms": 1 }
+match q
+  is TestPass => print("q is TestPass")
+  else => print("q neither")
+val f: TestResult = { "type": "fail", "name": "x", "failures": [{ "type": "fail", "message": "m", "expected": 1, "actual": null }], "ms": 1 }
+match f
+  is TestFail => print("f is TestFail")
+  else => print("f neither")
+val s: TestResult = { "type": "skip", "name": "x" }
+match s
+  is TestSkip => print("s is TestSkip")
+  is TestPass => print("s is TestPass??")
+  else => print("s neither")
+type T1 = { "type": "pass", "name": String }
+type T2 = { "type": "fail", "v": AnyVal }
+type U = T1 | T2
+val r: U = { "type": "fail", "v": null }
+match r
+  is T2 => print("r is T2")
+  else => print("r neither")
+val p: U = { "type": "pass", "name": "x" }
+match p
+  is T2 => print("p is T2??")
+  else => print("p neither")
+type SA = { "type": "fail", "name": String }
+val sa: SA = { "type": "fail", "name": "x" }
+val ja: AnyVal = sa
+match ja
+  is T2 => print("sealed SA is T2??")
+  else => print("sealed SA neither")
+val jm: AnyVal = { "type": "fail", "v": null }
+match jm
+  is T2 => print("map is T2")
+  else => print("map neither")
+match fromJson(T2, jm)
+  is T2 => print("fromJson decodes")
+  else => print("fromJson rejects")
+"#;
+    let expected = vec![
+        "q is TestPass", "f is TestFail", "s is TestSkip", "r is T2", "p neither", "sealed SA neither", "map is T2",
+        "fromJson decodes",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
