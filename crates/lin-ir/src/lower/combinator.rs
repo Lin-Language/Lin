@@ -4535,7 +4535,10 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 // The body result was a boxed (union/AnyVal) value unboxed back to `acc_ty`: only the
                 // 16-byte box SHELL is garbage now (the inner pointer lives on as `acc_next`), so
                 // reclaim it or every iteration leaks a shell.
-                if is_union_ty(&acc_next_ty) && acc_next_raw != acc_next {
+                // A body returning the element itself aliases the element box, which
+                // `free_combinator_elem_box_full` above already released in full: freeing its shell
+                // again would be a double free (same guard as the scalar path).
+                if is_union_ty(&acc_next_ty) && acc_next_raw != acc_next && acc_next_raw != elem {
                     builder.emit(Instruction::FreeBoxShell { val: acc_next_raw });
                 }
             }

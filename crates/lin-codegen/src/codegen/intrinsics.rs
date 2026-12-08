@@ -559,14 +559,11 @@ impl<'ctx> Codegen<'ctx> {
                 let onclose = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let onclose_ty = arg_tys.get(1).cloned().unwrap_or(Type::Null);
                 let (c_fn, c_env, c_has, c_cls) = self.extract_closure_fields_full(onclose, &onclose_ty);
-                // Hand the runtime the handler/onClose closure-struct pointers (offset-0 rc) so it
-                // can take an OWNING reference: the worker thread outlives the frame that built it
-                // (the factory in spec §24.6.4 RETURNS the worker), so without this owning ref the
-                // building frame's `lin_closure_release` would free the handler env + captured
-                // `var` cells while the worker thread still reads them (use-after-free / garbage).
-                // The retain happens inside `lin_worker_new` on THIS (parent) thread, before the
-                // worker thread is spawned — no concurrent refcount write — and the matching
-                // release happens in `lin_worker_close` after the thread is joined.
+                // Hand the runtime the handler/onClose closure-struct pointers. `lin_worker_new`
+                // deep-copies their captured state for the worker (#403) and does NOT retain the
+                // structs: the worker thread outlives the frame that built it (the factory in spec
+                // §24.6.4 RETURNS the worker) but only runs the static code against its private env
+                // copies, so the building frame's `lin_closure_release` is safe.
                 let worker_fn = self.get_or_declare_fn("lin_worker_new",
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i8_ty.into(), ptr_ty.into(), ptr_ty.into(), i8_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
                 let raw = self.builder.call(worker_fn,
@@ -737,7 +734,22 @@ impl<'ctx> Codegen<'ctx> {
                     let boxed = self.box_value(v, &v_ty);
                     self.builder.call(freeze_fn, &[boxed.into()], "ir_freeze");
                     if boxed.is_pointer_value() {
-                        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        if Self::box_value_yields_fresh_owned(&v_ty) {
+                            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        } else {
+                            // The box only borrows `v`'s payload (`lin_box_function` / `box_str` / ... take
+                            // no reference), so free the shell alone: a full release would drop a
+                            // reference the box never owned (a closure's refcount underflows, #422).
+                            let free_shell = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                            self.builder.call(free_shell, &[boxed.into()], "");
+                        }
+                    }
+                    // The result is an independent owner of the same value. Freezing seals a string /
+                    // array / map graph IMMORTAL (so a second release is a no-op), but a closure is not
+                    // sealed: give the result its own reference, or the caller's binding and the result
+                    // both release the one the closure has (refcount underflow in a loop).
+                    if matches!(v_ty, Type::Function { .. }) {
+                        self.emit_rc_retain_inline(v.into_pointer_value());
                     }
                     v
                 } else {

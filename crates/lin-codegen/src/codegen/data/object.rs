@@ -310,7 +310,7 @@ impl<'ctx> Codegen<'ctx> {
             {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                format!("{sum_ty:?}").hash(&mut h);
+                Self::sum_layout_key(sum_ty).hash(&mut h);
                 h.finish()
             },
             words.iter().map(|w| w.get_zero_extended_constant().unwrap_or(0).to_string()).collect::<Vec<_>>().join("_")
@@ -1741,7 +1741,7 @@ impl<'ctx> Codegen<'ctx> {
         let key = format!("lin_summat_{:x}", {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{sum_ty:?}").hash(&mut h);
+            Self::sum_layout_key(sum_ty).hash(&mut h);
             h.finish()
         });
         if let Some(f) = self.module.get_function(&key) {
@@ -2029,6 +2029,56 @@ impl<'ctx> Codegen<'ctx> {
             .unwrap_basic()
     }
 
+    /// Structural key of a sum type for naming its descriptor / projector / materializer globals. The
+    /// `Debug` form includes the DISPLAY-ONLY `Object::name` / `Map::name`, so a node built where names
+    /// were erased (a monomorphised specialisation) would never match the descriptor of the named
+    /// target and every read would fall to the slow materialise-and-reproject path (#429).
+    /// `erase_lambda_sets` already strips those names (it is what the monomorphization key uses).
+    fn sum_layout_key(sum_ty: &Type) -> String {
+        format!("{:?}", sum_ty.erase_lambda_sets())
+    }
+
+    /// `lin_tagged_int_fits` kind code of an integer payload field type (`None` for any other type).
+    fn sumproj_int_kind(fty: &Type) -> Option<(u32, &'static str)> {
+        match fty {
+            Type::Int8 => Some((0, "Int8")),
+            Type::Int16 => Some((1, "Int16")),
+            Type::Int32 => Some((2, "Int32")),
+            Type::Int64 => Some((3, "Int64")),
+            Type::UInt8 => Some((4, "UInt8")),
+            Type::UInt16 => Some((5, "UInt16")),
+            Type::UInt32 => Some((6, "UInt32")),
+            Type::UInt64 => Some((7, "UInt64")),
+            _ => None,
+        }
+    }
+
+    /// After the tag check passed: `if !lin_tagged_int_fits(tagged, kind) { fault(msg) }`, so an integer
+    /// that does not fit the field's width is rejected instead of silently truncated (#429).
+    fn emit_int_range_check(
+        &mut self,
+        func: inkwell::values::FunctionValue<'ctx>,
+        tagged: inkwell::values::PointerValue<'ctx>,
+        kind: u32,
+        msg: &str,
+    ) {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let fits_fn = self.get_or_declare_fn("lin_tagged_int_fits", i8_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false));
+        let fits = self.builder.call(fits_fn, &[tagged.into(), i32_ty.const_int(kind as u64, false).into()], "sumproj_fits")
+            .try_as_basic_value().unwrap_basic().into_int_value();
+        let ok = self.builder.int_compare(inkwell::IntPredicate::NE, fits, i8_ty.const_zero(), "sumproj_fits_ok");
+        let fail_bb = self.context.append_basic_block(func, "sumproj_range_bad");
+        let ok_bb = self.context.append_basic_block(func, "sumproj_range_ok");
+        self.builder.conditional_branch(ok, ok_bb, fail_bb);
+        self.builder.position_at_end(fail_bb);
+        let m = self.compile_string_lit(msg);
+        self.builder.call(self.rt.type_fault, &[m.into()], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok_bb);
+    }
+
     /// Accepted boxed tags (bitmask) and a description for a required sum payload field type, or
     /// `None` for a field kind the projector does not tag-check (nullable / union / dynamic).
     fn sumproj_field_tag_mask(fty: &Type) -> Option<(u64, &'static str)> {
@@ -2095,7 +2145,7 @@ impl<'ctx> Codegen<'ctx> {
         let key = format!("lin_sumproj_{:x}", {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{sum_ty:?}").hash(&mut h);
+            Self::sum_layout_key(sum_ty).hash(&mut h);
             h.finish()
         });
         if let Some(f) = self.module.get_function(&key) {
@@ -2182,6 +2232,12 @@ impl<'ctx> Codegen<'ctx> {
                             "Type error: narrowing to a sum type: field \"{k}\" of variant \"{disc_val}\" is missing or is not {what}"
                         );
                         self.emit_tag_mask_check(func, tagged.into_pointer_value(), mask, &msg);
+                        if let Some((kind, tname)) = Self::sumproj_int_kind(fty) {
+                            let rmsg = format!(
+                                "Type error: narrowing to a sum type: field \"{k}\" of variant \"{disc_val}\" is out of range for {tname}"
+                            );
+                            self.emit_int_range_check(func, tagged.into_pointer_value(), kind, &rmsg);
+                        }
                     }
                     // A RECURSIVE CHILD field (typed `Named(self)`) is projected into a fresh `*SumNode`
                     // of the SAME sum type via a SELF-CALL on the child's boxed object; `sumnode_construct`
@@ -2244,10 +2300,12 @@ impl<'ctx> Codegen<'ctx> {
         // No source location: the projector is shared by every narrowing site of this sum type, so
         // there is no single span to report (`lin_panic`'s `0:0` was a fake one).
         //
-        // LEAK NOTE: a fault inside an async boundary unwinds past the callers' `map_release` of the
-        // forced map and past this and ancestor projector frames' already-projected fields, so those
-        // few objects leak when the thunk's fault is caught as an `Error`. Faults at the top level
-        // exit the process, so nothing leaks there.
+        // LEAK NOTE: a fault inside an async/worker/server boundary unwinds through compiled frames
+        // that have no cleanups, so EVERY refcounted value owned by every unwound Lin frame leaks when
+        // the fault is caught as an `Error`: the callers' forced map and this and ancestor projector
+        // frames' already-projected fields, but equally anything else those frames held (it is not
+        // specific to this projector, #439). Faults at the top level exit the process, so nothing
+        // leaks there.
         self.builder.call(self.rt.type_fault, &[nomatch_msg.into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(merge_bb);

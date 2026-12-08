@@ -4947,7 +4947,7 @@ val result = request(w, 21)   // 42
 close(w)
 ```
 
-The worker gets its own deep copy of everything `handler` and `onClose` capture (`val`s and `var` cells), made when `worker` is called and released by `close`. The creating thread and the worker never share captured state afterwards: a `var` the handler mutates is invisible to the creator, and the creator's later changes are invisible to the worker; the two sides communicate only through messages. `handler` and `onClose` share one private copy of a `var` they both capture. A capture that cannot cross a thread boundary (a function value that closes over a `var`, a `Stream` composed with a closure) makes `worker(...)` fail with a runtime error naming the problem. A worker that is never closed keeps its thread and state until the process exits.
+The worker gets its own deep copy of everything `handler` and `onClose` capture (`val`s and `var` cells), made when `worker` is called and released by `close`. The creating thread and the worker never share captured state afterwards: a `var` the handler mutates is invisible to the creator, and the creator's later changes are invisible to the worker; the two sides communicate only through messages. `handler` and `onClose` share one private copy of a `var` they both capture. A capture that cannot cross a thread boundary (a function value that closes over a `var`, a `Stream` composed with a closure) makes `worker(...)` fail with a runtime error naming the problem. The worker handle is reference counted: when the last reference is dropped without `close`, the worker is closed for you (its `onClose` runs and its thread winds down in the background, without blocking) and its private state is freed. That background shutdown is not waited for: if the program ends first, `onClose` may not run, so call `close` when it must. A worker that holds its own handle (it received it in a message) is never released by that last reference and so is never closed implicitly; close it explicitly. `close` may be called from several threads at once.
 
 Messages and replies are deep-copied between threads. A `Stream` over a plain source (`readStream`, a socket, a process pipe, stdin) is shared, not copied, so both sides may hold it; so is a simple stateless adapter over one (`lines`, `chunks`, `take`, `drop`, codecs, `concat`, `manifest`, csv rows, write sinks). Any other `Stream` (composed with `map`/`filter`/`flatMap`/..., or `sliding`, `dedup`, csv records, tar readers, `files`) cannot cross: `request` returns an `Error`, a worker reply that cannot cross reaches the requester as an `Error`, and `await`/`race`/`timeout`/`parallel` yield an `Error`; `message` (which has no result) faults. A refused transfer leaves nothing copied or retained. Compose the pipeline on the receiving thread.
 
@@ -5000,6 +5000,10 @@ Spawns a subscriber worker that owns state `S` (seeded `initial`) and folds each
 via `reduce`, on the worker thread. `sample: T` is a representative payload that pins `T` for the
 internal transfer envelope; it is never delivered to `reduce`. The returned handle is opaque (a
 `Worker`, erased to `AnyVal` — the runtime handle, never a payload).
+
+The worker runs on a private deep copy of whatever `reduce` captures. A reducer that closes over a
+`var` (directly, or through a function value that does) cannot be copied, so `emitter(...)` fails at
+creation with a "captured state" error. Keep state in `initial` / `S`, not in a captured `var`.
 
 ```txt
 val sink = emitter((x: Int32, sum: Int32) => sum + x, 0, 0)   // T=Int32, S=Int32

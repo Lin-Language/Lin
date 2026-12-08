@@ -8439,6 +8439,43 @@ print(toString(reply))
     assert_eq!(output, vec!["42"]);
 }
 
+/// #433: a worker handler created inside (or as the argument of) a combinator callback must still get a
+/// PRIVATE copy of an outer `var`'s cell (CAP_CELL), never the parent's borrowed pointer (CAP_NONE). The
+/// safe-callback context is cleared inside a closure body and `for` over a call-shaped callback is a
+/// specialised (non-intrinsic) call, so the handler is never lowered under `safe_callback_depth > 0`.
+#[test]
+fn test_worker_handler_inside_a_for_callback_keeps_a_private_var_cell() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { worker, request, close } from "std/async"
+
+val mk = (w: AnyVal): (Int32) => Null => (i: Int32) => null
+
+val run = (): Int32 =>
+  var total = 0
+  range(0, 2).for(i =>
+    val w = worker(n =>
+      total = total + n
+      total, () => null)
+    print(toString(request(w, 5)))
+    print(toString(request(w, 5)))
+    close(w)
+  )
+  range(0, 1).for(mk(worker(n =>
+    total = total + n
+    total, () => null)))
+  total
+print(toString(run()))
+"#;
+    for asan in [false, true] {
+        // Leak detection off: the second worker is deliberately never closed.
+        if let Some(output) = run_asan_case(src, asan, false) {
+            assert_eq!(output, vec!["5", "10", "5", "10", "0"], "asan={asan}");
+        }
+    }
+}
+
 #[test]
 fn test_worker_stateful_var_capture() {
     // A worker handler may close over `var` (§24.6.4): the accumulator state is confined to
@@ -8547,12 +8584,10 @@ fn test_worker_captured_state_is_private_to_the_worker() {
 
 #[test]
 fn test_worker_private_state_under_asan_and_leak_detector() {
-    // The worker's copies (cells included) are released at `close`: no UAF / double free. (LSan is
-    // off: the non-refcounted `LinWorker` handle record itself is intentionally never freed — a
-    // handle may be used after `close` — and leak-freedom of the copies is asserted by
-    // `test_worker_private_state_does_not_leak_at_close`.)
+    // The worker's copies (cells included) and the refcounted handle record are released: no UAF,
+    // double free or leak (LSan on).
     for asan in [false, true] {
-        if let Some(output) = run_asan_case(WORKER_PRIVATE_STATE_SRC, asan, false) {
+        if let Some(output) = run_asan_case(WORKER_PRIVATE_STATE_SRC, asan, asan) {
             assert_eq!(output, WORKER_PRIVATE_STATE_OUT);
         }
     }
@@ -8583,10 +8618,31 @@ val run = (): Null =>
 run()
 "#;
     for asan in [false, true] {
-        if let Some(output) = run_asan_case(src, asan, false) {
+        if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, vec!["5", "11", "final 11", "1000"]);
         }
     }
+}
+
+#[test]
+fn test_emitter_reducer_closing_over_a_var_fails_creation_with_a_clear_error() {
+    // `emitter(...)` hands the reducer to a worker, which copies what it captures: a reducer that
+    // closes over a `var` cannot be copied, so creation fails clearly (documented in std/event).
+    let src = r#"import { emitter, stop } from "std/event"
+
+val run = (): Null =>
+  var seen = 0
+  val note = (x: Int32): Int32 =>
+    seen = seen + x
+    seen
+  val e = emitter((x: Int32, s: Int32): Int32 => s + note(x), 0, 0)
+  stop(e)
+  null
+
+run()
+"#;
+    let err = run_expecting_fault(src);
+    assert!(err.contains("captured state"), "unexpected error: {err}");
 }
 
 #[test]
@@ -8836,9 +8892,84 @@ run()
 }
 
 #[test]
+fn test_worker_never_closed_is_closed_and_freed_on_last_release() {
+    // A worker that is never closed: the last release of its handle closes it (no join), runs
+    // `onClose`, frees its private state and the handle record (#420). Clean under ASan + LSan.
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request } from "std/async"
+
+val run = (): Null =>
+  var n = 0
+  val w = worker((m: Int32): Int32 =>
+    n = n + m
+    n, () => null)
+  print(toString(request(w, 2)))
+  null
+
+run()
+run()
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["2", "2"]);
+        }
+    }
+}
+
+#[test]
+fn test_worker_handle_use_after_close_errors_and_frees_once() {
+    // The handle outlives `close`: requests answer with an Error, and the single release at scope
+    // exit frees the record exactly once (a double free or leak is caught under ASan + LSan).
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, message, close } from "std/async"
+
+val run = (): Null =>
+  val w = worker((m: Int32): Int32 => m * 2, () => null)
+  print(toString(request(w, 21)))
+  close(w)
+  close(w)
+  message(w, 1)
+  print(toString(request(w, 1)["type"]))
+  null
+
+run()
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["42", "error"]);
+        }
+    }
+}
+
+#[test]
+fn test_worker_messages_racing_close_do_not_leak() {
+    // A producer thread keeps sending while the main thread closes: messages that land after the
+    // shutdown sentinel are never handled, and must still be released (clean under ASan + LSan).
+    let src = r#"import { print } from "std/io"
+import { worker, message, close, async, await } from "std/async"
+import { range, for } from "std/iter"
+
+val w = worker((n: Int32[]): Int32[] => n, () => null)
+val p = async(() =>
+  range(0, 400).for(i => message(w, [i, i, i]))
+  null)
+close(w)
+await(p)
+print("done")
+"#;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, vec!["done"], "asan={asan}");
+        }
+    }
+}
+
+#[test]
 fn test_worker_never_closed_is_cleaned_up_at_exit() {
-    // A worker that is never closed: its thread and private state are reclaimed by process exit
-    // (documented). Must still exit cleanly.
+    // A worker that is never closed and whose handle is still live at process exit: the process must
+    // still exit cleanly (its detached thread is simply cut off).
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { worker, request } from "std/async"
@@ -9022,7 +9153,10 @@ close(w)
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime(&prog(50), &format!("worker_a_{tag}")),
             live_allocs_with_leak_runtime(&prog(400), &format!("worker_b_{tag}")),
-        ) else { return };
+        ) else {
+            eprintln!("skipped {tag}: leak-count runtime not built");
+            continue;
+        };
         assert_eq!(a, b, "{tag}: live allocations grew with message count ({a} -> {b}): per-message leak");
     }
 }
@@ -9154,6 +9288,91 @@ range(0, {n}).for(i => withLock(c, a => a))
         live_allocs_with_leak_runtime(&prog(400), "shared_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): per-call leak");
+}
+
+/// #422: closures stored in union slots, cloned into arrays, records and closure environments, and a
+/// partial application over a closure, in a loop. A boxed function owns its closure reference (clone
+/// retains, release drops). `body` defines `store(i: Int32): Int32`.
+fn boxed_function_leak_prog(body: &str, n: u32) -> String {
+    format!(r#"import {{ range, for }} from "std/iter"
+import {{ push }} from "std/array"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+type F = (Int32) => Int32
+val apply = (f: F, x: Int32): Int32 => f(x)
+val call = (u: Int32 | F, x: Int32): Int32 =>
+  match u
+    is Int32 => u
+    else => u(x)
+{body}
+var t = 0
+range(0, {n}).for(i => t = t + store(i))
+print(toString(t > 0))
+"#)
+}
+
+const BOXED_FN_UNION_BODY: &str = r#"val store = (i: Int32): Int32 =>
+  val k = i + 1
+  val g: F = (x: Int32): Int32 => x + k
+  val u: Int32 | F = g
+  var us: (Int32 | F)[] = []
+  us.push(u)
+  us.push(u)
+  val rec = { "f": u, "n": 1 }
+  val h = (x: Int32): Int32 => call(u, x)
+  h(1)"#;
+
+const BOXED_FN_PARTIAL_BODY: &str = r#"val store = (i: Int32): Int32 =>
+  val k = i + 1
+  val g: F = (x: Int32): Int32 => x + k
+  val part = apply(g,)
+  part(1) + 1"#;
+
+#[test]
+fn test_boxed_function_values_do_not_leak_per_iteration() {
+    for (body, tag) in [(BOXED_FN_UNION_BODY, "union"), (BOXED_FN_PARTIAL_BODY, "partial")] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime(&boxed_function_leak_prog(body, 50), &format!("boxfn_a_{tag}")),
+            live_allocs_with_leak_runtime(&boxed_function_leak_prog(body, 400), &format!("boxfn_b_{tag}")),
+        ) else { return };
+        assert_eq!(a, b, "{tag}: live allocations grew with iteration count ({a} -> {b}): a boxed function leaked its closure");
+    }
+}
+
+#[test]
+fn test_frozen_closure_in_a_loop_does_not_over_release() {
+    // `frozen(f)` boxes the closure transiently; freeing that box must not release the closure's
+    // reference (the box never owned it): the refcount underflowed in a loop (#442 review).
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { frozen } from "std/async"
+import { toString } from "std/string"
+type F = (Int32) => Int32
+val one = (i: Int32): Int32 =>
+  val k = i + 1
+  val g: F = (x: Int32): Int32 => x + k
+  val h = frozen(g)
+  h(1)
+var t = 0
+range(0, 300).for(i => t = t + one(i))
+print(toString(t))
+"#;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, vec!["45450"], "asan={asan}");
+        }
+    }
+}
+
+#[test]
+fn test_boxed_function_values_under_asan_and_leak_detector() {
+    for body in [BOXED_FN_UNION_BODY, BOXED_FN_PARTIAL_BODY] {
+        for asan in [false, true] {
+            if let Some(out) = run_asan_case(&boxed_function_leak_prog(body, 200), asan, asan) {
+                assert_eq!(out, vec!["true"], "asan={asan}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -9304,6 +9523,35 @@ val e: Ex = j
 print("unreachable")
 "#);
     assert!(err2.contains("not of the expected sum type"), "unexpected error: {err2}");
+}
+
+#[test]
+fn test_narrowing_anyval_to_a_sum_range_checks_integer_payloads() {
+    // #429: an integer payload that does not fit the field's width is rejected, not silently truncated
+    // (5000000000 -> 705032704 for Int32, -1 -> 255 for UInt8). In-range values, including the
+    // boundaries, still narrow.
+    let hdr = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Small = { "k": "small", "v": Int32 }
+type Byte = { "k": "byte", "b": UInt8 }
+type Wide = { "k": "wide", "w": Int64 }
+type Item = Small | Byte | Wide
+val show = (i: Item): Int64 => match i
+  is Small => i["v"]
+  is Byte => i["b"]
+  is Wide => i["w"]
+"#;
+    let too_big = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"small\", \"v\": 5000000000 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
+    assert!(too_big.contains("field \"v\" of variant \"small\" is out of range for Int32"), "unexpected error: {too_big}");
+    let negative_unsigned = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"byte\", \"b\": -1 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
+    assert!(negative_unsigned.contains("field \"b\" of variant \"byte\" is out of range for UInt8"), "unexpected error: {negative_unsigned}");
+    let too_big_unsigned = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"byte\", \"b\": 256 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
+    assert!(too_big_unsigned.contains("is out of range for UInt8"), "unexpected error: {too_big_unsigned}");
+    let ok = run(&format!(
+        "{hdr}val a: AnyVal = {{ \"k\": \"small\", \"v\": 2147483647 }}\nval b: AnyVal = {{ \"k\": \"small\", \"v\": -2147483648 }}\nval c: AnyVal = {{ \"k\": \"byte\", \"b\": 255 }}\nval d: AnyVal = {{ \"k\": \"wide\", \"w\": 5000000000 }}\nval ia: Item = a\nval ib: Item = b\nval ic: Item = c\nval id: Item = d\nprint(toString(show(ia)))\nprint(toString(show(ib)))\nprint(toString(show(ic)))\nprint(toString(show(id)))\n"
+    ));
+    assert_eq!(ok, vec!["2147483647", "-2147483648", "255", "5000000000"]);
 }
 
 #[test]
@@ -43607,6 +43855,89 @@ print(h([1, 2, 3], [4], 4))
         for asan in [false, true] {
             if let Some(output) = run_asan_case(src, asan, asan) {
                 assert_eq!(output, want, "{src}");
+            }
+        }
+    }
+}
+
+/// #426: a closure reassigning a captured sum-typed `var` was a heap use-after-free. The lowerer's
+/// `FreeBoxShell` of the projected sum temp was emitted as `lin_tagged_free_box`, which deallocated the
+/// raw `*SumNode` (sharing its pointer with the cell's `CloneBox`) as a 16-byte TaggedVal shell.
+#[test]
+fn test_closure_reassigning_a_captured_sum_var_is_sound() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { reduce } from "std/iter"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val ev = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - ev(e["x"])
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 100
+val mk = (i: Int32): Ex => { "k": "neg", "x": { "k": "num", "v": i } }
+"#;
+    let plain = format!("{prelude}{}", r#"val run = (): Int32 =>
+  var acc: Ex = { "k": "num", "v": 1 }
+  val f = (i: Int32) =>
+    acc = mk(i)
+    0
+  f(1)
+  f(2)
+  ev(acc)
+print(toString(run()))
+"#);
+    let nullable = format!("{prelude}{}", r#"val run = (): Int32 =>
+  var acc: Ex | Null = { "k": "num", "v": 1 }
+  val f = (i: Int32) =>
+    acc = mk(i)
+    0
+  val g = () =>
+    acc = null
+    0
+  f(1)
+  f(2)
+  val mid = ev(acc)
+  g()
+  f(3)
+  mid * 1000 + ev(acc)
+print(toString(run()))
+"#);
+    let nested = format!("{prelude}{}", r#"val run = (): Int32 =>
+  var acc: Ex = { "k": "num", "v": 1 }
+  val f = (i: Int32) =>
+    acc = { "k": "add", "l": acc, "r": mk(i) }
+    0
+  f(1)
+  f(2)
+  f(3)
+  ev(acc)
+print(toString(run()))
+"#);
+    // A record literal passed straight to a sum-typed parameter (the guarded `FreeBoxShellIfDistinct`
+    // of the projected node) and a callee that hands the same node back.
+    let arg_literal = format!("{prelude}{}", r#"val id = (e: Ex): Ex => e
+print(toString(ev({ "k": "num", "v": 3 })))
+print(toString(ev(id({ "k": "neg", "x": { "k": "num", "v": 4 } }))))
+"#);
+    // An inline reduce whose body returns the element itself.
+    let reduce_elem = format!("{prelude}{}", r#"val xs: Ex[] = [{ "k": "num", "v": 1 }, { "k": "neg", "x": { "k": "num", "v": 2 } }]
+val init: Ex = { "k": "num", "v": 0 }
+print(toString(ev(xs.reduce(init, (acc: Ex, x: Ex) => x))))
+"#);
+    for (src, want) in [
+        (plain, "-2"),
+        (nullable, "-2003"),
+        (nested, "-5"),
+        (arg_literal, "3,-4"),
+        (reduce_elem, "-2"),
+    ] {
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case(&src, asan, asan) {
+                assert_eq!(output.join(","), want, "asan={asan}\n{src}");
             }
         }
     }
