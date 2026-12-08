@@ -28,8 +28,10 @@ use crate::repr::Repr;
 /// return an alias of a union parameter. An indirect call can reach any function, so it needs the whole program.
 pub const ANY_ALIAS_KEY: &str = "\0any-alias";
 
-/// Prefix of the facts, in the same map, that say whether a symbol may mutate or free heap memory a borrowed view could
-/// point into (`true`), or provably cannot (`false`). See [`heap_mutator_facts`].
+/// Prefix of the facts, in the same map, that say whether a function of the program (any module) may mutate or free heap
+/// memory a borrowed view could point into (`true`), or provably cannot (`false`). Only functions some module defines have
+/// a fact; a runtime or foreign symbol has none and is a mutator unless audited (`rc_insert::leaf_runtime_call`). See
+/// [`heap_mutator_facts`].
 pub const HEAP_FACT_PREFIX: &str = "\0heap:";
 
 /// Intrinsics whose result is a NEW box (or a new heap value), never one of their arguments. `Own` in the

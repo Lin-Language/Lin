@@ -855,7 +855,8 @@ pub(crate) struct Writes {
     heap_mutators: HashSet<FuncId>,
     /// the functions of the module the analysis ran over
     known: HashSet<FuncId>,
-    /// symbols of OTHER modules (imports) the whole-program analysis found unable to mutate the heap
+    /// symbols of OTHER modules (imports) the whole-program analysis found unable to mutate the heap; empty unless the
+    /// program is a closed world
     imported_pure: HashSet<String>,
 }
 
@@ -866,8 +867,9 @@ impl Writes {
         Self::build_with(module, &HashMap::new(), false)
     }
 
-    /// `imported` holds the whole-program facts of `box_shell::whole_program_alias_facts` (the `HEAP_FACT_PREFIX` keys say
-    /// which symbols of other modules, and of the runtime, provably mutate nothing); only meaningful in a closed world.
+    /// `imported` holds the whole-program facts of `box_shell::whole_program_alias_facts`: the `HEAP_FACT_PREFIX` keys say
+    /// which functions of other modules provably mutate nothing (`false`). A symbol absent from the facts, such as a runtime
+    /// symbol, is never trusted by name. Only used when `closed_world`.
     pub(crate) fn build_with(module: &LinModule, imported: &HashMap<String, bool>, closed_world: bool) -> Writes {
         let imported_pure: HashSet<String> = if closed_world {
             imported.iter().filter_map(|(k, v)| (!*v).then(|| k.strip_prefix(crate::box_shell::HEAP_FACT_PREFIX)).flatten().map(|n| n.to_string())).collect()
@@ -966,9 +968,11 @@ impl Writes {
         Writes { by_name, may_write, closure_writer, heap_mutators, known: module.functions.iter().map(|f| f.id).collect(), imported_pure }
     }
 
-    /// Can this call neither mutate nor free memory a borrowed view into a container points at? Only a call of a
-    /// function of this module that (transitively) stores no field, element, slot or cell, runs no unaudited
-    /// intrinsic and makes no opaque call.
+    /// Can this call neither mutate nor free memory a borrowed view into a container points at? A call of a function of
+    /// this module that (transitively) stores no field, element, slot or cell, runs no unaudited intrinsic and makes no
+    /// opaque call; a call of another module's function (or a runtime symbol) the whole-program facts proved the same of
+    /// (`imported_pure`, closed world only); or a call of an audited read-only runtime symbol on scalar / string arguments
+    /// (`rc_insert::leaf_runtime_call`).
     pub(crate) fn call_leaves_heap(&self, types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
         if crate::rc_insert::leaf_runtime_call(types, instr) {
             return true;
