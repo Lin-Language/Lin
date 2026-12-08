@@ -1144,6 +1144,9 @@ unsafe fn window_array_from(items: &[*mut u8]) -> *mut u8 {
     for &it in items {
         let cloned = crate::tagged::lin_tagged_clone(it);
         crate::array::lin_array_push_tagged(arr as *mut crate::array::LinArray, cloned);
+        // push_tagged copies the value and takes over the clone's payload reference, but not the
+        // box shell, so free it (and only it). Leaving it leaked one box per item per window.
+        crate::tagged::lin_tagged_free_box(cloned);
     }
     alloc_tagged(TAG_ARRAY, arr as u64)
 }
