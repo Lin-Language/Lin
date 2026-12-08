@@ -953,6 +953,11 @@ impl<'ctx> Codegen<'ctx> {
         }
         let Type::Union(ms) = fty else { return None };
         let n = ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n.clone()) } else { None })?;
+        // The shared resolver first (the record-alias registry the lowering passes read too, #495);
+        // the codegen-harvested table covers a named record the registry does not hold.
+        if let Some(f) = Type::nullable_record_fields(fty) {
+            return Some((n, f));
+        }
         let f = self.named_records.get(&n)?.clone();
         Some((n, f))
     }
