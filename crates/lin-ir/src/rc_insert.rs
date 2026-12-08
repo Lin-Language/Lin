@@ -586,7 +586,7 @@ impl Cx<'_> {
 /// * `SealedArrayBox` builds a new array (`Fresh`: a retained keep-packed buffer, a rebuild or a tagged copy) except
 ///   for a packed sealed array handed to an `AnyVal[]`, which is the SAME array (`conv::aliases_source`, an alias like
 ///   an identity coerce, so it never reaches this table).
-fn conv_def(cx: &Cx, src: Temp, src_is_class: bool, src_is_union: bool, from: &Type, to: &Type) -> Option<Def> {
+fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool, src_is_union: bool, from: &Type, to: &Type) -> Option<Def> {
     use conv::{ConvKind::*, Ownership::*};
     let p = conv::convert(from, to)?;
     if !managed_ty(to) {
@@ -615,8 +615,9 @@ fn conv_def(cx: &Cx, src: Temp, src_is_class: bool, src_is_union: bool, from: &T
         // a packed record / sum projected into a new layout (a sealed record materialised to a map or projected out of one, a
         // record or boxed value projected into a raw nullable record, a value re-projected into a `*SumNode` layout): codegen
         // builds a new +1 value (retaining whatever it copies, `sumnode_project_from_boxed` retains a kept-packed node it
-        // unwraps) and only reads its source
-        (SealedRecordBox | NullableRecordProject | SumReproject, Fresh) if managed_ty(from) || src_is_union => Some(Def::Owned),
+        // unwraps) and only reads its source. Gated on the source's repr the way codegen picks its executor: a same-layout
+        // packed struct into a nullable record, or a sum carried as is, is the SAME pointer (`conv::repr_projection_is_fresh`)
+        (SealedRecordBox | NullableRecordProject | SumReproject, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
         _ => None,
     }
 }
@@ -943,7 +944,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
                         Instruction::Unbox { result_ty, .. } => is_value_ty(result_ty),
                         Instruction::Coerce { src, from_ty, to_ty, .. } => {
                             matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox))
-                                && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()))
+                                && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()))
                         }
                         Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
                         Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
@@ -1166,7 +1167,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             } else if cx.box_parent.contains_key(dst) {
                 // the box is an unmanaged temp whose payload is kept alive through `box_parent`
                 vec![]
-            } else if let Some(d) = conv_def(cx, *src, is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty) {
+            } else if let Some(d) = conv_def(cx, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty) {
                 one(*dst, d)
             } else {
                 if why_on() && is_class_temp(func, *dst) {
@@ -1362,7 +1363,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             if !is_alias_coerce(from_ty, to_ty) {
                 let modelled = cx.box_parent.contains_key(dst)
                     || cx.ubox_payload.contains_key(dst)
-                    || conv_def(cx, *src, is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()
+                    || conv_def(cx, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()
                     // `lin_box_record` retains the sealed record it boxes (the box is an owner, `union_def`): the record is only read
                     || (is_union(func, *dst) && (sealed_record_box(from_ty, to_ty) || sum_materialised_box(func, *src, from_ty, to_ty)));
                 if modelled {
@@ -1824,7 +1825,6 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     rc_temps.extend(null_phi_incomings);
     rc_temps.sort_unstable_by_key(|t| t.0);
     rc_temps.dedup();
-    rc_temps.sort_by_key(|t| t.0);
     if rc_temps.is_empty() {
         return;
     }
@@ -1867,7 +1867,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 match d {
                     Def::Alias => {}
                     Def::Unknown(why) => {
-                        if why_on() && classes[c].bad.is_none() {
+                        if why_on() && classes[c].is_union && classes[c].bad.is_none() {
                             let d = format!("{i:?}");
                             let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
                             let extra = match i {
@@ -1960,7 +1960,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
             for (t, u) in uses_of(func, i, cx) {
                 if let (Some(c), Use::Unknown(why)) = (cls(t), u) {
-                    if why_on() && classes[c].bad.is_none() {
+                    if why_on() && classes[c].is_union && classes[c].bad.is_none() {
                         let d = format!("{i:?}");
                         let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
                         let extra = match i {
@@ -2034,7 +2034,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         }
     }
     // (diagnostics only) the reason each class was ineligible on its own, before propagation
-    let own_bad: Vec<Option<&'static str>> = classes.iter().map(|c| c.bad).collect();
+    let own_bad: Vec<Option<&'static str>> = if knobs().stats { classes.iter().map(|c| c.bad).collect() } else { Vec::new() };
     // Propagate ineligibility across phi and view links until stable.
     loop {
         let mut changed = false;
