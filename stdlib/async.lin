@@ -42,15 +42,12 @@ export val await = <T>(p: Promise<T>): T | Error =>
   lin_await(p)
 
 // Run a list of thunks (or already-spawned promises) concurrently and collect their results in order.
-// @param tasks  an array of zero-argument thunks (`(() => T)[]`) or already-spawned `Promise<T>` values
-//               (or a mix: the runtime dispatches on each element's tag at runtime). Typed `AnyVal`
-//               because the element type is a genuinely heterogeneous thunk-or-promise union the
-//               type system can't express, and each element may yield a different result type. The
-//               argument is an Array (not a bare Function), so it is unaffected by the Function→AnyVal
-//               rejection rule; this is the documented dynamic-escape case, not a smuggled function.
-// @returns a `AnyVal[]` of the results, one per task, in input order.
+// @param tasks  an array of zero-argument thunks (`(() => T)[]`) and/or already-spawned `Promise<T>`
+//               values; the two may be mixed (the runtime dispatches on each element's tag).
+// @returns a `(T | Error)[]` of the results, one per task, in input order. A task that faulted
+//   yields an `Error` in its slot, so handle it (`match … is Error => … else => …`) before using the value.
 // @example val [a, b, c] = parallel([() => fetchUsers(), () => fetchPosts(), () => fetchComments()])
-export val parallel = (tasks: AnyVal): AnyVal[] =>
+export val parallel = <T>(tasks: (Promise<T> | (() => T))[]): (T | Error)[] =>
   lin_parallel(tasks)
 
 // Return a promise that resolves to the first of `promises` to settle.

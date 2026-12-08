@@ -70,17 +70,14 @@ Resolve a promise to its value.
 #### `parallel`
 
 ```lin
-val parallel = (tasks: AnyVal): AnyVal[]
+val parallel = <T>(tasks: (Promise<T> | (() => T))[]): (T | Error)[]
 ```
 
 Run a list of thunks (or already-spawned promises) concurrently and collect their results in order.
-- **`tasks`** — an array of zero-argument thunks (`(() => T)[]`) or already-spawned `Promise<T>` values
-              (or a mix: the runtime dispatches on each element's tag at runtime). Typed `AnyVal`
-              because the element type is a genuinely heterogeneous thunk-or-promise union the
-              type system can't express, and each element may yield a different result type. The
-              argument is an Array (not a bare Function), so it is unaffected by the Function→AnyVal
-              rejection rule; this is the documented dynamic-escape case, not a smuggled function.
-- **Returns** a `AnyVal[]` of the results, one per task, in input order.
+- **`tasks`** — an array of zero-argument thunks (`(() => T)[]`) and/or already-spawned `Promise<T>`
+              values; the two may be mixed (the runtime dispatches on each element's tag).
+- **Returns** a `(T | Error)[]` of the results, one per task, in input order. A task that faulted
+  yields an `Error` in its slot, so handle it (`match … is Error => … else => …`) before using the value.
 
 **Example:**
 

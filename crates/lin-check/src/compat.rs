@@ -141,15 +141,14 @@ pub fn is_compatible_env(
         //
         // Only the Function→AnyVal direction is rejected here (value=Function, target=AnyVal).
         // The REVERSE (AnyVal→Function, i.e. TypeVar(MAX) flowing into a function param) remains
-        // permissive: this is the stdlib's trusted internal forwarding pattern (e.g. `parallel`
-        // accepts `AnyVal[]` and passes it to `lin_parallel(tasks: (() => T)[])`). The original
+        // permissive: this is the stdlib's trusted internal forwarding pattern. The original
         // comment in the lenient-decode arm explicitly lists "functions" as a permissive
         // AnyVal→concrete category. Rejecting that direction would break the stdlib's internal
         // plumbing. The `(TypeVar(MAX), target)` arm below governs that path.
         // The rule covers any source that CONTAINS a function (record field, array element, map value,
         // union member, nested to any depth): the value would be read back dynamically and its
         // functions called with unchecked arguments (#468, #473).
-        (v, Type::TypeVar(n)) if *n == u32::MAX && !lenient_json && contains_function(v, env, 0) => false,
+        (v, Type::TypeVar(n)) if *n == u32::MAX && contains_function(v, env, 0) => false,
 
         // Anything is assignable INTO Json (covariant sink): concrete T -> Json. (ADR-045)
         // This INCLUDES a typed index-signature map `{ String: T }` -> Json: a `LinMap` widened to

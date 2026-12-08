@@ -36,5 +36,9 @@ val results = parallel([
 ])
 
 var sum = 0
-results.for(v => sum = sum + v)
+results.for(v =>
+  match v
+    is Error => null
+    else => sum = sum + v
+)
 print(toString(sum))
