@@ -47138,3 +47138,47 @@ print(toString(total))
         }
     }
 }
+
+/// #460: `entries(...)` over a typed map walks the slots with `lin_map_raw_key_at`/`lin_map_raw_value_at`; the pair
+/// takes each box's payload, so the two 16-byte box shells must be freed (they leaked per iteration). Covers the
+/// closure, destructured, named-function and integer-key callbacks plus `keys`/`values`/`entries()`/`mapValues`.
+#[test]
+fn test_typed_map_entries_callbacks_free_raw_box_shells() {
+    let src = r#"import { print } from "std/io"
+import { entries, keys, values, mapValues } from "std/object"
+import { push, length } from "std/array"
+val m: { String: String } = { "a": "1", "b": "2" }
+val im: { UInt8: Int32 } = { 1: 10, 2: 20 }
+val seen: String[] = []
+m.entries(kv => seen.push("${kv[0]}=${kv[1]}"))
+m.entries(([k, v]) => seen.push("${k}:${v}"))
+val show = (kv: [String, String]): Null => seen.push("${kv[0]}/${kv[1]}")
+m.entries(show)
+var total = 0
+im.entries(kv => total = total + kv[1])
+im.entries(([k, v]) => total = total + v)
+print(seen)
+print("${total}")
+print(m.keys())
+print(m.values())
+print(im.keys())
+print(im.values())
+print(m.entries())
+print(m.mapValues(v => v))
+"#;
+    let expected = vec![
+        r#"["a=1", "b=2", "a:1", "b:2", "a/1", "b/2"]"#,
+        "60",
+        r#"["a", "b"]"#,
+        r#"["1", "2"]"#,
+        "[1, 2]",
+        "[10, 20]",
+        r#"[["a", "1"], ["b", "2"]]"#,
+        r#"{"a": "1", "b": "2"}"#,
+    ];
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, expected);
+        }
+    }
+}
