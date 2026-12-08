@@ -2,7 +2,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::Expr;
 
 use super::Checker;
-use super::helpers::{apply_type_subs, empty_literal_kind, first_mutable_capture, first_non_transferable_capture, integer_range, is_definitely_non_transferable};
+use super::helpers::{weak_anyval_bind, apply_type_subs, empty_literal_kind, first_mutable_capture, first_non_transferable_capture, integer_range, is_definitely_non_transferable};
 use crate::resolve::{error_type, any_val_type};
 use crate::typed_ir::*;
 use crate::types::Type;
@@ -1219,6 +1219,12 @@ impl Checker {
                     typed_args.push(typed);
                 }
                 self.in_tail_position = prev_tail;
+
+                // A bare `AnyVal` argument against a generic tuple param binds its still
+                // unbound type parameters to `AnyVal`, AFTER every other argument (ADR-133).
+                for (p, a) in params.iter().zip(typed_args.iter()) {
+                    weak_anyval_bind(p, &a.ty(), &mut subs);
+                }
 
                 // Omitted optional argument carrying a type-parameter default (`default: D = null`):
                 // an omitted optional arg is filled from its default value, so its type parameter
