@@ -1527,8 +1527,8 @@ fn a_sealed_array_conversion_builds_a_new_owned_array() {
     }
 }
 
-/// A packed sealed array handed to an `AnyVal[]` is passed through as the SAME array: the result needs its own
-/// reference (the returned alias must outlive the borrowed parameter), taken right at the conversion.
+/// A packed sealed array handed to an `AnyVal[]` is passed through as the SAME array (an alias, like an identity
+/// coerce): returning it takes the one reference a returned borrowed parameter needs, and nothing else.
 #[test]
 fn a_sealed_array_passed_through_as_any_val_array_pins_its_own_reference() {
     let any_arr = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
@@ -1536,5 +1536,33 @@ fn a_sealed_array_passed_through_as_any_val_array_pins_its_own_reference() {
     assert!(!stats.reasons.contains_key("conversion"), "{:?}", stats.reasons);
     assert_eq!(count(&f, true), 1, "{f:#?}");
     assert_eq!(count(&f, false), 0, "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// The pass-through to an `AnyVal[]` of a sealed array this function owns is a VIEW of it: handed to a borrowing call
+/// (`partition(ps, ..)` / `chunk(ps, 2)` in a hot loop) it costs no retain/release pair, only the source's own release
+/// after the last use of the view.
+#[test]
+fn a_sealed_array_passed_through_to_a_borrowing_call_costs_no_rc_pair() {
+    let any_arr = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
+    let mut f = func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: sealed_arr() },
+                Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: sealed_arr(), to_ty: any_arr.clone() },
+                Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::ArrayLength, args: vec![Temp(1)], ret_ty: Type::Int64 },
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![],
+        vec![(Temp(0), sealed_arr()), (Temp(1), any_arr), (Temp(2), Type::Int64)],
+        Type::Int64,
+    );
+    let mut stats = Stats::default();
+    run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
+    assert!(!stats.reasons.contains_key("conversion"), "{:?}", stats.reasons);
+    assert_eq!(count(&f, true), 0, "{f:#?}");
+    assert_eq!(count(&f, false), 1, "{f:#?}");
     assert_exact_clean(&f);
 }

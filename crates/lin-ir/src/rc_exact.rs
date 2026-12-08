@@ -214,7 +214,7 @@ fn build_classes(func: &LinFunction) -> Classes {
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => c.union(*dst, *src),
                 Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if conv::plan(from_ty, to_ty).is_none() && is_tracked_ty(from_ty) && is_tracked_ty(to_ty) =>
+                    if conv::aliases_source(from_ty, to_ty) && is_tracked_ty(from_ty) && is_tracked_ty(to_ty) =>
                 {
                     c.union(*dst, *src)
                 }
@@ -712,6 +712,9 @@ fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option
     // not follow yet: a conversion out of or into one is not tracked.
     if !is_tracked_ty(to) || crate::repr::sum_type_eligible(from) || crate::lower::is_nullable_sum(from) || crate::lower::is_nullable_sum(to) {
         return None;
+    }
+    if conv::aliases_source(from, to) {
+        return None; // an alias class (identity, or a sealed array passed through as an `AnyVal[]`)
     }
     match conv::convert(from, to) {
         None => None, // identity: handled as an alias class

@@ -47054,11 +47054,10 @@ fn test_sealed_record_array_conversions_are_clean_under_asan() {
     // the exact verifier follows them; ASan + LSan catch a leak or double free.
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { for, range, map, filter, reduce, concat } from "std/iter"
+import { for, range, reduce, concat } from "std/iter"
 import { push, length, reverse, partition, chunk, slice } from "std/array"
 
 type Pt = { "x": Int32, "y": Int32 }
-
 
 val mk = (n: Int32): Pt[] =>
   var a: Pt[] = []
