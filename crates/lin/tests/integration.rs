@@ -12211,6 +12211,117 @@ print(result["type"])
     assert_eq!(output, vec!["error"]);
 }
 
+/// Start a loopback HTTP server that answers every request with the request's method and its
+/// `x-*`/`content-type` headers (names lowercased, sorted, joined by `|`) as the body. It uses a plain
+/// blocking `accept` with no timeout, so a slow compile under a loaded test run can't make it give up
+/// before the client connects. The thread is detached and dies with the test process.
+fn spawn_header_echo_server() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read the head, then any Content-Length body, so the client never sees a reset.
+            let head_end = loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(i);
+                }
+            };
+            let Some(head_end) = head_end else { continue };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let mut lines = head.split("\r\n");
+            let method = lines.next().unwrap_or("").split(' ').next().unwrap_or("").to_string();
+            let mut shown: Vec<String> = Vec::new();
+            let mut content_len = 0usize;
+            for line in lines {
+                let Some((name, value)) = line.split_once(':') else { continue };
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.trim();
+                if name == "content-length" {
+                    content_len = value.parse().unwrap_or(0);
+                }
+                if name.starts_with("x-") || name == "content-type" {
+                    shown.push(format!("{name}={value}"));
+                }
+            }
+            while buf.len() < head_end + 4 + content_len {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            shown.sort();
+            let body = format!("{method} {}", shown.join("|"));
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    port
+}
+
+// #497: `fetchWith` must send `options.headers`. They can arrive as a header record literal, as a
+// `{ String: String }` map, or inside an options value built ahead of time (the http guide example).
+// `postJson` sends its JSON `Content-Type`. Numbers and booleans are stringified, a null value omits
+// the header, and a structured value or a CR/LF value is rejected as an Error instead of being sent.
+// The framing/routing headers (Content-Length, Transfer-Encoding, Host), case-only duplicate names,
+// a method that isn't a token (request-line injection) and a non-ASCII value are rejected too, and
+// the value is never echoed in the error.
+#[test]
+fn test_http_fetch_with_sends_headers() {
+    let port = spawn_header_echo_server();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ fetchWith, postJson }} from "std/http"
+
+val url = "http://127.0.0.1:{port}/items/7"
+val show = (r) => if r is Error then "error: ${{r["message"]}}" else r["body"]
+
+print(show(fetchWith(url, {{ "method": "GET", "headers": {{ "X-One": "1", "X-Two": "two" }} }})))
+val h: {{ String: String }} = {{ "X-Map": "from a map" }}
+print(show(fetchWith(url, {{ "method": "POST", "headers": h, "body": "x" }})))
+val opts = {{ "method": "PUT", "headers": {{ "Content-Type": "application/json" }}, "body": "{{\"done\": true}}" }}
+print(show(fetchWith(url, opts)))
+print(show(fetchWith(url, {{ "method": "DELETE" }})))
+print(show(postJson(url, {{ "name": "Ada" }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-N": 5, "X-B": true, "X-Gone": null }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Bad": [1, 2] }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Inject": "a\r\nX-Evil: 1" }} }})))
+print(show(fetchWith(url, {{ "method": "POST", "headers": {{ "Content-Length": "2" }}, "body": "12345678" }})))
+print(show(fetchWith(url, {{ "headers": {{ "transfer-encoding": "chunked" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "Host": "evil.example" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Dup": "1", "x-dup": "2" }} }})))
+print(show(fetchWith(url, {{ "method": "GET /evil HTTP/1.1\r\nX-Evil: 1\r\n\r\nGET" }})))
+print(show(fetchWith(url, {{ "method": "GET /x" }})))
+print(show(fetchWith(url, {{ "headers": {{ "Authorization": "Bearer sécret" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Spaced": "a b\tc" }} }})))
+"#));
+    assert_eq!(output, vec![
+        "GET x-one=1|x-two=two",
+        "POST x-map=from a map",
+        "PUT content-type=application/json",
+        "DELETE ",
+        "POST content-type=application/json",
+        "GET x-b=true|x-n=5",
+        "error: header \"X-Bad\" must be a String",
+        "error: header \"X-Inject\" contains a line break or NUL",
+        "error: header \"Content-Length\" is set by the HTTP client and cannot be overridden",
+        "error: header \"transfer-encoding\" is set by the HTTP client and cannot be overridden",
+        "error: header \"Host\" is set by the HTTP client and cannot be overridden",
+        "error: duplicate header \"x-dup\" (header names are case-insensitive)",
+        "error: invalid HTTP method: it must be a token such as GET or POST",
+        "error: invalid HTTP method: it must be a token such as GET or POST",
+        "error: header \"Authorization\" must contain only visible ASCII characters",
+        "GET x-spaced=a b\tc",
+    ]);
+    // The secret in the rejected Authorization value must not be echoed anywhere in the output.
+    assert!(!output.iter().any(|l| l.contains("cret")), "{output:?}");
+}
+
 // End-to-end FFI test
 
 #[test]
