@@ -25,7 +25,15 @@
 #   WORK=/tmp/bench_ab  scratch dir for the two worktrees and compiled binaries
 #   KEEP=1           keep the worktrees afterwards (reuse them with REUSE=1 to skip the builds)
 #   NO_RAPTOR=1      skip the RAPTOR workload
+#   PIN_PATTERN      programs matching this glob alternation are timed pinned (default: worker, async or thread
+#                    in the name); PIN_CPUS=2,3 the CPUs they are pinned to; PIN_RUNS=21 their sample count
+#                    (they report the 25th percentile, not the min; see below); NO_PIN=1 turns it off
 #   CARGO_BUILD_JOBS (default 8)
+#
+# Thread-heavy programs (worker/async/thread in the name) are bimodal when the scheduler is free to place
+# the cooperating threads: the same binary ranges 150-240 ms. They are therefore run under `taskset -c 2,3`
+# with PIN_RUNS interleaved samples and compared on the 25th percentile (the min of a bimodal sample is a
+# coin flip). Their rows are marked "(pin,p25)". Pinned this way `worker_roundtrip` is stable to about 1%.
 #
 # Resource etiquette (this repo's multi-agent setup): builds run under lin-orch/heavy and the timed
 # phase holds lin-orch/bench (an exclusive lock), when those wrappers exist. Comparing a ref with
@@ -39,31 +47,55 @@ BENCH=/home/vscode/.cache/lin-orch/bench
 RUNS="${RUNS:-7}"
 THRESHOLD="${THRESHOLD:-3}"
 MIN_MS="${MIN_MS:-30}"
+PIN_CPUS="${PIN_CPUS:-2,3}"
+PIN_RUNS="${PIN_RUNS:-21}"
 CONFIRM="${CONFIRM:-1}"
 FILTER="${FILTER:-}"
 WORK="${WORK:-/tmp/bench_ab}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+
+is_pinned() { # name -> 0 when it should be timed pinned with p25
+  [[ "${NO_PIN:-}" == "1" ]] && return 1
+  command -v taskset >/dev/null 2>&1 || return 1
+  [[ "$(nproc 2>/dev/null || echo 1)" -ge 4 ]] || return 1
+  case "$1" in
+    *worker*|*async*|*thread*) return 0 ;;
+  esac
+  [[ -n "${PIN_PATTERN:-}" && "$1" == $PIN_PATTERN ]]
+}
+
+p25() { # microsecond samples on stdin -> 25th percentile
+  sort -n | awk '{ a[NR] = $1 } END { print a[int(NR / 4) + 1] }'
+}
 
 timed_phase() {
   # args: none; uses $WORK (binaries in $WORK/bin/{A,B}/<name>, program list in $WORK/progs)
   ulimit -v 8000000 2>/dev/null || true
   local rows="${ROWS:-$WORK/rows.tsv}"; : > "$rows"
   local plist="${PROGS:-$WORK/progs}"
-  local name a b ms s e i
+  local name a b ms s e i runs pin mark
   while read -r name; do
     [[ -x "$WORK/bin/A/$name" && -x "$WORK/bin/B/$name" ]] || { printf '%s\tSKIP\tSKIP\t-\n' "$name" >> "$rows"; continue; }
+    pin=(); mark="-"; runs="$RUNS"
+    if is_pinned "$name"; then
+      pin=(taskset -c "$PIN_CPUS"); mark="pin,p25"; (( runs < PIN_RUNS )) && runs="$PIN_RUNS"
+    fi
     # warm-up (page cache, dynamic loader) for both sides
-    timeout 120 "$WORK/bin/A/$name" >/dev/null 2>&1 || true
-    timeout 120 "$WORK/bin/B/$name" >/dev/null 2>&1 || true
+    timeout 120 "${pin[@]}" "$WORK/bin/A/$name" >/dev/null 2>&1 || true
+    timeout 120 "${pin[@]}" "$WORK/bin/B/$name" >/dev/null 2>&1 || true
     a=999999999999; b=999999999999
-    for ((i = 0; i < RUNS; i++)); do
-      s=$EPOCHREALTIME; timeout 120 "$WORK/bin/A/$name" >/dev/null 2>&1; e=$EPOCHREALTIME
-      ms=$(( ${e/./} - ${s/./} )); (( ms < a )) && a=$ms
-      s=$EPOCHREALTIME; timeout 120 "$WORK/bin/B/$name" >/dev/null 2>&1; e=$EPOCHREALTIME
-      ms=$(( ${e/./} - ${s/./} )); (( ms < b )) && b=$ms
+    local sa="" sb=""
+    for ((i = 0; i < runs; i++)); do
+      s=$EPOCHREALTIME; timeout 120 "${pin[@]}" "$WORK/bin/A/$name" >/dev/null 2>&1; e=$EPOCHREALTIME
+      ms=$(( ${e/./} - ${s/./} )); (( ms < a )) && a=$ms; sa+="$ms "
+      s=$EPOCHREALTIME; timeout 120 "${pin[@]}" "$WORK/bin/B/$name" >/dev/null 2>&1; e=$EPOCHREALTIME
+      ms=$(( ${e/./} - ${s/./} )); (( ms < b )) && b=$ms; sb+="$ms "
     done
-    printf '%s\t%s\t%s\t-\n' "$name" "$a" "$b" >> "$rows"
-    echo "  timed $name: A=$((a / 1000))ms B=$((b / 1000))ms" >&2
+    if [[ "$mark" != "-" ]]; then
+      a=$(echo "$sa" | tr ' ' '\n' | grep -v '^$' | p25); b=$(echo "$sb" | tr ' ' '\n' | grep -v '^$' | p25)
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$name" "$a" "$b" "$mark" >> "$rows"
+    echo "  timed $name: A=$((a / 1000))ms B=$((b / 1000))ms ${mark/#-/}" >&2
   done < "$plist"
 }
 
@@ -143,7 +175,7 @@ if [[ "$CONFIRM" == "1" ]]; then
     echo "Confirming $(wc -l < "$WORK/progs2") suspect program(s) with $((RUNS * 2)) runs ..." >&2
     run_timed "$((RUNS * 2))" "$WORK/progs2" "$WORK/rows2.tsv"
     awk -F'\t' 'NR==FNR { a2[$1]=$2; b2[$1]=$3; next }
-      { if ($1 in a2) { if (a2[$1] < $2) $2 = a2[$1]; if (b2[$1] < $3) $3 = b2[$1] } print $1 "\t" $2 "\t" $3 "\t-" }' \
+      { if ($1 in a2) { if (a2[$1] < $2) $2 = a2[$1]; if (b2[$1] < $3) $3 = b2[$1] } print $1 "\t" $2 "\t" $3 "\t" $4 }' \
       "$WORK/rows2.tsv" "$WORK/rows.tsv" > "$WORK/rows3.tsv" && mv "$WORK/rows3.tsv" "$WORK/rows.tsv"
   fi
 fi
@@ -152,12 +184,14 @@ printf '\nA = %s (%s)\nB = %s (%s)\nmin of %s interleaved runs; flag threshold +
   "$BASE_REF" "$(git -C "$WORK/wtA" rev-parse --short HEAD)" "$NEW_REF" "$(git -C "$WORK/wtB" rev-parse --short HEAD)" "$RUNS" "$THRESHOLD" "$MIN_MS"
 printf '%-34s %10s %10s %9s  %s\n' program A_ms B_ms delta% flag
 flagged=0; n=0; sum=0; maxabs=0
-while IFS=$'\t' read -r name a b _; do
+while IFS=$'\t' read -r name a b mark; do
   if [[ "$a" == SKIP ]]; then printf '%-34s %10s %10s %9s  %s\n' "$name" - - - "skipped (build failed on a side)"; continue; fi
   d=$(awk -v a="$a" -v b="$b" 'BEGIN { if (a <= 0) print "0.0"; else printf "%.1f", (b - a) * 100 / a }')
   flag=""
   if slower "$a" "$b"; then flag="SLOWER"; flagged=$((flagged + 1)); fi
   if awk -v a="$a" -v b="$b" -v m="$MIN_MS" 'BEGIN { m *= 1000; exit !(a < m || b < m) }'; then flag="(short)"; fi
+  [[ -z "$flag" && "$mark" == "pin,p25" ]] && flag="(pin,p25)"
+  [[ "$flag" == "SLOWER" && "$mark" == "pin,p25" ]] && flag="SLOWER (pin,p25)"
   printf '%-34s %10.1f %10.1f %8s%%  %s\n' "$name" "$(awk -v a="$a" 'BEGIN { print a / 1000 }')" "$(awk -v b="$b" 'BEGIN { print b / 1000 }')" "$d" "$flag"
   n=$((n + 1))
   sum=$(awk -v s="$sum" -v d="$d" 'BEGIN { print s + d }')
