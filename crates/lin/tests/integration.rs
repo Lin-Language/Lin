@@ -48526,6 +48526,87 @@ print(walk(conv(mk(1, mk(2, null))), ""))
         assert_eq!(calls, 1, "a deep re-projection walk was emitted for an identical layout:\n{body}");
         rest = &rest[start + end..];
     }
+    assert!(!ll.contains("@__lin_nrrpw_"), "a cycle-safe walk worker was emitted for an identical layout");
+}
+
+/// #501 review: a `var`-built cyclic list (`a["next"] = b; b["next"] = a`, and a self-loop) converted
+/// to another layout keeps its cycle in the copy instead of copying forever. A converted `Node2` (same
+/// layout, other name) copies only the head and SHARES the chain: a write through the copy's `next`
+/// is visible through the original (spec §5.9.1, ADR-139).
+#[test]
+fn test_cyclic_recursive_record_reprojection_preserves_the_cycle() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+type Node2 = { "next": Node2 | Null, "name": String, "v": Int32 }
+type T = { "l": T | Null, "r": T | Null, "k": Int32 }
+type TR = { "k": Int32, "r": TR | Null, "l": TR | Null }
+val conv = (r: NodeR | Null): Node | Null => r
+val conv2 = (r: Node2 | Null): Node | Null => r
+val convT = (t: TR | Null): T | Null => t
+val walk = (n: Node | Null, k: Int32, acc: String): String =>
+  if n == null || k == 0 then acc else walk(n["next"], k - 1, "${acc}${n["name"]}${n["v"]};")
+val same = (n: Node | Null): Boolean =>
+  if n == null then false else
+    val nx = n["next"]
+    if nx == null then false else
+      val nn = nx["next"]
+      nn == n
+val leftOfRight = (t: T | Null): Int32 =>
+  if t == null then -1 else
+    val r = t["r"]
+    if r == null then -2 else
+      val l = r["l"]
+      if l == null then -3 else l["k"]
+val bump = (n: Node | Null): Null =>
+  if n == null then null else
+    val nx = n["next"]
+    if nx == null then null else
+      nx["v"] = 9
+      null
+val main = (): Null =>
+  var a: NodeR = { "name": "a", "next": null, "v": 1 }
+  val b: NodeR = { "name": "b", "next": a, "v": 2 }
+  a["next"] = b
+  val ca = conv(a)
+  print(walk(ca, 5, ""))
+  var s: NodeR = { "name": "s", "next": null, "v": 1 }
+  s["next"] = s
+  print(walk(conv(s), 3, ""))
+  var t: TR = { "k": 1, "r": null, "l": null }
+  val u: TR = { "k": 2, "r": null, "l": t }
+  t["r"] = u
+  print(leftOfRight(convT(t)))
+  val tail: Node2 = { "next": null, "name": "y", "v": 2 }
+  val h: Node2 = { "next": tail, "name": "x", "v": 1 }
+  bump(conv2(h))
+  print(tail["v"])
+  null
+main()
+"#;
+    let expected = vec!["a1;b2;a1;b2;a1;", "s1;s1;s1;", "1", "9"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+}
+
+/// #501 review: the deep re-projection follows a list's recursive tail field in a loop, so a
+/// million-node reordered list converts without exhausting the stack (it overflowed at ~1M before).
+#[test]
+fn test_million_node_reordered_list_reprojects_without_stack_overflow() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+val mk = (i: Int32, rest: NodeR | Null): NodeR => { "name": "n", "next": rest, "v": i }
+val big = (n: Int32, acc: NodeR | Null): NodeR | Null => if n == 0 then acc else big(n - 1, mk(n, acc))
+val count = (n: Node | Null, c: Int32, last: Int32): String =>
+  if n == null then "${c} ${last}" else count(n["next"], c + 1, n["v"])
+val conv = (r: NodeR | Null): Node | Null => r
+val main = (): Null =>
+  print(count(conv(big(1000000, null)), 0, 0))
+  null
+main()
+"#;
+    assert_eq!(run(src), vec!["1000000 1000000"]);
 }
 
 /// #501: the deep re-projection of a list releases every copied node (no per-call leak), walked each time.
