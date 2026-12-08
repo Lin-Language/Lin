@@ -49030,3 +49030,58 @@ print(toString(countErrors(ys)))
     assert_eq!(run(src), vec!["2", "1"]);
 }
 
+
+/// #493: non-record match arms over a raw record sum (`Shape = Circle | Square`, a `*SumNode`) never
+/// match and are not lowered. An array arm (`is [_]`, `is [[_]]`, `is [x, ...rest]`, `has [_]`) used to
+/// fail in codegen (`lin_map_get` on the node), and `is Boolean` matched every value. Literal, type-check
+/// and `Null` arms, and the nullable `Shape | Null` form, agree with `x is P` (#491).
+#[test]
+fn test_non_record_match_arms_over_a_raw_sum_never_match() {
+    let raw = r#"import { print } from "std/io"
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (c: Shape): String =>
+  match c
+    is [_] => "arr"
+    is [[_]] => "nested"
+    is [x, ...rest] => "rest"
+    has [_] => "has"
+    is "circle" => "lit"
+    is 1 => "int-lit"
+    is true => "true"
+    is String => "str"
+    is Int32 => "int"
+    is Boolean => "bool"
+    is Float64 => "float"
+    is Null => "null"
+    is Circle => "circle"
+    else => "other"
+print(f({ "kind": "circle", "r": 1 }))
+print(f({ "kind": "square", "s": 2 }))
+"#;
+    let expected = vec!["circle", "other"];
+    assert_eq!(run(raw), expected);
+    assert_eq!(run_env(raw, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(raw, true, true) {
+        assert_eq!(output, expected);
+    }
+    let nullable = r#"import { print } from "std/io"
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (c: Shape | Null): String =>
+  match c
+    is [x, ...rest] => "rest"
+    is "circle" => "lit"
+    is Boolean => "bool"
+    is String => "str"
+    is null => "null"
+    is Circle => "circle"
+    else => "other"
+print(f({ "kind": "circle", "r": 1 }))
+print(f({ "kind": "square", "s": 2 }))
+print(f(null))
+"#;
+    assert_eq!(run(nullable), vec!["circle", "other", "null"]);
+}
