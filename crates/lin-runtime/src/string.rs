@@ -171,8 +171,8 @@ pub extern "C" fn lin_csv_intern_report() {
 thread_local! {
     /// Per-thread front cache for string literals, keyed by the literal's `(data pointer, len)`.
     ///
-    /// Each distinct string literal in the program has a unique, stable `@str_data` global; codegen
-    /// (and the runtime's descriptor walkers) pass that pointer to `lin_string_literal`. A hit is a
+    /// Callers pass a pointer to bytes with static lifetime (see the contract on
+    /// [`lin_string_literal`]), so the pointer identifies the content. A hit is a
     /// plain thread-local read plus a hash lookup: no lock, no atomics. The map holds only
     /// POINTERS; it does not own the strings, so it is freed at thread exit like any thread-local
     /// table (every worker thread started by `async`/`.promise()` frees its own on exit).
@@ -212,11 +212,23 @@ pub unsafe fn lin_string_inc_ref(s: *mut LinString) {
     (*s).refcount += 1;
 }
 
-/// Return a cached, immortal `LinString` for the string literal whose byte data lives at `data`
-/// (an `@str_data` global emitted by codegen) with length `len`. First call for a given pointer
-/// allocates and caches; subsequent calls return the same pointer. The returned string has refcount
-/// `IMMORTAL_RC` and is never freed (see `lin_string_release`) — only true compile-time literals
-/// must use this; dynamic strings (concat/interpolation/fs/etc.) keep using `lin_string_from_bytes`.
+/// Return a cached, immortal `LinString` for the bytes at `data` with length `len`. First call for
+/// a given `(data, len)` allocates and caches; subsequent calls return the same pointer. The returned
+/// string has refcount `IMMORTAL_RC` and is never freed (see `lin_string_release`).
+///
+/// # Static-data contract
+///
+/// The table is keyed by the POINTER, not the content, so `data[..len]` must stay valid and
+/// unchanged for the rest of the program: never pass a stack buffer, a `Vec` that is later dropped,
+/// or any memory that can be freed or rewritten. A freed address reused for different bytes would
+/// return the earlier bytes' string. Every production caller meets this: field names inside named
+/// record descriptors (codegen rodata globals, or `json.rs`'s `Box::leak`ed runtime blobs) and Rust
+/// `b"..."` literals. (Codegen itself emits literals as constant `LinString` globals and does not
+/// call this.) Dynamic strings must use `lin_string_from_bytes`. Debug builds check the content on
+/// every hit to catch violations.
+///
+/// Thread-local entries can never dangle: they point at strings owned by [`GLOBAL_LITERALS`], which
+/// never removes or frees an entry.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut LinString {
     // Key on (pointer, len), not pointer alone. A zero-length global (`""`, empty interpolation
@@ -227,13 +239,17 @@ pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut L
     let key = (data as usize, len);
     LITERAL_CACHE.with(|cache| {
         if let Some(&s) = cache.borrow().get(&key) {
+            debug_assert_literal_matches(s, data, len);
             return s;
         }
         // Thread-local miss: consult (or populate) the process-wide owner, then remember it locally.
         let global = GLOBAL_LITERALS.get_or_init(|| std::sync::Mutex::new(HashMap::default()));
         let mut g = global.lock().unwrap_or_else(|e| e.into_inner());
         let ptr = match g.get(&key) {
-            Some(&p) => p as *mut LinString,
+            Some(&p) => {
+                debug_assert_literal_matches(p as *mut LinString, data, len);
+                p as *mut LinString
+            }
             None => {
                 let ptr = lin_string_alloc(len);
                 (*ptr).refcount = IMMORTAL_RC;
@@ -251,6 +267,23 @@ pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut L
         cache.borrow_mut().insert(key, ptr);
         ptr
     })
+}
+
+/// Debug-only check of `lin_string_literal`'s static-data contract: a cache hit must hold the same
+/// bytes the caller passed. Compiles to nothing in release builds.
+#[inline(always)]
+unsafe fn debug_assert_literal_matches(s: *const LinString, data: *const u8, len: u32) {
+    if cfg!(debug_assertions) && len > 0 {
+        let cached = std::slice::from_raw_parts((*s).data.as_ptr(), len as usize);
+        let passed = std::slice::from_raw_parts(data, len as usize);
+        assert!(
+            cached == passed,
+            "lin_string_literal: interned bytes at {data:p} changed ({:?} cached, {:?} passed); \
+             callers must pass static, immutable data",
+            String::from_utf8_lossy(cached),
+            String::from_utf8_lossy(passed),
+        );
+    }
 }
 
 impl LinString {

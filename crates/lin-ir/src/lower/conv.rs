@@ -253,7 +253,12 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     }
     // Named-alias NullableRecord boundary: `Union([Named("T"), Null])` for a self-recursive sealed
     // record is physically a raw nullable sealed-struct pointer; identity against sealed / Null /
-    // nullable records / itself, a box/project against anything boxed.
+    // nullable records / itself, a box/project against anything boxed. "Identity" here means the
+    // same pointer REPRESENTATION: a sealed source whose layout differs from `T`'s (a narrower or
+    // reordered record) is still re-projected into a fresh `T` by codegen's `compile_ir_coerce`
+    // (#481), because `T`'s layout is only known there (`named_records`). Such a crossing is not
+    // visible in this table, so it is never treated as a borrow-forwarding alias by a pass that
+    // needs ownership: the lowerer registers it through the slot-store paths.
     if crate::repr::is_named_nullable_union(from) || crate::repr::is_named_nullable_union(to) {
         let from_nan = crate::repr::is_named_nullable_union(from);
         let to_nan = crate::repr::is_named_nullable_union(to);

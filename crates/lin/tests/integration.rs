@@ -43530,7 +43530,9 @@ print(toString(oddTotal))
             r#"1 2 1 2"#,
             r#"{"x": 1, "y": 2, "z": "zz"}"#,
             r#"dyn 5 6"#,
-            r#"outer 2 4"#,
+            // `in` is `{ x: 1, y: 2 }`; the reordered `PtR` child reads x = 1 (the old expectation, 2, encoded the
+            // nested pointer being copied without re-projection: it read the wrong slot).
+            r#"outer 1 4"#,
             r#"1 renamed - 1,2 no ["a", "b1"] 2 s1 1"#,
             r#"{"x": 7, "y": 7}"#,
             r#"100"#,
@@ -48211,4 +48213,187 @@ print(toString(g({ "a": 3 })))
 print(toString(g(4)))
 "#);
     assert_eq!(out, vec!["9", "3", "4"]);
+}
+
+// #481: a packed record whose layout is narrower than a self-recursive alias (`{ v, next: Null }`
+// into `L = { v, next: L | Null }`, and the same one level down in a field) was passed through
+// with its own field offsets, so the callee read garbage / segfaulted. It is now re-projected.
+#[test]
+fn test_narrower_record_into_recursive_alias_is_reprojected() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type L = { "v": Int32, "next": L | Null }
+type W = { "w": L, "tag": String }
+
+val show = (a: L): String => toString(a)
+val mk = () => { "v": 9, "next": null }
+val retL = (): L =>
+  val r = { "v": 5, "next": null }
+  r
+val len = (a: L): Int32 =>
+  val n = a["next"]
+  match n
+    is Null => 1
+    else => 1 + len(n)
+
+val main = (): Null =>
+  val r = { "v": 1, "next": null }
+  print(show(r))
+  val a: L = r
+  print(toString(a))
+  print(show(mk()))
+  print(toString(retL()))
+  val inner = { "v": 2, "next": null }
+  val outer = { "v": 1, "next": inner }
+  print(show(outer))
+  print(toString(len(outer)))
+  val wide = { "v": 7, "next": null, "extra": "x" }
+  print(show(wide))
+  val arr: L[] = [r]
+  print(toString(arr))
+  val w: W = { "w": r, "tag": "t" }
+  print(toString(w))
+  var cur: L = a
+  cur = outer
+  print(toString(len(cur)))
+  null
+main()
+"#;
+    let expected = vec![
+        "{\"v\": 1, \"next\": null}",
+        "{\"v\": 1, \"next\": null}",
+        "{\"v\": 9, \"next\": null}",
+        "{\"v\": 5, \"next\": null}",
+        "{\"v\": 1, \"next\": {\"v\": 2, \"next\": null}}",
+        "2",
+        "{\"v\": 7, \"next\": null}",
+        "[{\"v\": 1, \"next\": null}]",
+        "{\"w\": {\"v\": 1, \"next\": null}, \"tag\": \"t\"}",
+        "2",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+// #481 review: a NESTED narrower child (`{ v, next: { v, next: null } }`) stored into a record field typed
+// `L`, a `T | Null` field, a `T | Null` binding, a call argument and a field READ returning `L | Null`
+// must be re-projected child-and-all (heap overflow / `{}` before), with each reprojection owning exactly
+// one reference (the field-read case leaked one struct per call). Looped so a leak shows under ASan.
+#[test]
+fn test_nested_narrower_child_is_reprojected_and_owned() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+type L = { "v": Int32, "next": L | Null }
+type W = { "w": L, "tag": String }
+type M = { "m": L | Null, "tag": String }
+
+val takeN = (a: L | Null): String => toString(a)
+val getN = (o: { "v": Int32, "next": { "v": Int32, "next": Null } }): L | Null => o["next"]
+val getL = (o: { "v": Int32, "next": { "v": Int32, "next": Null } }): L => o
+
+val build = (j: Int32): String =>
+  val inner = { "v": j, "next": null }
+  val outer = { "v": 1, "next": inner }
+  val w: W = { "w": outer, "tag": "t" }
+  val m: M = { "m": inner, "tag": "t" }
+  val m2: M = { "m": outer, "tag": "u" }
+  val n: L | Null = inner
+  "${toString(w)} ${toString(m)} ${toString(m2)} ${takeN(inner)} ${takeN(n)} ${toString(getN(outer))} ${toString(getL(outer))}"
+
+val main = (): Null =>
+  print(build(3))
+  range(0, 500).for(j =>
+    val s = build(j)
+    null
+  )
+  null
+main()
+"#;
+    let expected = vec![
+        "{\"w\": {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}, \"tag\": \"t\"} {\"m\": {\"v\": 3, \"next\": null}, \"tag\": \"t\"} {\"m\": {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}, \"tag\": \"u\"} {\"v\": 3, \"next\": null} {\"v\": 3, \"next\": null} {\"v\": 3, \"next\": null} {\"v\": 1, \"next\": {\"v\": 3, \"next\": null}}",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #490: a reordered (or wider) sealed record merged with `null` by an `if` / `match` is typed
+/// `PtR | Null`; returning it as `Pt | Null` must re-project it into `Pt`'s layout. The nullable-record
+/// re-projection compared the two field maps with `!=`, which ignores ORDER, so `pick(true, r)["x"]`
+/// read `y`'s slot. Also covers the match form, a wider record, a plain `PtR | Null` parameter, and
+/// the exact ownership verifier (it reported the merge as leaked; the re-projected source is now
+/// released, and a match merge whose arms all hand it a +1 is owned like an `if`'s).
+#[test]
+fn test_reordered_nullable_record_through_if_and_match_is_reprojected() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Pt = { "x": Int32, "y": Int32 }
+type PtR = { "y": Int32, "x": Int32 }
+type Pt3 = { "y": Int32, "x": Int32, "z": Int32 }
+val pick = (c: Boolean, r: PtR): Pt | Null => if c then r else null
+val pickM = (c: Int32, r: PtR): Pt | Null =>
+  match c
+    is 1 => r
+    else => null
+val wide = (c: Boolean, r: Pt3): Pt | Null => if c then r else null
+val pass = (p: PtR | Null): Pt | Null => p
+val keepM = (c: Int32, r: PtR): Int32 =>
+  val p: PtR | Null = match c
+    is 1 => r
+    else => null
+  if p == null then 0 else 1
+val r: PtR = { "y": 3, "x": 4 }
+val r3: Pt3 = { "y": 5, "x": 6, "z": 7 }
+print(toString(pick(true, r)["x"]))
+print(toString(pick(true, r)))
+print(toString(pick(false, r)))
+print(toString(pickM(1, r)["x"]))
+print(toString(pickM(2, r)))
+print(toString(wide(true, r3)["x"]))
+print(toString(wide(true, r3)))
+print(toString(pass(r)["x"]))
+print(toString(pass(null)))
+print(toString(keepM(1, r) + keepM(2, r)))
+print(toString(r))
+"#;
+    let expected = vec![
+        "4", r#"{"x": 4, "y": 3}"#, "null", "4", "null", "6", r#"{"x": 6, "y": 5}"#, "4", "null", "1",
+        r#"{"y": 3, "x": 4}"#,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #490: the re-projected record and the merged source are both released (no per-call leak).
+#[test]
+fn test_reordered_nullable_record_reprojection_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type Pt = {{ "x": Int32, "y": Int32 }}
+type PtR = {{ "y": Int32, "x": Int32 }}
+val pick = (c: Boolean, r: PtR): Pt | Null => if c then r else null
+val pickM = (c: Int32, r: PtR): Pt | Null =>
+  match c
+    is 1 => r
+    else => null
+range(0, {n}).for(i =>
+  val r: PtR = {{ "y": 1, "x": 2 }}
+  val a = pick(i % 2 == 0, r)
+  val b = pickM(i % 3, r)
+  a == null && b == null
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "nrr490_a"),
+        live_allocs_with_leak_runtime(&prog(240), "nrr490_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
