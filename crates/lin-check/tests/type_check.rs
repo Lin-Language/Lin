@@ -1087,3 +1087,58 @@ fn test_erase_lambda_sets_resets_opaque_marker() {
     use lin_check::Type;
     assert!(!Type::opaque_function().erase_lambda_sets().is_opaque_function());
 }
+
+// ---- `type Name = opaque` nominal handle types (ADR-132) ----
+
+fn error_messages(src: &str) -> String {
+    match parse_and_check(src) {
+        Ok(_) => String::new(),
+        Err(ds) => ds.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n"),
+    }
+}
+
+#[test]
+fn test_opaque_declaration_accepted_in_trusted_module() {
+    let result = parse_and_check("type Handle = opaque\nval f = (h: Handle): Handle => h");
+    assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+}
+
+#[test]
+fn test_opaque_declaration_rejected_in_user_module() {
+    let mut lexer = Lexer::new("type Handle = opaque", 0);
+    let tokens = lexer.tokenize();
+    let module = Parser::new(tokens).parse_module();
+    let ds = Checker::new().check_module(&module).err().expect("user opaque must fail");
+    let msg = ds.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
+    assert!(msg.contains("can only be declared by the standard library"), "got: {msg}");
+}
+
+#[test]
+fn test_opaque_declaration_rejects_type_parameters() {
+    let msg = error_messages("type Handle<T> = opaque");
+    assert!(msg.contains("cannot take type parameters"), "got: {msg}");
+}
+
+#[test]
+fn test_opaque_does_not_widen_to_anyval() {
+    let msg = error_messages("type Handle = opaque\nval f = (h: Handle): AnyVal => h");
+    assert!(!msg.is_empty(), "an opaque handle must not widen to AnyVal");
+}
+
+#[test]
+fn test_anyval_does_not_narrow_to_opaque() {
+    let msg = error_messages("type Handle = opaque\nval f = (x: AnyVal): Handle => x");
+    assert!(!msg.is_empty(), "AnyVal must not be accepted as an opaque handle");
+}
+
+#[test]
+fn test_distinct_opaque_types_are_not_interchangeable() {
+    let msg = error_messages("type A = opaque\ntype B = opaque\nval f = (a: A): B => a");
+    assert!(!msg.is_empty(), "two opaque declarations must be distinct types");
+}
+
+#[test]
+fn test_opaque_alias_is_the_same_type() {
+    let result = parse_and_check("type A = opaque\ntype B = A\nval f = (a: A): B => a");
+    assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+}

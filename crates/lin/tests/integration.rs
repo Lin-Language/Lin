@@ -4727,9 +4727,9 @@ fn test_imported_generic_object_message_across_worker() {
     let dir = std::env::temp_dir().join(format!("lin_genmsg_xmod_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("emit.lin"),
-        "import { worker, message, request } from \"std/async\"\n\
+        "import { worker, message, request, Worker } from \"std/async\"\n\
          type Msg<T> = { \"kind\": String, \"value\": T }\n\
-         export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): AnyVal =>\n\
+         export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Worker =>\n\
         \x20 var state = initial\n\
         \x20 worker(\n\
         \x20   (m: Msg<T>): S =>\n\
@@ -4740,9 +4740,9 @@ fn test_imported_generic_object_message_across_worker() {
         \x20         state,\n\
         \x20   (): Null => null\n\
         \x20 )\n\
-         export val send = <T>(e: AnyVal, value: T): Null =>\n\
+         export val send = <T>(e: Worker, value: T): Null =>\n\
         \x20 message(e, { \"kind\": \"event\", \"value\": value })\n\
-         export val drainSink = <T, S>(e: AnyVal, sample: T): S | Error =>\n\
+         export val drainSink = <T, S>(e: Worker, sample: T): S | Error =>\n\
         \x20 request(e, { \"kind\": \"drain\", \"value\": sample })\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
@@ -8528,9 +8528,9 @@ fn test_worker_handler_inside_a_for_callback_keeps_a_private_var_cell() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { range, for } from "std/iter"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
-val mk = (w: AnyVal): (Int32) => Null => (i: Int32) => null
+val mk = (w: Worker): (Int32) => Null => (i: Int32) => null
 
 val run = (): Int32 =>
   var total = 0
@@ -8562,7 +8562,7 @@ fn test_worker_stateful_var_capture() {
     // the worker thread and updated across sequential requests. onShutdown sees the final state.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
 var total = 0
 val acc = worker(
@@ -8589,9 +8589,9 @@ fn test_worker_captured_var_factory_escape() {
     // onClose closures, released only in `close` after the thread joins.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
-val makeCounter = (): AnyVal =>
+val makeCounter = (): Worker =>
   var count = 0
   val onMsg = (msg: String): Int32 =>
     count = count + 1
@@ -8612,7 +8612,7 @@ close(c)
 const WORKER_PRIVATE_STATE_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push, length } from "std/array"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
 type Rec = { "id": Int32, "tags": String[] }
 

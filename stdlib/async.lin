@@ -54,7 +54,7 @@ export val parallel = (tasks: AnyVal): AnyVal[] =>
   lin_parallel(tasks)
 
 // Return a promise that resolves to the first of `promises` to settle.
-// @param promises  an array of `Promise` handles .
+// @param promises  an array of `Promise` handles.
 // @returns an opaque `Promise` handle for the first settled result; resolve with `await`.
 // @example val fastest = await(race([async(() => fetchFrom("a")), async(() => fetchFrom("b"))]))
 export val race = <T>(promises: Promise<T>[]): Promise<T> =>
@@ -69,7 +69,7 @@ export val timeout = <T>(p: Promise<T>, ms: Int32): Promise<T> =>
   lin_timeout(p, ms)
 
 // Retry a faulting thunk up to `times` attempts.
-// @param f      a zero-argument thunk `() => T` .
+// @param f      a zero-argument thunk `() => T`.
 // @param times  the maximum number of attempts.
 // @returns an opaque `Promise` handle; awaiting it yields the first success, or the last `Error`.
 // @example val data = await(retry(() => unstableFetch(), 3))
@@ -86,7 +86,7 @@ export val threadPool = (size: Int32): ThreadPool =>
 // run at once, and excess work queues until a worker frees up. Designed for the dot-call form
 // `pool.poolAsync(thunk)`.
 // @param pool  a `ThreadPool` from `threadPool`.
-// @param f     a zero-argument thunk `() => T` .
+// @param f     a zero-argument thunk `() => T`.
 // @returns an opaque `Promise` handle for the result; resolve with `await`.
 // @example val pool = threadPool(8)
 // @example val result = await(pool.poolAsync(() => heavyWork()))
