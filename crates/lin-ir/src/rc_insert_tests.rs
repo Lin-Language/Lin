@@ -1647,3 +1647,54 @@ fn a_sealed_record_materialised_to_a_map_is_owned_and_its_source_only_read() {
     let ins = &f.blocks[0].instructions;
     assert!(matches!(ins.last(), Some(Instruction::Release { val: Temp(1), .. })), "{ins:?}");
 }
+
+fn rec_of(fields: &[&str]) -> Type {
+    let mut rf = indexmap::IndexMap::new();
+    for f in fields {
+        rf.insert(f.to_string(), Type::Int64);
+    }
+    Type::Object { fields: rf, sealed: true, name: None }
+}
+
+/// A packed record projected into a nullable record (`NullableRecordProject`, `Fresh` by type), run with the source
+/// a packed struct as codegen sees it.
+fn project_packed_record_into_nullable(from: &Type, to: &Type) -> LinFunction {
+    assert_eq!(crate::lower::convert(from, to).map(|p| p.kind), Some(crate::lower::ConvKind::NullableRecordProject));
+    let Type::Object { fields, .. } = from else { unreachable!() };
+    let mut f = func(
+        vec![blk(0, vec![Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: from.clone(), to_ty: to.clone() }], Terminator::Return(Some(Temp(1))))],
+        vec![(Temp(0), from.clone())],
+        vec![(Temp(1), to.clone())],
+        to.clone(),
+    );
+    f.repr = vec![crate::repr::Repr::Packed(crate::repr::Layout::PackedStruct { fields: fields.clone() }); 2];
+    run_one(f)
+}
+
+/// Codegen's `NullableRecordTarget` hands back the SAME pointer for a packed struct with exactly the destination's
+/// layout (a `Named("T")` source typed into an inline `{...} | Null`, which the type table calls a fresh
+/// `NullableRecordProject`): the shared predicate the pass gates on says so, and a narrower layout is fresh.
+#[test]
+fn a_same_layout_packed_struct_into_a_nullable_record_is_not_a_fresh_projection() {
+    use crate::repr::{Layout, Repr};
+    let (xy, x) = (rec_of(&["x", "y"]), rec_of(&["x"]));
+    let Type::Object { fields, .. } = &xy else { unreachable!() };
+    let packed = Repr::Packed(Layout::PackedStruct { fields: fields.clone() });
+    let same = Type::Union(vec![xy.clone(), Type::Null]);
+    let narrower = Type::Union(vec![x, Type::Null]);
+    assert!(crate::lower::nullable_record_target_is_identity(&packed, &same));
+    assert!(!crate::lower::repr_projection_is_fresh(&packed, &xy, &same));
+    assert!(!crate::lower::nullable_record_target_is_identity(&packed, &narrower));
+    assert!(crate::lower::repr_projection_is_fresh(&packed, &xy, &narrower));
+    // a boxed source is projected into a fresh struct
+    assert!(crate::lower::repr_projection_is_fresh(&Repr::boxed_opaque(), &Type::Union(vec![xy, Type::Str]), &same));
+}
+
+/// A different layout (width subtyping) is re-projected by offset into a fresh struct: an owned +1 of a borrowed
+/// source.
+#[test]
+fn a_narrower_nullable_record_projection_is_owned() {
+    let f = project_packed_record_into_nullable(&rec_of(&["x", "y"]), &Type::Union(vec![rec_of(&["x"]), Type::Null]));
+    assert!(f.rc_taken.contains(&Temp(0)) && f.rc_taken.contains(&Temp(1)), "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
+}
