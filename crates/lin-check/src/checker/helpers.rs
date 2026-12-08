@@ -255,33 +255,34 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
             for (p, a) in pp.iter().zip(ap.iter()) { collect_type_subs(p, a, subs); }
             collect_type_subs(pr, ar, subs);
         }
-        // A bare `AnyVal` argument against ANY other generic container/callable param (a tuple
-        // `[String, T]`, a function `(T) => U`; `Stream`/`Shared`/`Promise` never widen to `AnyVal`): bind every type
-        // parameter inside the pattern to the `AnyVal` wildcard, exactly as the `T[]` / `Iterator<T>`
-        // arms above do. The call then monomorphizes at the tagged `AnyVal` representation instead
-        // of leaving `T` unresolved ("cannot infer a concrete type", ADR-133).
-        (Type::FixedArray(_) | Type::Function { .. }, Type::TypeVar(id))
-            if *id == u32::MAX =>
-        {
-            bind_inner_to_anyval(pattern, subs)
-        }
         _ => {}
     }
 }
 
-/// Bind every quantified type parameter mentioned inside `pattern`'s container/callable shape to
-/// the `AnyVal` wildcard (the argument was a bare `AnyVal`, so nothing narrower is known).
-fn bind_inner_to_anyval(pattern: &Type, subs: &mut std::collections::HashMap<u32, Type>) {
+/// A bare `AnyVal` argument against a generic tuple `[String, T]` or function `(T) => U` param
+/// (ADR-133): bind every type parameter inside the pattern that is NOT already bound to the
+/// `AnyVal` wildcard. This is deliberately a separate, LAST pass that never overrides an existing
+/// binding: a concrete sibling argument (`twice(5, anyvalFn)`) pins `T` first, whatever the argument
+/// order, so the checker and the monomorphizer (which runs the same pass, `weak_anyval_bind`) always
+/// agree on `T` and the call keeps rejecting an argument that conflicts with it.
+pub fn weak_anyval_bind(pattern: &Type, actual: &Type, subs: &mut std::collections::HashMap<u32, Type>) {
+    if !matches!(actual, Type::TypeVar(id) if *id == u32::MAX) {
+        return;
+    }
     let any = Type::TypeVar(u32::MAX);
+    let mut fresh = std::collections::HashMap::new();
     match pattern {
         Type::FixedArray(ps) => {
-            for p in ps { collect_type_subs(p, &any, subs); }
+            for p in ps { collect_type_subs(p, &any, &mut fresh); }
         }
         Type::Function { params, ret, .. } => {
-            for p in params { collect_type_subs(p, &any, subs); }
-            collect_type_subs(ret, &any, subs);
+            for p in params { collect_type_subs(p, &any, &mut fresh); }
+            collect_type_subs(ret, &any, &mut fresh);
         }
-        _ => {}
+        _ => return,
+    }
+    for (id, ty) in fresh {
+        subs.entry(id).or_insert(ty);
     }
 }
 

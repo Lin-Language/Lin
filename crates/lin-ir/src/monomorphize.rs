@@ -456,25 +456,6 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
                 collect_subs(pt, actual, subs);
             }
         }
-        // A bare `AnyVal` argument against a generic container/callable param other than the
-        // `T[]` / `Iterator<T>` / map cases above (a tuple or a function): bind every type parameter inside the pattern to
-        // the `AnyVal` wildcard so the specialization is keyed at the tagged representation rather
-        // than failing "cannot infer a concrete type" (ADR-133; mirrors lin-check).
-        (Type::FixedArray(_) | Type::Function { .. }, Type::TypeVar(id))
-            if *id == u32::MAX =>
-        {
-            let any = Type::TypeVar(u32::MAX);
-            match pattern {
-                Type::FixedArray(ps) => {
-                    for p in ps { collect_subs(p, &any, subs); }
-                }
-                Type::Function { params, ret, .. } => {
-                    for p in params { collect_subs(p, &any, subs); }
-                    collect_subs(ret, &any, subs);
-                }
-                _ => {}
-            }
-        }
         _ => {}
     }
 }
@@ -2308,8 +2289,8 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
         // array with a CAPTURE-LESS LITERAL comparator is rewritten to a `lin_sort(arr, cmp)`
         // intrinsic, whose IR lowering (`lower_sort`) emits an inline stable merge sort over the flat
         // unboxed buffer with the comparator body spliced in — NO per-comparison box/unbox/closure
-        // call. Everything else (non-scalar arrays, capturing/stored comparators, `_sortJ`'s boxed
-        // `Json` path) falls through to the normal generic specialization (the pure-Lin merge sort,
+        // call. Everything else (non-scalar arrays, capturing/stored comparators, the boxed
+        // `AnyVal`-array sort `sortBy` uses) falls through to the normal generic specialization (the pure-Lin merge sort,
         // still correct). Done before the type-spec path so the inlined intrinsic form is what lowers.
         if try_inline_scalar_sort(expr, gslot, state) {
             return;
@@ -2354,6 +2335,12 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         collect_subs(&p.ty, &a.ty(), &mut subs);
                     }
                     collect_subs(&ret_type, result_type, &mut subs);
+                    // A bare `AnyVal` argument against a generic tuple/function param binds its
+                    // still-unbound type parameters to `AnyVal`, after everything else and never
+                    // overriding a binding — the same last pass as the checker (ADR-133).
+                    for (p, a) in params.iter().zip(args.iter()) {
+                        lin_check::weak_anyval_bind(&p.ty, &a.ty(), &mut subs);
+                    }
 
                     // ITERABLE-UNION over a source with NO usable static element type. A combinator
                     // param of the form `T[] | Iterator | Stream` (the `for`/`while`/`map`/… iterable
@@ -2495,7 +2482,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // UNSOUND when native-specialized at a packed sealed element type — their body
                     // builds a `T`-typed merge/result buffer (`arrayAllocateFilled(n, arr[0])`) or
                     // stores/returns whole `T` elements, then reads/writes them through the boxed
-                    // `Object[]`/`Json` machinery (`set`/`lin_array_get_tagged`/`_keyedPairs`/`_sortJ`),
+                    // `Object[]`/`Json` machinery (`set`/`lin_array_get_tagged`/`_keyedPairs`),
                     // a boxed-vs-packed mismatch → silent corruption / misaligned deref (verified on
                     // master: `sort` → `7 7 7 7`, `sortBy` → segfault; also `minBy`/`maxBy`/`partition`/
                     // `reverse`/`unique`/`take`/`drop`). Route THOSE through the type-erased boxed

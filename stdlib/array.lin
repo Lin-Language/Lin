@@ -279,8 +279,8 @@ export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
 // `maxBy`). Generic over `T` so `keyFn` is element-type-checked AND so `keyFn(item)`/the stored
 // `item` see `T`'s native representation. The pairs themselves are a `AnyVal` array (a `[AnyVal, T]`
 // literal infers a `AnyVal` element), which the helpers then sort/reduce via the boxed-`AnyVal` path.
-// It maps with the RAW `lin_map` builtin (NOT the `_mapJ` wrapper, whose `Function`/`AnyVal`-typed
-// params would coerce the generic `keyFn`/`item` into the boxed-`AnyVal` ABI — sound for object `T`
+// It maps with the RAW `lin_map` builtin (not an `AnyVal`/`Function`-typed wrapper, whose params
+// would coerce the generic `keyFn`/`item` into the boxed-`AnyVal` ABI — sound for object `T`
 // but a misaligned read for a scalar `T`). Calling `lin_map` from this generic body keeps `arr`
 // at `T[]` and the lambda's `item` at `T`, so `keyFn(item)` is invoked on the `T` ABI; `lin_map`
 // boxes each result `[key, item]` pair into the returned tagged `AnyVal` array itself.
@@ -323,9 +323,9 @@ export val sortBy = <T, K>(arr: T[], keyFn: (T) => K): T[] =>
   val sorted = sort(pairs, (a: AnyVal, b: AnyVal): Int32 => lin_tagged_sort_cmp(a[0], b[0]))
   // Unpack the sorted `[key, item]` pairs back to a `T[]` in THIS generic body (each `pair[1]` is
   // the original element, restored to the `T` representation in the annotated `result`). Building
-  // the result here rather than via `_mapJ(sorted, pair => pair[1])` keeps the returned array a
-  // real `T[]`: the `AnyVal` `_mapJ` result, bound to the `T[]` return, read back element-by-element
-  // is the same erasure hazard that affects a `AnyVal`-returning function consumed as a typed array.
+  // the result here, rather than mapping the sorted `AnyVal` array and binding that to the `T[]`
+  // return, keeps the returned array a real `T[]` (reading an `AnyVal` result back element-by-element
+  // is the erasure hazard that affects any `AnyVal`-returning function consumed as a typed array).
   val result: T[] = []
   sorted.for(pair => push(result, pair[1]))
   result

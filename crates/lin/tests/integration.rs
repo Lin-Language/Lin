@@ -47236,3 +47236,47 @@ main()
         vec!["7", "[7, \"k\"]", "5", "9", "{\"k\": 2}", "[{\"k\": 2}, {\"k\": 1}]", "[{\"k\": 1}, {\"k\": 2}]"]
     );
 }
+
+// ADR-133: the AnyVal binding never overrides a concrete sibling binding, in either argument order,
+// so the checker and the monomorphizer agree on `T` (a disagreement stored a string as 0).
+#[test]
+fn test_bare_anyval_callable_does_not_override_a_concrete_binding() {
+    for call in [
+        "twiceR(5, fa)",
+        "twiceT(5, ft)",
+    ] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+val twiceR = <T>(x: T, f: (T) => Int32): T[] => [x, x]
+val twiceT = <T>(x: T, p: [T, Int32]): T[] => [x, x]
+val main = (): Null =>
+  val fa: AnyVal = (y: AnyVal): Int32 => 1
+  val ft: AnyVal = [1, 2]
+  val b = {call}
+  b.push("x")
+  print("unreachable")
+  null
+main()
+"#
+        );
+        let err = run_expect_err(&src);
+        assert!(err.contains("expected"), "`{call}` must be rejected, got: {err}");
+    }
+}
+
+#[test]
+fn test_bare_anyval_callable_first_then_concrete_is_rejected_too() {
+    let err = run_expect_err(
+        r#"import { push } from "std/array"
+val twiceR = <T>(f: (T) => Int32, x: T): T[] => [x, x]
+val main = (): Null =>
+  val fa: AnyVal = (y: AnyVal): Int32 => 1
+  val b = twiceR(fa, 5)
+  b.push("x")
+  null
+main()
+"#,
+    );
+    assert!(err.contains("expected"), "got: {err}");
+}

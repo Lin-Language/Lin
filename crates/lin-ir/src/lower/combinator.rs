@@ -4814,7 +4814,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
 /// CAPTURE-LESS literal comparator → an inline, STABLE, bottom-up merge sort with the comparator body
 /// spliced directly into the single comparison site (no per-comparison box/unbox/closure indirection).
 /// Routed here from monomorphize's `try_inline_scalar_sort`; every other `sort` (capturing/stored
-/// comparator, non-inlinable element, the `Json` `_sortJ` path) keeps the generic boxed merge-sort.
+/// comparator, non-inlinable element, `sortBy`'s `AnyVal` pair array) keeps the generic boxed merge-sort.
 ///
 /// Semantics are byte-identical to the pure-Lin `stdlib/array.lin` sort: a bottom-up merge of runs of
 /// doubling width, taking the LEFT run first on a tie (`cmp(a,b) <= 0`) → STABLE. We ping-pong by
