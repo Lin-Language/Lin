@@ -613,7 +613,7 @@ fn an_alias_box_keeps_its_payload_alive_until_the_shell_is_freed() {
         t,
         Type::Int64,
     ));
-    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell", "release"], "{f:#?}");
     assert_exact_clean(&f);
 }
 
@@ -1425,7 +1425,32 @@ fn a_named_call_to_a_name_two_functions_share_is_not_trusted() {
     let m = LinModule { functions: vec![a, b], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
     let w = crate::rc_elide::Writes::build(&m);
     let named = Instruction::Call { dst: Temp(5), callee: CallTarget::Named("dup".into()), args: vec![], ret_ty: Type::Int64 };
-    assert!(!w.call_leaves_heap(&named));
+    assert!(!w.call_leaves_heap(&HashMap::new(), &named));
+}
+
+#[test]
+fn whole_program_heap_facts_follow_calls_across_modules_and_trust_leaf_runtime_symbols() {
+    let key = |n: &str| format!("{}{n}", crate::box_shell::HEAP_FACT_PREFIX);
+    // module A: `pure` only calls a runtime symbol on a string; `writer` stores
+    let mut pure_fn = callee(1, vec![Instruction::Call { dst: Temp(5), callee: CallTarget::Named("lin_parse_int32".into()), args: vec![Temp(6)], ret_ty: Type::Int64 }], 0);
+    pure_fn.temp_types.insert(Temp(6), Type::Str);
+    pure_fn.name = Some("pure".into());
+    let mut writer = callee(2, vec![store_into_param(), const1()], 0);
+    writer.name = Some("writer".into());
+    let a = LinModule { functions: vec![pure_fn, writer], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    // module B: `viaPure` calls module A's `pure`, `viaWriter` calls `writer`, `viaUnknown` calls an undefined symbol
+    let call_named = |id: u32, n: &str| {
+        let mut f = callee(id, vec![Instruction::Call { dst: Temp(5), callee: CallTarget::Named(n.into()), args: vec![Temp(0)], ret_ty: Type::Int64 }], 0);
+        f.name = Some(format!("via_{n}"));
+        f
+    };
+    let b = LinModule { functions: vec![call_named(1, "pure"), call_named(2, "writer"), call_named(3, "nowhere")], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let facts = crate::box_shell::heap_mutator_facts(&[&a, &b]);
+    assert_eq!(facts[&key("pure")], false);
+    assert_eq!(facts[&key("writer")], true);
+    assert_eq!(facts[&key("via_pure")], false);
+    assert_eq!(facts[&key("via_writer")], true);
+    assert_eq!(facts[&key("via_nowhere")], true);
 }
 
 /// `range(..)` materialises a flat `Int32[]` but the expression is typed `Iterator`, so the box handed to the
@@ -1456,7 +1481,7 @@ fn an_iterator_typed_flat_array_box_is_an_alias_box() {
     let mut stats = Stats::default();
     run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
     assert!(!stats.reasons.contains_key("conversion"), "the array class must not be left as an unknown conversion: {:?}", stats.reasons);
-    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell", "release"], "{f:#?}");
     assert_exact_clean(&f);
 }
 
@@ -1488,6 +1513,6 @@ fn an_iterator_typed_source_temp_box_is_an_alias_box() {
     let mut stats = Stats::default();
     run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
     assert!(!stats.reasons.contains_key("conversion"), "the array class must not be left as an unknown conversion: {:?}", stats.reasons);
-    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell", "release"], "{f:#?}");
     assert_exact_clean(&f);
 }

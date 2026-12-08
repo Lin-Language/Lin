@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { toString, join } from "std/string"
 import { push, length } from "std/array"
-import { Bus, bus, on, once, off, emit, listenerCount, emitter, send, request, drain, stop } from "std/event"
+import { Bus, Emitter, bus, on, once, off, emit, listenerCount, emitter, send, request, drain, stop } from "std/event"
 
 // Handlers can't return into the assertions, so they append to a module-level log; tests assert on
 // the log. A fresh log per test via `reset`.
@@ -109,7 +109,7 @@ val s = suite("std/event", [
   ),
 
   test("emitter built by a factory that RETURNS it keeps its var state (spec §24.6.4)", () =>
-    val mkSink = (): AnyVal =>
+    val mkSink = (): Emitter =>
       emitter((x: Int32, n: Int32): Int32 => n + 1, 0, 0)
     val sink = mkSink()
     send(sink, 0)

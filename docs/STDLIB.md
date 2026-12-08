@@ -4977,7 +4977,7 @@ propagate its parameter back to a generic consumer. So **annotate the bus bindin
 `val b: Bus<Int32> = bus(firstListener)` — and every other call resolves `T` from that binding or a
 value argument. The async layer takes a representative `sample: T` argument on `emitter`/`drain`
 purely to pin `T` (a worker handler cannot otherwise recover it); the worker handle itself is the
-one opaque value (a `Worker`, erased to `AnyVal` — that is the runtime handle, never your
+one opaque value (an `Emitter`, a nominal handle type that does not widen to `AnyVal` — that is the runtime handle, never your
 payload).
 
 The module exports the types `Listener<T>` (`= (T) => Null`), `Bus<T>`, and `Sub`.
@@ -4998,8 +4998,8 @@ val emitter: <T, S>(reduce: (T, S) -> S, initial: S, sample: T) -> Emitter
 
 Spawns a subscriber worker that owns state `S` (seeded `initial`) and folds each delivered `T` into it
 via `reduce`, on the worker thread. `sample: T` is a representative payload that pins `T` for the
-internal transfer envelope; it is never delivered to `reduce`. The returned handle is opaque (a
-`Worker`, erased to `AnyVal` — the runtime handle, never a payload).
+internal transfer envelope; it is never delivered to `reduce`. The returned handle is opaque (an
+`Emitter`, a nominal handle that does not widen to `AnyVal` — the runtime handle, never a payload).
 
 The worker runs on a private deep copy of whatever `reduce` captures. A reducer that closes over a
 `var` (directly, or through a function value that does) cannot be copied, so `emitter(...)` fails at

@@ -75,12 +75,12 @@ Skipping the `match` and writing `val result: Int32 = await(p)` is a compile-tim
 
 ## Workers — long-lived stateful threads
 
-A `Worker<Msg, Reply>` is a long-lived OS thread that processes messages sequentially. Use workers for stateful concurrency (caches, counters, connection pools):
+A `Worker` (imported from `std/async`; it does not convert to `AnyVal`) is a long-lived OS thread that processes messages sequentially. Use workers for stateful concurrency (caches, counters, connection pools):
 
 ```lin
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
-val makeCounter = (): AnyVal =>
+val makeCounter = (): Worker =>
   var count = 0
   worker(
     (msg: String) =>

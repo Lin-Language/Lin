@@ -455,8 +455,8 @@ Several names that appear in prose and in conceptual signatures are **not** reso
 | --- | --- | --- |
 | `Number` | conceptual union over numeric families; not resolvable | `AnyVal`, or a concrete family (`Int32`, `Float64`, …) |
 | `Iterable<T>` | conceptual ("arrays and iterators"); not resolvable | `Iterator<T>`, or `AnyVal[]` for arrays |
-| `ThreadPool` | opaque runtime value, erased to `AnyVal`; not a nominal type | annotate as `AnyVal` (see §24.5) |
-| `Worker<Msg, Reply>` | opaque runtime value, erased to `AnyVal`; not a nominal type | annotate as `AnyVal` (see §24.6) |
+| `ThreadPool` | nominal opaque handle type from `std/async`; does not convert to `AnyVal` | `ThreadPool` (see §24.5) |
+| `Worker<Msg, Reply>` | conceptual notation; the resolvable type is the nominal opaque `Worker` from `std/async` (no `Msg`/`Reply` parameters; does not convert to `AnyVal`) | `Worker` (see §24.6) |
 
 `Unknown` and `Never` are not built-in types.
 
@@ -836,6 +836,31 @@ used as an *open carrier* that smuggles extra fields through to a later consumer
 once a value is typed as a named record, its extra fields are gone. Code that must
 preserve arbitrary extra keys (a heterogeneous bag, a pass-through envelope) should
 type the value `AnyVal`, not a named record type.
+
+**A record stored in an anonymous generic record is copied (ADR-131, #372).** The rule above
+(a value whose layout is not exactly the target slot's is copied) also applies when a record is
+stored into a generic record whose field is a type parameter, such as `{ "v": T }` returned by
+`<T>(x: T): { "v": T }`. While `T` is a parameter that record is not a packed struct, so once
+`T` is bound to a record type `P` the value is stored as a **copy** of the argument and a read
+back through the wrapper (`w["v"]`) is a copy again. Mutations therefore do not cross the
+wrapper in either direction: a write to the original is not visible through the wrapper, a write
+to a value read back from the wrapper (`val b: P = w["v"]; b["x"] = 9`, or `w["v"]["x"] = 9`)
+is visible neither through the original nor through the wrapper. To keep a shared reference, use
+a record type that names the field's type (`{ "v": P }`, or a named `type Box = { "v": P }`),
+which does store the same record, or copy explicitly and treat the wrapper as a snapshot.
+
+```txt
+type P = { "x": Int32 }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val a: P = { "x": 1 }
+val w = wrap(a)            // w["v"] is a COPY of a
+a["x"] = 7
+w["v"]["x"]                // 1 -- not 7
+val c: { "v": P } = { "v": a }
+a["x"] = 8
+c["v"]["x"]                // 8 -- a concrete field type stores the same record
+```
 
 ### 5.10 Utility Types and Type Operators
 
@@ -2379,13 +2404,13 @@ Closures capture bindings from their defining scope. Mutable bindings are captur
 
 Concurrency in Lin follows the same pattern as iteration: opaque runtime values constructed with built-in functions, consumed by built-in functions. No new syntax is introduced. Functions do not carry an "async" colour — whether a function runs synchronously or on a separate thread is decided at the call site, not in the function's definition.
 
-The concurrency runtime values — promises, thread pools, and workers — are **opaque** handles. `Promise<T>` is a first-class, resolvable opaque type (like `Shared<T>` and `Stream<T>`): `async` returns `Promise<T>`, `await` consumes it, and the checker tracks the payload `T` through the combinators (`race`/`timeout`/`retry`/`poolAsync`). It does not widen to `AnyVal`. `ThreadPool` and `Worker<Msg, Reply>` remain conceptual notations that are not resolvable annotation names — where you must annotate one, use `AnyVal`.
+The concurrency runtime values — promises, thread pools, and workers — are **opaque** handles. `Promise<T>` is a first-class, resolvable opaque type (like `Shared<T>` and `Stream<T>`): `async` returns `Promise<T>`, `await` consumes it, and the checker tracks the payload `T` through the combinators (`race`/`timeout`/`retry`/`poolAsync`). It does not widen to `AnyVal`. `ThreadPool` and `Worker` are likewise nominal opaque handle types, exported by `std/async` (and `Emitter`, an alias of `Worker`, by `std/event`), so they can be named in annotations. They are declared in the standard library with `type Name = opaque`: an opaque type has no structure, is equal only to itself (two `opaque` declarations are distinct even with the same shape), takes no type parameters, does not widen to or from `AnyVal`, and can only be declared by the trusted stdlib (user code declaring one is a compile error). The only operations on a handle are the stdlib functions that take or return it (`request`, `message`, `close`, `poolAsync`, …).
 
 ### 24.2 Promises
 
 A promise (`Promise<T>`) represents a value of type `T` being computed on another OS thread. At runtime it is an opaque handle.
 
-`T` must be a **transferable** type: JSON-compatible values (`String`, `Boolean`, `Null`, all numeric types, `T[]`, and object types whose fields are transferable). Functions, iterators, workers, thread pools, and promises are not transferable. Attempting to spawn a thunk that returns a non-transferable type is a compile-time error where statically detectable, and a runtime error otherwise.
+`T` must be a **transferable** type: JSON-compatible values (`String`, `Boolean`, `Null`, all numeric types, `T[]`, and object types whose fields are transferable). Functions and iterators are not transferable (worker and thread-pool handles are shared, not copied). Attempting to spawn a thunk that returns a non-transferable type is a compile-time error where statically detectable, and a runtime error otherwise.
 
 #### 24.2.1 Spawning
 
@@ -2559,11 +2584,11 @@ val results = await([() => work(1), () => work(2), () => work(3)].map(f => poolA
 
 `poolAsync` submits one thunk `() => T` to the pool and returns a `Promise<T>`; distribute an array of thunks by mapping over it (as above). The same `var`-capture restriction as `async` applies (§24.2.1).
 
-A thread pool is an opaque runtime value. It is not transferable across async boundaries.
+A thread pool is an opaque runtime value (the nominal `ThreadPool` type). Its handle is atomically reference-counted, so it can be shared with other threads.
 
 ### 24.6 Workers
 
-A worker (conceptually `Worker<Msg, Reply>`) is a long-lived OS thread that processes messages sequentially. It is the right primitive for stateful concurrency (shared counters, connection pools, caches) and for isolating long-running background tasks.
+A worker (the nominal opaque `Worker` type) is a long-lived OS thread that processes messages sequentially. It is the right primitive for stateful concurrency (shared counters, connection pools, caches) and for isolating long-running background tasks.
 
 #### 24.6.1 Construction
 
@@ -2571,7 +2596,7 @@ A worker (conceptually `Worker<Msg, Reply>`) is a long-lived OS thread that proc
 worker: <Msg, Reply>(
   (Msg) => Reply,
   () => Null
-) => Worker<Msg, Reply>
+) => Worker
 ```
 
 The first argument is the message handler. The second is a shutdown handler called once when `close()` is invoked. Both run on the worker's thread.
@@ -3573,7 +3598,7 @@ val parseAge = (input: String): Result<Int32, String> =>
 ### B.2 Known Gaps and Deferred Work
 
 - **`Float8` / `Float16`.** Listed in earlier drafts; not implemented. Only `Float32`/`Float64` exist.
-- **Nominal `ThreadPool` / `Worker<Msg,Reply>` types.** These remain opaque runtime values erased to `AnyVal` (§4.1, §24.1). (`Promise<T>` *is* now a first-class resolvable opaque type — §24.1, ADR-045 — so "forgot to `await`" is caught.)
+- **Parameterised `Worker<Msg, Reply>`.** `ThreadPool` and `Worker` are nominal opaque types (§24.1, ADR-132), but `Worker` carries no `Msg`/`Reply` parameters: the handler's message and reply types are not tracked through `request`/`message`.
 - **`Number` / `Iterable<T>` as resolvable names.** Conceptual only; use `AnyVal` or concrete families / `Iterator<T>`.
 - **Mutual tail-call optimisation.** Only direct self-recursive tail calls are optimised (§28.3).
 - **Bytecode or JIT target.** Native code via LLVM only.
