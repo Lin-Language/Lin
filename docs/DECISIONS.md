@@ -4050,7 +4050,7 @@ Because a record literal bound for a generic parameter is typed bottom-up before
 
 **Consequences.** No miscompile path remains for a generic named as a call argument: it is either instantiated at a concrete type or reported. The stdlib predicates `isError`/`isOk`/`isNull` stay `(x: AnyVal)` deliberately: retyping them `<T>` would turn their other first-class uses (`xs.filter(isError)` inside a generic body, `val p = isError`, `if b then isError else isOk`, `[isNull, isError]`) into this diagnostic, so the instantiation fix unblocks callers but does not justify that signature change. The pass runs before the combinator inlining, so a named generic callback still takes the inline-intrinsic path once it is a lambda. Pinned by `test_generic_function_passed_by_name_is_instantiated_at_the_use_site` and `test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error`.
 
-## ADR-139: A recursive record is re-projected deeply, cycle-safely, and shares where layouts agree (#501)
+## ADR-140: A recursive record is re-projected deeply, cycle-safely, and shares where layouts agree (#501)
 
 **Context.** A raw nullable record (`Node | Null`, a packed pointer or null) converted to another nullable-record type whose layout differs used to be re-projected one level: the head was copied into the target layout and its `next` pointer was carried over, still in the source layout, so walking the result read the wrong offsets (#501). The fix had three constraints: no walk when the layouts already agree, no unbounded recursion on a long list, and termination on a cyclic value, which the checker allows (`var a: NodeR = ...; a["next"] = a`).
 

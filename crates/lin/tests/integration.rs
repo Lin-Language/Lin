@@ -48532,7 +48532,7 @@ print(walk(conv(mk(1, mk(2, null))), ""))
 /// #501 review: a `var`-built cyclic list (`a["next"] = b; b["next"] = a`, and a self-loop) converted
 /// to another layout keeps its cycle in the copy instead of copying forever. A converted `Node2` (same
 /// layout, other name) copies only the head and SHARES the chain: a write through the copy's `next`
-/// is visible through the original (spec §5.9.1, ADR-139).
+/// is visible through the original (spec §5.9.1, ADR-140).
 #[test]
 fn test_cyclic_recursive_record_reprojection_preserves_the_cycle() {
     let src = r#"import { print } from "std/io"

@@ -831,7 +831,7 @@ wide["age"]                                  // still 99 — `wide` is untouched
 `T.fromJson(json)` projects the same way: it validates and keeps exactly `T`'s
 fields, dropping unknown keys.
 
-**Recursive records are projected deeply (ADR-139, #501).** When a value of a recursive record
+**Recursive records are projected deeply (ADR-140, #501).** When a value of a recursive record
 type flows into a slot of another recursive record type whose layout differs (the same fields in
 another order, or fewer fields), the copy goes all the way down: every record reached through a
 field whose layout differs is copied too, so the whole structure has the target layout. The copy
