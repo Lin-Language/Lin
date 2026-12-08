@@ -8424,6 +8424,44 @@ print(toString(r1 + r2))
 "#);
     assert_eq!(output, vec!["300"]);
 }
+/// #372 / ADR-131: a record stored into an anonymous generic record (`{ "v": T }` with `T` a record) is a
+/// COPY, and reading it back through the wrapper is a copy again, so writes never cross the wrapper. A
+/// concrete wrapper type (`{ "v": P }`) stores the same record. Documented in SPECIFICATION.md §5.9.1;
+/// this pins the behaviour so a change to it is a deliberate decision.
+#[test]
+fn test_record_stored_in_an_anonymous_generic_record_is_a_copy() {
+    let output = run(r#"import { print } from "std/io"
+
+type P = { "x": Int32, "name": String }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val g = (): Null =>
+  val a: P = { "x": 1, "name": "p" }
+  val w = wrap(a)
+  val b: P = w["v"]
+  b["x"] = 99
+  print("read-back write: a=${a["x"]} w=${w["v"]["x"]} b=${b["x"]}")
+  a["x"] = 7
+  print("original write: a=${a["x"]} w=${w["v"]["x"]}")
+  w["v"]["x"] = 5
+  print("write through wrapper: a=${a["x"]} w=${w["v"]["x"]}")
+  val c: { "v": P } = { "v": a }
+  c["v"]["x"] = 42
+  print("concrete wrapper: a=${a["x"]} c=${c["v"]["x"]}")
+  null
+g()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "read-back write: a=1 w=1 b=99",
+            "original write: a=7 w=1",
+            "write through wrapper: a=7 w=1",
+            "concrete wrapper: a=42 c=42",
+        ]
+    );
+}
+
 
 #[test]
 fn test_worker_request_reply() {
