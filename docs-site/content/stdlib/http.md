@@ -38,10 +38,12 @@ An HTTP response: numeric status, header map, and body string. Built by `json`/`
 #### `HttpOptions`
 
 ```lin
-type HttpOptions = { "method": String, "headers": { String: String }, "body": String }
+type HttpOptions = { "method": String | Null, "headers": { String: String } | {} | Null, "body": String | Null }
 ```
 
-Options for `fetchWith`: HTTP method, request headers, and body.
+Options for `fetchWith`: HTTP method, request headers, and body. Every field is optional; a
+missing one takes the runtime default (`GET`, no extra headers, no body). `headers` takes a
+`{ String: String }` map or a header record literal such as `{ "Content-Type": "application/json" }`.
 
 #### `fetch`
 
@@ -62,7 +64,7 @@ val result = fetch("https://example.com/ping")   // then result["status"]
 #### `fetchWith`
 
 ```lin
-val fetchWith = (url: String, options: AnyVal): HttpResponse | Error
+val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error
 ```
 
 Issue a request to `url` with a custom method/headers/body.
@@ -73,7 +75,7 @@ Issue a request to `url` with a custom method/headers/body.
 **Example:**
 
 ```lin
-fetchWith("https://api.example.com/items", { "method": "DELETE", "headers": {}, "body": "" })
+fetchWith("https://api.example.com/items", { "method": "DELETE" })
 ```
 
 #### `fetchJson`
@@ -163,23 +165,31 @@ Build a 400 Bad Request response carrying `message` as the body.
 #### `parseBody`
 
 ```lin
-val parseBody = (req: AnyVal): AnyVal | Error
+val parseBody = (req: { "body": String }): AnyVal | Error
 ```
 
 Parse a request's body as JSON.
-- **`req`** — the `HttpRequest` (its `body` field is parsed).
+- **`req`** — the `HttpRequest`, or any record with a String `body` field (that field is parsed).
 - **Returns** the parsed JSON value, or an `Error` if the body is not valid JSON.
+
+#### `PathParams`
+
+```lin
+type PathParams = { String: String }
+```
+
+The path parameters `matchPath` captures, by name.
 
 #### `matchPath`
 
 ```lin
-val matchPath = (path: String, pattern: String): AnyVal
+val matchPath = (path: String, pattern: String): PathParams | Null
 ```
 
 Match a request path against a route pattern (e.g. `/users/:id`), extracting path params.
 - **`path`** — the concrete request path.
 - **`pattern`** — the route pattern with `:name` capture segments.
-- **Returns** a map of captured params if the path matches, or a non-match result otherwise.
+- **Returns** the captured params by name if the path matches (`{}` for a paramless match), or `null`.
 
 **Example:**
 

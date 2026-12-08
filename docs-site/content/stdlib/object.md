@@ -109,7 +109,7 @@ entries({ "a": 1, "b": 2 })   // [["a", 1], ["b", 2]]
 #### `entries`
 
 ```lin
-val entries = <K, V>(obj: { K: V }, f: ([K, V]) => AnyVal): Null
+val entries = <K, V, R>(obj: { K: V }, f: ([K, V]) => R): Null
 ```
 
 Iterate the key/value pairs of an object or map, calling `f` with each `[key, value]` pair.

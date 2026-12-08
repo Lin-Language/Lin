@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { contains } from "std/string"
 import { render, renderWith } from "std/template"
-import { solve } from "./routing"
+import { solve, SolveResult } from "./routing"
 import { getIndex, getStatus, getRoute, getUser } from "./handlers"
 import { testConfig as config, makeReq } from "./fixtures"
 
@@ -9,13 +9,13 @@ import { testConfig as config, makeReq } from "./fixtures"
 // index handler is tested without the on-disk view path (the real index.jinja
 // render is covered in template.test.lin). `solve` is mocked so the /route
 // handler's ok / no-path / error branches are deterministic and disk-free.
-replace render = (path: String, data: {}): AnyVal =>
+replace render = (path: String, data: {}): String | Error =>
   if data["title"] == "Broken" then
     { "type": "error", "message": "template missing" }
   else
     renderWith("<!DOCTYPE html><title>{{ title }}</title><h1>{{ heading }}</h1>", data)
 
-replace solve = (graphPath: String, from: String, to: String): AnyVal =>
+replace solve = (graphPath: String, from: String, to: String): SolveResult =>
   if to == "Z" then
     { "type": "no-path" }
   else if to == "boom" then
