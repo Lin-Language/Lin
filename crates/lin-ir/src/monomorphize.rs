@@ -2271,6 +2271,13 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
         None
     };
 
+    // A generic function passed BY NAME as a call argument (`xs.filter(isBig)`): instantiate it at
+    // the use site against the callee's expected function type (ADR-134), or leave it for the
+    // "first-class value" diagnostic below.
+    if let TypedExpr::Call { func, args, result_type, .. } = expr {
+        instantiate_generic_value_args(func, args, result_type, callee_generic_slot, state);
+    }
+
     // LITERAL-LAMBDA INLINE (the zero-box win, ADR-044): if the callee is a thin intrinsic-combinator
     // wrapper (`map`/`filter`/`reduce` = `lin_map`/… forwarding its params) AND the callback argument
     // is a LITERAL lambda (capturing OR capture-less), inline the wrapper at THIS call site —
@@ -2731,6 +2738,123 @@ fn merge_arg_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) 
             }
             Some(_) => {}
         }
+    }
+}
+
+/// ADR-134: a generic function named as a call ARGUMENT (`xs.filter(isBig)`, `apply(isBig, 3)`)
+/// is instantiated at the use site. The callee's parameter type for that argument, with the type
+/// parameters pinned by the other arguments (and the expected result) substituted, is the expected
+/// function type; when its parameter types are concrete the argument is replaced by the lambda
+/// `(p0, p1, ..) => g(p0, p1, ..)` over those types, and the inner call is specialised by the usual
+/// call rewrite. When the expected type is not concrete (or has fewer parameters than `g`), the
+/// argument is left untouched and the first-class-value diagnostic reports it: before this, such an
+/// argument was eta-expanded over `g`'s own unbound type parameters and silently miscompiled.
+fn instantiate_generic_value_args(
+    func: &TypedExpr,
+    args: &mut [TypedExpr],
+    result_type: &Type,
+    callee_generic_slot: Option<usize>,
+    state: &mut MonoState<'_>,
+) {
+    let value_indices: Vec<usize> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| match a {
+            TypedExpr::LocalGet { slot, .. } => {
+                state.generics.contains_key(slot) || state.aliases.contains_key(slot)
+            }
+            _ => false,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    for i in value_indices {
+        let TypedExpr::LocalGet { slot: arg_slot, .. } = &args[i] else { continue };
+        let gslot = if state.generics.contains_key(arg_slot) {
+            *arg_slot
+        } else {
+            match state.aliases.get(arg_slot) {
+                Some(g) => *g,
+                None => continue,
+            }
+        };
+        // The expected function type of argument `i`.
+        let expected: Option<Type> = match callee_generic_slot {
+            Some(cg) => {
+                let Some(TypedExpr::Function { params, ret_type, .. }) =
+                    state.generics.get(&cg).map(|g| &g.func)
+                else {
+                    continue;
+                };
+                let mut subs: HashMap<u32, Type> = HashMap::new();
+                for (j, (p, a)) in params.iter().zip(args.iter()).enumerate() {
+                    let is_value_arg = matches!(a, TypedExpr::LocalGet { slot, .. }
+                        if state.generics.contains_key(slot) || state.aliases.contains_key(slot));
+                    if is_value_arg {
+                        continue;
+                    }
+                    merge_arg_subs(&p.ty, &a.ty(), &mut subs);
+                }
+                collect_subs(ret_type, result_type, &mut subs);
+                params.get(i).map(|p| subst_type(&p.ty, &subs))
+            }
+            None => match func.ty() {
+                Type::Function { params, .. } => params.get(i).cloned(),
+                _ => None,
+            },
+        };
+        let Some(Type::Function { params: exp_params, .. }) = expected else { continue };
+        let (g_params, g_ret, g_ty) = match state.generics.get(&gslot).map(|g| &g.func) {
+            Some(f @ TypedExpr::Function { params, ret_type, .. }) => {
+                (params.clone(), ret_type.clone(), f.ty())
+            }
+            _ => continue,
+        };
+        if g_params.len() > exp_params.len()
+            || exp_params.iter().take(g_params.len()).any(mentions_generic_tv)
+        {
+            continue;
+        }
+        let mut gsubs: HashMap<u32, Type> = HashMap::new();
+        for (gp, e) in g_params.iter().zip(exp_params.iter()) {
+            collect_subs(&gp.ty, e, &mut gsubs);
+        }
+        let ret = subst_type(&g_ret, &gsubs);
+        if mentions_generic_tv(&ret)
+            || g_params.iter().any(|gp| mentions_generic_tv(&subst_type(&gp.ty, &gsubs)))
+        {
+            continue;
+        }
+        let span = args[i].span();
+        let lam_params: Vec<TypedParam> = (0..g_params.len())
+            .map(|k| {
+                let sl = state.next_slot;
+                state.next_slot += 1;
+                TypedParam { slot: sl, name: format!("__gv{}", k), ty: exp_params[k].clone(), default: None }
+            })
+            .collect();
+        let call_args: Vec<TypedExpr> = lam_params
+            .iter()
+            .map(|p| TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span })
+            .collect();
+        let body = TypedExpr::Call {
+            func: Box::new(TypedExpr::LocalGet { slot: gslot, ty: g_ty, span }),
+            args: call_args,
+            result_type: ret.clone(),
+            is_tail: false,
+            partial: false,
+            span,
+        };
+        let mut lam = TypedExpr::Function {
+            name: None,
+            params: lam_params,
+            body: Box::new(body),
+            ret_type: ret,
+            captures: vec![],
+            span,
+            lambda_id: 0,
+        };
+        rewrite_expr(&mut lam, state);
+        args[i] = lam;
     }
 }
 

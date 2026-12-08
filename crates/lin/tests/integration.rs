@@ -18010,19 +18010,19 @@ print(twice("hi"))
 }
 
 #[test]
-fn test_generic_used_as_first_class_value_errors() {
-    // A generic (or an alias of one) passed as a first-class value that escapes — here `f` is
-    // handed to `apply` and called inside it — cannot be monomorphized. This must produce a clear
-    // diagnostic, not the historical malformed IR / "Call parameter type does not match" crash.
-    let err = run_expect_err(r#"import { print } from "std/io"
+fn test_generic_alias_passed_to_a_concrete_function_param_is_instantiated() {
+    // A generic (or an alias of one) handed to a parameter with a CONCRETE function type is
+    // instantiated at that use site (ADR-134); it used to be the "first-class value" diagnostic.
+    // The diagnostic remains for an expected type that is not concrete (see
+    // `test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error`).
+    let out = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 val id = <T>(x: T): T => x
 val f = id
 val apply = (g: (Int32) => Int32, x: Int32): Int32 => g(x)
 print(toString(apply(f, 5)))
 "#);
-    assert!(err.contains("used as a first-class value"),
-        "expected a first-class-value diagnostic, got:\n{}", err);
+    assert_eq!(out, vec!["5"]);
 }
 
 #[test]
@@ -47267,6 +47267,34 @@ val main = (): Null =>
   print(toString(pair(1, 2.5)))
   print(toString(pair(1, s)))
   print(toString(pair(e, 1)))
+// ADR-134: a generic function named as a call argument is instantiated at the use site against
+// the callee's expected function type. Before, it was eta-expanded over its own unbound type
+// parameter and silently miscompiled (`filter(xs, isBig)` gave `[]`, `map(xs, id)` gave nulls).
+#[test]
+fn test_generic_function_passed_by_name_is_instantiated_at_the_use_site() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, map, reduce, some } from "std/iter"
+import { sortBy } from "std/array"
+
+val isBig = <T>(x: T): Boolean => x != null
+val dbl = <T>(x: T): T[] => [x, x]
+val plus = <T>(a: T, b: T): T => a + b
+val key = <T>(x: T): T => x
+val show = <T>(x: T): String => toString(x)
+val takesInt = (g: (Int32) => Boolean, v: Int32): Boolean => g(v)
+
+val main = (): Null =>
+  val xs: Int32[] = [3, 1, 2]
+  val ss: String[] = ["b", "a"]
+  print(toString(filter(xs, isBig)))
+  print(toString(map(xs, key)))
+  print(toString(map(ss, dbl)))
+  print(toString(reduce(xs, 0, plus)))
+  print(toString(sortBy(xs, key)))
+  print(toString(map(xs, show)))
+  print(toString(some(ss, isBig)))
+  print(toString(takesInt(isBig, 4)))
   null
 main()
 "#);
@@ -47282,4 +47310,26 @@ main()
             "[{\"type\": \"error\", \"message\": \"boom\"}, 1]",
         ]
     );
+}
+            "[3, 1, 2]",
+            "[3, 1, 2]",
+            "[[\"b\", \"b\"], [\"a\", \"a\"]]",
+            "6",
+            "[1, 2, 3]",
+            "[\"3\", \"1\", \"2\"]",
+            "true",
+            "true",
+        ]
+    );
+}
+
+#[test]
+fn test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val isBig = <T>(x: T): Boolean => x != null
+val takes = <T>(f: (T) => Boolean): Int32 => 1
+print(toString(takes(isBig)))
+"#);
+    assert!(err.contains("used as a first-class value"), "got: {err}");
 }
