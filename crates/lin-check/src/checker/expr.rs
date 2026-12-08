@@ -826,11 +826,13 @@ impl Checker {
             Expr::Call { func, args, partial, span, .. }  => {
                 let r = self.infer_call(func, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
+                if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
             Expr::DotCall { receiver, method, method_span, args, partial, span, .. } => {
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
+                if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
             Expr::Index { object, key, span, .. }         => self.infer_index(object, key, *span),
@@ -1604,11 +1606,12 @@ impl Checker {
                     _ => return None,
                 };
                 let matched = match pattern.as_ref() {
-                    lin_parse::ast::Pattern::TypeName(name, span) => resolve_type(
-                        &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
-                        &self.env,
-                    )
-                    .ok()?,
+                    // Same resolution as the `match` arm path, so a bare `is Worker` (ADR-137)
+                    // takes its arguments from the binding's matching union member.
+                    lin_parse::ast::Pattern::TypeName(name, span) => {
+                        let place_ty = self.narrow_place_type(&NarrowPlace::Ident(ident.clone()))?;
+                        self.resolve_is_type_name(name, *span, &place_ty).ok()?
+                    }
                     lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                         Type::Null
                     }
@@ -2304,8 +2307,8 @@ impl Checker {
             if arm.guard.is_some() {
                 continue;
             }
-            let Some(excluded) = self.arm_excluded_type(arm) else { continue };
             let base = narrowed.as_ref().unwrap_or(scrutinee_ty);
+            let Some(excluded) = self.arm_excluded_type(arm, base) else { continue };
             // A literal arm (`is "r"`, `is StopId`) removes its literal members (ADR-128).
             if self.literal_members(&excluded).is_some() {
                 if let Some((_, Some(next))) = self.literal_test_narrowing(base, &excluded) {
@@ -2327,7 +2330,7 @@ impl Checker {
     /// `{ "type": String, "message": String }` (so it subtracts the union's Error member);
     /// `is Int32` / `is <Name>` → the resolved named/scalar type. Soundness for the resolved type
     /// is delegated to `without_variant`, which only subtracts an exactly-matching union member.
-    fn arm_excluded_type(&self, arm: &MatchArm) -> Option<Type> {
+    fn arm_excluded_type(&self, arm: &MatchArm, scrutinee_ty: &Type) -> Option<Type> {
         let lin_parse::ast::MatchPattern::Is(pat) = &arm.pattern else { return None };
         match pat {
             lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
@@ -2336,12 +2339,9 @@ impl Checker {
             lin_parse::ast::Pattern::Literal(e) => Self::literal_pattern_type(e),
             lin_parse::ast::Pattern::TypeName(name, span) => {
                 // `is Error` resolves to the structural Error alias; resolving "Error" via the
-                // env yields exactly `error_type()`, which is the union member to subtract.
-                resolve_type(
-                    &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
-                    &self.env,
-                )
-                .ok()
+                // env yields exactly `error_type()`, which is the union member to subtract. A bare
+                // `is Worker` (ADR-137) resolves to the scrutinee's matching Worker member.
+                self.resolve_is_type_name(name, *span, scrutinee_ty).ok()
             }
             _ => None,
         }
@@ -3826,7 +3826,7 @@ pub(crate) fn type_mentions_named(ty: &Type, name: &str) -> bool {
         Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => {
             type_mentions_named(inner, name)
         }
-        Type::FixedArray(elems) | Type::Union(elems) => elems.iter().any(|e| type_mentions_named(e, name)),
+        Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(|e| type_mentions_named(e, name)),
         Type::Object { fields, .. } => fields.values().any(|f| type_mentions_named(f, name)),
         Type::Map { value, .. } => type_mentions_named(value, name),
         _ => false,
@@ -3850,7 +3850,7 @@ pub(crate) fn type_mentions_strlit(ty: &Type) -> bool {
     match ty {
         Type::StrLit(_) => true,
         Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => type_mentions_strlit(inner),
-        Type::FixedArray(elems) => elems.iter().any(type_mentions_strlit),
+        Type::FixedArray(elems) | Type::Opaque(_, elems) => elems.iter().any(type_mentions_strlit),
         Type::Union(variants) => variants.iter().any(type_mentions_strlit),
         Type::Object { fields, .. } => fields.values().any(type_mentions_strlit),
         Type::Function { params, ret, .. } => {
@@ -3929,6 +3929,7 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
         Type::Shared(t) => Type::Shared(Box::new(erase_generic_type_vars(t))),
         Type::Stream(t) => Type::Stream(Box::new(erase_generic_type_vars(t))),
         Type::Promise(t) => Type::Promise(Box::new(erase_generic_type_vars(t))),
+        Type::Opaque(n, args) => Type::Opaque(n.clone(), args.iter().map(erase_generic_type_vars).collect()),
         Type::Map { key, value, .. } => Type::Map { key: Box::new(erase_generic_type_vars(key)), value: Box::new(erase_generic_type_vars(value)), name: None },
         Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(erase_generic_type_vars).collect()),
         Type::Union(ts) => Type::Union(ts.iter().map(erase_generic_type_vars).collect()),
@@ -3955,7 +3956,7 @@ pub(crate) fn type_mentions_generic_tv(ty: &Type) -> bool {
         Type::TypeVar(id) => *id != u32::MAX,
         Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => type_mentions_generic_tv(inner),
         Type::Map { key, value, .. } => type_mentions_generic_tv(key) || type_mentions_generic_tv(value),
-        Type::FixedArray(elems) => elems.iter().any(type_mentions_generic_tv),
+        Type::FixedArray(elems) | Type::Opaque(_, elems) => elems.iter().any(type_mentions_generic_tv),
         Type::Union(variants) => variants.iter().any(type_mentions_generic_tv),
         Type::Object { fields, .. } => fields.values().any(type_mentions_generic_tv),
         Type::Function { params, ret, .. } => {

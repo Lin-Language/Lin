@@ -429,7 +429,7 @@ impl Checker {
         }
         match ty {
             Type::Object { .. } | Type::Map { .. } | Type::Function { .. } | Type::Iterator(_)
-            | Type::Stream(_) | Type::Promise(_) | Type::Shared(_) | Type::Opaque(_) => false,
+            | Type::Stream(_) | Type::Promise(_) | Type::Shared(_) | Type::Opaque(..) => false,
             Type::Array(elem) => self.is_orderable_sort_key(elem, depth + 1),
             Type::FixedArray(elems) => elems.iter().all(|e| self.is_orderable_sort_key(e, depth + 1)),
             // A union is rejected only when NO member is orderable: `Int64 | Error` (a parse

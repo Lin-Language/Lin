@@ -636,7 +636,7 @@ fn resolve_named_cycle(
         //   "Decimal"   — TAG_DECIMAL: exact base-10 fixed-point; refcounted Rust box.
         //   "Regex"     — program-lifetime immortal compiled pattern (leaked *regex::Regex boxed
         //                 as TAG_INT64); freely shareable across threads; RC is a no-op.
-        "TarEntry" | "BigInt" | "Decimal" | "Regex" => Ok(Type::Opaque(name.to_string())),
+        "TarEntry" | "BigInt" | "Decimal" | "Regex" => Ok(Type::Opaque(name.to_string(), vec![])),
         _ => {
             // The identity a `Named` reference to this declaration carries: its module-qualified
             // id (`Node@<tag>`), or the bare name for declarations without one.
@@ -721,6 +721,7 @@ pub(crate) fn expand_named_body(
         Type::Iterator(inner) => Ok(Type::Iterator(Box::new(expand_named_body(inner, env, visiting)?))),
         Type::Stream(inner) => Ok(Type::Stream(Box::new(expand_named_body(inner, env, visiting)?))),
         Type::Promise(inner) => Ok(Type::Promise(Box::new(expand_named_body(inner, env, visiting)?))),
+        Type::Opaque(n, oargs) => Ok(Type::Opaque(n.clone(), oargs.iter().map(|a| expand_named_body(a, env, visiting)).collect::<Result<_, _>>()?)),
         // Preserve any DISPLAY-ONLY alias name already attached to a nested map (e.g. `Arrivals`
         // appearing as the value type of `type ByChanges = { UInt8: Arrivals }`): unfolding the
         // OUTER alias must not erase the INNER alias's name, or it reverts to the expanded form.
@@ -836,6 +837,7 @@ fn substitute(
         Type::Iterator(inner) => Ok(Type::Iterator(Box::new(substitute(inner, params, args, env, visiting)?))),
         Type::Stream(inner) => Ok(Type::Stream(Box::new(substitute(inner, params, args, env, visiting)?))),
         Type::Promise(inner) => Ok(Type::Promise(Box::new(substitute(inner, params, args, env, visiting)?))),
+        Type::Opaque(n, oargs) => Ok(Type::Opaque(n.clone(), oargs.iter().map(|a| substitute(a, params, args, env, visiting)).collect::<Result<_, _>>()?)),
         Type::Map { key, value, name } => Ok(Type::Map { key: Box::new(substitute(key, params, args, env, visiting)?), value: Box::new(substitute(value, params, args, env, visiting)?), name: name.clone() }),
         _ => Ok(ty.clone()),
     }

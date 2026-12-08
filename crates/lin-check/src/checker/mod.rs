@@ -2,6 +2,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{Expr, Module, Stmt};
 
 use crate::compat::is_compatible_env;
+use helpers::collect_type_subs;
 use crate::env::TypeEnv;
 use crate::resolve::{expand_named_body, resolve_type_spanned};
 use crate::typed_ir::*;
@@ -26,6 +27,7 @@ pub(crate) struct CheckerSnapshot {
     current_function: Option<String>,
     in_tail_position: bool,
     param_def_span_types: usize,
+    handle_calls: usize,
     diagnostics: usize,
     expr_type_records: usize,
     span_type_map: usize,
@@ -191,6 +193,11 @@ pub struct Checker {
     /// directly at its name span for LSP inlay hints, including UNUSED unannotated params (which
     /// `infer_ident` never records, since only USES populate `span_type_map`). Metadata-only.
     param_def_span_types: Vec<(Span, Type)>,
+    /// (call span, result type) of every call whose result is a parameterised opaque handle
+    /// (`worker(...)` → `Worker<Msg, Reply>`, ADR-137) with a type-variable argument. Re-checked
+    /// after inference finishes: an argument still unsolved then (`val w = worker(n => n + 1, ...)`)
+    /// can never be specialised, so it is reported AT the call rather than at a later `request`.
+    handle_calls: Vec<HandleCall>,
     /// Definition-site (`name_span`, inferred `Type`) entry for every simple `val`/`var` binding.
     /// Pushed in `check_stmt` once the binding's final type is known (after `typed_value.ty()`
     /// and any annotation reconciliation). At end of `check_module` each `Type` is zonked and
@@ -312,6 +319,7 @@ impl Checker {
             own_decls: Vec::new(),
             stream_only_calls: Vec::new(),
             param_def_span_types: Vec::new(),
+            handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
             next_lambda_id: 1,
             index_narrowings: Vec::new(),
@@ -464,6 +472,8 @@ impl Checker {
             self.expr_types_raw.push((span, full_span, zonked));
         }
 
+        self.report_uninferred_handle_calls();
+
         if self.diagnostics.iter().any(|d| d.severity == lin_common::Severity::Error) {
             Err(self.diagnostics.clone())
         } else {
@@ -541,6 +551,80 @@ impl Checker {
                 self.span_type_map.push((name_span, resolved.to_string(), Some(name_span)));
             }
             Ok(typed_module)
+        }
+    }
+
+    /// Record a call whose result is a parameterised opaque handle with a type-variable argument
+    /// (see `handle_calls`), together with the type variables of the callee's own declared result
+    /// type. Only in user code: the trusted stdlib wraps `worker` generically.
+    pub(crate) fn note_handle_call(&mut self, call: &TypedExpr) {
+        let TypedExpr::Call { func, args, result_type, span, .. } = call else { return };
+        if self.lenient_json || !matches!(result_type, Type::Opaque(_, args) if args.iter().any(Type::contains_type_var)) {
+            return;
+        }
+        let Type::Function { params, ret, .. } = func.ty() else { return };
+        let mut callee_tvs = Vec::new();
+        collect_type_var_ids(&ret, &mut callee_tvs);
+        callee_tvs.retain(|id| *id != u32::MAX);
+        if !callee_tvs.is_empty() {
+            self.handle_calls.push(HandleCall {
+                span: *span,
+                result: result_type.clone(),
+                callee_tvs,
+                params,
+                args: args.iter().map(|a| a.ty()).collect(),
+            });
+        }
+    }
+
+    /// Report each `handle_calls` entry whose handle, once the module is checked, still carries
+    /// one of the CALLEE's own quantified type parameters: nothing at the call bound it (an
+    /// unannotated handler such as `worker(n => n + 1, ...)` leaves `Reply` unbound), and a
+    /// quantified parameter is never solved later, so no `request`/`message`/`close` on the handle
+    /// could be specialised. Saying so here points at the `worker(...)` call instead of a later
+    /// use. (A fresh inference variable left in the handle is fine: each use's own arguments pin it.)
+    fn report_uninferred_handle_calls(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        for HandleCall { span, result, callee_tvs, params, args: arg_tys } in std::mem::take(&mut self.handle_calls) {
+            if !seen.insert((span.start, span.end)) {
+                continue;
+            }
+            let zonked = crate::zonk::zonk_type(&result, &self.solved_type_vars);
+            let Type::Opaque(id, args) = &zonked else { continue };
+            let mut left = Vec::new();
+            args.iter().for_each(|a| collect_type_var_ids(a, &mut left));
+            left.retain(|tv| callee_tvs.contains(tv));
+            if left.is_empty() {
+                continue;
+            }
+            // The monomorphizer re-binds the callee's parameters from the final argument types
+            // (a handler whose reply type the checker left open may still have a concrete typed
+            // body). Only a parameter that binds to nothing concrete even then is uninferable.
+            let mut subs = std::collections::HashMap::new();
+            for (p, a) in params.iter().zip(arg_tys.iter()) {
+                collect_type_subs(p, &crate::zonk::zonk_type(a, &self.solved_type_vars), &mut subs);
+            }
+            let pinned = |tv: &u32| {
+                subs.get(tv).is_some_and(|t| {
+                    let mut ids = Vec::new();
+                    collect_type_var_ids(t, &mut ids);
+                    !ids.iter().any(|i| callee_tvs.contains(i))
+                        && !matches!(t, Type::TypeVar(i) if *i != u32::MAX)
+                })
+            };
+            if left.iter().all(pinned) {
+                continue;
+            }
+            let name = Type::decl_display_name(id);
+            let hint = if name == "Worker" {
+                "annotate the handler's parameter (`worker((n: Int32): Int32 => n + 1, ...)`) or the binding (`val w: Worker<Int32, Int32> = worker(n => n + 1, ...)`)".to_string()
+            } else {
+                format!("annotate the callback's parameters, or the binding with its full `{name}<...>` type")
+            };
+            self.diagnostics.push(
+                Diagnostic::error(span, format!("cannot infer the type arguments of this `{name}` handle from its arguments"))
+                    .with_help(hint),
+            );
         }
     }
 
@@ -703,6 +787,7 @@ impl Checker {
             // Drop param def-site entries pushed by the discarded attempt, so a failed hint can't
             // leave a wrongly-typed parameter entry — only the kept attempt's params are recorded.
             param_def_span_types: self.param_def_span_types.len(),
+            handle_calls: self.handle_calls.len(),
             // Drop shadow-error diagnostics pushed by a discarded check. `reported_shadow_spans` is
             // intentionally NOT rolled back: keeping a site marked reported prevents a double report.
             diagnostics: self.diagnostics.len(),
@@ -730,6 +815,7 @@ impl Checker {
         self.current_function = snap.current_function;
         self.in_tail_position = snap.in_tail_position;
         self.param_def_span_types.truncate(snap.param_def_span_types);
+        self.handle_calls.truncate(snap.handle_calls);
         self.diagnostics.truncate(snap.diagnostics);
         self.expr_type_records.truncate(snap.expr_type_records);
         self.span_type_map.truncate(snap.span_type_map);
@@ -911,7 +997,7 @@ impl Checker {
         match ty {
             Type::TypeVar(id) => { out.insert(*id); }
             Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => Self::collect_typevar_ids(t, out),
-            Type::FixedArray(ts) => { for t in ts { Self::collect_typevar_ids(t, out); } }
+            Type::FixedArray(ts) | Type::Opaque(_, ts) => { for t in ts { Self::collect_typevar_ids(t, out); } }
             Type::Union(ts) => { for t in ts { Self::collect_typevar_ids(t, out); } }
             Type::Function { params, ret, .. } => {
                 for p in params { Self::collect_typevar_ids(p, out); }
@@ -1014,15 +1100,12 @@ impl Checker {
                         "`opaque` types can only be declared by the standard library".to_string(),
                     ));
                 }
-                if !params.is_empty() {
-                    return Err(Diagnostic::error(
-                        *span,
-                        "an `opaque` type cannot take type parameters".to_string(),
-                    ));
-                }
                 let id = Type::decl_id(name, &self.module_tag);
                 Type::register_opaque_id(&id);
-                return Ok(Type::Opaque(id));
+                // A parameterised handle (`type Worker<Msg, Reply> = opaque`) keeps each declared param as
+                // a `Named(param)` argument; `substitute` replaces them at each use-site (ADR-137).
+                let args = params.iter().map(|p| Type::Named(p.clone())).collect();
+                return Ok(Type::Opaque(id, args));
             }
         }
         let map_resolve_err = |(s, e, help): (Span, String, Option<String>)| {
@@ -1193,6 +1276,36 @@ pub(crate) fn fn_annotation_is_opaque(ann: &lin_parse::ast::TypeExpr, params: &[
         && matches!(ret, Type::TypeVar(n) if *n == u32::MAX)
 }
 
+/// A call whose result is a parameterised opaque handle, recorded for `report_uninferred_handle_calls`.
+struct HandleCall {
+    span: Span,
+    result: Type,
+    /// Type variables of the callee's declared result type (its quantified parameters).
+    callee_tvs: Vec<u32>,
+    /// The callee's declared parameter types and the call's argument types, to re-bind them.
+    params: Vec<Type>,
+    args: Vec<Type>,
+}
+
+/// Every `TypeVar` id inside `ty` (the Json marker included; callers compare against known ids).
+fn collect_type_var_ids(ty: &Type, out: &mut Vec<u32>) {
+    match ty {
+        Type::TypeVar(id) => out.push(*id),
+        Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => collect_type_var_ids(t, out),
+        Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().for_each(|t| collect_type_var_ids(t, out)),
+        Type::Object { fields, .. } => fields.values().for_each(|t| collect_type_var_ids(t, out)),
+        Type::Map { key, value, .. } => {
+            collect_type_var_ids(key, out);
+            collect_type_var_ids(value, out);
+        }
+        Type::Function { params, ret, .. } => {
+            params.iter().for_each(|t| collect_type_var_ids(t, out));
+            collect_type_var_ids(ret, out);
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
@@ -1235,3 +1348,4 @@ mod snapshot_tests {
         assert!(c.consumed_streams.contains(&7) && !c.consumed_streams.contains(&8));
     }
 }
+

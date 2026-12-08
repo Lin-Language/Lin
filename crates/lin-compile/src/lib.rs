@@ -617,7 +617,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // v14 (ADR-101): `sum_aliases` also holds this module's sealed RECORD aliases (name, record).
 // v15 (simplification stage 3): `Type::Named` carries a module-qualified declaration id
 // (`Name@<tag>`); `TypedModule`/`ModuleSignature` gained `module_tag`, `TypedModule` gained `decls`.
-const CACHE_FORMAT_VERSION: u32 = 15;
+// v16 (ADR-137): `Type::Opaque` gained type arguments (`Opaque(String, Vec<Type>)`), shifting its
+// bincode payload.
+const CACHE_FORMAT_VERSION: u32 = 16;
 
 /// Hash of the compiler sources that affect typed output, computed by `build.rs`.
 const COMPILER_FINGERPRINT: &str = env!("LIN_COMPILER_FINGERPRINT");

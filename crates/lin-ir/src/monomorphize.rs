@@ -59,7 +59,7 @@ fn mentions_generic_tv(ty: &Type) -> bool {
         Type::TypeVar(id) => *id >= GENERIC_TV_BASE && *id != u32::MAX,
         Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => mentions_generic_tv(t),
         Type::Map { key, value, .. } => mentions_generic_tv(key) || mentions_generic_tv(value),
-        Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(mentions_generic_tv),
+        Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(mentions_generic_tv),
         Type::Object { fields, .. } => fields.values().any(mentions_generic_tv),
         Type::Function { params, ret, .. } => {
             params.iter().any(mentions_generic_tv) || mentions_generic_tv(ret)
@@ -98,7 +98,7 @@ fn mentions_sealed(ty: &Type) -> bool {
         Type::Object { fields, sealed: false, .. } => fields.values().any(mentions_sealed),
         Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => mentions_sealed(t),
         Type::Map { value: t, .. } => mentions_sealed(t),
-        Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(mentions_sealed),
+        Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(mentions_sealed),
         Type::Function { params, ret, .. } => {
             params.iter().any(mentions_sealed) || mentions_sealed(ret)
         }
@@ -194,6 +194,7 @@ fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
         Type::Shared(t) => Type::Shared(Box::new(subst_type(t, subs))),
         Type::Stream(t) => Type::Stream(Box::new(subst_type(t, subs))),
         Type::Promise(t) => Type::Promise(Box::new(subst_type(t, subs))),
+        Type::Opaque(n, ts) => Type::Opaque(n.clone(), ts.iter().map(|t| subst_type(t, subs)).collect()),
         Type::Map { key, value, .. } => Type::Map { key: Box::new(subst_type(key, subs)), value: Box::new(subst_type(value, subs)), name: None },
         Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(|t| subst_type(t, subs)).collect()),
         Type::Union(ts) => {
@@ -282,6 +283,7 @@ fn erase_nonconcrete_typevars(ty: &Type) -> Type {
         Type::Shared(t) => Type::Shared(Box::new(erase_nonconcrete_typevars(t))),
         Type::Stream(t) => Type::Stream(Box::new(erase_nonconcrete_typevars(t))),
         Type::Promise(t) => Type::Promise(Box::new(erase_nonconcrete_typevars(t))),
+        Type::Opaque(n, ts) => Type::Opaque(n.clone(), ts.iter().map(erase_nonconcrete_typevars).collect()),
         Type::Map { key, value, .. } => Type::Map { key: Box::new(erase_nonconcrete_typevars(key)), value: Box::new(erase_nonconcrete_typevars(value)), name: None },
         Type::FixedArray(ts) => {
             Type::FixedArray(ts.iter().map(erase_nonconcrete_typevars).collect())
@@ -348,6 +350,9 @@ fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
         (Type::Shared(p), Type::Shared(a)) => collect_subs(p, a, subs),
         (Type::Stream(p), Type::Stream(a)) => collect_subs(p, a, subs),
         (Type::Promise(p), Type::Promise(a)) => collect_subs(p, a, subs),
+        (Type::Opaque(pn, ps), Type::Opaque(an, as_)) if pn == an => {
+            for (p, a) in ps.iter().zip(as_.iter()) { collect_subs(p, a, subs); }
+        }
         // An index-signature map param `{ String: T }` unified against a concrete `{ String: A }`
         // value (or the `Json` wildcard): recover the element TypeVar from the value type, exactly
         // like the `Array`/`Iterator` element cases above.
@@ -504,6 +509,14 @@ fn mangle_type(ty: &Type) -> String {
         Type::Iterator(t) => format!("Iter_{}", mangle_type(t)),
         Type::Stream(t) => format!("Stream_{}", mangle_type(t)),
         Type::Promise(t) => format!("Promise_{}", mangle_type(t)),
+        Type::Opaque(n, ts) if !ts.is_empty() => {
+            // The full declaration id (`Name@<hex module tag>`), so two same-named opaque types
+            // from different modules cannot mint the same specialization name. The name is
+            // length-prefixed and the tag is hex (no `_`), so `Opq<len>_<name>_<tag>_<args>`
+            // decodes one way only.
+            let (name, tag) = n.split_once('@').unwrap_or((n.as_str(), ""));
+            format!("Opq{}_{}_{}_{}", name.len(), name, tag, ts.iter().map(mangle_type).collect::<Vec<_>>().join("_"))
+        }
         // Object records must mangle by SHAPE, not collapse to a single `Object`. Two distinct
         // record types instantiated at the same generic param (e.g. `push(Route[], route)` and
         // `push(Leg[], leg)`) would otherwise both produce `push$Object` — a SYMBOL COLLISION:
@@ -620,6 +633,7 @@ fn subst_anon_type(ty: &Type, anon_subs: &HashMap<String, Type>) -> Type {
         Type::Shared(t) => Type::Shared(Box::new(subst_anon_type(t, anon_subs))),
         Type::Stream(t) => Type::Stream(Box::new(subst_anon_type(t, anon_subs))),
         Type::Promise(t) => Type::Promise(Box::new(subst_anon_type(t, anon_subs))),
+        Type::Opaque(n, ts) => Type::Opaque(n.clone(), ts.iter().map(|t| subst_anon_type(t, anon_subs)).collect()),
         Type::Map { key, value, .. } => Type::Map { key: Box::new(subst_anon_type(key, anon_subs)), value: Box::new(subst_anon_type(value, anon_subs)), name: None },
         Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(|t| subst_anon_type(t, anon_subs)).collect()),
         Type::Union(ts) => Type::Union(ts.iter().map(|t| subst_anon_type(t, anon_subs)).collect()),
@@ -3499,7 +3513,7 @@ fn collect_quantified_ids(ty: &Type, out: &mut std::collections::HashSet<u32>) {
             out.insert(*id);
         }
         Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => collect_quantified_ids(t, out),
-        Type::FixedArray(ts) | Type::Union(ts) => {
+        Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => {
             ts.iter().for_each(|t| collect_quantified_ids(t, out))
         }
         Type::Object { fields, .. } => fields.values().for_each(|t| collect_quantified_ids(t, out)),
