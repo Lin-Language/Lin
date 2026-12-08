@@ -47780,6 +47780,32 @@ print(toString(p))
     assert_eq!(out[0], "2");
 }
 
+/// #454 follow-up: `std/test` discriminates its assertion and result records with `is Fail` /
+/// `match ... is Fail` / `is TestPass` / `is TestFail` / `is TestSkip` (the `x["type"] == ...` workaround for #455 is
+/// gone). A failing assertion that carries `null` expected/actual fields, and one that carries
+/// real pairs, must both be reported as failures, and the pass/fail counts must be exact.
+#[test]
+fn test_std_test_reports_failures_via_is_checks() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { expect, toBe, toSatisfy, test, suite, report } from "std/test"
+
+val s = suite("is-checks", [
+  test("passes", () => [expect(1).toBe(1)]),
+  test("fails with a pair", () => [expect(1).toBe(2)]),
+  test("fails with null fields", () => [expect(5).toSatisfy(x => false)]),
+  test("passes again", () => [expect("a").toBe("a")])
+])
+val failures = report(s)
+print("failures=${toString(failures)}")
+"#);
+    assert!(out.iter().any(|l| l == "2 failed, 2 passed"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  FAIL  fails with a pair"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  FAIL  fails with null fields"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  ok  passes again"), "{out:?}");
+    assert_eq!(out.last().map(String::as_str), Some("failures=2"));
+}
+
 // #484: `lin_string_literal` interned into a thread-local map that was dropped at thread exit, which
 // orphaned the immortal strings it held; LeakSanitizer reported the field-name keys that
 // `pack_named_payload_from_map` interns at run time (pushing a record into a recursive-alias array).
@@ -47878,32 +47904,6 @@ print(length(bs))
 print(toString(bs[0]["id"]))
 "#);
     assert_eq!(out, vec!["1", "1"]);
-}
-
-/// #454 follow-up: `std/test` discriminates its assertion and result records with `is Fail` /
-/// `match ... is Fail` / `is TestPass` / `is TestFail` / `is TestSkip` (the `x["type"] == ...` workaround for #455 is
-/// gone). A failing assertion that carries `null` expected/actual fields, and one that carries
-/// real pairs, must both be reported as failures, and the pass/fail counts must be exact.
-#[test]
-fn test_std_test_reports_failures_via_is_checks() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { expect, toBe, toSatisfy, test, suite, report } from "std/test"
-
-val s = suite("is-checks", [
-  test("passes", () => [expect(1).toBe(1)]),
-  test("fails with a pair", () => [expect(1).toBe(2)]),
-  test("fails with null fields", () => [expect(5).toSatisfy(x => false)]),
-  test("passes again", () => [expect("a").toBe("a")])
-])
-val failures = report(s)
-print("failures=${toString(failures)}")
-"#);
-    assert!(out.iter().any(|l| l == "2 failed, 2 passed"), "{out:?}");
-    assert!(out.iter().any(|l| l == "  FAIL  fails with a pair"), "{out:?}");
-    assert!(out.iter().any(|l| l == "  FAIL  fails with null fields"), "{out:?}");
-    assert!(out.iter().any(|l| l == "  ok  passes again"), "{out:?}");
-    assert_eq!(out.last().map(String::as_str), Some("failures=2"));
 }
 
 /// #488: the expression form `x is R` and the `match is R` arm share one runtime test. A sum
