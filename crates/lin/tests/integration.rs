@@ -48209,8 +48209,8 @@ main()
 #[test]
 fn test_a_std_function_that_forwards_its_anyval_rejects_a_function_containing_value() {
     let unwrap = run_expect_err(r#"import { print } from "std/io"
-import { unwrapOr } from "std/object"
-val hs: AnyVal = unwrapOr([(y: Int32): Int32 => y + 1], 0)
+import { jq } from "std/jq"
+val hs = jq([(y: Int32): Int32 => y + 1], ".")
 print("unreachable")
 "#);
     assert!(unwrap.contains("Argument 1 has type ((Int32) => Int32)[], expected AnyVal"), "unexpected error: {unwrap}");
