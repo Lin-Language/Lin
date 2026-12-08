@@ -5283,7 +5283,8 @@ fn stmt_uses_slot(slot: usize, stmt: &TypedStmt) -> bool {
 //   for i in 0..len:
 //       key_box = lin_map_raw_key_at(map, i)   // owned TaggedVal* (+1)
 //       val_box = lin_map_raw_value_at(map, i)  // owned TaggedVal* (+1)
-//       pair    = [key_box, val_box]             // pair array; MakeArray MOVES key+val in
+//       pair    = [key_box, val_box]             // pair array; MakeArray MOVES the key/val PAYLOADS in
+//       FreeBoxShell(key_box); FreeBoxShell(val_box)   // the 16-byte box shells stay with us: free them
 //       body result = inline f(pair)             // lambda body runs inline, no closure alloc
 //       Release(result)                          // discard body result
 //       Release(pair as TypeVar(MAX))            // pair release walks + releases key/val inside
@@ -5509,8 +5510,9 @@ pub(crate) fn lower_entries_inline(
 
     // STANDARD PATH: build the pair array and pass it to the callback.
     // pair = [key_box, val_box] — MakeArray emits lin_array_alloc + lin_array_push_tagged for each
-    // element. MakeArray MOVES ownership: the elements' payloads transfer into the array slots
-    // (no retain); do NOT release key_box/val_box separately.
+    // element. MakeArray MOVES the elements' PAYLOADS into the array slots (no retain), so
+    // key_box/val_box must not be released (that would drop the moved payload): only their
+    // 16-byte shells are still ours, and are freed with `FreeBoxShell` right after the pair is built.
     let pair_ty = Type::Array(Box::new(json.clone()));
     let pair = builder.alloc_temp(pair_ty.clone());
     builder.emit(Instruction::MakeArray {
