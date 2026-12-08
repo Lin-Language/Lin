@@ -47,9 +47,16 @@ export val fetch = (url: String): HttpResponse | Error =>
     }
 
 // Issue a request to `url` with a custom method/headers/body.
+// Every entry in `headers` is sent as a request header. String values are sent unchanged and
+// must be visible ASCII (spaces and tabs allowed). Numbers and booleans are converted with
+// `toString`, and a `null` value omits that header. The client sets `Content-Length`,
+// `Transfer-Encoding` and `Host` itself, so they can't be overridden.
 // @param url  the URL to request.
 // @param options  an `HttpOptions`-shaped record (method, headers, body).
-// @returns an `HttpResponse`, or an `Error` if the request fails.
+// @returns an `HttpResponse`, or an `Error` if the request fails or the method or a header is
+//          invalid: a method that isn't a token, a structured header value such as an array, a
+//          value with control or non-ASCII characters, a malformed or reserved name, or two names
+//          that differ only in case.
 // @example fetchWith("https://api.example.com/items", { "method": "DELETE" })
 export val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error =>
   val r = lin_http_fetch_with(url, options)
