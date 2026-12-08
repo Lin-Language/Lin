@@ -47574,6 +47574,7 @@ val takes = <T>(f: (T) => Boolean): Int32 => 1
 print(toString(takes(isBig)))
 "#);
     assert!(err.contains("used as a first-class value"), "got: {err}");
+}
 
 /// #472: a function returning `AnyVal` whose match arms are object literals of different shapes coerced into a boxed
 /// union result leaked the arm's raw record (the retaining boxer takes its own reference, so the arm must release its own).
