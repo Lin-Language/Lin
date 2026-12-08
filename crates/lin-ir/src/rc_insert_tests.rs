@@ -1780,3 +1780,52 @@ fn freeze_results_follow_codegen() {
     let sum = Type::Union(vec![variant("num", ("v", Type::Int64)), variant("neg", ("x", Type::Int64))]);
     assert_eq!(freeze_result(&sum, &Repr::boxed_opaque()), FreezeResult::Immortal);
 }
+
+/// `v = m["a"]; mutate(); use(v)` with a callee that may store over `m["a"]` (#519). `clone` adds the lowerer's
+/// `CloneBox` of the read (used instead of the read, released at the end).
+fn read_across_a_call(clone: bool) -> LinFunction {
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    let m = Type::Map { key: Box::new(Type::Str), value: Box::new(u.clone()), name: None };
+    let used = if clone { 3 } else { 2 };
+    let mut body = vec![
+        Instruction::Const { dst: Temp(1), val: Const::Str("a".into()) },
+        Instruction::Index { dst: Temp(2), object: Temp(0), key: Temp(1), obj_ty: m.clone(), key_ty: Type::Str, result_ty: u.clone(), nonneg: false, proven_inbounds: false },
+    ];
+    if clone {
+        body.push(Instruction::CloneBox { dst: Temp(3), src: Temp(2), ty: u.clone() });
+    }
+    body.push(Instruction::Call { dst: Temp(4), callee: CallTarget::Named("lib_mutate".into()), args: vec![], ret_ty: Type::Null });
+    body.push(Instruction::Call { dst: Temp(5), callee: CallTarget::Named("lib_use".into()), args: vec![Temp(used)], ret_ty: Type::Null });
+    if clone {
+        body.push(Instruction::Release { val: Temp(3), ty: u.clone() });
+    }
+    let mut f = func(
+        vec![blk(0, body, Terminator::Return(None))],
+        vec![(Temp(0), m)],
+        vec![(Temp(1), Type::Str), (Temp(2), u.clone()), (Temp(3), u), (Temp(4), Type::Null), (Temp(5), Type::Null)],
+        Type::Null,
+    );
+    f.repr = vec![crate::repr::Repr::boxed_opaque(); 8];
+    f
+}
+
+/// The exact verifier links a borrowed read to its container: a call that may write the container while the read is
+/// still needed is an error, whatever the counts say.
+#[test]
+fn the_exact_verifier_flags_a_view_used_after_a_call_that_may_change_its_container() {
+    let m = LinModule { functions: vec![read_across_a_call(false)], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let v = crate::rc_exact::verify_module(&m);
+    assert!(v.iter().any(|x| x.kind == crate::rc_exact::ExactKind::ViewClobbered && x.temp == Temp(2)), "{v:?}");
+}
+
+/// Neither the insertion pass nor `rc_elide` turns the lowerer's clone of such a read into a view of the container:
+/// the clone survives the call, and the result is clean under the exact verifier.
+#[test]
+fn a_clone_of_a_read_is_kept_across_a_call_that_may_change_the_container() {
+    let f = run_one(read_across_a_call(true));
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    crate::rc_elide::elide_rc(&mut m, &HashMap::new());
+    let f = &m.functions[0];
+    assert_eq!(count_of(f, |i| matches!(i, Instruction::CloneBox { src: Temp(2), .. })), 1, "{f:#?}");
+    assert_exact_clean(f);
+}

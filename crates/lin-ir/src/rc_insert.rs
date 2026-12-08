@@ -778,7 +778,122 @@ fn owner_boxes(func: &LinFunction, box_parent: &HashMap<Temp, Temp>) -> HashSet<
     boxes.into_iter().filter(|b| !box_parent.contains_key(b) && ended.contains(&g(*b)) && !tainted.contains(&g(*b))).collect()
 }
 
-fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
+/// The `Copy` / `Bind` / identity-`Coerce` alias group of `t` (the same pointer under another name).
+fn pointer_aliases(func: &LinFunction, t: Temp) -> HashSet<Temp> {
+    let mut g: HashSet<Temp> = HashSet::from([t]);
+    loop {
+        let before = g.len();
+        for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            let pair = match i {
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => Some((*dst, *src)),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(from_ty, to_ty) => Some((*dst, *src)),
+                _ => None,
+            };
+            if let Some((d, s)) = pair {
+                if g.contains(&d) || g.contains(&s) {
+                    g.insert(d);
+                    g.insert(s);
+                }
+            }
+        }
+        if g.len() == before {
+            return g;
+        }
+    }
+}
+
+/// A container this function allocated (an object or array literal) that never leaves it: no call, closure, store,
+/// cell, global, phi or return ever sees it, so only this function's own writes through it can change it.
+pub(crate) fn local_container(func: &LinFunction, container: Temp) -> bool {
+    let g = pointer_aliases(func, container);
+    let made_here = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } if g.contains(dst)));
+    if !made_here {
+        return false;
+    }
+    for b in &func.blocks {
+        for i in &b.instructions {
+            let uses = crate::liveness::instr_use_def(i).0;
+            if !uses.iter().any(|u| g.contains(u)) {
+                continue;
+            }
+            let ok = match i {
+                Instruction::Copy { .. } | Instruction::Bind { .. } | Instruction::Coerce { .. } => {
+                    // only an alias of the same pointer (already in the group), never a conversion that may hand it on
+                    crate::liveness::instr_use_def(i).1.iter().all(|d| g.contains(d))
+                }
+                Instruction::Index { object, key, .. } => g.contains(object) && !g.contains(key),
+                Instruction::FieldGet { object, .. } => g.contains(object),
+                Instruction::SealedArrayFieldGet { array, .. } | Instruction::BoxedArrayFieldGet { array, .. } => g.contains(array),
+                Instruction::IndexSet { object, key, value, .. } => g.contains(object) && !g.contains(key) && !g.contains(value),
+                Instruction::FieldSet { object, value, .. } => g.contains(object) && !g.contains(value),
+                Instruction::Retain { .. } | Instruction::Release { .. } => true,
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if crate::liveness::terminator_uses(&b.terminator).iter().any(|u| g.contains(u)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// May `instr` change the container `container` a borrowed read points into (store over the slot the read points at,
+/// or run code that does)? A direct write through a value that may be the container (the same pointer, the same static
+/// type, or a type too loose to tell); a store into a cell or a module slot, or a call that may write the heap, unless
+/// the container is local to the function and not handed to the call. Calls proven to leave the heap alone
+/// (`Writes::call_leaves_heap`) and read-only intrinsics change nothing.
+pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide::Writes, container: Temp, local: bool, instr: &Instruction) -> bool {
+    use Instruction::*;
+    let loose = |t: &Type| matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_));
+    match instr {
+        IndexSet { object, obj_ty, .. } | FieldSet { object, obj_ty, .. } => {
+            let cty = ty_of(func, container);
+            pointer_aliases(func, container).contains(object) || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
+        }
+        CellSet { .. } | GlobalValSet { .. } => !local,
+        Call { args, .. } => {
+            if writes.call_leaves_heap(&func.temp_types, instr) {
+                return false;
+            }
+            !local || {
+                let g = pointer_aliases(func, container);
+                args.iter().any(|a| g.contains(a))
+            }
+        }
+        // an intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed, and changes anything else only by
+        // running code it is given (a closure, a stream, an iterator, a handle); an unaudited one may do anything
+        CallIntrinsic { intrinsic, args, .. } => {
+            let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
+            let g = pointer_aliases(func, container);
+            let handed = args.iter().enumerate().any(|(k, a)| g.contains(a) && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
+            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(|t| matches!(t, Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(_))));
+            handed || (runs_code && (!local || args.iter().any(|a| g.contains(a))))
+        }
+        _ => false,
+    }
+}
+
+/// Whether some instruction that may change `container` ([`may_change_container`]) runs while a member of `group` (a
+/// borrowed read out of it) is live or is used by it.
+fn container_may_change_under(func: &LinFunction, writes: &crate::rc_elide::Writes, live: &crate::liveness::Liveness, group: &[Temp], container: Temp) -> bool {
+    let local = local_container(func, container);
+    for b in &func.blocks {
+        for (k, i) in b.instructions.iter().enumerate() {
+            if !group.iter().any(|t| live.is_live_before(b.id, k, *t)) {
+                continue;
+            }
+            if may_change_container(func, writes, container, local, i) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Writes) -> Cx<'a> {
     let mut shelled = HashSet::new();
     let mut candidates: Vec<(Temp, Temp)> = Vec::new();
     let mut read_candidates: Vec<(Temp, Temp)> = Vec::new();
@@ -923,6 +1038,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
     // Borrowed union reads: the pointer is only ever READ at an instant (cloned, retained, compared,
     // passed to a borrowing call, copied into a container), so keeping the container alive until its last
     // use is all that is needed; it must never escape (return, phi, closure capture, cell / global store).
+    let read_live = if read_candidates.is_empty() { None } else { Some(crate::liveness::Liveness::compute(func)) };
     'read: for (read, container) in read_candidates {
         // the read and its `Copy` / `Bind` aliases (the same pointer): every use of every member must be an instant read
         let mut group: Vec<Temp> = vec![read];
@@ -1000,6 +1116,12 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env) -> Cx<'a> {
             // a phi operand
             let phi_use = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| *t == dst)));
             if phi_use {
+                continue 'read;
+            }
+        }
+        // the container must not change while the read is live: a write of the slot it points at frees the value (#519)
+        if let Some(live) = &read_live {
+            if container_may_change_under(func, writes, live, &group, container) {
                 continue 'read;
             }
         }
@@ -1768,7 +1890,7 @@ impl Eff {
 }
 
 pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, writes: &crate::rc_elide::Writes) {
-    let cx = &build_cx(func, arity);
+    let cx = &build_cx(func, arity, writes);
     if func.blocks.is_empty() {
         return;
     }

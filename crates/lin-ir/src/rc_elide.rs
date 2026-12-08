@@ -112,6 +112,7 @@ pub fn elide_rc(module: &mut LinModule, named_conv_map: &HashMap<String, Vec<Con
     }
     STRICT_VIEWS.with(|c| c.set(false));
     SLOT_CTX.with(|c| *c.borrow_mut() = None);
+    VIEW_WRITES.with(|c| *c.borrow_mut() = None);
 }
 
 fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
@@ -1034,6 +1035,8 @@ thread_local! {
     /// The function being elided: temps (every alias of the read) that hold the borrowed value of a mutable
     /// module slot or a captured cell, mapped to that variable, with the module's [`Writes`] and the temp types.
     static SLOT_CTX: std::cell::RefCell<Option<SlotCtx>> = const { std::cell::RefCell::new(None) };
+    /// The module's [`Writes`], for the call effects a borrowed read's container must survive.
+    static VIEW_WRITES: std::cell::RefCell<Option<std::rc::Rc<Writes>>> = const { std::cell::RefCell::new(None) };
 }
 
 struct SlotCtx {
@@ -1044,6 +1047,7 @@ struct SlotCtx {
 
 /// Record, for `func`, which temps are (aliases of) a read of a mutable module slot or a cell.
 fn set_slot_ctx(func: &LinFunction, writes: &std::rc::Rc<Writes>) {
+    VIEW_WRITES.with(|c| *c.borrow_mut() = Some(writes.clone()));
     let roots = alias_roots(func);
     let root = |t: Temp| roots.get(&t).copied().unwrap_or(t);
     let mut by_root: HashMap<Temp, usize> = HashMap::new();
@@ -1654,6 +1658,29 @@ fn clonebox_src_invalidates(func: &LinFunction, roots: &HashMap<Temp, Temp>, src
     // points at, with no use of the clone or of the slot in this function to show for it.
     if slot_read_clobbered(src, instr) {
         return true;
+    }
+    // A call that may write the heap can store over the slot the read points at (`m["a"] = n` in a callee or a
+    // closure), freeing the value the clone would have kept (#519). It is harmless only when the call provably leaves
+    // the heap alone, or the container is local to this function and not handed to the call.
+    if matches!(instr, Instruction::Call { .. } | Instruction::CallIntrinsic { .. }) {
+        // (a read of a module slot or a cell is kept alive by the slot itself: only an assignment of that variable,
+        // `slot_read_clobbered` above, frees it)
+        let container = func.read_parent.get(&src).copied().or_else(|| {
+            func.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
+                Instruction::Index { dst, object, .. } | Instruction::FieldGet { dst, object, .. } if *dst == src => Some(*object),
+                Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } if *dst == src => Some(*array),
+                _ => None,
+            })
+        });
+        let hit = container.is_some_and(|container| {
+            VIEW_WRITES.with(|c| match c.borrow().as_ref() {
+                Some(w) => crate::rc_insert::may_change_container(func, w, container, crate::rc_insert::local_container(func, container), instr),
+                None => crate::rc_insert::clobbers(&func.temp_types, instr),
+            })
+        });
+        if hit {
+            return true;
+        }
     }
     if strict_views() {
         // a clone of a mutable module slot's value: only a store to that same slot replaces the value
