@@ -1459,3 +1459,35 @@ fn an_iterator_typed_flat_array_box_is_an_alias_box() {
     assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
     assert_exact_clean(&f);
 }
+
+/// The same with the source temp itself typed `Iterator` (a `lin_iter` result): the box handed to the
+/// iterable combinators is a `Coerce` from `Iterator` (a runtime `LinArray*`, boxed without a reference like any
+/// array): it must be modelled as an alias box, not left as an unknown conversion that drags the array to the lowerer.
+#[test]
+fn an_iterator_typed_source_temp_box_is_an_alias_box() {
+    let iter = Type::Iterator(Box::new(Type::Int32));
+    let mut t = temps(1, iter.clone());
+    t.push((Temp(1), any_val()));
+    t.push((Temp(2), Type::Int64));
+    let mut f = func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: iter.clone() },
+                Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: iter.clone(), to_ty: any_val() },
+                Instruction::Call { dst: Temp(2), callee: CallTarget::Direct(FuncId(6)), args: vec![Temp(1)], ret_ty: Type::Int64 },
+                Instruction::FreeBoxShellIfDistinct { val: Temp(1), other: Temp(2) },
+                Instruction::Release { val: Temp(0), ty: iter.clone() },
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![],
+        t,
+        Type::Int64,
+    );
+    let mut stats = Stats::default();
+    run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
+    assert!(!stats.reasons.contains_key("conversion"), "the array class must not be left as an unknown conversion: {:?}", stats.reasons);
+    assert_eq!(names(&f), vec!["call", "coerce", "call", "shell?", "release"], "{f:#?}");
+    assert_exact_clean(&f);
+}
