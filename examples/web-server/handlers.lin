@@ -38,17 +38,20 @@ export val getRoute = (req: Request): Response =>
   if m == null then
     json(404, { "error": "Not Found" })
   else
-    val result = solve(GRAPH_PATH, m["from"], m["to"])
+    // the route pattern captures both segments whenever it matches
+    val from = m["from"] ?? ""
+    val to = m["to"] ?? ""
+    val result = solve(GRAPH_PATH, from, to)
     match result
       is RouteFound =>
         json(200, {
-          "from": m["from"],
-          "to": m["to"],
+          "from": from,
+          "to": to,
           "path": result["path"],
           "distance": result["distance"]
         })
       is RouteNone =>
-        json(404, { "error": "no route from ${m["from"]} to ${m["to"]}" })
+        json(404, { "error": "no route from ${from} to ${to}" })
       is RouteError =>
         json(500, { "error": "routing unavailable: ${result["message"]}" })
 

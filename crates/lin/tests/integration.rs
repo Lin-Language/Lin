@@ -9268,6 +9268,34 @@ range(0, {n}).for(i => postJson(url, {{ "a": 1 }}))
     assert_eq!(a, b, "live allocations grew with request count ({a} -> {b}): per-response leak");
 }
 
+// #500: `json_to_tagged` copied each array element into the array and leaked the element's 16-byte
+// box shell, one allocation per element per parse. Live allocations must not grow with the number
+// of parses. This covers top-level arrays, arrays in record fields, nested arrays and null elements.
+#[test]
+fn test_parse_json_with_arrays_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ parseBody }} from "std/http"
+import {{ range, for }} from "std/iter"
+
+range(0, {n}).for(i => parseBody({{ "body": "{{\"y\": [1, 2], \"z\": [[\"a\", null], [{{\"k\": [true]}}]]}}" }}))
+range(0, {n}).for(i => parseBody({{ "body": "[1, \"b\", null, [2.5]]" }}))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "json_arr_a"),
+        live_allocs_with_leak_runtime(&prog(500), "json_arr_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with parse count ({a} -> {b}): per-call JSON array leak");
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { parseBody } from "std/http"
+
+print(toString(parseBody({ "body": "{\"y\": [1, \"a\", null, [2, 3], {\"k\": [true]}]}" })))
+print(toString(parseBody({ "body": "[[1, 2], [], [null]]" })))
+"#);
+    assert_eq!(out, vec![r#"{"y": [1, "a", null, [2, 3], {"k": [true]}]}"#, "[[1, 2], [], [null]]"]);
+}
+
 #[test]
 fn test_worker_does_not_leak_per_message() {
     // The worker loop must release the transferred message and the reply of every request/message,
@@ -9294,6 +9322,33 @@ close(w)
             continue;
         };
         assert_eq!(a, b, "{tag}: live allocations grew with message count ({a} -> {b}): per-message leak");
+    }
+}
+
+// Stream `sliding`/`pairwise` build each window with `window_array_from`, which pushed a clone of
+// every held item and never freed the clone's box shell: one leaked box per item per window. Live
+// allocations must not grow with the number of lines.
+#[test]
+fn test_stream_sliding_and_pairwise_do_not_leak_per_window() {
+    let ws = workspace_root();
+    for (op, tag) in [("sliding(3)", "sliding"), ("pairwise()", "pairwise")] {
+        let prog = |n: u32| {
+            let path = ws.join(format!("target/lin_leak_stream_{tag}_{n}.txt"));
+            let text: Vec<String> = (0..n).map(|i| format!("line{i}")).collect();
+            fs::write(&path, text.join("\n")).unwrap();
+            format!(r#"import {{ readStream, lines, drain }} from "std/stream"
+import {{ sliding, pairwise }} from "std/iter"
+
+readStream("{}").lines().{op}.drain()
+"#, path.display())
+        };
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime(&prog(5), &format!("stream_{tag}_a")),
+            live_allocs_with_leak_runtime(&prog(50), &format!("stream_{tag}_b")),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{op}: live allocations grew with line count ({a} -> {b}): per-window leak");
     }
 }
 
@@ -12236,6 +12291,117 @@ val result = fetch("http://127.0.0.1:1")
 print(result["type"])
 "#);
     assert_eq!(output, vec!["error"]);
+}
+
+/// Start a loopback HTTP server that answers every request with the request's method and its
+/// `x-*`/`content-type` headers (names lowercased, sorted, joined by `|`) as the body. It uses a plain
+/// blocking `accept` with no timeout, so a slow compile under a loaded test run can't make it give up
+/// before the client connects. The thread is detached and dies with the test process.
+fn spawn_header_echo_server() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read the head, then any Content-Length body, so the client never sees a reset.
+            let head_end = loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(i);
+                }
+            };
+            let Some(head_end) = head_end else { continue };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let mut lines = head.split("\r\n");
+            let method = lines.next().unwrap_or("").split(' ').next().unwrap_or("").to_string();
+            let mut shown: Vec<String> = Vec::new();
+            let mut content_len = 0usize;
+            for line in lines {
+                let Some((name, value)) = line.split_once(':') else { continue };
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.trim();
+                if name == "content-length" {
+                    content_len = value.parse().unwrap_or(0);
+                }
+                if name.starts_with("x-") || name == "content-type" {
+                    shown.push(format!("{name}={value}"));
+                }
+            }
+            while buf.len() < head_end + 4 + content_len {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            shown.sort();
+            let body = format!("{method} {}", shown.join("|"));
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    port
+}
+
+// #497: `fetchWith` must send `options.headers`. They can arrive as a header record literal, as a
+// `{ String: String }` map, or inside an options value built ahead of time (the http guide example).
+// `postJson` sends its JSON `Content-Type`. Numbers and booleans are stringified, a null value omits
+// the header, and a structured value or a CR/LF value is rejected as an Error instead of being sent.
+// The framing/routing headers (Content-Length, Transfer-Encoding, Host), case-only duplicate names,
+// a method that isn't a token (request-line injection) and a non-ASCII value are rejected too, and
+// the value is never echoed in the error.
+#[test]
+fn test_http_fetch_with_sends_headers() {
+    let port = spawn_header_echo_server();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ fetchWith, postJson }} from "std/http"
+
+val url = "http://127.0.0.1:{port}/items/7"
+val show = (r) => if r is Error then "error: ${{r["message"]}}" else r["body"]
+
+print(show(fetchWith(url, {{ "method": "GET", "headers": {{ "X-One": "1", "X-Two": "two" }} }})))
+val h: {{ String: String }} = {{ "X-Map": "from a map" }}
+print(show(fetchWith(url, {{ "method": "POST", "headers": h, "body": "x" }})))
+val opts = {{ "method": "PUT", "headers": {{ "Content-Type": "application/json" }}, "body": "{{\"done\": true}}" }}
+print(show(fetchWith(url, opts)))
+print(show(fetchWith(url, {{ "method": "DELETE" }})))
+print(show(postJson(url, {{ "name": "Ada" }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-N": 5, "X-B": true, "X-Gone": null }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Bad": [1, 2] }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Inject": "a\r\nX-Evil: 1" }} }})))
+print(show(fetchWith(url, {{ "method": "POST", "headers": {{ "Content-Length": "2" }}, "body": "12345678" }})))
+print(show(fetchWith(url, {{ "headers": {{ "transfer-encoding": "chunked" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "Host": "evil.example" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Dup": "1", "x-dup": "2" }} }})))
+print(show(fetchWith(url, {{ "method": "GET /evil HTTP/1.1\r\nX-Evil: 1\r\n\r\nGET" }})))
+print(show(fetchWith(url, {{ "method": "GET /x" }})))
+print(show(fetchWith(url, {{ "headers": {{ "Authorization": "Bearer sécret" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Spaced": "a b\tc" }} }})))
+"#));
+    assert_eq!(output, vec![
+        "GET x-one=1|x-two=two",
+        "POST x-map=from a map",
+        "PUT content-type=application/json",
+        "DELETE ",
+        "POST content-type=application/json",
+        "GET x-b=true|x-n=5",
+        "error: header \"X-Bad\" must be a String",
+        "error: header \"X-Inject\" contains a line break or NUL",
+        "error: header \"Content-Length\" is set by the HTTP client and cannot be overridden",
+        "error: header \"transfer-encoding\" is set by the HTTP client and cannot be overridden",
+        "error: header \"Host\" is set by the HTTP client and cannot be overridden",
+        "error: duplicate header \"x-dup\" (header names are case-insensitive)",
+        "error: invalid HTTP method: it must be a token such as GET or POST",
+        "error: invalid HTTP method: it must be a token such as GET or POST",
+        "error: header \"Authorization\" must contain only visible ASCII characters",
+        "GET x-spaced=a b\tc",
+    ]);
+    // The secret in the rejected Authorization value must not be echoed anywhere in the output.
+    assert!(!output.iter().any(|l| l.contains("cret")), "{output:?}");
 }
 
 // End-to-end FFI test
@@ -41471,6 +41637,7 @@ print(total)
 fn test_map_null_narrowing_of_boxed_record_materialises_a_map() {
     let out = run(r##"import { print } from "std/io"
 import { keys } from "std/object"
+import { fromJson } from "std/json"
 type Q = { "a": Int32, "b": Int32 }
 val q: Q = { "a": 1, "b": 2 }
 val j: AnyVal = q
@@ -41479,11 +41646,16 @@ val f = (mm: { String: Int32 } | Null): Int32 =>
   print(keys(m))
   m["a"] ?? 0
 print(f(j))
-val g = (o: { "x": { String: Int32 } | Null }): Int32 =>
+// An AnyVal record reaches a record with a typed optional field only through a decode (ADR-138).
+type G = { "x": { String: Int32 } | Null }
+val g = (o: G): Int32 =>
   val m = o["x"] ?? {}
   m["b"] ?? 0
 val w: AnyVal = { "x": q }
-print(g(w))
+val gw = fromJson(G, w)
+match gw
+  is Error => print("decode error")
+  else => print(g(gw))
 val real: { String: Int32 } = { "a": 7 }
 print(f(real))
 "##);
@@ -48031,6 +48203,104 @@ print(toString(bs[0]["id"]))
     assert_eq!(out, vec!["1", "1"]);
 }
 
+// #492 / ADR-138: an OPEN record type (an unsealed `{}` annotation, an anonymous-record parameter)
+// may be a widened view of a record that carries a field of ANOTHER type, so it must not fill a
+// missing optional field of a target record: `f(e)` used to read the String "hello" as an Int32.
+#[test]
+fn test_open_record_does_not_fill_a_missing_optional_field() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+val e: {} = { "a": "hello" }
+print(toString(f(e)))
+"#);
+    assert!(err.contains(r#"Argument 1 has type {}, expected { "a": Int32 | Null }"#), "unexpected error: {err}");
+    assert!(err.contains("open record type"), "missing explanation: {err}");
+    // The same hole through an anonymous-record parameter (open, ADR D3a).
+    let err2 = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+val h = (m: { "b": Int32 }): Int32 => f(m)
+print(toString(h({ "a": "x", "b": 1 })))
+"#);
+    assert!(err2.contains(r#"Argument 1 has type { "b": Int32 }, expected { "a": Int32 | Null }"#), "unexpected error: {err2}");
+}
+
+// #505 review: an EMPTY named record (`type E = {}`) resolves sealed but is never packed (a packed
+// struct needs a field), so it is an open boxed object that may carry extra fields: not exact.
+// Covers a binding, a return annotation, and the hint naming the value's real fields.
+#[test]
+fn test_empty_named_record_does_not_fill_a_missing_optional_field() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type E = {}
+type P = { "a": Int32 | Null }
+val f = (p: P): Int32 => p["a"] ?? 0
+val e: E = { "a": "hello" }
+print(toString(f(e)))
+"#);
+    assert!(err.contains("Argument 1 has type E, expected P"), "unexpected error: {err}");
+    assert!(err.contains("open record type"), "missing explanation: {err}");
+    let err2 = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type E = {}
+type P = { "a": Int32 | Null }
+val f = (p: P): Int32 => p["a"] ?? 0
+val g = (o: {}): E => o
+print(toString(f(g({ "a": "hello" }))))
+"#);
+    assert!(err2.contains("Argument 1 has type E, expected P"), "unexpected error: {err2}");
+    let err3 = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "a": Int32 | Null, "b": Int32 }
+val f = (p: P): Int32 => p["a"] ?? 0
+val g = (m: { "b": Int32 }): Int32 => f(m)
+print(toString(g({ "b": 1 })))
+"#);
+    assert!(err3.contains(r#"`{ "b": v["b"] }`"#), "hint should list the value's fields: {err3}");
+}
+
+// #505 review: an `AnyVal` into a record needing a structured decode points at `T.fromJson` / `is`.
+#[test]
+fn test_anyval_into_record_hints_fromjson() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Opts = { "a": Int32 | Null }
+val f = (p: Opts): Int32 => p["a"] ?? 0
+val j: AnyVal = { "a": 1 }
+print(toString(f(j)))
+"#);
+    assert!(err.contains("Argument 1 has type AnyVal, expected Opts"), "unexpected error: {err}");
+    assert!(err.contains("`Opts.fromJson(v)`") && err.contains("`match v is Opts"), "missing hint: {err}");
+}
+
+// #492 / ADR-138: EXACT sources still fill missing optional fields with null: a record literal
+// (empty or not, as an argument, a default, or an annotated binding) and a sealed record (a
+// literal-typed `val`, a named record type), which holds exactly its type's fields.
+#[test]
+fn test_exact_records_fill_missing_optional_fields() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Opt = { "a": Int32 | Null, "b": Int32 }
+type Only = { "b": Int32 }
+val f = (m: { "a": Int32 | Null, "b": Int32 }): Int32 => (m["a"] ?? 100) + m["b"]
+val g = (m: Opt = { "b": 5 }): Int32 => (m["a"] ?? 100) + m["b"]
+val k = (m: { "a": Int32 | Null } = {}): Int32 => m["a"] ?? 7
+print(toString(f({ "b": 1 })))
+val o = { "b": 2 }
+print(toString(f(o)))
+print(toString(g(o)))
+print(toString(g()))
+print(toString(k()))
+print(toString(k({})))
+val p: Opt = { "b": 3 }
+print(toString(f(p)))
+val q: Only = { "a": "wide", "b": 4 }
+print(toString(f(q)))
+"#);
+    assert_eq!(out, vec!["101", "102", "102", "105", "7", "7", "103", "104"]);
+}
+
 /// #488: the expression form `x is R` and the `match is R` arm share one runtime test. A sum
 /// variant with `AnyVal[]` / `AnyVal` fields (so the `is` goes through the schema walk, not a bare
 /// discriminator) used to read the raw `SumNode` as a boxed value in the expression form and
@@ -48157,6 +48427,61 @@ print("${toString(isNullP(s))} ${toString(isStrP(a))}")
     if let Some(output) = run_asan_case(&src, true, true) {
         assert_eq!(output, expected);
     }
+}
+
+// #505 review (ADR-138): sources that are NOT exact must not fill a missing optional field.
+// Each of these compiled on the first version of the fix and read the String "hello" as an Int32.
+#[test]
+fn test_inexact_record_sources_do_not_fill_a_missing_optional_field() {
+    let pre = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val e: {} = { "a": "hello" }
+"#;
+    let cases: [(&str, &str); 5] = [
+        // A spreading literal copies an open value's fields, so it is not exact.
+        (r#"type T = { "a": Int32 | Null }
+val p: T = { ...e }
+print(toString(p["a"] ?? 0))
+"#, "Expected type T, got {}"),
+        (r#"val f = (m: { "a": Int32 | Null } | Null): Int32 => if m == null then 0 else m["a"] ?? 0
+print(toString(f({ ...e })))
+"#, "Argument 1 has type {}"),
+        // Exactness covers only the literal itself, not a value nested in it (a map value here).
+        (r#"val f = (m: { String: { "a": Int32 | Null } } | Null): Int32 => 0
+val k = "key"
+print(toString(f({ [k]: e })))
+"#, "Argument 1 has type { String: {} }"),
+        // A destructuring `...rest` is an untyped (AnyVal) record that keeps the source's extra fields.
+        (r#"val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+val w = (o: { "x": Int32 }): Int32 =>
+  val { "x": x, ...rest } = o
+  f(rest) + x
+print(toString(w({ "x": 1, "a": "hello" })))
+"#, "Argument 1 has type AnyVal"),
+        // The open-record hint suggests copying into a literal.
+        (r#"val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+print(toString(f(e)))
+"#, "Copy it into a record literal"),
+    ];
+    for (body, want) in cases {
+        let err = run_expect_err(&format!("{pre}{body}"));
+        assert!(err.contains(want), "expected `{want}` in: {err}");
+    }
+}
+
+// #505 review (ADR-138): a record literal is exact for overload selection too, so `g({})` picks
+// the record overload (it was "no matching overload").
+#[test]
+fn test_overloaded_call_accepts_a_literal_omitting_an_optional_field() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val g = (o: { "a": Int32 | Null }): Int32 => o["a"] ?? 9
+val g = (o: Int32): Int32 => o
+print(toString(g({})))
+print(toString(g({ "a": 3 })))
+print(toString(g(4)))
+"#);
+    assert_eq!(out, vec!["9", "3", "4"]);
 }
 
 // #481: a packed record whose layout is narrower than a self-recursive alias (`{ v, next: Null }`
@@ -48340,4 +48665,43 @@ range(0, {n}).for(i =>
         live_allocs_with_leak_runtime(&prog(240), "nrr490_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+
+/// A map narrowed out of a `Map | Object` union (e.g. `E | Error` from `fromJson`) goes through `lin_to_map`, which
+/// returns a +1 map. The exact verifier modelled it as a borrow of the union, so a merge of that branch with a fresh
+/// `{}` was flagged as path-dependent (std/env `environ`).
+#[test]
+fn test_exact_verifier_models_a_union_to_map_narrowing_as_owned() {
+    let src = r#"import { fromJson } from "std/json"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+type E = { String: String }
+val raw: AnyVal = { "a": "b" }
+val f = (bad: Boolean): E =>
+  val vars = E.fromJson(if bad then 1 else raw)
+  if vars is Error then {} else vars
+range(0, 50).for(i => f(i % 2 == 0))
+print(f(false))
+print(f(true))
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, src).unwrap();
+    let mut cmd = lin_cmd();
+    cmd.env("LIN_VERIFY_RC", "exact");
+    let compile = cmd
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    let stderr = String::from_utf8_lossy(&compile.stderr).to_string();
+    assert!(compile.status.success(), "the exact verifier rejected it:\n{stderr}");
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"a\": \"b\"}\n{}\n");
 }

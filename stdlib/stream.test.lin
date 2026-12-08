@@ -21,19 +21,19 @@ val quoteFields = (line: String): String =>
 // Module-level unwrap helpers: a multi-line `match` does not parse inside a parenthesised test
 // lambda (indentation is suppressed in parens), so the stream-terminal results (`X | Error`) are
 // unwrapped here. -1 / false / "err" stand in for the (not-expected) Error arm.
-val unwrapInt = (r: AnyVal): Int32 =>
+val unwrapInt = (r: Int32 | Error): Int32 =>
   match r
     is Error => -1
     else => r
-val unwrapBool = (r: AnyVal): Boolean =>
+val unwrapBool = (r: Boolean | Error): Boolean =>
   match r
     is Error => false
     else => r
-val isErr = (r: AnyVal): Boolean =>
+val isErr = <T>(r: T): Boolean =>
   match r
     is Error => true
     else => false
-val unwrapInts = (r: AnyVal): Int32[] =>
+val unwrapInts = (r: Int32[] | Error): Int32[] =>
   match r
     is Error => []
     else => r
@@ -43,13 +43,14 @@ val openMessage = (s: Stream<UInt8[]>): String =>
     is Error => s["message"]
     else => "stream"
 val opaqueCollect = (s: Stream) => s.collect()
-val unwrapAnyArr = (r: AnyVal): AnyVal[] =>
+val unwrapArr = <T>(r: T[] | Error): T[] =>
   match r
     is Error => []
     else => r
-val unwrapStr = (r: AnyVal): String =>
+val unwrapStr = (r: String | Null | Error): String =>
   match r
     is Error => "err"
+    is Null => "null"
     else => r
 
 val s = suite("std/stream", [
@@ -350,19 +351,19 @@ val s = suite("std/stream", [
 
   test("collect gathers items for adapters whose element is not UInt8[]", () =>
     writeFile(fixture, "a\nb\nc")
-    val pairs = unwrapAnyArr(readStream(fixture)
+    val pairs = unwrapArr(readStream(fixture)
       .lines()
       .pairwise()
       .collect())
-    val wins = unwrapAnyArr(readStream(fixture)
+    val wins = unwrapArr(readStream(fixture)
       .lines()
       .sliding(2)
       .collect())
-    val sep = unwrapAnyArr(readStream(fixture)
+    val sep = unwrapArr(readStream(fixture)
       .lines()
       .intersperse("-")
       .collect())
-    val opaque = unwrapAnyArr(opaqueCollect(readStream(fixture).lines()))
+    val opaque = unwrapArr(opaqueCollect(readStream(fixture).lines()))
     [
       expect(length(pairs)).toBe(2),
       expect(length(wins)).toBe(2),

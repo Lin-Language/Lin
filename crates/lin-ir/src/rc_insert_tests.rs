@@ -1591,3 +1591,110 @@ fn a_sealed_array_passed_through_to_a_borrowing_call_costs_no_rc_pair() {
     assert_eq!(count(&f, false), 1, "{f:#?}");
     assert_exact_clean(&f);
 }
+
+fn variant(tag: &str, payload: (&str, Type)) -> Type {
+    let mut fields = indexmap::IndexMap::new();
+    fields.insert("k".to_string(), Type::StrLit(tag.into()));
+    fields.insert(payload.0.to_string(), payload.1);
+    Type::Object { fields, sealed: true, name: None }
+}
+
+/// A `CloneBox` of a `*SumNode` is codegen's retain of the same pointer: to the pass an alias of its source. The class is
+/// taken, the clone becomes a `Copy`, and the returned parameter gets the one retain a consume of a borrowed value needs.
+#[test]
+fn a_retaining_clone_of_a_sum_node_is_an_alias_of_its_source() {
+    let sum = Type::Union(vec![variant("num", ("v", Type::Int64)), variant("neg", ("x", Type::Int64))]);
+    assert!(crate::repr::sum_type_eligible(&sum));
+    let mut f = func(
+        vec![blk(0, vec![Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: sum.clone() }], Terminator::Return(Some(Temp(1))))],
+        vec![(Temp(0), sum.clone())],
+        vec![(Temp(1), sum.clone())],
+        sum.clone(),
+    );
+    f.repr = vec![crate::repr::Repr::Packed(crate::repr::Layout::SumNode { sum_ty: sum.clone() }); 2];
+    let f = run_one(f);
+    assert!(f.rc_taken.contains(&Temp(0)) && f.rc_taken.contains(&Temp(1)), "{f:#?}");
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { .. })), 0, "{f:#?}");
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::Copy { dst: Temp(1), src: Temp(0) })), 1, "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (1, 0), "{f:#?}");
+}
+
+/// A packed sealed record materialised into a map (`SealedRecordBox`, `Fresh`) is a new +1 of a borrowed source: the
+/// record is released after the conversion and the map moves into the return.
+#[test]
+fn a_sealed_record_materialised_to_a_map_is_owned_and_its_source_only_read() {
+    let mut rf = indexmap::IndexMap::new();
+    rf.insert("x".to_string(), Type::Int64);
+    let rec = Type::Object { fields: rf, sealed: true, name: None };
+    let map = Type::Object { fields: indexmap::IndexMap::new(), sealed: false, name: None };
+    assert_eq!(crate::lower::convert(&rec, &map).map(|p| p.kind), Some(crate::lower::ConvKind::SealedRecordBox));
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Const { dst: Temp(0), val: Const::Int(1, Type::Int64) },
+                Instruction::MakeObject { dst: Temp(1), fields: vec![("x".into(), Temp(0))], spreads: vec![], computed_fields: vec![], order: vec![], ty: rec.clone(), stack: false },
+                Instruction::Coerce { dst: Temp(2), src: Temp(1), from_ty: rec.clone(), to_ty: map.clone() },
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![],
+        vec![(Temp(0), Type::Int64), (Temp(1), rec.clone()), (Temp(2), map.clone())],
+        map,
+    ));
+    assert!(f.rc_taken.contains(&Temp(1)) && f.rc_taken.contains(&Temp(2)), "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 1), "{f:#?}");
+    let ins = &f.blocks[0].instructions;
+    assert!(matches!(ins.last(), Some(Instruction::Release { val: Temp(1), .. })), "{ins:?}");
+}
+
+fn rec_of(fields: &[&str]) -> Type {
+    let mut rf = indexmap::IndexMap::new();
+    for f in fields {
+        rf.insert(f.to_string(), Type::Int64);
+    }
+    Type::Object { fields: rf, sealed: true, name: None }
+}
+
+/// A packed record projected into a nullable record (`NullableRecordProject`, `Fresh` by type), run with the source
+/// a packed struct as codegen sees it.
+fn project_packed_record_into_nullable(from: &Type, to: &Type) -> LinFunction {
+    assert_eq!(crate::lower::convert(from, to).map(|p| p.kind), Some(crate::lower::ConvKind::NullableRecordProject));
+    let Type::Object { fields, .. } = from else { unreachable!() };
+    let mut f = func(
+        vec![blk(0, vec![Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: from.clone(), to_ty: to.clone() }], Terminator::Return(Some(Temp(1))))],
+        vec![(Temp(0), from.clone())],
+        vec![(Temp(1), to.clone())],
+        to.clone(),
+    );
+    f.repr = vec![crate::repr::Repr::Packed(crate::repr::Layout::PackedStruct { fields: fields.clone() }); 2];
+    run_one(f)
+}
+
+/// Codegen's `NullableRecordTarget` hands back the SAME pointer for a packed struct with exactly the destination's
+/// layout (a `Named("T")` source typed into an inline `{...} | Null`, which the type table calls a fresh
+/// `NullableRecordProject`): the shared predicate the pass gates on says so, and a narrower layout is fresh.
+#[test]
+fn a_same_layout_packed_struct_into_a_nullable_record_is_not_a_fresh_projection() {
+    use crate::repr::{Layout, Repr};
+    let (xy, x) = (rec_of(&["x", "y"]), rec_of(&["x"]));
+    let Type::Object { fields, .. } = &xy else { unreachable!() };
+    let packed = Repr::Packed(Layout::PackedStruct { fields: fields.clone() });
+    let same = Type::Union(vec![xy.clone(), Type::Null]);
+    let narrower = Type::Union(vec![x, Type::Null]);
+    assert!(crate::lower::nullable_record_target_is_identity(&packed, &same));
+    assert!(!crate::lower::repr_projection_is_fresh(&packed, &xy, &same));
+    assert!(!crate::lower::nullable_record_target_is_identity(&packed, &narrower));
+    assert!(crate::lower::repr_projection_is_fresh(&packed, &xy, &narrower));
+    // a boxed source is projected into a fresh struct
+    assert!(crate::lower::repr_projection_is_fresh(&Repr::boxed_opaque(), &Type::Union(vec![xy, Type::Str]), &same));
+}
+
+/// A different layout (width subtyping) is re-projected by offset into a fresh struct: an owned +1 of a borrowed
+/// source.
+#[test]
+fn a_narrower_nullable_record_projection_is_owned() {
+    let f = project_packed_record_into_nullable(&rec_of(&["x", "y"]), &Type::Union(vec![rec_of(&["x"]), Type::Null]));
+    assert!(f.rc_taken.contains(&Temp(0)) && f.rc_taken.contains(&Temp(1)), "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
+}
