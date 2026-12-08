@@ -18,7 +18,7 @@ Null, a Boolean, or an array, and never an Error.
 #### `Match`
 
 ```lin
-type Match = { "text": String, "start": Int32, "end": Int32, "groups": AnyVal, "named": AnyVal }
+type Match = { "text": String, "start": Int32, "end": Int32, "groups": (String | Null)[], "named": { String: String } }
 ```
 
 A single match. `groups` is the array of positional capture groups: participating groups are
