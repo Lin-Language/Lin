@@ -440,6 +440,11 @@ unsafe fn clone_boxed_raw(p: *const u8) -> *mut u8 {
     if p.is_null() {
         return std::ptr::null_mut();
     }
+    // A cached scalar box (a small int / bool) is an immutable static that no release ever frees, so
+    // it crosses a thread boundary by pointer: no allocation here and no free on the other side.
+    if crate::tagged::is_cached_box_pub(p) {
+        return p as *mut u8;
+    }
     let src = &*(p as *const TaggedVal);
     // Deep-clone the value graph. transfer_clone_value handles the record/sum-node -> LinMap
     // materialisation (Phase 3 dynamic-object unification) and deep-copies every other tag.

@@ -1030,12 +1030,26 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
                     // reply holding a non-transferable value (a closure over a `var`) surfaces as an
                     // `Error` reply instead of killing the process.
                     let mut original: *mut u8 = std::ptr::null_mut();
+                    // A plain scalar reply (null/bool/int/float box, tag <= TAG_FLOAT64) owns no heap
+                    // payload, so nothing in it can alias worker-private state: the fresh owned box
+                    // itself crosses (no copy, no free), saving an allocation per request. A reply that
+                    // IS the message box (a forwarding handler) keeps the full path.
+                    let mut moved = false;
                     let outcome = crate::fault::with_async_boundary(|| {
                         let v = call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr);
                         original = v;
+                        if !v.is_null() && v != msg_ptr && (*(v as *const crate::tagged::TaggedVal)).tag <= crate::tagged::TAG_FLOAT64 {
+                            moved = true;
+                            return Ok(v);
+                        }
                         crate::transfer::transfer_clone_checked(v as *const u8)
                     });
-                    release_handler_temps(msg_ptr, original);
+                    if moved {
+                        // The reply box now belongs to the reply: release only the message copy.
+                        crate::tagged::lin_tagged_release(msg_ptr);
+                    } else {
+                        release_handler_temps(msg_ptr, original);
+                    }
                     // A reply that cannot cross (composed Stream, closure over a `var`) is an Error.
                     let r = match outcome {
                         Ok(Ok(copy)) => WorkerReply::Ok(SendPtr(copy)),
