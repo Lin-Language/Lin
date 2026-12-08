@@ -4727,9 +4727,9 @@ fn test_imported_generic_object_message_across_worker() {
     let dir = std::env::temp_dir().join(format!("lin_genmsg_xmod_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("emit.lin"),
-        "import { worker, message, request } from \"std/async\"\n\
+        "import { worker, message, request, Worker } from \"std/async\"\n\
          type Msg<T> = { \"kind\": String, \"value\": T }\n\
-         export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): AnyVal =>\n\
+         export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Worker =>\n\
         \x20 var state = initial\n\
         \x20 worker(\n\
         \x20   (m: Msg<T>): S =>\n\
@@ -4740,9 +4740,9 @@ fn test_imported_generic_object_message_across_worker() {
         \x20         state,\n\
         \x20   (): Null => null\n\
         \x20 )\n\
-         export val send = <T>(e: AnyVal, value: T): Null =>\n\
+         export val send = <T>(e: Worker, value: T): Null =>\n\
         \x20 message(e, { \"kind\": \"event\", \"value\": value })\n\
-         export val drainSink = <T, S>(e: AnyVal, sample: T): S | Error =>\n\
+         export val drainSink = <T, S>(e: Worker, sample: T): S | Error =>\n\
         \x20 request(e, { \"kind\": \"drain\", \"value\": sample })\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
@@ -8528,9 +8528,9 @@ fn test_worker_handler_inside_a_for_callback_keeps_a_private_var_cell() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { range, for } from "std/iter"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
-val mk = (w: AnyVal): (Int32) => Null => (i: Int32) => null
+val mk = (w: Worker): (Int32) => Null => (i: Int32) => null
 
 val run = (): Int32 =>
   var total = 0
@@ -8562,7 +8562,7 @@ fn test_worker_stateful_var_capture() {
     // the worker thread and updated across sequential requests. onShutdown sees the final state.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
 var total = 0
 val acc = worker(
@@ -8589,9 +8589,9 @@ fn test_worker_captured_var_factory_escape() {
     // onClose closures, released only in `close` after the thread joins.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
-val makeCounter = (): AnyVal =>
+val makeCounter = (): Worker =>
   var count = 0
   val onMsg = (msg: String): Int32 =>
     count = count + 1
@@ -8612,7 +8612,7 @@ close(c)
 const WORKER_PRIVATE_STATE_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push, length } from "std/array"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 
 type Rec = { "id": Int32, "tags": String[] }
 
@@ -47154,5 +47154,91 @@ print(toString(total))
         if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, vec!["589"]);
         }
+    }
+}
+
+// ADR-132: `is Worker` / `is ThreadPool` are real runtime tests that tell the handle kinds apart.
+#[test]
+fn test_is_opaque_handle_kinds_at_runtime() {
+    let output = run(r#"import { print } from "std/io"
+import { worker, close, threadPool, Worker, ThreadPool } from "std/async"
+
+val isW = (x: Worker | ThreadPool): Boolean => x is Worker
+val isP = (x: Worker | ThreadPool): Boolean => x is ThreadPool
+val isWorkerOrStr = (x: Worker | String): Boolean => x is Worker
+val kind = (x: Worker | String): String =>
+  match x
+    is Worker => "worker"
+    is String => "string"
+
+val w = worker((m: String): String => m, (): Null => null)
+val p = threadPool(1)
+print("${isW(w)} ${isW(p)} ${isP(w)} ${isP(p)}")
+print("${isWorkerOrStr(w)} ${isWorkerOrStr("s")}")
+print(kind(w))
+print(kind("s"))
+close(w)
+"#);
+    assert_eq!(output, vec!["true false false true", "true false", "worker", "string"]);
+}
+
+/// #455: `match x is R` over a sum-eligible record union fell back to the schema walk with the raw
+/// `SumNode` (not a boxed `TaggedVal*`) when a member held an `AnyVal` field / `Fail[]`, so a real
+/// `TestPass` reported "expected an object"; and a required `AnyVal` field holding `null` was
+/// reported as a missing field.
+#[test]
+fn test_is_record_with_anyval_fields_matches_in_unions() {
+    let src = r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Fail[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
+val q: TestResult = { "type": "pass", "name": "x", "ms": 1 }
+match q
+  is TestPass => print("q is TestPass")
+  else => print("q neither")
+val f: TestResult = { "type": "fail", "name": "x", "failures": [{ "type": "fail", "message": "m", "expected": 1, "actual": null }], "ms": 1 }
+match f
+  is TestFail => print("f is TestFail")
+  else => print("f neither")
+val s: TestResult = { "type": "skip", "name": "x" }
+match s
+  is TestSkip => print("s is TestSkip")
+  is TestPass => print("s is TestPass??")
+  else => print("s neither")
+type T1 = { "type": "pass", "name": String }
+type T2 = { "type": "fail", "v": AnyVal }
+type U = T1 | T2
+val r: U = { "type": "fail", "v": null }
+match r
+  is T2 => print("r is T2")
+  else => print("r neither")
+val p: U = { "type": "pass", "name": "x" }
+match p
+  is T2 => print("p is T2??")
+  else => print("p neither")
+type SA = { "type": "fail", "name": String }
+val sa: SA = { "type": "fail", "name": "x" }
+val ja: AnyVal = sa
+match ja
+  is T2 => print("sealed SA is T2??")
+  else => print("sealed SA neither")
+val jm: AnyVal = { "type": "fail", "v": null }
+match jm
+  is T2 => print("map is T2")
+  else => print("map neither")
+match fromJson(T2, jm)
+  is T2 => print("fromJson decodes")
+  else => print("fromJson rejects")
+"#;
+    let expected = vec![
+        "q is TestPass", "f is TestFail", "s is TestSkip", "r is T2", "p neither", "sealed SA neither", "map is T2",
+        "fromJson decodes",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
     }
 }

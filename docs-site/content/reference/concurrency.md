@@ -15,7 +15,7 @@ import {
 
 An opaque runtime type representing a value of type `T` being computed on another OS thread.
 
-`T` must be a **transferable** type: JSON-compatible values. The opaque types (`Function`, `Iterator`, `Worker`, `ThreadPool`, `Promise`) are not transferable.
+`T` must be a **transferable** type: JSON-compatible values. The opaque types `Function` and `Iterator` are not transferable; `Worker`, `ThreadPool` and `Promise` handles are shared across threads (atomically reference-counted).
 
 ## `async(thunk)`
 
@@ -94,9 +94,9 @@ Runs the thunk up to `n` times, returning the first non-Error result:
 val data = await(retry(() => unstableNetwork(), 3))
 ```
 
-## `Worker<Msg, Reply>`
+## `Worker`
 
-A long-lived OS thread processing messages sequentially.
+A long-lived OS thread processing messages sequentially. `Worker` (like `ThreadPool`) is a nominal opaque type exported by `std/async`; it does not convert to `AnyVal`, so annotate handles as `Worker` / `ThreadPool`.
 
 ### `worker(handler, onClose)`
 
@@ -207,4 +207,4 @@ A value is transferable if it is:
 - A JSON-compatible value: `String`, `Boolean`, `Null`, any numeric, `T[]` of transferable `T`, or an object with transferable values.
 - A `Function` that closes over no `var` bindings.
 
-Non-transferable: `Function` with `var` captures, `Iterator`, `Worker`, `ThreadPool`, `Promise`.
+Non-transferable: `Function` with `var` captures and `Iterator`. `Worker`, `ThreadPool` and `Promise` handles are shared rather than copied.

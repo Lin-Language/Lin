@@ -1,5 +1,5 @@
 import { expect, toBe, toSucceed, toFail, test, suite, run } from "std/test"
-import { toString } from "std/string"
+import { toString, lengthBytes } from "std/string"
 import { length } from "std/array"
 import { readFile, writeFile, appendFile, readLines, readJson, writeJson, exists, isFile, isDir, stat, ls, mkdir, rm, cp, mv, readFileBytes, writeFileBytes, writeLines } from "std/fs"
 import { glob, withTempFile, withTempDir, tempFile, tempDir, chmod, symlink, readlink, isSymlink, lstat, touch, realpath } from "std/fs"
@@ -13,7 +13,126 @@ val tmpDir = "/tmp/lin_test_fs_dir"
 val tmpRename = "/tmp/lin_test_fs_rename_src.txt"
 val tmpRenameDst = "/tmp/lin_test_fs_rename_dst.txt"
 
+// Return-shape helpers: read a wrapper's success value at its DECLARED type (a wrong FFI return
+// annotation would read garbage or crash here), and map the Error arm to a sentinel.
+val strLen = (r: String | Error): Int32 =>
+  match r
+    is Error => -1
+    else => lengthBytes(r)
+
+val firstOf = (r: String[] | Error): String =>
+  match r
+    is Error => "ERR"
+    else => if length(r) == 0 then "EMPTY" else "${r[0]}!"
+
+val byteSum = (r: UInt8[] | Error): Int32 =>
+  match r
+    is Error => -1
+    else =>
+      val a: Int32 = r[0]
+      val b: Int32 = r[1]
+      a + b
+
+// Best-effort removal of a test artifact (file or directory); the result is ignored.
+val rmQuietly = (path: String | Error): Null =>
+  match path
+    is Error => null
+    else =>
+      rm(path, { "recursive": true })
+      null
+
+val nullOrError = (r: Null | Error): String =>
+  match r
+    is Error => "error"
+    is Null => "null"
+    else => "other"
+
 val s = suite("std/fs", [
+  // ── return shapes: every FFI-backed wrapper read back at its declared type ──
+  test("String | Error wrappers return a real String on success and an Error on failure", () =>
+    "/tmp/lin_test_fs_shape.txt".writeFile("abcd")
+    val tf = tempFile(null)
+    val td = tempDir()
+    val results = [
+      expect(strLen(readFile("/tmp/lin_test_fs_shape.txt"))).toBe(4),
+      expect(strLen(realpath("/tmp/lin_test_fs_shape.txt")) > 0).toBe(true),
+      expect(strLen(tf) > 0).toBe(true),
+      expect(strLen(td) > 0).toBe(true),
+      expect(strLen(readFile("/nonexistent/lin/shape"))).toBe(-1),
+      expect(strLen(realpath("/nonexistent/lin/shape"))).toBe(-1),
+      expect(strLen(readlink("/tmp/lin_test_fs_shape.txt"))).toBe(-1)
+    ]
+    rmQuietly("/tmp/lin_test_fs_shape.txt")
+    rmQuietly(tf)
+    rmQuietly(td)
+    results
+  ),
+
+  test("String[] | Error wrappers return a real String array and an Error on failure", () =>
+    "/tmp/lin_test_fs_shape_lines.txt".writeLines(["one", "two"])
+    val results = [
+      expect(firstOf(readLines("/tmp/lin_test_fs_shape_lines.txt"))).toBe("one!"),
+      expect(firstOf(readLines("/nonexistent/lin/shape"))).toBe("ERR"),
+      expect(firstOf(ls("/tmp/lin_test_fs_shape_lines_nodir", null))).toBe("ERR"),
+      expect(firstOf(glob("/nonexistent/lin/shape/*.txt"))).toBe("EMPTY")
+    ]
+    rmQuietly("/tmp/lin_test_fs_shape_lines.txt")
+    results
+  ),
+
+  test("ls and glob return typed String arrays on success", () =>
+    val dir = tempDir()
+    match dir
+      is Error => [expect(false).toBe(true)]
+      else =>
+        "${dir}/a.md".writeFile("1")
+        val listed = firstOf(ls(dir, null))
+        val globbed = firstOf(glob("${dir}/*.md"))
+        dir.rm({ "recursive": true })
+        [
+          expect(listed).toBe("a.md!"),
+          expect(lengthBytes(globbed) > 1).toBe(true)
+        ]
+  ),
+
+  test("UInt8[] | Error: readFileBytes returns a flat byte array and an Error on failure", () =>
+    "/tmp/lin_test_fs_shape.bin".writeFileBytes([3, 4, 5])
+    val results = [
+      expect(byteSum(readFileBytes("/tmp/lin_test_fs_shape.bin"))).toBe(7),
+      expect(byteSum(readFileBytes("/nonexistent/lin/shape.bin"))).toBe(-1)
+    ]
+    rmQuietly("/tmp/lin_test_fs_shape.bin")
+    results
+  ),
+
+  test("Null | Error wrappers return null on success and an Error on failure", () =>
+    val dir = "/tmp/lin_test_fs_shape_dir"
+    dir.rm({ "recursive": true })
+    val file = "${dir}/f.txt"
+    [
+      expect(nullOrError(mkdir(dir, null))).toBe("null"),
+      expect(nullOrError(mkdir("/nonexistent/lin/a/b", null))).toBe("error"),
+      expect(nullOrError(writeFile(file, "x"))).toBe("null"),
+      expect(nullOrError(writeFile("/nonexistent/lin/f.txt", "x"))).toBe("error"),
+      expect(nullOrError(appendFile(file, "y"))).toBe("null"),
+      expect(nullOrError(appendFile("/nonexistent/lin/f.txt", "y"))).toBe("error"),
+      expect(nullOrError(writeLines("${dir}/l.txt", ["a"]))).toBe("null"),
+      expect(nullOrError(writeFileBytes("${dir}/b.bin", [1]))).toBe("null"),
+      expect(nullOrError(touch("${dir}/t.txt"))).toBe("null"),
+      expect(nullOrError(chmod(file, 420))).toBe("null"),
+      expect(nullOrError(chmod("/nonexistent/lin/f.txt", 420))).toBe("error"),
+      expect(nullOrError(cp(file, "${dir}/c.txt"))).toBe("null"),
+      expect(nullOrError(cp("/nonexistent/lin/f.txt", "${dir}/c2.txt"))).toBe("error"),
+      expect(nullOrError(mv("${dir}/c.txt", "${dir}/m.txt"))).toBe("null"),
+      expect(nullOrError(mv("/nonexistent/lin/f.txt", "${dir}/m2.txt"))).toBe("error"),
+      expect(nullOrError(symlink(file, "${dir}/link"))).toBe("null"),
+      expect(strLen(readlink("${dir}/link"))).toBe(lengthBytes(file)),
+      expect(nullOrError(rm(file, null))).toBe("null"),
+      expect(nullOrError(rm("/nonexistent/lin/f.txt", null))).toBe("error"),
+      expect(nullOrError(rm(dir, { "recursive": true }))).toBe("null")
+    ]
+  ),
+
   test("writeFile then readFile round-trips", () =>
     tmpRead.writeFile("hello lin")
     val content = tmpRead.readFile()

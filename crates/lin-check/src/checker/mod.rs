@@ -478,7 +478,7 @@ impl Checker {
                     } else {
                         // Generic: fall back to the TypeExpr re-resolution path (generic params must
                         // be bound into a scratch env, which `resolve_type_decl_body` handles).
-                        self.resolve_type_decl_body(params, body).ok()
+                        self.resolve_type_decl_body(name, params, body).ok()
                     };
                     if let Some(resolved) = resolved {
                         exported_types.insert(name.clone(), (params.clone(), resolved));
@@ -625,7 +625,7 @@ impl Checker {
         // best-effort harvest; a genuinely-undefined alias simply won't appear in the result.
         for stmt in &module.statements {
             if let Stmt::TypeDecl { name, params, body, .. } = stmt {
-                if let Ok(resolved) = self.resolve_type_decl_body(params, body) {
+                if let Ok(resolved) = self.resolve_type_decl_body(name, params, body) {
                     let id = Type::decl_id(name, &self.module_tag);
                     self.env.define_type_with_id(name.clone(), id, params.clone(), resolved);
                 }
@@ -646,7 +646,7 @@ impl Checker {
                         expand_named_body(&decl.body.clone(), &self.env, &mut visiting).ok()
                     })
                 } else {
-                    self.resolve_type_decl_body(params, body).ok()
+                    self.resolve_type_decl_body(name, params, body).ok()
                 };
                 if let Some(resolved) = resolved {
                     exported_types.insert(name.clone(), (params.clone(), resolved));
@@ -904,9 +904,35 @@ impl Checker {
     /// (`check_module`) that repairs forward references to later-declared sibling types.
     fn resolve_type_decl_body(
         &self,
+        name: &str,
         params: &[String],
         body: &lin_parse::ast::TypeExpr,
     ) -> Result<Type, Diagnostic> {
+        // `type Name = opaque` declares a NOMINAL OPAQUE HANDLE type (ADR-132): a distinct
+        // runtime-backed type whose only operations are the stdlib functions that take or return
+        // it. Only the trusted stdlib may declare one (it is how `std/async` names its `Worker` /
+        // `ThreadPool`, `std/event` its `Emitter`); identity is the declaration id, so two modules
+        // declaring the same name stay distinct.
+        if let lin_parse::ast::TypeExpr::Named(n, span) = body {
+            // A type actually named `opaque` that is in scope wins (it is an ordinary alias).
+            if n == "opaque" && self.env.lookup_type("opaque").is_none() {
+                if !self.allow_intrinsics {
+                    return Err(Diagnostic::error(
+                        *span,
+                        "`opaque` types can only be declared by the standard library".to_string(),
+                    ));
+                }
+                if !params.is_empty() {
+                    return Err(Diagnostic::error(
+                        *span,
+                        "an `opaque` type cannot take type parameters".to_string(),
+                    ));
+                }
+                let id = Type::decl_id(name, &self.module_tag);
+                Type::register_opaque_id(&id);
+                return Ok(Type::Opaque(id));
+            }
+        }
         let map_resolve_err = |(s, e, help): (Span, String, Option<String>)| {
             let d = Diagnostic::error(s, e);
             if let Some(h) = help { d.with_help(h) } else { d }
