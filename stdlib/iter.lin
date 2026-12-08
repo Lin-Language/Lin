@@ -46,7 +46,7 @@ import foreign "lin-runtime"
 val length = (x: AnyVal): Int32 =>
   lin_length(x)
 
-val push = (arr: AnyVal, item: AnyVal): Null =>
+val push = <T>(arr: T[], item: T): Null =>
   lin_push(arr, item)
 
 // Run `f` over every item of any iterable (the universal iteration driver). For side effects only.
@@ -54,11 +54,11 @@ val push = (arr: AnyVal, item: AnyVal): Null =>
 // @param f          callback `(item, index?) => …`; the trailing 0-based `Int32` index is optional.
 // @returns `null`.
 // @example [1, 2, 3].for(x => print(x))
-export val for = <T>(iterable: T[] | Iterator | Stream | Null, f: (T, Int32) => AnyVal): Null =>
+export val for = <T, U>(iterable: T[] | Iterator | Stream | Null, f: (T, Int32) => U): Null =>
   // Generic over the element type `T` (matching `while`/`map`/`filter`): the callback receives the
   // element typed, so `[1, 2, 3].for(x => …)` type-checks `x` as `Int32`. A `AnyVal[]` source binds
-  // `T = AnyVal` (the wildcard), so dynamic sources still drive directly. The callback RESULT stays
-  // `AnyVal` — `for` is side-effecting and discards it, so the body may return anything. `Null` is
+  // `T = AnyVal` (the wildcard), so dynamic sources still drive directly. The callback RESULT is a
+  // free type parameter `U` — `for` is side-effecting and discards it, so the body may return anything. `Null` is
   // accepted (iterating a missing/`T[] | Null` source is a no-op — the loop bound is tag-checked to
   // 0 for a non-array), so `adj[k].for(…)` over a nullable map lookup needs no guard.
   lin_for(iterable, f)

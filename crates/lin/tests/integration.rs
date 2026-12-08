@@ -9647,7 +9647,6 @@ range(0, {n}).for(i => length(entries(m)))
 }
 
 #[test]
-#[ignore = "pre-existing LOWERER leak (4 allocations per call, also with the pass off: LIN_RC_INSERT_ONLY=none): a sum-typed literal with a spread (issue #453)"]
 fn test_a_sum_literal_that_falls_back_to_a_boxed_object_does_not_leak_its_children() {
     // With a spread the literal cannot be a `*SumNode` (`make_object_repr`): it is a boxed object that RETAINS what it
     // stores, so a sum child must not be treated as consumed.
@@ -47201,6 +47200,39 @@ print(m.mapValues(v => v))
     }
 }
 
+/// #453 review: a sum value returned through a variant-narrowed (object-typed) temp is already a `SumNode`, so the
+/// return coercion aliases it; only a PROVABLY boxed spread literal may be released after its projection.
+#[test]
+fn test_returning_a_sum_through_an_object_typed_temp_is_not_released_early() {
+    let src = r#"import { range, for } from "std/iter"
+import { print } from "std/io"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+val t: Ex = { "k": "num", "v": 3 }
+val base: Neg = { "k": "neg", "x": t }
+val mk = (e: Ex): Ex => { ...base, "x": e }
+val narrowed = (e: Ex): Ex =>
+  match e
+    is Neg => e
+    else => e
+var total = 0
+range(0, 50).for(i =>
+  val r = narrowed(mk(t))
+  match r
+    is Num => total = total + 0
+    else => total = total + 1
+)
+print("${total}")
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["50"]);
+        }
+    }
+}
+
 #[test]
 fn test_sealed_record_array_conversions_are_clean_under_asan() {
     // Packed sealed-record arrays crossing to and from their boxed-element form (`SealedArrayBox`):
@@ -47237,6 +47269,36 @@ print(toString(t))
     for asan in [false, true] {
         if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, vec!["1032"]);
+        }
+    }
+}
+
+/// #453: the same spread-literal repro under ASan's leak detector. The leak-count variant
+/// (`test_a_sum_literal_that_falls_back_to_a_boxed_object_does_not_leak_its_children`) skips when the counting runtime is
+/// not built, which CI only builds AFTER the workspace test step; CI's ASan leg builds the ASan runtime first and runs this.
+#[test]
+fn test_a_spread_sum_literal_return_is_leak_free_under_asan() {
+    let src = r#"import { range, for } from "std/iter"
+import { print } from "std/io"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+val t: Ex = { "k": "num", "v": 3 }
+val base: Neg = { "k": "neg", "x": t }
+val mk = (e: Ex): Ex => { ...base, "x": e }
+var total = 0
+range(0, 100).for(i =>
+  val r = mk(t)
+  match r
+    is Num => total = total + 0
+    else => total = total + 1
+)
+print("${total}")
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["100"]);
         }
     }
 }
