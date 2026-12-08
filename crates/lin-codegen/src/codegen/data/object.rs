@@ -1048,7 +1048,9 @@ impl<'ctx> Codegen<'ctx> {
             // A known packed source: const-offset reads, BORROWED from the source struct.
             FieldSource::Offsets { obj, src_fields } => {
                 // A source literal that OMITTED a nullable field has no slot for it: it reads `null`.
-                if !src_fields.contains_key(k) {
+                // A source field typed exactly `Null` is the same: its slot is not a value the target's
+                // (nullable pointer / tagged) slot class can be read from, so the projection stores `null`.
+                if !src_fields.contains_key(k) || matches!(src_fields.get(k), Some(Type::Null)) {
                     let null = self.context.ptr_type(AddressSpace::default()).const_null();
                     return (null.into(), Type::Null, false);
                 }
@@ -1062,7 +1064,15 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 let v = self.sealed_field_get(*obj, k, src_fields, fty);
                 self.note_tagged_target_shell(src_fields, k, fty, v, shells);
-                (v, fty.clone(), false)
+                // A packed record read into a self-recursive `Named | Null` slot of a DIFFERENT layout is
+                // re-projected by `compile_ir_coerce` into a fresh +1 struct (not a borrow of the
+                // source's child), which the new struct must take verbatim (#481).
+                let reprojected = Self::is_named_nullable_union(fty)
+                    && Self::sealed_scalar_fields(&src_fty).is_some()
+                    && self.named_nullable_record(fty).is_some_and(|(_, tf)| {
+                        Self::sealed_scalar_fields(&src_fty).is_some_and(|sf| !Type::same_layout(sf, &tf))
+                    });
+                (v, fty.clone(), reprojected)
             }
             // A boxed `TAG_RECORD` whose layout is not statically known: by-name runtime readers.
             FieldSource::ByName { sealed_ptr } => {

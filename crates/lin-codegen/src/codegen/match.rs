@@ -685,6 +685,18 @@ impl<'ctx> Codegen<'ctx> {
 
     pub(crate) fn compile_ir_coerce(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        // A packed sealed record flowing into a self-recursive `Named("T") | Null` slot / param (the
+        // raw nullable pointer of a record `T`): the pointer is only the same value when the source
+        // has EXACTLY `T`'s layout. A narrower or reordered record (`{ v, next: Null }` into
+        // `L = { v, next: L | Null }`) has different field offsets, so it is re-projected into a
+        // fresh `T` struct (#481).
+        if val.is_pointer_value() && Self::is_named_nullable_union(to_ty) {
+            if let (Some(sf), Some((_, tf))) = (Self::sealed_scalar_fields(from_ty), self.named_nullable_record(to_ty)) {
+                if !Type::same_layout(sf, &tf) {
+                    return self.sealed_project_from(val, from_ty, &tf);
+                }
+            }
+        }
         // A raw unsealed object / Json value stored into a NullableRecord slot (a nested object literal
         // in a recursive record field, #181) must be PROJECTED into the slot's sealed pointer form.
         if val.is_pointer_value()
