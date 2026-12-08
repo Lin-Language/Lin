@@ -47975,12 +47975,17 @@ print("unreachable")
     let request = run_expect_err(r#"import { print } from "std/io"
 import { worker, request, close } from "std/async"
 val cb = (y: Int32): Int32 => y + 1
-val w = worker(msg => msg, () => null)
+val w = worker((msg: AnyVal): AnyVal => msg, () => null)
 val r = request(w, { "cb": cb })
 close(w)
 print("unreachable")
 "#);
-    assert!(request.contains("expected AnyVal"), "unexpected error: {request}");
+    // With a typed `request` (ADR-137) the closure-carrying record cannot reach the worker's
+    // `AnyVal` message either: it is rejected against the handle's message type.
+    assert!(
+        request.contains("expected AnyVal") || request.contains(r#"expected Worker<{ "cb": (Int32) => Int32 }, AnyVal>"#),
+        "unexpected error: {request}"
+    );
 }
 
 /// The observers still take a function-containing value (an array of records with a closure field).

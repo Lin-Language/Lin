@@ -825,13 +825,13 @@ impl Checker {
             Expr::Call { func, args, partial, span, .. }  => {
                 let r = self.infer_call(func, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
-                if let Ok(t) = &r { self.note_handle_call(*span, &t.ty()); }
+                if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
             Expr::DotCall { receiver, method, method_span, args, partial, span, .. } => {
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
-                if let Ok(t) = &r { self.note_handle_call(*span, &t.ty()); }
+                if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
             Expr::Index { object, key, span, .. }         => self.infer_index(object, key, *span),
