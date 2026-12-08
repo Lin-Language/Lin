@@ -580,7 +580,7 @@ fn borrowing_box(ty: &Type) -> bool {
 
 /// Payload types a `Box` conversion takes no reference to (`lin_box_str` / `lin_box_array` / `lin_box_map`).
 fn alias_boxed(ty: &Type) -> bool {
-    matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. })
+    matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Map { .. })
 }
 
 /// The boxes (`Coerce` + `ConvKind::Box` of a string / array / map) that OWN their payload. Positive check
