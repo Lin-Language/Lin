@@ -50005,6 +50005,32 @@ print(t)
     }
 }
 
+/// #554: a field destructured or matched out of an `AnyVal` value is the fresh +1 box codegen's
+/// tag-dispatch read hands back; it must be released (it leaked one box per read, in both RC modes).
+#[test]
+fn test_anyval_destructure_and_match_fields_do_not_leak() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+val f = (o: AnyVal) =>
+  val { "a": x, "b": s } = o
+  "${x.toString()}${s.toString()}"
+val g = (o: AnyVal) => match o
+  has { "a": y, "b": t } => "${y.toString()}${t.toString()}"
+  else => "none"
+range(0, 3).for(i =>
+  val o: AnyVal = { "a": i, "b": "s${i}", "c": [i] }
+  print(f(o))
+  print(g(o)))
+"#;
+    let expected = vec!["0s0", "0s0", "1s1", "1s1", "2s2", "2s2"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
 // #561: `m[k] ?? { "b": 0 }` merges the record read out of the map with a fallback literal in one phi. Escape analysis
 // put both in one carry class, stack-allocated the literal and deleted every retain/release on the class, including the
 // release the map read needs: one record leaked per hit. A class with a member some other instruction defined now
