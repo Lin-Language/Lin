@@ -186,7 +186,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     // 3b. Type check main module with pre-resolved import types.
     // `check_warnings` carries non-error diagnostics (e.g. the streams must-use WARNING); the
     // callers (`check()` / `compile()`) render them — `check_front_end` only collects.
-    let (typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false, &main_tag)
+    let (typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false, &main_tag, &imported_modules.values().map(|m| m.generic_tv_base).collect())
         .map_err(CompileError::TypeCheck)?;
 
     // Path-11 Leg 2, Stage 1 — shadow lambda-set statistics (env-gated; zero cost when off).
@@ -698,17 +698,43 @@ fn with_stamp(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The generic type-parameter id ranges a module of an import cycle must avoid: every loaded
-/// module's, plus its SCC peers' (#525 re-review). Peers are not loaded yet, so their ranges are
+/// The generic type-parameter id ranges of the modules `ids` transitively import (excluding `ids`
+/// themselves): the ranges a module (or an import cycle) must avoid. Only these, not every module
+/// loaded in this build, so the choice depends on the module's own imports alone, which are part
+/// of its cache key (#525 final review).
+fn transitive_import_bases(
+    ids: &[&str],
+    graph: &ImportGraph,
+    cache: &HashMap<String, TypedModule>,
+) -> std::collections::HashSet<u32> {
+    let mut seen: std::collections::HashSet<&str> = ids.iter().copied().collect();
+    let mut stack: Vec<&str> = ids.to_vec();
+    let mut out = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        let Some(m) = graph.modules.get(id) else { continue };
+        for d in &m.deps {
+            if seen.insert(d.as_str()) {
+                if let Some(dm) = graph.modules.get(d.as_str()).and_then(|dm| cache.get(&dm.key)) {
+                    out.insert(dm.generic_tv_base);
+                }
+                stack.push(d.as_str());
+            }
+        }
+    }
+    out
+}
+
+/// The generic type-parameter id ranges a module of an import cycle must avoid: its transitive
+/// imports' (`loaded`), plus its SCC peers' (#525 re-review). Peers are not loaded yet, so their ranges are
 /// assigned here deterministically, in tag order, each avoiding the loaded ones and the earlier
 /// peers; the walk stops at `tag`, whose own range `set_module_tag_avoiding` then derives the
 /// same way.
 fn scc_taken_generic_bases(
     tag: &str,
-    loaded: &HashMap<String, TypedModule>,
+    loaded: &std::collections::HashSet<u32>,
     peer_tags: &HashMap<String, String>,
 ) -> Vec<u32> {
-    let mut taken: std::collections::HashSet<u32> = loaded.values().map(|m| m.generic_tv_base).collect();
+    let mut taken = loaded.clone();
     let mut peers: Vec<&String> = peer_tags.values().collect();
     peers.sort();
     peers.dedup();
@@ -833,6 +859,7 @@ fn check_module_with_imports(
     imported_modules: &HashMap<String, TypedModule>,
     lenient_json: bool,
     tag: &str,
+    taken_bases: &std::collections::HashSet<u32>,
 ) -> Result<(TypedModule, Vec<lin_common::Diagnostic>), Vec<lin_common::Diagnostic>> {
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
@@ -855,7 +882,7 @@ fn check_module_with_imports(
         }
     }
     let mut checker = Checker::new();
-    checker.set_module_tag_avoiding(tag.to_string(), imported_modules.values().map(|m| m.generic_tv_base));
+    checker.set_module_tag_avoiding(tag.to_string(), taken_bases.iter().copied());
     checker.import_module_tags = import_module_tags;
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
@@ -897,6 +924,7 @@ fn check_module_with_seeded_imports(
     peer_tags: &HashMap<String, String>,
     lenient_json: bool,
     tag: &str,
+    taken_bases: &std::collections::HashSet<u32>,
 ) -> Result<(TypedModule, Vec<lin_common::Diagnostic>), Vec<lin_common::Diagnostic>> {
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
@@ -931,7 +959,7 @@ fn check_module_with_seeded_imports(
         import_type_decls.insert((path.clone(), name.clone()), decl.clone());
     }
     let mut checker = Checker::new();
-    checker.set_module_tag_avoiding(tag.to_string(), scc_taken_generic_bases(tag, imported_modules, peer_tags));
+    checker.set_module_tag_avoiding(tag.to_string(), scc_taken_generic_bases(tag, taken_bases, peer_tags));
     checker.import_module_tags = import_module_tags;
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
@@ -1451,7 +1479,7 @@ fn resolve_singleton(
         return Ok(());
     }
 
-    let (typed, _warnings) = check_module_with_imports(&m.ast, cache, m.is_stdlib, &m.tag)
+    let (typed, _warnings) = check_module_with_imports(&m.ast, cache, m.is_stdlib, &m.tag, &transitive_import_bases(&[identity], graph, cache))
         .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
     let sig = ModuleSignature::from_module(&typed);
     save_cache(&key, &typed, &m.base_dir);
@@ -1551,6 +1579,9 @@ fn check_scc(
         .iter()
         .map(|id| graph.modules.get(id).expect("scc member loaded"))
         .collect();
+    // The ranges the cycle's modules must avoid: those of everything the cycle imports.
+    let scc_ids: Vec<&str> = scc.iter().map(|s| s.as_str()).collect();
+    let scc_bases = transitive_import_bases(&scc_ids, graph, cache);
 
     // (1a) Phase 1, sweep A: extract every member's exported TYPE aliases. Functions/values flow
     // through `provisional` (import_types) below; exported `type T = ...` aliases must flow
@@ -1599,7 +1630,7 @@ fn check_scc(
         let before = provisional_types.clone();
         for m in &members {
             let mut checker = Checker::new();
-            checker.set_module_tag_avoiding(m.tag.clone(), scc_taken_generic_bases(&m.tag, cache, &peer_tags));
+            checker.set_module_tag_avoiding(m.tag.clone(), scc_taken_generic_bases(&m.tag, &scc_bases, &peer_tags));
             checker.seed_foreign_decls(cache.values().flat_map(|t| t.decls.iter()));
             checker.import_module_tags = acyclic_tags.clone();
             checker.import_module_tags.extend(peer_tags.clone());
@@ -1629,7 +1660,7 @@ fn check_scc(
     let mut provisional: HashMap<(String, String), Type> = HashMap::new();
     for m in &members {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &peer_tags, m.is_stdlib, &m.tag)
+            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &peer_tags, m.is_stdlib, &m.tag, &scc_bases)
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
         for (name, ty) in sig.exports {
@@ -1690,7 +1721,7 @@ fn check_scc(
     // import-type map, so cross-module references resolve to concrete types.
     for (identity, m) in scc.iter().zip(members.iter()) {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &peer_tags, m.is_stdlib, &m.tag)
+            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &peer_tags, m.is_stdlib, &m.tag, &scc_bases)
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
         // Cyclic members are always freshly checked (their type depends on peers), so their `.typed`

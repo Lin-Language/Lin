@@ -1330,7 +1330,11 @@ fn monomorphize_inner(
     final_stmts.extend(stmts);
     module.statements = final_stmts;
     module.spec_origins = spec_origins;
-    state.diagnostics
+    // Report in source order: the worklist drains specialisations last-in first-out, so the
+    // instantiation errors were collected back to front (#525 review).
+    let mut diags = state.diagnostics;
+    diags.sort_by_key(|d| (d.span.file_id, d.span.start));
+    diags
 }
 
 /// Find an exported top-level function `val name = <Function>` in `module` by name, returning a

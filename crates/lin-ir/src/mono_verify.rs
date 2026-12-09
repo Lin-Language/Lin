@@ -204,8 +204,22 @@ impl Verifier<'_> {
             return;
         }
         match e {
-            TypedExpr::IntLit(..)
-            | TypedExpr::FloatLit(..)
+            // A literal that adopted a `Number` var (ADR-141, `if x > 0 then x else 300`) has the
+            // instantiated type itself, so no slot check sees it: it must fit that type, or it
+            // would silently wrap (`300` at `UInt8` is `44`).
+            TypedExpr::IntLit(v, ty, span) => {
+                // (A `UInt64` literal above `Int64::MAX` is stored as its bit pattern in the `i64`.)
+                if ty.is_integer() && !matches!(ty, Type::UInt64) && !int_literal_fits(*v, ty) {
+                    self.fail_with(
+                        *span,
+                        format!("the literal {v} does not fit in {ty}"),
+                        Some(format!(
+                            "a literal takes the instantiated `Number` type here; use a value that fits {ty}, or compute in a wider type and convert explicitly with `to{ty}(...)` from std/number"
+                        )),
+                    );
+                }
+            }
+            TypedExpr::FloatLit(..)
             | TypedExpr::StringLit(..)
             | TypedExpr::BoolLit(..)
             | TypedExpr::NullLit(_)

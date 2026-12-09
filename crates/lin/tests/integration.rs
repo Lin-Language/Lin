@@ -49284,6 +49284,16 @@ fn test_imported_generic_calling_sibling_generic_is_verified() {
         assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
         assert!(err.contains("`g` with type arguments"), "the chain names `g`:\n{err}");
     }
+    // Several bad instantiations in one program are reported in source order.
+    let err = run_expect_err(&format!(
+        "import {{ print }} from \"std/io\"\nimport {{ g }} from \"{lib}\"\nval big: Int64 = 5\nval v: UInt32 = 4\nprint(g(2.5))\nprint(g(big))\nprint(g(v))\n"
+    ));
+    let (a, b, c) = (
+        err.find("with type arguments [Float64]").unwrap(),
+        err.find("with type arguments [Int64]").unwrap(),
+        err.find("with type arguments [UInt32]").unwrap(),
+    );
+    assert!(a < b && b < c, "errors must be in source order:\n{err}");
     let ok = run(&format!(
         "import {{ print }} from \"std/io\"\nimport {{ g, h }} from \"{lib}\"\nval s: Int16 = -7\nval u: UInt8 = 200\nprint(g(s))\nprint(g(u))\nprint(g(3))\nprint(h(u))\n"
     ));
@@ -49315,6 +49325,31 @@ print(sum([1, 2, 3]))
 print(product([1.5, 2.0]))
 "#;
     assert_eq!(run(src), vec!["5000000000", "2.5", "0", "5000000000", "3.75", "5000000001", "6", "3.0"]);
+}
+
+/// #525 final review: a literal that adopted the instantiated `Number` type must fit it; it used
+/// to wrap silently (`300` at `UInt8` printed `44`).
+#[test]
+fn test_generic_number_adopted_literal_out_of_range_is_rejected() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "val f = (x: Number): Number => if x > 0 then x else 300\nval u: UInt8 = 1\nprint(f(u))\n",
+            "the literal 300 does not fit in UInt8",
+        ),
+        (
+            "val s = (xs: Number[]): Number => xs.reduce(300, (a, b, k) => a + b)\nval u: UInt8[] = [1, 2]\nprint(s(u))\n",
+            "the literal 300 does not fit in UInt8",
+        ),
+        (
+            "val f = (x: Number): Number => match x\n  is 0 => 1000\n  else => x\nval i: Int8 = 3\nprint(f(i))\n",
+            "the literal 1000 does not fit in Int8",
+        ),
+    ];
+    for (body, msg) in cases {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nimport {{ reduce }} from \"std/iter\"\n{body}"));
+        assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains("std/number"), "expected a cast hint:\n{err}");
+    }
 }
 
 /// #525 review: diagnostics never show internal type-variable ids.
