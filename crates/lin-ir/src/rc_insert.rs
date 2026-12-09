@@ -959,6 +959,13 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
                 {
                     read_candidates.push((*dst, *object));
                 }
+                // ... or into the payload of a boxed union container (`u[1]` over `{ Int32: T } | Null` borrows the map's
+                // slot through the box), unless codegen hands back a fresh box (`index_instr_fresh`)
+                Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. }
+                    if !managed_ty(result_ty) && !is_value_ty(result_ty) && is_union(func, *object) && !crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) =>
+                {
+                    read_candidates.push((*dst, *object));
+                }
                 Instruction::SealedArrayFieldGet { dst, array, result_ty, .. } | Instruction::BoxedArrayFieldGet { dst, array, result_ty, .. }
                     if !managed_ty(result_ty) && !is_value_ty(result_ty) && func.temp_types.get(array).is_some_and(managed_ty) =>
                 {

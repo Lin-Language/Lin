@@ -463,13 +463,13 @@ impl<'ctx> Codegen<'ctx> {
                     return self.nullable_record_from_borrowed_tagged(tagged, &fields);
                 }
                 return if Self::is_union_type(result_ty) {
-                    // The IR lowering selected `Convention::Own` for this index (because
-                    // `key_ty.is_numeric()` fires before the map check in `index_result_convention`,
-                    // which only recognises a DIRECT `Type::Map` obj_ty — not a union wrapper).
-                    // That means the IR emits NO `CloneBox` and instead emits `Release(dst)` at
-                    // scope exit, expecting the result to be a fresh +1 owned box.
-                    // We satisfy that expectation by cloning the borrowed slot pointer here —
-                    // exactly the same clone the IR's `CloneBox` would have emitted for a Map result.
+                    // The result's ownership follows `index_result_convention`, which the lowerer and the ownership
+                    // passes read. An integer key is `Borrow` (the IR clones the slot itself), so hand back the
+                    // borrowed slot: cloning it here as well leaked one box per read (`it[1][2]` over
+                    // `type ITree = { Int32: ITree }`). Any other key (a boxed or float key) is `Own`: clone it.
+                    if lin_ir::ownership_verify::index_result_convention(obj_ty, key_ty) == lin_ir::ir::Convention::Borrow {
+                        return tagged;
+                    }
                     let clone_fn = self.get_or_declare_fn("lin_tagged_clone",
                         ptr_ty.fn_type(&[ptr_ty.into()], false));
                     self.builder.call(clone_fn, &[tagged.into()], "ir_nmget_clone").try_as_basic_value().unwrap_basic()
