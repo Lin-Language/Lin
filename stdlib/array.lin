@@ -18,12 +18,13 @@ import foreign "lin-runtime"
   val lin_map_get_or_insert_array: (AnyVal, String) => AnyVal
   val lin_array_unique: (AnyVal) => AnyVal
   val lin_tagged_sort_cmp: (AnyVal, AnyVal) => Int32
+  val lin_array_elem_sort_cmp: (AnyVal, Int32, Int32) => Int32
 
 // Iterable combinators moved to std/iter (Stage 1 of the std/iter unification). The array-shaped
 // functions below that need them internally (reverse/partition/zip/unique/chunk/sort/scan/groupBy/
 // countBy) import them back here. std/array is the HIGHER-LEVEL module: std/iter must NOT import
 // from std/array (avoids an array->iter->array import cycle).
-import { for, take, concat, reduce } from "std/iter"
+import { for, take, concat, reduce, map } from "std/iter"
 
 // Append `item` to the end of `arr`, mutating it in place. The primitive for building up an
 // accumulator (`val acc: Int32[] = []; xs.for(x => acc.push(x))`).
@@ -302,10 +303,17 @@ export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
 // @example people.sortBy(p => p["active"])   // inactive (false) first
 // @example people.sortBy(p => -p["age"])   // oldest first; equal ages keep input order
 export val sortBy = <T, K>(arr: T[], keyFn: (T) => K): T[] =>
-  val keys: K[] = lin_map(arr, keyFn)
-  val idx: Int32[] = lin_map(lin_range(0, length(arr)), i => i)
-  val order: Int32[] = sort(idx, (a: Int32, b: Int32): Int32 => lin_tagged_sort_cmp(keys[a], keys[b]))
-  lin_map(order, i => arr[i])
+  val keys: K[] = []
+  val idx: Int32[] = []
+  arr.for((item, i) =>
+    push(keys, keyFn(item))
+    push(idx, i)
+  )
+  val keyBox: AnyVal = keys
+  val order: Int32[] = sort(idx, (a: Int32, b: Int32): Int32 => lin_array_elem_sort_cmp(keyBox, a, b))
+  val out: T[] = []
+  order.for(i => push(out, arr[i]))
+  out
 
 // --- Sorted-array search layer (binary search / bounds / sorted-insert) ---
 //

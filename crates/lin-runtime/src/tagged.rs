@@ -685,6 +685,23 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
     }
 }
 
+/// `sortBy` key comparison of elements `i` and `j` of the boxed key array `keys` (std/array), with no
+/// per-comparison allocation. Same order as `lin_tagged_sort_cmp`; `keys` is only read.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_elem_sort_cmp(keys: *const u8, i: i32, j: i32) -> i32 {
+    let tv = keys as *const TaggedVal;
+    if tv.is_null() || (*tv).tag != TAG_ARRAY {
+        return 0;
+    }
+    let arr = (*tv).payload as *const crate::array::LinArray;
+    if arr.is_null() {
+        return 0;
+    }
+    let a = sort_elem(arr, i as usize);
+    let b = sort_elem(arr, j as usize);
+    lin_tagged_sort_cmp(&a as *const TaggedVal as *const u8, &b as *const TaggedVal as *const u8)
+}
+
 pub(crate) unsafe fn tagged_as_f64(tag: u8, payload: u64) -> f64 {
     match tag {
         TAG_INT32 => (payload as i32) as f64,
