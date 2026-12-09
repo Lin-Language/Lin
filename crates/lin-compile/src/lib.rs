@@ -416,8 +416,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         if !errors.is_empty() {
             return Err(CompileError::TypeCheck(errors));
         }
-        // Representation-inference pass (repr.rs) — runs after monomorphize+lower, immediately
-        // before rc_elide so RC sees representation-stable IR. STAGE 3: stores the per-temp repr
+        // Representation-inference pass (repr.rs) — runs after monomorphize+lower and before every
+        // ownership pass (box-shell resolution, rc_insert, rc_elide), so RC sees representation-stable
+        // IR; the flat-nullable decision follows it directly. STAGE 3: stores the per-temp repr
         // table on each `func.repr` for codegen to consume at every packed-vs-boxed DECIDE / ASSUME
         // site; in debug builds also asserts the Stage-2 oracle (new analysis == old type
         // predicates) + the soundness verifier.

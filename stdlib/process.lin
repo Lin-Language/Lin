@@ -10,7 +10,7 @@
 //
 //   import { exec, shell, cwd, chdir, spawn, wait, kill } from "std/process"
 import foreign "lin-runtime"
-  val lin_process_exec: (String, String[]) => AnyVal
+  val lin_process_exec: (String, String[]) => ExecResult | Error
   val lin_os_hostname: () => String | Error
   val lin_os_platform: () => String
   val lin_os_arch: () => String
@@ -22,8 +22,8 @@ import foreign "lin-runtime"
   val lin_os_temp_dir: () => String
   val lin_os_uptime: () => Int64 | Error
   val lin_os_load_average: () => Float64[] | Error
-  val lin_os_mem_info: () => AnyVal
-  val lin_process_shell: (String) => AnyVal
+  val lin_os_mem_info: () => MemInfo | Error
+  val lin_process_shell: (String) => ExecResult | Error
   val lin_process_cwd: () => String
   val lin_process_chdir: (String) => Null | Error
   val lin_process_spawn: (String, String[]) => Int64 | Error
@@ -184,8 +184,4 @@ export val loadAverage = (): Float64[] | Error =>
 //   available), or an Error if the platform's memory facility cannot be read. Note: `free`
 //   semantics vary across operating systems — a rough capacity gauge, not exact.
 export val memInfo = (): MemInfo | Error =>
-  val r = lin_os_mem_info()
-  if r is Error then
-    { "type": r["type"], "message": r["message"] }
-  else
-    { "total": r["total"], "free": r["free"] }
+  lin_os_mem_info()

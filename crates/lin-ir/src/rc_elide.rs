@@ -1309,6 +1309,11 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                 Instruction::CloneBox { dst, src, ty } if is_union_clonebox_ty(ty) => (*dst, *src),
                 _ => continue,
             };
+            // substituting `src` for `dst` must not put a boxed temp where a flat `Scalar | Null` is expected (or the
+            // reverse): the flat decision is made before this pass, and a clone between the two is a representation change
+            if func.repr_of(dst).is_flat_nullable() != func.repr_of(src).is_flat_nullable() {
+                continue;
+            }
 
             // STEP 1: Find the Release for `dst` using the idom chain (same as cross-block
             // Retain/Release search). The Release must post-dominate the CloneBox block.

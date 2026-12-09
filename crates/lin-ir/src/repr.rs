@@ -1754,7 +1754,9 @@ fn verify_flat_nullable_in(func: &LinFunction, skip_removed: bool) -> Vec<String
     }
     let violating: HashSet<Temp> = flat_set_violations(func, &flat).into_iter().collect();
     for t in violating {
-        bad.push(format!("{fname}: t{} is FlatNullable but has a definition or use that is not flat-aware: {}", t.0, flat_offender(func, &flat, t)));
+        // a boxed temp is reported too when it meets a flat one in a `Copy` / `Phi` / `CloneBox`
+        let what = if flat.contains(&t) { "is FlatNullable but has a definition or use that is not flat-aware" } else { "is boxed but is joined to a FlatNullable temp" };
+        bad.push(format!("{fname}: t{} {what}: {}", t.0, flat_offender(func, &flat, t)));
     }
     bad
 }

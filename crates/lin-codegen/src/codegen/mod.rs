@@ -170,6 +170,9 @@ pub struct Codegen<'ctx> {
     /// cleared). Tracked here because inkwell 0.9's `Builder::get_current_debug_location` wraps the
     /// wrong LLVM object (a `MetadataAsValue`), yielding an invalid `!{}` location when re-set.
     current_dbg_loc: std::cell::Cell<Option<inkwell::debug_info::DILocation<'ctx>>>,
+    /// Set while the body of a cycle-safe deep re-projection worker is emitted (#501): see
+    /// `NrrpCtx` in `match.rs`.
+    nrrp_ctx: Option<r#match::NrrpCtx<'ctx>>,
     /// Content-keyed cache of compile-time-constant `LinString` globals (one immortal `LinString`
     /// in rodata per distinct literal). A string literal becomes a POINTER to its global — no
     /// runtime `lin_string_literal` call, no intern-cache hash, no per-occurrence work. RAPTOR
@@ -235,6 +238,7 @@ impl<'ctx> Codegen<'ctx> {
             debug,
             debug_info: None,
             current_dbg_loc: std::cell::Cell::new(None),
+            nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
@@ -1827,6 +1831,13 @@ impl<'ctx> Codegen<'ctx> {
                                 if v.is_struct_value() {
                                     debug_assert!(func.repr_of(*dst).is_flat_nullable());
                                     temp_map.insert(*dst, v);
+                                    continue;
+                                }
+                                // A boxed source into a flat destination: the flat value is a copy of the box's tag
+                                // and scalar payload, so no clone is needed (and nothing is owned).
+                                if let (lin_ir::repr::Repr::FlatNullable { scalar }, true) = (func.repr_of(*dst), v.is_pointer_value()) {
+                                    let flat = self.borrowed_tagged_to_flat_union(v.into_pointer_value(), &scalar);
+                                    temp_map.insert(*dst, flat);
                                     continue;
                                 }
                                 // UNBOXED SUM TYPE: a SumNode value (repr Packed(SumNode)) is NOT a

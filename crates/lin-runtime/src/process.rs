@@ -32,9 +32,8 @@ use std::sync::Mutex;
 
 use crate::array::{lin_array_length, LinArray};
 use crate::fs::{make_error_tagged, make_string};
-use crate::map::{lin_map_alloc, lin_map_set};
 use crate::string::LinString;
-use crate::tagged::{alloc_tagged, lin_box_int32, lin_box_int64, TaggedVal, TAG_ARRAY, TAG_INT32, TAG_MAP, TAG_STR};
+use crate::tagged::{lin_box_int32, lin_box_int64, TaggedVal, TAG_ARRAY};
 
 struct ProcEntry {
     child: Child,
@@ -106,48 +105,24 @@ unsafe fn read_string_array(arr: *const u8) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Build an `ExecResult` map `{ "status": Int32, "stdout": String, "stderr": String }`
-/// as an owned `TaggedVal*(Map)`. `lin_map_set` retains both the key and the value's
-/// inner string, so the local `+1` from each `make_string` is released afterward — the map
-/// becomes the sole owner and freeing the returned box frees everything (no leak; see
-/// `fs::make_decode_error` for the same pattern, verified under ASan).
-unsafe fn make_exec_result(status: i32, stdout: &str, stderr: &str) -> *mut u8 {
-    use crate::string::lin_string_release;
-    let map = lin_map_alloc(3, 0);
-
-    let status_key = make_string("status");
-    let mut status_tv: TaggedVal = std::mem::zeroed();
-    status_tv.tag = TAG_INT32;
-    status_tv.payload = status as i64 as u64;
-    lin_map_set(map, status_key, &status_tv);
-    lin_string_release(status_key);
-
-    let set_str = |key: &str, val: &str| {
-        let k = make_string(key);
-        let v = make_string(val);
-        let mut tv: TaggedVal = std::mem::zeroed();
-        tv.tag = TAG_STR;
-        tv.payload = v as u64;
-        lin_map_set(map, k, &tv);
-        lin_string_release(k);
-        lin_string_release(v);
-    };
-    set_str("stdout", stdout);
-    set_str("stderr", stderr);
-
-    alloc_tagged(TAG_MAP, map as u64)
+/// An `ExecResult | Error` success value (ADR-139): `{ status, stdout, stderr }` in the caller's
+/// sealed `ExecResult` layout, boxed as `TAG_RECORD`.
+unsafe fn make_exec_result(status: i32, stdout: &str, stderr: &str, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+    use crate::sealed::fv;
+    let fields = [("status", fv::int32(status)), ("stdout", fv::str(stdout)), ("stderr", fv::str(stderr))];
+    crate::sealed::boxed_record_from_fields(&fields, named_desc, heap_desc)
 }
 
 /// Run a fully-built `Command` to completion, capturing stdout+stderr; return an
 /// `ExecResult` object or an `Error`.
-unsafe fn run_to_completion(mut cmd: Command) -> *mut u8 {
+unsafe fn run_to_completion(mut cmd: Command, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     cmd.stdin(Stdio::null());
     match cmd.output() {
         Ok(out) => {
             let code = out.status.code().unwrap_or(-1);
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            make_exec_result(code, &stdout, &stderr)
+            make_exec_result(code, &stdout, &stderr, named_desc, heap_desc)
         }
         Err(e) => make_error_tagged(&e.to_string()),
     }
@@ -158,9 +133,15 @@ unsafe fn run_to_completion(mut cmd: Command) -> *mut u8 {
 // ---------------------------------------------------------------------------
 
 /// exec: (command: String, args: String[]) => ExecResult | Error.
-/// Runs `command` with `args`, waits, and returns its status + captured stdout/stderr.
+/// Runs `command` with `args`, waits, and returns its status + captured stdout/stderr. The call
+/// passes `ExecResult`'s descriptors (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_process_exec(command: *const u8, args: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_process_exec(
+    command: *const u8,
+    args: *const u8,
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
     if command.is_null() {
         return make_error_tagged("exec: null command");
     }
@@ -168,20 +149,20 @@ pub unsafe extern "C" fn lin_process_exec(command: *const u8, args: *const u8) -
     let arg_vec = read_string_array(args).unwrap_or_default();
     let mut cmd = Command::new(&cmd_str);
     cmd.args(&arg_vec);
-    run_to_completion(cmd)
+    run_to_completion(cmd, named_desc, heap_desc)
 }
 
 /// shell: (command: String) => ExecResult | Error.
-/// Runs `command` through `/bin/sh -c` (POSIX), capturing stdout/stderr.
+/// Runs `command` through `/bin/sh -c` (POSIX), capturing stdout/stderr. Same ABI as `exec`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_process_shell(command: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_process_shell(command: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     if command.is_null() {
         return make_error_tagged("shell: null command");
     }
     let cmd_str = (*(command as *const LinString)).as_str().to_string();
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c").arg(&cmd_str);
-    run_to_completion(cmd)
+    run_to_completion(cmd, named_desc, heap_desc)
 }
 
 /// cwd: () => String. Returns the absolute current working directory (or "" on error).

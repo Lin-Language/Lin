@@ -217,6 +217,17 @@ pub enum Intrinsic {
         target: Box<Type>,
         named_defs: Vec<(String, Type)>,
     },
+    /// The address of the codegen-emitted static descriptor of the sealed record `record`, as an
+    /// `Int64` (no args, no ownership: the global lives for the whole process). `heap == false` is
+    /// the NAMED full-field descriptor, `heap == true` the heap-field-only descriptor (null when the
+    /// record has no heap fields). Only emitted as the hidden trailing arguments of a call to a
+    /// `lin-runtime` FFI decl whose declared return type carries a sealed record
+    /// (`lower::runtime_ffi::record_return_target`, ADR-139), so the runtime can build the record in
+    /// the exact layout codegen reads.
+    SealedDesc {
+        record: Box<Type>,
+        heap: bool,
+    },
 }
 
 /// How a closure env releases one captured slot when the closure is freed (ADR-041: owning
