@@ -2378,7 +2378,7 @@ impl<'ctx> Codegen<'ctx> {
         let kp_exit = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_b);
         self.builder.position_at_end(rebuild_b);
-        let rebuilt = self.sealed_array_rebuild_from_boxed(arr_raw.into(), result_ty);
+        let rebuilt = self.sealed_array_rebuild_from_boxed(arr_raw.into(), result_ty, false);
         let rebuild_exit = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_b);
         self.builder.position_at_end(merge_b);

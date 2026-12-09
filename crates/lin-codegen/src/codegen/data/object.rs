@@ -1133,7 +1133,7 @@ impl<'ctx> Codegen<'ctx> {
                 if Self::sealed_array_elem(fty).is_some() {
                     let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf")
                         .try_as_basic_value().unwrap_basic();
-                    let packed = self.sealed_array_project_owned(rec_box, &any, fty);
+                    let packed = self.sealed_array_project_owned(rec_box, &any, fty, false);
                     self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
                     return (packed, fty.clone(), true);
                 }
@@ -1196,7 +1196,7 @@ impl<'ctx> Codegen<'ctx> {
                 let tagged = self.builder.call(*getter, &[(*container).into(), key_str.into()], "sealed_proj_get")
                     .try_as_basic_value().unwrap_basic();
                 if Self::sealed_array_elem(fty).is_some() {
-                    let packed = self.sealed_array_project_owned(tagged, &any, fty);
+                    let packed = self.sealed_array_project_owned(tagged, &any, fty, false);
                     return (packed, fty.clone(), true);
                 }
                 // Pure IntLit-union: the map holds a boxed TAG_INT32 value; unbox to raw i32.

@@ -37940,6 +37940,86 @@ print(filled[3]["a"] + filled[0]["a"])
 }
 
 #[test]
+fn test_array_allocate_non_record_elements_into_record_array_fault() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { arrayAllocate, set } from "std/array"
+type P = { "a": Int64 }
+val buf = arrayAllocate(2)
+set(buf, 0, "x")
+set(buf, 1, "y")
+val xs: P[] = buf
+print(xs[0]["a"])
+"#);
+    assert!(err.contains("cannot convert a String element to a record array"), "got: {}", err);
+}
+
+#[test]
+fn test_array_allocate_partly_filled_buffer_into_record_array_faults() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { arrayAllocate, set } from "std/array"
+type P = { "a": Int64 }
+val buf = arrayAllocate(3)
+set(buf, 0, { "a": 1 })
+val xs: P[] = buf
+print(xs[0]["a"])
+"#);
+    assert!(err.contains("cannot convert a Null element to a record array"), "got: {}", err);
+}
+
+#[test]
+fn test_array_allocate_filled_buffer_into_record_array_converts() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { arrayAllocate, set, length } from "std/array"
+type P = { "a": Int64 }
+val buf = arrayAllocate(3)
+set(buf, 0, { "a": 1 })
+set(buf, 1, { "a": 2 })
+set(buf, 2, { "a": 3 })
+val xs: P[] = buf
+print(xs[0]["a"] + xs[1]["a"] + xs[2]["a"] + length(xs))
+"#);
+    assert_eq!(output, vec!["9"]);
+}
+
+#[test]
+fn test_array_allocate_record_array_fault_in_async_is_error() {
+    let src = r#"import { print } from "std/io"
+import { arrayAllocate, set } from "std/array"
+import { async, await } from "std/async"
+type P = { "a": Int64 }
+val p = async(() =>
+  val buf = arrayAllocate(4)
+  set(buf, 0, { "a": 1 })
+  set(buf, 1, { "a": 2 })
+  val xs: P[] = buf
+  xs[0]["a"]
+)
+val r = await(p)
+print(r is Error)
+"#;
+    if let Some(output) = run_asan_case(src, true, false) {
+        assert_eq!(output, vec!["true"]);
+    }
+    let output = run_rc_strict(src);
+    assert_eq!(output, vec!["true"]);
+}
+
+#[test]
+fn test_record_array_slot_decode_rejects_null_element_without_exiting() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type P = { "a": Int64 | Null }
+type H = { "xs": P[] }
+val bad: AnyVal = { "xs": [null, { "a": 3 }] }
+print(H.fromJson(bad) is Error)
+val good: AnyVal = { "xs": [{ "a": 3 }, { "a": null }] }
+val r = H.fromJson(good)
+if r is H then print(r["xs"][0]["a"]) else print("err")
+"#);
+    assert_eq!(output, vec!["true", "3"]);
+}
+
+#[test]
 fn test_anyval_literal_retag_reassign_field_index_and_local_fn() {
     // #154 nits: reassignment, record field typed AnyVal, index store into `AnyVal[]` /
     // `{ String: AnyVal }`, and a local AnyVal-returning function.
