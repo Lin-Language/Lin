@@ -248,6 +248,12 @@ fn why_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LIN_RC_INSERT_WHY").is_some())
 }
 
+/// `LIN_RC_INSERT_WHY=all`: the `[rc-why]` use lines of every class, not only the unions.
+fn why_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LIN_RC_INSERT_WHY").is_ok_and(|v| v == "all"))
+}
+
 fn box_audit_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LIN_BOX_AUDIT").is_some())
@@ -1279,6 +1285,10 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
         }
         EnvCapture { .. } => Def::Stable,
         GlobalValGet { immutable: true, .. } => Def::Stable,
+        // A mutable module slot holds its own box, like a cell (codegen releases the old box on every store): a read is a
+        // borrowed view of it, valid until the slot is assigned, which the lowerer clones at the read (`slot view`
+        // below; `rc_elide` keeps the clone across anything that may assign the slot)
+        GlobalValGet { immutable: false, .. } => Def::Stable,
         // A union cell holds its own box: a read is a borrowed view of it, valid until the cell is assigned or freed. The
         // lowerer clones it before anything that could do so (the clone is a class of its own); a read that is only
         // compared or tested needs nothing held.
@@ -1435,6 +1445,17 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_stream_cycle",
     "lin_stream_repeat",
     "lin_tagged_sort_cmp",
+    // each read against its definition: the handle, the strings and the options / value are only read (a string field
+    // the options walk boxes is its own retained box), and `lin_stream_for` retains the body closure it keeps
+    "lin_regex_is_match",
+    "lin_regex_find",
+    "lin_regex_find_all",
+    "lin_regex_replace",
+    "lin_regex_split",
+    "lin_stream_for",
+    "lin_fs_write_json",
+    "lin_fs_write_json_compact",
+    "lin_http_fetch_with",
 ];
 
 fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use {
@@ -1548,7 +1569,8 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 } else if consumed.contains(&i) {
                     Use::Consume
                 } else if matches!(ty_of(func, *a), Type::Function { .. }) {
-                    if runtime { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
+                    // (`lin_stream_for` retains the body closure it calls: `retain_closure`, stream.rs)
+                    if runtime && !matches!(callee, CallTarget::Named(n) if n == "lin_stream_for") { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
                 } else {
                     Use::Borrow
                 };
@@ -1564,9 +1586,17 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             Some(c) => {
                 for (i, a) in args.iter().enumerate() {
                     let u = if crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
-                        // Whether a packed record handed to an owning parameter is copied or moved
-                        // depends on the container's element slot, which the intrinsic does not state.
-                        Use::Unknown("packed record stored by an intrinsic")
+                        if matches!(intrinsic, Intrinsic::Push) && i == 1 {
+                            // codegen's `Intrinsic::Push` never takes over a packed record's reference, whatever the
+                            // array: a packed sealed array retains the struct (`lin_sealed_ptr_array_push`), a tagged
+                            // array stores a new map materialised from it (`tagged_array_push_value`), and the dynamic
+                            // path pushes a retaining box of it (`lin_push_dyn`) and frees the box
+                            Use::Borrow
+                        } else {
+                            // Whether a packed record handed to an owning parameter is copied or moved
+                            // depends on the container's element slot, which the intrinsic does not state.
+                            Use::Unknown("packed record stored by an intrinsic")
+                        }
                     } else if c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
                         Use::Consume
                     } else {
@@ -1644,9 +1674,9 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         // A module-level global takes over the reference it is given, mutable or not (codegen is a plain
         // store, never a retain; an immutable `val` exists only in the entry module, whose scope never ends before
         // the program does, so the global's reference is simply never released).
-        // (a boxed union keeps the lowerer's own pairing for an immutable store: its whole-box consume of an alias box
-        // is not modelled by the exact verifier's `Acct::Shell`)
-        GlobalValSet { value, immutable, .. } => v.push((*value, if *immutable && is_union(func, *value) { Use::Unknown("immutable global store of a union") } else { Use::Consume })),
+        // (a boxed union is taken whole, shell and payload, as by a cell: an alias box gets the payload reference it lacks
+        // first, which the exact verifier models as a `Retain` of its `Acct::Shell`)
+        GlobalValSet { value, .. } => v.push((*value, Use::Consume)),
         MakeCell { init, .. } => v.push((*init, Use::Consume)),
         CellGet { cell, .. } => v.push((*cell, Use::Unknown("cell"))),
         CellSet { cell, value, .. } => {
@@ -2028,7 +2058,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                         if let (Def::Root, Instruction::GlobalValGet { slot, .. }) = (d, i) {
                             classes[c].root_slot = Some(*slot);
                         }
-                        if matches!(i, Instruction::CellGet { .. }) && classes[c].is_union {
+                        if matches!(i, Instruction::CellGet { .. } | Instruction::GlobalValGet { immutable: false, .. }) && classes[c].is_union {
                             classes[c].cell_view = true;
                         }
                         if matches!(i, Instruction::CloneBox { .. }) && classes[c].is_union && matches!(d, Def::View(_)) {
@@ -2100,7 +2130,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
             for (t, u) in uses_of(func, i, cx) {
                 if let (Some(c), Use::Unknown(why)) = (cls(t), u) {
-                    if why_on() && classes[c].is_union && classes[c].bad.is_none() {
+                    if why_on() && (classes[c].is_union || why_all()) && classes[c].bad.is_none() {
                         let d = format!("{i:?}");
                         let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
                         let extra = match i {
@@ -3021,7 +3051,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         .iter()
         .flat_map(|b| b.instructions.iter())
         .filter_map(|i| match i {
-            Instruction::GlobalValSet { slot, value, immutable: true, .. } if !is_union(func, *value) && cls(*value).is_some_and(|c| classes[c].ok()) => Some(*slot),
+            Instruction::GlobalValSet { slot, value, immutable: true, .. } if cls(*value).is_some_and(|c| classes[c].ok()) => Some(*slot),
             _ => None,
         })
         .collect();

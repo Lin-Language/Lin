@@ -90,6 +90,13 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_fs_write_file_bytes",
     "lin_jq_query",
     "lin_regex_find",
+    // a new array of new `Match` objects, on every path
+    "lin_regex_find_all",
+    // `make_exec_result` / `lin_box_int64` / `lin_box_int32` of a new value, or `make_error_tagged`
+    "lin_process_exec",
+    "lin_process_shell",
+    "lin_process_spawn",
+    "lin_process_read_stdout",
     "lin_http_fetch_with",
     "lin_template_render",
     "lin_template_render_path",
