@@ -87,6 +87,8 @@ changed.
 
 ## What each benchmark targets
 
+Each benchmark is sized to run roughly 0.5-2 s on the reference machine so that a 10% change is measurable above process-startup noise; when adding one, size it the same way.
+
 | File | Hot path exercised |
 |------|--------------------|
 | `recursion.lin` | Function call/return overhead, TCO trampoline (tail `sumTo`), non-tail self-recursion (`fib`). Mostly unboxed Int32, so isolates call + branch cost. |
@@ -100,6 +102,7 @@ changed.
 | `worker_roundtrip.lin` | `Worker` request/reply: mailbox send + handler dispatch + oneshot reply, per blocking `request`, over a long-lived worker thread. |
 | `sum_nullable_child.lin` | A recursive sum type with nullable children (`Expr | Null`, issue #87): build a depth-22 tree and sum it through an `Expr | Null` param. Tracks the boxed-union fallback vs the unboxed `SumNode` representation (time and RSS). |
 | `sum_nullable_param.lin` | An unboxed recursive sum (`Expr`, non-nullable children) walked through an `Expr | Null` param (issue #87 stage 1, ADR-099): a depth-20 tree summed five times. `Expr | Null` is a raw nullable `*SumNode`; before ADR-099 every call materialized the child subtree. |
+| `multifile_hotloop.lin` | Hot loops that live in an imported module and read imported `val`s: `multifile/kernel.lin` loops over module-level globals from `multifile/params.lin` (an imported record, array and scalar), and the main file calls the imported `mix` each iteration. Covers cross-module calls and lazily initialised module-level globals, which the single-file benchmarks cannot see. |
 
 | `micro_*.lin` | 2026-12-02 audit micro-benchmarks targeting the day's correctness changes: `micro_tailrec_walk` (TCO + `P \| Null` build/match), `micro_match_nullable`, `micro_map_rmw` (map read-modify-write), `micro_array_push_index` (flat + record arrays), `micro_string_interp`, `micro_closure_loop` (closure creation + indirect calls), `micro_fromjson_map` (`fromJson` of a 50k map + record array), `micro_float32_anyval` (Float32 through `AnyVal[]`). |
 
