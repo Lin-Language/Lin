@@ -9772,11 +9772,26 @@ close(w)
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+/// Live allocations for `prog(30)` vs `prog(240)` must match (no per-call leak). A missing leak-count
+/// runtime skips, except under `LIN_REQUIRE_LEAKCOUNT_RUNTIME` where it fails.
+fn assert_no_per_call_leak(prog: impl Fn(u32) -> String, tag: &str) {
+    let a = live_allocs_with_leak_runtime(&prog(30), &format!("{tag}_a"));
+    let b = live_allocs_with_leak_runtime(&prog(240), &format!("{tag}_b"));
+    let (Some(a), Some(b)) = (a, b) else {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+            "leak-count runtime not built (scripts/build-leakcount-runtime.sh)"
+        );
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
 #[test]
-fn test_shared_sealed_record_payload_does_not_leak() {
+fn test_shared_sealed_record_payload_does_not_leak_per_call() {
     // `shared`/`set` over a sealed record materialise a fresh map to box it; that box (map included)
     // belongs to the call and must be released after the runtime deep-copies it in.
-    let prog = |n: u32| format!(r#"import {{ shared, get, set }} from "std/async"
+    assert_no_per_call_leak(|n| format!(r#"import {{ shared, get, set }} from "std/async"
 import {{ range, for }} from "std/iter"
 
 val sp = shared({{ "x": 1, "y": 2 }})
@@ -9786,26 +9801,62 @@ range(0, {n}).for(i =>
   set(sn, {{ "x": i, "name": "b" }})
   get(sp)
 )
-"#);
-    let (Some(a), Some(b)) = (
-        live_allocs_with_leak_runtime(&prog(30), "shared_sealed_a"),
-        live_allocs_with_leak_runtime(&prog(240), "shared_sealed_b"),
-    ) else { return };
-    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+"#), "shared_sealed");
+}
 
+#[test]
+fn test_worker_message_sealed_record_does_not_leak_per_call() {
+    assert_no_per_call_leak(|n| format!(r#"import {{ worker, message, request, close }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+val w = worker((m: AnyVal): AnyVal => m, () => null)
+range(0, {n}).for(i =>
+  message(w, {{ "x": i, "name": "a" }})
+  request(w, {{ "x": i, "name": "b" }})
+)
+close(w)
+"#), "worker_sealed");
+}
+
+#[test]
+fn test_stream_repeat_and_intersperse_sealed_record_do_not_leak_per_call() {
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for, repeat, intersperse }} from "std/iter"
+import {{ collect }} from "std/stream"
+
+range(0, {n}).for(i =>
+  collect(repeat({{ "x": i, "name": "a" }}, 2))
+  intersperse([{{ "x": i, "name": "a" }}, {{ "x": i, "name": "b" }}], {{ "x": 0, "name": "sep" }})
+)
+"#), "stream_sealed");
+}
+
+#[test]
+fn test_shared_worker_and_stream_sealed_record_are_asan_clean() {
     let src = r#"import { print } from "std/io"
-import { shared, get, set, async, await } from "std/async"
 import { toString } from "std/string"
+import { shared, get, set, async, await, worker, message, request, close } from "std/async"
+import { repeat, intersperse } from "std/iter"
+import { collect } from "std/stream"
+import { length } from "std/array"
 
-val sp = shared({ "x": 1, "y": 2 })
+val sp = shared({ "x": 1, "name": "a" })
 val p = get(sp)
-set(sp, { "x": 7, "y": 8 })
-await(async(() => set(sp, { "x": 9, "y": 10 })))
+set(sp, { "x": 7, "name": "b" })
+await(async(() => set(sp, { "x": 9, "name": "c" })))
+val w = worker((m: AnyVal): AnyVal => m, () => null)
+message(w, { "x": 1, "name": "m" })
+val r = request(w, { "x": 2, "name": "r" })
+close(w)
+val st = collect(repeat({ "x": 3, "name": "s" }, 2))
+val ie = intersperse([{ "x": 4, "name": "i" }, { "x": 5, "name": "j" }], { "x": 0, "name": "sep" })
 print(toString(p["x"]))
-print(toString(get(sp)["y"]))
+print(toString(get(sp)["name"]))
+print(toString(r["name"]))
+print(toString(st.length()))
+print(toString(ie.length()))
 "#;
     if let Some(output) = run_asan_case(src, true, true) {
-        assert_eq!(output, vec!["1", "10"]);
+        assert_eq!(output, vec!["1", "c", "r", "2", "3"]);
     }
 }
 

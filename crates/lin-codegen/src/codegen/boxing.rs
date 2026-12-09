@@ -106,14 +106,16 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// After a runtime call that DEEP-COPIES its boxed argument (`shared`/`set`/`request`/`message`),
+    /// After a runtime call that takes its own copy or retained reference of a boxed argument
+    /// (`shared`/`set`/`request`/`message` deep-copy; the stream constructors retain),
     /// reclaim the box `box_arg_for_runtime` created (the caller owns it; an already-boxed union
     /// argument was passed through and is untouched). A raw sum value was materialised into a fresh
     /// map owned by the box alone, so it is released in full. A scalar / string / array / function /
     /// map was boxed BORROWING its payload, so only the 16-byte shell is freed (cached small-int and
-    /// bool boxes are immutable statics that `lin_tagged_free_box` skips). A sealed record was
-    /// materialised into a fresh map owned by the box alone, so it is released in full. Other kinds
-    /// (unsealed objects, whose boxing may retain) are left as they were.
+    /// bool boxes are immutable statics that `lin_tagged_free_box` skips). A value whose boxing yields
+    /// a fresh owned payload (`box_value_yields_fresh_owned`, e.g. a sealed record materialised into
+    /// a map) is released in full. Other kinds (unsealed objects, whose boxing may retain) are left
+    /// as they were.
     pub(crate) fn release_materialised_sum_box(&mut self, orig: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool) {
         if boxed == orig || !boxed.is_pointer_value() {
             return;
@@ -125,8 +127,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
             return;
         }
-        // `box_value` of a sealed record materialises a fresh map that only the box owns.
-        if matches!(ty, Type::Object { .. }) && Self::sealed_scalar_fields(ty).is_some() {
+        if Self::box_value_yields_fresh_owned(ty) {
             self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
             return;
         }
