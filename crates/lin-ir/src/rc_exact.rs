@@ -1563,6 +1563,27 @@ mod tests {
     }
 
     #[test]
+    fn an_int_literal_field_of_a_record_is_a_fresh_box_whatever_holds_the_record() {
+        // codegen boxes a pure `IntLit`-union field (`lin_box_int32`) out of a packed record, a nullable record and a
+        // sealed record held boxed (the third branch of `compile_ir_field_get`); a union-typed object is read through the
+        // `Index` path instead, and an ordinary field is a borrow
+        let status = Type::Union(vec![Type::IntLit(0), Type::IntLit(1), Type::IntLit(2)]);
+        let fields: indexmap::IndexMap<String, Type> = [("name".to_string(), Type::Str), ("status".to_string(), status)].into_iter().collect();
+        let job = Type::Object { fields: fields.clone(), sealed: true, name: None };
+        let boxed = func(vec![blk(0, vec![], Terminator::Return(None))], vec![(Temp(0), job.clone())], vec![], Type::Null);
+        assert!(field_get_fresh(&boxed, Temp(0), &job, "status"), "a sealed record held boxed");
+        assert!(!field_get_fresh(&boxed, Temp(0), &job, "name"), "a string field is a borrow");
+        let either = Type::Union(vec![job.clone(), Type::Str]);
+        assert!(!field_get_fresh(&boxed, Temp(0), &either, "status"), "a union object goes through `Index`");
+        let mut packed = boxed.clone();
+        packed.repr = vec![crate::repr::Repr::Packed(crate::repr::Layout::PackedStruct { fields: fields.clone() })];
+        assert!(field_get_fresh(&packed, Temp(0), &job, "status"), "a packed record");
+        let mut nullable = boxed.clone();
+        nullable.repr = vec![crate::repr::Repr::Packed(crate::repr::Layout::NullableRecord { fields })];
+        assert!(field_get_fresh(&nullable, Temp(0), &Type::Union(vec![job, Type::Null]), "status"), "a non-null nullable record");
+    }
+
+    #[test]
     fn a_loop_phi_that_carries_itself_keeps_its_count() {
         // `m = phi(m0, m)`: a container updated in place comes back around the loop as itself, so the back edge
         // carries the entry edge's count and the single release after the loop balances it.
