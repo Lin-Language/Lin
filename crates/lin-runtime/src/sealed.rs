@@ -417,6 +417,28 @@ pub unsafe extern "C" fn lin_sealed_drop_at_zero(ptr: *mut u8, size: usize) {
     drop_rec(ptr, size, 0);
 }
 
+/// Free a sealed block whose rc is already zero and whose heap fields are already released
+/// (generated per-type drop functions; the all-scalar at-zero path).
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_free(ptr: *mut u8, size: usize) {
+    let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+    dealloc(ptr, layout);
+}
+
+/// Finish, iteratively, a nested sealed child whose rc just reached zero. Called by generated drop
+/// functions once they reach `MAX_DROP_DEPTH`, so a deep chain drops in bounded native stack.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_release_deep(ptr: *mut u8) {
+    let size = *((ptr as *const u32).add(1)) as usize;
+    release_deep(ptr, size);
+}
+
+/// Release the payload of one inline `TaggedVal` slot (the slot itself is part of its record).
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_slot_release(slot: *mut u8) {
+    crate::tagged::release_tagged_payload_pub(&*(slot as *const crate::tagged::TaggedVal));
+}
+
 /// Release a sealed-record struct, reading its byte `size` from the header (offset 4) instead of
 /// taking it as an argument. Used where the caller does NOT have the size available — the
 /// closure-capture-release walk (`release_captures`) and the thread-transfer release

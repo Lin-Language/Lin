@@ -5,10 +5,14 @@ use inkwell::IntPredicate;
 use lin_check::types::Type;
 use lin_ir::repr::Repr;
 use super::Codegen;
+use super::types::{FieldSlot, PtrSlot};
 
 // IMMORTAL_RC sentinel — mirrors `lin_runtime::string::IMMORTAL_RC = 0x8000_0000`.
 // Kept in lockstep: any change to the runtime constant requires a matching change here.
 const IMMORTAL_RC: u32 = 0x8000_0000;
+
+/// Mirrors `lin_runtime::sumnode::MAX_DROP_DEPTH`.
+const MAX_DROP_DEPTH: u32 = 64;
 
 impl<'ctx> Codegen<'ctx> {
     // ── Inline RC retain ───────────────────────────────────────────────────────────────────────────
@@ -76,9 +80,9 @@ impl<'ctx> Codegen<'ctx> {
     //
     // Semantics mirror `lin_sealed_release(ptr, size)` EXACTLY.
 
-    /// Emit an inline sealed-record release of `ptr` with static `size`. Null-safe; IMMORTAL-safe.
+    /// Emit an inline sealed-record release of `ptr` (layout `fields`, static `size`). Null-safe; IMMORTAL-safe.
     /// Replaces a call to `lin_sealed_release(ptr, size)`.
-    pub(crate) fn emit_sealed_release_inline(&mut self, ptr: PointerValue<'ctx>, size: u64) {
+    pub(crate) fn emit_sealed_release_inline(&mut self, ptr: PointerValue<'ctx>, size: u64, fields: &indexmap::IndexMap<String, Type>) {
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
         let zero32 = i32_ty.const_zero();
@@ -121,12 +125,194 @@ impl<'ctx> Codegen<'ctx> {
 
         // Cold path: heap-field walk + free. Stays out-of-line so LLVM sees a call it can sink.
         self.builder.position_at_end(at_zero_bb);
-        let size_val = i64_ty.const_int(size, false);
-        self.builder.call(self.rt.sealed_drop_at_zero, &[ptr.into(), size_val.into()], "");
+        match self.sealed_drop_fn(fields) {
+            Some(drop_fn) => {
+                self.builder.call(drop_fn, &[ptr.into(), zero32.into()], "");
+            }
+            None => {
+                let size_val = i64_ty.const_int(size, false);
+                self.builder.call(self.rt.sealed_free, &[ptr.into(), size_val.into()], "");
+            }
+        }
         self.builder.unconditional_branch(cont_bb);
 
         self.builder.position_at_end(cont_bb);
     }
+    /// Key identifying a generated drop function: the heap slots in layout order, with a resolved
+    /// nested record contributing its own key and an unresolved self-reference contributing `?`.
+    fn sealed_drop_key(fields: &indexmap::IndexMap<String, Type>) -> String {
+        Self::sealed_heap_slots(fields)
+            .iter()
+            .map(|(off, slot, fty)| match slot {
+                FieldSlot::Ptr(PtrSlot::Sealed) => match Self::sealed_child_fields(fty) {
+                    Some(cf) => format!("{}S[{}]", off, Self::sealed_drop_key(&cf)),
+                    None => format!("{}S?", off),
+                },
+                _ => format!("{}_{}", off, slot.heap_kind().unwrap()),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn sealed_child_fields(fty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
+        Self::sealed_fields(fty).or_else(|| Self::nullable_sealed_record_type(fty)).cloned()
+    }
+
+    /// The generated at-zero drop function `void(ptr block, i32 depth)` for a sealed record of layout
+    /// `fields`: releases each heap field in descriptor order, then frees the block. `None` when the
+    /// record has no heap field (the caller frees directly). Nested sealed children recurse directly
+    /// below `MAX_DROP_DEPTH` and finish in the runtime's iterative path beyond it. A child whose
+    /// layout is not statically resolved (a self-reference) is dispatched on its descriptor pointer.
+    pub(crate) fn sealed_drop_fn(&mut self, fields: &indexmap::IndexMap<String, Type>) -> Option<FunctionValue<'ctx>> {
+        let slots = Self::sealed_heap_slots(fields);
+        if slots.is_empty() {
+            return None;
+        }
+        let name = format!("__drop_{}", Self::sealed_drop_key(fields));
+        if let Some(f) = self.module.get_function(&name) {
+            return Some(f);
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let void_ty = self.context.void_type();
+        let f = self.module.add_function(
+            &name,
+            void_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false),
+            Some(inkwell::module::Linkage::Internal),
+        );
+        let own_desc = self.sealed_descriptor(fields);
+        let saved_bb = self.builder.get_insert_block();
+
+        // Resolve each sealed child first: generating its function repositions the builder.
+        let children: Vec<Option<(Option<FunctionValue<'ctx>>, u64)>> = slots
+            .iter()
+            .map(|(_, slot, fty)| match slot {
+                FieldSlot::Ptr(PtrSlot::Sealed) => Self::sealed_child_fields(fty)
+                    .map(|cf| (self.sealed_drop_fn(&cf), Self::sealed_struct_size(&cf))),
+                _ => None,
+            })
+            .collect();
+        let self_referencing = slots
+            .iter()
+            .zip(&children)
+            .any(|((_, slot, _), c)| *slot == FieldSlot::Ptr(PtrSlot::Sealed) && c.is_none());
+        if self_referencing {
+            let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(kind, 0));
+        }
+
+        let entry = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_nth_param(0).unwrap().into_pointer_value();
+        let depth = f.get_nth_param(1).unwrap().into_int_value();
+        let max_depth = i32_ty.const_int(MAX_DROP_DEPTH as u64, false);
+        let sumnode_release_self = self.get_or_declare_fn("lin_sumnode_release_self", void_ty.fn_type(&[ptr_ty.into()], false));
+        for ((off, slot, _), child) in slots.iter().zip(&children) {
+            let slot_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(*off, false)], "drop_slot") };
+            match slot {
+                FieldSlot::Scalar => {}
+                FieldSlot::Tagged => {
+                    self.builder.call(self.rt.tagged_slot_release, &[slot_p.into()], "");
+                }
+                FieldSlot::Ptr(PtrSlot::Str) => {
+                    let v = self.builder.load(ptr_ty, slot_p, "drop_v");
+                    self.builder.call(self.rt.string_release, &[v.into()], "");
+                }
+                FieldSlot::Ptr(PtrSlot::Array) => {
+                    let v = self.builder.load(ptr_ty, slot_p, "drop_v");
+                    self.builder.call(self.rt.array_release, &[v.into()], "");
+                }
+                FieldSlot::Ptr(PtrSlot::Map) => {
+                    let v = self.builder.load(ptr_ty, slot_p, "drop_v");
+                    self.builder.call(self.rt.map_release, &[v.into()], "");
+                }
+                FieldSlot::Ptr(PtrSlot::SumNode) => {
+                    let v = self.builder.load(ptr_ty, slot_p, "drop_v");
+                    self.builder.call(sumnode_release_self, &[v.into()], "");
+                }
+                FieldSlot::Ptr(PtrSlot::Sealed) => {
+                    let c = self.builder.load(ptr_ty, slot_p, "drop_child").into_pointer_value();
+                    let nonnull_bb = self.context.append_basic_block(f, "drop_nn");
+                    let live_bb = self.context.append_basic_block(f, "drop_live");
+                    let zero_bb = self.context.append_basic_block(f, "drop_zero");
+                    let next_bb = self.context.append_basic_block(f, "drop_next");
+                    let ci = self.builder.ptr_to_int(c, i64_ty, "drop_ci");
+                    let is_null = self.builder.int_compare(IntPredicate::EQ, ci, i64_ty.const_zero(), "drop_isnull");
+                    self.builder.conditional_branch(is_null, next_bb, nonnull_bb);
+
+                    self.builder.position_at_end(nonnull_bb);
+                    let rc = self.builder.load(i32_ty, c, "drop_rc").into_int_value();
+                    let is_zero = self.builder.int_compare(IntPredicate::EQ, rc, i32_ty.const_zero(), "drop_rc0");
+                    let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
+                    let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "drop_imm");
+                    let skip = self.builder.or(is_zero, is_imm, "drop_skip");
+                    self.builder.conditional_branch(skip, next_bb, live_bb);
+
+                    self.builder.position_at_end(live_bb);
+                    let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "drop_newrc");
+                    self.builder.store(c, new_rc);
+                    let now_zero = self.builder.int_compare(IntPredicate::EQ, new_rc, i32_ty.const_zero(), "drop_nowzero");
+                    self.builder.conditional_branch(now_zero, zero_bb, next_bb);
+
+                    self.builder.position_at_end(zero_bb);
+                    match child {
+                        Some((Some(cf), _)) => {
+                            let deep_bb = self.context.append_basic_block(f, "drop_deep");
+                            let shallow_bb = self.context.append_basic_block(f, "drop_shallow");
+                            let below = self.builder.int_compare(IntPredicate::ULT, depth, max_depth, "drop_below");
+                            self.builder.conditional_branch(below, shallow_bb, deep_bb);
+                            self.builder.position_at_end(shallow_bb);
+                            let nd = self.builder.int_add(depth, i32_ty.const_int(1, false), "drop_nd");
+                            self.builder.call(*cf, &[c.into(), nd.into()], "");
+                            self.builder.unconditional_branch(next_bb);
+                            self.builder.position_at_end(deep_bb);
+                            self.builder.call(self.rt.sealed_release_deep, &[c.into()], "");
+                            self.builder.unconditional_branch(next_bb);
+                        }
+                        Some((None, csize)) => {
+                            self.builder.call(self.rt.sealed_free, &[c.into(), i64_ty.const_int(*csize, false).into()], "");
+                            self.builder.unconditional_branch(next_bb);
+                        }
+                        None => {
+                            let cdesc_p = unsafe { self.builder.gep(i8_ty, c, &[i64_ty.const_int(8, false)], "drop_cdesc_p") };
+                            let cdesc = self.builder.load(ptr_ty, cdesc_p, "drop_cdesc").into_pointer_value();
+                            let same = self.builder.int_compare(IntPredicate::EQ, cdesc, own_desc, "drop_samedesc");
+                            let below = self.builder.int_compare(IntPredicate::ULT, depth, max_depth, "drop_below");
+                            let rec = self.builder.and(same, below, "drop_rec");
+                            let rec_bb = self.context.append_basic_block(f, "drop_selfrec");
+                            let other_bb = self.context.append_basic_block(f, "drop_other");
+                            self.builder.conditional_branch(rec, rec_bb, other_bb);
+                            self.builder.position_at_end(rec_bb);
+                            let nd = self.builder.int_add(depth, i32_ty.const_int(1, false), "drop_nd");
+                            self.builder.call(f, &[c.into(), nd.into()], "");
+                            self.builder.unconditional_branch(next_bb);
+                            self.builder.position_at_end(other_bb);
+                            // A different layout, or the depth bound: the runtime finishes the drop.
+                            let csz_p = unsafe { self.builder.gep(i8_ty, c, &[i64_ty.const_int(4, false)], "drop_csz_p") };
+                            let csz = self.builder.load(i32_ty, csz_p, "drop_csz").into_int_value();
+                            let csz64 = self.builder.int_z_extend(csz, i64_ty, "drop_csz64");
+                            self.builder.call(self.rt.sealed_drop_at_zero, &[c.into(), csz64.into()], "");
+                            self.builder.unconditional_branch(next_bb);
+                        }
+                    }
+                    self.builder.position_at_end(next_bb);
+                }
+            }
+        }
+        let sz_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(4, false)], "drop_sz_p") };
+        let sz = self.builder.load(i32_ty, sz_p, "drop_sz").into_int_value();
+        let sz64 = self.builder.int_z_extend(sz, i64_ty, "drop_sz64");
+        self.builder.call(self.rt.sealed_free, &[p.into(), sz64.into()], "");
+        self.builder.r#return(None);
+
+        if let Some(bb) = saved_bb {
+            self.builder.position_at_end(bb);
+        }
+        Some(f)
+    }
+
     /// Release a TCO param slot's OLD value before the back-edge store overwrites it, guarded by:
     /// (1) `owns_flag` — a bool slot that is true only when the current slot value was produced by
     /// a PRIOR tail iteration (loop-owned), false for the borrowed caller-passed entry param; and
