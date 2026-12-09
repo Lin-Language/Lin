@@ -7616,6 +7616,159 @@ print(toString(app((b: Boolean): Boolean => !b, true)))
 }
 
 #[test]
+fn test_named_callback_specs_do_not_consume_type_budget() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val app = <T>(f: (T) => T, x: T): T => f(x)
+val f0 = (v: Int32): Int32 => v + 0
+val f1 = (v: Int32): Int32 => v + 1
+val f2 = (v: Int32): Int32 => v + 2
+val f3 = (v: Int32): Int32 => v + 3
+val f4 = (v: Int32): Int32 => v + 4
+val f5 = (v: Int32): Int32 => v + 5
+val f6 = (v: Int32): Int32 => v + 6
+val f7 = (v: Int32): Int32 => v + 7
+val f8 = (v: Int32): Int32 => v + 8
+val f9 = (v: Int32): Int32 => v + 9
+val f10 = (v: Int32): Int32 => v + 10
+val f11 = (v: Int32): Int32 => v + 11
+val f12 = (v: Int32): Int32 => v + 12
+val f13 = (v: Int32): Int32 => v + 13
+val f14 = (v: Int32): Int32 => v + 14
+val f15 = (v: Int32): Int32 => v + 15
+val f16 = (v: Int32): Int32 => v + 16
+val f17 = (v: Int32): Int32 => v + 17
+val f18 = (v: Int32): Int32 => v + 18
+val f19 = (v: Int32): Int32 => v + 19
+val f20 = (v: Int32): Int32 => v + 20
+val f21 = (v: Int32): Int32 => v + 21
+val f22 = (v: Int32): Int32 => v + 22
+val f23 = (v: Int32): Int32 => v + 23
+val f24 = (v: Int32): Int32 => v + 24
+val f25 = (v: Int32): Int32 => v + 25
+val f26 = (v: Int32): Int32 => v + 26
+val f27 = (v: Int32): Int32 => v + 27
+val f28 = (v: Int32): Int32 => v + 28
+val f29 = (v: Int32): Int32 => v + 29
+val f30 = (v: Int32): Int32 => v + 30
+val f31 = (v: Int32): Int32 => v + 31
+val f32 = (v: Int32): Int32 => v + 32
+val f33 = (v: Int32): Int32 => v + 33
+val f34 = (v: Int32): Int32 => v + 34
+val f35 = (v: Int32): Int32 => v + 35
+val f36 = (v: Int32): Int32 => v + 36
+val f37 = (v: Int32): Int32 => v + 37
+val f38 = (v: Int32): Int32 => v + 38
+val f39 = (v: Int32): Int32 => v + 39
+val f40 = (v: Int32): Int32 => v + 40
+val f41 = (v: Int32): Int32 => v + 41
+val f42 = (v: Int32): Int32 => v + 42
+val f43 = (v: Int32): Int32 => v + 43
+val f44 = (v: Int32): Int32 => v + 44
+val f45 = (v: Int32): Int32 => v + 45
+val f46 = (v: Int32): Int32 => v + 46
+val f47 = (v: Int32): Int32 => v + 47
+val f48 = (v: Int32): Int32 => v + 48
+val f49 = (v: Int32): Int32 => v + 49
+val f50 = (v: Int32): Int32 => v + 50
+val f51 = (v: Int32): Int32 => v + 51
+val f52 = (v: Int32): Int32 => v + 52
+val f53 = (v: Int32): Int32 => v + 53
+val f54 = (v: Int32): Int32 => v + 54
+val f55 = (v: Int32): Int32 => v + 55
+val f56 = (v: Int32): Int32 => v + 56
+val f57 = (v: Int32): Int32 => v + 57
+val f58 = (v: Int32): Int32 => v + 58
+val f59 = (v: Int32): Int32 => v + 59
+val bang = (s: String): String => "${s}!"
+print(toString(app(f0, 1)))
+print(toString(app(f1, 1)))
+print(toString(app(f2, 1)))
+print(toString(app(f3, 1)))
+print(toString(app(f4, 1)))
+print(toString(app(f5, 1)))
+print(toString(app(f6, 1)))
+print(toString(app(f7, 1)))
+print(toString(app(f8, 1)))
+print(toString(app(f9, 1)))
+print(toString(app(f10, 1)))
+print(toString(app(f11, 1)))
+print(toString(app(f12, 1)))
+print(toString(app(f13, 1)))
+print(toString(app(f14, 1)))
+print(toString(app(f15, 1)))
+print(toString(app(f16, 1)))
+print(toString(app(f17, 1)))
+print(toString(app(f18, 1)))
+print(toString(app(f19, 1)))
+print(toString(app(f20, 1)))
+print(toString(app(f21, 1)))
+print(toString(app(f22, 1)))
+print(toString(app(f23, 1)))
+print(toString(app(f24, 1)))
+print(toString(app(f25, 1)))
+print(toString(app(f26, 1)))
+print(toString(app(f27, 1)))
+print(toString(app(f28, 1)))
+print(toString(app(f29, 1)))
+print(toString(app(f30, 1)))
+print(toString(app(f31, 1)))
+print(toString(app(f32, 1)))
+print(toString(app(f33, 1)))
+print(toString(app(f34, 1)))
+print(toString(app(f35, 1)))
+print(toString(app(f36, 1)))
+print(toString(app(f37, 1)))
+print(toString(app(f38, 1)))
+print(toString(app(f39, 1)))
+print(toString(app(f40, 1)))
+print(toString(app(f41, 1)))
+print(toString(app(f42, 1)))
+print(toString(app(f43, 1)))
+print(toString(app(f44, 1)))
+print(toString(app(f45, 1)))
+print(toString(app(f46, 1)))
+print(toString(app(f47, 1)))
+print(toString(app(f48, 1)))
+print(toString(app(f49, 1)))
+print(toString(app(f50, 1)))
+print(toString(app(f51, 1)))
+print(toString(app(f52, 1)))
+print(toString(app(f53, 1)))
+print(toString(app(f54, 1)))
+print(toString(app(f55, 1)))
+print(toString(app(f56, 1)))
+print(toString(app(f57, 1)))
+print(toString(app(f58, 1)))
+print(toString(app(f59, 1)))
+print(app(bang, "late"))
+"#;
+    let (stderr, out) = run_with_spec_budget(src, "50");
+    assert!(!stderr.contains("specialization budget"), "unexpected budget warning:\n{}", stderr);
+    let mut want: Vec<String> = vec!["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60"].into_iter().map(String::from).collect();
+    want.push("late!".into());
+    assert_eq!(out, want);
+    let ir = build_ir(src);
+    assert!(ir.contains("define internal ptr @\"app$String"), "later type instantiations must still specialise");
+}
+
+#[test]
+fn test_lifted_lambda_in_generic_body_has_no_unresolved_type_variable() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+val applyN = (f: (Int64) => Int64, n: Int64, x: Int64): Int64 => if n <= 0 then x else applyN(f, n - 1, f(x))
+val g = <T>(x: T): Int64 =>
+  applyN((v: Int64): Int64 =>
+    val e: T[] = []
+    v + e.length(), 3, 1)
+print(toString(g(5)))
+print(toString(g("s")))
+"#);
+    assert_eq!(out, vec!["1", "1"]);
+}
+
+#[test]
 fn test_recursive_hof_lambda_chain_is_bounded() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"

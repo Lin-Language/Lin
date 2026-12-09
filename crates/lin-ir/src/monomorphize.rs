@@ -1107,6 +1107,8 @@ fn monomorphize_inner(
         lifted_slots: HashSet::new(),
         lifted_origins: HashMap::new(),
         lambda_spec_count: HashMap::new(),
+        named_spec_count: HashMap::new(),
+        lifted_counter: 0,
         current_source: None,
         current_origin: None,
         local_intrinsics: module.intrinsics.clone(),
@@ -1191,6 +1193,11 @@ fn monomorphize_inner(
         // there removes `f` from that closure's capture set (it now names a top-level symbol).
         if let Some(cb) = &callback_devirt {
             apply_callback_devirt(&mut func, cb, generic_slot, &mut state);
+            if spec_drops_callback_param(&g_name(&state, generic_slot)) {
+                if let TypedExpr::Function { params, .. } = &mut func {
+                    params.remove(cb.param_index);
+                }
+            }
         }
         // Re-monomorphize calls inside the now-concrete body (worklist fixpoint). The calls in a
         // re-homed body were checked in its ORIGIN module (stdlib bodies with `lenient_json`), so
@@ -2037,6 +2044,8 @@ struct MonoState<'a> {
     lifted_slots: HashSet<usize>,
     lifted_origins: HashMap<usize, String>,
     lambda_spec_count: HashMap<usize, usize>,
+    named_spec_count: HashMap<usize, usize>,
+    lifted_counter: usize,
     /// Source function and origin module of the spec body currently being re-rewritten.
     current_source: Option<usize>,
     current_origin: Option<String>,
@@ -2698,20 +2707,34 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             Some(cb) => Some(cb),
                             None => {
                                 let origin = state.generics.get(&gslot).and_then(|g| g.origin.clone());
-                                lift_capture_free_callback(gslot, &params, &body, origin.as_deref(), args, &subs, state)
+                                if call_is_partial_app {
+                                    None
+                                } else {
+                                    lift_capture_free_callback(gslot, &params, &body, origin.as_deref(), args, &subs, state)
+                                }
                             }
                         };
+                        let callback_devirt = callback_within_allowance(state, gslot, &subs, callback_devirt)
+                            .filter(|_| !call_is_partial_app);
                         let key = instantiation_key(gslot, &subs, &callback_devirt);
                         let known = state.specs.contains_key(&key);
                         let count = *state.per_generic_count.get(&gslot).unwrap_or(&0);
                         if known
-                            || callback_devirt.as_ref().is_some_and(|cb| state.lifted_slots.contains(&cb.l_slot))
+                            || callback_devirt.is_some()
                             || count < state.budget
                             || object_never_boxed
                         {
                             let base_name = g_name(state, gslot);
                             let spec_slot = native_spec_slot(state, gslot, &base_name, key, subs.clone(), callback_devirt.clone());
-                            repoint_call_native(expr, &params, &ret_type, &body, &subs, spec_slot, call_is_partial_app);
+                            let dropped = callback_devirt.as_ref().filter(|_| spec_drops_callback_param(&base_name));
+                            if let (Some(cb), TypedExpr::Call { args, .. }) = (dropped, &mut *expr) {
+                                args.remove(cb.param_index);
+                                let mut kept = params.clone();
+                                kept.remove(cb.param_index);
+                                repoint_call_native(expr, &kept, &ret_type, &body, &subs, spec_slot, call_is_partial_app);
+                            } else {
+                                repoint_call_native(expr, &params, &ret_type, &body, &subs, spec_slot, call_is_partial_app);
+                            }
                         } else {
                             // Budget exceeded: fall back to one shared boxed copy of the original.
                             if state.boxed_fallback_used.insert(gslot) {
@@ -2763,16 +2786,25 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         let subs = HashMap::new();
                         let params = params.clone();
                         let body = body.clone();
-                        if let Some(cb) = lift_capture_free_callback(fn_slot, &params, &body, None, args, &subs, state) {
+                        let cb = lift_capture_free_callback(fn_slot, &params, &body, None, args, &subs, state);
+                        if let Some(cb) = callback_within_allowance(state, fn_slot, &subs, cb) {
                             let key = instantiation_key(fn_slot, &subs, &Some(cb.clone()));
-                            let known = state.specs.contains_key(&key);
-                            let count = *state.per_generic_count.get(&fn_slot).unwrap_or(&0);
-                            if known || state.lifted_slots.contains(&cb.l_slot) || count < state.budget {
+                            {
                                 let base_name = g_name(state, fn_slot);
-                                let spec_slot = native_spec_slot(state, fn_slot, &base_name, key, subs, Some(cb));
-                                if let TypedExpr::Call { func, .. } = expr {
-                                    if let TypedExpr::LocalGet { slot, .. } = func.as_mut() {
+                                let spec_slot = native_spec_slot(state, fn_slot, &base_name, key, subs, Some(cb.clone()));
+                                let drops = spec_drops_callback_param(&base_name);
+                                if let TypedExpr::Call { func, args, .. } = expr {
+                                    if let TypedExpr::LocalGet { slot, ty, .. } = func.as_mut() {
                                         *slot = spec_slot;
+                                        if drops {
+                                            if let Type::Function { params: fp, required, .. } = ty {
+                                                fp.remove(cb.param_index);
+                                                *required = (*required).min(fp.len());
+                                            }
+                                        }
+                                    }
+                                    if drops {
+                                        args.remove(cb.param_index);
                                     }
                                 }
                             }
@@ -3141,9 +3173,66 @@ fn module_fn_takes_callback(module: &TypedModule, slot: usize) -> bool {
     })
 }
 
+/// A devirtualised spec drops the now-dead callback parameter, except for `find`/`some`/`every`/
+/// `flatMap`, whose specs the lowerer recognises by name and redirects with the original
+/// (array, callback) call-site arguments.
+fn spec_drops_callback_param(callee: &str) -> bool {
+    !matches!(callee, "find" | "some" | "every" | "flatMap")
+}
+
 /// Cap on distinct lifted-lambda specialisations per callee; these have their own allowance so
 /// ordinary literal-lambda call sites never consume the type-instantiation budget.
 const LAMBDA_SPEC_CAP: usize = 8;
+
+/// Same allowance for specs keyed by a named top-level callback. Once spent, further callbacks reuse
+/// the callee's type-only specialisation.
+const NAMED_SPEC_CAP: usize = 32;
+
+/// `cb` unchanged when its spec already exists or its allowance has room; `None` otherwise.
+fn callback_within_allowance(
+    state: &MonoState<'_>,
+    gslot: usize,
+    subs: &HashMap<u32, Type>,
+    cb: Option<CallbackDevirt>,
+) -> Option<CallbackDevirt> {
+    let cb = cb?;
+    if state.specs.contains_key(&instantiation_key(gslot, subs, &Some(cb.clone()))) {
+        return Some(cb);
+    }
+    if state.lifted_slots.contains(&cb.l_slot) {
+        return Some(cb);
+    }
+    (state.named_spec_count.get(&gslot).copied().unwrap_or(0) < NAMED_SPEC_CAP).then_some(cb)
+}
+
+/// True when any type appearing in `expr` (including declared types of block bindings) still names
+/// a quantified generic type variable.
+fn expr_mentions_generic_tv(expr: &TypedExpr) -> bool {
+    if mentions_generic_tv(&expr.ty()) {
+        return true;
+    }
+    if let TypedExpr::Function { params, ret_type, .. } = expr {
+        if params.iter().any(|p| mentions_generic_tv(&p.ty)) || mentions_generic_tv(ret_type) {
+            return true;
+        }
+    }
+    if let TypedExpr::Block { stmts, .. } = expr {
+        let declared = stmts.iter().any(|st| match st {
+            TypedStmt::Val { ty, .. } | TypedStmt::Var { ty, .. } => mentions_generic_tv(ty),
+            _ => false,
+        });
+        if declared {
+            return true;
+        }
+    }
+    let mut found = false;
+    for_each_child(expr, &mut |c| {
+        if !found {
+            found = expr_mentions_generic_tv(c);
+        }
+    });
+    found
+}
 
 /// `find_callback_devirt`, extended to a capture-free literal lambda argument: the lambda is lifted
 /// to a synthesised top-level function (registered as no-capture) and the argument becomes a bare
@@ -3180,17 +3269,21 @@ fn lift_capture_free_callback(
         {
             continue;
         }
+        if expr_mentions_generic_tv(&args[i]) {
+            continue;
+        }
         let span = *span;
         let slot = state.next_slot;
         state.next_slot += 1;
         let mut lam = std::mem::replace(&mut args[i], TypedExpr::LocalGet { slot, ty: lam_ty.clone(), span });
-        let name = format!("__cblam{}", slot);
-        if let TypedExpr::Function { name: n, .. } = &mut lam {
-            *n = Some(name.clone());
-        }
         state.no_capture_fn_slots.insert(slot, lam_ty.clone());
         match find_callback_devirt(params, body, gslot, origin, args, subs, state) {
             Some(cb) if cb.param_index == i => {
+                let name = format!("{}__cblam{}", g_name(state, gslot), state.lifted_counter);
+                state.lifted_counter += 1;
+                if let TypedExpr::Function { name: n, .. } = &mut lam {
+                    *n = Some(name.clone());
+                }
                 state.lifted_slots.insert(slot);
                 if let Some(path) = &state.current_origin {
                     state.lifted_origins.insert(slot, path.clone());
@@ -3252,12 +3345,15 @@ fn native_spec_slot(
         name = format!("{}__g{}", name, gslot);
     }
     let lambda_keyed = callback_devirt.as_ref().is_some_and(|cb| state.lifted_slots.contains(&cb.l_slot));
+    let callback_keyed = callback_devirt.is_some();
     state.specs.insert(
         key.clone(),
         SpecInfo { generic_slot: gslot, slot: s, name, subs, callback_devirt },
     );
     if lambda_keyed {
         *state.lambda_spec_count.entry(gslot).or_insert(0) += 1;
+    } else if callback_keyed {
+        *state.named_spec_count.entry(gslot).or_insert(0) += 1;
     } else {
         *state.per_generic_count.entry(gslot).or_insert(0) += 1;
     }
