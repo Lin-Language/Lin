@@ -9193,6 +9193,11 @@ print(toString(n))
 /// Build `source` against the leak-count runtime and return its `live_allocs`, or `None` when that
 /// runtime has not been built (`scripts/build-leakcount-runtime.sh`).
 fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
+    live_allocs_with_leak_runtime_env(source, tag, &[])
+}
+
+/// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_NO_LOWERER_RC=1`).
+fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
     let ws = workspace_root();
     let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
     if !rt.exists() {
@@ -9205,6 +9210,7 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .env("LIN_RUNTIME_LIB", &rt)
+        .envs(env.iter().copied())
         .current_dir(&ws)
         .output()
         .expect("failed to invoke lin");
@@ -49771,11 +49777,13 @@ range(0, {n}).for(i =>
 print(t)
 print(j)
 "#);
-    let (Some(a), Some(b)) = (
-        live_allocs_with_leak_runtime(&prog(10), "rest_max_a"),
-        live_allocs_with_leak_runtime(&prog(400), "rest_max_b"),
-    ) else {
-        return;
-    };
-    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_max_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("rest_max_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
 }
