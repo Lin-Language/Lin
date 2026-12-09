@@ -1864,3 +1864,139 @@ fn a_retained_field_read_live_across_a_call_in_a_loop_keeps_its_pair() {
     assert_eq!(count_of(f, |i| matches!(i, Instruction::Retain { val: Temp(2), .. })), 1, "{f:#?}");
     assert_eq!(count_of(f, |i| matches!(i, Instruction::Release { val: Temp(2), .. })), 1, "{f:#?}");
 }
+
+fn rec_x() -> Type {
+    let mut rf = indexmap::IndexMap::new();
+    rf.insert("x".to_string(), Type::Int64);
+    Type::Object { fields: rf, sealed: true, name: None }
+}
+
+fn run_stats(mut f: LinFunction) -> (LinFunction, Stats) {
+    let mut stats = Stats::default();
+    run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
+    (f, stats)
+}
+
+/// `Null` into a nullable record is the null pointer (no count), and a nullable record coerced to `Null` only reads its
+/// source: both classes are taken, the owned record is released after the read and the null moves into the return.
+#[test]
+fn null_crossings_of_a_nullable_record_are_taken() {
+    let nr = Type::Union(vec![rec_x(), Type::Null]);
+    let (f, stats) = run_stats(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: nr.clone() },
+                Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: nr.clone(), to_ty: Type::Null },
+                Instruction::Const { dst: Temp(2), val: Const::Null },
+                Instruction::Coerce { dst: Temp(3), src: Temp(2), from_ty: Type::Null, to_ty: nr.clone() },
+            ],
+            Terminator::Return(Some(Temp(3))),
+        )],
+        vec![],
+        vec![(Temp(0), nr.clone()), (Temp(1), Type::Null), (Temp(2), Type::Null), (Temp(3), nr.clone())],
+        nr.clone(),
+    ));
+    assert!(!stats.reasons.contains_key("conversion"), "{:?}", stats.reasons);
+    assert!(f.rc_taken.contains(&Temp(0)) && f.rc_taken.contains(&Temp(3)), "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 1), "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// A boxed `Named("T")` (an element read out of a `T[]` with boxed elements) coerced into its sealed record `T`: codegen
+/// projects a fresh struct (or retains the record a `TAG_RECORD` box holds), so the result is owned and the box only read.
+#[test]
+fn a_boxed_named_record_projected_into_its_record_is_owned() {
+    let named = Type::Named("T".into());
+    let rec = rec_x();
+    assert!(crate::lower::convert(&named, &rec).is_none(), "the type table calls it the identity");
+    let (f, stats) = run_stats(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: named.clone() },
+                Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: named.clone(), to_ty: rec.clone() },
+                Instruction::Call { dst: Temp(2), callee: CallTarget::Direct(FuncId(6)), args: vec![Temp(1)], ret_ty: Type::Int64 },
+            ],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![],
+        vec![(Temp(0), named.clone()), (Temp(1), rec.clone()), (Temp(2), Type::Int64)],
+        Type::Int64,
+    ));
+    assert!(!stats.reasons.contains_key("conversion"), "{:?}", stats.reasons);
+    assert!(f.rc_taken.contains(&Temp(1)), "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 2), "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// A `*SumNode` materialised into a map (`SumReproject`) is a fresh +1 of a borrowed node; an unsealed object projected
+/// into a nullable sum (`NullableSumConv`) is a fresh node of a borrowed object.
+#[test]
+fn sum_node_and_nullable_sum_projections_are_owned() {
+    let sum = Type::Union(vec![variant("num", ("v", Type::Int64)), variant("neg", ("x", Type::Int64))]);
+    let map = Type::Map { key: Box::new(Type::Str), value: Box::new(any_val()), name: None };
+    assert_eq!(crate::lower::convert(&sum, &map).map(|p| p.kind), Some(crate::lower::ConvKind::SumReproject));
+    let mut f = func(
+        vec![blk(0, vec![Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: sum.clone(), to_ty: map.clone() }], Terminator::Return(Some(Temp(1))))],
+        vec![(Temp(0), sum.clone())],
+        vec![(Temp(1), map.clone())],
+        map.clone(),
+    );
+    f.repr = vec![crate::repr::Repr::Packed(crate::repr::Layout::SumNode { sum_ty: sum.clone() }), crate::repr::Repr::boxed_opaque()];
+    let (f, stats) = run_stats(f);
+    assert!(!stats.reasons.contains_key("conversion"), "{:?}", stats.reasons);
+    assert!(f.rc_taken.contains(&Temp(1)), "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
+    assert_exact_clean(&f);
+
+    let ns = Type::Union(vec![variant("num", ("v", Type::Int64)), variant("neg", ("x", Type::Int64)), Type::Null]);
+    let mut of = indexmap::IndexMap::new();
+    of.insert("k".to_string(), Type::StrLit("num".into()));
+    of.insert("v".to_string(), Type::Int64);
+    let obj = Type::Object { fields: of, sealed: false, name: None };
+    assert_eq!(crate::lower::convert(&obj, &ns).map(|p| p.kind), Some(crate::lower::ConvKind::NullableSumConv));
+    let (f, stats) = run_stats(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: obj.clone() },
+                Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: obj.clone(), to_ty: ns.clone() },
+            ],
+            Terminator::Return(Some(Temp(1))),
+        )],
+        vec![],
+        vec![(Temp(0), obj.clone()), (Temp(1), ns.clone())],
+        ns.clone(),
+    ));
+    assert!(!stats.reasons.contains_key("conversion"), "{:?}", stats.reasons);
+    assert!(f.rc_taken.contains(&Temp(0)) && f.rc_taken.contains(&Temp(1)), "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 1), "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// A `Named("T") | Null` whose alias resolves to a sealed record is the raw nullable `*T` (`classify::named_nullable_is_raw`):
+/// both passes count it like an inline `T | Null`, so an unused owned one is taken and released where it is made.
+#[test]
+fn a_raw_named_nullable_record_is_counted_like_a_nullable_record() {
+    let rec = rec_x();
+    assert!(Type::register_record_alias("Rec511", &rec));
+    let nn = Type::Union(vec![Type::Named("Rec511".into()), Type::Null]);
+    assert!(lin_check::classify::named_nullable_is_raw(&nn));
+    let mut f = func(
+        vec![blk(
+            0,
+            vec![Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(5)), args: vec![], ret_ty: nn.clone() }, Instruction::Const { dst: Temp(1), val: Const::Int(0, Type::Int64) }],
+            Terminator::Return(Some(Temp(1))),
+        )],
+        vec![],
+        vec![(Temp(0), nn.clone()), (Temp(1), Type::Int64)],
+        Type::Int64,
+    );
+    let fields = Type::nullable_record_fields(&nn).unwrap();
+    f.repr = vec![crate::repr::Repr::Packed(crate::repr::Layout::NullableRecord { fields }), crate::repr::Repr::boxed_opaque()];
+    let (f, _) = run_stats(f);
+    assert!(f.rc_taken.contains(&Temp(0)), "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 1), "{f:#?}");
+    assert_exact_clean(&f);
+}
