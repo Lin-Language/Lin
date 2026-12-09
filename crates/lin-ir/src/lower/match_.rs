@@ -1670,7 +1670,7 @@ pub(crate) fn lower_object_pattern_test(
     builder.emit(Instruction::HasPattern {
         dst: cond,
         val: actual_scrut,
-        pattern: HasDesc { required_fields },
+        pattern: HasDesc { required_fields, require_object: matches!(tp, TypedPattern::Object { .. }) },
     });
     // For object fields with a value constraint (e.g. `{ "type": "success" }`), also require
     // scrut[key] == literal, AND-ed into the condition. The transient comparison temps (boxed

@@ -260,7 +260,7 @@ impl<'ctx> Codegen<'ctx> {
         // No required field (`has {}`, or an `is { "f": f }` whose every field is nullable and so
         // irrefutable): the value must still be an object. An all-true fold matched any value, a
         // `String` included (#571).
-        if pattern.required_fields.is_empty() {
+        if pattern.require_object && pattern.required_fields.is_empty() {
             let tag = self.builder.call(self.rt.get_tag, &[val.into()], "ir_has_tag").try_as_basic_value().unwrap_basic().into_int_value();
             let eq_rec = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_RECORD as u64, false), "has_is_rec");
             let eq_map = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_MAP as u64, false), "has_is_map");
