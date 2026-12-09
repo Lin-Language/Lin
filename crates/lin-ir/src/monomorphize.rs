@@ -3653,7 +3653,13 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     let set_was_generic = matches!(expr, TypedExpr::LocalSet { ty: Type::TypeVar(_), .. });
     match expr {
         TypedExpr::IntLit(v, ty, span) => {
+            let adopted = matches!(ty, Type::TypeVar(id) if *id != u32::MAX);
             *ty = subst_type(ty, subs);
+            // At a non-numeric instantiation of its var (`Number = AnyVal`, a boxed wildcard) an
+            // adopted literal goes back to the plain `Int32` it would have been without adoption.
+            if adopted && !ty.is_numeric() {
+                *ty = Type::Int32;
+            }
             // An integer literal that adopted a `Number` var (`if x > 0 then x else 0`, a `reduce`
             // seed) is a float constant at a float instantiation: lowering emits an `IntLit` as an
             // integer constant whatever its type.

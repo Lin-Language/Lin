@@ -49464,6 +49464,30 @@ print(g(max))
     assert_eq!(run(src), vec!["0", "127", "1", "0"]);
 }
 
+/// #525 re-review: at `Number = AnyVal` an adopted literal (operand, branch, reduce seed) stays a
+/// plain `Int32` constant instead of a boxed-typed literal (an LLVM call-signature mismatch).
+#[test]
+fn test_generic_number_adopted_literals_at_anyval() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { reduce } from "std/iter"
+val pos = (x: Number) => if x > 0 then x else 0
+val inc = (n: Number) =>
+  var acc = n
+  acc = acc + 1
+  acc
+val sh = (n: Number) => n << 1
+val sum = (xs: Number[]) => xs.reduce(0, (a, b, k) => a + b)
+val d: AnyVal = 14
+val ds: AnyVal[] = [1, 2]
+print(toString(pos(d)))
+print(toString(inc(d)))
+print(toString(sh(d)))
+print(toString(sum(ds)))
+"#;
+    assert_eq!(run(src), vec!["14", "15", "28", "3"]);
+}
+
 /// #525 review: diagnostics never show internal type-variable ids.
 #[test]
 fn test_generic_diagnostics_do_not_leak_type_var_ids() {
