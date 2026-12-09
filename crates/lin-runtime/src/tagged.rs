@@ -686,16 +686,26 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
 }
 
 /// `sortBy` key comparison of elements `i` and `j` of the boxed key array `keys` (std/array), with no
-/// per-comparison allocation. Same order as `lin_tagged_sort_cmp`; `keys` is only read.
+/// per-comparison allocation. Same order as `lin_tagged_sort_cmp`; `keys` is only read. Faults on an
+/// out-of-range index and on a packed record-element key array, which has no key order (object keys
+/// are rejected at the `sortBy` call site; reaching one here must not silently compare equal).
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_elem_sort_cmp(keys: *const u8, i: i32, j: i32) -> i32 {
     let tv = keys as *const TaggedVal;
     if tv.is_null() || (*tv).tag != TAG_ARRAY {
-        return 0;
+        crate::fault::runtime_fault("sortBy: key array is not an array");
     }
     let arr = (*tv).payload as *const crate::array::LinArray;
     if arr.is_null() {
-        return 0;
+        crate::fault::runtime_fault("sortBy: key array is null");
+    }
+    let et = (*arr).elem_tag;
+    if et == crate::array::SEALED_ARRAY_TAG || et == crate::array::SEALED_PTR_ARRAY_TAG {
+        crate::fault::runtime_fault("sortBy: record keys cannot be ordered");
+    }
+    let len = (*arr).len as i64;
+    if i < 0 || j < 0 || i as i64 >= len || j as i64 >= len {
+        crate::fault::runtime_fault("sortBy: key index out of bounds");
     }
     let a = sort_elem(arr, i as usize);
     let b = sort_elem(arr, j as usize);

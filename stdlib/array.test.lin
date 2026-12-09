@@ -773,6 +773,45 @@ val s = suite("std/array", [
     ]
   ),
 
+  test("minBy and maxBy evaluate the key function once per element", () =>
+    var calls = 0
+    val xs = [4, 2, 9, 2]
+    val lo = xs.minBy(x =>
+      calls = calls + 1
+      x
+    )
+    val afterMin = calls
+    val hi = xs.maxBy(x =>
+      calls = calls + 1
+      x
+    )
+    [
+      expect(lo).toBe(2),
+      expect(hi).toBe(9),
+      expect(afterMin).toBe(4),
+      expect(calls).toBe(8)
+    ]
+  ),
+
+  test("sortBy orders tuple, flat-array, String, Float64 and narrow-int keys", () =>
+    val pairs: [String, Int32][] = [["b", 2], ["a", 9], ["b", 1]]
+    val lists: Int32[][] = [[2, 1], [1, 9], [2]]
+    val names = ["pear", "fig", "apple", "fig"]
+    val nan = 0.0 / 0.0
+    val floats = [2.5, nan, -1.5, 0.5]
+    val bytes: UInt8[] = [200, 3, 90]
+    val sortedFloats = floats.sortBy(f => f)
+    [
+      expect(pairs.sortBy(p => p).toString()).toBe("[[\"a\", 9], [\"b\", 1], [\"b\", 2]]"),
+      expect(lists.sortBy(l => l).toString()).toBe("[[1, 9], [2], [2, 1]]"),
+      expect(names.sortBy(n => n).toString()).toBe("[\"apple\", \"fig\", \"fig\", \"pear\"]"),
+      expect(sortedFloats[0]).toBe(-1.5),
+      expect(sortedFloats[2]).toBe(2.5),
+      expect(sortedFloats[3] == sortedFloats[3]).toBe(false),
+      expect(bytes.sortBy(b => b).toString()).toBe("[3, 90, 200]")
+    ]
+  ),
+
   test("range 2-arg fast path unchanged", () =>
     val result: Int32[] = []
     range(0, 5).for(x => result.push(x))

@@ -24,7 +24,7 @@ import foreign "lin-runtime"
 // functions below that need them internally (reverse/partition/zip/unique/chunk/sort/scan/groupBy/
 // countBy) import them back here. std/array is the HIGHER-LEVEL module: std/iter must NOT import
 // from std/array (avoids an array->iter->array import cycle).
-import { for, take, concat, reduce, map } from "std/iter"
+import { for, take, concat, reduce } from "std/iter"
 
 // Append `item` to the end of `arr`, mutating it in place. The primitive for building up an
 // accumulator (`val acc: Int32[] = []; xs.for(x => acc.push(x))`).
@@ -477,13 +477,16 @@ export val max = <T>(arr: T[]): T =>
 export val minBy = <T>(arr: T[], keyFn: (T) => Number): T =>
   var best = arr[0]
   var bestKey = keyFn(best)
-  arr.for(x =>
-    val k = keyFn(x)
-    if k < bestKey then
-      best = x
-      bestKey = k
-    else
+  arr.for((x, i) =>
+    if i == 0 then
       null
+    else
+      val k = keyFn(x)
+      if k < bestKey then
+        best = x
+        bestKey = k
+      else
+        null
   )
   best
 
@@ -495,13 +498,16 @@ export val minBy = <T>(arr: T[], keyFn: (T) => Number): T =>
 export val maxBy = <T>(arr: T[], keyFn: (T) => Number): T =>
   var best = arr[0]
   var bestKey = keyFn(best)
-  arr.for(x =>
-    val k = keyFn(x)
-    if k > bestKey then
-      best = x
-      bestKey = k
-    else
+  arr.for((x, i) =>
+    if i == 0 then
       null
+    else
+      val k = keyFn(x)
+      if k > bestKey then
+        best = x
+        bestKey = k
+      else
+        null
   )
   best
 
