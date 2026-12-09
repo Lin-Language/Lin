@@ -50030,3 +50030,63 @@ range(0, 3).for(i =>
         assert_eq!(output, expected);
     }
 }
+
+// #561: `m[k] ?? { "b": 0 }` merges the record read out of the map with a fallback literal in one phi. Escape analysis
+// put both in one carry class, stack-allocated the literal and deleted every retain/release on the class, including the
+// release the map read needs: one record leaked per hit. A class with a member some other instruction defined now
+// escapes. Live allocations must not grow with the iteration count, with or without the lowerer's RC.
+#[test]
+fn test_nullable_record_read_with_literal_fallback_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+val get = (m: {{ String: {{ "b": Int32 }} | Null }}, k: String): Int32 =>
+  val v = m[k] ?? {{ "b": 0 }}
+  v["b"]
+val m: {{ String: {{ "b": Int32 }} | Null }} = {{ "k": {{ "b": 7 }} }}
+var t = 0
+range(0, {n}).for(i =>
+  t = t + get(m, "k") + get(m, "z")
+)
+print(t)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["21"]);
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("nr_fallback_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("nr_fallback_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// `it[1][2]` over `type ITree = { Int32: ITree }`: the inner read goes through the `{ Int32: ITree } | Null` box to the
+// map's slot (`lin_map_get_int`, borrowed: `index_result_convention`). Codegen cloned that slot and the lowerer cloned
+// it again, leaking one box per read. With the lowerer's RC stripped, the outer read's clone was never released.
+#[test]
+fn test_int_keyed_map_read_through_union_box_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type ITree = {{ Int32: ITree }}
+val it: ITree = {{ 1: {{ 2: {{}}, 3: {{ 4: {{}} }} }} }}
+var t = 0
+range(0, {n}).for(i =>
+  val a = it[1][2]
+  val b = it[1][5]
+  t = t + (if a == null then 0 else 1) + (if b == null then 1 else 0)
+)
+print(t)
+print(it[1][3])
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["6", r#"{"4": {}}"#]);
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("itree_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("itree_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
