@@ -478,7 +478,7 @@ fn sum_read_out_of_non_sum(result_ty: &Type, container_ty: &Type, field: &str) -
 /// modelled; a read out of one it does not (a sum node, say) is left to the lowerer, as before nullable records were
 /// classes: pinning it here would add a retain and a release the lowerer's borrow never paid.
 fn is_nullable_record(ty: &Type) -> bool {
-    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::NullableRecord)
+    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::NullableRecord) || lin_check::classify::named_nullable_is_raw(ty)
 }
 
 /// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records, maps, closures),
@@ -486,7 +486,10 @@ fn is_nullable_record(ty: &Type) -> bool {
 /// lowerer for now.
 fn managed_ty(ty: &Type) -> bool {
     let c = lin_check::classify::classify(ty);
-    c.is_plain_rc() || matches!(c, lin_check::classify::TypeClass::NullableRecord | lin_check::classify::TypeClass::NullableSum | lin_check::classify::TypeClass::Sum)
+    c.is_plain_rc()
+        || matches!(c, lin_check::classify::TypeClass::NullableRecord | lin_check::classify::TypeClass::NullableSum | lin_check::classify::TypeClass::Sum)
+        // the raw `Named("T") | Null` (the alias resolves to a sealed record): the same nullable `*T` as `T | Null`
+        || lin_check::classify::named_nullable_is_raw(ty)
 }
 
 fn ty_of(func: &LinFunction, t: Temp) -> Type {
@@ -500,7 +503,7 @@ fn is_rc(func: &LinFunction, t: Temp) -> bool {
 /// A temp that is a boxed union (`TaggedVal*`) with a heap-capable payload: the same temps `rc_exact` gives a count.
 /// The pass models its ownership as two tokens, the 16-byte SHELL and the PAYLOAD reference (see [`Class::ukind`]).
 fn is_union(func: &LinFunction, t: Temp) -> bool {
-    func.temp_types.get(&t).is_some_and(|ty| !crate::ir::is_concrete_rc_ty(ty)) && crate::rc_exact::is_tracked_temp(func, t)
+    func.temp_types.get(&t).is_some_and(|ty| !crate::rc_exact::counted_rc_ty(ty)) && crate::rc_exact::is_tracked_temp(func, t)
 }
 
 /// A temp the pass can make a class of: a plain managed heap pointer or a boxed union.
