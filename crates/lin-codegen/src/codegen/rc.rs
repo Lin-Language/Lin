@@ -11,8 +11,7 @@ use super::types::{FieldSlot, PtrSlot};
 // Kept in lockstep: any change to the runtime constant requires a matching change here.
 const IMMORTAL_RC: u32 = 0x8000_0000;
 
-/// Mirrors `lin_runtime::sumnode::MAX_DROP_DEPTH`.
-const MAX_DROP_DEPTH: u32 = 64;
+use lin_common::tags::MAX_DROP_DEPTH;
 
 impl<'ctx> Codegen<'ctx> {
     // ── Inline RC retain ───────────────────────────────────────────────────────────────────────────
@@ -187,6 +186,13 @@ impl<'ctx> Codegen<'ctx> {
     /// Inline release of one owned reference to a `*SumNode` of sum type `sum_ty` (null-, zero-rc- and
     /// IMMORTAL-safe). At zero it calls the generated `__dropS_*` function.
     pub(crate) fn emit_sumnode_release_inline(&mut self, ptr: PointerValue<'ctx>, sum_ty: &Type) {
+        self.emit_sumnode_release_inline_at(ptr, sum_ty, None);
+    }
+
+    /// [`Self::emit_sumnode_release_inline`] for a node at drop depth `depth` (its own depth, as seen
+    /// from an enclosing generated drop function; `None` starts a fresh walk at 0). At the depth bound
+    /// the node is handed to the iterative runtime path.
+    pub(crate) fn emit_sumnode_release_inline_at(&mut self, ptr: PointerValue<'ctx>, sum_ty: &Type, depth: Option<inkwell::values::IntValue<'ctx>>) {
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
         let zero32 = i32_ty.const_zero();
@@ -216,9 +222,26 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(zero_bb);
         match self.sumnode_drop_fn(sum_ty) {
-            Some(drop_fn) => {
-                self.builder.call(drop_fn, &[ptr.into(), zero32.into()], "");
-            }
+            Some(drop_fn) => match depth {
+                None => {
+                    self.builder.call(drop_fn, &[ptr.into(), zero32.into()], "");
+                }
+                Some(d) => {
+                    let shallow_bb = self.context.append_basic_block(llvm_fn, "snrel_shallow");
+                    let deep_bb = self.context.append_basic_block(llvm_fn, "snrel_deep");
+                    let join_bb = self.context.append_basic_block(llvm_fn, "snrel_join");
+                    let max_depth = i32_ty.const_int(MAX_DROP_DEPTH as u64, false);
+                    let below = self.builder.int_compare(IntPredicate::ULT, d, max_depth, "snrel_below");
+                    self.builder.conditional_branch(below, shallow_bb, deep_bb);
+                    self.builder.position_at_end(shallow_bb);
+                    self.builder.call(drop_fn, &[ptr.into(), d.into()], "");
+                    self.builder.unconditional_branch(join_bb);
+                    self.builder.position_at_end(deep_bb);
+                    self.builder.call(self.rt.sumnode_release_deep, &[ptr.into()], "");
+                    self.builder.unconditional_branch(join_bb);
+                    self.builder.position_at_end(join_bb);
+                }
+            },
             None => {
                 let own_desc = self.sumnode_descriptor(sum_ty);
                 self.emit_guarded_free(ptr, own_desc, self.rt.sumnode_free, self.rt.sumnode_release_deep, false);
@@ -274,8 +297,9 @@ impl<'ctx> Codegen<'ctx> {
         let p = f.get_nth_param(0).unwrap().into_pointer_value();
         let depth = f.get_nth_param(1).unwrap().into_int_value();
         let max_depth = i32_ty.const_int(MAX_DROP_DEPTH as u64, false);
-        let release_self = self.get_or_declare_fn("lin_sumnode_release_self", void_ty.fn_type(&[ptr_ty.into()], false));
-        let sealed_release_self = self.get_or_declare_fn("lin_sealed_release_self", void_ty.fn_type(&[ptr_ty.into()], false));
+        let release_depth = self.get_or_declare_fn("lin_sumnode_release_depth", void_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false));
+        let sealed_release_depth = self.get_or_declare_fn("lin_sealed_release_depth", void_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false));
+        let child_depth = self.builder.int_add(depth, i32_ty.const_int(1, false), "dropS_cd");
 
         let body_bb = self.context.append_basic_block(f, "dropS_body");
         let fallback_bb = self.context.append_basic_block(f, "dropS_fallback");
@@ -310,9 +334,9 @@ impl<'ctx> Codegen<'ctx> {
                 match *kind {
                     Self::KIND_STRING => { self.builder.call(self.rt.string_release, &[v.into()], ""); }
                     Self::KIND_ARRAY => { self.builder.call(self.rt.array_release, &[v.into()], ""); }
-                    Self::KIND_SEALED => { self.builder.call(sealed_release_self, &[v.into()], ""); }
-                    _ if !*recursive => { self.builder.call(release_self, &[v.into()], ""); }
-                    _ => {
+                    Self::KIND_SEALED => { self.builder.call(sealed_release_depth, &[v.into(), child_depth.into()], ""); }
+                    Self::KIND_SUMNODE if !*recursive => { self.builder.call(release_depth, &[v.into(), child_depth.into()], ""); }
+                    Self::KIND_SUMNODE => {
                         let nn_bb = self.context.append_basic_block(f, "dropS_nn");
                         let live_bb = self.context.append_basic_block(f, "dropS_live");
                         let zero_bb = self.context.append_basic_block(f, "dropS_zero");
@@ -349,6 +373,7 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.unconditional_branch(next_bb);
                         self.builder.position_at_end(next_bb);
                     }
+                    other => unreachable!("sum-node descriptor kind {other} is not a sum-node heap kind"),
                 }
             }
             self.builder.unconditional_branch(free_bb);
@@ -459,7 +484,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(self.rt.sealed_drop_at_zero, &[p.into(), fb_size.into()], "");
         self.builder.r#return(None);
         self.builder.position_at_end(body_bb);
-        let sumnode_release_self = self.get_or_declare_fn("lin_sumnode_release_self", void_ty.fn_type(&[ptr_ty.into()], false));
+        let sumnode_release_depth = self.get_or_declare_fn("lin_sumnode_release_depth", void_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false));
         for ((off, slot, fty), child) in slots.iter().zip(&children) {
             let slot_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(*off, false)], "drop_slot") };
             match slot {
@@ -481,9 +506,10 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 FieldSlot::Ptr(PtrSlot::SumNode) => {
                     let v = self.builder.load(ptr_ty, slot_p, "drop_v").into_pointer_value();
+                    let child_depth = self.builder.int_add(depth, i32_ty.const_int(1, false), "drop_cd");
                     match Self::sealed_slot_sum_type(fty) {
-                        Some(sum_ty) => self.emit_sumnode_release_inline(v, &sum_ty),
-                        None => { self.builder.call(sumnode_release_self, &[v.into()], ""); }
+                        Some(sum_ty) => self.emit_sumnode_release_inline_at(v, &sum_ty, Some(child_depth)),
+                        None => { self.builder.call(sumnode_release_depth, &[v.into(), child_depth.into()], ""); }
                     }
                 }
                 FieldSlot::Ptr(PtrSlot::Sealed) => {
@@ -535,16 +561,22 @@ impl<'ctx> Codegen<'ctx> {
                             let cdesc = self.builder.load(ptr_ty, cdesc_p, "drop_cdesc").into_pointer_value();
                             let same = self.builder.int_compare(IntPredicate::EQ, cdesc, own_desc, "drop_samedesc");
                             let below = self.builder.int_compare(IntPredicate::ULT, depth, max_depth, "drop_below");
-                            let rec = self.builder.and(same, below, "drop_rec");
+                            let same_bb = self.context.append_basic_block(f, "drop_same");
                             let rec_bb = self.context.append_basic_block(f, "drop_selfrec");
+                            let bound_bb = self.context.append_basic_block(f, "drop_bound");
                             let other_bb = self.context.append_basic_block(f, "drop_other");
-                            self.builder.conditional_branch(rec, rec_bb, other_bb);
+                            self.builder.conditional_branch(same, same_bb, other_bb);
+                            self.builder.position_at_end(same_bb);
+                            self.builder.conditional_branch(below, rec_bb, bound_bb);
                             self.builder.position_at_end(rec_bb);
                             let nd = self.builder.int_add(depth, i32_ty.const_int(1, false), "drop_nd");
                             self.builder.call(f, &[c.into(), nd.into()], "");
                             self.builder.unconditional_branch(next_bb);
+                            self.builder.position_at_end(bound_bb);
+                            self.builder.call(self.rt.sealed_release_deep, &[c.into()], "");
+                            self.builder.unconditional_branch(next_bb);
                             self.builder.position_at_end(other_bb);
-                            // A different layout, or the depth bound: the runtime finishes the drop.
+                            // A different layout: the runtime finishes the drop by the block's own descriptor.
                             let csz_p = unsafe { self.builder.gep(i8_ty, c, &[i64_ty.const_int(4, false)], "drop_csz_p") };
                             let csz = self.builder.load(i32_ty, csz_p, "drop_csz").into_int_value();
                             let csz64 = self.builder.int_z_extend(csz, i64_ty, "drop_csz64");

@@ -161,3 +161,7 @@ pub const RUNTIME_RECORD_FFI: &[(&str, usize)] = &[
     ("lin_process_shell", 1),
     ("lin_os_mem_info", 0),
 ];
+
+/// Maximum direct-recursion depth of a recursive-child drop (sum nodes and sealed records), shared by
+/// the runtime's drop walks and the generated per-type drop functions.
+pub const MAX_DROP_DEPTH: u32 = 64;

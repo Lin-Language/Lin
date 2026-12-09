@@ -417,6 +417,28 @@ pub unsafe extern "C" fn lin_sealed_drop_at_zero(ptr: *mut u8, size: usize) {
     drop_rec(ptr, size, 0);
 }
 
+/// Release one reference to a sealed record that sits at drop depth `depth` inside a generated drop
+/// walk, continuing the depth count so a chain alternating records and sum nodes stays bounded.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_release_depth(ptr: *mut u8, depth: u32) {
+    if ptr.is_null() {
+        return;
+    }
+    let rc = ptr as *mut u32;
+    if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
+        return;
+    }
+    *rc -= 1;
+    if *rc == 0 {
+        let size = *((ptr as *const u32).add(1)) as usize;
+        if depth < crate::sumnode::MAX_DROP_DEPTH {
+            drop_rec(ptr, size, depth);
+        } else {
+            release_deep(ptr, size);
+        }
+    }
+}
+
 /// Free a sealed block whose rc is already zero and whose heap fields are already released
 /// (generated per-type drop functions; the all-scalar at-zero path).
 #[no_mangle]
