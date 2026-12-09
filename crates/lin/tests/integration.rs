@@ -49496,6 +49496,7 @@ fn test_asan_missing_runtime_is_an_error() {
     .unwrap();
     let out = lin_cmd()
         .env("LIN_SANITIZE", "address")
+        .env_remove("LIN_RUNTIME_LIB")
         .env(
             "LIN_ASAN_RUNTIME_LIB",
             dir.join("nonexistent/liblin_runtime.a"),

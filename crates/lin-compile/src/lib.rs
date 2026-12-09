@@ -2382,9 +2382,21 @@ Run scripts/build-asan-runtime.sh from the Lin repo (or set LIN_ASAN_RUNTIME_LIB
 }
 
 fn find_runtime_lib() -> Result<Option<PathBuf>, CompileError> {
-    // 0a. LIN_SANITIZE=address: the ASan runtime always wins (LIN_RUNTIME_LIB is ignored) and its
-    //     absence is an error, never a silent fall-through to the uninstrumented archive.
+    // 0a. LIN_SANITIZE=address: an explicit LIN_RUNTIME_LIB still wins (deliberate choice, e.g. the
+    //     leak-count runtime); if it is set but missing that is an error. Otherwise the ASan runtime
+    //     is required: its absence is an error, never a silent fall-through to the uninstrumented
+    //     archive.
     if sanitize_address_enabled() {
+        if let Ok(p) = std::env::var("LIN_RUNTIME_LIB") {
+            let path = PathBuf::from(&p);
+            if path.exists() {
+                return Ok(Some(path));
+            }
+            return Err(CompileError::Link(format!(
+                "LIN_SANITIZE=address: LIN_RUNTIME_LIB={} does not exist",
+                p
+            )));
+        }
         return find_asan_runtime_lib().map(Some);
     }
     Ok(find_runtime_lib_default())
