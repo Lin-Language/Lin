@@ -2622,6 +2622,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }
+            // An open-object element read out of an array is unboxed into a FRESH +1 map
+            // (`rc_exact::array_open_object_elem_read`): no retain of its own.
+            if is_rc_type(result_type) && crate::rc_exact::array_open_object_elem_read(&obj_ty_for_nr, result_type) {
+                builder.register_owned(dst, result_type.clone());
+                return dst;
+            }
             if is_rc_type(result_type) {
                 if !(union_str_key_owned && !is_sealed_scalar_repr(result_type)) {
                     builder.emit(Instruction::Retain { val: dst, ty: result_type.clone() });
