@@ -49653,6 +49653,162 @@ range(0, {n}).for(i => count(conv(l), 0) + count(conv(mk(i, l)), 0))
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+/// #547: a record literal's recursive `Named | Null` field built from an `if` over two differently ordered
+/// record aliases (`Node | Null` and `NodeR | Null`, merged into a boxed `Node | Null | NodeR`) is projected
+/// into the field's `Node` layout. The boxed merge value was stored as the raw struct pointer: garbage
+/// output and a heap-buffer-overflow. Both arms, under ASan with leak detection.
+#[test]
+fn test_record_field_from_if_of_reordered_recursive_aliases() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "v": Int32, "name": String, "next": NodeR | Null }
+val ga: Node = { "name": "a", "next": { "name": "a2", "next": null, "v": 2 }, "v": 1 }
+val gb: NodeR = { "v": 3, "name": "b", "next": { "v": 4, "name": "b2", "next": null } }
+val wrap2 = (a: Node, b: NodeR, c: Boolean): Node => { "name": "w", "next": if c then a["next"] else b["next"], "v": 0 }
+val show = (w: Node): String =>
+  val n = w["next"]
+  if n == null then "nil" else "${w["name"]}:${n["name"]}/${n["v"]}"
+range(0, 2).for(i =>
+  print(show(wrap2(ga, gb, true)))
+  print(show(wrap2(ga, gb, false))))
+"#;
+    let expected = vec!["w:a2/2", "w:b2/4", "w:a2/2", "w:b2/4"];
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+    assert_eq!(run(src), expected);
+}
+
+/// #538: a recursive record's `Named | Null` field bound by destructuring or by a match pattern, then
+/// merged through an `if` with a fresh `Node | Null`, is unrolled at the binding like `n["next"]`. The
+/// destructured binding was carried as a borrowed pointer the merge called fresh (a use-after-free); the
+/// match binding read off the boxed scrutinee was a `TaggedVal` box read as a record (a heap overflow).
+#[test]
+fn test_destructured_and_matched_recursive_field_through_if_merge() {
+    let prog = |body: &str| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ toString }} from "std/string"
+type Node = {{ "v": Int32, "next": Node | Null, "s": String }}
+val mk = (i: Int32): Node | Null => if i < 0 then null else {{ "v": i, "next": null, "s": "m${{toString(i)}}" }}
+val head: Node = {{ "v": 0, "s": "h", "next": {{ "v": 1, "s": "a", "next": {{ "v": 2, "s": "b", "next": null }} }} }}
+val f = (n: Node, i: Int32) =>
+{body}
+var acc = 0
+range(0, 8).for(i =>
+  val a = f(head, i)
+  acc = acc + (if a == null then 0 else a["v"]))
+print(acc)
+"#);
+    let destructure = prog("  val { next } = n\n  if i % 2 == 0 then next else mk(i)");
+    let matched = prog("  match n\n    is { \"next\": nx } => if i % 2 == 0 then nx else mk(i)");
+    for src in [&destructure, &matched] {
+        if let Some(output) = run_asan_case(src, true, true) {
+            assert_eq!(output, vec!["20"]);
+        }
+        assert_eq!(run(src), vec!["20"]);
+    }
+}
+
+/// #538 review: the same `Named | Null` field bound by destructuring a function PARAMETER, by a bare
+/// destructuring lambda, and by a match over a boxed union scrutinee, merged through an `if` with a
+/// fresh `Node | Null`. Under ASan with leak detection.
+#[test]
+fn test_param_lambda_and_union_match_destructured_recursive_field_through_if_merge() {
+    let pre = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+type Node = { "v": Int32, "next": Node | Null }
+val head: Node = { "v": 0, "next": { "v": 1, "next": null } }
+val mk = (i: Int32): Node | Null => { "v": i, "next": null }
+"#;
+    let param = format!("{pre}val f = ({{ next }}: Node, i: Int32) => if i % 2 == 0 then next else mk(i)
+range(0, 4).for(i =>
+  val a = f(head, i)
+  print(if a == null then 0 else a[\"v\"]))
+");
+    let lambda = format!("{pre}range(0, 4).for(i =>
+  val xs = [head].map({{ next }} => if i % 2 == 0 then next else mk(i))
+  val a = xs[0]
+  print(if a == null then 0 else a[\"v\"]))
+");
+    let union_match = format!("{pre}val f = (n: Node | String, i: Int32) =>
+  match n
+    is {{ \"next\": nx }} => if i % 2 == 0 then nx else mk(i)
+    else => null
+range(0, 4).for(i =>
+  val a = f(head, i)
+  print(if a == null then 0 else a[\"v\"]))
+");
+    for src in [&param, &lambda, &union_match] {
+        if let Some(output) = run_asan_case(src, true, true) {
+            assert_eq!(output, vec!["1", "1", "1", "3"]);
+        }
+        assert_eq!(run(src), vec!["1", "1", "1", "3"]);
+    }
+}
+
+/// #539: array patterns over a boxed scrutinee (`AnyVal`, `String[]`, a record array) with `_` and
+/// `...rest` elements. An element read at a concrete heap type is a fresh +1 (the owned box's payload),
+/// not a borrow, and a record element is not retained twice. Checked under ASan's leak detector.
+#[test]
+fn test_array_patterns_over_boxed_scrutinee_do_not_leak() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+type P = { "s": String }
+val f = (c: AnyVal): String =>
+  match c
+    is [_] => "one"
+    is [x, _] => "two"
+    is [_, y, z] => "${toString(y)}${toString(z)}"
+    is [a, b, c2, ...rest] => "${toString(a)}${toString(rest)}"
+    else => "rest"
+val g = (xs: String[]): String =>
+  match xs
+    is [] => "e"
+    is [a] => a
+    is [a, _] => "${a}!"
+    is [_, _, c] => c
+    else => "many"
+val h = (xs: P[]): String =>
+  match xs
+    is [p] => p["s"]
+    is [_, q] => q["s"]
+    else => "-"
+range(0, 2).for(i =>
+  print(f([1]))
+  print(f(["a${toString(i)}", "b"]))
+  print(f([[1], "x${toString(i)}", { "k": "v" }]))
+  print(f([1, 2, 3, 4, 5]))
+  print(f("s"))
+  print(g(["a${toString(i)}"]))
+  print(g(["a${toString(i)}", "b"]))
+  print(g(["a", "b", "c${toString(i)}"]))
+  print(h([{ "s": "p${toString(i)}" }]))
+  print(h([{ "s": "p" }, { "s": "q${toString(i)}" }])))
+"#;
+    let expected: Vec<String> = (0..2)
+        .flat_map(|i| {
+            vec![
+                "one".to_string(),
+                "two".to_string(),
+                format!("x{i}{{\"k\": \"v\"}}"),
+                "1[4, 5]".to_string(),
+                "rest".to_string(),
+                format!("a{i}"),
+                format!("a{i}!"),
+                format!("c{i}"),
+                format!("p{i}"),
+                format!("q{i}"),
+            ]
+        })
+        .collect();
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+    assert_eq!(run(src), expected);
+}
+
 /// `LIN_SANITIZE=address` must never silently link the uninstrumented runtime: with no ASan runtime
 /// found (here an explicit override at a nonexistent path, built from a temp cwd) the build fails and
 /// says how to fix it.
