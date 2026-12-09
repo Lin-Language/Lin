@@ -1,0 +1,66 @@
+// analytics.lin — record-array data processing with the non-fused array combinators:
+// partition, sortBy, slice, groupBy and minBy over an array of typed records.
+//
+// A deterministic Park-Miller MINSTD generator (state = state*16807 mod 2147483647,
+// seed 2024) builds ROWS sales rows (region "r0".."r15", qty, price, score). Each of
+// ROUNDS rounds, with threshold t = (round*7) mod 100:
+//   1. partition the rows into score >= t (hi) and the rest (lo);
+//   2. sort hi by (price, id) and take the first TOP rows; topSum = sum of qty*price;
+//   3. group lo by region and fold each group: count*31 + cheapest price;
+//   4. the hi row with the smallest (qty, id) contributes its id.
+// Prints exactly one stdout line "RESULT=<int>".
+//
+// RESULT = sum over rounds of (topSum + groupAcc + cheapestId).
+// Parameters (identical across all languages): ROWS=60000, ROUNDS=20, TOP=500.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length, slice, sortBy, partition, groupBy, minBy } from "std/array"
+import { values } from "std/object"
+import { for, range, reduce } from "std/iter"
+import { toInt32 } from "std/number"
+
+val ROWS = 60000
+val ROUNDS = 20
+val TOP = 500
+
+type Row = { "id": Int32, "region": String, "qty": Int32, "price": Int64, "score": Int32 }
+
+val next = (s: Int64): Int64 => (s * 16807i64) % 2147483647i64
+
+val rows: Row[] = []
+var state = 2024i64
+range(0, ROWS).for(i =>
+  val s1 = next(state)
+  val s2 = next(s1)
+  val s3 = next(s2)
+  val s4 = next(s3)
+  state = s4
+  push(rows, {
+    "id": i,
+    "region": "r${toString(toInt32(s1 % 16i64))}",
+    "qty": toInt32(s2 % 50i64) + 1,
+    "price": s3 % 100000i64 + 100i64,
+    "score": toInt32(s4 % 100i64)
+  })
+)
+
+var total = 0i64
+range(0, ROUNDS).for(r =>
+  val t = (r * 7) % 100
+  val parts = rows.partition(row => row["score"] >= t)
+  val hi = parts[0]
+  val lo = parts[1]
+
+  val top = hi.sortBy(row => row["price"] * 100000i64 + row["id"]).slice(0, TOP)
+  val topSum = top.reduce(0i64, (acc, row) => acc + row["qty"] * row["price"])
+
+  var groupAcc = 0i64
+  values(lo.groupBy(row => row["region"])).for(g =>
+    groupAcc = groupAcc + length(g) * 31i64 + g.minBy(row => row["price"])["price"]
+  )
+
+  val cheapest = hi.minBy(row => row["qty"] * 100000 + row["id"])
+  total = total + topSum + groupAcc + cheapest["id"]
+)
+
+print("RESULT=${toString(total)}")
