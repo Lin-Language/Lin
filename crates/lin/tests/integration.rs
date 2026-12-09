@@ -7801,7 +7801,7 @@ print(toString(ps.map(p => p["n"]).reduce(0, (a, x) => a + x)))
     let ir = build_ir(src);
     assert!(!ir.contains("__cblam"), "a combinator's literal lambda must stay visible to the lowerer");
     let out = run(src);
-    assert_eq!(out.len(), 7);
+    assert_eq!(out, vec!["{\"n\": 2}", "true", "true", "6", "3", "2", "6"]);
 }
 
 #[test]
@@ -7839,10 +7839,10 @@ fn test_foreign_function_is_not_devirtualised_as_callback() {
     let mathlib_c = ws.join("examples/sdl/clib/mathlib.c");
     let obj = ws.join("target/ffi_cb_mathlib.o");
     let lib = ws.join("target/ffi_cb_mathlib.a");
-    if std::env::var_os("LIN_SKIP_FFI_TESTS").is_some() {
+    if std::env::var_os("LIN_SKIP_FFI_TESTS").is_some() || !mathlib_c.exists() {
+        eprintln!("SKIP: FFI test disabled or examples/sdl/clib/mathlib.c not present");
         return;
     }
-    assert!(mathlib_c.exists(), "examples/sdl/clib/mathlib.c is missing (set LIN_SKIP_FFI_TESTS to skip)");
     let cc = Command::new("cc").args(["-c", mathlib_c.to_str().unwrap(), "-o", obj.to_str().unwrap()]).status();
     let ar = Command::new("ar").args(["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()]).status();
     assert!(
@@ -7869,7 +7869,10 @@ print(toString(ap(square, 3.0)))
     assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
     let run_out = Command::new(&bin_path).output().unwrap();
     let _ = fs::remove_file(&bin_path);
-    assert!(String::from_utf8_lossy(&run_out.stdout).contains("9"), "{}", String::from_utf8_lossy(&run_out.stdout));
+    let stdout = String::from_utf8_lossy(&run_out.stdout).to_string();
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["9.0"], "{}", stdout);
+    let ir = build_ir(src);
+    assert!(!ir.contains("@\"ap$__cb"), "a foreign function must keep the closure call path");
 }
 
 #[test]
@@ -7888,6 +7891,43 @@ print(toString([1].length()))
 "#);
     assert!(ir.contains("call i1 @pos"), "std/iter while with a named callback must call it directly");
     assert!(ir.contains("call i32 @show"), "std/object entries with a named callback must call it directly");
+}
+
+#[test]
+fn test_user_hof_rejects_callbacks_with_fewer_parameters() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+var n: Int64 = 0
+val tick = (): Int64 =>
+  n = n + 1
+  n
+val ap = (f: (Int64, Int64) => Int64, x: Int64): Int64 => f(x, tick())
+val id1 = (a: Int64): Int64 => a
+print(toString(ap(id1, 5)))
+"#);
+    assert!(err.contains("expected a function with 2 parameters but found 1"), "got:\n{}", err);
+}
+
+#[test]
+fn test_mutually_recursive_hofs_share_lifted_lambda_specs() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+val a = (f: (Int64) => Int64, n: Int64): Int64 =>
+  var s: Int64 = 0
+  range(0, 2).for(i => s = s + f(i))
+  if n <= 0 then s else s + b((x: Int64): Int64 => x + 1, n - 1)
+val b = (g: (Int64) => Int64, n: Int64): Int64 =>
+  var s: Int64 = 0
+  range(0, 2).for(i => s = s + g(i))
+  if n <= 0 then s else s + a((x: Int64): Int64 => x * 2, n - 1)
+val inc = (v: Int64): Int64 => v + 1000
+print(toString(a(inc, 4)))
+"#;
+    assert_eq!(run(src), vec!["2011"]);
+    let ir = build_ir(src);
+    let specs = ir.matches("define internal i64 @\"a$__cb").count() + ir.matches("define internal i64 @\"b$__cb").count();
+    assert!(specs <= 3, "mutual recursion minted {} callback specs", specs);
 }
 
 #[test]

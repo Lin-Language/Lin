@@ -1110,6 +1110,7 @@ fn monomorphize_inner(
         named_spec_count: HashMap::new(),
         total_callback_specs: 0,
         lifted_counter: 0,
+        lifted_by_lambda: HashMap::new(),
         current_source: None,
         current_origin: None,
         local_intrinsics: module.intrinsics.clone(),
@@ -2070,6 +2071,8 @@ struct MonoState<'a> {
     named_spec_count: HashMap<usize, usize>,
     total_callback_specs: usize,
     lifted_counter: usize,
+    /// Lifted slot per (origin module, lambda id, lambda type): identical lambdas share one spec.
+    lifted_by_lambda: HashMap<(Option<String>, u32, String), usize>,
     /// Source function and origin module of the spec body currently being re-rewritten.
     current_source: Option<usize>,
     current_origin: Option<String>,
@@ -3150,6 +3153,9 @@ fn find_callback_devirt(
         };
         // A callback whose signature differs from the specialised parameter type is bridged by the
         // boxed closure ABI; a direct call would misread the differing representation.
+        if lp.len() < pp.len() && !dropped_callback_args_pure(body, p.slot, lp.len()) {
+            return None;
+        }
         let same = |a: &Type, b: &Type| a.erase_lambda_sets() == b.erase_lambda_sets();
         if !same(lr, &pr) || lp.len() > pp.len() || lp.iter().zip(pp.iter()).any(|(a, b)| !same(a, b)) {
             return None;
@@ -3208,6 +3214,44 @@ fn callback_called_repeatedly(
     let mut found = false;
     walk(body, slot, own_slot, false, origin_module, state, &mut found);
     found
+}
+
+/// True when every call through the callback parameter `slot` passes only side-effect-free
+/// expressions beyond the first `arity` arguments, so truncating them cannot change behaviour.
+fn dropped_callback_args_pure(body: &TypedExpr, slot: usize, arity: usize) -> bool {
+    fn pure(e: &TypedExpr) -> bool {
+        match e {
+            TypedExpr::LocalGet { .. }
+            | TypedExpr::IntLit(..)
+            | TypedExpr::FloatLit(..)
+            | TypedExpr::StringLit(..)
+            | TypedExpr::BoolLit(..)
+            | TypedExpr::NullLit(..) => true,
+            TypedExpr::Coerce { expr, .. } => pure(expr),
+            TypedExpr::UnaryOp { operand, .. } => pure(operand),
+            TypedExpr::BinaryOp { left, op, right, .. } => {
+                !matches!(op, lin_parse::ast::BinOp::Div | lin_parse::ast::BinOp::Mod) && pure(left) && pure(right)
+            }
+            _ => false,
+        }
+    }
+    fn walk(e: &TypedExpr, slot: usize, arity: usize, ok: &mut bool) {
+        if !*ok {
+            return;
+        }
+        if let TypedExpr::Call { func, args, .. } = e {
+            if matches!(func.as_ref(), TypedExpr::LocalGet { slot: s, .. } if *s == slot)
+                && args.iter().skip(arity).any(|a| !pure(a))
+            {
+                *ok = false;
+                return;
+            }
+        }
+        for_each_child(e, &mut |c| walk(c, slot, arity, ok));
+    }
+    let mut ok = true;
+    walk(body, slot, arity, &mut ok);
+    ok
 }
 
 /// True when `body` (numbered in `origin`'s slot space, or the current module's when `None`) calls
@@ -3399,6 +3443,19 @@ fn lift_capture_free_callback(
         state.no_capture_fn_slots.insert(slot, lam_ty.clone());
         match find_callback_devirt(params, body, gslot, origin, args, subs, state) {
             Some(cb) if cb.param_index == i => {
+                let lambda_id = match &lam {
+                    TypedExpr::Function { lambda_id, .. } => *lambda_id,
+                    _ => 0,
+                };
+                let cache_key = (state.current_origin.clone(), lambda_id, format!("{:?}", lam_ty));
+                if lambda_id != 0 {
+                    if let Some(&shared) = state.lifted_by_lambda.get(&cache_key) {
+                        state.no_capture_fn_slots.remove(&slot);
+                        args[i] = TypedExpr::LocalGet { slot: shared, ty: lam_ty, span };
+                        return Some(CallbackDevirt { l_slot: shared, ..cb });
+                    }
+                    state.lifted_by_lambda.insert(cache_key, slot);
+                }
                 let name = format!("{}__cblam{}", g_name(state, gslot), state.lifted_counter);
                 state.lifted_counter += 1;
                 if let TypedExpr::Function { name: n, .. } = &mut lam {
