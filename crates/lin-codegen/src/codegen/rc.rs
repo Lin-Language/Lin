@@ -80,8 +80,8 @@ impl<'ctx> Codegen<'ctx> {
     //
     // Semantics mirror `lin_sealed_release(ptr, size)` EXACTLY.
 
-    /// Emit an inline sealed-record release of `ptr` (layout `fields`, static `size`). Null-safe; IMMORTAL-safe.
-    pub(crate) fn emit_sealed_release_inline(&mut self, ptr: PointerValue<'ctx>, size: u64, fields: &indexmap::IndexMap<String, Type>) {
+    /// Emit an inline sealed-record release of `ptr` (layout `fields`). Null-safe; IMMORTAL-safe.
+    pub(crate) fn emit_sealed_release_inline(&mut self, ptr: PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
         let zero32 = i32_ty.const_zero();
@@ -129,14 +129,51 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(drop_fn, &[ptr.into(), zero32.into()], "");
             }
             None => {
-                let size_val = self.load_header_size(ptr);
-                self.builder.call(self.rt.sealed_free, &[ptr.into(), size_val.into()], "");
+                let null_desc = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
+                self.emit_guarded_free(ptr, null_desc, self.rt.sealed_free, self.rt.sealed_drop_at_zero, true);
             }
         }
         self.builder.unconditional_branch(cont_bb);
 
         self.builder.position_at_end(cont_bb);
     }
+    /// At-zero free of a block whose static type has no heap field. The block is freed directly only
+    /// when `expected_desc` equals its header descriptor (NULL for a heap-free record, the type's
+    /// SumDesc for a sum node); otherwise `fallback` finishes it by the runtime descriptor walk.
+    fn emit_guarded_free(
+        &mut self,
+        p: PointerValue<'ctx>,
+        expected_desc: PointerValue<'ctx>,
+        free_fn: FunctionValue<'ctx>,
+        fallback: FunctionValue<'ctx>,
+        sealed: bool,
+    ) {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let free_bb = self.context.append_basic_block(llvm_fn, "gfree_ok");
+        let fb_bb = self.context.append_basic_block(llvm_fn, "gfree_fallback");
+        let join_bb = self.context.append_basic_block(llvm_fn, "gfree_join");
+        let desc_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(8, false)], "gfree_desc_p") };
+        let desc = self.builder.load(ptr_ty, desc_p, "gfree_desc").into_pointer_value();
+        let ok = self.builder.int_compare(IntPredicate::EQ, desc, expected_desc, "gfree_match");
+        self.builder.conditional_branch(ok, free_bb, fb_bb);
+        self.builder.position_at_end(free_bb);
+        let size = self.load_header_size(p);
+        self.builder.call(free_fn, &[p.into(), size.into()], "");
+        self.builder.unconditional_branch(join_bb);
+        self.builder.position_at_end(fb_bb);
+        if sealed {
+            let size = self.load_header_size(p);
+            self.builder.call(fallback, &[p.into(), size.into()], "");
+        } else {
+            self.builder.call(fallback, &[p.into()], "");
+        }
+        self.builder.unconditional_branch(join_bb);
+        self.builder.position_at_end(join_bb);
+    }
+
     /// The byte size stored in a sealed/sum block header (offset 4), zero-extended to i64.
     fn load_header_size(&mut self, p: PointerValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
         let i8_ty = self.context.i8_type();
@@ -183,8 +220,8 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(drop_fn, &[ptr.into(), zero32.into()], "");
             }
             None => {
-                let size_val = self.load_header_size(ptr);
-                self.builder.call(self.rt.sumnode_free, &[ptr.into(), size_val.into()], "");
+                let own_desc = self.sumnode_descriptor(sum_ty);
+                self.emit_guarded_free(ptr, own_desc, self.rt.sumnode_free, self.rt.sumnode_release_deep, false);
             }
         }
         self.builder.unconditional_branch(cont_bb);
@@ -202,7 +239,8 @@ impl<'ctx> Codegen<'ctx> {
             return None;
         }
         let name = format!(
-            "__dropS_{}",
+            "__dropS_{:x}_{}",
+            Self::sum_layout_hash(sum_ty),
             variants
                 .iter()
                 .map(|v| v.iter().map(|(o, k, r)| format!("{o}_{k}{}", if *r { "r" } else { "" })).collect::<Vec<_>>().join(","))
@@ -222,6 +260,7 @@ impl<'ctx> Codegen<'ctx> {
             void_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false),
             Some(inkwell::module::Linkage::Internal),
         );
+        self.mark_user_fn_nounwind(f);
         if variants.iter().flatten().any(|(_, _, r)| *r) {
             let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(kind, 0));
@@ -382,6 +421,7 @@ impl<'ctx> Codegen<'ctx> {
             void_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false),
             Some(inkwell::module::Linkage::Internal),
         );
+        self.mark_user_fn_nounwind(f);
         let own_desc = self.sealed_descriptor(fields);
         let saved_bb = self.builder.get_insert_block();
         let saved_dbg = self.enter_helper_fn_dbg();
@@ -486,8 +526,8 @@ impl<'ctx> Codegen<'ctx> {
                             self.builder.unconditional_branch(next_bb);
                         }
                         Some(None) => {
-                            let csize = self.load_header_size(c);
-                            self.builder.call(self.rt.sealed_free, &[c.into(), csize.into()], "");
+                            let null_desc = ptr_ty.const_null();
+                            self.emit_guarded_free(c, null_desc, self.rt.sealed_free, self.rt.sealed_drop_at_zero, true);
                             self.builder.unconditional_branch(next_bb);
                         }
                         None => {

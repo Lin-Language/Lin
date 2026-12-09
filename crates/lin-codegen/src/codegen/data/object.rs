@@ -1496,8 +1496,7 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn emit_sealed_release(&mut self, val: BasicValueEnum<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
         if !val.is_pointer_value() { return; }
         let ptr = val.into_pointer_value();
-        let total = Self::sealed_struct_size(fields);
-        self.emit_sealed_release_inline(ptr, total, fields);
+        self.emit_sealed_release_inline(ptr, fields);
     }
 
     /// The Null value in the representation `result_ty` expects. A union/Json slot holds a boxed
