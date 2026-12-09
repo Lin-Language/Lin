@@ -1,0 +1,14 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+
+val build = (n: Int32): Int64[] =>
+  val xs: Int64[] = []
+  range(0, n).for(i =>
+    val v: Int64 = i
+    push(xs, v)
+  )
+  xs
+val xs = build(20000000)
+print(toString(length(xs)))

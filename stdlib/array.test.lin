@@ -2093,6 +2093,50 @@ val s = suite("std/array", [
       expect(runs[0][1]["n"]).toBe(2),
       expect(runs[2][0]["n"]).toBe(4)
     ]
+  ),
+
+  test("push onto statically flat scalar arrays stores inline across growth", () =>
+    val a: Int64[] = []
+    val b: Int8[] = []
+    val c: UInt32[] = []
+    val d: Float64[] = []
+    val n: Int32 = 100
+    range(0, n).for(i =>
+      val v: Int64 = i
+      push(a, v)
+      val bv: Int8 = 99
+      val cv: UInt32 = 50
+      push(b, bv)
+      push(c, cv)
+      push(d, 0.5)
+    )
+    [
+      expect(length(a)).toBe(100),
+      expect(a[99]).toBe(99),
+      expect(sum(a)).toBe(4950),
+      expect(length(b)).toBe(100),
+      expect(b[99]).toBe(99),
+      expect(c[50]).toBe(50),
+      expect(d[7]).toBe(0.5)
+    ]
+  ),
+
+  test("push onto an empty literal returned from a flat-typed function", () =>
+    val make = (): Int32[] => []
+    val a = make()
+    val one: Int32 = 1
+    range(0, 20).for(i => push(a, one))
+    [expect(length(a)).toBe(20)]
+  ),
+
+  test("push of a narrower integer widens into the flat array", () =>
+    val a: Int64[] = []
+    push(a, -7)
+    push(a, 3)
+    [
+      expect(a[0]).toBe(-7),
+      expect(a[1]).toBe(3)
+    ]
   )
 ])
 
