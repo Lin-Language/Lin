@@ -28556,6 +28556,32 @@ print(size(build(10)))
     }
 }
 
+/// A recursive sum type reached unrolled one level (through a record field) is the same layout as its
+/// `Named` spelling and must share one descriptor, otherwise a header descriptor never equals the
+/// static type's and every generated drop takes its fallback.
+#[test]
+fn test_recursive_sum_spellings_share_one_descriptor() {
+    let ws = workspace_root();
+    let src = std::fs::read_to_string(ws.join("benchmarks/compare/interp/interp.lin")).unwrap().replace("val REPS = 10000", "val REPS = 3");
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, &src).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "build failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(bin_path.with_extension("ll")).unwrap();
+    let _ = fs::remove_file(bin_path.with_extension("ll"));
+    let _ = fs::remove_file(&bin_path);
+    let descs = ll.lines().filter(|l| l.starts_with("@__sumdesc_")).count();
+    assert_eq!(descs, 1, "one recursive sum type must have one descriptor");
+}
+
 #[test]
 fn test_sum_alias_registry_two_modules_same_name() {
     // PR #198 review: the sum-alias registry was keyed by bare name, so two modules that each

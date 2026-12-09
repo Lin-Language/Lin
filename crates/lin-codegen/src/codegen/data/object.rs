@@ -236,6 +236,7 @@ impl<'ctx> Codegen<'ctx> {
     /// both the SumDesc table and the generated per-type drop function. `None` when `sum_ty` is not
     /// a sum type.
     pub(crate) fn sumnode_variant_heap_slots(sum_ty: &Type) -> Option<Vec<Vec<(u64, u32, bool)>>> {
+        let sum_ty = &Self::refold_sum_type(sum_ty);
         let disc_key = Self::sum_type_discriminant(sum_ty)?;
         let self_name = Self::sum_recursive_self_name(sum_ty);
         let variants = match sum_ty {
@@ -2104,7 +2105,43 @@ impl<'ctx> Codegen<'ctx> {
     /// target and every read would fall to the slow materialise-and-reproject path (#429).
     /// `erase_lambda_sets` already strips those names (it is what the monomorphization key uses).
     fn sum_layout_key(sum_ty: &Type) -> String {
-        format!("{:?}", sum_ty.erase_lambda_sets())
+        format!("{:?}", Self::refold_sum_type(sum_ty).erase_lambda_sets())
+    }
+
+    /// The canonical spelling of a recursive sum type. A recursive alias can reach codegen unrolled
+    /// one level (each recursive child field expanded to the alias body instead of a `Named`
+    /// reference); both spellings are the same layout, so the unrolled form is refolded to the
+    /// body. Without this the two spellings name distinct descriptor / materializer / drop globals
+    /// and a header descriptor never equals the static type's.
+    fn refold_sum_type(ty: &Type) -> Type {
+        let Type::Union(variants) = ty else { return ty.clone() };
+        for v in variants {
+            let Type::Object { fields, .. } = v else { continue };
+            for child in fields.values() {
+                let Type::Union(_) = child else { continue };
+                let Some(name) = Self::sum_recursive_self_name(child) else { continue };
+                let folded = Type::Union(
+                    variants
+                        .iter()
+                        .map(|m| match m {
+                            Type::Object { fields, sealed, name: oname } => Type::Object {
+                                fields: fields
+                                    .iter()
+                                    .map(|(k, f)| (k.clone(), if f == child { Type::Named(name.clone()) } else { f.clone() }))
+                                    .collect(),
+                                sealed: *sealed,
+                                name: oname.clone(),
+                            },
+                            other => other.clone(),
+                        })
+                        .collect(),
+                );
+                if folded == *child {
+                    return child.clone();
+                }
+            }
+        }
+        ty.clone()
     }
 
     pub(crate) fn sum_layout_hash(sum_ty: &Type) -> u64 {
