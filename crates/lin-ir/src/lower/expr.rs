@@ -148,7 +148,9 @@ pub(crate) fn own_tagged_field_read(dst: Temp, result_type: &Type, builder: &mut
         || is_nullable_sum(result_type)
         || is_nullable_sealed_record(result_type)
         || is_sealed_scalar_repr(result_type)
-        || is_sealed_scalar_array(result_type);
+        || is_sealed_scalar_array(result_type)
+        // an open object is unboxed into a fresh +1 map (`rc_exact::tagged_open_object_field_read`)
+        || (matches!(result_type, Type::Object { sealed: false, .. }) && !crate::repr::sum_type_eligible(result_type));
     if fresh {
         builder.register_owned(dst, result_type.clone());
         return dst;

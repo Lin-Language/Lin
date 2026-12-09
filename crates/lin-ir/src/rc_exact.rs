@@ -678,6 +678,32 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         || crate::repr::sum_type_eligible(result_ty)
         || (lin_check::classify::classify(obj_ty).is_boxed_union()
             && open_object_key_ty(key_ty))
+        || array_open_object_elem_read(obj_ty, result_ty)
+}
+
+/// An OPEN-object element read out of an array (`rs[i]` over `{ "b": Int32 }[]`): codegen reads the
+/// element box and unboxes it through `lin_union_force_to_map` (`unbox_tagged_val_to_type`), which
+/// hands back a FRESH +1 map: it retains a `TAG_MAP` element and builds a new map from a packed
+/// `TAG_RECORD` one (a sealed-record array boxed to the open element type, #507). Modelled as a
+/// borrowed view, the map was never released: a leaked reference per read, and for a `TAG_RECORD`
+/// element a whole map.
+/// An OPEN-object read out of a record's TAGGED slot (`r["x"]` over `{ "x": { "b": Int32 } }` with an unsealed `x`):
+/// codegen unboxes the slot through `lin_union_force_to_map` (`tagged_slot_read_as` → `unbox_tagged_val_to_type`),
+/// a FRESH +1 map, exactly like [`array_open_object_elem_read`]. The lowerer registers it owned
+/// (`own_tagged_field_read`), `rc_insert` defines it owned and the exact model holds it.
+pub(crate) fn tagged_open_object_field_read(obj_ty: &Type, field: &str, result_ty: &Type) -> bool {
+    matches!(obj_ty, Type::Object { fields, .. } if fields.get(field).is_some_and(|t| t.is_sealed_tagged_field()))
+        && open_object_result(result_ty)
+}
+
+fn open_object_result(result_ty: &Type) -> bool {
+    matches!(result_ty, Type::Object { sealed: false, .. })
+        && !crate::lower::is_sealed_scalar_repr(result_ty)
+        && !crate::repr::sum_type_eligible(result_ty)
+}
+
+pub(crate) fn array_open_object_elem_read(obj_ty: &Type, result_ty: &Type) -> bool {
+    matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) && open_object_result(result_ty)
 }
 
 /// [`index_result_fresh`] for a concrete `Index` instruction, for the passes that run on a function with representations
@@ -964,6 +990,11 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
 
             // ---- borrowed reads ----
+            Instruction::FieldGet { dst, obj_ty, field, result_ty, .. } if tagged_open_object_field_read(obj_ty, field, result_ty) => {
+                if is_tracked_temp(func, *dst) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                }
+            }
             Instruction::FieldGet { dst, .. }
             | Instruction::SealedArrayFieldGet { dst, .. }
             | Instruction::BoxedArrayFieldGet { dst, .. }

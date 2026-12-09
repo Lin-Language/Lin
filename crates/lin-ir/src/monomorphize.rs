@@ -812,6 +812,34 @@ fn anon_layout_needs_spec(anon_param_ty: &Type, concrete_ty: &Type) -> bool {
     true
 }
 
+/// The result type of an anon-layout specialisation: the declared result with each specialised anon
+/// param type replaced by the caller's concrete layout, exactly as `subst_expr_anon` rewrites the
+/// specialised function's own `ret_type`.
+fn anon_spec_ret(params: &[TypedParam], ret_type: &Type, layouts: &[(usize, Type)]) -> Type {
+    let subs: HashMap<String, Type> = layouts
+        .iter()
+        .filter_map(|(i, concrete)| params.get(*i).map(|p| (format!("{:?}", p.ty.erase_lambda_sets()), concrete.clone())))
+        .collect();
+    subst_anon_type(ret_type, &subs)
+}
+
+/// A call just repointed to an anon-layout specialisation returning `spec_ret` (#507). The call node
+/// takes that type. Where the call site was checked at another type, the call is wrapped in a
+/// `Coerce` to it, so the conversion happens at the call site, not inside the callee: a caller
+/// outside any specialisation (`val x = id(wide)`, typed by the checker as the open `{ "b": Int32 }`)
+/// converts the packed result, and a caller that is itself a specialisation of the same layout
+/// (`outer$L` calling `inner$L`), whose call node was already rewritten to the packed type, does not.
+fn anon_spec_call(expr: &mut TypedExpr, spec_ret: Type) {
+    let TypedExpr::Call { result_type, span, .. } = expr else { return };
+    if format!("{:?}", result_type.erase_lambda_sets()) == format!("{:?}", spec_ret.erase_lambda_sets()) {
+        return;
+    }
+    let site_ty = std::mem::replace(result_type, spec_ret.clone());
+    let span = *span;
+    let call = std::mem::replace(expr, TypedExpr::NullLit(span));
+    *expr = TypedExpr::Coerce { expr: Box::new(call), from: spec_ret, to: site_ty, span };
+}
+
 /// True when a module declares any top-level function with an anonymous structural parameter.
 pub fn module_has_anon_param_fn(module: &TypedModule) -> bool {
     module.statements.iter().any(|stmt| {
@@ -1121,6 +1149,10 @@ fn monomorphize_inner(
     let mut materialized: Vec<TypedStmt> = Vec::new();
     // Coverage attribution for cross-module specializations: spec slot → origin module path.
     let mut spec_origins: HashMap<usize, String> = HashMap::new();
+    // Steps 3 and 3a run to a JOINT fixpoint: an anon-layout specialisation's body can call a generic
+    // at the caller's packed layout (`(o: { "b": Int32 }) => gen(o)`), which queues a native
+    // specialisation after step 3 has drained (#507). (Not re-indented, to keep the diff small.)
+    loop {
     while let Some(key) = state.worklist.pop() {
         let (generic_slot, spec_slot, spec_name, subs, callback_devirt) = {
             let info = &state.specs[&key];
@@ -1207,22 +1239,13 @@ fn monomorphize_inner(
         } else {
             HashMap::new()
         };
-        // The callers' view of the result: every call repointed here keeps its original result type.
-        let original_ret = if let TypedExpr::Function { ret_type, .. } = &func { Some(ret_type.clone()) } else { None };
-        // Substitute the anon types throughout the body.
+        // Substitute the anon types throughout the body. The specialisation's RESULT type is substituted
+        // too: `(o: { "b": Int32 }) => o` specialised at `{ "b", "a" }` returns the caller's packed
+        // record, with no conversion. Each call repointed here reconciles it with the type the call
+        // site was checked at (`anon_spec_call`, #507).
         subst_expr_anon(&mut func, &anon_subs);
-        if let TypedExpr::Function { name, body, ret_type, .. } = &mut func {
+        if let TypedExpr::Function { name, body, .. } = &mut func {
             *name = Some(spec_name.clone());
-            // The specialisation RETURNS the original (open) result type, not the substituted one (#507).
-            // Only the parameters take the caller's concrete layout; a result mentioning an anon param
-            // type (`(o: { "b": Int32 }) => o`) would otherwise hand back the caller's packed
-            // `{ "b", "a" }` struct to call sites typed (and lowered) as a boxed `{ "b": Int32 }`
-            // object, and every later conversion (a `var`/`if`/array store into a sealed slot, a
-            // field read) would read the packed struct as a `LinObject`. With the original type the
-            // function's return lowering converts the body value at the boundary (`conv::boundary`).
-            if let Some(orig) = original_ret {
-                *ret_type = orig;
-            }
             // Rename inner named functions (nested closures/lambdas) with the spec's layout
             // suffix so they get distinct LLVM symbol names from the original body's inner
             // functions. Without this, the spec's `val get = () => …` and the original's `val
@@ -1249,6 +1272,10 @@ fn monomorphize_inner(
             annotated: false,
             span,
         });
+    }
+    if state.worklist.is_empty() && state.anon_worklist.is_empty() {
+        break;
+    }
     }
 
     // Deterministic order so codegen/IR output is stable across runs.
@@ -2281,12 +2308,160 @@ fn rewrite_stmt(stmt: &mut TypedStmt, state: &mut MonoState<'_>) {
     }
 }
 
+/// The packed result under a call-site conversion added by [`anon_spec_call`]: `Coerce` from a
+/// sealed record to an open one around a call. The conversion materialises the packed record as a
+/// map, so a consumer that can read the packed record directly should take the call instead.
+fn anon_spec_packed_result(e: &TypedExpr) -> Option<Type> {
+    let TypedExpr::Coerce { expr, from, to, .. } = e else { return None };
+    let packed = matches!(from, Type::Object { sealed: true, .. }) && crate::lower::is_sealed_scalar_repr(from);
+    (packed && is_anon_struct_param(to) && matches!(expr.as_ref(), TypedExpr::Call { .. })).then(|| from.clone())
+}
+
+/// Every read of the local `slot` in `stmts`/`tail` takes the PACKED record as well as the open type
+/// it was checked at: a constant-key field read of a field the packed record has, or an argument to
+/// an anonymous structural parameter of a top-level function (re-specialised at the packed layout,
+/// or converted by `lower_coerce_arg`). A read anywhere else (inside a closure, returned, stored,
+/// compared, ...) keeps the binding at its checked type.
+fn local_reads_take_packed(slot: usize, fields: &indexmap::IndexMap<String, Type>, stmts: &mut [TypedStmt], tail: &mut TypedExpr, state: &MonoState<'_>) -> bool {
+    fn walk(e: &mut TypedExpr, slot: usize, fields: &indexmap::IndexMap<String, Type>, in_fn: bool, state: &MonoState<'_>, ok: &mut bool) {
+        if !*ok {
+            return;
+        }
+        match e {
+            TypedExpr::LocalGet { slot: s, .. } | TypedExpr::LocalSet { slot: s, .. } if *s == slot => {
+                *ok = false;
+                return;
+            }
+            TypedExpr::Index { object, key, .. } if !in_fn && matches!(object.as_ref(), TypedExpr::LocalGet { slot: s, .. } if *s == slot) => {
+                if !matches!(key.as_ref(), TypedExpr::StringLit(k, ..) if fields.contains_key(k)) {
+                    *ok = false;
+                }
+                return;
+            }
+            TypedExpr::Call { func, args, .. } => {
+                let anon_params: Option<Vec<bool>> = match func.as_ref() {
+                    TypedExpr::LocalGet { slot: fs, .. } => match state.anon_fns.get(fs).map(|a| &a.func) {
+                        Some(TypedExpr::Function { params, .. }) => Some(params.iter().map(|p| is_anon_struct_param(&p.ty)).collect()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                walk(func, slot, fields, in_fn, state, ok);
+                for (i, a) in args.iter_mut().enumerate() {
+                    let direct = matches!(a, TypedExpr::LocalGet { slot: s, .. } if *s == slot);
+                    if direct {
+                        if in_fn || !anon_params.as_ref().is_some_and(|p| p.get(i).copied().unwrap_or(false)) {
+                            *ok = false;
+                        }
+                    } else {
+                        walk(a, slot, fields, in_fn, state, ok);
+                    }
+                }
+                return;
+            }
+            TypedExpr::Function { captures, .. } if captures.iter().any(|c| c.outer_slot == slot) => {
+                *ok = false;
+                return;
+            }
+            TypedExpr::Function { .. } => {
+                for_each_child_mut(e, &mut |c| walk(c, slot, fields, true, state, ok));
+                return;
+            }
+            _ => {}
+        }
+        for_each_child_mut(e, &mut |c| walk(c, slot, fields, in_fn, state, ok));
+    }
+    let mut ok = true;
+    for st in stmts.iter_mut() {
+        for_each_child_stmt_mut(st, &mut |c| walk(c, slot, fields, false, state, &mut ok));
+    }
+    walk(tail, slot, fields, false, state, &mut ok);
+    ok
+}
+
+fn retype_local_reads(slot: usize, ty: &Type, stmts: &mut [TypedStmt], tail: &mut TypedExpr) {
+    fn walk(e: &mut TypedExpr, slot: usize, ty: &Type) {
+        if let TypedExpr::LocalGet { slot: s, ty: t, .. } = e {
+            if *s == slot {
+                *t = ty.clone();
+            }
+            return;
+        }
+        for_each_child_mut(e, &mut |c| walk(c, slot, ty));
+    }
+    for st in stmts.iter_mut() {
+        for_each_child_stmt_mut(st, &mut |c| walk(c, slot, ty));
+    }
+    walk(tail, slot, ty);
+}
+
+/// `rewrite_expr` for a block, one statement at a time so that an unannotated `val` bound to an
+/// anon-layout specialisation's result (`val x = id(wide)`) can KEEP the packed record (#507). The
+/// call-site conversion [`anon_spec_call`] adds would otherwise materialise a map per call, and
+/// every field read would be a map lookup. The binding takes the packed type only when every read
+/// of it accepts one (`local_reads_take_packed`); those reads are retyped before they are
+/// rewritten, so a call passing it on is re-specialised at the packed layout too.
+fn rewrite_block(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
+    let TypedExpr::Block { stmts, expr: tail, .. } = expr else { return };
+    for i in 0..stmts.len() {
+        let (head, rest) = stmts.split_at_mut(i + 1);
+        let stmt = &mut head[i];
+        for_each_child_stmt_mut(stmt, &mut |c| rewrite_expr(c, state));
+        if let TypedStmt::Val { slot, value, ty, annotated: false, .. } = stmt {
+            let Some(packed) = anon_spec_packed_result(value) else { continue };
+            let Some(fields) = crate::repr::sealed_fields(&packed).cloned() else { continue };
+            if local_reads_take_packed(*slot, &fields, rest, tail, state) {
+                if let TypedExpr::Coerce { expr: call, .. } = value {
+                    let call = std::mem::replace(call.as_mut(), TypedExpr::NullLit(lin_common::Span::dummy()));
+                    *value = call;
+                }
+                *ty = packed.clone();
+                retype_local_reads(*slot, &packed, rest, tail);
+            }
+        }
+    }
+    rewrite_expr(tail, state);
+}
+
 fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
+    if matches!(expr, TypedExpr::Block { .. }) {
+        return rewrite_block(expr, state);
+    }
     // Recurse into children FIRST so any nested generic calls (e.g. in this call's arguments) are
     // rewritten before we handle this node. Doing it first also means that after we (possibly) wrap
     // a generic call in a `Coerce` for the boxed fallback, we do NOT re-descend into the wrapped
     // call — which would otherwise re-trigger the rewrite and loop forever.
     for_each_child_mut(expr, &mut |c| rewrite_expr(c, state));
+
+    // A constant-key field read straight off an anon-layout specialisation's result (`id(wide)["b"]`)
+    // reads the packed record; the call-site conversion would build a map for one read (#507).
+    if let TypedExpr::Index { object, key, .. } = expr {
+        if let Some(fields) = anon_spec_packed_result(object).as_ref().and_then(crate::repr::sealed_fields) {
+            if matches!(key.as_ref(), TypedExpr::StringLit(k, ..) if fields.contains_key(k)) {
+                if let TypedExpr::Coerce { expr: call, .. } = object.as_mut() {
+                    let call = std::mem::replace(call.as_mut(), TypedExpr::NullLit(lin_common::Span::dummy()));
+                    **object = call;
+                }
+            }
+        }
+    }
+
+    // ... and so does an anonymous structural parameter (`bump(id(wide))`): the call below is then
+    // specialised at the packed layout instead of receiving a map built for it.
+    if let TypedExpr::Call { func, args, .. } = expr {
+        if let TypedExpr::LocalGet { slot: fs, .. } = func.as_ref() {
+            if let Some(TypedExpr::Function { params, .. }) = state.anon_fns.get(fs).map(|a| &a.func) {
+                for (a, p) in args.iter_mut().zip(params.iter()) {
+                    if is_anon_struct_param(&p.ty) && anon_spec_packed_result(a).is_some() {
+                        if let TypedExpr::Coerce { expr: call, .. } = a {
+                            let call = std::mem::replace(call.as_mut(), TypedExpr::NullLit(lin_common::Span::dummy()));
+                            *a = call;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Resolve the underlying generic slot of a call's callee (direct or via a `val f = id` alias).
     let callee_generic_slot = if let TypedExpr::Call { func, .. } = expr {
@@ -2738,9 +2913,10 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         }
                     }).collect();
                     let required = params.iter().filter(|p| p.default.is_none()).count();
+                    let spec_ret = anon_spec_ret(params, ret_type, &layouts);
                     let spec_fn_ty = Type::Function {
                         params: spec_params,
-                        ret: Box::new(ret_type.clone()),
+                        ret: Box::new(spec_ret.clone()),
                         required,
                         lset: lin_check::types::LambdaSet::Top,
                         opaque: false,
@@ -2749,6 +2925,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         *fslot = spec_slot;
                         *ty = spec_fn_ty;
                     }
+                    anon_spec_call(expr, spec_ret);
                 }
             }
         }

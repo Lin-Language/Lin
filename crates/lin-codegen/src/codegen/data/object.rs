@@ -1081,6 +1081,18 @@ impl<'ctx> Codegen<'ctx> {
                     let v = self.sealed_field_get(*obj, k, src_fields, &src_fty);
                     return (v, src_fty, false);
                 }
+                // A packed child record into an UNSEALED object slot (a tagged slot: `{ "x": { "b" } }`
+                // re-projected to `{ "x": <open { "b": Int32 }> }`, #507) is read RAW at its own type too:
+                // the tagged-slot store boxes it by pointer as `TAG_RECORD`. Read at the slot's type, the
+                // packed pointer was boxed as a `TAG_MAP` and then released as a map.
+                if !record_slot
+                    && matches!(fty, Type::Object { sealed: false, .. })
+                    && Self::field_slot(fty).is_tagged()
+                    && Self::sealed_scalar_fields(&src_fty).is_some()
+                {
+                    let v = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    return (v, src_fty, false);
+                }
                 // A nested NULLABLE record of another layout (the `next` of a reordered recursive
                 // list, #501) cannot be reinterpreted either: read the raw pointer at its source type
                 // and re-project it here, deeply, through the per-layout-pair helper. The result is a

@@ -1225,6 +1225,9 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) || sum_read_out_of_non_sum(result_ty, obj_ty, field) {
                 return vec![];
             }
+            if crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) {
+                return one(*dst, Def::Owned);
+            }
             if is_rc(func, *object) { one(*dst, Def::View(*object)) } else { one(*dst, Def::RetainAtDef) }
         }
         SealedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } | BoxedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } => {
@@ -1930,6 +1933,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 }
                 // a sum read out of a record the pass does not model (left to the lowerer, see `sum_read_out_of_non_sum`): the
                 // container must outlive it, and only the lowerer's scope-exit release knows how long that is
+                Instruction::FieldGet { obj_ty, result_ty, field, .. } if crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) => vec![],
                 Instruction::FieldGet { object, obj_ty, result_ty, field, .. } if sum_read_out_of_non_sum(result_ty, obj_ty, field) => vec![*object],
                 Instruction::SealedArrayFieldGet { array, arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { array, arr_ty, result_ty, field, .. } if sum_read_out_of_non_sum(result_ty, arr_ty, field) => vec![*array],
                 Instruction::Index { object, result_ty, .. } | Instruction::FieldGet { object, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*object],

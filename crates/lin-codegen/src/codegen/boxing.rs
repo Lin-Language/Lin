@@ -707,6 +707,13 @@ impl<'ctx> Codegen<'ctx> {
             _ => false,
         };
         if !plain { return; }
+        // An unsealed object is unboxed by `lin_union_force_to_map`, which hands back a FRESH +1 map
+        // (it retains a `TAG_MAP` payload and builds a new map from a `TAG_RECORD` one): the box still
+        // owns its own payload reference, so release the whole box, not just its shell (#516).
+        if matches!(ret_ty, Type::Object { .. }) {
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return;
+        }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let f = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
         self.builder.call(f, &[boxed.into()], "");

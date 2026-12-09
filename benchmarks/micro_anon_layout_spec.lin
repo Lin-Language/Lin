@@ -1,0 +1,22 @@
+// Calls whose argument is a wider packed record than the anonymous structural parameter, so each
+// call goes to an anon-layout specialisation (#507). The results are read straight away, passed
+// through a generic function and chained through a second specialised call.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+
+val id = (o: { "b": Int32 }) => o
+val inner = (o: { "b": Int32 }) => o
+val outer = (o: { "b": Int32 }) => inner(o)
+val gen = <T>(x: T): T => x
+val viaGen = (o: { "b": Int32 }) => gen(o)
+val bump = (o: { "b": Int32 }): Int32 => o["b"] + 1
+
+val step = (i: Int32): Int32 =>
+  val r = { "b": i, "a": "s", "c": 2.5 }
+  val x = id(r)
+  val y = outer(r)
+  val z = viaGen(r)
+  x["b"] + y["b"] + z["b"] + bump(id(r)) - 4 * i
+
+print(toString(range(0, 3000000).reduce(0, (acc, i) => acc + step(i))))
