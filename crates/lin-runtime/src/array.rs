@@ -460,6 +460,15 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc_d(initial_cap: u64, n
     lin_sealed_ptr_array_alloc_with(initial_cap, named_desc, heap_desc)
 }
 
+/// Rejects a null element while a sealed record array is rebuilt from a tagged array (e.g. the
+/// result of `arrayAllocate`): a record array cannot contain null elements.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_sealed_array_check_elem(elem: *const crate::tagged::TaggedVal) {
+    if elem.is_null() || (*elem).tag == crate::tagged::TAG_NULL {
+        crate::fault::runtime_fault("Runtime error: cannot convert a Null element to a record array");
+    }
+}
+
 /// `lin_sealed_ptr_array_alloc` with the heap descriptor supplied by a caller that already has it
 /// (a runtime-built `R[]` FFI result, ADR-139), skipping the memoised derivation.
 pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {

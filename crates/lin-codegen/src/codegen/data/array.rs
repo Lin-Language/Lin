@@ -592,6 +592,9 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(cond, body, done);
         self.builder.position_at_end(body);
         let elem_box = self.builder.call(get_tagged, &[src_raw.into(), i.into()], "sarrp_get").try_as_basic_value().unwrap_basic();
+        let check_fn = self.get_or_declare_fn("lin_sealed_array_check_elem",
+            self.context.void_type().fn_type(&[ptr_ty.into()], false));
+        self.builder.call(check_fn, &[elem_box.into()], "");
         // Project the boxed element into the element record's struct layout.
         // Source layout == target layout (rebuilding same element type), so pass hint for
         // const-offset GEP reads in the TAG_RECORD arm (no descriptor walk).

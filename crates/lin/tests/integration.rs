@@ -37914,6 +37914,32 @@ print(bad)
 }
 
 #[test]
+fn test_array_allocate_null_slots_into_record_array_faults() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { arrayAllocate, length } from "std/array"
+type P = { "a": Int64 }
+val xs: P[] = arrayAllocate(10)
+print(length(xs))
+"#);
+    assert!(err.contains("cannot convert a Null element to a record array"), "got: {}", err);
+}
+
+#[test]
+fn test_array_allocate_lengths_for_untyped_and_filled_record_buffers() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { arrayAllocate, arrayAllocateFilled, length, set } from "std/array"
+type P = { "a": Int64 }
+val buf = arrayAllocate(10)
+print(length(buf))
+val filled: P[] = arrayAllocateFilled(10, { "a": 7 })
+print(length(filled))
+set(filled, 3, { "a": 9 })
+print(filled[3]["a"] + filled[0]["a"])
+"#);
+    assert_eq!(output, vec!["10", "10", "16"]);
+}
+
+#[test]
 fn test_anyval_literal_retag_reassign_field_index_and_local_fn() {
     // #154 nits: reassignment, record field typed AnyVal, index store into `AnyVal[]` /
     // `{ String: AnyVal }`, and a local AnyVal-returning function.

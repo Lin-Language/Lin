@@ -1414,6 +1414,8 @@ val arrayAllocate: (n: Int32) -> AnyVal[]
 Returns a new array of length `n` with every element initialised to `null`. Useful as a
 pre-sized buffer to fill by index with [`set`](#set-array).
 
+The result is an `AnyVal[]`. Annotating it as a typed array whose elements cannot be `null` (for example `Int32[]` or a record array) is a runtime error, because the null slots cannot be converted; use [`arrayAllocateFilled`](#arrayAllocateFilled) to pre-size a buffer of such elements.
+
 ```txt
 val buf = arrayAllocate(3)   // [null, null, null]
 set(buf, 0, "a")
