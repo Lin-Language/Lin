@@ -498,6 +498,13 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
         if let Instruction::Phi { dst, incomings, .. } = i {
             let inc = incomings.iter().find(|(_, b)| *b == pred).map(|(t, _)| *t);
             match inc {
+                Some(t) if cx.rep(t) == cx.rep(*dst) => {
+                    // A loop-carried value that comes back around as itself (`m = phi(m0, m)` over a map updated in
+                    // place): the same value, so its count carries through the back edge unchanged.
+                    let a = exit.get(&cx.rep(t)).copied();
+                    let merge_box = !is_concrete_rc_ty(&ty_of(cx.func, *dst));
+                    results.push((*dst, if merge_box { None } else { a }, None));
+                }
                 Some(t) => {
                     let r = cx.rep(t);
                     let a = exit.get(&r).copied();
@@ -1501,6 +1508,29 @@ mod tests {
             vec![],
             vec![(Temp(1), Type::Bool), (Temp(2), arr_ty()), (Temp(3), arr_ty()), (Temp(4), arr_ty())],
             arr_ty(),
+        );
+        assert!(run(&f).is_empty(), "{:?}", run(&f));
+    }
+
+    #[test]
+    fn a_loop_phi_that_carries_itself_keeps_its_count() {
+        // `m = phi(m0, m)`: a container updated in place comes back around the loop as itself, so the back edge
+        // carries the entry edge's count and the single release after the loop balances it.
+        let cond = Instruction::Const { dst: Temp(2), val: Const::Bool(true) };
+        let f = func(
+            vec![
+                blk(0, vec![make(0)], Terminator::Jump(BlockId(1))),
+                blk(
+                    1,
+                    vec![Instruction::Phi { dst: Temp(1), ty: arr_ty(), incomings: vec![(Temp(0), BlockId(0)), (Temp(1), BlockId(2))] }, cond],
+                    Terminator::CondJump { cond: Temp(2), then_block: BlockId(2), else_block: BlockId(3) },
+                ),
+                blk(2, vec![], Terminator::Jump(BlockId(1))),
+                blk(3, vec![release(1)], Terminator::Return(None)),
+            ],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), arr_ty()), (Temp(2), Type::Bool)],
+            Type::Null,
         );
         assert!(run(&f).is_empty(), "{:?}", run(&f));
     }
