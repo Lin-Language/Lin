@@ -10,7 +10,7 @@
 //   4. the hi row with the smallest (qty, id) contributes its id.
 // Prints exactly one stdout line "RESULT=<int>".
 //
-// RESULT = sum over rounds of (topSum + groupAcc + cheapestId).
+// RESULT = sum over rounds of (topSum + groupAcc + bestId).
 // Parameters (identical across all languages): ROWS=60000, ROUNDS=30, TOP=500.
 import { print } from "std/io"
 import { toString } from "std/string"
@@ -59,8 +59,8 @@ range(0, ROUNDS).for(r =>
     groupAcc = groupAcc + length(g) * 31i64 + g.minBy(row => row["price"])["price"]
   )
 
-  val cheapest = hi.minBy(row => row["qty"] * 100000 + row["id"])
-  total = total + topSum + groupAcc + cheapest["id"]
+  val best = hi.minBy(row => row["qty"] * 100000 + row["id"])
+  total = total + topSum + groupAcc + best["id"]
 )
 
 print("RESULT=${toString(total)}")

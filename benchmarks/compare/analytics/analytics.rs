@@ -57,11 +57,11 @@ fn main() {
             group_acc += g.len() as i64 * 31 + cheapest.price;
         }
 
-        let cheapest = hi
+        let best = hi
             .iter()
             .min_by_key(|row| row.qty * 100000 + row.id)
             .unwrap();
-        total += top_sum + group_acc + cheapest.id as i64;
+        total += top_sum + group_acc + best.id as i64;
     }
 
     println!("RESULT={}", total);

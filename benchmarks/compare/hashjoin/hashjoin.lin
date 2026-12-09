@@ -25,8 +25,8 @@ val next = (s: Int64): Int64 => (s * 16807i64) % 2147483647i64
 val customers: { Int32: Int32 } = {}
 range(0, CUSTOMERS).for(i => customers[i * 5 + 1] = i % 16)
 
-var totals: { String: Int64 } = {}
-var misses: { Int32: Int32 } = {}
+val totals: { String: Int64 } = {}
+val misses: { Int32: Int32 } = {}
 var state = 5i64
 
 range(0, EVENTS).for(_ =>

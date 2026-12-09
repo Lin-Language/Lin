@@ -42,6 +42,9 @@ Lin and Rust binaries are built once per run and timed; Go is built with
 
 ## The seventeen workloads
 
+`compare.sh` runs sixteen of them: `async_io` is latency-bound (see below) and is not in
+`ALL_WORKLOADS`; run it directly if wanted.
+
 Every implementation prints **exactly one** stdout line `RESULT=<int>` (all
 other logging goes to stderr); the runner uses that value as a correctness gate
 (see [Reading the table](#reading-the-table)). Parameters are identical across
