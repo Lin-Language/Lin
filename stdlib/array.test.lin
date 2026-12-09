@@ -10,6 +10,12 @@ type SortPerson = { "first": String, "last": String, "active": Boolean, "scores"
 val sortKeyOrError = (s: String): Int32 | Error =>
   if s == "bad" then { "type": "Bad", "message": "bad" } else length(s)
 
+val frozenRecords: UniqueRec[] = frozen([
+  { "name": "a", "score": 1 },
+  { "name": "b", "score": 2 },
+  { "name": "c", "score": 3 }
+])
+
 val s = suite("std/array", [
   test("length of array", () => [
     expect([1, 2, 3].length()).toBe(3)
@@ -344,11 +350,7 @@ val s = suite("std/array", [
   ),
 
   test("slice over a frozen packed record array yields a mutable record array", () =>
-    val xs: UniqueRec[] = frozen([
-      { "name": "a", "score": 1 },
-      { "name": "b", "score": 2 },
-      { "name": "c", "score": 3 }
-    ])
+    val xs = frozenRecords
     val r = xs.slice(1, 3)
     r[0]["score"] = 7
     r.push({ "name": "d", "score": 4 })
