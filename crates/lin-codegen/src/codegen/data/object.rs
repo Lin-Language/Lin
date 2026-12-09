@@ -26,6 +26,20 @@ impl<'ctx> Codegen<'ctx> {
     // flows through the existing object-as-ptr ABI). The descriptor at offset 8 lists the heap
     // fields so every drop site can release them without the static type (see lin_runtime::sealed).
 
+    /// The heap slots of a sealed record in layout order: `(struct-relative offset, slot, field type)`.
+    /// The single source for both the heap descriptor and the generated per-type drop function.
+    pub(crate) fn sealed_heap_slots(fields: &indexmap::IndexMap<String, Type>) -> Vec<(u64, FieldSlot, Type)> {
+        let mut heap = Vec::new();
+        for (k, fty) in fields.iter() {
+            let slot = Self::field_slot(fty);
+            if slot.heap_kind().is_some() {
+                let (offset, _) = Self::sealed_field_layout(fields, k);
+                heap.push((offset, slot, fty.clone()));
+            }
+        }
+        heap
+    }
+
     /// Emit (and cache) the static field DESCRIPTOR global for a sealed record and return a pointer
     /// to it (NULL pointer constant when the record has no heap fields — a scalar-only Stage-1
     /// record). The descriptor is `{ u32 count, { u32 offset, u32 kind } * count }`, listing ONLY
@@ -34,14 +48,10 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn sealed_descriptor(&mut self, fields: &indexmap::IndexMap<String, Type>) -> inkwell::values::PointerValue<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
-        // Collect (offset, kind) for each heap field, in layout order.
-        let mut heap: Vec<(u64, u32)> = Vec::new();
-        for (k, fty) in fields.iter() {
-            if let Some(kind) = Self::field_slot(fty).heap_kind() {
-                let (offset, _) = Self::sealed_field_layout(fields, k);
-                heap.push((offset, kind));
-            }
-        }
+        let heap: Vec<(u64, u32)> = Self::sealed_heap_slots(fields)
+            .into_iter()
+            .map(|(offset, slot, _)| (offset, slot.heap_kind().unwrap()))
+            .collect();
         if heap.is_empty() {
             return ptr_ty.const_null();
         }
@@ -1492,7 +1502,7 @@ impl<'ctx> Codegen<'ctx> {
         if !val.is_pointer_value() { return; }
         let ptr = val.into_pointer_value();
         let total = Self::sealed_struct_size(fields);
-        self.emit_sealed_release_inline(ptr, total);
+        self.emit_sealed_release_inline(ptr, total, fields);
     }
 
     /// The Null value in the representation `result_ty` expects. A union/Json slot holds a boxed
