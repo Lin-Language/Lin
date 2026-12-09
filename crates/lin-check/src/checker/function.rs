@@ -1466,6 +1466,16 @@ impl Checker {
             // return coercion). Recording the narrower body type left the closure returning an
             // `i8` where the caller reads an `i32` (`lin_box_int32(i8)` — invalid LLVM).
             expected_ret.clone()
+        } else if expected_ret.is_numeric()
+            && matches!(body_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id))
+        {
+            // A `Number`-var body against a concrete numeric expected return (a `sort` comparator
+            // `(a, b) => b - a` over `xs: Number[]`, whose untyped params took the element's `Number`
+            // hint). Record the EXPECTED return, as for a concrete body above: the monomorphizer then
+            // re-applies contextual integer widening (ADR-096) to the specialised body, so at
+            // `Number = UInt8` the subtraction is computed in `Int32` instead of wrapping, and the
+            // post-mono verifier rejects an instantiation whose body cannot widen into it (#525).
+            expected_ret.clone()
         } else {
             body_ty
         };

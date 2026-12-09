@@ -1006,7 +1006,9 @@ mod tests {
     }
 }
 
-fn is_numeric_compatible(value: &Type, target: &Type) -> bool {
+/// The implicit numeric conversions of spec §21: lossless widenings only (also used by the
+/// post-monomorphization verifier, ADR-141).
+pub fn is_numeric_compatible(value: &Type, target: &Type) -> bool {
     let vw = value.bit_width().unwrap_or(0);
     let tw = target.bit_width().unwrap_or(0);
 
@@ -1149,6 +1151,12 @@ pub(crate) struct RigidTypeParams {
 
 impl RigidTypeParams {
     pub(crate) fn enter(ids: &[(u32, String)]) -> Self {
+        TYPE_PARAM_NAMES.with(|n| {
+            let mut n = n.borrow_mut();
+            for (id, name) in ids {
+                n.insert(*id, name.clone());
+            }
+        });
         let mark = RIGID_TYPE_PARAMS.with(|r| {
             let mut r = r.borrow_mut();
             let mark = r.len();
@@ -1224,6 +1232,53 @@ pub(crate) fn name_rigid_type_params(msg: &str) -> String {
         }
         out
     })
+}
+
+thread_local! {
+    /// The source name of every type parameter whose generic body has been checked on this thread
+    /// (ids are module-unique, see `Checker::set_module_tag`), kept after the body so a diagnostic
+    /// rendered later can still name them (`render_type_vars`).
+    static TYPE_PARAM_NAMES: std::cell::RefCell<std::collections::HashMap<u32, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// `msg` with every type-variable display form (`?T9001`) replaced: a type parameter by its
+/// declared name (`T`), any other variable (an inference variable not yet solved) by `_`. Internal
+/// ids are meaningless to a user (#525 review).
+pub fn render_type_vars(msg: &str) -> String {
+    if !msg.contains("?T") {
+        return msg.to_string();
+    }
+    let msg = name_rigid_type_params(msg);
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg.as_str();
+    while let Some(i) = rest.find("?T") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            out.push_str("?T");
+            rest = after;
+            continue;
+        }
+        let id: Option<u32> = after[..digits].parse().ok();
+        let name = id.and_then(|id| TYPE_PARAM_NAMES.with(|n| n.borrow().get(&id).cloned()));
+        out.push_str(name.as_deref().unwrap_or("_"));
+        rest = &after[digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `render_type_vars` over a diagnostic's message, notes and help.
+pub fn render_diagnostic_type_vars(d: &mut lin_common::Diagnostic) {
+    d.message = render_type_vars(&d.message);
+    for (_, n) in d.notes.iter_mut() {
+        *n = render_type_vars(n);
+    }
+    if let Some(h) = d.help.as_mut() {
+        *h = render_type_vars(h);
+    }
 }
 
 /// True when `t` mentions a type variable that is not a rigid type parameter of the generic body

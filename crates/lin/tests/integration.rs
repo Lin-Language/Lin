@@ -5846,8 +5846,10 @@ print(toString(recPlain(a, b)))
 }
 
 /// ADR-096 re-review: std/number casts keep their argument's own width (same-width casts included),
-/// user functions with a wider param DO widen, generic concrete-declared returns widen, and a
-/// generic `takes32((x - y) + z)` with a non-fitting operand compiles and keeps narrow semantics.
+/// user functions with a wider param DO widen, generic concrete-declared returns widen. A generic
+/// `takes32((x - y) + z)` whose operand does not fit `Int32` (`z: UInt32`) is an implicit narrowing
+/// at that instantiation and so a compile error (spec §21, #525 review); it used to compile and
+/// silently keep the `UInt32` bits.
 #[test]
 fn test_contextual_int_widening_casts_user_fns_generics() {
     let output = run(r#"import { print } from "std/io"
@@ -5866,15 +5868,24 @@ val g = (x: Number, y: Number): Int64 => x - y
 print(toString(g(a, b)))
 val takes32 = (n: Int32): Int32 => n
 val h = (x: Number, y: Number, z: Number) => takes32((x - y) + z)
-val z: UInt32 = 10
+val z: UInt16 = 10
 print(toString(h(a, b, z)))
 val gc = (x: Number, y: Number) => toFloat64(x - y)
 print(toString(gc(a, b)))
 "#);
     assert_eq!(
         output,
-        vec!["253", "253", "253.0", "-3", "-3", "263", "253.0"]
+        vec!["253", "253", "253.0", "-3", "-3", "7", "253.0"]
     );
+    let err = run_expect_err(r#"import { print } from "std/io"
+val takes32 = (n: Int32): Int32 => n
+val h = (x: Number, y: Number, z: Number) => takes32((x - y) + z)
+val a: UInt8 = 1
+val b: UInt8 = 4
+val z: UInt32 = 10
+print(h(a, b, z))
+"#);
+    assert!(err.contains("argument 1 has type UInt32, expected Int32, an implicit narrowing"), "got:\n{err}");
 }
 
 /// ADR-096: a narrow expected type, or no expected type, keeps wraparound semantics.
@@ -49071,13 +49082,157 @@ fn test_generic_specialisation_verifier_rejects_ill_typed_instantiation() {
         (
             "val sum = (xs: Number[]): Number => xs.reduce(0, (a, b, i) => a + b)\nprint(sum([1, 2]))\nprint(sum([1.5, 2.25]))\n",
             "This call instantiates `sum` with type arguments [Float64]",
-            "argument 3 has type (Int32, Float64, Int32) => Float64, expected (Float64, Float64, Int32) => Float64",
+            // The callback keeps `reduce`'s `U = Int32` (from the `0` seed) as its return, so the
+            // `Float64` sum is an implicit narrowing into it.
+            "the function body has type Float64, expected Int32",
         ),
     ];
     for (body, at, what) in cases {
         let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nimport {{ reduce }} from \"std/iter\"\n{body}"));
         assert!(err.contains(at), "expected {at:?} for:\n{body}\ngot:\n{err}");
         assert!(err.contains(what), "expected {what:?} for:\n{body}\ngot:\n{err}");
+    }
+}
+
+/// #525 review: spec §21 holds for instantiated `Number` code. A value only flows into a slot it
+/// widens into losslessly; every implicit narrowing (one row each) is a compile error at the call
+/// that instantiates it, so `f(big)` no longer means different things at different use sites.
+#[test]
+fn test_generic_number_instantiation_rejects_implicit_narrowing() {
+    let cases: &[(&str, &str, &str)] = &[
+        // Int64 into a declared Int32 return.
+        (
+            "val f = (x: Number): Int32 => x\nval big: Int64 = 5000000000\nprint(f(big))\n",
+            "This call instantiates `f` with type arguments [Int64]",
+            "has type Int64, expected Int32, an implicit narrowing",
+        ),
+        // Int32 into UInt8.
+        (
+            "val f = (x: Number): UInt8 => x\nval v: Int32 = 300\nprint(f(v))\n",
+            "with type arguments [Int32]",
+            "has type Int32, expected UInt8, an implicit narrowing",
+        ),
+        // Signed into unsigned.
+        (
+            "val f = (x: Number): UInt64 => x\nval v: Int32 = 3\nprint(f(v))\n",
+            "with type arguments [Int32]",
+            "has type Int32, expected UInt64, an implicit narrowing",
+        ),
+        // UInt64 into Int64.
+        (
+            "val f = (x: Number): Int64 => x\nval v: UInt64 = 3\nprint(f(v))\n",
+            "with type arguments [UInt64]",
+            "has type UInt64, expected Int64, an implicit narrowing",
+        ),
+        // Float64 into Float32.
+        (
+            "val f = (x: Number): Float32 => x\nprint(f(2.5))\n",
+            "with type arguments [Float64]",
+            "has type Float64, expected Float32, an implicit narrowing",
+        ),
+        // A Number-typed `x` at Int64 passed on to an Int32 parameter.
+        (
+            "val takes = (n: Int32): Int32 => n\nval f = (x: Number): Int32 => takes(x)\nval big: Int64 = 5\nprint(f(big))\n",
+            "with type arguments [Int64]",
+            "argument 1 has type Int64, expected Int32, an implicit narrowing",
+        ),
+    ];
+    for (body, at, what) in cases {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{body}"));
+        assert!(err.contains(at), "expected {at:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains(what), "expected {what:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains("std/number"), "expected an explicit-cast help for:\n{body}\ngot:\n{err}");
+        assert!(!err.contains("add a bound"), "a `Number` param must not be told to add a `Number` bound:\n{err}");
+    }
+}
+
+/// #525 review: the lossless widenings of §21 still flow in instantiated `Number` code, and
+/// arithmetic at the operands' width keeps ADR-096's contextual widening into a wider slot.
+#[test]
+fn test_generic_number_instantiation_keeps_lossless_widenings() {
+    let src = r#"import { print } from "std/io"
+val f = (x: Number): Int64 => x
+val g = (x: Number): Float64 => x
+val takes = (n: Int64): Int64 => n
+val h = (x: Number): Int64 => takes(x)
+val d = (x: Number, y: Number): Int32 => x - y
+val a: UInt8 = 200
+val b: Int32 = -4
+val c: UInt32 = 7
+val one: UInt8 = 1
+val five: UInt8 = 5
+print(f(a))
+print(f(b))
+print(f(c))
+print(g(b))
+print(h(a))
+print(d(one, five))
+"#;
+    assert_eq!(run(src), vec!["200", "-4", "7", "-4.0", "200", "-4"]);
+}
+
+/// #525 review: a comparator lambda whose untyped params take a `Number` element hint keeps the
+/// expected `Int32` return, so ADR-096 widens `b - a` at `UInt8` instead of wrapping.
+#[test]
+fn test_generic_number_comparator_widens_to_expected_return() {
+    let src = r#"import { print } from "std/io"
+import { sort } from "std/array"
+val descN = (xs: Number[]) => xs.sort((a, b) => b - a)
+val u: UInt8[] = [1, 5, 3]
+val i: Int32[] = [1, 5, 3]
+print(descN(u))
+print(descN(i))
+"#;
+    assert_eq!(run(src), vec!["[5, 3, 1]", "[5, 3, 1]"]);
+}
+
+/// #525 review: ordering two values of one type parameter is only meaningful for numbers and
+/// strings (spec §28.10); an instantiation at a record, array or boolean is a compile error, and
+/// `sort`/`min`/`max` over ordered types keep working.
+#[test]
+fn test_generic_ordering_rejects_unordered_instantiation() {
+    let header = "import { print } from \"std/io\"\nimport { min } from \"std/array\"\nval lt = <T>(a: T, b: T): Boolean => a < b\n";
+    let cases: &[(&str, &str)] = &[
+        ("print(lt([1], [2]))\n", "operator `<` is applied to a value of type Int32[], which has no ordering"),
+        ("print(lt({ \"a\": 1 }, { \"a\": 2 }))\n", "which has no ordering"),
+        ("print(lt(true, false))\n", "operator `<` is applied to a value of type Boolean"),
+        ("val r = [{ \"a\": 1 }, { \"a\": 2 }]\nprint(r.min())\n", "which has no ordering"),
+    ];
+    for (body, msg) in cases {
+        let err = run_expect_err(&format!("{header}{body}"));
+        assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
+    }
+    let ok = format!(
+        "{header}import {{ max, sort }} from \"std/array\"\nprint(lt(1, 2))\nprint(lt(\"b\", \"a\"))\nprint([3, 1, 2].min())\nprint([\"b\", \"a\"].max())\nprint([2.5, 1.5].min())\nprint([3, 1, 2].sort((a, b) => a - b))\n"
+    );
+    assert_eq!(run(&ok), vec!["true", "false", "1", "b", "1.5", "[1, 2, 3]"]);
+}
+
+/// #525 review: a nested instantiation chain `h -> g -> f` is ONE error at the outermost call,
+/// naming the specialisations outermost first and keeping the `here:` note at the offending
+/// expression.
+#[test]
+fn test_generic_nested_instantiation_error_is_reported_once_outermost_first() {
+    let src = "import { print } from \"std/io\"\nval f = (x: Number): Int32 => x\nval g = (x: Number): Int32 => f(x)\nval h = (x: Number): Int32 => g(x)\nprint(h(2.5))\n";
+    let err = run_expect_err(src);
+    assert_eq!(err.matches("Error:").count(), 1, "one error expected:\n{err}");
+    let (ih, ig, iff) = (err.find("`h` with").unwrap(), err.find("`g` with").unwrap(), err.find("`f` with").unwrap());
+    assert!(ih < ig && ig < iff, "chain must read outermost first:\n{err}");
+    assert!(err.contains("here:"), "the offending expression must keep its label:\n{err}");
+    assert!(!err.contains("add a bound"), "a `Number` param must not be told to add a `Number` bound:\n{err}");
+}
+
+/// #525 review: diagnostics never show internal type-variable ids.
+#[test]
+fn test_generic_diagnostics_do_not_leak_type_var_ids() {
+    let cases = [
+        "import { print } from \"std/io\"\nval f = <T>(x: T, y: Int32): Int32 => x ?? y\nprint(f(1, 2))\n",
+        "import { print } from \"std/io\"\nval f = <T>(x: T): { \"a\": Int32 } => { \"a\": 1, \"b\": x }\nval g: String = f(1)\n",
+        "import { print } from \"std/io\"\nval f = <T>(x: T): T[] => [x]\nval g: String = f(1)\n",
+    ];
+    for src in cases {
+        let err = run_expect_err(src);
+        assert!(!err.contains("?T"), "raw type-variable id in:\n{err}");
     }
 }
 

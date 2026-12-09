@@ -48,7 +48,9 @@ val k = (x: Number): Number => x + 1  // ok: `Number` is a numerically bounded t
 
 The fix is to make the target generic, bound the parameter (`Number` permits arithmetic), or take the concrete type instead of `T`.
 
-As a backstop, `lin build` re-checks each specialisation after substituting the type arguments. A body that the rules above let through but that is ill-typed for one particular call is reported at that call, naming the type arguments: with `val f = (x: Number): Int32 => x`, `f(2)` builds but `f(2.5)` is an error because a `Float64` has no conversion to `Int32`.
+As a backstop, `lin build` re-checks each specialisation after substituting the type arguments. A body that the rules above let through but that is ill-typed for one particular call is reported at that call, naming the type arguments: with `val f = (x: Number): Int32 => x`, `f(2)` builds but `f(2.5)` is an error because a `Float64` has no conversion to `Int32`. The same holds for any implicit narrowing: `f(big)` with `big: Int64` is an error too, as is passing a `Number` that is an `Int64` on to an `Int32` parameter. Convert explicitly (`toInt32(x)` from `std/number`) or take a concrete parameter type. Ordering two `T` values (`a < b`) is an error at a call that makes `T` a record, an array or a boolean: only numbers and strings are ordered.
+
+Indexing, field access, destructuring and spreading a `T` are dynamic, as on `AnyVal`: `x["a"]` on a `T` that is not a record is `null`, and `{ ...x }` copies whatever entries the value has.
 
 ## Type-argument inference is argument-driven
 

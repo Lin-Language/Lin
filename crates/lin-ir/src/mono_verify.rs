@@ -27,6 +27,9 @@ use lin_common::Span;
 pub(crate) struct Violation {
     pub span: Span,
     pub message: String,
+    /// A fix specific to this kind of violation (an explicit cast for a numeric narrowing); the
+    /// diagnostic falls back to the general generic-body help when `None`.
+    pub help: Option<String>,
 }
 
 struct Verifier<'a> {
@@ -41,8 +44,12 @@ fn concrete(t: &Type) -> bool {
 
 impl Verifier<'_> {
     fn fail(&mut self, span: Span, message: String) {
+        self.fail_with(span, message, None)
+    }
+
+    fn fail_with(&mut self, span: Span, message: String, help: Option<String>) {
         if self.found.is_none() {
-            self.found = Some(Violation { span, message });
+            self.found = Some(Violation { span, message, help });
         }
     }
 
@@ -55,6 +62,22 @@ impl Verifier<'_> {
     fn flows_from(&mut self, e: Option<&TypedExpr>, value: &Type, target: &Type, span: Span, what: &str) {
         if self.found.is_some() || !concrete(value) || !concrete(target) {
             return;
+        }
+        // A block's value is its tail: look through it, so a literal returned from a block body is
+        // checked entry by entry like a bare one.
+        if let Some(TypedExpr::Block { expr, .. }) = e {
+            let tail_ty = expr.ty();
+            return self.flows_from(Some(expr), &tail_ty, target, span, what);
+        }
+        // An array literal's recorded element type can be stale the same way (`[x - y, 0]` against
+        // `Int64[]`, below): check its elements against the target's.
+        if let (Some(TypedExpr::MakeArray { elements, spreads, .. }), Type::Array(te)) = (e, target) {
+            if spreads.is_empty() {
+                for el in elements {
+                    self.flows_from(Some(el), &el.ty(), te, el.span(), "an array element");
+                }
+                return;
+            }
         }
         // A record literal's recorded field types can be stale after substitution re-widened a
         // field value (ADR-096: `{ "d": x - y }` against `{ "d": Int64 }`); use the values' own.
@@ -83,12 +106,24 @@ impl Verifier<'_> {
                 return;
             }
         }
-        // Numbers convert: an integer into a wider or narrower integer widens or wraps by design in a
-        // generic body (ADR-096: `takes32((x - y) + z)` keeps narrow semantics), and anything into a
-        // float converts. Only a float into an integer has no conversion; it would reinterpret.
+        // Numbers convert only by the lossless widenings of spec §21 (`compat::is_numeric_compatible`,
+        // the rule non-generic code is checked by): implicit narrowing is a compile error, so
+        // `(x: Number): Int32 => x` at `Int64`, `UInt64` from `Int32`, `Float64` into `Float32` and
+        // any float into an integer are rejected (#525). Arithmetic at the operands' own width still
+        // wraps (ADR-096); only the flow of its result into a narrower slot is checked. An integer
+        // literal whose value fits the target is fine (a literal took the instantiated type).
         if value.is_numeric() && target.is_numeric() {
-            if value.is_float() && target.is_integer() {
-                self.fail(span, format!("{what} has type {value}, expected {target}"));
+            let literal_fits = match e {
+                Some(TypedExpr::IntLit(v, _, _)) => target.is_float() || int_literal_fits(*v, target),
+                Some(TypedExpr::FloatLit(..)) => target.is_float(),
+                _ => false,
+            };
+            if !literal_fits && !lin_check::compat::is_numeric_compatible(value, target) {
+                self.fail_with(
+                    span,
+                    format!("{what} has type {value}, expected {target}, an implicit narrowing"),
+                    Some(narrowing_help(value, target)),
+                );
             }
             return;
         }
@@ -108,6 +143,37 @@ impl Verifier<'_> {
             return;
         }
         self.flows_from(Some(b), &b.ty(), result, b.span(), "a branch");
+    }
+
+    /// Whether `t` supports `<` etc. (spec §28.10): numbers and strings, through aliases; a union
+    /// is accepted when some member is ordered (its values are compared by runtime tag), so only a
+    /// type that can never be ordered is rejected.
+    fn ordered(&self, t: &Type) -> bool {
+        self.ordered_depth(t, 0)
+    }
+
+    fn ordered_depth(&self, t: &Type, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        match t {
+            _ if t.is_numeric() => true,
+            Type::Str | Type::StrLit(_) => true,
+            Type::Union(ms) => ms.iter().any(|m| self.ordered_depth(m, depth + 1)),
+            Type::Named(n) => match self.env.lookup_type(n) {
+                Some(decl) if decl.params.is_empty() => self.ordered_depth(&decl.body, depth + 1),
+                // An unknown or generic alias: do not second-guess what we cannot see.
+                _ => true,
+            },
+            Type::Null
+            | Type::Bool
+            | Type::Array(_)
+            | Type::FixedArray(_)
+            | Type::Object { .. }
+            | Type::Map { .. }
+            | Type::Function { .. } => false,
+            _ => true,
+        }
     }
 
     fn operand(&mut self, ty: &Type, ok: fn(&Type) -> bool, span: Span, what: &str) {
@@ -159,6 +225,20 @@ impl Verifier<'_> {
                     let what = format!("operator `{sym}`");
                     self.operand(&left.ty(), ok, *span, &what);
                     self.operand(&right.ty(), ok, *span, &what);
+                }
+                // An ordering is defined on numbers and strings only (spec §28.10). The checker lets
+                // two values of one type parameter be ordered (`sort`/`min` over `T[]`), so an
+                // instantiation at a record, array, boolean … would compare meaninglessly (#525).
+                if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) {
+                    for t in [left.ty(), right.ty()] {
+                        if self.found.is_none() && concrete(&t) && !self.ordered(&t) {
+                            self.fail_with(
+                                *span,
+                                format!("operator `{sym}` is applied to a value of type {t}, which has no ordering (only numbers and strings are ordered)"),
+                                Some("compare a number or string key instead (`sortBy(x => x[\"name\"])`, or a comparator that orders by a field)".to_string()),
+                            );
+                        }
+                    }
                 }
             }
             TypedExpr::UnaryOp { op, operand, span, .. } => {
@@ -277,7 +357,13 @@ impl Verifier<'_> {
                 for (name, v) in fields {
                     self.expr(v);
                     if let Some(t) = field_tys.as_ref().and_then(|ft| ft.get(name)) {
-                        self.flows_from(Some(v), &v.ty(), t, v.span(), &format!("field `{name}`"));
+                        // A numeric entry against the literal's own recorded type is not checked
+                        // here: re-widening (ADR-096) makes that type stale (`{ "d": x - y }` in an
+                        // `Int64` slot records `UInt8`), and the slot the literal flows into checks
+                        // each entry against the real target (`flows_from` descends literals).
+                        if !(v.ty().is_numeric() && t.is_numeric()) {
+                            self.flows_from(Some(v), &v.ty(), t, v.span(), &format!("field `{name}`"));
+                        }
                     }
                 }
             }
@@ -288,7 +374,10 @@ impl Verifier<'_> {
                 for el in elements {
                     self.expr(el);
                     if let Type::Array(et) = ty {
-                        self.flows_from(Some(el), &el.ty(), et, el.span(), "an array element");
+                        // Numeric entries: see `MakeObject` above.
+                        if !(el.ty().is_numeric() && et.is_numeric()) {
+                            self.flows_from(Some(el), &el.ty(), et, el.span(), "an array element");
+                        }
                     }
                 }
             }
@@ -311,6 +400,30 @@ impl Verifier<'_> {
             }
             TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => self.expr(expr),
         }
+    }
+}
+
+/// True when integer literal `v` is representable in numeric type `t`.
+fn int_literal_fits(v: i64, t: &Type) -> bool {
+    let (Some(w), true) = (t.bit_width(), t.is_integer()) else { return false };
+    if t.is_signed() {
+        w >= 64 || (v >= -(1i64 << (w - 1)) && v < (1i64 << (w - 1)))
+    } else {
+        v >= 0 && (w >= 64 || v < (1i64 << w))
+    }
+}
+
+/// The help for a numeric value of `value` flowing into a narrower `target` slot (spec §21).
+fn narrowing_help(value: &Type, target: &Type) -> String {
+    let cast = format!("to{target}");
+    if value.is_float() && target.is_integer() && !matches!(target, Type::Int32) {
+        format!(
+            "a {value} has no implicit conversion to {target}; convert it explicitly (`toInt32(...)` from std/number truncates a float, then `{cast}(...)`), or declare a concrete parameter type instead of `Number`"
+        )
+    } else {
+        format!(
+            "implicit narrowing is a compile error (spec §21); convert explicitly with `{cast}(...)` from std/number, or declare a concrete parameter type instead of `Number`"
+        )
     }
 }
 

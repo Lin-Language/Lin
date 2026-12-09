@@ -474,6 +474,12 @@ impl Checker {
 
         self.report_uninferred_handle_calls();
 
+        // No internal type-variable id (`?T900014889`) reaches the user: name type parameters,
+        // render unsolved inference variables as `_`.
+        for d in self.diagnostics.iter_mut() {
+            crate::compat::render_diagnostic_type_vars(d);
+        }
+
         if self.diagnostics.iter().any(|d| d.severity == lin_common::Severity::Error) {
             Err(self.diagnostics.clone())
         } else {

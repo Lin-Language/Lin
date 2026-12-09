@@ -1180,7 +1180,12 @@ fn monomorphize_inner(
         // is a type error at the outermost instantiating call in this module.
         if let Some(v) = crate::mono_verify::verify_specialisation(&func, declared_ret.as_ref(), &state.bind_env, state.lenient_json) {
             let d = instantiation_error(&state, &key, origin.is_none(), v);
-            state.diagnostics.push(d);
+            // One error per instantiating call: a chain `h -> g -> f` whose inner bodies fail in
+            // turn reports only the first failure found at that call (#525 review).
+            let dup = state.diagnostics.iter().any(|e| e.span == d.span && e.message.starts_with("This call instantiates"));
+            if !dup {
+                state.diagnostics.push(d);
+            }
         }
         state.lenient_json = module_lenient;
         let ty = func.ty();
@@ -2945,8 +2950,6 @@ fn g_name(state: &MonoState<'_>, gslot: usize) -> String {
     state.generics[&gslot].name.clone()
 }
 
-/// Mint (or look up) a native specialization for `gslot` at `subs`, returning its slot. New specs
-/// bump the per-generic budget counter and are pushed onto the worklist for materialization.
 /// The #508 diagnostic for a specialisation whose substituted body failed `mono_verify`: reported at
 /// the outermost call in this module that (transitively) instantiated it, naming each
 /// specialisation in the chain with its type arguments. For a generic defined in this module the
@@ -2959,6 +2962,7 @@ fn instantiation_error(state: &MonoState<'_>, key: &SpecKey, local: bool, v: cra
         let args: Vec<String> = args.into_iter().map(|(_, t)| t).collect();
         format!("`{}` with type arguments [{}]", base, args.join(", "))
     };
+    // Innermost (the failing specialisation) first while walking up to the module's own call ...
     let mut chain = Vec::new();
     let mut cur = Some(key.clone());
     let mut site = v.span;
@@ -2968,24 +2972,31 @@ fn instantiation_error(state: &MonoState<'_>, key: &SpecKey, local: bool, v: cra
         site = info.site;
         cur = info.parent.clone();
     }
+    // ... and reported outermost first, in call order: `h` instantiates `g`, which instantiates `f`.
+    chain.reverse();
+    let message = lin_check::compat::render_type_vars(&v.message);
     let mut d = Diagnostic::error(
         site,
         format!(
             "This call instantiates {} into a body that does not type-check: {}",
-            chain.join(", instantiated by "),
-            v.message
+            chain.join(", which instantiates "),
+            message
         ),
     )
-    .with_help(
+    .with_help(v.help.clone().unwrap_or_else(|| {
         "a generic body must be valid for every type it is called with; add a bound (`Number` for arithmetic) or make the parameter concrete"
-            .to_string(),
-    );
-    if local && chain.len() == 1 {
-        d = d.with_note(v.span, format!("here: {}", v.message));
+            .to_string()
+    }));
+    // The offending expression, when it is in this file (a generic defined in this module): also
+    // for a nested chain, whose root call is elsewhere.
+    if local && v.span != site {
+        d = d.with_note(v.span, format!("here: {message}"));
     }
     d
 }
 
+/// Mint (or look up) a native specialization for `gslot` at `subs`, returning its slot. New specs
+/// bump the per-generic budget counter and are pushed onto the worklist for materialization.
 fn native_spec_slot(
     state: &mut MonoState<'_>,
     gslot: usize,
@@ -3332,7 +3343,12 @@ fn repoint_call_native(
     // Mirrors the spec function's own ret-type re-sync in `subst_expr`; the `repr_differs` Coerce
     // below then boxes the native result back to the Json the surrounding context expects.
     let ret_is_json_wildcard = matches!(concrete_ret, Type::TypeVar(id) if id == u32::MAX);
-    if concrete_ret.is_numeric() || ret_is_json_wildcard {
+    // A CONCRETELY declared return (`(x: Number, y: Number): Int32 => x - y`) is the spec's
+    // signature as written: its body is widened into it (ADR-096), never the other way round, so
+    // the call reports the declared type (#525 review: re-deriving it from the un-widened body
+    // gave the call a different integer type than the spec returns, and `print(d(one, five))`
+    // printed `4294967292` where `val r = d(one, five)` held `-4`).
+    if ret_type.contains_type_var() && (concrete_ret.is_numeric() || ret_is_json_wildcard) {
         let mut sb = body.clone();
         subst_expr(&mut sb, subs);
         let body_ty = function_tail_type(&sb);
@@ -3831,7 +3847,10 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     }
     if let TypedExpr::Function { ret_type, body, .. } = expr {
         let ret_is_json_wildcard = matches!(ret_type, Type::TypeVar(id) if *id == u32::MAX);
-        if ret_type.is_numeric() || ret_is_json_wildcard {
+        // Only a return that was a type variable is re-synced: a concrete declared numeric return
+        // (`(x: Number): Float64 => x`) stays as written and the body converts into it (lowering's
+        // return coercion); re-syncing made `g(b)` at `Int32` return an `Int32` (#525 review).
+        if ret_was_generic && (ret_type.is_numeric() || ret_is_json_wildcard) {
             let body_ty = function_tail_type(body);
             if body_ty.is_numeric() && body_ty != *ret_type {
                 *ret_type = body_ty;
