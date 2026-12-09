@@ -550,12 +550,14 @@ fn sumnode_source_is_fresh(src: &crate::repr::Repr, to: &Type) -> bool {
         || (crate::repr::sum_type_eligible(to) && !Type::same_sum_tags(sum, to))
 }
 
-/// `Named("T") -> T` (a sealed record): the type table calls it the identity (the same struct pointer), but a `Named`
-/// value the repr pass holds BOXED (an element read out of a `T[]` with boxed elements) goes through codegen's type-driven
-/// cascade, `sealed_project_from_hint`, which builds a fresh struct or retains the record a `TAG_RECORD` box holds: a
-/// fresh +1 either way, the box only read. (Codegen's identity checker exempts the crossing for this reason.)
-pub fn named_record_projection_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type) -> bool {
-    matches!(from, Type::Named(_)) && crate::repr::sealed_fields(to).is_some() && matches!(src, crate::repr::Repr::Boxed(_))
+/// `Named("T") -> T` (a sealed record): the type table calls it the identity (the same struct pointer), but codegen
+/// always hands back a fresh +1. A `Named` value the repr pass holds BOXED (an element read out of a `T[]` with boxed
+/// elements) goes through the type-driven cascade, `sealed_project_from_hint`, which builds a fresh struct or retains the
+/// record a `TAG_RECORD` box holds. A source that is already the raw struct pointer gets the identity plus a retain
+/// (the `Coerce` arm of `compile_module_from_ir`). Either way the source keeps its own reference. (Codegen's identity checker
+/// exempts the crossing for this reason.)
+pub fn named_record_projection_is_fresh(from: &Type, to: &Type) -> bool {
+    matches!(from, Type::Named(_)) && crate::repr::sealed_fields(to).is_some()
 }
 
 /// Whether a crossing from a raw nullable record or a raw nullable sum node (by the source's representation `src`) into a

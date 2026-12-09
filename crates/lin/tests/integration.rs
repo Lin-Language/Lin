@@ -49898,6 +49898,44 @@ print(total)
     assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
 }
 
+// Stage 9 (ADR-126): the three shapes the insertion pass now owns: an object rest (`{ a, ...rest }`, a new boxed map
+// that only reads its source), a boxed union stored into an `AnyVal` container by an int key (the runtime clones it,
+// the caller keeps its box) and the generic `max` / `min` merge (a guarded shell free against a merge of fresh
+// clones). Live allocations must not grow with the iteration count, with or without the lowerer's RC.
+#[test]
+fn test_rest_anyval_union_store_and_generic_max_min_do_not_leak_per_iteration() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ max, min }} from "std/array"
+
+// (`...others` alone: a field bound next to it, `{{ "a": x, ...others }}`, is a borrowed union read of its own that
+// the lowerer does not release either, a separate leak)
+val rest = (o: AnyVal): AnyVal =>
+  val {{ ...others }} = o
+  others
+val mk = (b: Boolean): String | Int32 => if b then "a payload string long enough to be heap allocated" else 5
+var j: AnyVal = [1, "x"]
+var t = 0
+range(0, {n}).for(i =>
+  val r = rest({{ "a": i, "b": "kept", "c": [i] }})
+  j[0] = mk(true)
+  j[1] = mk(false)
+  val xs: Int32[] = [3, i, 7]
+  val ss: String[] = ["p", "q${{i}}", "r"]
+  t = t + max(xs) - min(xs) + (if max(ss) == min(ss) then 1 else 0) + (if r == null then 1 else 0)
+)
+print(t)
+print(j)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "rest_max_a"),
+        live_allocs_with_leak_runtime(&prog(400), "rest_max_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+}
+
 /// #554: a field destructured or matched out of an `AnyVal` value is the fresh +1 box codegen's
 /// tag-dispatch read hands back; it must be released (it leaked one box per read, in both RC modes).
 #[test]
