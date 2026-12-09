@@ -1,0 +1,11 @@
+// Micro: user-defined non-generic higher-order function called with a literal lambda.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+val applyN = (f: (Int64) => Int64, n: Int32, x: Int64): Int64 =>
+  var acc: Int64 = x
+  range(0, n).for(i =>
+    acc = f(acc)
+  )
+  acc
+print(toString(applyN((v: Int64): Int64 => v * 3 % 1000003 + 1, 10000000, 7)))

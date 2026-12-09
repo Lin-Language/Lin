@@ -7496,6 +7496,47 @@ print(toString(partition(ps, big)[0].length()))
 }
 
 #[test]
+fn test_user_nongeneric_hof_callback_devirt() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+val triple = (v: Int64): Int64 => v * 3 % 1000003 + 1
+val dec = (v: Int64): Int64 => v - 1
+val applyN = (f: (Int64) => Int64, n: Int32, x: Int64): Int64 =>
+  var acc: Int64 = x
+  range(0, n).for(i =>
+    acc = f(acc)
+  )
+  acc
+val twice = (f: (Int64) => Int64, x: Int64): Int64 => f(f(x))
+val viaTwice = (f: (Int64) => Int64, x: Int64): Int64 => twice(f, x)
+val keep = (f: (Int64) => Int64): (Int64) => Int64 => f
+val countdown = (f: (Int64) => Int64, n: Int64): Int64 =>
+  if n <= 0 then 0 else f(n) + countdown(f, n - 1)
+val both = (f: (Int64) => Int64, g: (Int64) => Int64, x: Int64): Int64 => g(f(x))
+val shortCb = (f: (Int64, Int64) => Int64, x: Int64): Int64 => f(x, 1)
+
+print(toString(applyN(triple, 1000, 7)))
+print(toString(applyN((v: Int64): Int64 => v + 2, 10, 1)))
+print(toString(applyN(dec, 5, 10)))
+print(toString(viaTwice(triple, 2)))
+print(toString(viaTwice((v: Int64): Int64 => v * 2, 5)))
+print(toString(keep(dec)(5)))
+print(toString(keep((v: Int64): Int64 => v * 10)(5)))
+print(toString(countdown(dec, 4)))
+print(toString(both(dec, triple, 4)))
+val k = 7
+print(toString(applyN((v: Int64): Int64 => v + k, 3, 0)))
+print(toString(shortCb((a: Int64, b: Int64): Int64 => a - b, 9)))
+"#);
+    assert_eq!(
+        output,
+        vec!["49118", "21", "5", "22", "20", "4", "50", "6", "10", "21", "8"]
+    );
+}
+
+#[test]
 fn test_stdlib_array_flatmap_indexof_reverse() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -18109,7 +18150,7 @@ print(toString(doubled[0]))
     let _ = fs::remove_file(&bin_path);
     let _ = fs::remove_file(&ll_path);
 
-    let body_start = ll.find("define internal ptr @\"mymap$Int32_Int32\"").expect("missing mymap$Int32_Int32 monomorph");
+    let body_start = ll.find("define internal ptr @\"mymap$Int32_Int32").expect("missing mymap$Int32_Int32 monomorph");
     let body = &ll[body_start..];
     let body_end = body.find("\n}").map(|e| e + 2).unwrap_or(body.len());
     let body = &body[..body_end];

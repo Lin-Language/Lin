@@ -1,0 +1,3 @@
+__cblam123: lin_panic=1
+applyN: lin_box_int64=1 lin_tagged_free_box=1 lin_tagged_free_box_if_distinct=1 lin_unbox_int64=1
+main: lin_alloc=4 lin_box_int64=1 lin_box_str=1 lin_closure_release=4 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_release=1
