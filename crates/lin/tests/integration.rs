@@ -8674,21 +8674,35 @@ fn test_worker_private_state_under_asan_and_leak_detector() {
     }
 }
 
-/// A frozen graph is immortal and never freed; once the creating function returns nothing points at it,
-/// so LeakSanitizer used to report it as a leak (the same value held by a global was not reported).
+/// A frozen graph created inside a function (string, array of records, bare record, scalar array, sum
+/// node, nullable record) leaves no LeakSanitizer report. `LIN_REQUIRE_ASAN_RUNTIME=1` turns a missing
+/// ASan runtime into a failure instead of a skip.
 #[test]
 fn test_frozen_value_created_in_a_function_is_not_reported_as_a_leak() {
     let src = r#"import { print } from "std/io"
 import { frozen } from "std/async"
+
+type Shape = { "kind": "circle", "r": Int32 } | { "kind": "rect", "w": Int32, "h": Int32 }
+type P = { "name": String, "n": Int32 }
+
+val mkShape = (): Shape => { "kind": "rect", "w": 2, "h": 3 }
+val mkMaybe = (): P | Null => { "name": "p", "n": 1 }
 
 val records = (): Int32 =>
   val a = frozen([{ "a": 1, "b": 2 }, { "a": 3, "b": 4 }])
   val b = frozen([{ "a": "x", "b": "y" }])
   val c = frozen({ "a": 1, "b": 2 })
   val d = frozen([1, 2, 3])
+  val e = frozen("a string built at runtime ${1 + 1}")
+  val f = frozen(mkShape())
+  val g = frozen(mkMaybe())
+  val h = frozen({ "name": "q", "n": 2 })
   1
 print("${records()}")
 "#;
+    let require = std::env::var_os("LIN_REQUIRE_ASAN_RUNTIME").is_some();
+    let asan_rt = workspace_root().join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a");
+    assert!(!require || asan_rt.exists(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
     for asan in [false, true] {
         if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, vec!["1"]);
