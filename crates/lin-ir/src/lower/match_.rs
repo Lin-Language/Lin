@@ -1825,23 +1825,45 @@ pub(crate) fn lower_typed_pattern_bindings(
             let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
             for field in fields {
                 if let Some(slot) = field.binding_slot {
-                    let t = builder.alloc_temp(field.ty.clone());
-                    builder.emit(Instruction::FieldGet {
-                        dst: t,
-                        object: scrut,
-                        field: field.key.clone(),
-                        obj_ty: scrut_ty.clone(),
-                        result_ty: field.ty.clone(),
-                    });
-                    // #82: a field read out of a string-keyed map's TaggedVal slot is a BORROWED
-                    // interior value (a sealed record / RC payload aliasing the map). The binding
-                    // must own its own reference, or returning/storing it outlives the scrutinee.
-                    let is_map_scrut = match &scrut_ty {
-                        Type::Map { key, .. } => !key.is_integer(),
-                        Type::Union(vs) => vs.iter().any(|v| matches!(v, Type::Map { key, .. } if !key.is_integer())),
-                        _ => false,
+                    // #554: a boxed field of a boxed (AnyVal / union) scrutinee is read by codegen's
+                    // tag-dispatch union read, a fresh +1 box: emit the `scrut["k"]` it is and own it
+                    // (a `FieldGet` is a borrowed read, and the box leaked once per match). A sum type
+                    // is a `*SumNode` read by offset, not a box.
+                    let boxed = |t: &Type| is_union_ty(t) && !crate::repr::sum_type_eligible(t);
+                    let t = if boxed(&scrut_ty) && boxed(&field.ty) {
+                        let key = builder.const_temp(Const::Str(field.key.clone()));
+                        let t = builder.alloc_temp(field.ty.clone());
+                        builder.emit(Instruction::Index {
+                            dst: t,
+                            object: scrut,
+                            key,
+                            obj_ty: scrut_ty.clone(),
+                            key_ty: Type::Str,
+                            result_ty: field.ty.clone(),
+                            nonneg: false,
+                            proven_inbounds: false,
+                        });
+                        builder.register_owned(t, field.ty.clone());
+                        t
+                    } else {
+                        let t = builder.alloc_temp(field.ty.clone());
+                        builder.emit(Instruction::FieldGet {
+                            dst: t,
+                            object: scrut,
+                            field: field.key.clone(),
+                            obj_ty: scrut_ty.clone(),
+                            result_ty: field.ty.clone(),
+                        });
+                        // #82: a field read out of a string-keyed map's TaggedVal slot is a BORROWED
+                        // interior value (a sealed record / RC payload aliasing the map). The binding
+                        // must own its own reference, or returning/storing it outlives the scrutinee.
+                        let is_map_scrut = match &scrut_ty {
+                            Type::Map { key, .. } => !key.is_integer(),
+                            Type::Union(vs) => vs.iter().any(|v| matches!(v, Type::Map { key, .. } if !key.is_integer())),
+                            _ => false,
+                        };
+                        if is_map_scrut && !is_union_ty(&field.ty) { own_for_read(t, &field.ty, builder) } else { t }
                     };
-                    let t = if is_map_scrut && !is_union_ty(&field.ty) { own_for_read(t, &field.ty, builder) } else { t };
                     builder.slots.insert(slot, t);
                 }
                 // Nested object/array sub-pattern: bind its names from the fetched field value.
