@@ -1331,6 +1331,12 @@ per-variant field tables its `SumDesc` points at (`lin_sumnode_get_field` / `lin
 so an `AnyVal` view of a sum element still reads and writes fields in place. The node is shared with
 whatever pushed it, so a write through such a view is visible to every holder of the node.
 
+### 5.27 Generated per-type drop functions (issue #582) — 2026-12-09
+
+**Mechanism.** The at-zero path of a sealed-record or sum-node release now calls a straight-line `__drop_*` / `__dropS_*` function emitted per layout instead of the runtime's descriptor walk (`drop_rec`, `for_each_variant_slot`). Measured with callgrind Ir, release build, vs master `23531b2e`: binarytrees (MAX_DEPTH 12) 149.3M -> 114.2M (-23.5%); `sum_nullable_child` 1532M -> 1168M (-23.8%); `micro_match_nullable` 2022M -> 1675M (-17.1%); `micro_tailrec_walk` 3687M -> 3063M (-16.9%); `micro_sum_nullable_record` 620M -> 522M (-15.8%); `micro_sum_variant_self_alias` 1621M -> 1521M (-6.2%); interp (REPS=300) 28.0M -> 26.3M (-6.2%). Wall (min of 5, locked): binarytrees 144 -> 113 ms, interp 41 -> 38 ms.
+
+**Limit.** interp's remaining drop cost is array-element drops (`lin_array_drop` -> `lin_sealed_release_self` -> `drop_rec`) and release of nodes behind type-erased slots; those have no static type at the release site and still walk the descriptor.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the
