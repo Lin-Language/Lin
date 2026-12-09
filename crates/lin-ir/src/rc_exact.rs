@@ -681,12 +681,15 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         || array_open_object_elem_read(obj_ty, result_ty)
 }
 
-/// An OPEN-object element read out of an array (`rs[i]` over `{ "b": Int32 }[]`): codegen reads the
-/// element box and unboxes it through `lin_union_force_to_map` (`unbox_tagged_val_to_type`), which
-/// hands back a FRESH +1 map: it retains a `TAG_MAP` element and builds a new map from a packed
-/// `TAG_RECORD` one (a sealed-record array boxed to the open element type, #507). Modelled as a
-/// borrowed view, the map was never released: a leaked reference per read, and for a `TAG_RECORD`
-/// element a whole map.
+/// An OPEN-object element read out of an array (`rs[i]` over `{ "b": Int32 }[]`): codegen reads the element box
+/// and unboxes it through `lin_union_force_to_map` (`unbox_tagged_val_to_type`), which hands back a FRESH +1 map:
+/// it retains a `TAG_MAP` element and builds a new map from a packed `TAG_RECORD` one (a sealed-record array boxed
+/// to the open element type, #507). Modelled as a borrowed view, the map was never released: a leaked reference
+/// per read, and for a `TAG_RECORD` element a whole map.
+pub(crate) fn array_open_object_elem_read(obj_ty: &Type, result_ty: &Type) -> bool {
+    matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) && open_object_result(result_ty)
+}
+
 /// An OPEN-object read out of a record's TAGGED slot (`r["x"]` over `{ "x": { "b": Int32 } }` with an unsealed `x`):
 /// codegen unboxes the slot through `lin_union_force_to_map` (`tagged_slot_read_as` → `unbox_tagged_val_to_type`),
 /// a FRESH +1 map, exactly like [`array_open_object_elem_read`]. The lowerer registers it owned
@@ -700,10 +703,6 @@ fn open_object_result(result_ty: &Type) -> bool {
     matches!(result_ty, Type::Object { sealed: false, .. })
         && !crate::lower::is_sealed_scalar_repr(result_ty)
         && !crate::repr::sum_type_eligible(result_ty)
-}
-
-pub(crate) fn array_open_object_elem_read(obj_ty: &Type, result_ty: &Type) -> bool {
-    matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) && open_object_result(result_ty)
 }
 
 /// [`index_result_fresh`] for a concrete `Index` instruction, for the passes that run on a function with representations

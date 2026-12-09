@@ -13,7 +13,11 @@ val viaGen = (o: { "b": Int32 }) => gen(o)
 val bump = (o: { "b": Int32 }): Int32 => o["b"] + 1
 
 val step = (i: Int32): Int32 =>
-  val r = { "b": i, "a": "s", "c": 2.5 }
+  val r = {
+    "b": i,
+    "a": "s",
+    "c": 2.5
+  }
   val x = id(r)
   val y = outer(r)
   val z = viaGen(r)
