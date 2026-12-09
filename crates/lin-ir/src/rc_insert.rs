@@ -1206,6 +1206,8 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
             // cached small-int / null box, whose release is a no-op)
             Some(conv::ConvKind::FlatUnionBox) if crate::rc_exact::boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) => Def::Alias,
             Some(conv::ConvKind::FlatUnionBox) if func.repr_of(*src).is_flat_nullable() => Def::Owned,
+            Some(conv::ConvKind::FlatUnionUnbox) if crate::rc_exact::boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) => Def::Alias,
+            Some(conv::ConvKind::FlatUnionUnbox) if crate::rc_exact::scalar_into_boxed_flat_union(func, *dst, *src, from_ty, to_ty) => Def::Owned,
             Some(conv::ConvKind::Box) => {
                 if cx.ubox_payload.contains_key(dst) {
                     Def::AliasBox
@@ -1378,7 +1380,13 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) || sum_read_out_of_non_sum(result_ty, obj_ty, field) {
                 return vec![];
             }
-            if is_rc(func, *object) { one(*dst, Def::View(*object)) } else { one(*dst, Def::RetainAtDef) }
+            if crate::rc_exact::field_get_fresh(func, *object, field) {
+                one(*dst, Def::Owned)
+            } else if is_rc(func, *object) {
+                one(*dst, Def::View(*object))
+            } else {
+                one(*dst, Def::RetainAtDef)
+            }
         }
         SealedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } | BoxedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } => {
             if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *array)) || sum_read_out_of_non_sum(result_ty, arr_ty, field) {
@@ -1713,14 +1721,13 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
     v
 }
 
-/// Whether a value of this type can reach code to run: a function, stream, iterator or handle, anything
-/// boxed or unresolved (`AnyVal`, a union with such an arm, a generic), or a container of those (an array
-/// of closures, a record with a function field, a server config with a handler, a nullable inner).
 /// Whether an audited intrinsic may RUN code through an argument of this type: a closure, a stream or iterator (whose
 /// stages are closures), a handle, a shared cell or promise (whose callbacks / thunk it may run), or a union with such an
-/// arm. An intrinsic runs only what it is handed as a callable; an element it stores or reads (`Push(arr, x)` of an
-/// `AnyVal` or a record with a function field) is never called, so a value that merely CONTAINS code is not one
-/// ([`can_hold_code`] is the wider test for an unaudited call or store).
+/// arm. An intrinsic mostly runs only what it is handed as a callable: an element it stores or reads (`Push(arr, x)` of
+/// an `AnyVal` or a record with a function field) is never called, so a value that merely CONTAINS code is not one
+/// ([`can_hold_code`] is the wider test for an unaudited call or store). The exceptions are `Parallel` and `Race`,
+/// which run the thunks / promises in their array argument. They need no cover here: a worker runs on deep-copied
+/// state and the caller blocks until it finishes, so no container the caller can see changes under it.
 pub(crate) fn intrinsic_arg_runs_code(ty: &Type) -> bool {
     match ty {
         Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..) | Type::Shared(_) | Type::Promise(_) => true,
@@ -1729,6 +1736,9 @@ pub(crate) fn intrinsic_arg_runs_code(ty: &Type) -> bool {
     }
 }
 
+/// Whether a value of this type can reach code to run: a function, stream, iterator or handle, anything
+/// boxed or unresolved (`AnyVal`, a union with such an arm, a generic), or a container of those (an array
+/// of closures, a record with a function field, a server config with a handler, a nullable inner).
 pub(crate) fn can_hold_code(ty: &Type) -> bool {
     match ty {
         Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(..) | Type::Named(_) | Type::TypeVar(_) => true,

@@ -203,14 +203,24 @@ impl Classes {
     }
 }
 
-/// A `Scalar | Null` crossing into a wider boxed union (`ConvKind::FlatUnionBox`) whose source is a box, not a flat
-/// `{ i1, i64 }`: codegen boxes only a flat operand, so a boxed one is carried as the same `TaggedVal*`, one alias class.
-/// (The conversion table assumes the flat form; whether the source is flat is `repr::mark_flat_nullable`'s decision.)
+/// A `Scalar | Null` crossing (`ConvKind::FlatUnionBox` out of one, `FlatUnionUnbox` into one) between two BOXED temps:
+/// codegen boxes or unboxes only a flat `{ i1, i64 }` operand, so a box is carried as the same `TaggedVal*`, one alias
+/// class. (The conversion table assumes the flat form; which temps are flat is `repr::mark_flat_nullable`'s decision.)
 pub(crate) fn boxed_flat_union_crossing(func: &LinFunction, dst: Temp, src: Temp, from: &Type, to: &Type) -> bool {
-    matches!(conv::plan(from, to), Some(conv::ConvKind::FlatUnionBox))
+    matches!(conv::plan(from, to), Some(conv::ConvKind::FlatUnionBox | conv::ConvKind::FlatUnionUnbox))
         && !func.repr_of(src).is_flat_nullable()
+        && !func.repr_of(dst).is_flat_nullable()
         && is_tracked_temp(func, src)
         && is_tracked_temp(func, dst)
+}
+
+/// A scalar or `Null` (untracked) boxed into a boxed `Scalar | Null` temp (`ConvKind::FlatUnionUnbox` with a boxed
+/// destination): a new box (`lin_box_int32`), or a cached small-int / null box whose release is a no-op.
+pub(crate) fn scalar_into_boxed_flat_union(func: &LinFunction, dst: Temp, src: Temp, from: &Type, to: &Type) -> bool {
+    matches!(conv::plan(from, to), Some(conv::ConvKind::FlatUnionUnbox))
+        && !func.repr_of(dst).is_flat_nullable()
+        && is_tracked_temp(func, dst)
+        && !is_tracked_temp(func, src)
 }
 
 fn build_classes(func: &LinFunction) -> Classes {
@@ -716,6 +726,17 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
             && open_object_key_ty(key_ty))
 }
 
+/// A `FieldGet` of a pure `IntLit`-union field out of a packed (or non-null nullable) record: the field is stored as an
+/// `i32` and codegen boxes it (`lin_box_int32`) into a FRESH `TaggedVal*` the reader owns, not a borrow of the record's
+/// slot (`compile_ir_field_get`). `rc_insert` depends on this agreeing with codegen.
+pub(crate) fn field_get_fresh(func: &LinFunction, object: Temp, field: &str) -> bool {
+    let r = func.repr_of(object);
+    r.packed_struct_fields()
+        .or_else(|| r.nullable_record_fields())
+        .and_then(|fs| fs.get(field))
+        .is_some_and(|t| t.is_pure_int_lit_union())
+}
+
 /// [`index_result_fresh`] for a concrete `Index` instruction, for the passes that run on a function with representations
 /// (`rc_insert` classes, the `rc_exact` verifier). The sealed runtime-key read is fresh only when codegen takes the
 /// materialise-and-clone path, which it selects from the object's REPR (`obj_repr.packed_struct_fields()`, `compile_ir_index`):
@@ -725,6 +746,16 @@ pub(crate) fn index_instr_fresh(func: &LinFunction, object: Temp, obj_ty: &Type,
     use crate::lower::is_sealed_scalar_repr;
     if is_sealed_scalar_repr(obj_ty) && lin_check::classify::classify(result_ty).is_boxed_union() {
         return func.repr_of(object).packed_struct_fields().is_some();
+    }
+    // A `Record | Null` receiver carried as a BOX (not the raw nullable-record pointer): codegen counts the type as a
+    // union (`is_boxed_union_codegen`) and takes the tag-dispatching string-key path, which normalises both the map and
+    // the record arm to an OWNED box. (The type-level `index_result_convention` does not see it as a union.)
+    if crate::lower::is_nullable_sealed_record(obj_ty)
+        && func.repr_of(object).nullable_record_fields().is_none()
+        && lin_check::classify::classify(result_ty).is_boxed_union()
+        && open_object_key_ty(key_ty)
+    {
+        return true;
     }
     index_result_fresh(obj_ty, key_ty, result_ty)
 }
@@ -820,7 +851,7 @@ fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, Hash
     let mut made: HashSet<Temp> = HashSet::new();
     for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         match i {
-            Instruction::FieldGet { dst, object, .. } if is_tracked_temp(func, *dst) => views.push((*dst, *object)),
+            Instruction::FieldGet { dst, object, field, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, field) => views.push((*dst, *object)),
             Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } if is_tracked_temp(func, *dst) => views.push((*dst, *array)),
             Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if is_tracked_temp(func, *dst) && !index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => views.push((*dst, *object)),
             Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } => {
@@ -1099,6 +1130,11 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
 
             // ---- borrowed reads ----
+            Instruction::FieldGet { dst, object, field, .. } if field_get_fresh(func, *object, field) => {
+                if is_tracked_temp(func, *dst) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                }
+            }
             Instruction::FieldGet { dst, .. }
             | Instruction::SealedArrayFieldGet { dst, .. }
             | Instruction::BoxedArrayFieldGet { dst, .. }
@@ -1133,10 +1169,18 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 }
                 // Unboxing a union to a scalar reads the value out; a scalar box is cached/immortal, so
                 // the box the producer handed over is not something the lowerer releases.
+                // (Not a box carried into a boxed `Scalar | Null`, which is the same box, nor a class the insertion pass
+                // took, which it releases itself.)
                 if lin_check::classify::classify(from_ty).is_boxed_union()
                     && matches!(conv::convert(from_ty, to_ty), Some(p) if p.result == conv::Ownership::Value)
+                    && !boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty)
+                    && !func.rc_taken.contains(src)
                 {
                     st.remove(&cx.rep(*src));
+                }
+                if scalar_into_boxed_flat_union(func, *dst, *src, from_ty, to_ty) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                    continue;
                 }
                 if let Some(a) = conv_result(cx, &st, *src, from_ty, to_ty) {
                     define(cx, &mut st, *dst, a, block, sink);
