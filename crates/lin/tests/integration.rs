@@ -9773,6 +9773,43 @@ close(w)
 }
 
 #[test]
+fn test_shared_sealed_record_payload_does_not_leak() {
+    // `shared`/`set` over a sealed record materialise a fresh map to box it; that box (map included)
+    // belongs to the call and must be released after the runtime deep-copies it in.
+    let prog = |n: u32| format!(r#"import {{ shared, get, set }} from "std/async"
+import {{ range, for }} from "std/iter"
+
+val sp = shared({{ "x": 1, "y": 2 }})
+val sn = shared({{ "x": 1, "name": "a" }})
+range(0, {n}).for(i =>
+  set(sp, {{ "x": i, "y": 8 }})
+  set(sn, {{ "x": i, "name": "b" }})
+  get(sp)
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "shared_sealed_a"),
+        live_allocs_with_leak_runtime(&prog(240), "shared_sealed_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+
+    let src = r#"import { print } from "std/io"
+import { shared, get, set, async, await } from "std/async"
+import { toString } from "std/string"
+
+val sp = shared({ "x": 1, "y": 2 })
+val p = get(sp)
+set(sp, { "x": 7, "y": 8 })
+await(async(() => set(sp, { "x": 9, "y": 10 })))
+print(toString(p["x"]))
+print(toString(get(sp)["y"]))
+"#;
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, vec!["1", "10"]);
+    }
+}
+
+#[test]
 fn test_repeat_with_sum_value_does_not_leak_per_call() {
     // The runtime clones its own reference to the value, so the box materialised for the call must be
     // released (same for intersperse / zipWith / cycle).

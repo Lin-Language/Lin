@@ -111,8 +111,9 @@ impl<'ctx> Codegen<'ctx> {
     /// argument was passed through and is untouched). A raw sum value was materialised into a fresh
     /// map owned by the box alone, so it is released in full. A scalar / string / array / function /
     /// map was boxed BORROWING its payload, so only the 16-byte shell is freed (cached small-int and
-    /// bool boxes are immutable statics that `lin_tagged_free_box` skips). Other kinds (sealed and
-    /// unsealed objects, whose boxing may retain) are left as they were.
+    /// bool boxes are immutable statics that `lin_tagged_free_box` skips). A sealed record was
+    /// materialised into a fresh map owned by the box alone, so it is released in full. Other kinds
+    /// (unsealed objects, whose boxing may retain) are left as they were.
     pub(crate) fn release_materialised_sum_box(&mut self, orig: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool) {
         if boxed == orig || !boxed.is_pointer_value() {
             return;
@@ -121,6 +122,11 @@ impl<'ctx> Codegen<'ctx> {
         // A raw sum / nullable record was materialised or boxed over a retained struct into a box
         // that owns its payload alone: release it in full.
         if (raw_sum || raw_nr) && orig.is_pointer_value() {
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return;
+        }
+        // `box_value` of a sealed record materialises a fresh map that only the box owns.
+        if matches!(ty, Type::Object { .. }) && Self::sealed_scalar_fields(ty).is_some() {
             self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
             return;
         }
