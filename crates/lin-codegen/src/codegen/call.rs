@@ -256,7 +256,7 @@ impl<'ctx> Codegen<'ctx> {
                     // ADR-099: an `S | Null` return is an owned raw nullable `*SumNode`: box it (a
                     // fresh materialised map, or a null box) and drop the body's +1 on the node. The
                     // generic `box_value` path below only borrows it, which leaked the node per call
-                    // (#407). `lin_sumnode_release` is null-safe.
+                    // (#407). The inline sum-node release is null-safe.
                     let wf_llvm = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                     let b = self.box_nullable_sumnode(rv.into_pointer_value(), &sum_ty, wf_llvm);
                     self.emit_sumnode_release_inline(rv.into_pointer_value(), &sum_ty);

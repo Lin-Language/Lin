@@ -28428,6 +28428,102 @@ fn test_generated_drop_every_slot_kind_does_not_leak() {
     assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): a slot kind leaks");
 }
 
+const DROP_DISTINCT_SUM_FIELDS: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type E1a = { "k": "a", "s": String }
+type E1b = { "k": "b", "n": Int32 }
+type E1 = E1a | E1b
+type E2a = { "k": "a", "n": Int32 }
+type E2b = { "k": "b", "s": String }
+type E2 = E2a | E2b
+type A = { "e": E1 }
+type B = { "e": E2 }
+val mkA = (i: Int32): A => { "e": { "k": "a", "s": "a${i}" } }
+val mkA2 = (i: Int32): A => { "e": { "k": "b", "n": i } }
+val mkB = (i: Int32): B => { "e": { "k": "a", "n": i } }
+val mkB2 = (i: Int32): B => { "e": { "k": "b", "s": "b${i}" } }
+var n = 0
+range(0, 50).for(i =>
+  val a = mkA(i)
+  val a2 = mkA2(i)
+  val b = mkB(i)
+  val b2 = mkB2(i)
+  n = n + 1
+)
+print(n)
+"#;
+
+#[test]
+fn test_generated_drop_distinguishes_sum_fields_at_the_same_offset() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(DROP_DISTINCT_SUM_FIELDS, asan, asan) {
+            assert_eq!(out, vec!["50"]);
+        }
+    }
+}
+
+const DROP_DIFFERENT_SIZED_CHILDREN: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type C1 = { "a": Int32 }
+type C2 = { "a": Int64, "b": Int64, "c": Int64, "d": Int64 }
+type P1 = { "s": String, "c": C1 }
+type P2 = { "s": String, "c": C2 }
+val mk1 = (i: Int32): P1 => { "s": "p1-${i}", "c": { "a": i } }
+val mk2 = (i: Int32): P2 => { "s": "p2-${i}", "c": { "a": 1, "b": 2, "c": 3, "d": 4 } }
+var n = 0
+range(0, 50).for(i =>
+  val p = mk1(i)
+  val q = mk2(i)
+  n = n + 1
+)
+print(n)
+"#;
+
+#[test]
+fn test_generated_drop_frees_nested_children_by_their_own_size() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(DROP_DIFFERENT_SIZED_CHILDREN, asan, asan) {
+            assert_eq!(out, vec!["50"]);
+        }
+    }
+}
+
+#[test]
+fn test_generated_drop_functions_build_and_run_with_debug_info() {
+    let ws = workspace_root();
+    let sources = [
+        std::fs::read_to_string(ws.join("benchmarks/compare/binarytrees/binarytrees.lin")).unwrap().replace("val MAX_DEPTH = 16", "val MAX_DEPTH = 8"),
+        DROP_DISTINCT_SUM_FIELDS.to_string(),
+        r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val build = (n: Int32): Ex => if n == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(n - 1), "r": build(n - 1) }
+val size = (e: Ex | Null): Int32 => match e
+  is Add => 1 + size(e["l"]) + size(e["r"])
+  is Num => 1
+  else => 0
+print(size(build(10)))
+"#.to_string(),
+    ];
+    for src in sources {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+        let bin_path = ws.join(format!("target/lin_test_{}", id));
+        fs::write(&src_path, &src).unwrap();
+        let compile = lin_cmd()
+            .args(["build", "--debug", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+        let _ = fs::remove_file(&src_path);
+        assert!(compile.status.success(), "debug build failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+        let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+        let _ = fs::remove_file(&bin_path);
+        assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 #[test]
 fn test_sum_alias_registry_two_modules_same_name() {
     // PR #198 review: the sum-alias registry was keyed by bare name, so two modules that each

@@ -81,7 +81,6 @@ impl<'ctx> Codegen<'ctx> {
     // Semantics mirror `lin_sealed_release(ptr, size)` EXACTLY.
 
     /// Emit an inline sealed-record release of `ptr` (layout `fields`, static `size`). Null-safe; IMMORTAL-safe.
-    /// Replaces a call to `lin_sealed_release(ptr, size)`.
     pub(crate) fn emit_sealed_release_inline(&mut self, ptr: PointerValue<'ctx>, size: u64, fields: &indexmap::IndexMap<String, Type>) {
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
@@ -130,7 +129,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(drop_fn, &[ptr.into(), zero32.into()], "");
             }
             None => {
-                let size_val = i64_ty.const_int(size, false);
+                let size_val = self.load_header_size(ptr);
                 self.builder.call(self.rt.sealed_free, &[ptr.into(), size_val.into()], "");
             }
         }
@@ -138,9 +137,18 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(cont_bb);
     }
+    /// The byte size stored in a sealed/sum block header (offset 4), zero-extended to i64.
+    fn load_header_size(&mut self, p: PointerValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let sz_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(4, false)], "hdr_sz_p") };
+        let sz = self.builder.load(i32_ty, sz_p, "hdr_sz").into_int_value();
+        self.builder.int_z_extend(sz, i64_ty, "hdr_sz64")
+    }
+
     /// Inline release of one owned reference to a `*SumNode` of sum type `sum_ty` (null-, zero-rc- and
-    /// IMMORTAL-safe). At zero it calls the generated `__dropS_*` function. Replaces a call to
-    /// `lin_sumnode_release(ptr, total)`.
+    /// IMMORTAL-safe). At zero it calls the generated `__dropS_*` function.
     pub(crate) fn emit_sumnode_release_inline(&mut self, ptr: PointerValue<'ctx>, sum_ty: &Type) {
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
@@ -175,8 +183,8 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(drop_fn, &[ptr.into(), zero32.into()], "");
             }
             None => {
-                let total = i64_ty.const_int(Self::sumnode_total_size(sum_ty), false);
-                self.builder.call(self.rt.sumnode_free, &[ptr.into(), total.into()], "");
+                let size_val = self.load_header_size(ptr);
+                self.builder.call(self.rt.sumnode_free, &[ptr.into(), size_val.into()], "");
             }
         }
         self.builder.unconditional_branch(cont_bb);
@@ -218,7 +226,9 @@ impl<'ctx> Codegen<'ctx> {
             let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
             f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(kind, 0));
         }
+        let own_desc = self.sumnode_descriptor(sum_ty);
         let saved_bb = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
         let entry = self.context.append_basic_block(f, "entry");
         let free_bb = self.context.append_basic_block(f, "free");
         self.builder.position_at_end(entry);
@@ -227,6 +237,17 @@ impl<'ctx> Codegen<'ctx> {
         let max_depth = i32_ty.const_int(MAX_DROP_DEPTH as u64, false);
         let release_self = self.get_or_declare_fn("lin_sumnode_release_self", void_ty.fn_type(&[ptr_ty.into()], false));
         let sealed_release_self = self.get_or_declare_fn("lin_sealed_release_self", void_ty.fn_type(&[ptr_ty.into()], false));
+
+        let body_bb = self.context.append_basic_block(f, "dropS_body");
+        let fallback_bb = self.context.append_basic_block(f, "dropS_fallback");
+        let hdr_desc_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(8, false)], "dropS_hdesc_p") };
+        let hdr_desc = self.builder.load(ptr_ty, hdr_desc_p, "dropS_hdesc").into_pointer_value();
+        let desc_ok = self.builder.int_compare(IntPredicate::EQ, hdr_desc, own_desc, "dropS_desc_ok");
+        self.builder.conditional_branch(desc_ok, body_bb, fallback_bb);
+        self.builder.position_at_end(fallback_bb);
+        self.builder.call(self.rt.sumnode_release_deep, &[p.into()], "");
+        self.builder.r#return(None);
+        self.builder.position_at_end(body_bb);
 
         let tag_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(Self::SUMNODE_TAG_OFFSET, false)], "dropS_tag_p") };
         let tag = self.builder.load(i32_ty, tag_p, "dropS_tag").into_int_value();
@@ -304,6 +325,7 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(bb) = saved_bb {
             self.builder.position_at_end(bb);
         }
+        self.leave_helper_fn_dbg(saved_dbg);
         Some(f)
     }
 
@@ -317,10 +339,19 @@ impl<'ctx> Codegen<'ctx> {
                     Some(cf) => format!("{}S[{}]", off, Self::sealed_drop_key(&cf)),
                     None => format!("{}S?", off),
                 },
+                FieldSlot::Ptr(PtrSlot::SumNode) => match Self::sealed_slot_sum_type(fty) {
+                    Some(st) => format!("{}M{:x}", off, Self::sum_layout_hash(&st)),
+                    None => format!("{}M?", off),
+                },
                 _ => format!("{}_{}", off, slot.heap_kind().unwrap()),
             })
             .collect::<Vec<_>>()
             .join(",")
+    }
+
+    /// The sum type of a record field held in a `*SumNode` slot (plain or nullable).
+    fn sealed_slot_sum_type(fty: &Type) -> Option<Type> {
+        Self::nullable_sum_type(fty).or_else(|| Self::is_sum_type(fty).then(|| fty.clone()))
     }
 
     fn sealed_child_fields(fty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
@@ -353,13 +384,13 @@ impl<'ctx> Codegen<'ctx> {
         );
         let own_desc = self.sealed_descriptor(fields);
         let saved_bb = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
 
         // Resolve each sealed child first: generating its function repositions the builder.
-        let children: Vec<Option<(Option<FunctionValue<'ctx>>, u64)>> = slots
+        let children: Vec<Option<Option<FunctionValue<'ctx>>>> = slots
             .iter()
             .map(|(_, slot, fty)| match slot {
-                FieldSlot::Ptr(PtrSlot::Sealed) => Self::sealed_child_fields(fty)
-                    .map(|cf| (self.sealed_drop_fn(&cf), Self::sealed_struct_size(&cf))),
+                FieldSlot::Ptr(PtrSlot::Sealed) => Self::sealed_child_fields(fty).map(|cf| self.sealed_drop_fn(&cf)),
                 _ => None,
             })
             .collect();
@@ -377,6 +408,17 @@ impl<'ctx> Codegen<'ctx> {
         let p = f.get_nth_param(0).unwrap().into_pointer_value();
         let depth = f.get_nth_param(1).unwrap().into_int_value();
         let max_depth = i32_ty.const_int(MAX_DROP_DEPTH as u64, false);
+        let body_bb = self.context.append_basic_block(f, "drop_body");
+        let fallback_bb = self.context.append_basic_block(f, "drop_fallback");
+        let hdr_desc_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(8, false)], "drop_hdesc_p") };
+        let hdr_desc = self.builder.load(ptr_ty, hdr_desc_p, "drop_hdesc").into_pointer_value();
+        let desc_ok = self.builder.int_compare(IntPredicate::EQ, hdr_desc, own_desc, "drop_desc_ok");
+        self.builder.conditional_branch(desc_ok, body_bb, fallback_bb);
+        self.builder.position_at_end(fallback_bb);
+        let fb_size = self.load_header_size(p);
+        self.builder.call(self.rt.sealed_drop_at_zero, &[p.into(), fb_size.into()], "");
+        self.builder.r#return(None);
+        self.builder.position_at_end(body_bb);
         let sumnode_release_self = self.get_or_declare_fn("lin_sumnode_release_self", void_ty.fn_type(&[ptr_ty.into()], false));
         for ((off, slot, fty), child) in slots.iter().zip(&children) {
             let slot_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(*off, false)], "drop_slot") };
@@ -399,7 +441,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 FieldSlot::Ptr(PtrSlot::SumNode) => {
                     let v = self.builder.load(ptr_ty, slot_p, "drop_v").into_pointer_value();
-                    match Self::nullable_sum_type(fty).or_else(|| Self::is_sum_type(fty).then(|| fty.clone())) {
+                    match Self::sealed_slot_sum_type(fty) {
                         Some(sum_ty) => self.emit_sumnode_release_inline(v, &sum_ty),
                         None => { self.builder.call(sumnode_release_self, &[v.into()], ""); }
                     }
@@ -430,7 +472,7 @@ impl<'ctx> Codegen<'ctx> {
 
                     self.builder.position_at_end(zero_bb);
                     match child {
-                        Some((Some(cf), _)) => {
+                        Some(Some(cf)) => {
                             let deep_bb = self.context.append_basic_block(f, "drop_deep");
                             let shallow_bb = self.context.append_basic_block(f, "drop_shallow");
                             let below = self.builder.int_compare(IntPredicate::ULT, depth, max_depth, "drop_below");
@@ -443,8 +485,9 @@ impl<'ctx> Codegen<'ctx> {
                             self.builder.call(self.rt.sealed_release_deep, &[c.into()], "");
                             self.builder.unconditional_branch(next_bb);
                         }
-                        Some((None, csize)) => {
-                            self.builder.call(self.rt.sealed_free, &[c.into(), i64_ty.const_int(*csize, false).into()], "");
+                        Some(None) => {
+                            let csize = self.load_header_size(c);
+                            self.builder.call(self.rt.sealed_free, &[c.into(), csize.into()], "");
                             self.builder.unconditional_branch(next_bb);
                         }
                         None => {
@@ -482,6 +525,7 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(bb) = saved_bb {
             self.builder.position_at_end(bb);
         }
+        self.leave_helper_fn_dbg(saved_dbg);
         Some(f)
     }
 
@@ -543,7 +587,7 @@ impl<'ctx> Codegen<'ctx> {
         // raw `*SumNode` (Repr::Packed(SumNode)) even though its static type is a `Union` — releasing
         // it via the type-dispatched `lin_tagged_release` (the Union arm) would mis-interpret the raw
         // node as a boxed TaggedVal and corrupt the heap. `emit_release_repr` routes a Packed(SumNode)
-        // to `lin_sumnode_release`, and defers to the type-based release for every non-Packed repr.
+        // to the inline sum-node release, and defers to the type-based release for every non-Packed repr.
         self.emit_release_repr(old.into(), ty, repr);
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
@@ -608,7 +652,7 @@ impl<'ctx> Codegen<'ctx> {
         // static type is a `Union` — the interp parser's `parseExprLoop`/`parseTermLoop` accumulators
         // carry `Ast` nodes through TCO. Routing through the static-type `emit_release` would free the
         // node as a boxed TaggedVal and corrupt the heap (the `lin_tagged_clone` UAF). `emit_release_repr`
-        // routes a Packed(SumNode) to `lin_sumnode_release` and defers to the type-based release otherwise.
+        // routes a Packed(SumNode) to the inline sum-node release and defers to the type-based release otherwise.
         self.emit_release_repr(slot_val.into(), ty, repr);
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
@@ -639,14 +683,13 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.array_release, &[val.into_pointer_value().into()], "");
                 return;
             }
-            // UNBOXED SUM TYPE (unboxed-sumtype Stage 1) → `lin_sumnode_release(ptr, total_size)`.
-            // Stage 1 is scalar-only so this is a refcount decrement + free (no per-field walk).
+            // UNBOXED SUM TYPE (unboxed-sumtype Stage 1) → the inline sum-node release (refcount decrement; the generated drop function at zero).
             Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty }) => {
                 let sum_ty = sum_ty.clone();
                 self.emit_sumnode_release_inline(val.into_pointer_value(), &sum_ty);
                 return;
             }
-            // ADR-099 NullableSumNode: `lin_sumnode_release` is null-safe, so a nullable `*SumNode`
+            // ADR-099 NullableSumNode: the inline sum-node release is null-safe, so a nullable `*SumNode`
             // releases exactly like a SumNode.
             Repr::Packed(lin_ir::repr::Layout::NullableSumNode { sum_ty }) => {
                 let sum_ty = sum_ty.clone();

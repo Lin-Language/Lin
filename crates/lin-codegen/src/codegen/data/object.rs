@@ -2108,6 +2108,13 @@ impl<'ctx> Codegen<'ctx> {
         format!("{:?}", sum_ty.erase_lambda_sets())
     }
 
+    pub(crate) fn sum_layout_hash(sum_ty: &Type) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        Self::sum_layout_key(sum_ty).hash(&mut h);
+        h.finish()
+    }
+
     /// `lin_tagged_int_fits` kind code of an integer payload field type (`None` for any other type).
     fn sumproj_int_kind(fty: &Type) -> Option<(u32, &'static str)> {
         match fty {
