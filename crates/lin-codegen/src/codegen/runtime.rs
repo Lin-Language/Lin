@@ -244,7 +244,7 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | Function                | Class          | Evidence |
     /// |-------------------------|----------------|---------|
     /// | lin_string_length       | Reader         | reads the string bytes only (codepoint count) |
-    /// | lin_string_eq           | Opaque         | writes (*key).hash via const-ptr cast (get_or_init_hash) — string.rs:164 |
+    /// | lin_string_eq           | Reader         | pointer/null/len checks + slice compare over the two strings' inline bytes; writes nothing — string.rs:436 |
     /// | lin_print               | Opaque         | stdout I/O |
     /// | lin_panic               | Opaque         | exits/panics |
     /// | lin_array_alloc         | AllocatorNoRead| heap alloc, reads only scalar arg — array.rs:103 |
@@ -311,12 +311,11 @@ impl<'ctx> RuntimeFns<'ctx> {
             i32_type.fn_type(&[string_ptr_type.into()], false),
             None,
         ));
-        // lin_string_eq writes (*key).hash lazily (get_or_init_hash writes through a const*) → Opaque
-        let string_eq = module.add_function(
+        let string_eq = decl("lin_string_eq", MemClass::Reader, module.add_function(
             "lin_string_eq",
             bool_type.fn_type(&[string_ptr_type.into(), string_ptr_type.into()], false),
             None,
-        );
+        ));
         let print = module.add_function(
             "lin_print",
             void_type.fn_type(&[string_ptr_type.into()], false),

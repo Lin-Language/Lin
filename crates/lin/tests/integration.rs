@@ -452,6 +452,84 @@ print(toString([1, 2] == [2, 1]))
     assert_eq!(output, vec!["true", "true", "true", "true", "true", "false"]);
 }
 
+#[test]
+fn test_string_literal_eq_inline() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val parts: String[] = ["", "xyz"]
+val dyn = (head: String, tail: String): String => "${head}${tail}"
+
+print(toString(dyn("", "") == ""))
+print(toString(dyn("", "a") == ""))
+print(toString(dyn("", "") != ""))
+print(toString(dyn("", "a") == "a"))
+print(toString("a" == dyn("", "a")))
+print(toString(dyn("", "a") != "a"))
+print(toString(dyn("", "") == "a"))
+print(toString(dyn("", "az") == "a"))
+print(toString(dyn("", "~") == "a"))
+print(toString(dyn("~", "") == "a"))
+print(toString(dyn("abc", "defg") == "abcdefg"))
+print(toString("abcdefg" == dyn("abc", "defg")))
+print(toString(dyn("abc", "defg") != "abcdefg"))
+print(toString(dyn("abc", "def") == "abcdefg"))
+print(toString(dyn("abc", "defgz") == "abcdefg"))
+print(toString(dyn("abc", "def~") == "abcdefg"))
+print(toString(dyn("~", "bcdefg") == "abcdefg"))
+print(toString(dyn("abcd", "efgh") == "abcdefgh"))
+print(toString("abcdefgh" == dyn("abcd", "efgh")))
+print(toString(dyn("abcd", "efgh") != "abcdefgh"))
+print(toString(dyn("abcd", "efg") == "abcdefgh"))
+print(toString(dyn("abcd", "efghz") == "abcdefgh"))
+print(toString(dyn("abcd", "efg~") == "abcdefgh"))
+print(toString(dyn("~", "bcdefgh") == "abcdefgh"))
+print(toString(dyn("abcd", "efghi") == "abcdefghi"))
+print(toString("abcdefghi" == dyn("abcd", "efghi")))
+print(toString(dyn("abcd", "efghi") != "abcdefghi"))
+print(toString(dyn("abcd", "efgh") == "abcdefghi"))
+print(toString(dyn("abcd", "efghiz") == "abcdefghi"))
+print(toString(dyn("abcd", "efgh~") == "abcdefghi"))
+print(toString(dyn("~", "bcdefghi") == "abcdefghi"))
+print(toString(dyn("abcdefgh", "ijklmnop") == "abcdefghijklmnop"))
+print(toString("abcdefghijklmnop" == dyn("abcdefgh", "ijklmnop")))
+print(toString(dyn("abcdefgh", "ijklmnop") != "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmno") == "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmnopz") == "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmno~") == "abcdefghijklmnop"))
+print(toString(dyn("~", "bcdefghijklmnop") == "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmnopq") == "abcdefghijklmnopq"))
+print(toString("abcdefghijklmnopq" == dyn("abcdefgh", "ijklmnopq")))
+print(toString(dyn("abcdefgh", "ijklmnopq") != "abcdefghijklmnopq"))
+print(toString(dyn("abcdefgh", "ijklmnop") == "abcdefghijklmnopq"))
+print(toString(dyn("abcdefgh", "ijklmnopqz") == "abcdefghijklmnopq"))
+print(toString(dyn("abcdefgh", "ijklmnop~") == "abcdefghijklmnopq"))
+print(toString(dyn("~", "bcdefghijklmnopq") == "abcdefghijklmnopq"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString("abcdefghijklmnopqrstuvwxyz0123456789ABCD" == dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD")))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD") != "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABC") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCDz") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABC~") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("~", "bcdefghijklmnopqrstuvwxyz0123456789ABCD") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("héllo ", "wörld ✓") == "héllo wörld ✓"))
+print(toString("héllo wörld ✓" == dyn("héllo ", "wörld ✓")))
+print(toString(dyn("héllo ", "wörld ✓") != "héllo wörld ✓"))
+print(toString(dyn("héllo ", "wörld ") == "héllo wörld ✓"))
+print(toString(dyn("héllo ", "wörld ✓z") == "héllo wörld ✓"))
+print(toString(dyn("héllo ", "wörld ~") == "héllo wörld ✓"))
+print(toString(dyn("~", "éllo wörld ✓") == "héllo wörld ✓"))
+print(toString(dyn("日", "本語") == "日本語"))
+print(toString("日本語" == dyn("日", "本語")))
+print(toString(dyn("日", "本語") != "日本語"))
+print(toString(dyn("日", "本") == "日本語"))
+print(toString(dyn("日", "本語z") == "日本語"))
+print(toString(dyn("日", "本~") == "日本語"))
+print(toString(dyn("~", "本語") == "日本語"))
+"#);
+    assert_eq!(output, vec!["true", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false"]);
+}
+
 // Arrays whose ELEMENTS are heap values (strings, nested arrays, objects) must compare
 // STRUCTURALLY, like the top-level object/array equality above. `lin_array_eq`
 // (lin-runtime/src/array.rs) now recurses via `lin_tagged_eq` per element, so two

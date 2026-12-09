@@ -78,6 +78,7 @@ impl<'ctx> Codegen<'ctx> {
 
         let ptr = global.as_pointer_value();
         self.str_literal_globals.borrow_mut().insert(s.to_string(), ptr);
+        self.str_literal_contents.borrow_mut().insert(ptr, s.to_string());
         ptr.into()
     }
 
