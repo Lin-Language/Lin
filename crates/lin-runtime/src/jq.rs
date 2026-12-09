@@ -13,7 +13,7 @@ use jaq_json::Val;
 /// Returns a tagged Json *array* of all output values produced by the filter, or the canonical
 /// `{ "type": "error", "message": ... }` value on a compile/parse/runtime error.
 #[no_mangle]
-pub unsafe extern "C" fn lin_jq_query(input: *const u8, filter: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_jq_query(input: *const u8, filter: *const u8) -> *mut u8 {
     let filter_src = match resolve_lin_str(filter) {
         Some(s) => s,
         None => return make_error_tagged("invalid jq filter string"),

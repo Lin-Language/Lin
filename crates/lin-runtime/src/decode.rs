@@ -1090,7 +1090,7 @@ unsafe fn decode_object(
 /// the target's value representation), or a fresh `Error` object on the first mismatch
 /// (ADR-031). The input is borrowed (never consumed).
 #[no_mangle]
-pub unsafe extern "C" fn lin_from_json(value: *const u8, desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_from_json(value: *const u8, desc: *const u8) -> *mut u8 {
     let d = Desc { base: desc };
     let mut path = String::from("$");
     match decode(value, &d, 0, &mut path, false) {
@@ -1110,7 +1110,7 @@ pub unsafe extern "C" fn lin_from_json(value: *const u8, desc: *const u8) -> *mu
 /// so the narrowed binding must already carry the target representation (`in_map: true` is the
 /// "strict numerics" flag).
 #[no_mangle]
-pub unsafe extern "C" fn lin_matches_schema(value: *const u8, desc: *const u8) -> u8 {
+pub unsafe extern "C-unwind" fn lin_matches_schema(value: *const u8, desc: *const u8) -> u8 {
     let d = Desc { base: desc };
     let mut p = String::new();
     validate(value, &d, 0, &mut p, Cx { is_mode: true, in_map: true }).is_ok() as u8

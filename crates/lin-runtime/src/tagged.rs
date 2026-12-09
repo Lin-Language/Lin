@@ -430,7 +430,7 @@ pub unsafe extern "C" fn lin_unbox_ptr(p: *const u8) -> *mut u8 {
 /// Handles null (TAG_NULL), scalars (bool/int/float), strings, objects, and arrays.
 /// Either pointer may be null (treated as TAG_NULL).
 #[no_mangle]
-pub unsafe extern "C" fn lin_tagged_eq(a: *const u8, b: *const u8) -> u8 {
+pub unsafe extern "C-unwind" fn lin_tagged_eq(a: *const u8, b: *const u8) -> u8 {
     let av = a as *const TaggedVal;
     let bv = b as *const TaggedVal;
     let at = if av.is_null() { TAG_NULL } else { (*av).tag };

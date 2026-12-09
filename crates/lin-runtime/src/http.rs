@@ -137,7 +137,7 @@ unsafe fn opts_headers(opts: *const TaggedVal) -> Result<Vec<(String, String)>, 
 /// (ADR-139) the call passes `HttpResponse`'s descriptors; the result is a boxed sealed
 /// `{ status, headers, body }`, or `{ type: "error", message }` on a network error.
 #[no_mangle]
-pub unsafe extern "C" fn lin_http_fetch(url: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_http_fetch(url: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let url_str = match resolve_lin_str(url) {
         Some(s) => s,
         None => return make_error_object("invalid URL"),
@@ -163,7 +163,7 @@ pub unsafe extern "C" fn lin_http_fetch(url: *const u8, named_desc: *const u8, h
 /// duplicate header, or a value with anything but visible ASCII, space and tab). Same result ABI as
 /// `lin_http_fetch` (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_http_fetch_with(
+pub unsafe extern "C-unwind" fn lin_http_fetch_with(
     url: *const u8,
     opts: *const u8,
     named_desc: *const u8,

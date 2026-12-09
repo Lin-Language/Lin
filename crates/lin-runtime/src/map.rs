@@ -1241,7 +1241,7 @@ pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const 
 /// map). A key whose kind does not match a NON-empty map is a runtime fault — never silently
 /// dropped (unreachable for well-typed code).
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
+pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
     if map.is_null() { return; }
     // Re-committing the kind is only safe before any storage exists: the String / Int SwissTable
     // and the Dense bitmap use incompatible slot layouts, so require BOTH `len == 0` and no
@@ -1749,7 +1749,7 @@ pub unsafe extern "C" fn lin_to_map(p: *const u8) -> *mut LinMap {
 
 /// Structural, order-independent equality of two maps.
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -> u8 {
+pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -> u8 {
     if a == b { return 1; }
     if a.is_null() || b.is_null() { return 0; }
     // Dense and SwissTable maps with same key_kind=DENSE are treated equally by content.

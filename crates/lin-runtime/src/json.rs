@@ -470,7 +470,7 @@ pub unsafe fn tagged_to_json(tv: *const u8) -> serde_json::Value {
 /// Parse a JSON string into a TaggedVal*. Returns error object on failure.
 /// s may be a bare LinString* or a TaggedVal*(Str).
 #[no_mangle]
-pub unsafe extern "C" fn lin_parse_json(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_parse_json(s: *const u8) -> *mut u8 {
     let src = match resolve_lin_str(s) {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8"),
@@ -483,7 +483,7 @@ pub unsafe extern "C" fn lin_parse_json(s: *const u8) -> *mut u8 {
 
 /// Write a TaggedVal* as JSON to a file. path may be LinString* or TaggedVal*(Str).
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_write_json(path: *const u8, val: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_fs_write_json(path: *const u8, val: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
@@ -498,7 +498,7 @@ pub unsafe extern "C" fn lin_fs_write_json(path: *const u8, val: *const u8) -> *
 
 /// Write a TaggedVal* as compact (single-line) JSON to a file.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_write_json_compact(path: *const u8, val: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_fs_write_json_compact(path: *const u8, val: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
@@ -513,7 +513,7 @@ pub unsafe extern "C" fn lin_fs_write_json_compact(path: *const u8, val: *const 
 
 /// Read a file and parse it as JSON. path may be LinString* or TaggedVal*(Str).
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_read_json(path: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_fs_read_json(path: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid path"),

@@ -136,7 +136,7 @@ unsafe fn run_to_completion(mut cmd: Command, named_desc: *const u8, heap_desc: 
 /// Runs `command` with `args`, waits, and returns its status + captured stdout/stderr. The call
 /// passes `ExecResult`'s descriptors (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_process_exec(
+pub unsafe extern "C-unwind" fn lin_process_exec(
     command: *const u8,
     args: *const u8,
     named_desc: *const u8,
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn lin_process_exec(
 /// shell: (command: String) => ExecResult | Error.
 /// Runs `command` through `/bin/sh -c` (POSIX), capturing stdout/stderr. Same ABI as `exec`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_process_shell(command: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_process_shell(command: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     if command.is_null() {
         return make_error_tagged("shell: null command");
     }

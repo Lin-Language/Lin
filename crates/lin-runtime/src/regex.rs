@@ -181,7 +181,7 @@ unsafe fn find_all_fields(handle: *const u8, s: *const u8) -> Vec<Vec<(&'static 
 /// `Match`'s descriptors and the result is the raw sealed `Match` struct (the `Match | Null`
 /// nullable-record representation).
 #[no_mangle]
-pub unsafe extern "C" fn lin_regex_find(
+pub unsafe extern "C-unwind" fn lin_regex_find(
     handle: *const u8,
     s: *const u8,
     named_desc: *const u8,
@@ -196,7 +196,7 @@ pub unsafe extern "C" fn lin_regex_find(
 /// All non-overlapping matches left-to-right (empty if none). Declared `=> Match[]`, so (ADR-139)
 /// the result is a raw pointer-backed sealed array of `Match` structs.
 #[no_mangle]
-pub unsafe extern "C" fn lin_regex_find_all(
+pub unsafe extern "C-unwind" fn lin_regex_find_all(
     handle: *const u8,
     s: *const u8,
     named_desc: *const u8,
@@ -233,7 +233,7 @@ pub unsafe extern "C" fn lin_regex_replace(
 /// Split `s` around every non-overlapping match of `re`. Returns a `String[]`; if the pattern
 /// never matches the result is the single-element array `[s]`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_regex_split(handle: *const u8, s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_regex_split(handle: *const u8, s: *const u8) -> *mut u8 {
     let hay = resolve_lin_str(s).unwrap_or_default();
     let arr = lin_array_alloc(8);
     let re = match handle_to_regex(handle) {

@@ -386,7 +386,7 @@ pub unsafe extern "C" fn lin_string_from_bytes(data: *const u8, len: u32) -> *mu
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_concat(a: *const LinString, b: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_concat(a: *const LinString, b: *const LinString) -> *mut LinString {
     let a_len = (*a).len;
     let b_len = (*b).len;
     let new_len = a_len.checked_add(b_len).unwrap_or_else(|| {
@@ -402,7 +402,7 @@ pub unsafe extern "C" fn lin_string_concat(a: *const LinString, b: *const LinStr
 /// Concatenate `n` strings in a single allocation.
 /// `parts` is a pointer to an array of `n` `*const LinString` pointers.
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_build_n(parts: *const *const LinString, n: u32) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_build_n(parts: *const *const LinString, n: u32) -> *mut LinString {
     let parts = std::slice::from_raw_parts(parts, n as usize);
     let total_len: u32 = parts.iter().try_fold(0u32, |acc, &s| acc.checked_add((*s).len)).unwrap_or_else(|| {
         crate::fault::runtime_fault("string build_n overflow: combined length exceeds 4 GB")
@@ -754,7 +754,7 @@ pub fn f32_display_f64(f: f32) -> f64 {
 
 /// `toString` of a statically-typed Float32: shortest f32 round-trip decimal, `.0` kept.
 #[no_mangle]
-pub extern "C" fn lin_float32_to_string(f: f32) -> *mut LinString {
+pub extern "C-unwind" fn lin_float32_to_string(f: f32) -> *mut LinString {
     lin_float_to_string(f32_display_f64(f))
 }
 
@@ -962,7 +962,7 @@ pub unsafe extern "C" fn lin_string_repeat(s: *const LinString, count: i32) -> *
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_split(s: *const LinString, delimiter: *const LinString) -> *mut crate::array::LinArray {
+pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter: *const LinString) -> *mut crate::array::LinArray {
     use crate::array::{lin_array_alloc, lin_array_push};
     use crate::tagged::TAG_STR;
     let st = (*s).as_str();
@@ -992,7 +992,7 @@ pub unsafe extern "C" fn lin_string_split(s: *const LinString, delimiter: *const
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_join(arr: *const crate::array::LinArray, separator: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_join(arr: *const crate::array::LinArray, separator: *const LinString) -> *mut LinString {
     use crate::array::{lin_array_length, lin_array_get};
     let n = lin_array_length(arr) as usize;
     let sep = (*separator).as_str();
@@ -1251,7 +1251,7 @@ unsafe fn push_display_map(out: &mut String, map: *const crate::map::LinMap) {
 
 /// Convert a LinArray* to its JSON string representation.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_to_string(arr: *const crate::array::LinArray) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_array_to_string(arr: *const crate::array::LinArray) -> *mut LinString {
     if arr.is_null() {
         return lin_string_from_bytes(b"null".as_ptr(), 4);
     }
@@ -1261,7 +1261,7 @@ pub unsafe extern "C" fn lin_array_to_string(arr: *const crate::array::LinArray)
 
 /// Convert a LinMap* (open object / TAG_MAP) to its JSON string representation.
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_to_string(map: *const crate::map::LinMap) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_map_to_string(map: *const crate::map::LinMap) -> *mut LinString {
     if map.is_null() {
         return lin_string_from_bytes(b"null".as_ptr(), 4);
     }
@@ -1286,7 +1286,7 @@ pub unsafe extern "C" fn lin_map_to_string(map: *const crate::map::LinMap) -> *m
 ///   function  → "fn:<pointer>"  (identity — consistent with no function equality)
 ///   iterator  → "it:<pointer>"
 #[no_mangle]
-pub unsafe extern "C" fn lin_value_key(tagged: *const TaggedVal) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_value_key(tagged: *const TaggedVal) -> *mut LinString {
     let s = tagged_to_key_string(tagged);
     lin_string_from_bytes(s.as_ptr(), s.len() as u32)
 }
@@ -1397,7 +1397,7 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
 /// Join an array of strings with a separator in a single allocation.
 /// `arr` must be a LinArray* of LinString* elements (TAG_STR).
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_join_arr(arr: *const crate::array::LinArray, separator: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_join_arr(arr: *const crate::array::LinArray, separator: *const LinString) -> *mut LinString {
     use crate::array::lin_array_length;
     let n = lin_array_length(arr) as usize;
     if n == 0 {
@@ -1467,7 +1467,7 @@ pub unsafe extern "C" fn lin_string_replace_all(
 /// intermittent heap corruption when a fresh heap string (e.g. a `join` result) was stringified on
 /// an assertion's fail path (`toString(value)` in std/test).
 #[no_mangle]
-pub unsafe extern "C" fn lin_tagged_to_string(tagged: *const TaggedVal) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_tagged_to_string(tagged: *const TaggedVal) -> *mut LinString {
     if tagged.is_null() {
         return lin_null_to_string();
     }
@@ -1709,7 +1709,7 @@ unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
 /// `lin_fs_write_file_bytes`). The returned box is independently owned by the caller (release
 /// with `lin_tagged_release`).
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_from_utf8(arr: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_string_from_utf8(arr: *const u8) -> *mut u8 {
     use crate::array::{lin_array_get_tagged, lin_array_length, LinArray};
     use crate::fs::make_error_tagged;
     use crate::tagged::{alloc_tagged, TaggedVal, TAG_ARRAY, TAG_UINT8, TAG_INT8};
@@ -1781,7 +1781,7 @@ pub unsafe extern "C" fn lin_string_utf8_bytes(s: *const LinString) -> *mut crat
 /// not a Unicode scalar value) contribute no bytes, matching `lin_string_from_char_code`'s
 /// "" behaviour per element. Borrows `arr`; returns an OWNED (+1) raw `LinString`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_from_code_points(arr: *const u8) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_from_code_points(arr: *const u8) -> *mut LinString {
     use crate::array::{lin_array_get_tagged, lin_array_length, LinArray};
     use crate::tagged::{TaggedVal, TAG_ARRAY};
     if arr.is_null() {
@@ -1845,7 +1845,7 @@ fn push_code_point(out: &mut Vec<u8>, code: i32, cbuf: &mut [u8; 4]) {
 /// anything it did not allocate — so, unlike `lin_tagged_to_string`'s TAG_STR fast path, there
 /// is no aliasing of the input string and thus no double-free risk on the input.
 #[no_mangle]
-pub unsafe extern "C" fn lin_to_json(tagged: *const TaggedVal) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_to_json(tagged: *const TaggedVal) -> *mut LinString {
     let mut out = String::new();
     push_json_value(&mut out, tagged);
     lin_string_from_bytes(out.as_ptr(), out.len() as u32)

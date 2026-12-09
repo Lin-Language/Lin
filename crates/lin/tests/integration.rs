@@ -10811,6 +10811,79 @@ print("ok")
 }
 
 #[test]
+fn test_async_fault_flat_conversion_null_element() {
+    // lin_array_as_flat faults while converting a Null element into a flat Int32 array. The fault
+    // must unwind through the runtime frame (`extern "C-unwind"`) to the async boundary.
+    let output = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val src: AnyVal = [1, null, 3]
+val p = async((): Int32 =>
+  val xs: Int32[] = src
+  xs[0]
+)
+val r = await(p)
+print(if r is Error then "caught" else "no")
+print("continued")
+"#);
+    assert_eq!(output, vec!["caught", "continued"]);
+}
+
+#[test]
+fn test_async_fault_flat_conversion_string_element() {
+    let output = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val src: AnyVal = ["a", "b"]
+val p = async((): UInt8 =>
+  val xs: UInt8[] = src
+  xs[0]
+)
+val r = await(p)
+print(r["type"])
+print("continued")
+"#);
+    assert_eq!(output, vec!["error", "continued"]);
+}
+
+#[test]
+fn test_async_fault_float_into_flat_int_array() {
+    let output = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val src: AnyVal = [1.5, 2.5]
+val p = async((): Int64 =>
+  val xs: Int64[] = src
+  xs[0]
+)
+val r = await(p)
+print(if r is Error then "caught" else "no")
+print("continued")
+"#);
+    assert_eq!(output, vec!["caught", "continued"]);
+}
+
+#[test]
+fn test_async_fault_flat_array_set_wrong_type() {
+    // lin_array_set faults storing a String into a flat Int32 array.
+    let output = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val bad: AnyVal = "x"
+val p = async((): Int32 =>
+  val xs: Int32[] = [1, 2, 3]
+  val a: AnyVal = xs
+  a[0] = bad
+  xs[0]
+)
+val r = await(p)
+print(if r is Error then "caught" else "no")
+print("continued")
+"#);
+    assert_eq!(output, vec!["caught", "continued"]);
+}
+
+#[test]
 fn test_async_string_capture_transferred() {
     // A captured String val must be deep-copied across the thread boundary and usable there.
     let output = run(r#"import { print } from "std/io"

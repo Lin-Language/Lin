@@ -393,7 +393,7 @@ unsafe fn call_serve_handler(fn_ptr: *mut u8, env_ptr: *mut u8, has_env: u8, req
 /// `handler` for each. `handler_*` is the Lin handler closure `(HttpRequest) -> HttpResponse`.
 /// Blocks forever; returns only on bind failure (as an `Error` object).
 #[no_mangle]
-pub unsafe extern "C" fn lin_serve(
+pub unsafe extern "C-unwind" fn lin_serve(
     handler_fn: *mut u8,
     handler_env: *mut u8,
     has_env: u8,

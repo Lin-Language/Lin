@@ -1,7 +1,7 @@
 use crate::string::LinString;
 
 #[no_mangle]
-pub extern "C" fn lin_parse_int32(s: *const LinString) -> i32 {
+pub extern "C-unwind" fn lin_parse_int32(s: *const LinString) -> i32 {
     unsafe {
         let st = (*s).as_str();
         st.trim().parse::<i32>().unwrap_or(0)
@@ -9,7 +9,7 @@ pub extern "C" fn lin_parse_int32(s: *const LinString) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn lin_parse_float64(s: *const LinString) -> f64 {
+pub extern "C-unwind" fn lin_parse_float64(s: *const LinString) -> f64 {
     unsafe {
         let st = (*s).as_str();
         st.trim().parse::<f64>().unwrap_or(0.0)
@@ -156,7 +156,7 @@ pub extern "C" fn lin_f64_from_bits(u: u64) -> f64 {
 /// TaggedVal (a null pointer is the `Null` arm; a small int routes through the immortal box cache).
 /// Replaces the `if lin_is_int32(s) then lin_parse_int32(s)` two-scan idiom in std/number.
 #[no_mangle]
-pub unsafe extern "C" fn lin_try_parse_int32(s: *const LinString) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_try_parse_int32(s: *const LinString) -> *mut u8 {
     let st = (*s).as_str();
     match st.trim().parse::<i32>() {
         Ok(n) => crate::tagged::lin_box_int32(n),
@@ -167,7 +167,7 @@ pub unsafe extern "C" fn lin_try_parse_int32(s: *const LinString) -> *mut u8 {
 /// Single-pass `tryParseFloat64`: validate + parse in ONE scan, returning a boxed `Float64 | Null`
 /// (null pointer = `Null`). Replaces the `lin_is_float64` + `lin_parse_float64` two-scan idiom.
 #[no_mangle]
-pub unsafe extern "C" fn lin_try_parse_float64(s: *const LinString) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_try_parse_float64(s: *const LinString) -> *mut u8 {
     let st = (*s).as_str();
     match st.trim().parse::<f64>() {
         Ok(f) => crate::tagged::lin_box_float64(f),
@@ -176,7 +176,7 @@ pub unsafe extern "C" fn lin_try_parse_float64(s: *const LinString) -> *mut u8 {
 }
 
 #[no_mangle]
-pub extern "C" fn lin_is_int32(s: *const LinString) -> bool {
+pub extern "C-unwind" fn lin_is_int32(s: *const LinString) -> bool {
     unsafe {
         let st = (*s).as_str();
         st.trim().parse::<i32>().is_ok()
@@ -184,7 +184,7 @@ pub extern "C" fn lin_is_int32(s: *const LinString) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_is_float64(s: *const LinString) -> bool {
+pub unsafe extern "C-unwind" fn lin_is_float64(s: *const LinString) -> bool {
     let st = (*s).as_str();
     st.trim().parse::<f64>().is_ok()
 }
@@ -194,37 +194,37 @@ pub unsafe extern "C" fn lin_is_float64(s: *const LinString) -> bool {
 // -------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "C" fn lin_parse_uint8(s: *const LinString) -> u8 {
+pub extern "C-unwind" fn lin_parse_uint8(s: *const LinString) -> u8 {
     unsafe { (*s).as_str().trim().parse::<u8>().unwrap_or(0) }
 }
 
 #[no_mangle]
-pub extern "C" fn lin_parse_uint16(s: *const LinString) -> u16 {
+pub extern "C-unwind" fn lin_parse_uint16(s: *const LinString) -> u16 {
     unsafe { (*s).as_str().trim().parse::<u16>().unwrap_or(0) }
 }
 
 #[no_mangle]
-pub extern "C" fn lin_parse_uint32(s: *const LinString) -> u32 {
+pub extern "C-unwind" fn lin_parse_uint32(s: *const LinString) -> u32 {
     unsafe { (*s).as_str().trim().parse::<u32>().unwrap_or(0) }
 }
 
 #[no_mangle]
-pub extern "C" fn lin_parse_uint64(s: *const LinString) -> u64 {
+pub extern "C-unwind" fn lin_parse_uint64(s: *const LinString) -> u64 {
     unsafe { (*s).as_str().trim().parse::<u64>().unwrap_or(0) }
 }
 
 #[no_mangle]
-pub extern "C" fn lin_parse_int64(s: *const LinString) -> i64 {
+pub extern "C-unwind" fn lin_parse_int64(s: *const LinString) -> i64 {
     unsafe { (*s).as_str().trim().parse::<i64>().unwrap_or(0) }
 }
 
 #[no_mangle]
-pub extern "C" fn lin_parse_float32(s: *const LinString) -> f32 {
+pub extern "C-unwind" fn lin_parse_float32(s: *const LinString) -> f32 {
     unsafe { (*s).as_str().trim().parse::<f32>().unwrap_or(0.0) }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_try_parse_uint8(s: *const LinString) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_try_parse_uint8(s: *const LinString) -> *mut u8 {
     let st = (*s).as_str();
     match st.trim().parse::<u8>() {
         Ok(n) => crate::tagged::lin_box_int32(n as i32),
@@ -233,7 +233,7 @@ pub unsafe extern "C" fn lin_try_parse_uint8(s: *const LinString) -> *mut u8 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_try_parse_uint16(s: *const LinString) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_try_parse_uint16(s: *const LinString) -> *mut u8 {
     let st = (*s).as_str();
     match st.trim().parse::<u16>() {
         Ok(n) => crate::tagged::lin_box_int32(n as i32),
@@ -242,7 +242,7 @@ pub unsafe extern "C" fn lin_try_parse_uint16(s: *const LinString) -> *mut u8 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_try_parse_uint32(s: *const LinString) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_try_parse_uint32(s: *const LinString) -> *mut u8 {
     let st = (*s).as_str();
     match st.trim().parse::<u32>() {
         // UInt32 values that fit in i32 range use the int32 box; larger values use int64.
@@ -252,7 +252,7 @@ pub unsafe extern "C" fn lin_try_parse_uint32(s: *const LinString) -> *mut u8 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_try_parse_uint64(s: *const LinString) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_try_parse_uint64(s: *const LinString) -> *mut u8 {
     let st = (*s).as_str();
     match st.trim().parse::<u64>() {
         Ok(n) => crate::tagged::lin_box_uint64(n),
@@ -261,7 +261,7 @@ pub unsafe extern "C" fn lin_try_parse_uint64(s: *const LinString) -> *mut u8 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_try_parse_int64(s: *const LinString) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_try_parse_int64(s: *const LinString) -> *mut u8 {
     let st = (*s).as_str();
     match st.trim().parse::<i64>() {
         Ok(n) => crate::tagged::lin_box_int64(n),
@@ -270,7 +270,7 @@ pub unsafe extern "C" fn lin_try_parse_int64(s: *const LinString) -> *mut u8 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_try_parse_float32(s: *const LinString) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_try_parse_float32(s: *const LinString) -> *mut u8 {
     let st = (*s).as_str();
     match st.trim().parse::<f32>() {
         Ok(f) => crate::tagged::lin_box_float64(f as f64),

@@ -1713,7 +1713,7 @@ unsafe fn render_to_string(item: *mut u8) -> Vec<u8> {
 ///   * a `{ type:"error", message }` tagged object on I/O error.
 /// The stdlib `readStream` adapter layer interprets these three shapes (Stage 4).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_read(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_read(s: *const u8) -> *mut u8 {
     read_outcome_to_tagged(stream_read_outcome(s))
 }
 
@@ -2005,7 +2005,7 @@ pub unsafe extern "C" fn lin_stream_write_lines(s: *const u8, path: *const u8) -
 /// (so a non-sink pipeline can still be forced for effects), surfacing the first Err. Always
 /// closes the stream afterwards (deterministic resource release).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_drain(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_drain(s: *const u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         // A failed source (non-stream Error arg) drained directly: surface the fault in-band
@@ -2037,7 +2037,7 @@ pub unsafe extern "C" fn lin_stream_drain(s: *const u8) -> *mut u8 {
 /// value, brief §3). `body` is a 1-arg boxed-ABI closure; its return is discarded. Closes the
 /// stream when the loop ends (deterministic release; the RC finalizer would close it anyway).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_for(s: *const u8, body: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_for(s: *const u8, body: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2072,7 +2072,7 @@ pub unsafe extern "C" fn lin_stream_for(s: *const u8, body: *mut u8) -> *mut u8 
 /// accumulator starts at `init` (the caller hands us an owned +1 ref) and is replaced each step
 /// (the old acc is released, the new one — the closure's result — is owned). Closes the stream.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_reduce(s: *const u8, init: *mut u8, f: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_reduce(s: *const u8, init: *mut u8, f: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2118,7 +2118,7 @@ pub unsafe extern "C" fn lin_stream_reduce(s: *const u8, init: *mut u8, f: *mut 
 /// `find(s, p)` → the first item where `p(item)` is truthy → `T | Null | Error` (Null if none).
 /// Closes the stream when it ends (match, EOF, or error).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_find(s: *const u8, p: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_find(s: *const u8, p: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2157,7 +2157,7 @@ pub unsafe extern "C" fn lin_stream_find(s: *const u8, p: *mut u8) -> *mut u8 {
 /// `some(s, p)` → `Boolean | Error`: true on the first truthy `p(item)` (short-circuit), false if
 /// none. A read/transform fault → Error. Closes the stream.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_some(s: *const u8, p: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_some(s: *const u8, p: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2196,7 +2196,7 @@ pub unsafe extern "C" fn lin_stream_some(s: *const u8, p: *mut u8) -> *mut u8 {
 /// `every(s, p)` → `Boolean | Error`: false on the first falsy `p(item)` (short-circuit), true if
 /// all pass (or empty). A read/transform fault → Error. Closes the stream.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_every(s: *const u8, p: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_every(s: *const u8, p: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2236,7 +2236,7 @@ pub unsafe extern "C" fn lin_stream_every(s: *const u8, p: *mut u8) -> *mut u8 {
 /// `Null | Error`. Like `for` but with early stop on a falsy predicate result. A read/transform
 /// fault → Error. Closes the stream.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_while(s: *const u8, f: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_while(s: *const u8, f: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2278,7 +2278,7 @@ pub unsafe extern "C" fn lin_stream_while(s: *const u8, f: *mut u8) -> *mut u8 {
 /// sink (or pulls-and-discards a non-sink), then releases the stream so the fd closes exactly
 /// once on the worker. A read/transform fault surfaces as the returned Error object (in-band).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_drive_owned(s: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_drive_owned(s: *mut u8) -> *mut u8 {
     let result = lin_stream_drain(s);
     // `drain` closed the backend; release the worker's owned reference (frees the box).
     crate::tagged::lin_tagged_release(s);
@@ -2288,7 +2288,7 @@ pub unsafe extern "C" fn lin_stream_drive_owned(s: *mut u8) -> *mut u8 {
 /// `collect(s)` → pull all items, concatenating their bytes into a single `UInt8[]` → `UInt8[] |
 /// Error`. Closes the stream afterwards.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_collect(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_collect(s: *const u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2314,7 +2314,7 @@ pub unsafe extern "C" fn lin_stream_collect(s: *const u8) -> *mut u8 {
 /// `readText(s)` → pull all items, concatenating into a single UTF-8 `String` → `String | Error`.
 /// Closes the stream afterwards.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_read_text(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_read_text(s: *const u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2626,7 +2626,7 @@ impl StreamSource for BoundedSource {
 /// active entry's body is exposed as a bounded sub-stream. A body fault → in-band Error (like
 /// `lin_stream_for`); a parent read Error short-circuits to that Error. Closes the parent at the end.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_untar(s: *const u8, body: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_untar(s: *const u8, body: *mut u8) -> *mut u8 {
     // Own the parent (one ref) inside the shared state; release the caller-suppressed boxed value.
     let state = std::sync::Arc::new(std::sync::Mutex::new(TarReaderState {
         up: own_upstream(s),
@@ -3746,7 +3746,7 @@ pub unsafe extern "C" fn lin_stream_csv_records(s: *const u8, delim: i32) -> *mu
 /// named in `cols` (a boxed `String[]`). Columns not in `cols` are never allocated per row.
 /// `cols` is borrowed (caller retains ownership); pass NULL for no projection (all columns).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_csv_records_projected(
+pub unsafe extern "C-unwind" fn lin_stream_csv_records_projected(
     s: *const u8, delim: i32, cols: *const u8,
 ) -> *mut u8 {
     // Decode the `cols` String[] argument into a Vec<Vec<u8>> of wanted column names.

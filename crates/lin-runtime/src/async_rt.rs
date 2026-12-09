@@ -465,7 +465,7 @@ pub unsafe extern "C" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
 /// to deep-copy — the single moved resource pointer IS the whole transfer, so this always runs on
 /// a real worker (never the inline fallback).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
     crate::fault::install_quiet_fault_hook();
     if s.is_null() {
         return lin_make_promise(std::ptr::null_mut());
@@ -733,7 +733,7 @@ unsafe fn is_error_value(v: *mut u8) -> bool {
 ///
 /// `tasks` is the raw (unboxed) array. Ownership of the result array transfers to the caller.
 #[no_mangle]
-pub unsafe extern "C" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
     use crate::array::{lin_array_alloc, lin_array_length, lin_array_push_tagged, LinArray};
     use crate::tagged::{TAG_FUNCTION, TAG_PROMISE};
     crate::fault::install_quiet_fault_hook();

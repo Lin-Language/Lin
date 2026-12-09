@@ -31,7 +31,7 @@ fn split_yaml_documents(src: &str) -> Vec<&str> {
 
 /// Parse a single YAML document into a tagged Json value, or an error value on failure.
 #[no_mangle]
-pub unsafe extern "C" fn lin_yaml_parse(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_yaml_parse(s: *const u8) -> *mut u8 {
     let src = match resolve_lin_str(s) {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8"),
@@ -44,7 +44,7 @@ pub unsafe extern "C" fn lin_yaml_parse(s: *const u8) -> *mut u8 {
 
 /// Parse a multi-document YAML stream (`---`-separated) into a tagged Json array, or an error.
 #[no_mangle]
-pub unsafe extern "C" fn lin_yaml_parse_all(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_yaml_parse_all(s: *const u8) -> *mut u8 {
     let src = match resolve_lin_str(s) {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8"),
@@ -68,7 +68,7 @@ pub unsafe extern "C" fn lin_yaml_parse_all(s: *const u8) -> *mut u8 {
 
 /// Serialise a tagged Json value to a block-style YAML string.
 #[no_mangle]
-pub unsafe extern "C" fn lin_yaml_stringify(v: *const u8) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_yaml_stringify(v: *const u8) -> *mut LinString {
     let val = tagged_to_json(v);
     let s = serde_yml::to_string(&val).unwrap_or_default();
     make_string(&s)
@@ -76,7 +76,7 @@ pub unsafe extern "C" fn lin_yaml_stringify(v: *const u8) -> *mut LinString {
 
 /// Serialise a tagged Json *array* into multiple YAML documents joined by `---\n`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_yaml_stringify_all(v: *const u8) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_yaml_stringify_all(v: *const u8) -> *mut LinString {
     let val = tagged_to_json(v);
     let docs: &[serde_json::Value] = match &val {
         serde_json::Value::Array(arr) => arr,

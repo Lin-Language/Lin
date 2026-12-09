@@ -30,7 +30,7 @@ pub unsafe extern "C" fn lin_io_read_all() -> *mut LinString {
 /// Read all stdin lines into a LinArray of TaggedVal*(Str). Returns bare LinArray*.
 /// Result type is Array(Str), so codegen expects a raw LinArray*.
 #[no_mangle]
-pub unsafe extern "C" fn lin_io_lines() -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_io_lines() -> *mut u8 {
     let stdin = std::io::stdin();
     let mut lines: Vec<String> = Vec::new();
     for line in stdin.lock().lines() {
@@ -79,7 +79,7 @@ pub unsafe extern "C" fn lin_io_print_err(s: *const LinString) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_io_args() -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_io_args() -> *mut u8 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arr = crate::array::lin_array_alloc(args.len().max(4) as u64);
     for arg in &args {

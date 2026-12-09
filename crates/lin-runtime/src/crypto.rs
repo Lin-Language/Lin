@@ -110,25 +110,25 @@ unsafe fn make_str_raw(s: &str) -> *mut u8 {
 // hexDecode / utf8Bytes — they are NOT runtime intrinsics, to avoid duplicating that plumbing here.
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_sha256(data: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_sha256(data: *const u8) -> *mut u8 {
     let d = Sha256::digest(read_byte_buf(data));
     make_byte_buf(&d)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_sha512(data: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_sha512(data: *const u8) -> *mut u8 {
     let d = Sha512::digest(read_byte_buf(data));
     make_byte_buf(&d)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_sha1(data: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_sha1(data: *const u8) -> *mut u8 {
     let d = Sha1::digest(read_byte_buf(data));
     make_byte_buf(&d)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_md5(data: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_md5(data: *const u8) -> *mut u8 {
     let d = Md5::digest(read_byte_buf(data));
     make_byte_buf(&d)
 }
@@ -138,7 +138,7 @@ pub unsafe extern "C" fn lin_crypto_md5(data: *const u8) -> *mut u8 {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_hmac_sha256(key: *const u8, msg: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_hmac_sha256(key: *const u8, msg: *const u8) -> *mut u8 {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&read_byte_buf(key))
         .expect("HMAC accepts any key length");
     mac.update(&read_byte_buf(msg));
@@ -178,7 +178,7 @@ pub unsafe extern "C" fn lin_crypto_uuid_v7() -> *mut u8 {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_ct_eq(a: *const u8, b: *const u8) -> u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_ct_eq(a: *const u8, b: *const u8) -> u8 {
     let av = read_byte_buf(a);
     let bv = read_byte_buf(b);
     // Differing lengths are not secret in these protocols → return false immediately.
@@ -259,7 +259,7 @@ pub unsafe extern "C" fn lin_crypto_hasher_new(algorithm: *const u8) -> *mut u8 
 /// update(handle, data) -> handle. Feeds bytes into the running digest; a finalised/unknown
 /// handle is a no-op (digest already consumed the state).
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_hasher_update(handle: i64, data: *const u8) -> i64 {
+pub unsafe extern "C-unwind" fn lin_crypto_hasher_update(handle: i64, data: *const u8) -> i64 {
     let bytes = read_byte_buf(data);
     if let Some(state) = registry().lock().unwrap().get_mut(&handle) {
         state.update(&bytes);

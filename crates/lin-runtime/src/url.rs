@@ -197,7 +197,7 @@ fn parse_port(s: &str) -> Result<i32, String> {
 /// and the result is a boxed sealed `Url` (scheme/userinfo/host/port/path/query/fragment), or the
 /// canonical `{ "type":"error", "message": ... }` value on a syntax violation.
 #[no_mangle]
-pub unsafe extern "C" fn lin_url_parse(s: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_url_parse(s: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let input = match resolve_lin_str(s) {
         Some(v) => v,
         None => return make_error_tagged("invalid URL string"),
@@ -226,7 +226,7 @@ pub unsafe extern "C" fn lin_url_parse(s: *const u8, named_desc: *const u8, heap
 /// WHATWG implementation). Returns the resolved absolute URL string, or "" on error — the Lin
 /// wrapper turns "" into an `Error`. `base` must be an absolute URL.
 #[no_mangle]
-pub unsafe extern "C" fn lin_url_join(base: *const u8, reference: *const u8) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_url_join(base: *const u8, reference: *const u8) -> *mut LinString {
     let empty = || lin_string_from_bytes("".as_ptr(), 0);
     let base_s = match resolve_lin_str(base) {
         Some(v) => v,

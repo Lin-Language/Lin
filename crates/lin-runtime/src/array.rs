@@ -639,7 +639,7 @@ pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut 
 
 /// Push an element. `elem_ptr` points to the value; `tag` is the type tag.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_push(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
+pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
     // A SEALED (0xFE) destination: the static type said "tagged record array" (the `sealed` bit is
     // not part of type identity, so it can be dropped across generic/union seams — e.g. a packed
     // map value fetched back via `std/object.get`), but the runtime buffer is packed with
@@ -716,7 +716,7 @@ pub unsafe extern "C" fn lin_array_push(arr: *mut LinArray, elem_ptr: *const u8,
 /// Ownership transfer: caller must NOT release the box after this call.
 /// The array takes ownership of the inner heap value (no retain performed).
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_push_tagged(arr: *mut LinArray, tagged: *const u8) {
+pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged: *const u8) {
     // SEALED (0xFE) destination: pack instead of blind-copying a 16-byte TaggedVal into the
     // stride-sized packed buffer (see `lin_array_push`). Same move contract: the array takes
     // ownership of the inner heap value, so the inner object is consumed (released) after its
@@ -790,7 +790,7 @@ pub unsafe extern "C" fn lin_array_push_tagged(arr: *mut LinArray, tagged: *cons
 /// Handles flat arrays (elem_tag != 0xFF) by converting the TaggedVal to the flat element type.
 /// For tagged arrays (elem_tag == 0xFF), copies the TaggedVal inline and retains inner refcount.
 #[no_mangle]
-pub unsafe extern "C" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::tagged::TaggedVal) {
+pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::tagged::TaggedVal) {
     use crate::tagged::*;
     if arr.is_null() { return; }
     let elem_tag = (*arr).elem_tag;
@@ -1134,7 +1134,7 @@ unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const
 /// out-of-range index, null array) copies/borrows or no-ops, so the box is FULLY released afterwards.
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
+pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
     check_flat_set_compatible(arr, idx, tagged as *const crate::tagged::TaggedVal);
     let moved = if arr.is_null() {
         false
@@ -1154,7 +1154,7 @@ pub unsafe extern "C" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagge
 /// Set the element at index (in-place mutation). Supports negative indices.
 /// Handles both flat and tagged arrays. No-op if index is out of bounds.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
+pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
     use crate::tagged::*;
     if arr.is_null() { return; }
     let len = (*arr).len as i64;
@@ -1492,7 +1492,7 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
 /// Build a tagged LinArray containing elements from arr[start..end] (for rest patterns).
 /// Handles both flat and tagged source arrays.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_slice_tagged(arr: *const LinArray, start: i64, end: i64) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_array_slice_tagged(arr: *const LinArray, start: i64, end: i64) -> *mut LinArray {
     let len = (*arr).len as i64;
     let start = start.max(0).min(len);
     let end = end.max(start).min(len);
@@ -1555,7 +1555,7 @@ unsafe fn array_elem_num(arr: *const LinArray, i: usize) -> (i64, f64, bool) {
 /// otherwise the elements are converted into a freshly built flat array of `req_tag`.
 /// Used by `...rest` bindings so the result always matches the static type.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_slice_as(arr: *const LinArray, start: i64, end: i64, req_tag: u8) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_array_slice_as(arr: *const LinArray, start: i64, end: i64, req_tag: u8) -> *mut LinArray {
     use crate::tagged::*;
     if req_tag == 0xFF || !matches!(req_tag, TAG_INT8 | TAG_UINT8 | TAG_INT16 | TAG_UINT16 | TAG_INT32
         | TAG_UINT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64)
@@ -1617,7 +1617,7 @@ pub unsafe extern "C" fn lin_array_slice_as(arr: *const LinArray, start: i64, en
 /// an Int32[] yields an Int32[], a tagged Json[] yields a Json[]). Backs the
 /// std/array `slice` export and (re-exported) std/bytes `slice`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_slice_dyn(arr: *const u8, start: i64, end: i64) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_array_slice_dyn(arr: *const u8, start: i64, end: i64) -> *mut u8 {
     use crate::tagged::*;
     if arr.is_null() {
         return alloc_tagged(TAG_ARRAY, lin_array_alloc(4) as u64);
@@ -1657,7 +1657,7 @@ pub unsafe extern "C" fn lin_array_slice_dyn(arr: *const u8, start: i64, end: i6
 /// a borrowed source that stays live double-counts and leads to a use-after-free; use
 /// `lin_array_concat_into_retaining` for that case.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_concat_into(dst: *mut LinArray, src: *const LinArray) {
+pub unsafe extern "C-unwind" fn lin_array_concat_into(dst: *mut LinArray, src: *const LinArray) {
     if src.is_null() { return; }
     let src_len = (*src).len as usize;
     for i in 0..src_len {
@@ -1673,7 +1673,7 @@ pub unsafe extern "C" fn lin_array_concat_into(dst: *mut LinArray, src: *const L
 /// one refcount, and freeing either frees the shared payload out from under the other —
 /// observable as heap corruption when concatenating fresh (non-interned) strings/objects.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_concat_into_retaining(dst: *mut LinArray, src: *const LinArray) {
+pub unsafe extern "C-unwind" fn lin_array_concat_into_retaining(dst: *mut LinArray, src: *const LinArray) {
     if src.is_null() { return; }
     let src_len = (*src).len as usize;
     for i in 0..src_len {
@@ -1695,7 +1695,7 @@ pub unsafe extern "C" fn lin_array_concat_into_retaining(dst: *mut LinArray, src
 /// flat `elem_tag`, build a flat result of that type; otherwise fall back to a tagged
 /// concat. Inputs cross the boundary as `Json` (TaggedVal*(Array)) or raw `LinArray*`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_concat_dyn(a: *const u8, b: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_array_concat_dyn(a: *const u8, b: *const u8) -> *mut u8 {
     use crate::tagged::*;
     unsafe fn unwrap(p: *const u8) -> *const LinArray {
         if p.is_null() { return std::ptr::null(); }
@@ -1791,7 +1791,7 @@ unsafe fn append_sealed_boxed(dst: *mut LinArray, src: *const LinArray) {
 /// to TaggedVal and retained; for a tagged source, each element's heap payload is retained.
 /// `src` stays alive after the call — both `dst` and `src` own independent references.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_spread_into(dst: *mut LinArray, src: *const LinArray) {
+pub unsafe extern "C-unwind" fn lin_array_spread_into(dst: *mut LinArray, src: *const LinArray) {
     use crate::tagged::*;
     if src.is_null() || dst.is_null() { return; }
     let et = (*src).elem_tag;
@@ -1921,7 +1921,7 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
 
 /// `arr ++ [item]` — append `item` at the end, preserving representation. See the doc above.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_append_dyn(arr: *const u8, item: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_array_append_dyn(arr: *const u8, item: *const u8) -> *mut u8 {
     use crate::tagged::*;
     let src = array_unwrap(arr);
     let out = alloc_like(src, 1);
@@ -1934,7 +1934,7 @@ pub unsafe extern "C" fn lin_array_append_dyn(arr: *const u8, item: *const u8) -
 
 /// `[item] ++ arr` — prepend `item` at the front, preserving representation. See the doc above.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_prepend_dyn(arr: *const u8, item: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_array_prepend_dyn(arr: *const u8, item: *const u8) -> *mut u8 {
     use crate::tagged::*;
     let src = array_unwrap(arr);
     let out = alloc_like(src, 1);
@@ -2024,7 +2024,7 @@ pub(crate) unsafe fn array_elem_as_tagged(arr: *const LinArray, i: usize) -> cra
 /// value (incl. cross-numeric) and heap elements (String/Array/Object) recurse deeply. A raw
 /// payload `!=` would compare heap elements by POINTER — wrong for distinct-but-equal values.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_eq(a: *const LinArray, b: *const LinArray) -> u8 {
+pub unsafe extern "C-unwind" fn lin_array_eq(a: *const LinArray, b: *const LinArray) -> u8 {
     if a == b { return 1; }
     if a.is_null() || b.is_null() { return 0; }
     let len = (*a).len;
@@ -2788,7 +2788,7 @@ pub unsafe extern "C" fn lin_flat_to_tagged_u64(flat: *const LinArray) -> *mut L
 ///
 /// Called from `std/array.unique` as `(AnyVal) => AnyVal` via a `lin-runtime` FFI import.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_unique(arr_box: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 {
     use crate::tagged::*;
     use crate::map::{lin_map_alloc, lin_map_get_int, lin_map_set_int, lin_map_release, KEY_KIND_INT, KEY_KIND_STRING};
     use crate::string::lin_value_key;
@@ -3113,7 +3113,7 @@ mod slice_as_tests {
 ///   into an integer buffer) is a clear runtime fault. The source is untouched.
 /// A flat reader would otherwise interpret the 16-byte tagged slots at the flat stride (garbage).
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: u8) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: u8) -> *mut LinArray {
     use crate::tagged::*;
     if arr.is_null() {
         return arr;

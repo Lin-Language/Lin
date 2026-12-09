@@ -155,7 +155,7 @@ pub unsafe extern "C" fn lin_udp_recv(fd: i32, buf: *const u8) -> *mut u8 {
 /// udpRecvFrom: (fd, buf) => Datagram | Null | Error. The call passes `Datagram`'s descriptors
 /// (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_udp_recv_from(fd: i32, buf: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_udp_recv_from(fd: i32, buf: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let (data, cap) = match buf_parts(buf) {
         Some(p) => p,
         None => return make_error_tagged("invalid buffer"),
@@ -248,7 +248,7 @@ pub unsafe extern "C" fn lin_tcp_listen(port: i32) -> *mut u8 {
 /// tcpAccept: (fd) => TcpPeer | Null | Error. The accepted stream is registered under its own fd.
 /// Null = would-block (listener is non-blocking). The call passes `TcpPeer`'s descriptors (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_tcp_accept(fd: i32, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_tcp_accept(fd: i32, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let result = with_registry(|m| match m.get(&fd) {
         Some(SocketKind::TcpListener(listener)) => Some(listener.accept()),
         _ => None,
