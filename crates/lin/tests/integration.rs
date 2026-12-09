@@ -49164,6 +49164,84 @@ print(f(null))
     assert_eq!(run(nullable), vec!["circle", "other", "null"]);
 }
 
+// #502: an array-pattern element binding the arm never reads (`_`, or an unused `x`) was fetched,
+// released, and then read by a dead alias `Bind` (a read after release under the exact verifier).
+// The element binding now names the fetch directly, like an object-field binding.
+#[test]
+fn test_unused_array_pattern_element_binding_is_released_after_its_fetch() {
+    let output = run_rc_exact(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (c: AnyVal): String =>
+  match c
+    is [_] => "one"
+    is [x, _] => "two"
+    is [_, y, z] => toString(y)
+    else => "rest"
+print(f([1]))
+print(f([1, 2]))
+print(f([1, 2, 3]))
+print(f("s"))
+"#);
+    assert_eq!(output, vec!["one", "two", "2", "rest"]);
+}
+
+// #523: an `if` merging a borrowed `Node | Null` field read with a `NodeR | Null` call result (a
+// different record layout, so the merge is a boxed union) kept the call result's +1 next to the
+// retaining box it was wrapped in: one record leaked per evaluation of the call arm.
+#[test]
+fn test_if_merge_of_nullable_record_call_result_into_boxed_union_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "v": Int32, "next": Node | Null }}
+type NodeR = {{ "next": NodeR | Null, "v": Int32 }}
+val mkN = (i: Int32): NodeR | Null => if i < 0 then null else {{ "next": null, "v": i }}
+val head: Node = {{ "v": 0, "next": {{ "v": 1, "next": null }} }}
+var acc = 0
+range(0, {n}).for(i =>
+  val x = if i % 2 == 0 then head["next"] else mkN(i)
+  acc = acc + (if x == null then 0 else x["v"]))
+print(acc)
+"#);
+    assert_eq!(run_rc_exact(&prog(4)), vec!["6"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "if_merge_nr_a"),
+        live_allocs_with_leak_runtime(&prog(30), "if_merge_nr_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b}): the call arm leaks");
+}
+
+// #524: overwriting a nested `Node | Null` record field (a module-level `var` record or a local one)
+// released the old record with the tagged-value releaser, which freed its shell but none of its
+// heap fields (its `String` name leaked per store). The sealed slot is now released by the
+// record's own descriptor walk.
+#[test]
+fn test_overwriting_a_nested_record_field_releases_the_old_record_fields() {
+    let prog = |n: u32| {
+        let mut s = String::from(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Node = { "v": Int32, "next": Node | Null, "name": String }
+var hv: Node = { "v": 0, "next": null, "name": "h" }
+val step = (i: Int32): Int32 =>
+  var lv: Node = { "v": 0, "next": null, "name": "l" }
+  lv["next"] = { "v": i, "next": null, "name": "a${toString(i)}" }
+  lv["next"] = { "v": i, "next": null, "name": "b${toString(i)}" }
+  hv["next"] = { "v": i, "next": null, "name": "g${toString(i)}" }
+  lv["v"]
+"#);
+        for i in 0..n {
+            s.push_str(&format!("print(step({i}))\n"));
+        }
+        s.push_str("print(hv[\"next\"] == null)\n");
+        s
+    };
+    let out = run_rc_exact(&prog(2));
+    assert_eq!(out, vec!["0", "0", "false"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(5), "field_overwrite_a"),
+        live_allocs_with_leak_runtime(&prog(25), "field_overwrite_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with stores ({a} -> {b}): the overwritten record leaks its fields");
+}
 
 /// #501: converting a reordered RECURSIVE nullable record (`NodeR | Null` -> `Node | Null`) re-projects the
 /// whole structure, not just the top record: `next` used to keep pointing at a `NodeR` struct, so walking the
