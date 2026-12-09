@@ -848,6 +848,29 @@ wide["age"]                                  // still 99 — `wide` is untouched
 `T.fromJson(json)` projects the same way: it validates and keeps exactly `T`'s
 fields, dropping unknown keys.
 
+**Recursive records are projected deeply (ADR-140, #501).** When a value of a recursive record
+type flows into a slot of another recursive record type whose layout differs (the same fields in
+another order, or fewer fields), the copy goes all the way down: every record reached through a
+field whose layout differs is copied too, so the whole structure has the target layout. The copy
+stops wherever the layouts already agree, and from there it **shares** the original records.
+So a value can come out partly shared:
+
+```txt
+type Node  = { "next": Node | Null,  "name": String, "v": Int32 }
+type Node2 = { "next": Node2 | Null, "name": String, "v": Int32 }   // Node's layout, another name
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }   // Node's fields, reordered
+
+val c: Node | Null = r2   // r2: Node2 — the head record is copied (its type name differs), and
+                          // its `next` chain is shared, so `c["next"]["v"] = 9` is visible
+                          // through r2["next"]
+val d: Node | Null = rr   // rr: NodeR — every node is copied; nothing is shared with rr
+```
+
+A record built with a `var` can point back at itself (`a["next"] = a`). Projecting it preserves the
+cycle: each record is copied once, and a field that points back at an already-copied record points
+at its copy. A long list is projected in a loop along its recursive field, so its length is not
+limited by the stack.
+
 **Consequence — the one idiom this changes.** A named record type can no longer be
 used as an *open carrier* that smuggles extra fields through to a later consumer:
 once a value is typed as a named record, its extra fields are gone. Code that must
