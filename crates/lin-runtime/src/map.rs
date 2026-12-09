@@ -1041,14 +1041,24 @@ unsafe fn normalize_float_kind(map: *mut LinMap, want: u8) {
 }
 
 /// Ensure `ctrl` + `slots` are allocated and have room for one more entry.
-#[inline]
+/// The no-grow case is a two-compare inline check; allocation and rehash stay out of line.
+#[inline(always)]
 unsafe fn ensure_capacity(map: *mut LinMap) {
+    if !(*map).ctrl.is_null() && !over_load((*map).len + 1, (*map).cap) {
+        return;
+    }
+    ensure_capacity_slow(map);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn ensure_capacity_slow(map: *mut LinMap) {
     if (*map).ctrl.is_null() {
         // First insert: allocate ctrl + slots.
         let stride = slot_stride((*map).value_kind);
         (*map).ctrl = alloc_ctrl((*map).cap);
         (*map).slots = alloc_slots((*map).cap, stride);
-    } else if over_load((*map).len + 1, (*map).cap) {
+    } else {
         grow(map);
     }
 }
