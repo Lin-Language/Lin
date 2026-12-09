@@ -51490,3 +51490,38 @@ print(toString(acc))
     };
     assert_eq!(a, b, "live allocations grew with the call count ({a} -> {b})");
 }
+
+#[test]
+fn test_ascii_state_hash_word_agrees_between_literals_and_built_strings() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, repeat, charCode, at } from "std/string"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+
+var m: { String: Int32 } = {}
+m["key"] = 7
+m["h\u{e9}llo"] = 8
+val a = "k"
+val b = "h"
+val built = "${a}ey"
+val builtU = "${b}\u{e9}llo"
+print(toString(m[built] ?? -1))
+print(toString(m[builtU] ?? -1))
+m[built] = 9
+print(toString(m["key"] ?? -1))
+
+val s = repeat("abcdefghij", 5000)
+var t: Int64 = 0
+range(0, length(s)).for(i =>
+  t = t + charCode(s, i)
+  if at(s, i) == "a" then t = t + 1
+)
+print(toString(t))
+val u = repeat("h\u{e9}", 40)
+print(toString(charCode(u, 79)))
+print(toString(charCode(u, 80)))
+print(toString(charCode(u, -1)))
+print(toString(charCode(s, -1)))
+"#);
+    assert_eq!(output, vec!["7", "8", "9", "5080000", "233", "-1", "233", "106"]);
+}

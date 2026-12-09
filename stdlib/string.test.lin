@@ -482,6 +482,55 @@ val s = suite("std/string", [
       expect(viaToString).toBe("a,b,c"),
       expect(joined).toBe("a,b,c")
     ]
+  ),
+
+  test("charCode / at / length / slice on a long built ASCII string", () =>
+    val s = repeat("abcdefghij", 10)
+    [
+      expect(s.charCode(0)).toBe(97),
+      expect(s.charCode(57)).toBe(104),
+      expect(s.charCode(99)).toBe(106),
+      expect(s.charCode(100)).toBe(-1),
+      expect(s.charCode(-1)).toBe(106),
+      expect(s.charCode(-100)).toBe(97),
+      expect(s.charCode(-101)).toBe(-1),
+      expect(s.at(57)).toBe("h"),
+      expect(s.at(100)).toBe(""),
+      expect(s.at(-1)).toBe("j"),
+      expect(length(s)).toBe(100),
+      expect(s.substring(95, 100)).toBe("fghij"),
+      expect(s.substring(-5, 100)).toBe("fghij")
+    ]
+  ),
+
+  test("charCode / at / length / slice on a long mixed string", () =>
+    val s = "${repeat("abcdefghij", 5)}é${repeat("klmnopqrst", 5)}"
+    [
+      expect(s.charCode(49)).toBe(106),
+      expect(s.charCode(50)).toBe(233),
+      expect(s.charCode(51)).toBe(107),
+      expect(s.charCode(101)).toBe(-1),
+      expect(s.charCode(-1)).toBe(116),
+      expect(s.at(50)).toBe("é"),
+      expect(s.at(60)).toBe("t"),
+      expect(length(s)).toBe(101),
+      expect(lengthBytes(s)).toBe(102),
+      expect(s.substring(48, 53)).toBe("ijékl"),
+      expect(s.indexOf("k")).toBe(51)
+    ]
+  ),
+
+  test("a literal key and a built equal key address the same map entry", () =>
+    val m: { String: Int32 } = { "alpha": 1, "beta": 2 }
+    val built = ["al", "pha"].join("")
+    val builtMixed = "${"caf"}é"
+    val m2: { String: Int32 } = { "café": 3 }
+    [
+      expect(m[built]).toBe(1),
+      expect(m2[builtMixed]).toBe(3),
+      expect(length(built)).toBe(5),
+      expect(length(builtMixed)).toBe(4)
+    ]
   )
 ])
 

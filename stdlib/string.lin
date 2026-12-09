@@ -210,7 +210,7 @@ export val at = (s: String, index: Int32): String =>
 
 // Get the numeric Unicode code point at character index `index` (alias of `codePointAt`). A negative
 // index counts from the end codepoint-wise (`-1` is the last codepoint); an out-of-range index returns
-// -1. Codepoint-indexed and therefore O(n) per call — for fast byte/ASCII scanning use `byteAt`.
+// -1. O(1) once the string is known to be all ASCII (the runtime caches that in the string header), O(n) otherwise — `byteAt` is always O(1) and byte-indexed.
 // @param s      the source string.
 // @param index  the character (code-point) index; negative counts from the end.
 // @returns the code point value at `index`, or -1 if out of range.
