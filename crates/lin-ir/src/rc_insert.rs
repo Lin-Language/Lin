@@ -197,6 +197,11 @@ fn residual_counts(f: &LinFunction) -> (usize, usize, usize, usize) {
     (taken, left, tco, heur)
 }
 
+/// The temps `repr::mark_flat_nullable` holds as a flat `{ i1, i64 }` (decided before this pass runs).
+fn flat_temps(func: &LinFunction) -> HashSet<Temp> {
+    (0..func.temp_count).map(Temp).filter(|t| func.repr_of(*t).is_flat_nullable()).collect()
+}
+
 /// `LIN_NO_LOWERER_RC=1` (measurement only; exactly the value `1`).
 fn no_lowerer_rc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -209,6 +214,7 @@ fn no_lowerer_rc() -> bool {
 /// reads those instructions as evidence.
 fn strip_lowerer_rc(f: &mut LinFunction) {
     let taken = f.rc_taken.clone();
+    let flat = flat_temps(f);
     let drop_it = |i: &Instruction| {
         let subject = match i {
             Instruction::Retain { val, .. }
@@ -234,7 +240,7 @@ fn strip_lowerer_rc(f: &mut LinFunction) {
         for i in &mut b.instructions {
             // only when the clone's result is untaken too: a taken `dst` is released by the pass, which would free the box
             if let Instruction::CloneBox { dst, src, .. } = i {
-                if !taken.contains(src) && !taken.contains(dst) {
+                if !taken.contains(src) && !taken.contains(dst) && flat.contains(dst) == flat.contains(src) {
                     *i = Instruction::Copy { dst: *dst, src: *src };
                 }
             }
@@ -868,12 +874,12 @@ pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide:
             }
         }
         // an intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed, and changes anything else only by
-        // running code it is given (a closure, a stream, an iterator, a handle); an unaudited one may do anything
+        // running code it is handed as a callable (`intrinsic_arg_runs_code`); an unaudited one may do anything
         CallIntrinsic { intrinsic, args, .. } => {
             let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
             let g = pointer_aliases(func, container);
             let handed = args.iter().enumerate().any(|(k, a)| g.contains(a) && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
-            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(|t| matches!(t, Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..))));
+            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(intrinsic_arg_runs_code));
             handed || (runs_code && (!local || args.iter().any(|a| g.contains(a))))
         }
         _ => false,
@@ -1093,12 +1099,11 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
                                 && args.contains(&dst)
                         }
                         Instruction::CallIntrinsic { intrinsic, args, ret_ty, .. } => {
-                            !matches!(intrinsic, Intrinsic::Worker)
-                                && intrinsic_conventions(intrinsic).is_some_and(|c| {
-                                    // a borrowed result that is not a value the pass manages may alias the argument
-                                    (managed_ty(ret_ty) || is_value_ty(ret_ty) || c.ret == Convention::Own)
-                                        && args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
-                                })
+                            intrinsic_conventions(intrinsic).is_some_and(|c| {
+                                // a borrowed result that is not a value the pass manages may alias the argument
+                                (managed_ty(ret_ty) || is_value_ty(ret_ty) || c.ret == Convention::Own)
+                                    && args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
+                            })
                         }
                         _ => false,
                     };
@@ -1706,6 +1711,19 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
 /// Whether a value of this type can reach code to run: a function, stream, iterator or handle, anything
 /// boxed or unresolved (`AnyVal`, a union with such an arm, a generic), or a container of those (an array
 /// of closures, a record with a function field, a server config with a handler, a nullable inner).
+/// Whether an audited intrinsic may RUN code through an argument of this type: a closure, a stream or iterator (whose
+/// stages are closures), a handle, a shared cell or promise (whose callbacks / thunk it may run), or a union with such an
+/// arm. An intrinsic runs only what it is handed as a callable; an element it stores or reads (`Push(arr, x)` of an
+/// `AnyVal` or a record with a function field) is never called, so a value that merely CONTAINS code is not one
+/// ([`can_hold_code`] is the wider test for an unaudited call or store).
+pub(crate) fn intrinsic_arg_runs_code(ty: &Type) -> bool {
+    match ty {
+        Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..) | Type::Shared(_) | Type::Promise(_) => true,
+        Type::Union(es) => es.iter().any(intrinsic_arg_runs_code),
+        _ => false,
+    }
+}
+
 pub(crate) fn can_hold_code(ty: &Type) -> bool {
     match ty {
         Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(..) | Type::Named(_) | Type::TypeVar(_) => true,
@@ -3063,10 +3081,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         _ => None,
     }).collect();
     // A clone that is only read and is not live across a mutation / free of its container is just the read: an alias,
-    // no box of its own (the class holds no token; every use of it is also a use of the container).
+    // no box of its own (the class holds no token; every use of it is also a use of the container). A clone between a
+    // flat `Scalar | Null` and a box is a representation change, not an RC operation, and stays.
+    let flat = flat_temps(func);
     for b in func.blocks.iter_mut() {
         for i in b.instructions.iter_mut() {
             if let Instruction::CloneBox { dst, src, .. } = i {
+                if flat.contains(dst) != flat.contains(src) {
+                    continue;
+                }
                 if cls(*dst).is_some_and(|c| classes[c].ok() && classes[c].clone_view && !classes[c].pinned) {
                     *i = Instruction::Copy { dst: *dst, src: *src };
                 } else if retain_clones.contains(dst) && cls(*dst).is_some_and(|c| classes[c].ok()) {

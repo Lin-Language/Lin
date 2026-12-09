@@ -504,6 +504,8 @@ impl<'ctx> Codegen<'ctx> {
         // shape as the main module. Stores the per-temp repr table on each `func.repr` for codegen
         // to consume at DECIDE / ASSUME sites, and (debug builds) asserts the oracle + verifier.
         lin_ir::repr::run(&mut ir_module);
+        // representation before ownership: the flat `Scalar | Null` temps are fixed here (see the main module)
+        lin_ir::repr::mark_flat_nullable(&mut ir_module);
         ir_module
     }
 
@@ -533,7 +535,7 @@ impl<'ctx> Codegen<'ctx> {
         // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
         // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
         lin_ir::escape::analyze_cells(&mut ir_module);
-        lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        lin_ir::repr::assert_flat_nullable(&ir_module);
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
         // OFF by default. Runs over each IMPORTED module's final lowered IR too (so the corpus run
@@ -1829,6 +1831,13 @@ impl<'ctx> Codegen<'ctx> {
                                 if v.is_struct_value() {
                                     debug_assert!(func.repr_of(*dst).is_flat_nullable());
                                     temp_map.insert(*dst, v);
+                                    continue;
+                                }
+                                // A boxed source into a flat destination: the flat value is a copy of the box's tag
+                                // and scalar payload, so no clone is needed (and nothing is owned).
+                                if let (lin_ir::repr::Repr::FlatNullable { scalar }, true) = (func.repr_of(*dst), v.is_pointer_value()) {
+                                    let flat = self.borrowed_tagged_to_flat_union(v.into_pointer_value(), &scalar);
+                                    temp_map.insert(*dst, flat);
                                     continue;
                                 }
                                 // UNBOXED SUM TYPE: a SumNode value (repr Packed(SumNode)) is NOT a
