@@ -7456,6 +7456,46 @@ print(toString(find(xs, x => x > threshold)))   // 5 (capturing lambda — old p
 }
 
 #[test]
+fn test_user_generic_hof_named_callback_devirt() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { sortBy, partition, findIndex, length } from "std/array"
+
+val triple = (v: Int64): Int64 => v * 3 % 1000003 + 1
+val dec = (v: Int64): Int64 => v - 1
+val applyN = <T>(f: (T) => T, n: Int32, x: T): T =>
+  var acc: T = x
+  range(0, n).for(i =>
+    acc = f(acc)
+  )
+  acc
+val keep = <T>(f: (T) => T): (T) => T => f
+val twice = <T>(f: (T) => T, x: T): T => f(f(x))
+val apply1 = <T>(f: (T) => T, x: T): T => twice(f, x)
+val withIndex = <T>(f: (T) => T, x: T): T => f(x)
+
+type P = { "n": Int32 }
+val key = (p: P): Int32 => p["n"]
+val big = (p: P): Boolean => p["n"] > 1
+
+print(toString(applyN(triple, 1000, 7)))
+print(toString(applyN(dec, 5, 10)))
+print(toString(keep(dec)(5)))
+print(toString(apply1(triple, 2)))
+print(toString(withIndex(dec, 1)))
+val ps = [{ "n": 3 }, { "n": 1 }, { "n": 2 }]
+print(toString(sortBy(ps, key).map(p => p["n"])))
+print(toString(findIndex(ps, big)))
+print(toString(partition(ps, big)[0].length()))
+"#);
+    assert_eq!(
+        output,
+        vec!["49118", "5", "4", "22", "0", "[1, 2, 3]", "0", "2"]
+    );
+}
+
+#[test]
 fn test_stdlib_array_flatmap_indexof_reverse() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"

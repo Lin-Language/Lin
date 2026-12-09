@@ -2172,25 +2172,6 @@ fn collect_no_capture_fn_slots(module: &TypedModule) -> HashMap<usize, Type> {
     out
 }
 
-/// Higher-order generic combinators for which Wave C devirtualizes a named no-capture callback by
-/// minting a per-callback specialization whose callback parameter is substituted with the callback
-/// symbol `L`. The substitution turns the per-element indirect boxed call into a direct call that
-/// LLVM can inline. Combinators not listed here keep the existing closure-indirect path.
-///
-/// Conservative exclusions: `sortBy`/`groupBy`/`countBy`/`minBy`/`maxBy`/`partition`/`unique` —
-/// these route through a sealed-array materialization boundary (`combinator_unsound_over_sealed`)
-/// that already defends their non-inline path; adding devirt there adds complexity for limited gain.
-fn devirt_callback_combinator(name: &str) -> bool {
-    matches!(
-        name,
-        "find" | "some" | "every"    // short-circuiting scans (Wave C — shipped)
-        | "map" | "filter" | "for"   // element-projection combinators
-        | "reduce"                   // fold with (acc, item[, i]) => acc
-        | "flatMap"                  // flat-projection: (item[, i]) => U[]
-        | "while"                    // predicate-driven while loop
-    )
-}
-
 /// Highest slot index referenced anywhere in the module (Val/Var/param/destructure/LocalGet).
 fn max_slot(module: &TypedModule) -> usize {
     let mut m = 0usize;
@@ -2537,15 +2518,15 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         .map(|(_, m)| body_refs_origin_global_var(&body, m))
                         .unwrap_or(false);
 
-                    // WAVE C CALLBACK DEVIRT: for a known short-circuiting scan combinator
-                    // (`find`/`some`/`every`) whose callback argument is a bare reference to a
-                    // top-level NO-CAPTURE function `L`, mint a per-callback specialization. The
-                    // callback param is substituted with `L` during materialization, turning the
-                    // per-element indirect boxed call into a direct call. Only fires when the spec is
-                    // otherwise sound to native-specialize (no sealed/unsound routing); a ⊤ callback
-                    // (field/index/Json), a capturing closure, or an inline lambda is NOT a bare
-                    // no-capture-fn `LocalGet`, so it stays on the existing indirect path.
-                    let callback_devirt = if devirt_callback_combinator(&g_name(state, gslot)) {
+                    // CALLBACK DEVIRT: for any generic callee with a function-typed parameter
+                    // whose argument is a bare reference to a top-level NO-CAPTURE function `L`,
+                    // mint a per-callback specialization. The callback param is substituted with `L`
+                    // during materialization, turning the per-element indirect boxed call into a
+                    // direct call. Only reached when the spec is otherwise sound to native-specialize
+                    // (the boxed-fallback routing below takes priority); a field/index callback, a
+                    // capturing closure, or an inline lambda is not a bare no-capture-fn `LocalGet`,
+                    // so it stays on the closure-indirect path.
+                    let callback_devirt = {
                         params.iter().enumerate().find_map(|(i, p)| {
                             if !matches!(p.ty, Type::Function { .. }) {
                                 return None;
@@ -2553,8 +2534,21 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             match args.get(i) {
                                 Some(TypedExpr::LocalGet { slot, .. }) => {
                                     let l_ty = state.no_capture_fn_slots.get(slot)?;
-                                    let l_arity = match l_ty {
-                                        Type::Function { params, .. } => params.len(),
+                                    let l_arity = match (l_ty, subst_type(&p.ty, &subs)) {
+                                        (
+                                            Type::Function { params: lp, ret: lr, .. },
+                                            Type::Function { params: pp, ret: pr, .. },
+                                        ) => {
+                                            // A callback whose signature differs from the specialised
+                                            // parameter type is bridged by the boxed closure ABI; a
+                                            // direct call would misread the differing representation.
+                                            if lr != &pr || lp.len() > pp.len()
+                                                || lp.iter().zip(pp.iter()).any(|(a, b)| a != b)
+                                            {
+                                                return None;
+                                            }
+                                            lp.len()
+                                        }
                                         _ => return None,
                                     };
                                     Some(CallbackDevirt { param_index: i, l_slot: *slot, l_arity })
@@ -2562,8 +2556,6 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                                 _ => None,
                             }
                         })
-                    } else {
-                        None
                     };
 
                     // `std/object`'s callback `entries(map, f)` over a typed `{ K: V }` map: keep the
