@@ -252,6 +252,9 @@ impl Checker {
                             } else if let Some(t) = self.string_map_field_ty(&ty) {
                                 t
                             } else { Type::TypeVar(u32::MAX) };
+                            // ADR-095: a recursive record's `Named | Null` field is unrolled one level
+                            // at the read, exactly as `n["next"]` is (#538).
+                            let field_ty = self.unroll_named_nullable_record(field_ty);
                             let slot = match &f.pattern {
                                 lin_parse::ast::Pattern::Ident(name, name_span) => {
                                     self.check_shadowing(name, *name_span);
