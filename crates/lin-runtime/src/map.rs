@@ -1097,7 +1097,8 @@ pub(crate) unsafe fn lin_map_alloc_mixed(hint: u32, key_kind: u32) -> *mut LinMa
 pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
-    let val_ref: &TaggedVal = if val.is_null() { &null_tv } else { &*val };
+    let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
+    let val_ref: &TaggedVal = &val_copy;
     note_value_tag(map, val_ref.tag);
     ensure_capacity(map);
     let vk = (*map).value_kind;
@@ -1154,7 +1155,8 @@ pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) 
 pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if map.is_null() { return; }
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
-    let val_ref: &TaggedVal = if val.is_null() { &null_tv } else { &*val };
+    let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
+    let val_ref: &TaggedVal = &val_copy;
     // Dense path: direct flat-array set (O(1), no hashing) — but only for non-negative keys within
     // the dense capacity ceiling. A negative or large/sparse key would force a pathological flat
     // array, so spill to a SwissTable and fall through to the normal int path.
@@ -1347,7 +1349,8 @@ pub unsafe extern "C" fn lin_map_set_bytes(
 ) {
     if map.is_null() { return; }
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
-    let val_ref: &TaggedVal = if val.is_null() { &null_tv } else { &*val };
+    let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
+    let val_ref: &TaggedVal = &val_copy;
     note_value_tag(map, val_ref.tag);
     ensure_capacity(map);
     let bytes = std::slice::from_raw_parts(key_ptr, key_len as usize);
@@ -1396,7 +1399,7 @@ pub unsafe extern "C" fn lin_map_set_bytes(
     let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
     (*key_str).hash = khash;
     let key_lin = key_str as *mut LinString;
-    lin_map_set(map, key_lin, val);
+    lin_map_set(map, key_lin, val_ref);
     // lin_map_set inc_refs the key; the construction +1 from from_bytes is our temp — release it.
     lin_string_release(key_lin);
 }
@@ -2538,6 +2541,30 @@ mod tests {
     /// decoded from JSON (zero-copy) holds TAG_FLOAT64 payloads even when the static type is
     /// `{ String: Float32 }`; the upsert must re-tag the map to TAG_FLOAT32 (f32 bits) instead of
     /// converting it to MIXED (24-byte slots) while codegen still writes 8 bytes at slot+8.
+    #[test]
+    fn mixed_set_from_own_slot_while_growing() {
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_STRING);
+            let (s, sv) = str_tagged_val("payload");
+            let k0 = str_key("k0");
+            let ki = str_key("ki");
+            lin_map_set(m, ki, &int_val(7));
+            lin_map_set(m, k0, &sv);
+            assert_eq!((*m).value_kind, VKIND_MIXED);
+            for i in 1..64 {
+                let k = str_key(&format!("k{}", i));
+                lin_map_set(m, k, lin_map_get(m, k0));
+                crate::string::lin_string_release(k);
+            }
+            assert_eq!((*m).len, 65);
+            assert_eq!((*lin_map_get(m, k0)).tag, TAG_STR);
+            lin_map_release(m);
+            crate::string::lin_string_release(k0);
+            crate::string::lin_string_release(ki);
+            crate::string::lin_string_release(s);
+        }
+    }
+
     #[test]
     fn upsert_slot_bytes_normalizes_float64_map_to_float32() {
         use crate::tagged::{TAG_FLOAT32, TAG_FLOAT64};
