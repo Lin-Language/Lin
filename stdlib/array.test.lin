@@ -2129,6 +2129,49 @@ val s = suite("std/array", [
     [expect(length(a)).toBe(20)]
   ),
 
+  test("push of signed and unsigned narrower integers widens with the right extension", () =>
+    val a: Int64[] = []
+    val b: UInt64[] = []
+    val c: Int64[] = []
+    val s8: Int8 = -3
+    val s32: Int32 = -5
+    val u32: UInt32 = 4000000000
+    val u8: UInt8 = 200
+    push(a, s8)
+    push(a, s32)
+    push(b, u32)
+    push(c, u32)
+    push(c, u8)
+    [
+      expect(a[0]).toBe(-3),
+      expect(a[1]).toBe(-5),
+      expect(b[0]).toBe(4000000000),
+      expect(c[0]).toBe(4000000000),
+      expect(c[1]).toBe(200)
+    ]
+  ),
+
+  test("push of a narrower integer onto a tagged buffer returned as Int64[] keeps its values", () =>
+    val make = (): Int64[] => []
+    val t = make()
+    val i32v: Int32 = 7
+    val i32n: Int32 = -5
+    val u32: UInt32 = 4000000000
+    push(t, i32v)
+    push(t, i32n)
+    push(t, u32)
+    push(t, 9)
+    [
+      expect(length(t)).toBe(4),
+      expect(t == [7, -5, 4000000000, 9]).toBe(true),
+      expect(t[0]).toBe(7),
+      expect(t[1]).toBe(-5),
+      expect(t[2]).toBe(4000000000),
+      expect(sum(t)).toBe(4000000011),
+      expect(toString(t)).toBe("[7, -5, 4000000000, 9]")
+    ]
+  ),
+
   test("push of a narrower integer widens into the flat array", () =>
     val a: Int64[] = []
     push(a, -7)
