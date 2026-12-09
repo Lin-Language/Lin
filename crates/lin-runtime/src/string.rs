@@ -19,7 +19,7 @@ use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLO
 pub struct LinString {
     pub refcount: u32,
     pub len: u32,
-    pub hash: u64,   // cached FNV-1a of data bytes; 0 = not yet computed
+    pub hash: u64,   // `lin_common::hash::hash_word` of data (FNV-1a, ASCII state in bits 55-56); 0 = not yet computed
     pub data: [u8; 0],
 }
 
@@ -292,7 +292,8 @@ impl LinString {
         std::str::from_utf8_unchecked(slice)
     }
 
-    /// Return the FNV-1a hash of this string's bytes, using the cached value if available.
+    /// Return the cached hash word of this string's bytes (`lin_common::hash::hash_word`: FNV-1a
+    /// with the ASCII state in bits 55-56), computing it if absent.
     /// A zero `hash` field means "not yet computed"; this writes the computed value back.
     /// SAFETY: must not be called on a string stored in read-only memory (rodata). Callers that
     /// deal with potentially-rodata strings (codegen-emitted literals) must ensure the hash was
@@ -353,22 +354,29 @@ impl LinString {
             return None;
         }
         let len = (*this).len as usize;
+        let addr = this as usize;
         let pay = SCAN_DEBT.with(|d| {
-            let (ptr, debt) = d.get();
-            let debt = if ptr == this as usize { debt.saturating_add(scan_len) } else { scan_len };
-            let pay = debt >= len.saturating_mul(4);
-            d.set((this as usize, debt));
-            pay
+            let mut slots = d.get();
+            let pos = slots.iter().position(|&(a, _)| a == addr).unwrap_or(SCAN_DEBT_SLOTS - 1);
+            let debt = if slots[pos].0 == addr { slots[pos].1.saturating_add(scan_len) } else { scan_len };
+            slots.copy_within(0..pos, 1);
+            slots[0] = (addr, debt);
+            d.set(slots);
+            debt >= len.saturating_mul(4)
         });
         if pay { Self::is_ascii_cached(this, true) } else { None }
     }
 }
 
 thread_local! {
-    /// (string address, bytes scanned so far) for the string most recently probed by
-    /// `ascii_known`. Only a heuristic: a stale match merely hashes a string slightly early.
-    static SCAN_DEBT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// (string address, bytes scanned so far) for the few strings most recently probed by
+    /// `ascii_known`, most recent first, so a loop over several strings still accumulates.
+    /// Only a heuristic: a stale match merely hashes a string slightly early.
+    static SCAN_DEBT: std::cell::Cell<[(usize, usize); SCAN_DEBT_SLOTS]> =
+        const { std::cell::Cell::new([(0, 0); SCAN_DEBT_SLOTS]) };
 }
+
+const SCAN_DEBT_SLOTS: usize = 4;
 
 /// Below this many scanned bytes the prefix scan is cheaper than any bookkeeping.
 const ASCII_PROBE_THRESHOLD: usize = 32;
@@ -2031,6 +2039,21 @@ mod ascii_state_tests {
                 assert_eq!(lin_string_char_code(s, 2000 + i), 97);
             }
             assert_ne!((*s).hash, 0);
+        }
+    }
+
+    #[test]
+    fn alternating_between_strings_caches_both() {
+        unsafe {
+            let bytes = vec![b'a'; 100_000];
+            let a = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            let b = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            for i in 0..4000 {
+                assert_eq!(lin_string_char_code(a, 2000 + i), 97);
+                assert_eq!(lin_string_char_code(b, 2000 + i), 97);
+            }
+            assert_ne!((*a).hash, 0);
+            assert_ne!((*b).hash, 0);
         }
     }
 
