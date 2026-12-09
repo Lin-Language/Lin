@@ -7690,6 +7690,23 @@ range(0, 1).for(i => print(toString(i)))
 }
 
 #[test]
+fn test_imported_generic_swapped_callback_tail_loop_is_not_specialised() {
+    let dir = std::env::temp_dir().join(format!("lin_xswap_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("h.lin"), "export val go = <T>(xs: T[], f: (Int64) => Int64, g: (Int64) => Int64, n: Int64, acc: Int64): Int64 =>\n  if n <= 0 then acc else go(xs, g, f, n - 1, f(acc))\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ go }} from "{}/h"
+val inc = (v: Int64): Int64 => v + 1
+val neg = (v: Int64): Int64 => 0 - v
+print(toString(go([1], inc, neg, 5000000, 1)))
+"#, dir.display());
+    let out = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out, vec!["1"]);
+}
+
+#[test]
 fn test_anon_layout_spec_body_with_lambda_callback() {
     let out = run(r#"import { print } from "std/io"
 import { toString } from "std/string"

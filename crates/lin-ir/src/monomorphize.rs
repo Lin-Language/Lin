@@ -1777,6 +1777,19 @@ fn clear_diverging_tail_calls(expr: &mut TypedExpr, cb: &CallbackDevirt, self_sl
     });
 }
 
+/// The slot under which the imported generic bound at importer slot `import_slot` is defined in its
+/// origin module, or `None` when that cannot be determined unambiguously.
+fn origin_fn_slot(state: &MonoState<'_>, origin: &str, import_slot: usize) -> Option<usize> {
+    let name = &state.generics.get(&import_slot)?.name;
+    let module = state.imports.get(origin)?;
+    let mut found = module.statements.iter().filter_map(|st| match st {
+        TypedStmt::Val { slot, name: Some(n), value: TypedExpr::Function { .. }, .. } if n == name => Some(*slot),
+        _ => None,
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 /// True when every self tail call of `self_slot` in `body` (outside nested functions) passes each
 /// function-typed parameter through unchanged; otherwise a clone with one callback fixed would
 /// turn that loop into ordinary recursion between specialisations.
@@ -3049,8 +3062,13 @@ fn find_callback_devirt(
     subs: &HashMap<u32, Type>,
     state: &MonoState<'_>,
 ) -> Option<CallbackDevirt> {
-    if origin.is_none() && !self_tail_calls_forward_callbacks(body, self_slot, params) {
-        return None;
+    let own_slot = match origin {
+        None => Some(self_slot),
+        Some(path) => origin_fn_slot(state, path, self_slot),
+    };
+    match own_slot {
+        Some(slot) if self_tail_calls_forward_callbacks(body, slot, params) => {}
+        _ => return None,
     }
     params.iter().enumerate().find_map(|(i, p)| {
         if !matches!(p.ty, Type::Function { .. }) || !callback_param_is_called(body, p.slot, origin, state) {
