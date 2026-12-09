@@ -7768,6 +7768,108 @@ print(toString(g("s")))
     assert_eq!(out, vec!["1", "1"]);
 }
 
+struct TempDirGuard(std::path::PathBuf);
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{}_{}", tag, std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        TempDirGuard(dir)
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn test_combinator_literal_lambdas_stay_inline_in_ir() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { find, some, every, flatMap, map, reduce, filter } from "std/iter"
+import { length } from "std/array"
+type P = { "n": Int32 }
+val ps: P[] = [{ "n": 1 }, { "n": 2 }, { "n": 3 }]
+print(toString(ps.find(p => p["n"] > 1)))
+print(toString(ps.some(p => p["n"] > 2)))
+print(toString(ps.every(p => p["n"] > 0)))
+print(toString(ps.flatMap(p => [p["n"], p["n"]]).length()))
+print(toString(ps.map(p => p["n"] * 2).length()))
+print(toString(ps.filter(p => p["n"] > 1).length()))
+print(toString(ps.map(p => p["n"]).reduce(0, (a, x) => a + x)))
+"#;
+    let ir = build_ir(src);
+    assert!(!ir.contains("__cblam"), "a combinator's literal lambda must stay visible to the lowerer");
+    let out = run(src);
+    assert_eq!(out.len(), 7);
+}
+
+#[test]
+fn test_nongeneric_hof_partial_application_is_untouched() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+val dec = (v: Int64): Int64 => v - 1
+val ap = (f: (Int64) => Int64, x: Int64): Int64 => f(x)
+val p = ap(dec,)
+print(toString(p(3)))
+print(toString(ap(dec, 10)))
+range(0, 1).for(i => print(toString(i)))
+"#);
+    assert_eq!(out, vec!["2", "9", "0"]);
+}
+
+#[test]
+fn test_imported_function_literal_is_a_devirt_callback() {
+    let dir = TempDirGuard::new("lin_ximpcb");
+    std::fs::write(dir.0.join("h.lin"), "export val inc = (v: Int64): Int64 => v + 1\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ inc }} from "{}/h"
+val ap = (f: (Int64) => Int64, x: Int64): Int64 => f(x)
+print(toString(ap(inc, 41)))
+"#, dir.0.display());
+    assert_eq!(run(&main), vec!["42"]);
+    assert!(build_ir(&main).contains("@\"ap$__cb"), "an imported function literal is a direct callee");
+}
+
+#[test]
+fn test_foreign_function_is_not_devirtualised_as_callback() {
+    let ws = workspace_root();
+    let mathlib_c = ws.join("examples/sdl/clib/mathlib.c");
+    let obj = ws.join("target/ffi_cb_mathlib.o");
+    let lib = ws.join("target/ffi_cb_mathlib.a");
+    if !mathlib_c.exists() {
+        return;
+    }
+    let cc = Command::new("cc").args(["-c", mathlib_c.to_str().unwrap(), "-o", obj.to_str().unwrap()]).status();
+    let ar = Command::new("ar").args(["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()]).status();
+    if cc.map(|s| !s.success()).unwrap_or(true) || ar.map(|s| !s.success()).unwrap_or(true) {
+        return;
+    }
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import foreign "target/ffi_cb_mathlib.a"
+  val square: (Float64) => Float64
+val ap = (f: (Float64) => Float64, x: Float64): Float64 => f(x)
+print(toString(ap(square, 3.0)))
+"#;
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_fcb_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_fcb_{}", id));
+    fs::write(&src_path, src).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin_path).output().unwrap();
+    let _ = fs::remove_file(&bin_path);
+    assert!(String::from_utf8_lossy(&run_out.stdout).contains("9"), "{}", String::from_utf8_lossy(&run_out.stdout));
+}
+
 #[test]
 fn test_recursive_hof_lambda_chain_is_bounded() {
     let src = r#"import { print } from "std/io"
@@ -7802,8 +7904,8 @@ print(toString(some([1, 3, 6], isEven)))
 
 #[test]
 fn test_cross_module_generic_forwarding_callback_devirt() {
-    let dir = std::env::temp_dir().join(format!("lin_xcb_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let guard = TempDirGuard::new("lin_xcb");
+    let dir = guard.0.clone();
     std::fs::write(dir.join("h.lin"), "import { find } from \"std/iter\"\nexport val firstWhere = <T>(xs: T[], f: (T) => Boolean): T | Null => find(xs, f)\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
