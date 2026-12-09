@@ -1,4 +1,4 @@
-__dropS_|24_4r,32_4r: lin_sumnode_free=1 lin_sumnode_release_deep=2
+__dropS_|24_4r,32_4r: lin_sumnode_free=1 lin_sumnode_release_deep=3
 build: lin_sumnode_alloc=2
 main: lin_alloc=2 lin_box_int64=1 lin_closure_release=2 lin_tagged_release=1
 sumN: lin_panic=1
