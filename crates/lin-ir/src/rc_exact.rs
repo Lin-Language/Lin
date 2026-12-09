@@ -174,9 +174,10 @@ fn named_nullable_is_boxed(ty: &Type) -> bool {
     crate::repr::is_named_nullable_union(ty) && !lin_check::classify::named_nullable_is_raw(ty)
 }
 
-/// A temp the model gives a count: its type is tracked and, for a union-shaped type, the temp really is
-/// a boxed `TaggedVal*` (a union of literals or a flat `Scalar | Null` is a plain scalar in the IR, and
-/// a sum is a `*SumNode`, neither of which is a count the lowerer manages as a box).
+/// A temp the model gives a count: its type is tracked and, for a union-shaped type, the temp really is a boxed
+/// `TaggedVal*` (`Repr::Boxed` / `Unknown`). That includes a boxed union of only scalars and literals, whose box is a
+/// real allocation unless the value is in the small-int cache. A flat `Scalar | Null` (`Repr::FlatNullable`) is a plain
+/// value in the IR, and a sum is a `*SumNode` with its own model.
 pub(crate) fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
     let ty = ty_of(func, t);
     if is_concrete_rc_ty(&ty) {
@@ -523,7 +524,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // A loop-carried value that comes back around as itself (`m = phi(m0, m)` over a map updated in
                     // place): the same value, so its count carries through the back edge unchanged.
                     let a = exit.get(&cx.rep(t)).copied();
-                    let merge_box = !is_concrete_rc_ty(&ty_of(cx.func, *dst));
+                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst));
                     results.push((*dst, if merge_box { None } else { a }, None));
                 }
                 Some(t) => {
@@ -759,13 +760,20 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
             && matches!(result_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Map { .. }))
 }
 
-/// A `FieldGet` of a pure `IntLit`-union field out of a packed (or non-null nullable) record: the field is stored as an
-/// `i32` and codegen boxes it (`lin_box_int32`) into a FRESH `TaggedVal*` the reader owns, not a borrow of the record's
-/// slot (`compile_ir_field_get`). `rc_insert` depends on this agreeing with codegen.
-pub(crate) fn field_get_fresh(func: &LinFunction, object: Temp, field: &str) -> bool {
+/// A `FieldGet` of a pure `IntLit`-union field out of a record: the field is stored as an `i32` and codegen boxes it
+/// (`lin_box_int32`) into a FRESH `TaggedVal*` the reader owns, not a borrow of the record's slot. It follows
+/// `compile_ir_field_get`'s branches: a packed or non-null nullable record (by the object's repr), or a sealed record
+/// held boxed, which codegen projects, reads and releases. (A sum node is read by its own branch, and a union-typed
+/// object goes through the `Index` path.) `rc_insert` depends on this agreeing with codegen.
+pub(crate) fn field_get_fresh(func: &LinFunction, object: Temp, obj_ty: &Type, field: &str) -> bool {
     let r = func.repr_of(object);
+    if r.sumnode_sum_ty().is_some() || r.nullable_sumnode_sum_ty().is_some() {
+        return false;
+    }
+    let boxed_sealed = || (!lin_check::classify::classify(obj_ty).is_boxed_union_codegen()).then(|| crate::repr::sealed_fields(obj_ty)).flatten();
     r.packed_struct_fields()
         .or_else(|| r.nullable_record_fields())
+        .or_else(boxed_sealed)
         .and_then(|fs| fs.get(field))
         .is_some_and(|t| t.is_pure_int_lit_union())
 }
@@ -888,7 +896,7 @@ fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, Hash
     let mut made: HashSet<Temp> = HashSet::new();
     for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         match i {
-            Instruction::FieldGet { dst, object, field, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, field) => views.push((*dst, *object)),
+            Instruction::FieldGet { dst, object, obj_ty, field, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, obj_ty, field) => views.push((*dst, *object)),
             Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } if is_tracked_temp(func, *dst) => views.push((*dst, *array)),
             Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if is_tracked_temp(func, *dst) && !index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => views.push((*dst, *object)),
             Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } => {
@@ -1167,7 +1175,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
 
             // ---- borrowed reads ----
-            Instruction::FieldGet { dst, object, field, .. } if field_get_fresh(func, *object, field) => {
+            Instruction::FieldGet { dst, object, obj_ty, field, .. } if field_get_fresh(func, *object, obj_ty, field) => {
                 if is_tracked_temp(func, *dst) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                 }
@@ -1204,17 +1212,8 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && is_concrete_rc_ty(from_ty) {
                     st.remove(&cx.rep(*src));
                 }
-                // Unboxing a union to a scalar reads the value out; a scalar box is cached/immortal, so
-                // the box the producer handed over is not something the lowerer releases.
-                // (Not a box carried into a boxed `Scalar | Null`, which is the same box, nor a class the insertion pass
-                // took, which it releases itself.)
-                if lin_check::classify::classify(from_ty).is_boxed_union()
-                    && matches!(conv::convert(from_ty, to_ty), Some(p) if p.result == conv::Ownership::Value)
-                    && !boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty)
-                    && !func.rc_taken.contains(src)
-                {
-                    st.remove(&cx.rep(*src));
-                }
+                // (Unboxing a union to a scalar only reads the value out: the box stays the function's to release. A
+                // scalar box is a real allocation unless the value is in the small-int cache.)
                 if scalar_into_boxed_flat_union(func, *dst, *src, from_ty, to_ty) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                     continue;
@@ -1224,12 +1223,8 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 }
             }
             Instruction::Unbox { dst, val, result_ty } => {
+                // (a read: the box stays the function's to release, as for a `Coerce` unbox)
                 let from = ty_of(func, *val);
-                if lin_check::classify::classify(&from).is_boxed_union()
-                    && matches!(conv::convert(&from, result_ty), Some(p) if p.result == conv::Ownership::Value)
-                {
-                    st.remove(&cx.rep(*val));
-                }
                 if let Some(a) = conv_result(cx, &st, *val, &from, result_ty) {
                     define(cx, &mut st, *dst, a, block, sink);
                 }
