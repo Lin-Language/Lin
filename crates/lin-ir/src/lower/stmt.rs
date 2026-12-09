@@ -178,7 +178,8 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             // (non-function exports), matching the AST path's `compile_stmt` Import logic.
             let module_key = mangle_module_key(path);
             for b in bindings {
-                if let Type::Function { params, .. } = &b.ty {
+                let is_fn_decl = !ctx.closure_val_exports.contains(&(path.clone(), b.name.clone()));
+                if let (true, Type::Function { params, .. }) = (is_fn_decl, &b.ty) {
                     // ADR-074: an imported overload member carries the exporting module's exact
                     // mangled function name in `symbol`; use it so the target matches the emitted
                     // `{module_key}_{Function.name}`. Ordinary imports use the plain export name.

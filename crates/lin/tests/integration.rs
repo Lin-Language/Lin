@@ -4770,6 +4770,35 @@ print(toString(scale(5, 3)))
 }
 
 #[test]
+fn test_imported_closure_val_call_callback_and_store() {
+    // Regression (#649): an exported val with a function TYPE that is built by a call (not a
+    // function literal) has only a `__val` wrapper; the importer used to bind it to a nonexistent
+    // `{module}_{name}` function symbol and failed to link.
+    let dir = std::env::temp_dir().join(format!("lin_closure_val_xmod_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"),
+        "export val makeAdder = (n: Int64): ((Int64) => Int64) => (x: Int64): Int64 => x + n\n\
+         export val add1 = makeAdder(1)\n\
+         export val k = 10\n\
+         export val addK = makeAdder(k)\n\
+         export val inc = (x: Int64): Int64 => x + 1\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ map }} from "std/iter"
+import {{ toString }} from "std/string"
+import {{ add1, addK, inc }} from "{}/lib"
+print(toString(add1(5)))
+print(toString(addK(5)))
+print(toString(inc(5)))
+print(toString([1, 2].map(add1)))
+val g = add1
+print(toString(g(1)))
+"#, dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["6", "15", "6", "[2, 3]", "2"]);
+}
+
+#[test]
 fn test_default_args_cross_module_nullable_record() {
     // Regression: an imported function with a `T | Null = null` default on a sealed-record param
     // failed to link — `$defaultN` wrapper was not emitted because `is_union_ty` returns false for

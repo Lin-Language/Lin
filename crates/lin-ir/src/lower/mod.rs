@@ -46,6 +46,20 @@ pub fn lower_module(module: &TypedModule) -> (LinModule, Vec<lin_common::Diagnos
     lower_module_with_imports(module, &no_imports, &HashMap::new())
 }
 
+fn closure_val_exports(imports: &HashMap<String, TypedModule>) -> std::collections::HashSet<(String, String)> {
+    let mut out = std::collections::HashSet::new();
+    for (path, m) in imports {
+        for stmt in &m.statements {
+            if let TypedStmt::Val { name: Some(n), value, ty: Type::Function { .. }, .. } = stmt {
+                if !matches!(value, TypedExpr::Function { .. }) {
+                    out.insert((path.clone(), n.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Like `lower_module`, but with access to the importing program's already-typed imported modules.
 /// This lets the monomorphizer specialize generic functions that live in an IMPORTED module
 /// (including stdlib): a call to an imported generic is specialized in THIS module by cloning and
@@ -115,6 +129,7 @@ pub fn lower_entry_module_with_imports(
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
+    ctx.closure_val_exports = closure_val_exports(imports);
     ctx.intrinsics = module.intrinsics.clone();
 
     // Allocate the main function id FIRST so it is FuncId(0): codegen names the
@@ -544,6 +559,7 @@ pub fn lower_import_module_with_imports(
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
+    ctx.closure_val_exports = closure_val_exports(imports);
     ctx.intrinsics = module.intrinsics.clone();
 
     // Pre-assign a FuncId + mangled symbol name to every top-level function so sibling
@@ -902,6 +918,10 @@ pub(crate) struct LowerCtx {
     /// name `{module_key}_{name}__val`, value type). Reading the binding calls the
     /// zero-arg wrapper to compute the value.
     import_val_slots: HashMap<usize, (String, Type)>,
+    /// `(import path, export name)` of imported exports that have a function TYPE but are not
+    /// function declarations (`export val add1 = makeAdder(1)`). They have no `{module_key}_{name}`
+    /// function symbol, only the `__val` wrapper, so the importer reads them as values.
+    closure_val_exports: std::collections::HashSet<(String, String)>,
     /// `var` slots that are mutably captured by an inner closure. These are stored as
     /// heap cells (MakeCell) shared by reference; reads/writes go through CellGet/CellSet
     /// and closures capture the cell pointer (ADR-012).
@@ -1047,6 +1067,7 @@ impl LowerCtx {
             import_fn_slots: HashMap::new(),
             runtime_record_ret_slots: HashMap::new(),
             import_val_slots: HashMap::new(),
+            closure_val_exports: std::collections::HashSet::new(),
             mutable_cell_slots: std::collections::HashSet::new(),
             branch_reassigned_var_slots: std::collections::HashSet::new(),
             global_val_slots: HashMap::new(),
