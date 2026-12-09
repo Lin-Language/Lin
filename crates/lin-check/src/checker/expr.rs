@@ -509,7 +509,7 @@ impl Checker {
                 .flat_union_members(expected)
                 .iter()
                 .any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)));
-            if expected_pushes_into_branches(expected)
+            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
                 && array_branches_pushable(expected, expr)
                 && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target || literal_target)
             {
@@ -577,7 +577,9 @@ impl Checker {
         // arm declared `: R` was inferred independently, unioned into `Json | {concrete}`, and
         // that union rejected against `R`). Each arm is now checked against `R` directly.
         if let Expr::Match { scrutinee, arms, span, .. } = expr {
-            if expected_pushes_into_branches(expected) && array_branches_pushable(expected, expr) {
+            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
+                && array_branches_pushable(expected, expr)
+            {
                 return self.check_match(scrutinee, arms, expected, *span);
             }
         }
@@ -597,6 +599,7 @@ impl Checker {
         // expression being an array literal so `if`/`match`/`??` block-tail bodies are not
         // affected (they still go through `infer_expr`, preserving their existing inference).
         let block_push = expected_pushes_into_branches(expected)
+            || array_literal_tails(expected, expr)
             || matches!((expected, final_expr_of_block(expr)), (Type::FixedArray(_), Some(Expr::Array(..))));
         if let (Expr::Block(stmts, final_expr, span, _), true) = (expr, block_push) {
             self.env.push_scope();
@@ -3687,20 +3690,28 @@ pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
 /// result is converted at the binding/return boundary exactly like a plain `val v: Int64[] = xs`.
 /// Non-array expected types are unaffected.
 fn array_branches_pushable(expected: &Type, expr: &lin_parse::ast::Expr) -> bool {
+    !matches!(expected, Type::Array(_)) || all_tails_array_literals(expr)
+}
+
+fn all_tails_array_literals(e: &lin_parse::ast::Expr) -> bool {
     use lin_parse::ast::Expr;
-    if !matches!(expected, Type::Array(_)) {
-        return true;
-    }
-    fn lit_tail(e: &Expr) -> bool {
-        match e {
-            Expr::Array(..) => true,
-            Expr::If { then_branch, else_branch, .. } => lit_tail(then_branch) && lit_tail(else_branch),
-            Expr::Match { arms, .. } => arms.iter().all(|a| lit_tail(&a.body)),
-            Expr::Block(_, tail, _, _) => lit_tail(tail),
-            _ => false,
+    match e {
+        Expr::Array(..) => true,
+        Expr::If { then_branch, else_branch, .. } => {
+            all_tails_array_literals(then_branch) && all_tails_array_literals(else_branch)
         }
+        Expr::Match { arms, .. } => arms.iter().all(|a| all_tails_array_literals(&a.body)),
+        Expr::Block(_, tail, _, _) => all_tails_array_literals(tail),
+        _ => false,
     }
-    lit_tail(expr)
+}
+
+/// An expected array type whose target expression is built entirely from array literals (directly
+/// or through `if`/`match`/block tails): each literal must adopt the expected element type, or an
+/// empty `[]` is inferred with a wildcard element and allocates a tagged buffer under a flat static
+/// type (`(): Int32[] => []`).
+pub(crate) fn array_literal_tails(expected: &Type, expr: &lin_parse::ast::Expr) -> bool {
+    matches!(expected, Type::Array(_)) && all_tails_array_literals(expr)
 }
 
 /// Return the final (tail) expression of a `Block`, or `None` if the expression is not a block.

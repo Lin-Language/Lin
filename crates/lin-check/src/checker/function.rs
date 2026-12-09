@@ -786,7 +786,10 @@ impl Checker {
             }
         }
         let typed_body_raw = match &declared_ret {
-            Some(declared) if super::expr::expected_pushes_into_branches(declared) => {
+            Some(declared)
+                if super::expr::expected_pushes_into_branches(declared)
+                    || super::expr::array_literal_tails(declared, body) =>
+            {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
@@ -1211,7 +1214,10 @@ impl Checker {
             None
         };
         let typed_body_raw = match &declared_ret {
-            Some(declared) if super::expr::expected_pushes_into_branches(declared) => {
+            Some(declared)
+                if super::expr::expected_pushes_into_branches(declared)
+                    || super::expr::array_literal_tails(declared, body) =>
+            {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
