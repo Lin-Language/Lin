@@ -874,12 +874,12 @@ pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide:
             }
         }
         // an intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed, and changes anything else only by
-        // running code it can reach through an argument (`can_hold_code`); an unaudited one may do anything
+        // running code it is handed as a callable (`intrinsic_arg_runs_code`); an unaudited one may do anything
         CallIntrinsic { intrinsic, args, .. } => {
             let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
             let g = pointer_aliases(func, container);
             let handed = args.iter().enumerate().any(|(k, a)| g.contains(a) && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
-            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(can_hold_code));
+            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(intrinsic_arg_runs_code));
             handed || (runs_code && (!local || args.iter().any(|a| g.contains(a))))
         }
         _ => false,
@@ -1711,6 +1711,19 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
 /// Whether a value of this type can reach code to run: a function, stream, iterator or handle, anything
 /// boxed or unresolved (`AnyVal`, a union with such an arm, a generic), or a container of those (an array
 /// of closures, a record with a function field, a server config with a handler, a nullable inner).
+/// Whether an audited intrinsic may RUN code through an argument of this type: a closure, a stream or iterator (whose
+/// stages are closures), a handle, a shared cell or promise (whose callbacks / thunk it may run), or a union with such an
+/// arm. An intrinsic runs only what it is handed as a callable; an element it stores or reads (`Push(arr, x)` of an
+/// `AnyVal` or a record with a function field) is never called, so a value that merely CONTAINS code is not one
+/// ([`can_hold_code`] is the wider test for an unaudited call or store).
+pub(crate) fn intrinsic_arg_runs_code(ty: &Type) -> bool {
+    match ty {
+        Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..) | Type::Shared(_) | Type::Promise(_) => true,
+        Type::Union(es) => es.iter().any(intrinsic_arg_runs_code),
+        _ => false,
+    }
+}
+
 pub(crate) fn can_hold_code(ty: &Type) -> bool {
     match ty {
         Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(..) | Type::Named(_) | Type::TypeVar(_) => true,
