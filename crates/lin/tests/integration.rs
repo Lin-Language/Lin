@@ -9222,6 +9222,61 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     Some(n)
 }
 
+// #510: `make_response_object` stored a fresh empty `headers` map in the response with `lin_map_set`
+// (which retains it) and never dropped its own +1, so every `fetch`/`fetchWith`/`fetchJson`/
+// `postJson` response leaked that map (2 allocations). Live allocations must not grow with the
+// number of requests. A loopback server answers every request (blocking accept, no timeout).
+#[test]
+fn test_http_responses_do_not_leak_per_call() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read the head and any Content-Length body before answering, so the client never
+            // sees a reset.
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= i + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"ok": 1}"#;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let prog = |n: u32| format!(r#"import {{ fetch, fetchWith, fetchJson, postJson }} from "std/http"
+import {{ range, for }} from "std/iter"
+
+val url = "http://127.0.0.1:{port}/x"
+range(0, {n}).for(i => fetch(url))
+range(0, {n}).for(i => fetchWith(url, {{ "method": "PUT", "headers": {{}}, "body": "x" }}))
+range(0, {n}).for(i => fetchJson(url))
+range(0, {n}).for(i => postJson(url, {{ "a": 1 }}))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(2), "http_resp_a"),
+        live_allocs_with_leak_runtime(&prog(8), "http_resp_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with request count ({a} -> {b}): per-response leak");
+}
+
 // #500: `json_to_tagged` copied each array element into the array and leaked the element's 16-byte
 // box shell, one allocation per element per parse. Live allocations must not grow with the number
 // of parses. This covers top-level arrays, arrays in record fields, nested arrays and null elements.
@@ -48978,6 +49033,263 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
     let (Some(a), Some(b)) = (
         live_allocs_with_leak_runtime(&prog(30), "nrr495_a"),
         live_allocs_with_leak_runtime(&prog(240), "nrr495_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+
+/// #493: non-record match arms over a raw record sum (`Shape = Circle | Square`, a `*SumNode`) never
+/// match and are not lowered. An array arm (`is [_]`, `is [[_]]`, `is [x, ...rest]`, `has [_]`) used to
+/// fail in codegen (`lin_map_get` on the node), and `is Boolean` matched every value. Literal, type-check
+/// and `Null` arms, and the nullable `Shape | Null` form, agree with `x is P` (#491).
+#[test]
+fn test_non_record_match_arms_over_a_raw_sum_never_match() {
+    let raw = r#"import { print } from "std/io"
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (c: Shape): String =>
+  match c
+    is [_] => "arr"
+    is [[_]] => "nested"
+    is [x, ...rest] => "rest"
+    has [_] => "has"
+    is "circle" => "lit"
+    is 1 => "int-lit"
+    is true => "true"
+    is String => "str"
+    is Int32 => "int"
+    is Boolean => "bool"
+    is Float64 => "float"
+    is Null => "null"
+    is Circle => "circle"
+    else => "other"
+print(f({ "kind": "circle", "r": 1 }))
+print(f({ "kind": "square", "s": 2 }))
+"#;
+    let expected = vec!["circle", "other"];
+    assert_eq!(run(raw), expected);
+    assert_eq!(run_env(raw, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(raw, true, true) {
+        assert_eq!(output, expected);
+    }
+    let nullable = r#"import { print } from "std/io"
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (c: Shape | Null): String =>
+  match c
+    is [x, ...rest] => "rest"
+    is "circle" => "lit"
+    is Boolean => "bool"
+    is String => "str"
+    is null => "null"
+    is Circle => "circle"
+    else => "other"
+print(f({ "kind": "circle", "r": 1 }))
+print(f({ "kind": "square", "s": 2 }))
+print(f(null))
+"#;
+    assert_eq!(run(nullable), vec!["circle", "other", "null"]);
+}
+
+
+/// #501: converting a reordered RECURSIVE nullable record (`NodeR | Null` -> `Node | Null`) re-projects the
+/// whole structure, not just the top record: `next` used to keep pointing at a `NodeR` struct, so walking the
+/// list read garbage and segfaulted. Covers a list (call argument, `if` result, record field), a binary
+/// tree, mutually recursive records, and a long list.
+#[test]
+fn test_reordered_recursive_nullable_record_is_reprojected_deeply() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+type T = { "l": T | Null, "r": T | Null, "k": Int32 }
+type TR = { "k": Int32, "r": TR | Null, "l": TR | Null }
+type A = { "b": B | Null, "a": Int32 }
+type B = { "a2": A | Null, "s": String }
+type AR = { "a": Int32, "b": BR | Null }
+type BR = { "s": String, "a2": AR | Null }
+type Holder = { "head": Node | Null, "tag": String }
+val mk = (i: Int32, rest: NodeR | Null): NodeR => { "name": "n${i}", "next": rest, "v": i }
+val walk = (n: Node | Null, acc: String): String => if n == null then acc else walk(n["next"], "${acc}${n["name"]}/${n["v"]};")
+val conv = (r: NodeR | Null): Node | Null => r
+val pick = (c: Boolean, r: NodeR | Null): Node | Null => if c then r else null
+val hold = (r: NodeR | Null): Holder => { "head": r, "tag": "h" }
+val sumT = (t: T | Null): Int32 => if t == null then 0 else t["k"] + sumT(t["l"]) * 10 + sumT(t["r"]) * 100
+val convT = (t: TR | Null): T | Null => t
+val convA = (x: AR | Null): A | Null => x
+val showA = (x: A | Null): String =>
+  if x == null then "." else
+    val b = x["b"]
+    if b == null then "${x["a"]}" else "${x["a"]}(${b["s"]}:${showA(b["a2"])})"
+val big = (n: Int32, acc: NodeR | Null): NodeR | Null => if n == 0 then acc else big(n - 1, mk(n, acc))
+val count = (n: Node | Null, c: Int32): Int32 => if n == null then c else count(n["next"], c + n["v"] - n["v"] + 1)
+val l = mk(1, mk(2, mk(3, null)))
+val second = (n: Node | Null): String =>
+  if n == null then "nil" else
+    val nx = n["next"]
+    if nx == null then "nil" else nx["name"]
+val q = conv(l)
+print(second(q))
+print(walk(q, ""))
+print(walk(pick(true, l), ""))
+print(walk(hold(l)["head"], ""))
+val t: TR = { "k": 1, "l": { "k": 2, "l": null, "r": null }, "r": { "k": 3, "l": { "k": 4, "l": null, "r": null }, "r": null } }
+print(sumT(convT(t)))
+val ar: AR = { "a": 1, "b": { "s": "x", "a2": { "a": 2, "b": { "s": "y", "a2": null } } } }
+print(showA(convA(ar)))
+print(count(big(20000, null), 0))
+print(walk(l, ""))
+"#;
+    let expected = vec![
+        "n2", "n1/1;n2/2;n3/3;", "n1/1;n2/2;n3/3;", "n1/1;n2/2;n3/3;", "4321", "1(x:2(y:.))", "20000",
+        "n1/1;n2/2;n3/3;",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #501: a recursive record that differs from the target only by NAME (same fields, same order all the
+/// way down) keeps its nested pointers: at most the head node is copied, never a walk of the list.
+#[test]
+fn test_identically_laid_out_recursive_record_is_not_deep_reprojected() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type Node2 = { "next": Node2 | Null, "name": String, "v": Int32 }
+val mk = (i: Int32, rest: Node2 | Null): Node2 => { "next": rest, "name": "n${i}", "v": i }
+val conv = (r: Node2 | Null): Node | Null => r
+val walk = (n: Node | Null, acc: String): String => if n == null then acc else walk(n["next"], "${acc}${n["name"]};")
+print(walk(conv(mk(1, mk(2, null))), ""))
+"#;
+    assert_eq!(run(src), vec!["n1;n2;"]);
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, src).unwrap();
+    let out = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(bin_path.with_extension("ll")).unwrap_or_default();
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(bin_path.with_extension("ll"));
+    // The top-level crossing may copy the head node (the names differ), but the nested `next` keeps its
+    // pointer: no re-projection helper calls another (the deep walk would).
+    let mut rest = ll.as_str();
+    while let Some(start) = rest.find("define ptr @__lin_nrrp_") {
+        let body = &rest[start..];
+        let end = body.find("\n}\n").unwrap_or(body.len());
+        let body = &body[..end];
+        let calls = body.matches("@__lin_nrrp_").count();
+        assert_eq!(calls, 1, "a deep re-projection walk was emitted for an identical layout:\n{body}");
+        rest = &rest[start + end..];
+    }
+    assert!(!ll.contains("@__lin_nrrpw_"), "a cycle-safe walk worker was emitted for an identical layout");
+}
+
+/// #501 review: a `var`-built cyclic list (`a["next"] = b; b["next"] = a`, and a self-loop) converted
+/// to another layout keeps its cycle in the copy instead of copying forever. A converted `Node2` (same
+/// layout, other name) copies only the head and SHARES the chain: a write through the copy's `next`
+/// is visible through the original (spec §5.9.1, ADR-140).
+#[test]
+fn test_cyclic_recursive_record_reprojection_preserves_the_cycle() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+type Node2 = { "next": Node2 | Null, "name": String, "v": Int32 }
+type T = { "l": T | Null, "r": T | Null, "k": Int32 }
+type TR = { "k": Int32, "r": TR | Null, "l": TR | Null }
+val conv = (r: NodeR | Null): Node | Null => r
+val conv2 = (r: Node2 | Null): Node | Null => r
+val convT = (t: TR | Null): T | Null => t
+val walk = (n: Node | Null, k: Int32, acc: String): String =>
+  if n == null || k == 0 then acc else walk(n["next"], k - 1, "${acc}${n["name"]}${n["v"]};")
+val same = (n: Node | Null): Boolean =>
+  if n == null then false else
+    val nx = n["next"]
+    if nx == null then false else
+      val nn = nx["next"]
+      nn == n
+val leftOfRight = (t: T | Null): Int32 =>
+  if t == null then -1 else
+    val r = t["r"]
+    if r == null then -2 else
+      val l = r["l"]
+      if l == null then -3 else l["k"]
+val bump = (n: Node | Null): Null =>
+  if n == null then null else
+    val nx = n["next"]
+    if nx == null then null else
+      nx["v"] = 9
+      null
+val main = (): Null =>
+  var a: NodeR = { "name": "a", "next": null, "v": 1 }
+  val b: NodeR = { "name": "b", "next": a, "v": 2 }
+  a["next"] = b
+  val ca = conv(a)
+  print(walk(ca, 5, ""))
+  var s: NodeR = { "name": "s", "next": null, "v": 1 }
+  s["next"] = s
+  print(walk(conv(s), 3, ""))
+  var t: TR = { "k": 1, "r": null, "l": null }
+  val u: TR = { "k": 2, "r": null, "l": t }
+  t["r"] = u
+  print(leftOfRight(convT(t)))
+  val tail: Node2 = { "next": null, "name": "y", "v": 2 }
+  val h: Node2 = { "next": tail, "name": "x", "v": 1 }
+  bump(conv2(h))
+  print(tail["v"])
+  null
+main()
+"#;
+    let expected = vec!["a1;b2;a1;b2;a1;", "s1;s1;s1;", "1", "9"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+}
+
+/// #501 review: the deep re-projection follows a list's recursive tail field in a loop, so a
+/// million-node reordered list converts without exhausting the stack (it overflowed at ~1M before).
+#[test]
+fn test_million_node_reordered_list_reprojects_without_stack_overflow() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+val mk = (i: Int32, rest: NodeR | Null): NodeR => { "name": "n", "next": rest, "v": i }
+val big = (n: Int32, acc: NodeR | Null): NodeR | Null => if n == 0 then acc else big(n - 1, mk(n, acc))
+val count = (n: Node | Null, c: Int32, last: Int32): String =>
+  if n == null then "${c} ${last}" else count(n["next"], c + 1, n["v"])
+val conv = (r: NodeR | Null): Node | Null => r
+val main = (): Null =>
+  print(count(conv(big(1000000, null)), 0, 0))
+  null
+main()
+"#;
+    assert_eq!(run(src), vec!["1000000 1000000"]);
+}
+
+/// #501: the deep re-projection of a list releases every copied node (no per-call leak), walked each time.
+#[test]
+fn test_deep_recursive_reprojection_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+type NodeR = {{ "name": String, "next": NodeR | Null, "v": Int32 }}
+val mk = (i: Int32, rest: NodeR | Null): NodeR => {{ "name": "n${{i}}", "next": rest, "v": i }}
+val conv = (r: NodeR | Null): Node | Null => r
+val count = (n: Node | Null, c: Int32): Int32 => if n == null then c else count(n["next"], c + n["v"])
+val l = mk(1, mk(2, mk(3, null)))
+range(0, {n}).for(i => count(conv(l), 0) + count(conv(mk(i, l)), 0))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "nrr501_a"),
+        live_allocs_with_leak_runtime(&prog(240), "nrr501_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
