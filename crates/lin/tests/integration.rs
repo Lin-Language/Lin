@@ -49076,6 +49076,42 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+/// #546 review: `redundant_read` must not CSE a flat `Int32 | Null` map read and a boxed read of the same key into a
+/// `Copy` (the flat decision is made before the pass; a `Copy` joins two temps of one representation).
+#[test]
+fn test_redundant_read_keeps_a_flat_and_a_boxed_read_of_one_key_apart() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (m: { String: Int32 }): String =>
+  val a = m["x"]
+  val b = m["x"]
+  val s = if a == null then "n" else "y"
+  "${s}${b.toString()}"
+print(f({ "x": 5 }))
+"#;
+    assert_eq!(run(src), vec!["y5"]);
+    assert_eq!(run_rc_exact(src), vec!["y5"]);
+}
+
+/// #533 dropped `rc_insert`'s `Intrinsic::Worker` exclusion from the alias-box use check: a worker's handler and
+/// close callback are borrowed (its audited conventions), so workers built over union state stay balanced.
+#[test]
+fn test_worker_over_union_state_is_balanced_without_the_worker_exclusion() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+val tag: String | Int32 = "t${toString(7)}"
+val w = worker((m: String | Int32): String | Int32 => if m == tag then "hit" else m, () => null)
+print(toString(request(w, "t7")))
+print(toString(request(w, 41)))
+close(w)
+"#;
+    assert_eq!(run_rc_exact(src), vec!["hit", "41"]);
+    if let Some(out) = run_rc_insert(src, true) {
+        assert_eq!(out, vec!["hit", "41"]);
+    }
+}
+
 // ADR-139: `lin-runtime` FFI decls returning a sealed record get the record's descriptors as hidden
 // trailing args and build it in the caller's layout. regex `find`/`findAll` (`Match | Null`,
 // `Match[]`) and fs `stat`/`lstat` (`FileStat | Error`) return typed records directly. Field reads,
@@ -49615,6 +49651,33 @@ range(0, {n}).for(i => count(conv(l), 0) + count(conv(mk(i, l)), 0))
         live_allocs_with_leak_runtime(&prog(240), "nrr501_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+/// #547: a record literal's recursive `Named | Null` field built from an `if` over two differently ordered
+/// record aliases (`Node | Null` and `NodeR | Null`, merged into a boxed `Node | Null | NodeR`) is projected
+/// into the field's `Node` layout. The boxed merge value was stored as the raw struct pointer: garbage
+/// output and a heap-buffer-overflow. Both arms, under ASan with leak detection.
+#[test]
+fn test_record_field_from_if_of_reordered_recursive_aliases() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "v": Int32, "name": String, "next": NodeR | Null }
+val ga: Node = { "name": "a", "next": { "name": "a2", "next": null, "v": 2 }, "v": 1 }
+val gb: NodeR = { "v": 3, "name": "b", "next": { "v": 4, "name": "b2", "next": null } }
+val wrap2 = (a: Node, b: NodeR, c: Boolean): Node => { "name": "w", "next": if c then a["next"] else b["next"], "v": 0 }
+val show = (w: Node): String =>
+  val n = w["next"]
+  if n == null then "nil" else "${w["name"]}:${n["name"]}/${n["v"]}"
+range(0, 2).for(i =>
+  print(show(wrap2(ga, gb, true)))
+  print(show(wrap2(ga, gb, false))))
+"#;
+    let expected = vec!["w:a2/2", "w:b2/4", "w:a2/2", "w:b2/4"];
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+    assert_eq!(run(src), expected);
 }
 
 /// #538: a recursive record's `Named | Null` field bound by destructuring or by a match pattern, then
