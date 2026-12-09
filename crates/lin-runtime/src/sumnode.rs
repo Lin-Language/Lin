@@ -134,7 +134,7 @@ pub extern "C" fn lin_sumnode_alloc(size: usize, desc: *const u8) -> *mut u8 {
 /// cold iterative loop over a `DropStack` that finishes its whole subtree in constant native stack.
 /// Native stack use is therefore bounded by `MAX_DROP_DEPTH` frames however deep or lopsided the
 /// structure is, and ordinary (shallow) trees never touch the work-stack.
-pub(crate) const MAX_DROP_DEPTH: u32 = 64;
+pub(crate) use lin_common::tags::MAX_DROP_DEPTH;
 
 /// Pending child releases of an iterative drop walk: one inline slot plus a heap overflow that is
 /// only allocated when a node has two or more children to defer (a deep tree or chain is then
@@ -378,6 +378,21 @@ unsafe fn release_iter(ptr: *mut u8, size: usize) {
             }
             None => return,
         }
+    }
+}
+
+/// Release one reference to a sum node that sits at drop depth `depth` inside a generated drop walk,
+/// continuing the depth count so a chain alternating records and sum nodes stays bounded.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_release_depth(ptr: *mut u8, depth: u32) {
+    if ptr.is_null() {
+        return;
+    }
+    let size = *((ptr as *const u32).add(1)) as usize;
+    if depth < MAX_DROP_DEPTH {
+        release_rec(ptr, size, depth);
+    } else {
+        release_iter(ptr, size);
     }
 }
 

@@ -28369,6 +28369,30 @@ print(buildTree(200000))
     assert_eq!(out, vec!["200001", "1"]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn test_generated_drop_alternating_record_and_sum_chain_in_small_stack() {
+    let out = run_with_stack_kb(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Box = { "e": Ex }
+type Wrap = { "k": "wrap", "b": Box }
+type Ex = Num | Wrap
+val depth = (e: Ex, acc: Int32): Int32 => match e
+  is Wrap => depth(e["b"]["e"], acc + 1)
+  else => acc
+val build = (n: Int32): Int32 =>
+  var acc: Ex = { "k": "num", "v": 0 }
+  range(0, n).for(i =>
+    val b: Box = { "e": acc }
+    acc = { "k": "wrap", "b": b }
+  )
+  depth(acc, 0)
+print(build(200000))
+"#, 1024);
+    assert_eq!(out, vec!["200000"]);
+}
+
 const DROP_SLOT_KINDS: &str = r#"import { print } from "std/io"
 import { range, for } from "std/iter"
 import { length } from "std/array"
@@ -28423,6 +28447,10 @@ fn test_generated_drop_every_slot_kind_does_not_leak() {
         live_allocs_with_leak_runtime(&prog(1), "drop_slots_a"),
         live_allocs_with_leak_runtime(&prog(40), "drop_slots_b"),
     ) else {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+            "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built"
+        );
         return;
     };
     assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): a slot kind leaks");
@@ -28492,7 +28520,11 @@ fn test_generated_drop_frees_nested_children_by_their_own_size() {
 fn test_generated_drop_functions_build_and_run_with_debug_info() {
     let ws = workspace_root();
     let sources = [
-        std::fs::read_to_string(ws.join("benchmarks/compare/binarytrees/binarytrees.lin")).unwrap().replace("val MAX_DEPTH = 16", "val MAX_DEPTH = 8"),
+        {
+            let bt = std::fs::read_to_string(ws.join("benchmarks/compare/binarytrees/binarytrees.lin")).unwrap();
+            assert!(bt.contains("val MAX_DEPTH = 16"), "binarytrees.lin no longer declares `val MAX_DEPTH = 16`");
+            bt.replace("val MAX_DEPTH = 16", "val MAX_DEPTH = 8")
+        },
         DROP_DISTINCT_SUM_FIELDS.to_string(),
         r#"import { print } from "std/io"
 type Num = { "k": "num", "v": Int32 }
