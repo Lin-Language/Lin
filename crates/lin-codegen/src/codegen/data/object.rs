@@ -754,6 +754,48 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Write a concrete scalar / string / array / map straight into a tagged slot: constant tag, payload
+    /// stored directly, new heap payload retained inline BEFORE the old payload is released (so a
+    /// self-assignment cannot free the value in between). The old payload is released out of line only
+    /// when its tag is above the scalar range. `val` stays BORROWED.
+    fn emit_tagged_slot_store_inline(
+        &mut self,
+        slot: inkwell::values::PointerValue<'ctx>,
+        val: BasicValueEnum<'ctx>,
+        val_ty: &Type,
+    ) {
+        let i64_ty = self.context.i64_type();
+        let i8_ty = self.context.i8_type();
+        let void_ty = self.context.void_type();
+        let old_tag = self.builder.load(i8_ty, slot, "ts_old_tag").into_int_value();
+        let payload_ptr = unsafe { self.builder.gep(i8_ty, slot, &[i64_ty.const_int(8, false)], "ts_payload_p") };
+        let old_payload = self.builder.load(i64_ty, payload_ptr, "ts_old_pl").into_int_value();
+
+        let new_payload = self.tagged_payload_i64(&val, val_ty);
+        if val.is_pointer_value() {
+            self.emit_rc_retain_inline(val.into_pointer_value());
+        }
+        let tag = Self::type_tag(val_ty);
+        self.builder.store(slot, i64_ty.const_int(tag as u64, false));
+        self.builder.store(payload_ptr, new_payload);
+
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let rel_bb = self.context.append_basic_block(llvm_fn, "ts_rel_old");
+        let cont_bb = self.context.append_basic_block(llvm_fn, "ts_cont");
+        let is_heap = self.builder.int_compare(
+            inkwell::IntPredicate::UGT,
+            old_tag,
+            i8_ty.const_int(lin_common::tags::TAG_FLOAT64 as u64, false),
+            "ts_old_heap",
+        );
+        self.builder.conditional_branch(is_heap, rel_bb, cont_bb);
+        self.builder.position_at_end(rel_bb);
+        let rel_fn = self.get_or_declare_fn("lin_tagged_payload_release", void_ty.fn_type(&[i8_ty.into(), i64_ty.into()], false));
+        self.builder.call(rel_fn, &[old_tag.into(), old_payload.into()], "");
+        self.builder.unconditional_branch(cont_bb);
+        self.builder.position_at_end(cont_bb);
+    }
+
     /// Store `val` (statically `val_ty`) into the inline 16-byte tagged slot at `slot` (stage 7 / D2).
     /// Mirrors the field store of the boxed (`LinMap`) literal path: a boxed union value is passed as
     /// is, a concrete value is wrapped in a scratch `TaggedVal`, a keep-packed `*SumNode` is boxed by
@@ -809,6 +851,13 @@ impl<'ctx> Codegen<'ctx> {
         // An already-boxed (union / AnyVal) value is stored as is.
         if Self::is_union_type(val_ty) && val.is_pointer_value() {
             self.builder.call(set_fn, &[slot.into(), val.into()], "");
+            return;
+        }
+        let inline_heap = val.is_pointer_value()
+            && (matches!(val_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::Map { .. }));
+        let inline_scalar = !val.is_pointer_value() && Self::type_tag(val_ty) != lin_common::tags::TAG_NULL;
+        if inline_heap || inline_scalar {
+            self.emit_tagged_slot_store_inline(slot, val, val_ty);
             return;
         }
         // A scalar: wrap it in a scratch `TaggedVal` (copied into the slot; nothing to free).

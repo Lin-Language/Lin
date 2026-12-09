@@ -42348,6 +42348,33 @@ print(nullableKind(null))
 print(plain("error", null))
 "#);
     assert_eq!(output, vec!["14843393", "1", "3", "2", "none", "101"]);
+
+fn test_inline_tagged_slot_stores_balance_and_overwrite() {
+    // Inline tagged-slot stores (#600): heap over scalar, scalar over heap, heap over heap,
+    // self-assignment and an immortal literal, repeated under a memory cap.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { toString } from "std/string"
+type Row = { "id": Int64, "name": String | Null, "w": Float64 | Null, "xs": Int32[] | Null }
+val ss: String[] = ["alpha", "be"]
+val row: Row = { "id": 1, "name": null, "w": null, "xs": null }
+var t = 0
+range(0, 600000).for(i =>
+  row["w"] = i * 0.5
+  row["name"] = ss[i % 2]
+  row["name"] = row["name"]
+  if i % 3 == 0 then row["name"] = "lit"
+  if i % 5 == 0 then row["w"] = null
+  if i % 7 == 0 then row["name"] = null
+  row["xs"] = [i, i + 1]
+  t = t + (row["name"] ?? "").length + (row["xs"] ?? [0]).length
+)
+print(t)
+print(row["w"] ?? -1.0)
+print(row["name"])
+"#);
+    assert_eq!(output, vec!["2914282", "299999.5", "be"]);
 }
 
 #[test]
