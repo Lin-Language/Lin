@@ -447,6 +447,12 @@ unsafe fn ptr_array_data_layout(cap: u64) -> Layout {
 /// field descriptor for the set/push-from-boxed path; NULL for scalar-only types).
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_ptr_array_alloc(initial_cap: u64, named_desc: *const u8) -> *mut LinArray {
+    lin_sealed_ptr_array_alloc_with(initial_cap, named_desc, crate::sealed::build_heap_desc_from_named_desc(named_desc))
+}
+
+/// `lin_sealed_ptr_array_alloc` with the heap descriptor supplied by a caller that already has it
+/// (a runtime-built `R[]` FFI result, ADR-139), skipping the memoised derivation.
+pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
     if initial_cap > 1_000_000 {
         panic!("lin_sealed_ptr_array_alloc: suspicious initial_cap={:#x} ({})", initial_cap, initial_cap as i64);
     }
@@ -459,7 +465,7 @@ pub unsafe extern "C" fn lin_sealed_ptr_array_alloc(initial_cap: u64, named_desc
     (*ptr).cap = cap;
     (*ptr).data = alloc(ptr_array_data_layout(cap)) as *mut LinArrayElem;
     (*ptr).elem_stride = 8;
-    (*ptr).elem_desc = crate::sealed::build_heap_desc_from_named_desc(named_desc);
+    (*ptr).elem_desc = heap_desc;
     (*ptr).elem_named_desc = named_desc;
     ptr
 }

@@ -48946,6 +48946,45 @@ range(0, {n}).for(i =>
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+/// #519: a borrowed union read `v = m["a"]` stays valid across a call that stores over `m["a"]` (a module-level `var`
+/// assigned by another function, a map handed to a mutator, a closure capturing the map). The read keeps its own box
+/// instead of pointing into the slot the call frees.
+#[test]
+fn test_borrowed_read_survives_a_call_that_changes_its_container() {
+    let global = r#"import { print } from "std/io"
+import { toString } from "std/string"
+var m: { String: String | Int32 } = { "a": "hello${toString(1)}" }
+val mutate = (): Null => m["a"] = "bye${toString(2)}"
+val run = (): Null =>
+  val v = m["a"]
+  mutate()
+  print(toString(v))
+run()
+"#;
+    let passed = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val mutate = (mm: { String: String | Int32 }): Null => mm["a"] = "bye${toString(2)}"
+val run = (): Null =>
+  val m: { String: String | Int32 } = { "a": "hello${toString(1)}" }
+  val v = m["a"]
+  mutate(m)
+  print(toString(v))
+run()
+"#;
+    let captured = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (): Null =>
+  val m: { String: String | Int32 } = { "a": "hello${toString(1)}" }
+  val f = (): Null => m["a"] = "bye${toString(2)}"
+  val v = m["a"]
+  f()
+  print(toString(v))
+run()
+"#;
+    for src in [global, passed, captured] {
+        assert_eq!(run(src), vec!["hello1"]);
+    }
+}
 
 /// A map narrowed out of a `Map | Object` union (e.g. `E | Error` from `fromJson`) goes through `lin_to_map`, which
 /// returns a +1 map. The exact verifier modelled it as a borrow of the union, so a merge of that branch with a fresh
@@ -49212,6 +49251,78 @@ print(toString(countErrors(ys)))
 }
 
 
+// ADR-139: `lin-runtime` FFI decls returning a sealed record get the record's descriptors as hidden
+// trailing args and build it in the caller's layout. regex `find`/`findAll` (`Match | Null`,
+// `Match[]`) and fs `stat`/`lstat` (`FileStat | Error`) return typed records directly. Field reads,
+// display, null/error results, symlinks, and per-call ownership.
+#[cfg(unix)]
+#[test]
+fn test_runtime_built_sealed_records() {
+    let dir = std::env::temp_dir().join(format!("lin_rt_records_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("f.txt");
+    fs::write(&file, "hello").unwrap();
+    let link = dir.join("ln");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let (f, l) = (file.to_str().unwrap(), link.to_str().unwrap());
+    let out = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ compile, find, findAll }} from "std/regex"
+import {{ stat, lstat }} from "std/fs"
+import {{ for }} from "std/iter"
+
+val re = compile("(?P<word>[a-z]+)(\\d)?")
+if re is Error then print("bad") else
+  val m = find(re, "  hello1 world")
+  if m == null then print("none") else
+    print("${{m["text"]}} ${{toString(m["start"])}} ${{toString(m["end"])}} ${{toString(m["groups"])}} ${{toString(m["named"])}}")
+  print(toString(find(re, "123")))
+  val all = findAll(re, "ab1 cd")
+  all.for(x => print("${{x["text"]}} ${{toString(x["end"])}} ${{toString(x["groups"])}}"))
+  print(toString(all))
+  print(toString(findAll(re, "!!!")))
+val s = stat("{f}")
+if s is Error then print("err") else print("${{toString(s["size"])}} ${{toString(s["isFile"])}} ${{toString(s["isDir"])}} ${{toString(s["isSymlink"])}}")
+val e = stat("{f}.missing")
+if e is Error then print("error") else print("unexpected")
+val ln = lstat("{l}")
+if ln is Error then print("err") else print("link ${{toString(ln["isSymlink"])}}")
+val fl = stat("{l}", {{ "follow": true }})
+if fl is Error then print("err") else print("follow ${{toString(fl["isSymlink"])}} ${{toString(fl["size"])}}")
+"#));
+    assert_eq!(out, vec![
+        r#"hello1 2 8 ["hello1", "hello", "1"] {"word": "hello"}"#,
+        "null",
+        r#"ab1 3 ["ab1", "ab", "1"]"#,
+        r#"cd 6 ["cd", "cd", null]"#,
+        r#"[{"text": "ab1", "start": 0, "end": 3, "groups": ["ab1", "ab", "1"], "named": {"word": "ab"}}, {"text": "cd", "start": 4, "end": 6, "groups": ["cd", "cd", null], "named": {"word": "cd"}}]"#,
+        "[]",
+        "5 true false false",
+        "error",
+        "link true",
+        "follow false 5",
+    ]);
+    let prog = |n: u32| format!(r#"import {{ compile, find, findAll }} from "std/regex"
+import {{ stat }} from "std/fs"
+import {{ range, for }} from "std/iter"
+
+val re = compile("(?P<w>[a-z]+)(\\d)?")
+if re is Error then null else
+  range(0, {n}).for(i => find(re, "  ab1 cd"))
+  range(0, {n}).for(i => findAll(re, "ab1 cd ef2"))
+range(0, {n}).for(i => stat("{f}"))
+range(0, {n}).for(i => stat("{f}.missing"))
+"#);
+    let counts = (
+        live_allocs_with_leak_runtime(&prog(10), "rt_records_a"),
+        live_allocs_with_leak_runtime(&prog(300), "rt_records_b"),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let (Some(a), Some(b)) = counts else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
+}
+
 /// #493: non-record match arms over a raw record sum (`Shape = Circle | Square`, a `*SumNode`) never
 /// match and are not lowered. An array arm (`is [_]`, `is [[_]]`, `is [x, ...rest]`, `has [_]`) used to
 /// fail in codegen (`lin_map_get` on the node), and `is Boolean` matched every value. Literal, type-check
@@ -49267,6 +49378,84 @@ print(f(null))
     assert_eq!(run(nullable), vec!["circle", "other", "null"]);
 }
 
+// #502: an array-pattern element binding the arm never reads (`_`, or an unused `x`) was fetched,
+// released, and then read by a dead alias `Bind` (a read after release under the exact verifier).
+// The element binding now names the fetch directly, like an object-field binding.
+#[test]
+fn test_unused_array_pattern_element_binding_is_released_after_its_fetch() {
+    let output = run_rc_exact(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (c: AnyVal): String =>
+  match c
+    is [_] => "one"
+    is [x, _] => "two"
+    is [_, y, z] => toString(y)
+    else => "rest"
+print(f([1]))
+print(f([1, 2]))
+print(f([1, 2, 3]))
+print(f("s"))
+"#);
+    assert_eq!(output, vec!["one", "two", "2", "rest"]);
+}
+
+// #523: an `if` merging a borrowed `Node | Null` field read with a `NodeR | Null` call result (a
+// different record layout, so the merge is a boxed union) kept the call result's +1 next to the
+// retaining box it was wrapped in: one record leaked per evaluation of the call arm.
+#[test]
+fn test_if_merge_of_nullable_record_call_result_into_boxed_union_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "v": Int32, "next": Node | Null }}
+type NodeR = {{ "next": NodeR | Null, "v": Int32 }}
+val mkN = (i: Int32): NodeR | Null => if i < 0 then null else {{ "next": null, "v": i }}
+val head: Node = {{ "v": 0, "next": {{ "v": 1, "next": null }} }}
+var acc = 0
+range(0, {n}).for(i =>
+  val x = if i % 2 == 0 then head["next"] else mkN(i)
+  acc = acc + (if x == null then 0 else x["v"]))
+print(acc)
+"#);
+    assert_eq!(run_rc_exact(&prog(4)), vec!["6"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "if_merge_nr_a"),
+        live_allocs_with_leak_runtime(&prog(30), "if_merge_nr_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b}): the call arm leaks");
+}
+
+// #524: overwriting a nested `Node | Null` record field (a module-level `var` record or a local one)
+// released the old record with the tagged-value releaser, which freed its shell but none of its
+// heap fields (its `String` name leaked per store). The sealed slot is now released by the
+// record's own descriptor walk.
+#[test]
+fn test_overwriting_a_nested_record_field_releases_the_old_record_fields() {
+    let prog = |n: u32| {
+        let mut s = String::from(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Node = { "v": Int32, "next": Node | Null, "name": String }
+var hv: Node = { "v": 0, "next": null, "name": "h" }
+val step = (i: Int32): Int32 =>
+  var lv: Node = { "v": 0, "next": null, "name": "l" }
+  lv["next"] = { "v": i, "next": null, "name": "a${toString(i)}" }
+  lv["next"] = { "v": i, "next": null, "name": "b${toString(i)}" }
+  hv["next"] = { "v": i, "next": null, "name": "g${toString(i)}" }
+  lv["v"]
+"#);
+        for i in 0..n {
+            s.push_str(&format!("print(step({i}))\n"));
+        }
+        s.push_str("print(hv[\"next\"] == null)\n");
+        s
+    };
+    let out = run_rc_exact(&prog(2));
+    assert_eq!(out, vec!["0", "0", "false"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(5), "field_overwrite_a"),
+        live_allocs_with_leak_runtime(&prog(25), "field_overwrite_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with stores ({a} -> {b}): the overwritten record leaks its fields");
+}
 
 /// #501: converting a reordered RECURSIVE nullable record (`NodeR | Null` -> `Node | Null`) re-projects the
 /// whole structure, not just the top record: `next` used to keep pointing at a `NodeR` struct, so walking the

@@ -1912,6 +1912,14 @@ pub(crate) fn lower_typed_pattern_bindings(
                     // Fresh +1 boxed fetch: released at the arm's scope exit.
                     builder.register_owned(elem_t, Type::TypeVar(u32::MAX));
                 }
+                // An element binding (`is [x]`, also `_`) IS the fetched element, already at the
+                // binding's type: name the fetch, like an object field binding. An alias `Bind`
+                // of it whose result is never used (an unused `x` or `_`) was dead, so the
+                // fetch's release was placed before it: a read after release (#502).
+                if let TypedPattern::Binding(slot, _, _) = elem_pat {
+                    builder.slots.insert(*slot, elem_t);
+                    continue;
+                }
                 lower_typed_pattern_bindings(elem_pat, elem_t, builder);
             }
             // `...rest` binds the remaining elements as a new array (slice from N onward).

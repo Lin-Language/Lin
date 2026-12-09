@@ -112,6 +112,8 @@ pub fn elide_rc(module: &mut LinModule, named_conv_map: &HashMap<String, Vec<Con
     }
     STRICT_VIEWS.with(|c| c.set(false));
     SLOT_CTX.with(|c| *c.borrow_mut() = None);
+    VIEW_WRITES.with(|c| *c.borrow_mut() = None);
+    VIEW_CALLS.with(|c| c.borrow_mut().clear());
 }
 
 fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
@@ -130,6 +132,10 @@ fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention
 
     // Collect (block_idx, instr_idx) pairs to remove.
     let mut to_remove: HashSet<(usize, usize)> = HashSet::new();
+    // A borrowed read whose container a call may change while the read is live keeps its Retain/Release: the pair is
+    // what holds the value across that call (#519). The path checks below only walk the post-dominator chain, so a call
+    // in a loop body or one arm of a branch would be missed; liveness sees every block.
+    let view_pinned = views_live_across_a_clobber(func, &liveness);
 
     for block_idx in 0..func.blocks.len() {
         let instrs = func.blocks[block_idx].instructions.clone();
@@ -139,7 +145,7 @@ fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention
             let Instruction::Retain { val: retain_val, ty } = instr else {
                 continue;
             };
-            if !is_rc_type(ty) {
+            if !is_rc_type(ty) || view_pinned.contains(retain_val) {
                 continue;
             }
 
@@ -451,7 +457,7 @@ fn instr_is_interference(
 ) -> bool {
     // an elided pair around the borrowed read of a mutable module slot / cell is only sound while nothing
     // can assign the variable (the read's own reference is what keeps the old value alive)
-    if slot_read_clobbered(temp, instr) {
+    if slot_read_clobbered(temp, instr) || view_call_clobbered(temp, instr) {
         return true;
     }
     match instr {
@@ -863,8 +869,12 @@ pub(crate) struct Writes {
 impl Writes {
     pub(crate) const CELL: usize = usize::MAX;
 
+    /// The facts for `module` alone, or with the whole-program facts `rc_insert::run` recorded on it (`heap_facts`).
     pub(crate) fn build(module: &LinModule) -> Writes {
-        Self::build_with(module, &HashMap::new(), false)
+        match &module.heap_facts {
+            Some(f) => Self::build_with(module, f, true),
+            None => Self::build_with(module, &HashMap::new(), false),
+        }
     }
 
     /// `imported` holds the whole-program facts of `box_shell::whole_program_alias_facts`: the `HEAP_FACT_PREFIX` keys say
@@ -1034,6 +1044,87 @@ thread_local! {
     /// The function being elided: temps (every alias of the read) that hold the borrowed value of a mutable
     /// module slot or a captured cell, mapped to that variable, with the module's [`Writes`] and the temp types.
     static SLOT_CTX: std::cell::RefCell<Option<SlotCtx>> = const { std::cell::RefCell::new(None) };
+    /// The module's [`Writes`], for the call effects a borrowed read's container must survive.
+    static VIEW_WRITES: std::cell::RefCell<Option<std::rc::Rc<Writes>>> = const { std::cell::RefCell::new(None) };
+    /// The function being elided: each retained borrowed read (a field / element view), mapped to the `dst` of every
+    /// call or intrinsic that may change its container (`rc_insert::may_change_container`).
+    static VIEW_CALLS: std::cell::RefCell<HashMap<Temp, HashSet<Temp>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Record, for `func`, which calls may change the container of a retained borrowed read ([`VIEW_CALLS`]): across such
+/// a call the read's own reference is what keeps the value alive (#519), so the Retain/Release pair stays.
+fn set_view_calls(func: &LinFunction, writes: &Writes) {
+    let retained: HashSet<Temp> = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter_map(|i| match i {
+        Instruction::Retain { val, .. } => Some(*val),
+        _ => None,
+    }).collect();
+    let mut views: Vec<(Temp, Temp)> = Vec::new();
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        let v = match i {
+            Instruction::FieldGet { dst, object, .. } => Some((*dst, *object)),
+            Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } => Some((*dst, *array)),
+            Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if !crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => Some((*dst, *object)),
+            _ => None,
+        };
+        if let Some((d, c)) = v {
+            if retained.contains(&d) {
+                views.push((d, c));
+            }
+        }
+    }
+    let mut out: HashMap<Temp, HashSet<Temp>> = HashMap::new();
+    if !views.is_empty() {
+        let calls: Vec<&Instruction> = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter(|i| matches!(i, Instruction::Call { .. } | Instruction::CallIntrinsic { .. })).collect();
+        let mut local_of: HashMap<Temp, bool> = HashMap::new();
+        for (v, c) in views {
+            let local = *local_of.entry(c).or_insert_with(|| crate::rc_insert::local_container(func, c));
+            let hit: HashSet<Temp> = calls.iter().filter(|i| crate::rc_insert::may_change_container(func, writes, c, local, i)).filter_map(|i| match i {
+                Instruction::Call { dst, .. } | Instruction::CallIntrinsic { dst, .. } => Some(*dst),
+                _ => None,
+            }).collect();
+            if !hit.is_empty() {
+                out.insert(v, hit);
+            }
+        }
+    }
+    VIEW_CALLS.with(|c| *c.borrow_mut() = out);
+}
+
+/// The retained borrowed reads of [`VIEW_CALLS`] that are live at (or used by) a call that may change their container.
+fn views_live_across_a_clobber(func: &LinFunction, liveness: &Liveness) -> HashSet<Temp> {
+    VIEW_CALLS.with(|c| {
+        let c = c.borrow();
+        let mut out = HashSet::new();
+        if c.is_empty() {
+            return out;
+        }
+        for b in &func.blocks {
+            for (k, i) in b.instructions.iter().enumerate() {
+                for (v, calls) in c.iter() {
+                    if !out.contains(v) && view_call_hits(calls, i) && liveness.is_live_before(b.id, k, *v) {
+                        out.insert(*v);
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn view_call_hits(calls: &HashSet<Temp>, instr: &Instruction) -> bool {
+    match instr {
+        Instruction::Call { dst, .. } | Instruction::CallIntrinsic { dst, .. } => calls.contains(dst),
+        _ => false,
+    }
+}
+
+/// Does `instr` (a call) possibly change the container `temp` is a retained borrowed read of?
+fn view_call_clobbered(temp: Temp, instr: &Instruction) -> bool {
+    let dst = match instr {
+        Instruction::Call { dst, .. } | Instruction::CallIntrinsic { dst, .. } => *dst,
+        _ => return false,
+    };
+    VIEW_CALLS.with(|c| c.borrow().get(&temp).is_some_and(|s| s.contains(&dst)))
 }
 
 struct SlotCtx {
@@ -1044,6 +1135,8 @@ struct SlotCtx {
 
 /// Record, for `func`, which temps are (aliases of) a read of a mutable module slot or a cell.
 fn set_slot_ctx(func: &LinFunction, writes: &std::rc::Rc<Writes>) {
+    VIEW_WRITES.with(|c| *c.borrow_mut() = Some(writes.clone()));
+    set_view_calls(func, writes);
     let roots = alias_roots(func);
     let root = |t: Temp| roots.get(&t).copied().unwrap_or(t);
     let mut by_root: HashMap<Temp, usize> = HashMap::new();
@@ -1531,7 +1624,7 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, V
                         all_clean = false;
                         break;
                     }
-                    if fieldget_src_invalidates(container, instr) {
+                    if fieldget_src_invalidates(container, instr) || view_call_clobbered(dst, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1549,7 +1642,7 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, V
                         all_clean = false;
                         break;
                     }
-                    if fieldget_src_invalidates(container, instr) {
+                    if fieldget_src_invalidates(container, instr) || view_call_clobbered(dst, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1567,7 +1660,7 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, V
                         all_clean = false;
                         break;
                     }
-                    if fieldget_src_invalidates(container, instr) {
+                    if fieldget_src_invalidates(container, instr) || view_call_clobbered(dst, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1654,6 +1747,29 @@ fn clonebox_src_invalidates(func: &LinFunction, roots: &HashMap<Temp, Temp>, src
     // points at, with no use of the clone or of the slot in this function to show for it.
     if slot_read_clobbered(src, instr) {
         return true;
+    }
+    // A call that may write the heap can store over the slot the read points at (`m["a"] = n` in a callee or a
+    // closure), freeing the value the clone would have kept (#519). It is harmless only when the call provably leaves
+    // the heap alone, or the container is local to this function and not handed to the call.
+    if matches!(instr, Instruction::Call { .. } | Instruction::CallIntrinsic { .. }) {
+        // (a read of a module slot or a cell is kept alive by the slot itself: only an assignment of that variable,
+        // `slot_read_clobbered` above, frees it)
+        let container = func.read_parent.get(&src).copied().or_else(|| {
+            func.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
+                Instruction::Index { dst, object, .. } | Instruction::FieldGet { dst, object, .. } if *dst == src => Some(*object),
+                Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } if *dst == src => Some(*array),
+                _ => None,
+            })
+        });
+        let hit = container.is_some_and(|container| {
+            VIEW_WRITES.with(|c| match c.borrow().as_ref() {
+                Some(w) => crate::rc_insert::may_change_container(func, w, container, crate::rc_insert::local_container(func, container), instr),
+                None => crate::rc_insert::clobbers(&func.temp_types, instr),
+            })
+        });
+        if hit {
+            return true;
+        }
     }
     if strict_views() {
         // a clone of a mutable module slot's value: only a store to that same slot replaces the value
@@ -2019,6 +2135,7 @@ mod tests {
             global_fn_slots: std::collections::HashMap::new(),
             intrinsics: std::collections::HashMap::new(),
             default_descriptors: std::collections::HashMap::new(),
+            heap_facts: None,
         }
     }
 
@@ -3109,7 +3226,7 @@ mod tests {
         let kept = |reader: LinFunction, others: Vec<LinFunction>| {
             let mut functions = vec![reader];
             functions.extend(others);
-            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
             elide_rc(&mut module, &HashMap::new());
             count_clonebox(&module.functions[0], Temp(1))
         };
@@ -3147,7 +3264,7 @@ mod tests {
             maker.temp_types.insert(Temp(7), Type::Null);
             functions.push(maker);
         }
-        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() }
+        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None }
     }
 
     fn clone_read(callee: CallTarget, via_alias: bool) -> Vec<Instruction> {
@@ -3213,7 +3330,7 @@ mod tests {
             let mut writer = make_clonebox_fn(FuncId(1), vec![Instruction::GlobalValSet { slot: 3, value: Temp(5), ty: Type::Str, immutable: false }]);
             writer.temp_types.insert(Temp(5), Type::Str);
             let neutral = make_clonebox_fn(FuncId(2), vec![]);
-            let mut m = LinModule { functions: vec![reader, writer, neutral], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+            let mut m = LinModule { functions: vec![reader, writer, neutral], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
             elide_rc(&mut m, &HashMap::new());
             let retains = m.functions[0].blocks[0].instructions.iter().filter(|i| matches!(i, Instruction::Retain { .. })).count();
             assert_eq!(retains, kept, "callee {callee:?}");
