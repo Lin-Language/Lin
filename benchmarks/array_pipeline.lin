@@ -3,15 +3,21 @@
 // AnyVal element type, RC traffic on intermediate arrays, and allocation.
 import { print } from "std/io"
 import { toString } from "std/string"
-import { range, map, filter, reduce } from "std/iter"
+import { range, map, filter, reduce, for } from "std/iter"
 val n = 2000000
+val reps = 600
 
 // range -> map -> filter -> reduce. Each stage allocates a new array and
 // runs an indirect closure call per element; the Int32 values flow through
 // the polymorphic AnyVal slot, so this is the canonical box/unbox hot path.
-val total = range(0, n)
-  .map(x => x * 2)
-  .filter(x => x % 3 == 0)
-  .reduce(0, (acc, x) => acc + x)
+// The pipeline is repeated `reps` times so the run is long enough to measure.
+var total = 0
+range(0, reps).for(_ =>
+  val part = range(0, n)
+    .map(x => x * 2)
+    .filter(x => x % 3 == 0)
+    .reduce(0, (acc, x) => acc + x)
+  total = total + part
+)
 
 print(toString(total))

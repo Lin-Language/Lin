@@ -19,14 +19,14 @@ val hammer = (iters: Int32): Int32 =>
   0
 
 val tasks = parallel([
-  () => hammer(20000),
-  () => hammer(20000),
-  () => hammer(20000),
-  () => hammer(20000),
-  () => hammer(20000),
-  () => hammer(20000),
-  () => hammer(20000),
-  () => hammer(20000)
+  () => hammer(300000),
+  () => hammer(300000),
+  () => hammer(300000),
+  () => hammer(300000),
+  () => hammer(300000),
+  () => hammer(300000),
+  () => hammer(300000),
+  () => hammer(300000)
 ])
 
 // 8 workers x 20000 locked pushes = 160000 elements if no update is lost.

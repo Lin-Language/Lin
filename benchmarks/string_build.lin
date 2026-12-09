@@ -4,7 +4,7 @@ import { print } from "std/io"
 import { toString } from "std/string"
 import { length } from "std/array"
 import { range, map, reduce } from "std/iter"
-val n = 500000
+val n = 25000000
 
 // Interpolate each integer into a short string, then reduce by total length.
 // Each iteration allocates a fresh LinString (no SSO today) and releases it.

@@ -22,7 +22,7 @@ val walk = (start: Int32, n: Int32, steps: Int32): Int32 =>
       3 * start + 1
     walk(next, n - 1, steps + start)
 
-val chunk = (): Int32 => walk(27, 30000000, 0)
+val chunk = (): Int32 => walk(27, 1800000000, 0)
 
 val results = parallel([
   () => chunk(),

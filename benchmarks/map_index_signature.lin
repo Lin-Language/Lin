@@ -9,7 +9,7 @@ import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range } from "std/iter"
 
-val n = 200000
+val n = 3200000
 
 var m: { String: Int32 } = {}
 range(0, n).for(i => m["key${toString(i)}"] = i)

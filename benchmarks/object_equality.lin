@@ -16,7 +16,7 @@ import { print } from "std/io"
 import { toString } from "std/string"
 import { range, for } from "std/iter"
 
-val n = 400000
+val n = 100000000
 
 // A 24-field reference record (>= the 16-key hash-index threshold). Built once.
 val reference = {

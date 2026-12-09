@@ -19,7 +19,7 @@ val sumTo = (n: Int32, acc: Int32): Int32 =>
   else
     sumTo(n - 1, acc + n)
 
-val a = fib(38)
+val a = fib(43)
 val b = sumTo(50000000, 0)
 
 print(toString(a))

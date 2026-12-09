@@ -22,7 +22,7 @@ import { now } from "std/time"
 type Rec = { String: Int32 }
 
 val N_MAPS  = 500
-val N_ITERS = 2000
+val N_ITERS = 160000
 
 // Build the map array once.
 var maps: Rec[] = []

@@ -9,7 +9,7 @@ import { push, length } from "std/array"
 type Row = { "id": Int64, "name": String, "nick": String | Null, "age": Int32 | Null, "tags": String[] | Null, "bump": (Int64) => Int64, "extra": AnyVal }
 
 val N_ROWS = 1000
-val N_ITERS = 4000
+val N_ITERS = 60000
 
 val bump = (x: Int64): Int64 => x + 1
 var rows: Row[] = []

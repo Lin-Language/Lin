@@ -4,7 +4,7 @@
 import { print } from "std/io"
 import { toString } from "std/string"
 import { range, map, reduce } from "std/iter"
-val n = 1000000
+val n = 30000000
 
 // Build a record per element, then sum a derived value that touches three
 // fields. Field reads are the linear scan we want to measure; chained
