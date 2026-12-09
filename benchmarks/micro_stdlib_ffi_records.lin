@@ -5,7 +5,7 @@ import { toString } from "std/string"
 import { length } from "std/array"
 import { for, range } from "std/iter"
 import { compile, find, findAll } from "std/regex"
-import { stat } from "std/fs"
+import { stat, tempFile, rm } from "std/fs"
 
 val re = compile("(?P<word>[a-z]+)(\\d+)?")
 var total = 0
@@ -20,8 +20,15 @@ range(0, 100000).for(i =>
       total = total + m["end"] - m["start"] + length(m["groups"])
     findAll(re, "ab1 cd ef22 gh").for(x => total = total + x["end"])
 )
-range(0, 20000).for(i =>
-  val s = stat("benchmarks/micro_stdlib_ffi_records.lin")
-  if s is Error then null else if s["isFile"] then total = total + 1 else null
-)
+// A temp file, so the stat target exists whatever directory the benchmark runs from.
+val path = tempFile(null)
+if path is Error then
+  null
+else
+  range(0, 20000).for(i =>
+    val s = stat(path)
+    if s is Error then null else if s["isFile"] then total = total + 1 else null
+  )
+  val _ = rm(path, {})
+  null
 print(toString(total))
