@@ -11,7 +11,10 @@
 //! - a function body against its declared return type;
 //! - an annotated `val`/`var`, a reassignment, and array / record literal entries;
 //! - `if` / `match` branches against the expression's result type;
-//! - arithmetic, bitwise, shift and logical operands, `!`/`~`, and an `if` condition.
+//! - arithmetic, bitwise and shift operands, `!`/`~`, an `if` condition, and orderings, but only
+//!   where the operand was a type variable before substitution: an operator the checker typed
+//!   between concrete operands passed the checker's own (looser) rules and stays accepted, and
+//!   `&&`/`||` take any operand (truthiness) so are never checked;
 //!
 //! Only FULLY concrete pairs are checked (no type variable, incl. `AnyVal`, on either side), so the
 //! pass never second-guesses dynamic code. A failure is a type error reported at the instantiating
@@ -36,6 +39,9 @@ struct Verifier<'a> {
     env: &'a TypeEnv,
     lenient: bool,
     found: Option<Violation>,
+    /// Operator spans / `if`-condition spans whose operand was a type variable before
+    /// substitution: the only sites the operand checks apply to (`collect_generic_operand_sites`).
+    generic_sites: &'a std::collections::HashSet<(u32, u32, u32)>,
     /// Nesting of `Function` nodes: 0 while in the specialised function itself, so a mismatch in
     /// a nested lambda is worded as the lambda's, not "the function body".
     fn_depth: usize,
@@ -179,8 +185,12 @@ impl Verifier<'_> {
         }
     }
 
+    fn generic_site(&self, span: Span) -> bool {
+        self.generic_sites.contains(&(span.file_id, span.start, span.end))
+    }
+
     fn operand(&mut self, ty: &Type, ok: fn(&Type) -> bool, span: Span, what: &str) {
-        if self.found.is_none() && concrete(ty) && !ok(ty) {
+        if self.found.is_none() && self.generic_site(span) && concrete(ty) && !ok(ty) {
             self.fail(span, format!("{what} is applied to a {ty}"));
         }
     }
@@ -235,7 +245,8 @@ impl Verifier<'_> {
                 let check: Option<fn(&Type) -> bool> = match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => Some(|t: &Type| t.is_numeric()),
                     BinOp::BAnd | BinOp::BOr | BinOp::BXor | BinOp::Shl | BinOp::Shr => Some(|t: &Type| t.is_integer()),
-                    BinOp::And | BinOp::Or => Some(|t: &Type| matches!(t, Type::Bool)),
+                    // `&&`/`||` take any operand and test its truthiness (the checker's rule), so
+                    // they are not checked here (#525 re-review).
                     _ => None,
                 };
                 if let Some(ok) = check {
@@ -246,7 +257,9 @@ impl Verifier<'_> {
                 // An ordering is defined on numbers and strings only (spec §28.10). The checker lets
                 // two values of one type parameter be ordered (`sort`/`min` over `T[]`), so an
                 // instantiation at a record, array, boolean … would compare meaninglessly (#525).
-                if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) {
+                if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq)
+                    && self.generic_site(*span)
+                {
                     for t in [left.ty(), right.ty()] {
                         if self.found.is_none() && concrete(&t) && !self.ordered(&t) {
                             self.fail_with(
@@ -479,8 +492,9 @@ pub(crate) fn verify_specialisation(
     declared_ret: Option<&Type>,
     env: &TypeEnv,
     lenient: bool,
+    generic_sites: &std::collections::HashSet<(u32, u32, u32)>,
 ) -> Option<Violation> {
-    let mut v = Verifier { env, lenient, found: None, fn_depth: 0 };
+    let mut v = Verifier { env, lenient, found: None, generic_sites, fn_depth: 0 };
     v.expr(func);
     if let (Some(declared), TypedExpr::Function { ret_type, body, .. }) = (declared_ret, func) {
         if ret_type != declared && !matches!(declared, Type::Null) {

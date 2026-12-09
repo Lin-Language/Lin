@@ -1124,7 +1124,7 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     // here, and every real module's tag is a hash of a `.lin` path, so this cannot collide) and
     // every import's tag/declarations are registered, so same-named types from different modules
     // are distinguished exactly as `lin check` distinguishes them (#211, #268).
-    checker.set_module_tag(Type::module_tag_for("<buffer>"));
+    checker.set_module_tag_avoiding(Type::module_tag_for("<buffer>"), imported.values().map(|m| m.generic_tv_base));
     checker.import_module_tags = imported.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
     checker.seed_foreign_decls(imported.values().flat_map(|m| m.decls.iter()));
     checker.import_types = import_type_map;
@@ -1534,7 +1534,7 @@ fn pre_resolve_imports_in(
             }
 
             let mut checker = Checker::new();
-            checker.set_module_tag(tag);
+            checker.set_module_tag_avoiding(tag, cache.values().map(|m| m.generic_tv_base));
             checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
             checker.seed_foreign_decls(cache.values().flat_map(|m| m.decls.iter()));
             checker.import_types = import_type_map;
@@ -3453,7 +3453,7 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     let mut checker = Checker::new();
     // Same declaration identity as lin-compile (a stdlib module's tag is the hash of its `std/...`
     // path), so same-named types from different modules stay distinct (ADR-132).
-    checker.set_module_tag(Type::module_tag_for(module_id));
+    checker.set_module_tag_avoiding(Type::module_tag_for(module_id), cache.values().map(|m| m.generic_tv_base));
     checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
     checker.import_types = import_type_map;
     // Trusted stdlib: it legitimately references `lin_*` intrinsics and forwards Json (ADR-060).

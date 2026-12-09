@@ -49352,6 +49352,42 @@ fn test_generic_number_adopted_literal_out_of_range_is_rejected() {
     }
 }
 
+/// #525 review round 4: the post-mono verifier must accept every body the checker accepted.
+/// `&&`/`||` take any operand (truthiness), so a nullable or String operand in a generic body
+/// stays valid after specialisation.
+#[test]
+fn test_generic_body_truthiness_operands_survive_verification() {
+    let src = r#"import { print } from "std/io"
+val run = <T>(xs: T[], cfg: { "verbose": Boolean | Null }): Int32 => if cfg["verbose"] && true then 1 else 0
+val run2 = <T>(xs: T[], s: String): Int32 => if s && true then 1 else 0
+val run3 = <T>(xs: T[], cfg: { "verbose": Boolean | Null }): Int32 => if cfg["verbose"] || false then 1 else 0
+print(run([1], { "verbose": null }))
+print(run2([1], "x"))
+print(run3([1], { "verbose": true }))
+"#;
+    // `run2` prints what master prints for a String `&&` (existing truthiness lowering).
+    assert_eq!(run(src), vec!["0", "0", "1"]);
+}
+
+/// #525 review round 4: a reduce seed literal only adopts the element's `Number` type when the
+/// callback actually mixes the accumulator with the element. A counter stays an integer.
+#[test]
+fn test_generic_number_reduce_counter_seed_keeps_its_own_type() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val countPos = (xs: Number[]) => xs.reduce(0, (n, x, k) => if x > 0 then n + 1 else n)
+val sum = (xs: Number[]): Number => xs.reduce(0, (a, b, k) => a + b)
+val one: UInt8 = 1
+val a: UInt8[] = [one, one, one]
+print(countPos(a))
+print(countPos([1.5, -2.0, 3.0]))
+print(sum([1.5, 2.25]))
+val bigs: Int64[] = [5000000000, 1]
+print(sum(bigs))
+"#;
+    assert_eq!(run(src), vec!["3", "2", "3.75", "5000000001"]);
+}
+
 /// #525 review: diagnostics never show internal type-variable ids.
 #[test]
 fn test_generic_diagnostics_do_not_leak_type_var_ids() {

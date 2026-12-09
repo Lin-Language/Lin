@@ -419,6 +419,7 @@ impl Checker {
     }
 
     pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
+        crate::compat::reset_type_param_names();
         self.register_intrinsics();
 
         // Pre-scan: register any imported `type` decls into the type env, so that a name
@@ -1317,7 +1318,7 @@ struct HandleCall {
 }
 
 /// Every `TypeVar` id inside `ty` (the Json marker included; callers compare against known ids).
-fn collect_type_var_ids(ty: &Type, out: &mut Vec<u32>) {
+pub(crate) fn collect_type_var_ids(ty: &Type, out: &mut Vec<u32>) {
     match ty {
         Type::TypeVar(id) => out.push(*id),
         Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => collect_type_var_ids(t, out),

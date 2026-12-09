@@ -1242,6 +1242,13 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// Forget the names registered by earlier checks on this thread, so a module's diagnostics name
+/// only its own type parameters. An imported module's leftover variable then renders as `_`
+/// whether that module was just checked or came from the cache (#525 re-review).
+pub(crate) fn reset_type_param_names() {
+    TYPE_PARAM_NAMES.with(|n| n.borrow_mut().clear());
+}
+
 /// `msg` with every type-variable display form (`?T9001`) replaced: a type parameter by its
 /// declared name (`T`), any other variable (an inference variable not yet solved) by `_`. Internal
 /// ids are meaningless to a user (#525 review).

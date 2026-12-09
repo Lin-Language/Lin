@@ -1136,6 +1136,7 @@ fn monomorphize_inner(
             TypedExpr::Function { ret_type, .. } if !ret_type.contains_type_var() => Some(ret_type.clone()),
             _ => None,
         };
+        let generic_sites = collect_generic_operand_sites(&func);
         subst_expr(&mut func, &subs);
         prune_dead_type_arms(&mut func);
         if let TypedExpr::Function { name, body, .. } = &mut func {
@@ -1179,7 +1180,7 @@ fn monomorphize_inner(
         state.current_spec = None;
         // #508 backstop: the substituted body must be well typed at its concrete types. A violation
         // is a type error at the outermost instantiating call in this module.
-        if let Some(v) = crate::mono_verify::verify_specialisation(&func, declared_ret.as_ref(), &state.bind_env, state.lenient_json) {
+        if let Some(v) = crate::mono_verify::verify_specialisation(&func, declared_ret.as_ref(), &state.bind_env, state.lenient_json, &generic_sites) {
             let d = instantiation_error(&state, &key, origin.is_none(), v);
             // One error per instantiating call: a chain `h -> g -> f` whose inner bodies fail in
             // turn reports only the first failure found at that call (#525 review).
@@ -3989,6 +3990,35 @@ fn for_each_child_stmt(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
         TypedStmt::Expr(e) => f(e),
         _ => {}
     }
+}
+
+/// Sites in a generic body, before substitution, whose operand type is a type variable (a type
+/// parameter or `Number` var; not the `AnyVal` wildcard): binary and unary operators, keyed by
+/// their span, and `if` conditions, keyed by the condition's span. Only these sites get the
+/// verifier's operand checks (numeric/integer/boolean operands, orderings). An operator the
+/// checker typed between concrete operands was accepted by its own rules (`&&` on a nullable,
+/// `+` on strings, a truthy `if` condition …) and must stay accepted (#525 re-review).
+fn collect_generic_operand_sites(expr: &TypedExpr) -> std::collections::HashSet<(u32, u32, u32)> {
+    fn walk(e: &TypedExpr, out: &mut std::collections::HashSet<(u32, u32, u32)>) {
+        let generic = |t: &Type| matches!(t, Type::TypeVar(id) if *id != u32::MAX);
+        let key = |s: lin_common::Span| (s.file_id, s.start, s.end);
+        match e {
+            TypedExpr::BinaryOp { left, right, span, .. } if generic(&left.ty()) || generic(&right.ty()) => {
+                out.insert(key(*span));
+            }
+            TypedExpr::UnaryOp { operand, span, .. } if generic(&operand.ty()) => {
+                out.insert(key(*span));
+            }
+            TypedExpr::If { cond, .. } if generic(&cond.ty()) => {
+                out.insert(key(cond.span()));
+            }
+            _ => {}
+        }
+        for_each_child(e, &mut |c| walk(c, out));
+    }
+    let mut out = std::collections::HashSet::new();
+    walk(expr, &mut out);
+    out
 }
 
 /// The coarse runtime kind of a concrete type, for `prune_dead_type_arms`. `None`: not a single
