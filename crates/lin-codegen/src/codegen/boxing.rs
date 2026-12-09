@@ -38,10 +38,12 @@ impl<'ctx> Codegen<'ctx> {
         if Self::is_union_type(arg_ty) {
             return basic;
         }
-        // A packed record headed for a callee parameter of the SAME layout is boxed by pointer
-        // (`TAG_RECORD`, a +1 on the struct) and the wrapper reads it back through the
-        // same-descriptor alias. Any other parameter type (a wider/reordered record, a union, an
-        // opaque `Function`) still gets the materialised map view.
+        // A packed record headed for a callee parameter of the SAME layout (the record itself or
+        // its nullable form `P | Null`) is boxed by pointer (`TAG_RECORD`, a +1 on the struct) and
+        // the wrapper reads it back through the same-descriptor alias. A parameter of a different
+        // layout (a narrower or reordered record) gets the materialised map, which the wrapper
+        // projects into a copy, as a direct call does. An argument already typed as a union or an
+        // opaque `Function` argument arrives boxed and is passed through above.
         if let (Some(pt), true) = (param_ty, basic.is_pointer_value()) {
             if Self::sealed_scalar_fields(arg_ty).is_some() && Self::same_slot_record_layout(arg_ty, pt) {
                 return self.builder.call(self.rt.box_record, &[basic.into()], "box_arg_rec").try_as_basic_value().unwrap_basic();
@@ -692,9 +694,9 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// FULLY release the fresh +1 boxes (a sealed record materialised to a `LinMap` by
-    /// `box_value`) that an indirect closure call's args were boxed into. The boxed-ABI callee only
-    /// borrows its args (its wrapper projects a fresh copy), so the caller owns these (#262). Skipped
+    /// FULLY release the fresh +1 boxes (a sealed record boxed by `box_value`, or by pointer as a
+    /// `TAG_RECORD`) that an indirect closure call's args were boxed into. The boxed-ABI callee only
+    /// borrows its args (its wrapper projects or aliases them), so the caller owns these (#262). Skipped
     /// when pointer-equal to the call's result (a union-returning closure may return an arg box +0).
     pub(crate) fn release_owned_arg_boxes_if_distinct(&mut self, boxes: &[BasicValueEnum<'ctx>], result: BasicValueEnum<'ctx>) {
         if boxes.is_empty() || !result.is_pointer_value() { return; }
@@ -712,8 +714,9 @@ impl<'ctx> Codegen<'ctx> {
     /// result into a fresh box (cached small-int/bool boxes are immutable statics, which
     /// `lin_tagged_free_box` skips); the unboxed scalar / +1-owned inner pointer now lives in the
     /// caller, so the shell is garbage and leaked once per call otherwise (#179). Only the plain
-    /// payload-unwrap return kinds are handled — a sealed/sum return is PROJECTED from the box (a
-    /// fresh copy) and keeps its existing behaviour.
+    /// payload-unwrap return kinds are handled — a sealed/sum return is PROJECTED from the box (the
+    /// `TAG_RECORD` struct is aliased when the layouts match, otherwise copied) and keeps its
+    /// existing behaviour.
     pub(crate) fn free_indirect_ret_shell(&mut self, boxed: BasicValueEnum<'ctx>, ret_ty: &Type) {
         if !boxed.is_pointer_value() { return; }
         let plain = match ret_ty {
