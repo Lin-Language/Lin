@@ -8674,6 +8674,28 @@ fn test_worker_private_state_under_asan_and_leak_detector() {
     }
 }
 
+/// A frozen graph is immortal and never freed; once the creating function returns nothing points at it,
+/// so LeakSanitizer used to report it as a leak (the same value held by a global was not reported).
+#[test]
+fn test_frozen_value_created_in_a_function_is_not_reported_as_a_leak() {
+    let src = r#"import { print } from "std/io"
+import { frozen } from "std/async"
+
+val records = (): Int32 =>
+  val a = frozen([{ "a": 1, "b": 2 }, { "a": 3, "b": 4 }])
+  val b = frozen([{ "a": "x", "b": "y" }])
+  val c = frozen({ "a": 1, "b": 2 })
+  val d = frozen([1, 2, 3])
+  1
+print("${records()}")
+"#;
+    for asan in [false, true] {
+        if let Some(output) = run_asan_case(src, asan, asan) {
+            assert_eq!(output, vec!["1"]);
+        }
+    }
+}
+
 #[test]
 fn test_worker_handler_and_onclose_share_one_private_cell() {
     // The handler and onClose capture the same `var`: both see the worker's single private cell.

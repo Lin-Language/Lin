@@ -331,6 +331,18 @@ pub(crate) unsafe fn freeze_map(map: *mut LinMap) {
     });
 }
 
+/// Frozen graphs are immortal and never freed, so once the caller drops its reference nothing points at
+/// them. Recording each root in a static keeps it reachable, which keeps leak detectors (LeakSanitizer)
+/// from reporting deliberately program-lifetime data as a leak.
+static FROZEN_ROOTS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn register_frozen_root(tag: u8, payload: u64) {
+    if matches!(tag, TAG_STR | TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) && payload != 0 {
+        FROZEN_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(payload as usize);
+    }
+}
+
 /// Seal one tagged payload by kind.
 unsafe fn freeze_payload(tag: u8, payload: u64) {
     match tag {
@@ -383,6 +395,7 @@ pub unsafe extern "C" fn lin_freeze(v: *mut u8) -> *mut u8 {
     }
     let tv = &*(v as *const TaggedVal);
     freeze_payload(tv.tag, tv.payload);
+    register_frozen_root(tv.tag, tv.payload);
     // The box shell itself: if it's a heap-allocated TaggedVal (not a cached scalar box), leave
     // it as the caller's owned box — the INNER graph is what's frozen and shared. Return as-is (the
     // codegen caller clones the box when it needs an independently-owned result).
