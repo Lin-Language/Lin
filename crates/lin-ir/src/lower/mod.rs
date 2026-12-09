@@ -385,6 +385,7 @@ pub fn lower_entry_module_with_imports(
         global_fn_slots,
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
+        heap_facts: None,
     };
     // Lowering errors recorded by this module (and by imports lowered before it on this thread).
     diagnostics.extend(take_lowering_errors());
@@ -869,6 +870,7 @@ pub fn lower_import_module_with_imports(
         global_fn_slots,
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
+        heap_facts: None,
     }
 }
 
