@@ -1700,6 +1700,25 @@ pub fn mark_flat_nullable(module: &mut LinModule) {
     }
 }
 
+/// The first instruction or terminator of `func` that is not flat-aware for the flat temp `t` (for the report).
+fn flat_offender(func: &LinFunction, flat: &HashSet<Temp>, t: Temp) -> String {
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            let mut out = Vec::new();
+            flat_violations(func, instr, flat, &mut out);
+            if out.contains(&t) {
+                return format!("{instr:?}");
+            }
+        }
+        let mut out = Vec::new();
+        flat_terminator_violations(func, &block.terminator, flat, &mut out);
+        if out.contains(&t) {
+            return format!("{:?}", block.terminator);
+        }
+    }
+    "?".into()
+}
+
 /// Every temp an instruction or terminator of `func` defines or uses, plus its parameters.
 fn mentioned_temps(func: &LinFunction) -> HashSet<Temp> {
     let mut out: HashSet<Temp> = func.params.iter().map(|(t, _)| *t).collect();
@@ -1733,8 +1752,9 @@ fn verify_flat_nullable_in(func: &LinFunction, skip_removed: bool) -> Vec<String
             bad.push(format!("{fname}: t{} is FlatNullable but is a parameter, undefined, or not Scalar | Null", t.0));
         }
     }
-    for t in flat_set_violations(func, &flat) {
-        bad.push(format!("{fname}: t{} is FlatNullable but has a definition or use that is not flat-aware", t.0));
+    let violating: HashSet<Temp> = flat_set_violations(func, &flat).into_iter().collect();
+    for t in violating {
+        bad.push(format!("{fname}: t{} is FlatNullable but has a definition or use that is not flat-aware: {}", t.0, flat_offender(func, &flat, t)));
     }
     bad
 }
@@ -2659,6 +2679,24 @@ mod tests {
         f.repr = vec![Repr::boxed_opaque(); 2];
         f.repr[0] = Repr::FlatNullable { scalar: Type::Int32 };
         assert_eq!(verify_flat_nullable(&f).len(), 1);
+    }
+
+    #[test]
+    fn end_of_pipeline_check_ignores_a_removed_temp_but_not_a_dangling_use() {
+        let types = [(0, int_or_null()), (1, Type::Int32)];
+        let coerce = Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: int_or_null(), to_ty: Type::Int32 };
+        let mut f = flat_fn(vec![flat_call(0), coerce.clone()], Some(Temp(1)), &types, Type::Int32);
+        assert_eq!(mark(&mut f), HashSet::from([Temp(0)]));
+        // A later pass removes the temp outright: its stale FlatNullable entry is unread.
+        let mut removed = f.clone();
+        removed.blocks[0].instructions.clear();
+        removed.blocks[0].terminator = Terminator::Return(None);
+        assert_eq!(verify_flat_nullable(&removed).len(), 1);
+        assert!(verify_flat_nullable_in(&removed, true).is_empty());
+        // A pass that drops the definition but keeps a use still breaks the proof.
+        let mut dangling = f.clone();
+        dangling.blocks[0].instructions = vec![coerce];
+        assert_eq!(verify_flat_nullable_in(&dangling, true).len(), 1);
     }
 }
 
