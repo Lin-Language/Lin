@@ -4579,6 +4579,61 @@ print(toString(length({ "a": 1, "b": 2 })))
 }
 
 #[test]
+fn test_array_length_inline_reloads_after_mutation() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+
+type P = { "a": Int64, "b": Int64 }
+type Box = { "xs": Int64[] }
+
+val grow = (a: Int64[]): Null =>
+  push(a, 99)
+  null
+
+val empty: Int64[] = []
+print(toString(length(empty)))
+
+val xs: Int64[] = []
+range(0, 5).for(i => push(xs, i))
+print(toString(length(xs)))
+
+val before = length(xs)
+grow(xs)
+val after = length(xs)
+print("${before} ${after}")
+
+val ys: Int64[] = []
+var n: Int64 = 0
+range(0, 3).for(i =>
+  push(ys, i)
+  n = n + length(ys)
+)
+print(toString(n))
+
+val ps: P[] = []
+push(ps, { "a": 1, "b": 2 })
+push(ps, { "a": 3, "b": 4 })
+print(toString(length(ps)))
+
+val mixed: AnyVal[] = [1, "two", 3.0]
+print(toString(length(mixed)))
+
+val bx: Box = { "xs": [7, 8, 9] }
+print(toString(length(bx["xs"])))
+
+val sumRec = (a: Int64[], i: Int32, acc: Int64): Int64 =>
+  if i >= length(a) then
+    acc
+  else
+    sumRec(a, i + 1, acc + a[i])
+print(toString(sumRec(xs, 0, 0)))
+"#);
+    assert_eq!(output, vec!["0", "5", "5 6", "6", "2", "3", "3", "109"]);
+}
+
+#[test]
 fn test_multiline_chain() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"

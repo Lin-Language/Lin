@@ -30,6 +30,18 @@ impl<'ctx> Codegen<'ctx> {
         cell
     }
 
+    /// Inline `len` read of a raw, non-null `LinArray*` (header byte 8), tagged as a header
+    /// field so LLVM can hoist it past element stores and unify it with bounds-check loads.
+    pub(crate) fn array_len_inline(&mut self, arr: BasicValueEnum<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        let i64_ty = self.context.i64_type();
+        let len_ptr = unsafe {
+            self.builder.gep(self.context.i8_type(), arr.into_pointer_value(), &[i64_ty.const_int(8, false)], "alen_p")
+        };
+        let len_raw = self.builder.load(i64_ty, len_ptr, "alen");
+        self.tbaa_tag_hdr(len_raw);
+        len_raw.into_int_value()
+    }
+
     /// Push a scalar into a flat unboxed array.
     ///
     /// INLINED (like `flat_array_get`): `lin_flat_array_push_<sfx>` lives in the separately
@@ -569,9 +581,7 @@ impl<'ctx> Codegen<'ctx> {
             Some(f) => f.clone(),
             None => return ptr_ty.const_null().into(),
         };
-        // len = lin_array_length(src_raw)
-        let len_fn = self.get_or_declare_fn("lin_array_length", i64_ty.fn_type(&[ptr_ty.into()], false));
-        let len = self.builder.call(len_fn, &[src_raw.into()], "sarrp_len").try_as_basic_value().unwrap_basic().into_int_value();
+        let len = self.array_len_inline(src_raw);
         // Fast path: a tagged array whose elements are all `TAG_RECORD` boxes of this very record
         // type is re-viewed as a pointer-backed array (pointers copied + retained), with no
         // per-element box or projection.
