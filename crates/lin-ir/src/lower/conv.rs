@@ -513,6 +513,35 @@ pub fn repr_projection_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type)
     }
 }
 
+/// Whether a crossing from a raw nullable record or a raw nullable sum node (by the source's representation `src`) into a
+/// boxed destination (a boxed union, `AnyVal` or a generic) builds a NEW box that owns its own reference, leaving the
+/// source's reference with the source. It follows the order of codegen's executors (`match.rs`):
+/// - `conv_nullable_record_source`: a nullable-record or `Named | Null` destination is re-projected or carried, a sealed
+///   record or `Null` destination is carried; anything else is `box_nullable_record` (`lin_box_record` retains the struct,
+///   or the null box);
+/// - `conv_nullable_sum_source`: the same tag layout or the `Named` alias is carried, `Null` and a sealed variant are
+///   not boxes; a boxed union / generic destination that is not itself a sum or nullable sum is `box_nullable_sumnode`, a
+///   fresh +1 box (or null).
+pub fn repr_box_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type) -> bool {
+    use lin_check::classify::{classify, is_named_nullable_union};
+    let to_boxed = matches!(to, Type::TypeVar(_)) || classify(to).is_boxed_union_codegen();
+    if !to_boxed {
+        return false;
+    }
+    match repr_conversions(src, from, to).first() {
+        Some(ReprConv::NullableRecordSource) => crate::repr::nullable_sealed_record(to).is_none() && !is_named_nullable_union(to),
+        Some(ReprConv::NullableSumSource) => {
+            let sum = src.nullable_sumnode_sum_ty();
+            !Type::same_sum_tags(from, to)
+                && !sum.is_some_and(|s| Type::same_sum_tags(s, to))
+                && !matches!(to, Type::Named(_))
+                && crate::repr::nullable_sum(to).is_none()
+                && !crate::repr::sum_type_eligible(to)
+        }
+        _ => false,
+    }
+}
+
 /// `Scalar | Null` held as the flat `{ i1, i64 }` aggregate.
 fn is_flat_union_scalar_nullable(ty: &Type) -> bool {
     crate::repr::flat_nullable_scalar(ty).is_some()
