@@ -3354,8 +3354,9 @@ the SumNode descriptor treated as a nullable sealed record (segfault).
 
 **Boundary addendum (#172, #187, #191, #192).** Every crossing between the raw form and a `TaggedVal*` converts, keyed on the proven repr (not the type, which is identical for both): `toString`/`print`/interpolation box a raw value first; a `(R | Null)[]` element read PROJECTS the box to a fresh +1 raw struct (repr `NullableRecord` seeded on the `Index`); the boxed closure-ABI wrapper projects `R | Null` params and boxes an `R | Null` return (fixes `async` results and `filter`/`find` predicates); map stores/literals and typed-array stores box a raw value (the slots are `TaggedVal`s). A `match` over `R | Null` whose arms are `is Null` / `is R` / catch-all stays unboxed and tests the pointer (no per-step box, no `MatchesSchema` walk, so a recursive `Node | Null` traversal is O(n)). Known gaps: dropping a very deep (>~30k) recursive list overflows the native stack in the recursive release; the generic boxed `filter` leaks per kept element (any boxed element, not specific to this ADR).
 
-**Not done / follow-ups.** Nullable `*SumNode` children (`E | Null` staying unboxed; staged in ADR-098); destructuring
-patterns that bind a recursive child still see the un-unrolled `Named | Null` type; an object pattern
+**Not done / follow-ups.** Nullable `*SumNode` children (`E | Null` staying unboxed; staged in ADR-098); of the
+destructuring patterns that bind a recursive child, only array-pattern elements still see the un-unrolled
+`Named | Null` type (#563; `val`, parameter, lambda and match object patterns unroll it, #538/#549); an object pattern
 `is { "c": null }` matches a record whose `c` is non-null (separate pattern-semantics question).
 
 ## ADR-096: Integer arithmetic widens to the expected type before computing (contextual widening)

@@ -755,8 +755,10 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         // An `AnyVal` receiver read at an integer key (`lin_union_get_int`, an owned box) at a concrete heap type: codegen's
         // `finish_owned_box_result` unboxes it and takes the payload's own +1 before dropping the box. An array pattern over
         // a boxed scrutinee reads its elements this way (`is [a, _]` over `String[]`); calling it a borrow leaked each (#539).
-        || (obj_ty.is_any_val() && !crate::lower::is_union_ty(key_ty) && key_ty.is_integer()
-            && matches!(result_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Map { .. }))
+        // Every heap-pointer result is retained there (codegen's `result_is_heap_pointer`), and an `IntLit` key indexes too.
+        || (obj_ty.is_any_val() && !crate::lower::is_union_ty(key_ty) && (key_ty.is_integer() || matches!(key_ty, Type::IntLit(_)))
+            && matches!(result_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Map { .. }
+                | Type::Function { .. } | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..)))
 }
 
 /// A `FieldGet` of a pure `IntLit`-union field out of a packed (or non-null nullable) record: the field is stored as an
