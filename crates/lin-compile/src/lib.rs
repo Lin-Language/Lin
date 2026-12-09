@@ -1930,7 +1930,7 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     }
 
     // Find the lin-runtime static library.
-    let runtime_lib = find_runtime_lib();
+    let runtime_lib = find_runtime_lib()?;
 
     // The default link driver is the system `cc` (typically gcc). For coverage or PGO-GEN we
     // instead drive the link through clang, because the LLVM profile runtime
@@ -2322,7 +2322,75 @@ fn coverage_link_driver() -> String {
     "clang".to_string()
 }
 
-fn find_runtime_lib() -> Option<PathBuf> {
+/// Relative location of the ASan-instrumented runtime built by `scripts/build-asan-runtime.sh`.
+const ASAN_RUNTIME_REL: &str =
+    "target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a";
+
+/// Locate the ASan runtime for `LIN_SANITIZE=address`, or fail naming every path tried. Never falls
+/// back to the uninstrumented archive: that would silently link mimalloc and hide use-after-frees.
+fn find_asan_runtime_lib() -> Result<PathBuf, CompileError> {
+    let mut tried: Vec<PathBuf> = Vec::new();
+    // Explicit override. If set it must exist (a typo must not silently pick another archive).
+    if let Ok(p) = std::env::var("LIN_ASAN_RUNTIME_LIB") {
+        let path = PathBuf::from(&p);
+        if path.exists() {
+            return Ok(path);
+        }
+        return Err(CompileError::Link(format!(
+            "LIN_SANITIZE=address: LIN_ASAN_RUNTIME_LIB={} does not exist. Build the ASan runtime with scripts/build-asan-runtime.sh",
+            p
+        )));
+    }
+    let mut bases = vec![PathBuf::from(".")];
+    // Relative to the running executable: <repo>/target/<profile>/lin -> <repo>.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            bases.push(root.to_path_buf());
+        }
+    }
+    if let Ok(m) = std::env::var("CARGO_MANIFEST_DIR") {
+        let m = PathBuf::from(m);
+        bases.push(m.clone());
+        if let Some(p) = m.parent() {
+            bases.push(p.to_path_buf());
+        }
+        if let Some(p) = m.parent().and_then(|p| p.parent()) {
+            bases.push(p.to_path_buf());
+        }
+    }
+    for b in bases {
+        let p = b.join(ASAN_RUNTIME_REL);
+        if p.exists() {
+            return Ok(p);
+        }
+        tried.push(p);
+    }
+    let list = tried
+        .iter()
+        .map(|p| format!("  {}", p.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(CompileError::Link(format!(
+        "LIN_SANITIZE=address needs the ASan-instrumented runtime, but it was not found. Tried:\n{}\n\
+Run scripts/build-asan-runtime.sh from the Lin repo (or set LIN_ASAN_RUNTIME_LIB to its liblin_runtime.a)",
+        list
+    )))
+}
+
+fn find_runtime_lib() -> Result<Option<PathBuf>, CompileError> {
+    // 0a. LIN_SANITIZE=address: the ASan runtime always wins (LIN_RUNTIME_LIB is ignored) and its
+    //     absence is an error, never a silent fall-through to the uninstrumented archive.
+    if sanitize_address_enabled() {
+        return find_asan_runtime_lib().map(Some);
+    }
+    Ok(find_runtime_lib_default())
+}
+
+fn find_runtime_lib_default() -> Option<PathBuf> {
     // 0. Explicit override via LIN_RUNTIME_LIB. The integration-test harness sets this to a
     //    debug-stripped COPY of liblin_runtime.a: the suite links hundreds of tiny programs and
     //    each link is dominated by pulling the ~250MB DWARF-laden archive through the linker, so a
@@ -2332,25 +2400,6 @@ fn find_runtime_lib() -> Option<PathBuf> {
         let path = PathBuf::from(p);
         if path.exists() {
             return Some(path);
-        }
-    }
-
-    // 0b. LIN_SANITIZE=address: the ASan-instrumented, mimalloc-free runtime built by
-    //     `scripts/build-asan-runtime.sh` (never fall back to the uninstrumented archive silently).
-    if sanitize_address_enabled() {
-        let rel = "target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a";
-        let mut bases = vec![PathBuf::from(".")];
-        if let Ok(m) = std::env::var("CARGO_MANIFEST_DIR") {
-            let m = PathBuf::from(m);
-            bases.push(m.clone());
-            if let Some(p) = m.parent() { bases.push(p.to_path_buf()); }
-            if let Some(p) = m.parent().and_then(|p| p.parent()) { bases.push(p.to_path_buf()); }
-        }
-        for b in bases {
-            let p = b.join(rel);
-            if p.exists() {
-                return Some(p);
-            }
         }
     }
 

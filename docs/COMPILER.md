@@ -509,7 +509,7 @@ cargo build -p lin
 LIN_SANITIZE=address ASAN_OPTIONS=detect_leaks=0 cargo test -p lin --test integration --no-fail-fast
 ```
 
-`find_runtime_lib` picks that archive automatically in this mode (an explicit `LIN_RUNTIME_LIB` still wins). The integration harness skips its stripped-runtime override and lifts the `ulimit -v` caps (ASan reserves terabytes of shadow address space) when `LIN_SANITIZE` is set. Needs `clang-22` and `libclang-rt-22-dev`. CI's "ASan" job runs the integration suite this way.
+`find_runtime_lib` picks that archive automatically in this mode, searching the current directory, the repo root derived from the running executable (`<root>/target/debug/lin`), and `CARGO_MANIFEST_DIR`; `LIN_ASAN_RUNTIME_LIB=<path>` overrides the search. `LIN_RUNTIME_LIB` is ignored in this mode, and if no ASan runtime is found the build **fails** (naming the paths tried and pointing at `scripts/build-asan-runtime.sh`) instead of silently linking the uninstrumented mimalloc runtime, so out-of-repo ASan runs cannot report a false clean. The integration harness skips its stripped-runtime override and lifts the `ulimit -v` caps (ASan reserves terabytes of shadow address space) when `LIN_SANITIZE` is set. Needs `clang-22` and `libclang-rt-22-dev`. CI's "ASan" job runs the integration suite this way.
 
 The `.o` file is deleted after a successful link. `LIN_EMIT_IR=1` writes the `.ll` LLVM IR file alongside the binary before linking.
 
