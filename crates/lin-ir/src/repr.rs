@@ -388,9 +388,12 @@ fn type_seed(ty: &Type) -> Repr {
     // `Named("T")` is the cycle-breaking opaque ref. By construction this IS a nullable sealed
     // pointer (the outer sealed Object seals only when all fields pass `is_sealed_heap_field`, which
     // accepts Named-alias nullables). Use empty fields since the physical value is a raw *sealed_T
-    // pointer; callers that need the actual fields (field access) must handle Named separately.
+    // pointer. Its fields are resolved from the alias registry (`Type::nullable_record_fields`, the
+    // resolver `conv::boundary` and codegen use, so a same-layout crossing is an identity carry, #511);
+    // an unresolvable alias keeps empty fields and callers needing them must handle Named separately.
     if is_named_nullable_union(ty) {
-        return Repr::Packed(Layout::NullableRecord { fields: IndexMap::new() });
+        let fields = Type::nullable_record_fields(ty).unwrap_or_default();
+        return Repr::Packed(Layout::NullableRecord { fields });
     }
     if let Some(elem_fields) = sealed_array_elem(ty) {
         return Repr::Packed(Layout::PackedSealedArray {
@@ -833,7 +836,7 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
             } else if is_named_nullable_union(result_ty) && matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
-                set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: IndexMap::new() }));
+                set(seeds, *dst, type_seed(result_ty));
             } else if let Some(f) = sealed_fields(result_ty) {
                 set(seeds, *dst, Repr::Packed(Layout::PackedStruct { fields: f.clone() }));
             } else if let Some(elem_fields) = sealed_array_elem(result_ty) {
@@ -882,8 +885,8 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
             } else if is_named_nullable_union(result_ty) {
                 // Named-alias nullable (self-recursive): `Named("Tree") | Null`. Physically a raw
-                // nullable `*sealed_T` pointer. Use empty fields (same as type_seed for this form).
-                set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: IndexMap::new() }));
+                // nullable `*sealed_T` pointer, seeded as type_seed does (resolved fields, #511).
+                set(seeds, *dst, type_seed(result_ty));
             } else if let Some(elem_fields) = sealed_array_elem(result_ty) {
                 // A nested sealed-record-ARRAY field (KIND_ARRAY) is stored as an 8-byte owned pointer
                 // to a packed `0xFE` element buffer; `sealed_field_get` loads that pointer and the

@@ -9222,6 +9222,61 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     Some(n)
 }
 
+// #510: `make_response_object` stored a fresh empty `headers` map in the response with `lin_map_set`
+// (which retains it) and never dropped its own +1, so every `fetch`/`fetchWith`/`fetchJson`/
+// `postJson` response leaked that map (2 allocations). Live allocations must not grow with the
+// number of requests. A loopback server answers every request (blocking accept, no timeout).
+#[test]
+fn test_http_responses_do_not_leak_per_call() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read the head and any Content-Length body before answering, so the client never
+            // sees a reset.
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= i + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"ok": 1}"#;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let prog = |n: u32| format!(r#"import {{ fetch, fetchWith, fetchJson, postJson }} from "std/http"
+import {{ range, for }} from "std/iter"
+
+val url = "http://127.0.0.1:{port}/x"
+range(0, {n}).for(i => fetch(url))
+range(0, {n}).for(i => fetchWith(url, {{ "method": "PUT", "headers": {{}}, "body": "x" }}))
+range(0, {n}).for(i => fetchJson(url))
+range(0, {n}).for(i => postJson(url, {{ "a": 1 }}))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(2), "http_resp_a"),
+        live_allocs_with_leak_runtime(&prog(8), "http_resp_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with request count ({a} -> {b}): per-response leak");
+}
+
 // #500: `json_to_tagged` copied each array element into the array and leaked the element's 16-byte
 // box shell, one allocation per element per parse. Live allocations must not grow with the number
 // of parses. This covers top-level arrays, arrays in record fields, nested arrays and null elements.
@@ -49019,4 +49074,463 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
         live_allocs_with_leak_runtime(&prog(240), "nrr495_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+// ADR-139: `lin-runtime` FFI decls returning a sealed record get the record's descriptors as hidden
+// trailing args and build it in the caller's layout. regex `find`/`findAll` (`Match | Null`,
+// `Match[]`) and fs `stat`/`lstat` (`FileStat | Error`) return typed records directly. Field reads,
+// display, null/error results, symlinks, and per-call ownership.
+#[cfg(unix)]
+#[test]
+fn test_runtime_built_sealed_records() {
+    let dir = std::env::temp_dir().join(format!("lin_rt_records_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("f.txt");
+    fs::write(&file, "hello").unwrap();
+    let link = dir.join("ln");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let (f, l) = (file.to_str().unwrap(), link.to_str().unwrap());
+    let out = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ compile, find, findAll }} from "std/regex"
+import {{ stat, lstat }} from "std/fs"
+import {{ for }} from "std/iter"
+
+val re = compile("(?P<word>[a-z]+)(\\d)?")
+if re is Error then print("bad") else
+  val m = find(re, "  hello1 world")
+  if m == null then print("none") else
+    print("${{m["text"]}} ${{toString(m["start"])}} ${{toString(m["end"])}} ${{toString(m["groups"])}} ${{toString(m["named"])}}")
+  print(toString(find(re, "123")))
+  val all = findAll(re, "ab1 cd")
+  all.for(x => print("${{x["text"]}} ${{toString(x["end"])}} ${{toString(x["groups"])}}"))
+  print(toString(all))
+  print(toString(findAll(re, "!!!")))
+val s = stat("{f}")
+if s is Error then print("err") else print("${{toString(s["size"])}} ${{toString(s["isFile"])}} ${{toString(s["isDir"])}} ${{toString(s["isSymlink"])}}")
+val e = stat("{f}.missing")
+if e is Error then print("error") else print("unexpected")
+val ln = lstat("{l}")
+if ln is Error then print("err") else print("link ${{toString(ln["isSymlink"])}}")
+val fl = stat("{l}", {{ "follow": true }})
+if fl is Error then print("err") else print("follow ${{toString(fl["isSymlink"])}} ${{toString(fl["size"])}}")
+"#));
+    assert_eq!(out, vec![
+        r#"hello1 2 8 ["hello1", "hello", "1"] {"word": "hello"}"#,
+        "null",
+        r#"ab1 3 ["ab1", "ab", "1"]"#,
+        r#"cd 6 ["cd", "cd", null]"#,
+        r#"[{"text": "ab1", "start": 0, "end": 3, "groups": ["ab1", "ab", "1"], "named": {"word": "ab"}}, {"text": "cd", "start": 4, "end": 6, "groups": ["cd", "cd", null], "named": {"word": "cd"}}]"#,
+        "[]",
+        "5 true false false",
+        "error",
+        "link true",
+        "follow false 5",
+    ]);
+    let prog = |n: u32| format!(r#"import {{ compile, find, findAll }} from "std/regex"
+import {{ stat }} from "std/fs"
+import {{ range, for }} from "std/iter"
+
+val re = compile("(?P<w>[a-z]+)(\\d)?")
+if re is Error then null else
+  range(0, {n}).for(i => find(re, "  ab1 cd"))
+  range(0, {n}).for(i => findAll(re, "ab1 cd ef2"))
+range(0, {n}).for(i => stat("{f}"))
+range(0, {n}).for(i => stat("{f}.missing"))
+"#);
+    let counts = (
+        live_allocs_with_leak_runtime(&prog(10), "rt_records_a"),
+        live_allocs_with_leak_runtime(&prog(300), "rt_records_b"),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let (Some(a), Some(b)) = counts else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
+}
+
+/// #493: non-record match arms over a raw record sum (`Shape = Circle | Square`, a `*SumNode`) never
+/// match and are not lowered. An array arm (`is [_]`, `is [[_]]`, `is [x, ...rest]`, `has [_]`) used to
+/// fail in codegen (`lin_map_get` on the node), and `is Boolean` matched every value. Literal, type-check
+/// and `Null` arms, and the nullable `Shape | Null` form, agree with `x is P` (#491).
+#[test]
+fn test_non_record_match_arms_over_a_raw_sum_never_match() {
+    let raw = r#"import { print } from "std/io"
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (c: Shape): String =>
+  match c
+    is [_] => "arr"
+    is [[_]] => "nested"
+    is [x, ...rest] => "rest"
+    has [_] => "has"
+    is "circle" => "lit"
+    is 1 => "int-lit"
+    is true => "true"
+    is String => "str"
+    is Int32 => "int"
+    is Boolean => "bool"
+    is Float64 => "float"
+    is Null => "null"
+    is Circle => "circle"
+    else => "other"
+print(f({ "kind": "circle", "r": 1 }))
+print(f({ "kind": "square", "s": 2 }))
+"#;
+    let expected = vec!["circle", "other"];
+    assert_eq!(run(raw), expected);
+    assert_eq!(run_env(raw, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(raw, true, true) {
+        assert_eq!(output, expected);
+    }
+    let nullable = r#"import { print } from "std/io"
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (c: Shape | Null): String =>
+  match c
+    is [x, ...rest] => "rest"
+    is "circle" => "lit"
+    is Boolean => "bool"
+    is String => "str"
+    is null => "null"
+    is Circle => "circle"
+    else => "other"
+print(f({ "kind": "circle", "r": 1 }))
+print(f({ "kind": "square", "s": 2 }))
+print(f(null))
+"#;
+    assert_eq!(run(nullable), vec!["circle", "other", "null"]);
+}
+
+// #502: an array-pattern element binding the arm never reads (`_`, or an unused `x`) was fetched,
+// released, and then read by a dead alias `Bind` (a read after release under the exact verifier).
+// The element binding now names the fetch directly, like an object-field binding.
+#[test]
+fn test_unused_array_pattern_element_binding_is_released_after_its_fetch() {
+    let output = run_rc_exact(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (c: AnyVal): String =>
+  match c
+    is [_] => "one"
+    is [x, _] => "two"
+    is [_, y, z] => toString(y)
+    else => "rest"
+print(f([1]))
+print(f([1, 2]))
+print(f([1, 2, 3]))
+print(f("s"))
+"#);
+    assert_eq!(output, vec!["one", "two", "2", "rest"]);
+}
+
+// #523: an `if` merging a borrowed `Node | Null` field read with a `NodeR | Null` call result (a
+// different record layout, so the merge is a boxed union) kept the call result's +1 next to the
+// retaining box it was wrapped in: one record leaked per evaluation of the call arm.
+#[test]
+fn test_if_merge_of_nullable_record_call_result_into_boxed_union_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "v": Int32, "next": Node | Null }}
+type NodeR = {{ "next": NodeR | Null, "v": Int32 }}
+val mkN = (i: Int32): NodeR | Null => if i < 0 then null else {{ "next": null, "v": i }}
+val head: Node = {{ "v": 0, "next": {{ "v": 1, "next": null }} }}
+var acc = 0
+range(0, {n}).for(i =>
+  val x = if i % 2 == 0 then head["next"] else mkN(i)
+  acc = acc + (if x == null then 0 else x["v"]))
+print(acc)
+"#);
+    assert_eq!(run_rc_exact(&prog(4)), vec!["6"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "if_merge_nr_a"),
+        live_allocs_with_leak_runtime(&prog(30), "if_merge_nr_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b}): the call arm leaks");
+}
+
+// #524: overwriting a nested `Node | Null` record field (a module-level `var` record or a local one)
+// released the old record with the tagged-value releaser, which freed its shell but none of its
+// heap fields (its `String` name leaked per store). The sealed slot is now released by the
+// record's own descriptor walk.
+#[test]
+fn test_overwriting_a_nested_record_field_releases_the_old_record_fields() {
+    let prog = |n: u32| {
+        let mut s = String::from(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Node = { "v": Int32, "next": Node | Null, "name": String }
+var hv: Node = { "v": 0, "next": null, "name": "h" }
+val step = (i: Int32): Int32 =>
+  var lv: Node = { "v": 0, "next": null, "name": "l" }
+  lv["next"] = { "v": i, "next": null, "name": "a${toString(i)}" }
+  lv["next"] = { "v": i, "next": null, "name": "b${toString(i)}" }
+  hv["next"] = { "v": i, "next": null, "name": "g${toString(i)}" }
+  lv["v"]
+"#);
+        for i in 0..n {
+            s.push_str(&format!("print(step({i}))\n"));
+        }
+        s.push_str("print(hv[\"next\"] == null)\n");
+        s
+    };
+    let out = run_rc_exact(&prog(2));
+    assert_eq!(out, vec!["0", "0", "false"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(5), "field_overwrite_a"),
+        live_allocs_with_leak_runtime(&prog(25), "field_overwrite_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with stores ({a} -> {b}): the overwritten record leaks its fields");
+}
+
+/// #501: converting a reordered RECURSIVE nullable record (`NodeR | Null` -> `Node | Null`) re-projects the
+/// whole structure, not just the top record: `next` used to keep pointing at a `NodeR` struct, so walking the
+/// list read garbage and segfaulted. Covers a list (call argument, `if` result, record field), a binary
+/// tree, mutually recursive records, and a long list.
+#[test]
+fn test_reordered_recursive_nullable_record_is_reprojected_deeply() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+type T = { "l": T | Null, "r": T | Null, "k": Int32 }
+type TR = { "k": Int32, "r": TR | Null, "l": TR | Null }
+type A = { "b": B | Null, "a": Int32 }
+type B = { "a2": A | Null, "s": String }
+type AR = { "a": Int32, "b": BR | Null }
+type BR = { "s": String, "a2": AR | Null }
+type Holder = { "head": Node | Null, "tag": String }
+val mk = (i: Int32, rest: NodeR | Null): NodeR => { "name": "n${i}", "next": rest, "v": i }
+val walk = (n: Node | Null, acc: String): String => if n == null then acc else walk(n["next"], "${acc}${n["name"]}/${n["v"]};")
+val conv = (r: NodeR | Null): Node | Null => r
+val pick = (c: Boolean, r: NodeR | Null): Node | Null => if c then r else null
+val hold = (r: NodeR | Null): Holder => { "head": r, "tag": "h" }
+val sumT = (t: T | Null): Int32 => if t == null then 0 else t["k"] + sumT(t["l"]) * 10 + sumT(t["r"]) * 100
+val convT = (t: TR | Null): T | Null => t
+val convA = (x: AR | Null): A | Null => x
+val showA = (x: A | Null): String =>
+  if x == null then "." else
+    val b = x["b"]
+    if b == null then "${x["a"]}" else "${x["a"]}(${b["s"]}:${showA(b["a2"])})"
+val big = (n: Int32, acc: NodeR | Null): NodeR | Null => if n == 0 then acc else big(n - 1, mk(n, acc))
+val count = (n: Node | Null, c: Int32): Int32 => if n == null then c else count(n["next"], c + n["v"] - n["v"] + 1)
+val l = mk(1, mk(2, mk(3, null)))
+val second = (n: Node | Null): String =>
+  if n == null then "nil" else
+    val nx = n["next"]
+    if nx == null then "nil" else nx["name"]
+val q = conv(l)
+print(second(q))
+print(walk(q, ""))
+print(walk(pick(true, l), ""))
+print(walk(hold(l)["head"], ""))
+val t: TR = { "k": 1, "l": { "k": 2, "l": null, "r": null }, "r": { "k": 3, "l": { "k": 4, "l": null, "r": null }, "r": null } }
+print(sumT(convT(t)))
+val ar: AR = { "a": 1, "b": { "s": "x", "a2": { "a": 2, "b": { "s": "y", "a2": null } } } }
+print(showA(convA(ar)))
+print(count(big(20000, null), 0))
+print(walk(l, ""))
+"#;
+    let expected = vec![
+        "n2", "n1/1;n2/2;n3/3;", "n1/1;n2/2;n3/3;", "n1/1;n2/2;n3/3;", "4321", "1(x:2(y:.))", "20000",
+        "n1/1;n2/2;n3/3;",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #501: a recursive record that differs from the target only by NAME (same fields, same order all the
+/// way down) keeps its nested pointers: at most the head node is copied, never a walk of the list.
+#[test]
+fn test_identically_laid_out_recursive_record_is_not_deep_reprojected() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type Node2 = { "next": Node2 | Null, "name": String, "v": Int32 }
+val mk = (i: Int32, rest: Node2 | Null): Node2 => { "next": rest, "name": "n${i}", "v": i }
+val conv = (r: Node2 | Null): Node | Null => r
+val walk = (n: Node | Null, acc: String): String => if n == null then acc else walk(n["next"], "${acc}${n["name"]};")
+print(walk(conv(mk(1, mk(2, null))), ""))
+"#;
+    assert_eq!(run(src), vec!["n1;n2;"]);
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, src).unwrap();
+    let out = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(bin_path.with_extension("ll")).unwrap_or_default();
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(bin_path.with_extension("ll"));
+    // The top-level crossing may copy the head node (the names differ), but the nested `next` keeps its
+    // pointer: no re-projection helper calls another (the deep walk would).
+    let mut rest = ll.as_str();
+    while let Some(start) = rest.find("define ptr @__lin_nrrp_") {
+        let body = &rest[start..];
+        let end = body.find("\n}\n").unwrap_or(body.len());
+        let body = &body[..end];
+        let calls = body.matches("@__lin_nrrp_").count();
+        assert_eq!(calls, 1, "a deep re-projection walk was emitted for an identical layout:\n{body}");
+        rest = &rest[start + end..];
+    }
+    assert!(!ll.contains("@__lin_nrrpw_"), "a cycle-safe walk worker was emitted for an identical layout");
+}
+
+/// #501 review: a `var`-built cyclic list (`a["next"] = b; b["next"] = a`, and a self-loop) converted
+/// to another layout keeps its cycle in the copy instead of copying forever. A converted `Node2` (same
+/// layout, other name) copies only the head and SHARES the chain: a write through the copy's `next`
+/// is visible through the original (spec §5.9.1, ADR-140).
+#[test]
+fn test_cyclic_recursive_record_reprojection_preserves_the_cycle() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+type Node2 = { "next": Node2 | Null, "name": String, "v": Int32 }
+type T = { "l": T | Null, "r": T | Null, "k": Int32 }
+type TR = { "k": Int32, "r": TR | Null, "l": TR | Null }
+val conv = (r: NodeR | Null): Node | Null => r
+val conv2 = (r: Node2 | Null): Node | Null => r
+val convT = (t: TR | Null): T | Null => t
+val walk = (n: Node | Null, k: Int32, acc: String): String =>
+  if n == null || k == 0 then acc else walk(n["next"], k - 1, "${acc}${n["name"]}${n["v"]};")
+val same = (n: Node | Null): Boolean =>
+  if n == null then false else
+    val nx = n["next"]
+    if nx == null then false else
+      val nn = nx["next"]
+      nn == n
+val leftOfRight = (t: T | Null): Int32 =>
+  if t == null then -1 else
+    val r = t["r"]
+    if r == null then -2 else
+      val l = r["l"]
+      if l == null then -3 else l["k"]
+val bump = (n: Node | Null): Null =>
+  if n == null then null else
+    val nx = n["next"]
+    if nx == null then null else
+      nx["v"] = 9
+      null
+val main = (): Null =>
+  var a: NodeR = { "name": "a", "next": null, "v": 1 }
+  val b: NodeR = { "name": "b", "next": a, "v": 2 }
+  a["next"] = b
+  val ca = conv(a)
+  print(walk(ca, 5, ""))
+  var s: NodeR = { "name": "s", "next": null, "v": 1 }
+  s["next"] = s
+  print(walk(conv(s), 3, ""))
+  var t: TR = { "k": 1, "r": null, "l": null }
+  val u: TR = { "k": 2, "r": null, "l": t }
+  t["r"] = u
+  print(leftOfRight(convT(t)))
+  val tail: Node2 = { "next": null, "name": "y", "v": 2 }
+  val h: Node2 = { "next": tail, "name": "x", "v": 1 }
+  bump(conv2(h))
+  print(tail["v"])
+  null
+main()
+"#;
+    let expected = vec!["a1;b2;a1;b2;a1;", "s1;s1;s1;", "1", "9"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+}
+
+/// #501 review: the deep re-projection follows a list's recursive tail field in a loop, so a
+/// million-node reordered list converts without exhausting the stack (it overflowed at ~1M before).
+#[test]
+fn test_million_node_reordered_list_reprojects_without_stack_overflow() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+val mk = (i: Int32, rest: NodeR | Null): NodeR => { "name": "n", "next": rest, "v": i }
+val big = (n: Int32, acc: NodeR | Null): NodeR | Null => if n == 0 then acc else big(n - 1, mk(n, acc))
+val count = (n: Node | Null, c: Int32, last: Int32): String =>
+  if n == null then "${c} ${last}" else count(n["next"], c + 1, n["v"])
+val conv = (r: NodeR | Null): Node | Null => r
+val main = (): Null =>
+  print(count(conv(big(1000000, null)), 0, 0))
+  null
+main()
+"#;
+    assert_eq!(run(src), vec!["1000000 1000000"]);
+}
+
+/// #501: the deep re-projection of a list releases every copied node (no per-call leak), walked each time.
+#[test]
+fn test_deep_recursive_reprojection_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+type NodeR = {{ "name": String, "next": NodeR | Null, "v": Int32 }}
+val mk = (i: Int32, rest: NodeR | Null): NodeR => {{ "name": "n${{i}}", "next": rest, "v": i }}
+val conv = (r: NodeR | Null): Node | Null => r
+val count = (n: Node | Null, c: Int32): Int32 => if n == null then c else count(n["next"], c + n["v"])
+val l = mk(1, mk(2, mk(3, null)))
+range(0, {n}).for(i => count(conv(l), 0) + count(conv(mk(i, l)), 0))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "nrr501_a"),
+        live_allocs_with_leak_runtime(&prog(240), "nrr501_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+// #511: a `Named("Node") | Null` field read crossing into the expanded `Node | Null` type (the same
+// layout) is the same pointer. The conversion table called it a fresh projection, so the exact
+// verifier saw a top-level `val q2 = q["next"]` hold a reference it never released. `conv::boundary`
+// now resolves the named layout with `Type::nullable_record_fields`, as codegen does.
+#[test]
+fn test_named_nullable_record_into_same_layout_nullable_record_is_identity() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+val mk = (i: Int32, rest: Node | Null): Node => {{ "name": "n${{i}}", "next": rest, "v": i }}
+val q: Node | Null = mk(1, mk(2, null))
+val q2 = q["next"]
+var total = 0
+range(0, {n}).for(i =>
+  val r = mk(i, mk(i + 1, null))
+  val n = r["next"]
+  total = total + (if n == null then 0 else n["v"]))
+print(if q2 == null then "nil" else q2["name"])
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["n2", "6"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "named_nr_same_a"),
+        live_allocs_with_leak_runtime(&prog(30), "named_nr_same_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
+
+// #511 / #495: the same crossing from a DIFFERENT layout (`Named("NodeR") | Null`, fields reordered,
+// into `Node | Null`) is still a fresh re-projection, owned and released by the caller.
+#[test]
+fn test_named_nullable_record_into_reordered_nullable_record_is_reprojected() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+type NodeR = {{ "v": Int32, "name": String, "next": NodeR | Null }}
+val nameOf = (n: Node | Null): String => if n == null then "nil" else n["name"]
+val mk = (i: Int32): NodeR => {{ "v": i, "name": "a${{i}}", "next": {{ "v": i + 1, "name": "b${{i}}", "next": null }} }}
+var total = 0
+range(0, {n}).for(i =>
+  val r = mk(i)
+  val s = nameOf(r["next"])
+  total = total + (if s == "nil" then 0 else 1))
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["3"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "named_nr_diff_a"),
+        live_allocs_with_leak_runtime(&prog(30), "named_nr_diff_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
 }
