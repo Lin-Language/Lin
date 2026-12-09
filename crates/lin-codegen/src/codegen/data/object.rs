@@ -487,12 +487,18 @@ impl<'ctx> Codegen<'ctx> {
         let boxed_into_nullable_record = repr_change
             && !how.raw_nullable_record
             && val.is_pointer_value()
-            && Self::nullable_sealed_record_type(fld_ty).is_some()
+            && (Self::nullable_sealed_record_type(fld_ty).is_some()
+                || (Self::is_named_nullable_union(fld_ty)
+                    && Self::nullable_sealed_record_type(val_ty).is_none()
+                    && !Self::is_named_nullable_union(val_ty)))
             && (Self::is_union_type(val_ty) || matches!(val_ty, Type::TypeVar(_)));
         let stored = if boxed_into_nullable_record {
             // A boxed union / Json value into a raw nullable-record slot: project it (null-guarded, a
             // fresh +1). The repr-less `compile_ir_coerce` carries the box through unchanged, which
-            // would store a `TaggedVal*` where the slot holds a sealed-struct pointer.
+            // would store a `TaggedVal*` where the slot holds a sealed-struct pointer. A recursive
+            // record's `Named | Null` field is such a slot too: an `if` merging two differently
+            // ordered aliases (`Node | Null | NodeR`) is a boxed union stored into it (#547). A raw nullable
+            // record value there is not a box: it keeps the re-projection below.
             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
             self.project_into_nullable_record(val, val_ty, fld_ty, llvm_fn).unwrap_or(val)
         } else if repr_change {
