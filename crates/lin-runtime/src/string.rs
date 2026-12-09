@@ -320,23 +320,57 @@ impl LinString {
     ///
     /// Takes a raw pointer rather than `&self`: the cache write-back must not go through a shared
     /// reference, whose `readonly` guarantee lets LLVM delete the store once this is inlined.
+    /// The word is accessed atomically (relaxed) because read-only string operations on a string
+    /// shared between threads may all try to fill it; the value is a pure function of the bytes,
+    /// so any interleaving stores the same word. Compiled code and `map.rs` read the same word
+    /// with plain loads, which on the supported targets compile to the same instruction.
     #[inline]
     pub unsafe fn is_ascii_cached(this: *const LinString, compute: bool) -> Option<bool> {
-        let mut word = (*this).hash;
+        let cell = &*(std::ptr::addr_of!((*this).hash) as *const std::sync::atomic::AtomicU64);
+        let mut word = cell.load(std::sync::atomic::Ordering::Relaxed);
         if word == 0 {
             if !compute {
                 return None;
             }
             let bytes = std::slice::from_raw_parts((*this).data.as_ptr(), (*this).len as usize);
             word = fnv1a_bytes_str(bytes);
-            (*(this as *mut LinString)).hash = word;
+            cell.store(word, std::sync::atomic::Ordering::Relaxed);
         }
         Some(lin_common::hash::ascii_state(word) == lin_common::hash::ASCII_STATE_ASCII)
     }
+
+    /// ASCII state for an operation that would otherwise scan `scan_len` bytes of this string.
+    /// A cached word answers immediately. Otherwise the cheap prefix scan is left to the caller
+    /// (`None`) until repeated operations on this same string have scanned a few string-lengths
+    /// of bytes in total, at which point the word is computed once (ski-rental), so a loop over
+    /// a long string becomes O(1) per call while a one-shot operation never hashes the string.
+    #[inline]
+    pub unsafe fn ascii_known(this: *const LinString, scan_len: usize) -> Option<bool> {
+        if let Some(v) = Self::is_ascii_cached(this, false) {
+            return Some(v);
+        }
+        if scan_len < ASCII_PROBE_THRESHOLD {
+            return None;
+        }
+        let len = (*this).len as usize;
+        let pay = SCAN_DEBT.with(|d| {
+            let (ptr, debt) = d.get();
+            let debt = if ptr == this as usize { debt.saturating_add(scan_len) } else { scan_len };
+            let pay = debt >= len.saturating_mul(4);
+            d.set((this as usize, debt));
+            pay
+        });
+        if pay { Self::is_ascii_cached(this, true) } else { None }
+    }
 }
 
-/// Uncomputed words are only worth a full pass once an operation would otherwise scan at least
-/// this many bytes.
+thread_local! {
+    /// (string address, bytes scanned so far) for the string most recently probed by
+    /// `ascii_known`. Only a heuristic: a stale match merely hashes a string slightly early.
+    static SCAN_DEBT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Below this many scanned bytes the prefix scan is cheaper than any bookkeeping.
 const ASCII_PROBE_THRESHOLD: usize = 32;
 
 /// Cached hash word for a string's bytes; see `lin_common::hash::hash_word`.
@@ -484,7 +518,7 @@ pub unsafe extern "C" fn lin_string_slice(
     // only that prefix needs scanning rather than the whole string.
     let nonneg = start >= 0 && end >= 0;
     let scan_len = if nonneg { (end as usize).min(bytes.len()) } else { bytes.len() };
-    let ascii_prefix = match LinString::is_ascii_cached(s, scan_len >= ASCII_PROBE_THRESHOLD) {
+    let ascii_prefix = match LinString::ascii_known(s, scan_len) {
         Some(true) => true,
         _ if nonneg => bytes[..scan_len].is_ascii(),
         Some(false) => false,
@@ -542,12 +576,15 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
         if i >= bytes.len() {
             return None;
         }
-        match LinString::is_ascii_cached(s, i >= ASCII_PROBE_THRESHOLD) {
+        match LinString::ascii_known(s, i + 1) {
             Some(true) => Some(bytes[i]),
             _ if bytes[..=i].is_ascii() => Some(bytes[i]),
             _ => None,
         }
-    } else if LinString::is_ascii_cached(s, true) == Some(true) {
+    } else if match LinString::ascii_known(s, bytes.len()) {
+        Some(known) => known,
+        None => bytes.is_ascii(),
+    } {
         let i = bytes.len() as i64 + index as i64;
         if i >= 0 { Some(bytes[i as usize]) } else { None }
     } else {
@@ -557,7 +594,8 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
 
 /// Return the single-character string at Unicode code-point index `index`.
 /// A negative `index` counts from the end (codepoint-wise): -1 is the last codepoint.
-/// Returns "" for out-of-range indices. O(n) — walks the UTF-8 string from the start.
+/// Returns "" for out-of-range indices. O(1) on an all-ASCII string once its ASCII state is
+/// cached (see `LinString::ascii_known`), otherwise O(n) — walks the UTF-8 string from the start.
 /// Matches the codepoint indexing of `lin_string_char_code` / `std/string.charCode`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> *mut LinString {
@@ -581,8 +619,9 @@ pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> 
 
 /// Return the Unicode code point at CHAR index `index`. Returns -1 if OOB.
 /// A negative `index` counts from the end (codepoint-wise): -1 is the last codepoint.
-/// O(n): walks the UTF-8 string from the start (codepoint-correct). For O(1) ASCII/byte
-/// scanning use `lin_string_byte_at` (exposed as `std/string.byteAt`).
+/// O(1) on an all-ASCII string once its ASCII state is cached (see `LinString::ascii_known`),
+/// otherwise O(n): walks the UTF-8 string from the start (codepoint-correct). `lin_string_byte_at`
+/// (exposed as `std/string.byteAt`) is O(1) unconditionally.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_char_code(s: *const LinString, index: i32) -> i32 {
     if let Some(b) = ascii_byte_at(s, index) {
@@ -597,8 +636,8 @@ pub unsafe extern "C" fn lin_string_char_code(s: *const LinString, index: i32) -
 /// Return the raw UTF-8 BYTE at byte index `index` (0..len), or -1 if OOB / negative.
 /// O(1) — a direct indexed load from the string's byte buffer (same byte-index space as
 /// `lin_string_char_at`). This is the primitive that makes Lin-side string scanning viable:
-/// indexing `0..length(s)` with `byteAt` is O(n) total, whereas `charCode` (codepoint-indexed,
-/// O(n) per call) makes the same loop O(n²). For pure-ASCII text `byteAt(s,i) == charCode(s,i)`.
+/// indexing `0..length(s)` with `byteAt` is O(n) total, whereas `charCode` (codepoint-indexed)
+/// is O(n) per call on non-ASCII text. For pure-ASCII text `byteAt(s,i) == charCode(s,i)`.
 /// Inlined in codegen (see codegen/intrinsics.rs) so the per-byte cost is a single load, not a
 /// non-inlinable staticlib call — the same lever as the flat-array-read inlining (ADR-044).
 #[no_mangle]
@@ -915,14 +954,14 @@ pub unsafe extern "C" fn lin_string_find_byte(s: *const LinString, needle: *cons
 
 /// Codepoint index of `byte_pos` within `st` (`byte_pos` must be a char boundary).
 unsafe fn byte_to_cp(s: *const LinString, st: &str, byte_pos: usize) -> i32 {
-    if LinString::is_ascii_cached(s, byte_pos >= ASCII_PROBE_THRESHOLD) == Some(true)
+    if LinString::ascii_known(s, byte_pos) == Some(true)
         || st.as_bytes()[..byte_pos].is_ascii()
     { byte_pos as i32 } else { st[..byte_pos].chars().count() as i32 }
 }
 
 /// Byte offset of codepoint index `cp` in `st`, or `st.len()` if past the end.
 unsafe fn cp_to_byte(s: *const LinString, st: &str, cp: usize) -> usize {
-    if LinString::is_ascii_cached(s, cp >= ASCII_PROBE_THRESHOLD) == Some(true)
+    if LinString::ascii_known(s, cp) == Some(true)
         || st.as_bytes()[..cp.min(st.len())].is_ascii()
     { cp.min(st.len()) } else { st.char_indices().nth(cp).map(|(b, _)| b).unwrap_or(st.len()) }
 }
@@ -1969,6 +2008,29 @@ mod ascii_state_tests {
             assert_eq!(LinString::is_ascii_cached(s, false), Some(true));
             assert_eq!(lin_string_char_code(s, 50), 97);
             assert_eq!(lin_string_length(s), 100);
+        }
+    }
+
+    #[test]
+    fn one_shot_operations_do_not_hash_a_large_string() {
+        unsafe {
+            let bytes = vec![b'a'; 100_000];
+            let s = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            assert_eq!(lin_string_char_code(s, 5000), 97);
+            assert_eq!(lin_string_char_at(s, 6000) as usize != 0, true);
+            assert_eq!((*s).hash, 0);
+        }
+    }
+
+    #[test]
+    fn repeated_operations_on_one_string_eventually_cache_the_state() {
+        unsafe {
+            let bytes = vec![b'a'; 100_000];
+            let s = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            for i in 0..2000 {
+                assert_eq!(lin_string_char_code(s, 2000 + i), 97);
+            }
+            assert_ne!((*s).hash, 0);
         }
     }
 

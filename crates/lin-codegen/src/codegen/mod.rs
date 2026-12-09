@@ -2249,13 +2249,16 @@ impl<'ctx> Codegen<'ctx> {
                                     if name == "lin_string_char_code"
                                         && arg_vals.len() == 2
                                         && arg_vals[0].is_pointer_value()
-                                        && arg_vals[1].is_int_value() =>
+                                        && arg_vals[1].is_int_value()
+                                        && arg_vals[1].into_int_value().get_type().get_bit_width() == 32 =>
                                 {
                                     // Open-code the ASCII fast path: when the cached hash word says
                                     // the string is all ASCII (state bits, see lin_common::hash) and
                                     // the index is in range, codepoint index == byte index. Anything
                                     // else (negative or OOB index, non-ASCII, word not yet computed)
-                                    // goes to the runtime, which also fills in the word.
+                                    // goes to the runtime. The word is a plain load: the runtime only
+                                    // ever stores the same pure-function value with a relaxed atomic,
+                                    // so a racing read sees either 0 (slow path) or the final word.
                                     let i8_ty = self.context.i8_type();
                                     let i32_ty = self.context.i32_type();
                                     let i64_ty = self.context.i64_type();

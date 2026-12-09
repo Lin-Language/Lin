@@ -220,8 +220,8 @@ export val charCode = (s: String, index: Int32): Int32 =>
   lin_string_char_code(s, index)
 
 // Get the UTF-8 byte at byte-index `index` in O(1). Use this for fast byte/ASCII
-// scanning: a loop over `0..length(s)` with `byteAt` is O(n), whereas the same loop with
-// `charCode` (code-point indexed) is O(n²). For ASCII text the two agree.
+// scanning: a loop over `0..length(s)` with `byteAt` is O(n) for any text, whereas the same loop
+// with `charCode` (code-point indexed) is O(n²) on non-ASCII text. For ASCII text the two agree.
 // @param s      the source string.
 // @param index  the byte index.
 // @returns the byte value at `index`, or -1 if out of range.
