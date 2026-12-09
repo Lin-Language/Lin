@@ -1269,6 +1269,20 @@ impl Checker {
     /// `Tree` -> `Object { v, l: Named("Tree") | Null, sealed, name: "Tree" }`. A recursive alias's
     /// stored declaration body can be the opaque `Named(n)` cycle sentinel, so this re-runs the
     /// resolver's cycle-safe expansion instead of reading `decl.body`. `None` for generics / unknowns.
+    /// The type a destructured field `key` of a nullable record (`R | Null`) binds at: `r["key"]`'s
+    /// type, the field widened with `Null` (§7.1-7.2: a read through `Null` is `Null`), so destructuring
+    /// a null source binds every field to null (#573). `None` when `ty` is not `R | Null`.
+    pub(crate) fn nullable_record_field_ty(&self, ty: &Type, key: &str) -> Option<Type> {
+        let inner = ty.without_null()?;
+        let body = match &inner {
+            Type::Named(n) => self.expand_alias_record(n)?,
+            other => other.clone(),
+        };
+        let Type::Object { fields, .. } = body else { return None };
+        let field = fields.get(key).cloned().unwrap_or(Type::Null);
+        Some(Type::flatten_union(vec![field, Type::Null]))
+    }
+
     pub(crate) fn expand_alias_record(&self, n: &str) -> Option<Type> {
         let decl = self.env.lookup_type(n)?;
         if !decl.params.is_empty() {

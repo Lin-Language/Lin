@@ -49923,3 +49923,112 @@ range(0, 3).for(i =>
         assert_eq!(output, expected);
     }
 }
+
+/// #563: an array-pattern element over a recursive nullable record (`(T | Null)[]`) is unrolled one
+/// level (ADR-095) like `xs[0]` is, in a match, a `val`, a parameter and a parameter array pattern.
+/// The match bound a box as a raw record pointer (heap-buffer-overflow).
+#[test]
+fn test_array_pattern_elements_over_recursive_nullable_record_are_unrolled() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+type T = { "v": Int32, "kids": (T | Null)[] }
+val f = (n: T) =>
+  match n
+    is { "kids": [k0, _] } => k0
+    else => null
+val g = (n: T) =>
+  val [a, _] = n["kids"]
+  a
+val h = ({ "kids": [b, _] }: T) => b
+val q = ([c, ...rest]: (T | Null)[]) => if rest.length() > 0 then c else null
+val show = (x: T | Null): String => if x == null then "nil" else "${x["v"]}"
+range(0, 2).for(i =>
+  val leaf: T = { "v": i, "kids": [] }
+  val n: T = { "v": 100, "kids": [leaf, null] }
+  print(show(f(n)))
+  print(show(g(n)))
+  print(show(h(n)))
+  print(show(q(n["kids"])))
+  print(show(if i % 2 == 0 then f(n) else leaf)))
+"#;
+    let expected = vec!["0", "0", "0", "0", "0", "1", "1", "1", "1", "1"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case_full(src, None, true, true, false) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #567: object patterns over a nullable sum (`Expr | Null`) bind their recursive children as raw
+/// sum nodes, as over a plain sum; the scrutinee was boxed and each child bound as a box read as a
+/// node (a non-exhaustive trap, a heap-buffer-overflow under ASan).
+#[test]
+fn test_object_patterns_over_nullable_sum_bind_raw_children() {
+    let src = r#"import { print } from "std/io"
+type Num = { "k": "num", "n": Int32 }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+type H = { "e": Expr | Null, "tag": Int32 }
+val ev = (e: Expr | Null): Int32 => match e
+  is Null => 0
+  is { "k": "num", "n": n } => n
+  is { "k": "add", "l": l, "r": r } => ev(l) + ev(r)
+val e: Expr | Null = { "k": "add", "l": { "k": "num", "n": 2 }, "r": { "k": "add", "l": { "k": "num", "n": 3 }, "r": { "k": "num", "n": 4 } } }
+print(ev(e))
+print(ev(null))
+val h: H = { "e": { "k": "add", "l": { "k": "num", "n": 5 }, "r": { "k": "num", "n": 1 } }, "tag": 0 }
+print(ev(h["e"]))
+"#;
+    let expected = vec!["9", "0", "6"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #573: destructuring a nullable record (`R | Null`) reads each field as `r["k"]` does (spec §7.1:
+/// a read through `Null` is `Null`): every bound field is `T | Null`, and all are null when the source
+/// is. It read the fields through the null pointer (memory corruption / a segfault).
+#[test]
+fn test_destructuring_a_null_nullable_record_binds_null_fields() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type R = { "name": String, "v": Int32 }
+val get = (i: Int32): R | Null => if i % 2 == 1 then { "name": "x${i}", "v": i } else null
+val p = ({ "name": pn }: R | Null): String => pn ?? "pnull"
+range(0, 4).for(i =>
+  val r = get(i)
+  val { "name": nm, "v": v } = r
+  print("${nm ?? "null"} ${v ?? -1} ${p(r)}"))
+"#;
+    let expected = vec!["null -1 pnull", "x1 1 x1", "null -1 pnull", "x3 3 x3"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #571: an object pattern with no required field (`has {}`, or an `is { "f": f }` whose fields are
+/// all nullable and so irrefutable) still requires an object: it matched a `String` / a scalar.
+#[test]
+fn test_object_pattern_without_required_fields_does_not_match_non_objects() {
+    let src = r#"import { print } from "std/io"
+type H = { "e": String | Null, "tag": Int32 }
+val f = (o: H | String): String => match o
+  is { "e": e } => e ?? "nil"
+  else => "str"
+val g = (o: AnyVal): String => match o
+  has {} => "obj"
+  else => "other"
+print(f({ "e": "x", "tag": 1 }))
+print(f({ "e": null, "tag": 1 }))
+print(f("s"))
+print(g({ "a": 1 }))
+print(g("s"))
+print(g(3))
+"#;
+    assert_eq!(run(src), vec!["x", "nil", "str", "obj", "other", "other"]);
+}

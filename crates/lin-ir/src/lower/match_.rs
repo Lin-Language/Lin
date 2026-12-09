@@ -791,6 +791,10 @@ fn ns_arm_is_raw(pattern: &TypedMatchPattern, scrut_ty: &Type) -> bool {
         TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
             union_discriminator(scrut_ty, target, named_defs).is_some()
         }
+        // An object pattern materialises the node for its own test (`lower_object_pattern_test`) and
+        // binds by offset from the raw node, as over a plain sum. Boxing the scrutinee instead bound
+        // each recursive child as a box typed as the sum (#567: a box read as a `*SumNode`).
+        TypedMatchPattern::Is(TypedPattern::Object { .. }) | TypedMatchPattern::Has(TypedPattern::Object { .. }) => true,
         _ => false,
     }
 }
@@ -1633,7 +1637,9 @@ pub(crate) fn lower_object_pattern_test(
     builder.push_scope();
     let actual_scrut = {
         let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(json_ty.clone());
-        if crate::repr::sum_type_eligible(&scrut_ty) {
+        // ADR-099: a raw `S | Null` node too (a null node materialises to the null box, which no
+        // object pattern matches).
+        if crate::repr::sum_type_eligible(&scrut_ty) || is_nullable_sum(&scrut_ty) {
             let materialized = builder.alloc_temp(json_ty.clone());
             builder.emit(Instruction::Coerce {
                 dst: materialized, src: scrut, from_ty: scrut_ty, to_ty: json_ty.clone(),
@@ -1759,23 +1765,49 @@ pub(crate) fn lower_object_pattern_test(
 }
 
 /// After a pattern test succeeds, bind pattern variables into slots.
+/// A boxed (AnyVal / union) value whose field reads are codegen's tag-dispatch union read. A sum is a
+/// `*SumNode` read by offset, not a box. Shared by `val` destructuring and match patterns (#554).
+pub(crate) fn is_boxed_receiver(ty: &Type) -> bool {
+    is_union_ty(ty) && !crate::repr::sum_type_eligible(ty)
+}
+
+/// Lower `scrut["key"]` at `result_ty` exactly as the expression would be, through a scratch slot
+/// naming the scrutinee temp, so a pattern read follows `Index`'s ownership rules (#554).
+pub(crate) fn lower_scrut_index(scrut: Temp, scrut_ty: &Type, key: &str, result_ty: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    const SCRUT_SLOT: usize = usize::MAX;
+    let prev = builder.slots.insert(SCRUT_SLOT, scrut);
+    let idx = TypedExpr::Index {
+        object: Box::new(TypedExpr::LocalGet { slot: SCRUT_SLOT, ty: scrut_ty.clone(), span: lin_common::Span::dummy() }),
+        key: Box::new(TypedExpr::StringLit(key.to_string(), Type::Str, lin_common::Span::dummy())),
+        result_type: result_ty.clone(),
+        span: lin_common::Span::dummy(),
+    };
+    let t = lower_expr(&idx, builder, ctx);
+    match prev {
+        Some(p) => builder.slots.insert(SCRUT_SLOT, p),
+        None => builder.slots.remove(&SCRUT_SLOT),
+    };
+    t
+}
+
 pub(crate) fn lower_match_bindings(
     pattern: &TypedMatchPattern,
     scrut: Temp,
     builder: &mut FuncBuilder,
-    _ctx: &mut LowerCtx,
+    ctx: &mut LowerCtx,
 ) {
     let typed_pattern = match pattern {
         TypedMatchPattern::Is(tp) | TypedMatchPattern::Has(tp) => tp,
         TypedMatchPattern::Else => return,
     };
-    lower_typed_pattern_bindings(typed_pattern, scrut, builder);
+    lower_typed_pattern_bindings(typed_pattern, scrut, builder, ctx);
 }
 
 pub(crate) fn lower_typed_pattern_bindings(
     pattern: &TypedPattern,
     scrut: Temp,
     builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
 ) {
     match pattern {
         TypedPattern::Binding(slot, ty, _) => {
@@ -1848,26 +1880,11 @@ pub(crate) fn lower_typed_pattern_bindings(
                     builder.register_owned(t, field.ty.clone());
                     builder.slots.insert(slot, t);
                 } else if let Some(slot) = field.binding_slot {
-                    // #554: a boxed field (or a nullable sum, projected fresh) of a boxed (AnyVal / union)
-                    // scrutinee is read by codegen's tag-dispatch union read, a fresh +1: emit the
-                    // `scrut["k"]` it is and own it (a `FieldGet` is a borrowed read, and the box leaked
-                    // once per match). A sum type is a `*SumNode` read by offset, not a box.
-                    let boxed = |t: &Type| is_union_ty(t) && !crate::repr::sum_type_eligible(t);
-                    let t = if boxed(&scrut_ty) && (boxed(&field.ty) || is_nullable_sum(&field.ty)) {
-                        let key = builder.const_temp(Const::Str(field.key.clone()));
-                        let t = builder.alloc_temp(field.ty.clone());
-                        builder.emit(Instruction::Index {
-                            dst: t,
-                            object: scrut,
-                            key,
-                            obj_ty: scrut_ty.clone(),
-                            key_ty: Type::Str,
-                            result_ty: field.ty.clone(),
-                            nonneg: false,
-                            proven_inbounds: false,
-                        });
-                        builder.register_owned(t, field.ty.clone());
-                        t
+                    // #554: a field of a boxed (AnyVal / union) scrutinee is codegen's tag-dispatch union
+                    // read, a fresh +1 for a boxed or heap result: lower the `scrut["k"]` it is, under
+                    // `Index`'s own ownership rules (a `FieldGet` is a borrowed read: it leaked).
+                    let t = if is_boxed_receiver(&scrut_ty) {
+                        lower_scrut_index(scrut, &scrut_ty, &field.key, &field.ty, builder, ctx)
                     } else {
                         let t = builder.alloc_temp(field.ty.clone());
                         builder.emit(Instruction::FieldGet {
@@ -1893,17 +1910,23 @@ pub(crate) fn lower_typed_pattern_bindings(
                 if let Some(sub) = &field.type_test {
                     if matches!(&**sub, TypedPattern::Object { .. } | TypedPattern::Array { .. }) {
                         let json_ty = Type::TypeVar(u32::MAX);
-                        let t = builder.alloc_temp(json_ty.clone());
-                        builder.emit(Instruction::FieldGet {
-                            dst: t,
-                            object: scrut,
-                            field: field.key.clone(),
-                            obj_ty: scrut_ty.clone(),
-                            result_ty: json_ty.clone(),
-                        });
-                        // Fresh +1 boxed fetch: released at the arm's scope exit.
-                        builder.register_owned(t, json_ty);
-                        lower_typed_pattern_bindings(sub, t, builder);
+                        let t = if is_boxed_receiver(&scrut_ty) {
+                            // A boxed scrutinee's field is the owned `scrut["k"]` box (#554), not a borrowed view.
+                            lower_scrut_index(scrut, &scrut_ty, &field.key, &json_ty, builder, ctx)
+                        } else {
+                            let t = builder.alloc_temp(json_ty.clone());
+                            builder.emit(Instruction::FieldGet {
+                                dst: t,
+                                object: scrut,
+                                field: field.key.clone(),
+                                obj_ty: scrut_ty.clone(),
+                                result_ty: json_ty.clone(),
+                            });
+                            // Fresh +1 boxed fetch: released at the arm's scope exit.
+                            builder.register_owned(t, json_ty);
+                            t
+                        };
+                        lower_typed_pattern_bindings(sub, t, builder, ctx);
                     }
                 }
             }
@@ -1965,7 +1988,7 @@ pub(crate) fn lower_typed_pattern_bindings(
                     builder.slots.insert(*slot, elem_t);
                     continue;
                 }
-                lower_typed_pattern_bindings(elem_pat, elem_t, builder);
+                lower_typed_pattern_bindings(elem_pat, elem_t, builder, ctx);
             }
             // `...rest` binds the remaining elements as a new array (slice from N onward).
             if let Some(rest_slot) = rest {

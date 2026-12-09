@@ -1087,6 +1087,8 @@ Destructuring an integer-keyed map `{ Int: V }` with an object pattern (`val { "
 
 Destructuring a string-keyed map `{ String: V }` (or `{ String: V } | Null`) with an object pattern reads each named key exactly like `m["k"]`: in `val` and function-parameter destructuring the binding is `V | Null` (the key may be absent), so `val { "a": x } = m` gives `x : Int32 | Null` for `m : { String: Int32 }`. In a `match`/`is` arm (`is { "a": a }`) the key is guaranteed present, so `a : V`. Value-constrained fields (`is { "a": 5 }`) are tests and bind nothing. Use `x ?? default` to collapse the destructured `V | Null`.
 
+Destructuring a nullable record `R | Null` with an object pattern (`val { "name": n } = r`, or a `{ "name": n }: R | Null` parameter) likewise reads each named field exactly like `r["name"]`: the binding is the field's type widened with `Null`, and every binding is `null` when `r` is `null`.
+
 **`[]` array indexing is positive-only.** An index may be any integer type, and it is read by its numeric value: an unsigned index is never reinterpreted as negative, so `arr[b]` with `b: UInt8 = 200` reads element 200. A negative index `arr[-1]` is a runtime out-of-bounds error, not a wrap-around. Use `std/array`'s `at(arr, -1)` for safe negative/wraparound access (e.g. `arr.at(-1)` returns the last element, `arr.at(-5, default)` returns the default when out of range).
 
 Because `Null` propagates, you may chain accesses through unknown structures without intermediate checks:

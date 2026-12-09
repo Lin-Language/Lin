@@ -257,6 +257,15 @@ impl<'ctx> Codegen<'ctx> {
         // creation that breaks SSA dominance when used inside match arms).
         let has_fn = self.get_or_declare_fn("lin_value_has_field",
             i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        // No required field (`has {}`, or an `is { "f": f }` whose every field is nullable and so
+        // irrefutable): the value must still be an object. An all-true fold matched any value, a
+        // `String` included (#571).
+        if pattern.required_fields.is_empty() {
+            let tag = self.builder.call(self.rt.get_tag, &[val.into()], "ir_has_tag").try_as_basic_value().unwrap_basic().into_int_value();
+            let eq_rec = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_RECORD as u64, false), "has_is_rec");
+            let eq_map = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_MAP as u64, false), "has_is_map");
+            return self.builder.or(eq_rec, eq_map, "has_is_obj");
+        }
         let mut all_present = bool_ty.const_int(1, false);
         for field in &pattern.required_fields {
             let key_str = self.compile_string_lit(field).into_pointer_value();

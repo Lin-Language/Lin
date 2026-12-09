@@ -345,6 +345,8 @@ impl Checker {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
                     } else if let Some(t) = self.string_map_field_ty(value_ty) {
                         t
+                    } else if let Some(t) = self.nullable_record_field_ty(value_ty, &key) {
+                        t
                     } else {
                         // KEEP: param type is AnyVal/union/generic — field type is dynamically unknowable;
                         // AnyVal is the correct static type for a field destructured from a dynamic record.
@@ -401,7 +403,8 @@ impl Checker {
                 let mut typed_elements = Vec::new();
                 let mut nested: Vec<(usize, Pattern, Type)> = Vec::new();
                 for (i, elem) in elements.iter().enumerate() {
-                    let et = elem_ty_at(i);
+                    // ADR-095: a recursive record's `Named | Null` element is unrolled one level, as `xs[0]` is (#563).
+                    let et = self.unroll_named_nullable_record(elem_ty_at(i));
                     let slot = match elem {
                         Pattern::Ident(name, name_span) => {
                             self.check_shadowing(name, *name_span);
