@@ -155,35 +155,14 @@ pub unsafe extern "C" fn lin_fs_is_dir(path: *const u8) -> u8 {
     std::path::Path::new(&path_str).is_dir() as u8
 }
 
-/// Set an Int64 field on a LinMap; returns the map.
-unsafe fn map_set_int64(map: *mut LinMap, key: &str, val: i64) -> *mut LinMap {
-    let k = make_string(key);
-    let tv = TaggedVal { tag: crate::tagged::TAG_INT64, _pad: [0;7], payload: val as u64 };
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-    map
-}
-
-/// Set an Int32 field on a LinMap; returns the map.
-unsafe fn map_set_int32(map: *mut LinMap, key: &str, val: i32) -> *mut LinMap {
-    let k = make_string(key);
-    let tv = TaggedVal { tag: crate::tagged::TAG_INT32, _pad: [0;7], payload: val as i64 as u64 };
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-    map
-}
-
-/// Set a Bool field on a LinMap; returns the map.
-unsafe fn map_set_bool(map: *mut LinMap, key: &str, val: bool) -> *mut LinMap {
-    let k = make_string(key);
-    let tv = TaggedVal { tag: crate::tagged::TAG_BOOL, _pad: [0;7], payload: val as u64 };
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-    map
-}
-
-/// Build a FileStat LinMap box from a std::fs::Metadata. Returns TAG_MAP.
-unsafe fn make_filestat(meta: &std::fs::Metadata, is_symlink: bool) -> *mut u8 {
+/// A `FileStat | Error` success value (ADR-139): the sealed `FileStat` in the caller's layout,
+/// boxed as `TaggedVal(TAG_RECORD)` (the box takes the struct's only reference).
+unsafe fn make_filestat(
+    meta: &std::fs::Metadata,
+    is_symlink: bool,
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
     use std::time::UNIX_EPOCH;
     let modified = meta.modified().ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -202,22 +181,26 @@ unsafe fn make_filestat(meta: &std::fs::Metadata, is_symlink: bool) -> *mut u8 {
     #[cfg(not(unix))]
     let mode: i32 = 0i32;
 
-    let map = lin_map_alloc(8, 0);
-    map_set_int64(map, "size", size);
-    map_set_int64(map, "modified", modified);
-    map_set_int64(map, "created", created);
-    map_set_bool(map, "isFile", is_file);
-    map_set_bool(map, "isDir", is_dir);
-    map_set_bool(map, "isSymlink", is_symlink);
-    map_set_int32(map, "mode", mode);
-    alloc_tagged(TAG_MAP, map as u64)
+    use crate::tagged::{TAG_BOOL, TAG_INT32, TAG_INT64};
+    let tv = |tag: u8, payload: u64| TaggedVal { tag, _pad: [0; 7], payload };
+    let fields = [
+        ("size", tv(TAG_INT64, size as u64)),
+        ("modified", tv(TAG_INT64, modified as u64)),
+        ("created", tv(TAG_INT64, created as u64)),
+        ("isFile", tv(TAG_BOOL, is_file as u64)),
+        ("isDir", tv(TAG_BOOL, is_dir as u64)),
+        ("isSymlink", tv(TAG_BOOL, is_symlink as u64)),
+        ("mode", tv(TAG_INT32, mode as i64 as u64)),
+    ];
+    let rec = crate::sealed::record_from_fields(&fields, named_desc, heap_desc);
+    alloc_tagged(crate::tagged::TAG_RECORD, rec as u64)
 }
 
-/// Return file metadata as a tagged object, following symlinks (reports the target).
-/// On success returns TaggedVal*(Object) with fields: size, modified, created, isFile, isDir,
-/// isSymlink (always false here), mode. On failure returns TaggedVal*(Object error).
+/// File metadata, following symlinks (reports the target). Declared `=> FileStat | Error`, so
+/// (ADR-139) the call passes `FileStat`'s descriptors: on success the result is a boxed sealed
+/// `FileStat` (isSymlink always false here), on failure the error object.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_stat(path: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_fs_stat(path: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
@@ -225,14 +208,14 @@ pub unsafe extern "C" fn lin_fs_stat(path: *const u8) -> *mut u8 {
     match std::fs::metadata(&path_str) {
         Err(e) => make_error_tagged(&e.to_string()),
         // A following stat resolved the link, so the result describes the target: isSymlink=false.
-        Ok(meta) => make_filestat(&meta, false),
+        Ok(meta) => make_filestat(&meta, false, named_desc, heap_desc),
     }
 }
 
 /// Like `stat`, but does NOT follow a final symlink: reports metadata about the link itself
-/// (isSymlink=true when `path` is a symbolic link). On failure returns TaggedVal*(Object error).
+/// (isSymlink=true when `path` is a symbolic link). Same ABI as `lin_fs_stat`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_lstat(path: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_fs_lstat(path: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
@@ -241,7 +224,7 @@ pub unsafe extern "C" fn lin_fs_lstat(path: *const u8) -> *mut u8 {
         Err(e) => make_error_tagged(&e.to_string()),
         Ok(meta) => {
             let is_symlink = meta.file_type().is_symlink();
-            make_filestat(&meta, is_symlink)
+            make_filestat(&meta, is_symlink, named_desc, heap_desc)
         }
     }
 }

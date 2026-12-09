@@ -1,4 +1,4 @@
 close$Int32_Int32: lin_unbox_handle=1 lin_worker_close=1
 main: lin_alloc=5 lin_box_int32=1 lin_box_str=1 lin_closure_release=5 lin_string_release=1 lin_tagged_clone=2 lin_tagged_free_box=1 lin_tagged_release=6
 request$Int32_Int32: lin_box_int32=1 lin_tagged_free_box=1 lin_unbox_handle=1 lin_worker_request=1
-worker$Int32_Int32: lin_box_handle=1 lin_closure_release=2 lin_worker_new=1
+worker$Int32_Int32: lin_box_handle=1 lin_worker_new=1

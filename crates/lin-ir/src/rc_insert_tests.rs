@@ -64,7 +64,7 @@ fn run_one(mut f: LinFunction) -> LinFunction {
 
 /// The pass's output must satisfy the independent exact verifier.
 fn assert_exact_clean(f: &LinFunction) {
-    let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
     let v = crate::rc_exact::verify_module(&m);
     assert!(v.is_empty(), "exact verifier: {v:?}\n{f:#?}");
 }
@@ -1134,7 +1134,7 @@ fn guarded_frees_against_an_indirect_call_result_are_resolved() {
         Type::Null,
     );
     f.repr = vec![crate::repr::Repr::boxed_opaque(); 8];
-    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
     crate::box_shell::resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
     let ins = &m.functions[0].blocks[0].instructions;
     assert!(matches!(ins[3], Instruction::FreeBoxShell { val: Temp(2) }), "{ins:?}");
@@ -1345,7 +1345,7 @@ fn retains_around_call(callees: Vec<LinFunction>, parent_also_passed: bool) -> u
     );
     let mut functions = vec![caller];
     functions.extend(callees);
-    let m = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let m = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
     let writes = crate::rc_elide::Writes::build(&m);
     let mut f = m.functions[0].clone();
     let mut stats = Stats::default();
@@ -1409,7 +1409,7 @@ fn a_call_of_a_runtime_symbol_or_an_unresolved_name_pins_the_view() {
         t,
         Type::Int64,
     );
-    let m = LinModule { functions: vec![caller], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let m = LinModule { functions: vec![caller], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
     let writes = crate::rc_elide::Writes::build(&m);
     let mut f = m.functions[0].clone();
     run_fn(&mut f, &mut Stats::default(), &crate::rc_insert::Env::default(), &writes);
@@ -1422,7 +1422,7 @@ fn a_named_call_to_a_name_two_functions_share_is_not_trusted() {
     let mut b = callee(2, vec![store_into_param(), const1()], 0);
     a.name = Some("dup".into());
     b.name = Some("dup".into());
-    let m = LinModule { functions: vec![a, b], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let m = LinModule { functions: vec![a, b], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
     let w = crate::rc_elide::Writes::build(&m);
     let named = Instruction::Call { dst: Temp(5), callee: CallTarget::Named("dup".into()), args: vec![], ret_ty: Type::Int64 };
     assert!(!w.call_leaves_heap(&HashMap::new(), &named));
@@ -1437,14 +1437,14 @@ fn whole_program_heap_facts_follow_calls_across_modules_and_trust_leaf_runtime_s
     pure_fn.name = Some("pure".into());
     let mut writer = callee(2, vec![store_into_param(), const1()], 0);
     writer.name = Some("writer".into());
-    let a = LinModule { functions: vec![pure_fn, writer], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let a = LinModule { functions: vec![pure_fn, writer], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
     // module B: `viaPure` calls module A's `pure`, `viaWriter` calls `writer`, `viaUnknown` calls an undefined symbol
     let call_named = |id: u32, n: &str| {
         let mut f = callee(id, vec![Instruction::Call { dst: Temp(5), callee: CallTarget::Named(n.into()), args: vec![Temp(0)], ret_ty: Type::Int64 }], 0);
         f.name = Some(format!("via_{n}"));
         f
     };
-    let b = LinModule { functions: vec![call_named(1, "pure"), call_named(2, "writer"), call_named(3, "nowhere")], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let b = LinModule { functions: vec![call_named(1, "pure"), call_named(2, "writer"), call_named(3, "nowhere")], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
     let facts = crate::box_shell::heap_mutator_facts(&[&a, &b]);
     assert_eq!(facts[&key("pure")], false);
     assert_eq!(facts[&key("writer")], true);
@@ -1735,4 +1735,132 @@ fn a_narrower_nullable_record_projection_is_owned() {
     let f = project_packed_record_into_nullable(&rec_of(&["x", "y"]), &Type::Union(vec![rec_of(&["x"]), Type::Null]));
     assert!(f.rc_taken.contains(&Temp(0)) && f.rc_taken.contains(&Temp(1)), "{f:#?}");
     assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
+}
+
+fn returns_union_param(body: Vec<Instruction>, ret: u32) -> LinFunction {
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    let mut f = func(vec![blk(0, body, Terminator::Return(Some(Temp(ret))))], vec![(Temp(0), u.clone())], vec![(Temp(1), u.clone())], u);
+    f.repr = vec![crate::repr::Repr::boxed_opaque(); 8];
+    f
+}
+
+/// A taken callee returns an OWNED box: a borrowed union parameter that is returned gets a new box (`CloneBox`), never
+/// a retain of the caller's shell, and the exact verifier agrees.
+#[test]
+fn a_returned_borrowed_union_parameter_is_a_new_box() {
+    let f = run_one(returns_union_param(vec![], 0));
+    assert!(f.rc_taken.contains(&Temp(0)), "{f:#?}");
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(0), .. })), 1, "{f:#?}");
+    assert_eq!(count(&f, true), 0, "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// The exact verifier checks the convention on its own: returning a borrowed union parameter's shell, retained or not,
+/// is flagged (a retain takes the payload's reference, not a second shell).
+#[test]
+fn the_exact_verifier_flags_a_returned_borrowed_shell() {
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    let f = returns_union_param(vec![Instruction::Retain { val: Temp(0), ty: u }], 0);
+    let m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+    let v = crate::rc_exact::verify_module(&m);
+    assert!(v.iter().any(|x| x.kind == crate::rc_exact::ExactKind::ConsumeUnowned && x.temp == Temp(0)), "{v:?}");
+}
+
+/// `freeze` (read off codegen): a boxed union comes back as a new box, a closure as a retained +1, anything sealed in
+/// place (a heap value, a sum node) as the same, now immortal, pointer.
+#[test]
+fn freeze_results_follow_codegen() {
+    use crate::box_shell::{freeze_result, FreezeResult};
+    use crate::repr::Repr;
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    assert_eq!(freeze_result(&u, &Repr::boxed_opaque()), FreezeResult::FreshBox);
+    assert_eq!(freeze_result(&arr(), &Repr::boxed_opaque()), FreezeResult::Immortal);
+    let fn_ty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
+    assert_eq!(freeze_result(&fn_ty, &Repr::boxed_opaque()), FreezeResult::Retained);
+    let sum = Type::Union(vec![variant("num", ("v", Type::Int64)), variant("neg", ("x", Type::Int64))]);
+    assert_eq!(freeze_result(&sum, &Repr::boxed_opaque()), FreezeResult::Immortal);
+}
+
+/// `v = m["a"]; mutate(); use(v)` with a callee that may store over `m["a"]` (#519). `clone` adds the lowerer's
+/// `CloneBox` of the read (used instead of the read, released at the end).
+fn read_across_a_call(clone: bool) -> LinFunction {
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    let m = Type::Map { key: Box::new(Type::Str), value: Box::new(u.clone()), name: None };
+    let used = if clone { 3 } else { 2 };
+    let mut body = vec![
+        Instruction::Const { dst: Temp(1), val: Const::Str("a".into()) },
+        Instruction::Index { dst: Temp(2), object: Temp(0), key: Temp(1), obj_ty: m.clone(), key_ty: Type::Str, result_ty: u.clone(), nonneg: false, proven_inbounds: false },
+    ];
+    if clone {
+        body.push(Instruction::CloneBox { dst: Temp(3), src: Temp(2), ty: u.clone() });
+    }
+    body.push(Instruction::Call { dst: Temp(4), callee: CallTarget::Named("lib_mutate".into()), args: vec![], ret_ty: Type::Null });
+    body.push(Instruction::Call { dst: Temp(5), callee: CallTarget::Named("lib_use".into()), args: vec![Temp(used)], ret_ty: Type::Null });
+    if clone {
+        body.push(Instruction::Release { val: Temp(3), ty: u.clone() });
+    }
+    let mut f = func(
+        vec![blk(0, body, Terminator::Return(None))],
+        vec![(Temp(0), m)],
+        vec![(Temp(1), Type::Str), (Temp(2), u.clone()), (Temp(3), u), (Temp(4), Type::Null), (Temp(5), Type::Null)],
+        Type::Null,
+    );
+    f.repr = vec![crate::repr::Repr::boxed_opaque(); 8];
+    f
+}
+
+/// The exact verifier links a borrowed read to its container: a call that may write the container while the read is
+/// still needed is an error, whatever the counts say.
+#[test]
+fn the_exact_verifier_flags_a_view_used_after_a_call_that_may_change_its_container() {
+    // (as a read the insertion pass placed: the rule holds the pass's classes, not the lowerer's)
+    let mut f = read_across_a_call(false);
+    f.rc_taken.insert(Temp(2));
+    let m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+    let v = crate::rc_exact::verify_module(&m);
+    assert!(v.iter().any(|x| x.kind == crate::rc_exact::ExactKind::ViewClobbered && x.temp == Temp(2)), "{v:?}");
+}
+
+/// Neither the insertion pass nor `rc_elide` turns the lowerer's clone of such a read into a view of the container:
+/// the clone survives the call, and the result is clean under the exact verifier.
+#[test]
+fn a_clone_of_a_read_is_kept_across_a_call_that_may_change_the_container() {
+    let f = run_one(read_across_a_call(true));
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+    crate::rc_elide::elide_rc(&mut m, &HashMap::new());
+    let f = &m.functions[0];
+    assert_eq!(count_of(f, |i| matches!(i, Instruction::CloneBox { src: Temp(2), .. })), 1, "{f:#?}");
+    assert_exact_clean(f);
+}
+
+/// `rc_elide` keeps the Retain/Release of a field read whose container a call in a loop body may change while the read
+/// is live (#519): the call is off the post-dominator chain the pair search walks, so only liveness sees it.
+#[test]
+fn a_retained_field_read_live_across_a_call_in_a_loop_keeps_its_pair() {
+    let mut fields = indexmap::IndexMap::new();
+    fields.insert("items".to_string(), arr());
+    let rec = Type::Object { fields, sealed: true, name: None };
+    let f = func(
+        vec![
+            blk(
+                0,
+                vec![
+                    Instruction::FieldGet { dst: Temp(2), object: Temp(0), field: "items".into(), obj_ty: rec.clone(), result_ty: arr() },
+                    Instruction::Retain { val: Temp(2), ty: arr() },
+                ],
+                Terminator::Jump(BlockId(1)),
+            ),
+            blk(1, vec![], Terminator::CondJump { cond: Temp(1), then_block: BlockId(2), else_block: BlockId(3) }),
+            blk(2, vec![Instruction::Call { dst: Temp(3), callee: CallTarget::Named("lib_mutate".into()), args: vec![], ret_ty: Type::Null }], Terminator::Jump(BlockId(1))),
+            blk(3, vec![len(4, 2), Instruction::Release { val: Temp(2), ty: arr() }], Terminator::Return(None)),
+        ],
+        vec![(Temp(0), rec), (Temp(1), Type::Bool)],
+        vec![(Temp(2), arr()), (Temp(3), Type::Null), (Temp(4), Type::Int64)],
+        Type::Null,
+    );
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+    crate::rc_elide::elide_rc(&mut m, &HashMap::new());
+    let f = &m.functions[0];
+    assert_eq!(count_of(f, |i| matches!(i, Instruction::Retain { val: Temp(2), .. })), 1, "{f:#?}");
+    assert_eq!(count_of(f, |i| matches!(i, Instruction::Release { val: Temp(2), .. })), 1, "{f:#?}");
 }
