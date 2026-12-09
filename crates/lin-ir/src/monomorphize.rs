@@ -868,6 +868,12 @@ pub fn module_uses_generic(module: &TypedModule, imports: &HashMap<String, Typed
     if module_has_anon_param_fn(module) {
         return true;
     }
+    if module.statements.iter().any(|stmt| {
+        matches!(stmt, TypedStmt::Val { value: TypedExpr::Function { params, .. }, .. }
+            if params.iter().any(|p| matches!(p.ty, Type::Function { .. })))
+    }) {
+        return true;
+    }
     module.statements.iter().any(|stmt| {
         if let TypedStmt::Import { path, bindings, .. } = stmt {
             if !imports.contains_key(path) {
