@@ -393,7 +393,7 @@ fn leak_runtime() -> Option<PathBuf> {
         return Some(p);
     }
     assert!(
-        std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+        std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none_or(|v| v.is_empty()),
         "leak-count runtime not built (scripts/build-leakcount-runtime.sh) but LIN_REQUIRE_LEAKCOUNT_RUNTIME is set"
     );
     None
