@@ -323,6 +323,15 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.position_at_end(cont_bb);
                 return;
             }
+            // A nullable-record type (`T | Null`, or a `Named | Null` whose alias is a sealed record) whose value the
+            // repr pass holds BOXED is a `TaggedVal*`: e.g. an element read out of a boxed `T[] | Null` is a fresh tagged
+            // box, not the raw nullable pointer the type-based release below assumes (that path decrements the box's
+            // tag word and frees nothing). The repr decides, so the tagged release. (A raw nullable record is labelled
+            // `NullableRecord`, handled above.)
+            Repr::Boxed(_) if Self::nullable_sealed_record_type(ty).is_some() || lin_check::classify::named_nullable_is_raw(ty) => {
+                self.builder.call(self.rt.tagged_release, &[val.into_pointer_value().into()], "");
+                return;
+            }
             // A boxed slot (Opaque): the box is a TaggedVal/LinMap whose release is the
             // tag-dispatched one. Fall through to the type-based dispatch which already picks the right
             // boxed releaser for the static type (object/array/tagged/map/closure/stream).
