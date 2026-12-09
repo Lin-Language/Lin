@@ -98,8 +98,9 @@ type AvailMap = HashMap<(Temp, ReadKey, ResultRepr), AvailRead>;
 /// pointer types).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum ResultRepr {
-    Union,    // TaggedVal* / boxed union / AnyVal
-    Concrete, // raw concrete pointer (Array*, String*, Object*) or scalar
+    Union,        // TaggedVal* / boxed union / AnyVal
+    Concrete,     // raw concrete pointer (Array*, String*, Object*) or scalar
+    FlatNullable, // a `Scalar | Null` held as a flat `{ i1, i64 }` (`repr::mark_flat_nullable`)
 }
 
 fn run_fn(func: &mut LinFunction) {
@@ -156,7 +157,7 @@ fn run_fn(func: &mut LinFunction) {
                     let obj_root = alias_root(*object, &alias_map);
                     let read_key = classify_key(*key, key_ty, &func.temp_types, &str_consts);
                     if let Some(read_key) = read_key.filter(|_| !crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty) && read_owns_via_retain(&block.instructions, ii, *dst, result_ty)) {
-                        let repr = result_repr(result_ty);
+                        let repr = result_repr(func, *dst, result_ty);
                         let map_key = (obj_root, read_key.clone(), repr);
                         if let Some(avail_read) = avail.get(&map_key) {
                             // Redundant read: schedule replacement.
@@ -217,7 +218,7 @@ fn run_fn(func: &mut LinFunction) {
                     }
                     let obj_root = alias_root(*object, &alias_map);
                     let read_key = ReadKey::Field(field.clone());
-                    let repr = result_repr(result_ty);
+                    let repr = result_repr(func, *dst, result_ty);
                     let map_key = (obj_root, read_key.clone(), repr);
                     if !read_owns_via_retain(&block.instructions, ii, *dst, result_ty) {
                         // Fresh-owned projection (see `read_owns_via_retain`): never share.
@@ -497,8 +498,13 @@ fn read_owns_via_retain(
 /// Classify the result type of an Index/FieldGet into a coarse representation.
 /// Two reads are only CSE candidates when their reprs match, because different reprs
 /// imply different codegen paths (e.g. lin_unbox_ptr vs. lin_tagged_clone).
-fn result_repr(ty: &lin_check::types::Type) -> ResultRepr {
+/// A flat read and a boxed read of the same slot are different values (a `Copy` must join two temps of one
+/// representation), so the flat-nullable decision, made before this pass, is part of the key.
+fn result_repr(func: &LinFunction, dst: Temp, ty: &lin_check::types::Type) -> ResultRepr {
     use lin_check::types::Type;
+    if func.repr_of(dst).is_flat_nullable() {
+        return ResultRepr::FlatNullable;
+    }
     match ty {
         Type::Union(_) | Type::TypeVar(_) => ResultRepr::Union,
         _ => ResultRepr::Concrete,

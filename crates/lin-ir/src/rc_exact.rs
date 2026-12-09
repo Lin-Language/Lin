@@ -239,6 +239,9 @@ struct Cx<'a> {
     writes: &'a crate::rc_elide::Writes,
     /// Each borrowed read out of a container: (the read, its container).
     views: Vec<(Temp, Temp)>,
+    /// The `Copy` / `Bind` / aliasing-`Coerce` class mates of each view, by class representative: the view is still
+    /// needed while any of them is live, not only the read temp itself.
+    view_mates: HashMap<Temp, Vec<Temp>>,
     /// Class representatives of containers this function allocated that never leave it.
     local_containers: HashSet<Temp>,
     cls: std::cell::RefCell<Classes>,
@@ -315,10 +318,25 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
     }
     let mut cls0 = build_classes(func);
     let (views, local_containers) = view_links(func, &mut cls0);
+    let view_mates = {
+        let reps: HashSet<Temp> = views.iter().map(|(v, _)| cls0.find(*v)).collect();
+        let mut m: HashMap<Temp, Vec<Temp>> = reps.iter().map(|r| (*r, vec![*r])).collect();
+        let keys: Vec<Temp> = cls0.parent.keys().copied().collect();
+        for t in keys {
+            let r = cls0.find(t);
+            if t != r {
+                if let Some(ms) = m.get_mut(&r) {
+                    ms.push(t);
+                }
+            }
+        }
+        m
+    };
     let cx = Cx {
         func,
         writes,
         views,
+        view_mates,
         local_containers,
         cls: std::cell::RefCell::new(cls0),
         // Liveness with the phis removed: a phi operand is a use on its own edge, not in the merge
@@ -864,12 +882,10 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
         }
         Instruction::CallIntrinsic { intrinsic, args, .. } => {
             // An intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed; it changes anything else only by
-            // running code: a closure, a stream, an iterator or a handle it is given. An unaudited one may do anything.
+            // running code it is handed as a callable (`rc_insert::intrinsic_arg_runs_code`: a closure, stream, iterator,
+            // handle, shared cell or promise). An unaudited one may do anything.
             let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
-            let runs_code = args.iter().any(|a| match func.temp_types.get(a) {
-                Some(t) => matches!(t, Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..)),
-                None => true,
-            });
+            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(crate::rc_insert::intrinsic_arg_runs_code));
             let handed = args.iter().enumerate().any(|(k, a)| cx.rep(*a) == rc && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
             handed || (runs_code && (!local || passed(args)))
         }
@@ -886,7 +902,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
         // the classes the insertion pass took: the lowerer's hand placement of the rest is not held to this rule, and
         // goes once every class is taken.)
         for &(v, c) in &cx.views {
-            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.live.is_live_before(block.id, k, v) && container_may_change(cx, c, instr) {
+            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) && container_may_change(cx, c, instr) {
                 sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change t{}", v.0, c.0, c.0));
             }
         }
