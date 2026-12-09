@@ -7839,14 +7839,16 @@ fn test_foreign_function_is_not_devirtualised_as_callback() {
     let mathlib_c = ws.join("examples/sdl/clib/mathlib.c");
     let obj = ws.join("target/ffi_cb_mathlib.o");
     let lib = ws.join("target/ffi_cb_mathlib.a");
-    if !mathlib_c.exists() {
+    if std::env::var_os("LIN_SKIP_FFI_TESTS").is_some() {
         return;
     }
+    assert!(mathlib_c.exists(), "examples/sdl/clib/mathlib.c is missing (set LIN_SKIP_FFI_TESTS to skip)");
     let cc = Command::new("cc").args(["-c", mathlib_c.to_str().unwrap(), "-o", obj.to_str().unwrap()]).status();
     let ar = Command::new("ar").args(["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()]).status();
-    if cc.map(|s| !s.success()).unwrap_or(true) || ar.map(|s| !s.success()).unwrap_or(true) {
-        return;
-    }
+    assert!(
+        cc.map(|s| s.success()).unwrap_or(false) && ar.map(|s| s.success()).unwrap_or(false),
+        "cc/ar are required to build the C archive (set LIN_SKIP_FFI_TESTS to skip)"
+    );
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import foreign "target/ffi_cb_mathlib.a"
@@ -7868,6 +7870,24 @@ print(toString(ap(square, 3.0)))
     let run_out = Command::new(&bin_path).output().unwrap();
     let _ = fs::remove_file(&bin_path);
     assert!(String::from_utf8_lossy(&run_out.stdout).contains("9"), "{}", String::from_utf8_lossy(&run_out.stdout));
+}
+
+#[test]
+fn test_overloaded_imported_generics_keep_named_callback_devirt() {
+    let ir = build_ir(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { while as iterWhile } from "std/iter"
+import { entries } from "std/object"
+import { length } from "std/array"
+val pos = (x: Int32): Boolean => x > 0
+val show = (kv: [String, Int32]): Int32 => kv[1]
+[3, 2, 0, 1].iterWhile(pos)
+val m: { String: Int32 } = { "a": 1, "b": 2 }
+entries(m, show)
+print(toString([1].length()))
+"#);
+    assert!(ir.contains("call i1 @pos"), "std/iter while with a named callback must call it directly");
+    assert!(ir.contains("call i32 @show"), "std/object entries with a named callback must call it directly");
 }
 
 #[test]
@@ -7946,8 +7966,8 @@ range(0, 1).for(i => print(toString(i)))
 
 #[test]
 fn test_imported_generic_swapped_callback_tail_loop_is_not_specialised() {
-    let dir = std::env::temp_dir().join(format!("lin_xswap_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let guard = TempDirGuard::new("lin_xswap");
+    let dir = guard.0.clone();
     std::fs::write(dir.join("h.lin"), "export val go = <T>(xs: T[], f: (Int64) => Int64, g: (Int64) => Int64, n: Int64, acc: Int64): Int64 =>\n  if n <= 0 then acc else go(xs, g, f, n - 1, f(acc))\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"

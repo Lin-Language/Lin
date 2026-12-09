@@ -1788,14 +1788,36 @@ fn clear_diverging_tail_calls(expr: &mut TypedExpr, cb: &CallbackDevirt, self_sl
 /// The slot under which the imported generic bound at importer slot `import_slot` is defined in its
 /// origin module, or `None` when that cannot be determined unambiguously.
 fn origin_fn_slot(state: &MonoState<'_>, origin: &str, import_slot: usize) -> Option<usize> {
-    let name = &state.generics.get(&import_slot)?.name;
+    let generic = state.generics.get(&import_slot)?;
+    let name = &generic.name;
+    let symbol = match &generic.func {
+        TypedExpr::Function { name, .. } => name.as_deref(),
+        _ => None,
+    };
     let module = state.imports.get(origin)?;
     let mut found = module.statements.iter().filter_map(|st| match st {
-        TypedStmt::Val { slot, name: Some(n), value: TypedExpr::Function { .. }, .. } if n == name => Some(*slot),
+        TypedStmt::Val { slot, name: Some(n), value: TypedExpr::Function { name: sym, .. }, .. }
+            if n == name && (symbol.is_none() || sym.as_deref() == symbol) =>
+        {
+            Some(*slot)
+        }
         _ => None,
     });
     let first = found.next()?;
     found.next().is_none().then_some(first)
+}
+
+fn has_tail_call(expr: &TypedExpr) -> bool {
+    if matches!(expr, TypedExpr::Call { is_tail: true, .. }) {
+        return true;
+    }
+    let mut found = false;
+    for_each_child(expr, &mut |c| {
+        if !found && !matches!(c, TypedExpr::Function { .. }) {
+            found = has_tail_call(c);
+        }
+    });
+    found
 }
 
 /// True when every self tail call of `self_slot` in `body` (outside nested functions) passes each
@@ -3110,6 +3132,9 @@ fn find_callback_devirt(
     };
     match own_slot {
         Some(slot) if self_tail_calls_forward_callbacks(body, slot, params) => {}
+        // An unresolvable (ambiguous) self slot is only safe when the body has no tail call to
+        // misjudge.
+        None if !has_tail_call(body) => {}
         _ => return None,
     }
     params.iter().enumerate().find_map(|(i, p)| {
@@ -3131,6 +3156,58 @@ fn find_callback_devirt(
         }
         Some(CallbackDevirt { param_index: i, l_slot: *slot, l_arity: lp.len() })
     })
+}
+
+/// True when the callback parameter `slot` is plausibly invoked many times: called from inside a
+/// nested function (a loop body), handed to an intrinsic combinator or another callback-taking
+/// function, or the callee is self-recursive. A single top-level `f(x)` is a cold one-shot call.
+fn callback_called_repeatedly(
+    body: &TypedExpr,
+    slot: usize,
+    gslot: usize,
+    origin: Option<&str>,
+    state: &MonoState<'_>,
+) -> bool {
+    let own_slot = match origin {
+        None => Some(gslot),
+        Some(path) => origin_fn_slot(state, path, gslot),
+    };
+    let origin_module = origin.and_then(|p| state.imports.get(p));
+    fn walk(
+        e: &TypedExpr,
+        slot: usize,
+        own: Option<usize>,
+        nested: bool,
+        origin_module: Option<&TypedModule>,
+        state: &MonoState<'_>,
+        found: &mut bool,
+    ) {
+        if *found {
+            return;
+        }
+        if let TypedExpr::Call { func, args, .. } = e {
+            if let TypedExpr::LocalGet { slot: f, .. } = func.as_ref() {
+                let forwards = args.iter().any(|a| matches!(a, TypedExpr::LocalGet { slot: s, .. } if *s == slot));
+                let intrinsic = match origin_module {
+                    Some(m) => m.intrinsics.get(f),
+                    None => state.local_intrinsics.get(f),
+                };
+                if Some(*f) == own
+                    || (*f == slot && nested)
+                    || (forwards && intrinsic.is_some_and(|n| is_callback_intrinsic(n)))
+                    || (forwards && intrinsic.is_none() && *f != slot)
+                {
+                    *found = true;
+                    return;
+                }
+            }
+        }
+        let is_fn = matches!(e, TypedExpr::Function { .. });
+        for_each_child(e, &mut |c| walk(c, slot, own, nested || is_fn, origin_module, state, found));
+    }
+    let mut found = false;
+    walk(body, slot, own_slot, false, origin_module, state, &mut found);
+    found
 }
 
 /// True when `body` (numbered in `origin`'s slot space, or the current module's when `None`) calls
@@ -3310,7 +3387,9 @@ fn lift_capture_free_callback(
         {
             continue;
         }
-        if expr_mentions_generic_tv(&args[i]) {
+        if expr_mentions_generic_tv(&args[i])
+            || !callback_called_repeatedly(body, p.slot, gslot, origin, state)
+        {
             continue;
         }
         let span = *span;
