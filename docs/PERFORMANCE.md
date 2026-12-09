@@ -1314,6 +1314,12 @@ Two non-obvious details. (1) Fewer instructions was not faster: a first version 
 
 **What did not get faster, and why.** A tagged read of a union-typed field returns a fresh +1 box (`lin_tagged_clone` of the slot: small ints and booleans come from the cached boxes, a string/array field allocates one 16-byte shell), exactly the allocation the `lin_map_get` path already paid for its `CloneBox`; the win is the hash lookup, not the box. A borrowed read of a union field (no clone when the consumer only inspects it) is the follow-up that would remove the remaining allocation; the exact verifier (`LIN_VERIFY_RC=exact`) models `FieldGet` as a borrowed view, so it is a table change, not a new instruction.
 
+### 5.27 Generated per-type drop functions (issue #582) — 2026-12-09
+
+**Mechanism.** The at-zero path of a sealed-record or sum-node release now calls a straight-line `__drop_*` / `__dropS_*` function emitted per layout instead of the runtime's descriptor walk (`drop_rec`, `for_each_variant_slot`). Measured with callgrind Ir, release build, vs master `23531b2e`: binarytrees (MAX_DEPTH 12) 149.3M -> 114.2M (-23.5%); `sum_nullable_child` 1532M -> 1168M (-23.8%); `micro_match_nullable` 2022M -> 1675M (-17.1%); `micro_tailrec_walk` 3687M -> 3063M (-16.9%); `micro_sum_nullable_record` 620M -> 522M (-15.8%); `micro_sum_variant_self_alias` 1621M -> 1521M (-6.2%); interp (REPS=300) 28.0M -> 26.3M (-6.2%). Wall (min of 5, locked): binarytrees 144 -> 113 ms, interp 41 -> 38 ms.
+
+**Limit.** interp's remaining drop cost is array-element drops (`lin_array_drop` -> `lin_sealed_release_self` -> `drop_rec`) and release of nodes behind type-erased slots; those have no static type at the release site and still walk the descriptor.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the
