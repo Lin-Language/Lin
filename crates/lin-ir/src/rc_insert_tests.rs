@@ -1736,3 +1736,47 @@ fn a_narrower_nullable_record_projection_is_owned() {
     assert!(f.rc_taken.contains(&Temp(0)) && f.rc_taken.contains(&Temp(1)), "{f:#?}");
     assert_eq!((count(&f, true), count(&f, false)), (0, 0), "{f:#?}");
 }
+
+fn returns_union_param(body: Vec<Instruction>, ret: u32) -> LinFunction {
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    let mut f = func(vec![blk(0, body, Terminator::Return(Some(Temp(ret))))], vec![(Temp(0), u.clone())], vec![(Temp(1), u.clone())], u);
+    f.repr = vec![crate::repr::Repr::boxed_opaque(); 8];
+    f
+}
+
+/// A taken callee returns an OWNED box: a borrowed union parameter that is returned gets a new box (`CloneBox`), never
+/// a retain of the caller's shell, and the exact verifier agrees.
+#[test]
+fn a_returned_borrowed_union_parameter_is_a_new_box() {
+    let f = run_one(returns_union_param(vec![], 0));
+    assert!(f.rc_taken.contains(&Temp(0)), "{f:#?}");
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::CloneBox { src: Temp(0), .. })), 1, "{f:#?}");
+    assert_eq!(count(&f, true), 0, "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// The exact verifier checks the convention on its own: returning a borrowed union parameter's shell, retained or not,
+/// is flagged (a retain takes the payload's reference, not a second shell).
+#[test]
+fn the_exact_verifier_flags_a_returned_borrowed_shell() {
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    let f = returns_union_param(vec![Instruction::Retain { val: Temp(0), ty: u }], 0);
+    let m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() };
+    let v = crate::rc_exact::verify_module(&m);
+    assert!(v.iter().any(|x| x.kind == crate::rc_exact::ExactKind::ConsumeUnowned && x.temp == Temp(0)), "{v:?}");
+}
+
+/// `freeze` (read off codegen): a boxed union comes back as a new box, a closure as a retained +1, anything sealed in
+/// place (a heap value, a sum node) as the same, now immortal, pointer.
+#[test]
+fn freeze_results_follow_codegen() {
+    use crate::box_shell::{freeze_result, FreezeResult};
+    use crate::repr::Repr;
+    let u = Type::Union(vec![Type::Str, Type::Int32]);
+    assert_eq!(freeze_result(&u, &Repr::boxed_opaque()), FreezeResult::FreshBox);
+    assert_eq!(freeze_result(&arr(), &Repr::boxed_opaque()), FreezeResult::Immortal);
+    let fn_ty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
+    assert_eq!(freeze_result(&fn_ty, &Repr::boxed_opaque()), FreezeResult::Retained);
+    let sum = Type::Union(vec![variant("num", ("v", Type::Int64)), variant("neg", ("x", Type::Int64))]);
+    assert_eq!(freeze_result(&sum, &Repr::boxed_opaque()), FreezeResult::Immortal);
+}

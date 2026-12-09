@@ -911,15 +911,18 @@ pub unsafe fn alloc_sealed_struct_from_map(
 /// The sealed record a `lin-runtime` FFI decl returns (ADR-139), packed straight from its field
 /// values (no intermediate map). `named_desc`/`heap_desc` are the caller's static descriptors,
 /// passed as the call's hidden trailing arguments, so the struct has exactly the layout the caller's
-/// codegen reads. Each field is written with the same per-kind conversion as a map-sourced pack, so
-/// a value may be given at any compatible tag (an `Int64` count into an `Int32` field, ...); a field
-/// the record declares but `fields` omits reads as null / zero, and an extra name is ignored.
+/// codegen reads. Each field is written with the same per-kind conversion as a map-sourced pack.
+/// `fields` must supply EXACTLY the record's declared fields (`check_runtime_fields` faults on a
+/// missing, extra or wrongly-typed one, so a renamed Lin field or a drifted Rust builder fails
+/// loudly at the first call instead of storing a silent null / zero). A numeric field accepts any
+/// numeric tag (an `Int64` count into an `Int32` field, ...); every other kind needs its own tag.
 /// CONSUMES each field value's payload reference and returns the struct at rc 1.
 pub unsafe fn record_from_fields(
     fields: &[(&str, crate::tagged::TaggedVal)],
     named_desc: *const u8,
     heap_desc: *const u8,
 ) -> *mut u8 {
+    check_runtime_fields(fields, named_desc);
     let size = struct_size_from_named_desc(named_desc);
     let sptr = lin_sealed_alloc(size, heap_desc, named_desc);
     // The pack takes its own reference to every heap payload it stores.
@@ -977,6 +980,74 @@ pub mod fv {
     /// A `{ String: T }` map; takes over the caller's reference.
     pub fn map(m: *mut crate::map::LinMap) -> TaggedVal {
         tv(TAG_MAP, m as u64)
+    }
+}
+
+/// Fault unless `fields` fills exactly the fields of `named_desc` (no missing, extra or duplicate
+/// names) with tags `pack_named_payload_impl` converts for each field's kind. The runtime builders
+/// and the Lin record decls are written separately (ADR-139), so this is what catches drift between
+/// them. One descriptor walk plus a name scan per field: the same work as the pack itself.
+#[inline(never)]
+unsafe fn check_runtime_fields(fields: &[(&str, crate::tagged::TaggedVal)], named_desc: *const u8) {
+    use crate::tagged::{
+        TAG_NULL, TAG_INT32, TAG_INT64, TAG_UINT64, TAG_FLOAT32, TAG_FLOAT64, TAG_BOOL, TAG_STR,
+        TAG_ARRAY, TAG_MAP, TAG_RECORD, TAG_SUMNODE,
+    };
+    if named_desc.is_null() {
+        crate::fault::runtime_fault("Runtime error: internal — runtime-built record without a named descriptor");
+    }
+    let field_count = u32::from_le_bytes([*named_desc, *named_desc.add(1), *named_desc.add(2), *named_desc.add(3)]) as usize;
+    let mut cur = 8usize;
+    for _ in 0..field_count {
+        let (_, nkind, _, name, next) = read_named_field(named_desc, cur);
+        cur = next;
+        let mut hits = fields.iter().filter(|(k, _)| *k == name);
+        let Some((_, tv)) = hits.next() else {
+            crate::fault::runtime_fault(&format!(
+                "Runtime error: internal — the runtime did not supply field `{name}` of the record its stdlib declaration returns"
+            ));
+        };
+        if hits.next().is_some() {
+            crate::fault::runtime_fault(&format!(
+                "Runtime error: internal — the runtime supplied field `{name}` twice for a runtime-built record"
+            ));
+        }
+        let tag = tv.tag;
+        let numeric = matches!(tag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT64 | TAG_FLOAT32);
+        let ok = match NKind::from_u32(nkind) {
+            Some(
+                NKind::Int32 | NKind::Int16 | NKind::Int8 | NKind::Int64 | NKind::UInt64 | NKind::UInt32
+                | NKind::UInt16 | NKind::UInt8 | NKind::Float64 | NKind::Float32,
+            ) => numeric,
+            Some(NKind::Bool) => tag == TAG_BOOL,
+            Some(NKind::Str) => tag == TAG_STR,
+            Some(NKind::Array) => tag == TAG_ARRAY,
+            Some(NKind::Map) => tag == TAG_MAP,
+            // A nested record slot may be nullable (`R | Null`).
+            Some(NKind::Sealed) => matches!(tag, TAG_MAP | TAG_RECORD | TAG_NULL),
+            Some(NKind::SumNode) => matches!(tag, TAG_SUMNODE | TAG_MAP | TAG_RECORD | TAG_NULL),
+            // An inline tagged slot holds a union: any value (the checker typed the decl).
+            Some(NKind::Tagged) => true,
+            None => false,
+        };
+        if !ok {
+            crate::fault::runtime_fault(&format!(
+                "Runtime error: internal — the runtime supplied field `{name}` with value tag {tag}, which does not match its declared type (descriptor kind {nkind})"
+            ));
+        }
+    }
+    if fields.len() != field_count {
+        let mut declared = Vec::with_capacity(field_count);
+        let mut cur = 8usize;
+        for _ in 0..field_count {
+            let (_, _, _, name, next) = read_named_field(named_desc, cur);
+            cur = next;
+            declared.push(name);
+        }
+        let extra = fields.iter().map(|(k, _)| *k).find(|k| !declared.contains(k)).unwrap_or("?");
+        crate::fault::runtime_fault(&format!(
+            "Runtime error: internal — the runtime supplied field `{extra}`, which the record its stdlib declaration returns does not have"
+        ));
     }
 }
 
@@ -2097,4 +2168,123 @@ mod repr_invariant_tests {
             assert!(!named_desc_same(t1.as_ptr(), t2.as_ptr()));
         }
     }
+}
+
+/// Pairs each runtime-built-record FFI symbol (ADR-139) with its real Rust signature: every entry is
+/// a compile-time assertion that the symbol takes its declared args PLUS the two hidden
+/// `(named_desc, heap_desc)` pointers codegen appends, and the list must match
+/// `lin_common::tags::RUNTIME_RECORD_FFI` (the list lowering checks the stdlib decls against).
+macro_rules! runtime_record_ffi {
+    ($($m:ident :: $f:ident ($($a:ty),*);)*) => {
+        $(const _: unsafe extern "C" fn($($a,)* *const u8, *const u8) -> *mut u8 = crate::$m::$f;)*
+        #[cfg(test)]
+        const RUNTIME_RECORD_FFI_SIGS: &[(&str, usize)] = &[$((stringify!($f), <[&str]>::len(&[$(stringify!($a)),*]))),*];
+    };
+}
+
+runtime_record_ffi! {
+    regex::lin_regex_find(*const u8, *const u8);
+    regex::lin_regex_find_all(*const u8, *const u8);
+    fs::lin_fs_stat(*const u8);
+    fs::lin_fs_lstat(*const u8);
+    http::lin_http_fetch(*const u8);
+    http::lin_http_fetch_with(*const u8, *const u8);
+    url::lin_url_parse(*const u8);
+    net::lin_udp_recv_from(i32, *const u8);
+    net::lin_tcp_accept(i32);
+    process::lin_process_exec(*const u8, *const u8);
+    process::lin_process_shell(*const u8);
+    os::lin_os_mem_info();
+}
+
+#[cfg(test)]
+mod runtime_record_ffi_tests {
+    #[test]
+    fn runtime_record_ffi_signatures_match_the_shared_list() {
+        let mut sigs = super::RUNTIME_RECORD_FFI_SIGS.to_vec();
+        let mut list = lin_common::tags::RUNTIME_RECORD_FFI.to_vec();
+        sigs.sort();
+        list.sort();
+        assert_eq!(sigs, list, "sealed::runtime_record_ffi! and lin_common::tags::RUNTIME_RECORD_FFI disagree");
+    }
+
+    use super::{check_runtime_fields, NKIND_INT32, NKIND_STRING};
+    use crate::tagged::{TaggedVal, TAG_INT32, TAG_INT64, TAG_STR};
+
+    fn tv(tag: u8, payload: u64) -> TaggedVal {
+        TaggedVal { tag, _pad: [0; 7], payload }
+    }
+
+    /// `check_runtime_fields` against the record `{ n: Int32, s: String }`; `Err` = the fault message.
+    /// Payloads are never dereferenced by the check, so dummy pointers are fine.
+    fn check(fields: &[(&str, TaggedVal)]) -> Result<(), String> {
+        let named = super::named_desc_tests::build_named_desc(&[
+            ("n", 24, NKIND_INT32, std::ptr::null()),
+            ("s", 32, NKIND_STRING, std::ptr::null()),
+        ]);
+        crate::fault::with_async_boundary(|| unsafe { check_runtime_fields(fields, named.as_ptr()) })
+    }
+
+    #[test]
+    fn runtime_built_record_fields_must_match_the_declaration() {
+        let s = || tv(TAG_STR, 8);
+        // Exact fields; a numeric field accepts another numeric tag.
+        assert_eq!(check(&[("n", tv(TAG_INT64, 3)), ("s", s())]), Ok(()));
+        assert_eq!(check(&[("s", s()), ("n", tv(TAG_INT32, 3))]), Ok(()));
+        // A field renamed on one side only (the Lin decl says `s`, the runtime builds `str`).
+        let e = check(&[("n", tv(TAG_INT32, 3)), ("str", s())]).unwrap_err();
+        assert!(e.contains("did not supply field `s`"), "{e}");
+        // A field the declaration does not have.
+        let e = check(&[("n", tv(TAG_INT32, 3)), ("s", s()), ("extra", s())]).unwrap_err();
+        assert!(e.contains("supplied field `extra`"), "{e}");
+        // The same field twice.
+        let e = check(&[("n", tv(TAG_INT32, 3)), ("s", s()), ("s", s())]).unwrap_err();
+        assert!(e.contains("field `s` twice"), "{e}");
+        // A value of the wrong type for its field.
+        let e = check(&[("n", s()), ("s", s())]).unwrap_err();
+        assert!(e.contains("field `n` with value tag"), "{e}");
+        let e = check(&[("n", tv(TAG_INT32, 3)), ("s", tv(TAG_INT32, 1))]).unwrap_err();
+        assert!(e.contains("field `s` with value tag"), "{e}");
+    }
+}
+
+// ── Pointer map for cycle-safe deep re-projection (#501) ─────────────────────────────────────────
+// A record value of a self-recursive type can form a reference cycle (`a["next"] = a` on a `var`).
+// The compiler's deep re-projection of such a value into another record layout keeps a map from each
+// source struct it has copied to its copy, so a cycle in the source becomes the same cycle in the copy
+// and the walk terminates. Only emitted for recursive record types; the map lives for one conversion.
+
+/// A fresh, empty source→copy pointer map.
+#[no_mangle]
+pub extern "C" fn lin_ptrmap_new() -> *mut u8 {
+    Box::into_raw(Box::new(HashMap::<usize, usize>::new())) as *mut u8
+}
+
+/// The copy recorded for `key`, or null.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not yet be freed.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_get(map: *mut u8, key: *const u8) -> *mut u8 {
+    let m = &*(map as *const HashMap<usize, usize>);
+    m.get(&(key as usize)).map_or(std::ptr::null_mut(), |v| *v as *mut u8)
+}
+
+/// Record `value` as the copy of `key`.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not yet be freed.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_insert(map: *mut u8, key: *const u8, value: *const u8) {
+    let m = &mut *(map as *mut HashMap<usize, usize>);
+    m.insert(key as usize, value as usize);
+}
+
+/// Free a map from `lin_ptrmap_new`. It holds no references, so nothing else is released.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_free(map: *mut u8) {
+    drop(Box::from_raw(map as *mut HashMap<usize, usize>));
 }

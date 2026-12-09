@@ -342,6 +342,9 @@ pub(crate) fn lower_call(
                 .collect();
             // A `lin-runtime` decl returning a sealed record gets its descriptors (ADR-139).
             if let Some(rec) = ctx.runtime_record_ret_slots.get(slot) {
+                if partial {
+                    runtime_ffi::reject_indirect_use(&sym, "partially applied", span);
+                }
                 runtime_ffi::push_desc_args(rec, &mut lowered_args, builder);
             }
             // A default-fill call targets the import's `{sym}$default{k}` adapter, which fills
