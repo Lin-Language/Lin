@@ -50149,3 +50149,21 @@ print("continued")
 "#;
     assert_eq!(run(src), vec!["error", "continued"]);
 }
+
+/// A negative record-array length is reported as a negative-length fault, not a huge capacity.
+#[test]
+fn test_record_array_alloc_negative_length_message() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { arrayAllocateFilled } from "std/array"
+
+type P = { "a": Int64, "b": Int64 }
+val n = 0 - 5
+val fill: P = { "a": 1, "b": 2 }
+val r = await(async(() => arrayAllocateFilled(n, fill)))
+print(r["message"])
+"#;
+    let out = run(src);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].contains("array length -5 is negative"), "got {out:?}");
+}

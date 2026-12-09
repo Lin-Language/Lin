@@ -104,6 +104,9 @@ pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     let cap = initial_cap.max(4);
     let arr_layout = array_layout();
     let ptr = alloc(arr_layout) as *mut LinArray;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(arr_layout);
+    }
     (*ptr).refcount = 1;
     (*ptr).elem_tag = 0xFF;
     (*ptr)._pad3 = [0; 3];
@@ -460,11 +463,17 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc_d(initial_cap: u64, n
 /// `lin_sealed_ptr_array_alloc` with the heap descriptor supplied by a caller that already has it
 /// (a runtime-built `R[]` FFI result, ADR-139), skipping the memoised derivation.
 pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
+    if (initial_cap as i64) < 0 {
+        crate::fault::runtime_fault(&format!("Runtime error: array length {} is negative", initial_cap as i64));
+    }
     if initial_cap > (isize::MAX as u64) / 8 {
         crate::fault::runtime_fault(&format!("Runtime error: record array capacity {} is too large", initial_cap));
     }
     let cap = initial_cap.max(4);
     let ptr = alloc(array_layout()) as *mut LinArray;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(array_layout());
+    }
     (*ptr).refcount = 1;
     (*ptr).elem_tag = SEALED_PTR_ARRAY_TAG;
     (*ptr)._pad3 = [0; 3];
@@ -2378,6 +2387,9 @@ pub unsafe extern "C" fn lin_array_alloc_null(len: u64) -> *mut LinArray {
     let cap = len.max(1);
     let arr_layout = array_layout();
     let ptr = alloc(arr_layout) as *mut LinArray;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(arr_layout);
+    }
     (*ptr).refcount = 1;
     (*ptr).elem_tag = 0xFF;
     (*ptr)._pad3 = [0; 3];
