@@ -313,15 +313,10 @@ impl LinString {
     }
 }
 
-/// FNV-1a over raw bytes, returns nonzero (maps 0 → 1). Mirrors `fnv1a_bytes` in map.rs.
+/// Cached hash word for a string's bytes; see `lin_common::hash::hash_word`.
 #[inline]
 pub(crate) fn fnv1a_bytes_str(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    if h == 0 { 1 } else { h }
+    lin_common::hash::hash_word(bytes)
 }
 
 // ---------------------------------------------------------------------------
