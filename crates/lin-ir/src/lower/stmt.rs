@@ -250,8 +250,12 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 }
                 _ => false,
             };
+            // #554: a boxed (AnyVal / union) source is read by codegen's tag-dispatch union read,
+            // which hands back a fresh +1 box: lower it as the `o["k"]` it is, so the result is owned
+            // (a `FieldGet` is a borrowed read, and the box leaked once per destructure).
+            let is_boxed = is_union_ty(obj_ty);
             for (field_name, binding_slot, field_ty) in fields {
-                if is_map {
+                if is_map || is_boxed {
                     let idx = TypedExpr::Index {
                         object: Box::new(TypedExpr::LocalGet {
                             slot: *obj_slot,
