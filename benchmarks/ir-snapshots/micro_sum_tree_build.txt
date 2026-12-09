@@ -1,4 +1,4 @@
-__lin_fn_4: lin_box_sumnode=1 lin_sumnode_alloc=2 lin_sumnode_release=1
+__lin_fn_4: lin_box_sumnode=1 lin_sumnode_alloc=2
 build: lin_sumnode_alloc=2 lin_sumnode_release=2
 main: lin_alloc=3 lin_box_int64=2 lin_box_str=2 lin_closure_release=3 lin_string_release=2 lin_sumnode_alloc=1 lin_sumnode_release=3 lin_tagged_free_box=2 lin_tagged_release=2
 sumE: lin_panic=1

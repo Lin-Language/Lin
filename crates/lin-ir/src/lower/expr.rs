@@ -1023,7 +1023,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             builder.const_temp(Const::Null)
         }
 
-        TypedExpr::LocalGet { slot, ty, .. } => {
+        TypedExpr::LocalGet { slot, ty, span } => {
             // PATH-1: a packed-array element VIEW slot read as a WHOLE value (not a `p["field"]`
             // const-offset read, which `try_lower_packed_elem_field` already intercepts upstream).
             // Materialize a fresh +1 sealed struct from the recorded `(array, index)` — the same
@@ -1239,6 +1239,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 t
             } else if let Some((sym, _)) = ctx.import_fn_slots.get(slot).cloned() {
+                if ctx.runtime_record_ret_slots.contains_key(slot) {
+                    super::runtime_ffi::reject_indirect_use(&sym, "used as a value", *span);
+                }
                 // An imported top-level function (or FFI symbol) referenced as a VALUE rather
                 // than called — e.g. passed as a `Function`-typed argument like
                 // `router.serve(3000)` (desugared to `serve(router, 3000)`) or `arr.map(imported)`.
