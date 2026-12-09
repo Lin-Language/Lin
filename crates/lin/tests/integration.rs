@@ -104,7 +104,7 @@ fn lin_cmd() -> Command {
     // Link against the debug-stripped runtime copy (see `stripped_runtime_lib`) to cut per-test
     // link time. Best-effort: absent → `lin build` falls back to the canonical archive.
     // Under `LIN_SANITIZE=address` the ASan runtime (found by `lin build`, or via an explicit
-    // `LIN_RUNTIME_LIB` in the environment) must be linked: never override it with the stripped copy.
+    // `LIN_ASAN_RUNTIME_LIB`) must be linked: never override it with the stripped copy.
     if std::env::var_os("LIN_SANITIZE").is_none() {
         if let Some(rt) = stripped_runtime_lib() {
             cmd.env("LIN_RUNTIME_LIB", rt);
@@ -49798,6 +49798,42 @@ range(0, {n}).for(i =>
         live_allocs_with_leak_runtime(&prog(240), "anon507_reads_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+/// `LIN_SANITIZE=address` must never silently link the uninstrumented runtime: with no ASan runtime
+/// found (here an explicit override at a nonexistent path, built from a temp cwd) the build fails and
+/// says how to fix it.
+#[test]
+fn test_asan_missing_runtime_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("lin_asan_missing_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("x.lin"),
+        "import { print } from \"std/io\"\nprint(\"hi\")\n",
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .env("LIN_SANITIZE", "address")
+        .env_remove("LIN_RUNTIME_LIB")
+        .env(
+            "LIN_ASAN_RUNTIME_LIB",
+            dir.join("nonexistent/liblin_runtime.a"),
+        )
+        .env("LIN_LINKER", "system")
+        .args(["build", "x.lin", "-o", "x"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to invoke lin binary");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !out.status.success(),
+        "build must fail without the ASan runtime"
+    );
+    assert!(
+        stderr.contains("scripts/build-asan-runtime.sh"),
+        "unhelpful error: {stderr}"
+    );
 }
 
 // #511: a `Named("Node") | Null` field read crossing into the expanded `Node | Null` type (the same
