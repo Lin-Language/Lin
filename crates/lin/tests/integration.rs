@@ -49616,3 +49616,56 @@ range(0, {n}).for(i => count(conv(l), 0) + count(conv(mk(i, l)), 0))
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
+
+// #511: a `Named("Node") | Null` field read crossing into the expanded `Node | Null` type (the same
+// layout) is the same pointer. The conversion table called it a fresh projection, so the exact
+// verifier saw a top-level `val q2 = q["next"]` hold a reference it never released. `conv::boundary`
+// now resolves the named layout with `Type::nullable_record_fields`, as codegen does.
+#[test]
+fn test_named_nullable_record_into_same_layout_nullable_record_is_identity() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+val mk = (i: Int32, rest: Node | Null): Node => {{ "name": "n${{i}}", "next": rest, "v": i }}
+val q: Node | Null = mk(1, mk(2, null))
+val q2 = q["next"]
+var total = 0
+range(0, {n}).for(i =>
+  val r = mk(i, mk(i + 1, null))
+  val n = r["next"]
+  total = total + (if n == null then 0 else n["v"]))
+print(if q2 == null then "nil" else q2["name"])
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["n2", "6"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "named_nr_same_a"),
+        live_allocs_with_leak_runtime(&prog(30), "named_nr_same_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
+
+// #511 / #495: the same crossing from a DIFFERENT layout (`Named("NodeR") | Null`, fields reordered,
+// into `Node | Null`) is still a fresh re-projection, owned and released by the caller.
+#[test]
+fn test_named_nullable_record_into_reordered_nullable_record_is_reprojected() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+type NodeR = {{ "v": Int32, "name": String, "next": NodeR | Null }}
+val nameOf = (n: Node | Null): String => if n == null then "nil" else n["name"]
+val mk = (i: Int32): NodeR => {{ "v": i, "name": "a${{i}}", "next": {{ "v": i + 1, "name": "b${{i}}", "next": null }} }}
+var total = 0
+range(0, {n}).for(i =>
+  val r = mk(i)
+  val s = nameOf(r["next"])
+  total = total + (if s == "nil" then 0 else 1))
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["3"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "named_nr_diff_a"),
+        live_allocs_with_leak_runtime(&prog(30), "named_nr_diff_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
