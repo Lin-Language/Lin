@@ -49309,6 +49309,100 @@ print(toString(adj[1]))
     assert_eq!(run_rc_exact(src), want);
 }
 
+/// #529 review: the record-item binding is limited to `std/array` `push`. Other `<T>(arr: T[], item: T)`
+/// generics (`append`, `prepend`, a user generic) keep `T = AnyVal`, so reading the result of a mixed
+/// array is a clean dynamic fault, not a segfault from a record-typed read of a non-record element.
+#[test]
+fn test_generic_over_an_anyval_array_and_a_record_item_stays_dynamic() {
+    for (imp, call) in [
+        ("import { append } from \"std/array\"", "append(xs, { \"a\": 1 })[0][\"a\"] * 2"),
+        ("import { prepend } from \"std/array\"", "prepend(xs, { \"a\": 1 })[1][\"a\"] * 2"),
+        ("val first = <T>(arr: T[], item: T): T => arr[0]", "first(xs, { \"a\": 1 })[\"a\"] * 2"),
+    ] {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\n{imp}\nval run = (xs: AnyVal) => print({call})\nrun([1, \"s\"])\n"
+        );
+        let err = run_expecting_fault(&src);
+        assert!(err.contains("cannot apply operator"), "{imp}: {err}");
+    }
+}
+
+/// #529 review: `push` of a record through an `AnyVal` that holds a flat scalar array (`Int32[]`,
+/// `Float64[]`) must not write a 16-byte tagged slot into the flat buffer (an ASan heap-buffer-overflow):
+/// `lin_array_push` routes a flat destination through the converting dynamic push.
+#[test]
+fn test_push_of_a_record_into_an_anyval_flat_array_is_memory_safe() {
+    let cases = [
+        ("Int32[] = [1, 2, 3]", 5, "8"),
+        ("Float64[] = [1.5, 2.5]", 3, "5"),
+    ];
+    for (decl, n, want) in cases {
+        let pushes: String = (0..n).map(|i| format!("  push(x, {{ \"to\": {i}, \"w\": {i} }})\n")).collect();
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ push, length }} from \"std/array\"\nimport {{ toString }} from \"std/string\"\nval run = (x: AnyVal) =>\n{pushes}val ys: {decl}\nrun(ys)\nprint(toString(length(ys)))\n"
+        );
+        assert_eq!(run(&src), vec![want], "{decl}");
+        assert_eq!(run_rc_exact(&src), vec![want], "{decl}");
+        if let Some(out) = run_asan_case(&src, true, false) {
+            assert_eq!(out, vec![want], "asan {decl}");
+        }
+    }
+}
+
+/// #529 review: a computed-key map literal's values are converted like a static key's (ADR-143), so an
+/// `AnyVal` value into `{ String: Int32 }` is a checked unbox.
+#[test]
+fn test_computed_key_map_literal_value_is_a_checked_unbox() {
+    let src = |arg: &str| {
+        format!(
+            "import {{ print }} from \"std/io\"\nimport {{ unwrapOr }} from \"std/object\"\nval run = (j: AnyVal, k: String) =>\n  val m: {{ String: Int32 }} = {{ [k]: j[\"a\"] }}\n  print(m[k].unwrapOr(0) * 2)\nrun({arg}, \"q\")\n"
+        )
+    };
+    assert_eq!(run(&src("{ \"a\": 21 }")), vec!["42"]);
+    let err = run_expecting_fault(&src("{ \"a\": \"str\" }"));
+    assert!(err.contains("AnyVal value used as Int32"), "{err}");
+}
+
+/// #529 review: a union target with a dynamic member (`{ "x": Int32 } | AnyVal`) takes the literal as is.
+#[test]
+fn test_literal_into_a_union_with_anyval_is_not_converted() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (j: AnyVal) =>
+  val p: { "x": Int32 } | AnyVal = { "x": j["a"] }
+  print(toString(p))
+run({ "a": 21 })
+run({ "a": "str" })
+"#;
+    assert_eq!(run(src), vec![r#"{"x": 21}"#, r#"{"x": "str"}"#]);
+}
+
+/// #529 review: a record built with a spread, or returned from an unannotated lambda, keeps its `AnyVal`
+/// field type, and the error says why and how to convert.
+#[test]
+fn test_anyval_field_outside_a_direct_literal_explains_the_rejection() {
+    let spread = r#"import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+val run = (j: AnyVal) =>
+  val base: P = { "x": 1, "y": 2 }
+  val p: P = { ...base, "x": j["a"] }
+  print(p["x"])
+run({ "a": 21 })
+"#;
+    let lambda = r#"import { print } from "std/io"
+import { map } from "std/iter"
+type P = { "x": Int32 }
+val run = (xs: AnyVal[]) =>
+  val ps: P[] = xs.map(e => { "x": e["v"] })
+  print(ps[0]["x"])
+run([{ "v": 1 }])
+"#;
+    for src in [spread, lambda] {
+        let err = run_expect_err(src);
+        assert!(err.contains("only in a record literal written directly"), "{err}");
+    }
+}
+
 
 /// #546 review: `redundant_read` must not CSE a flat `Int32 | Null` map read and a boxed read of the same key into a
 /// `Copy` (the flat decision is made before the pass; a `Copy` joins two temps of one representation).

@@ -565,13 +565,6 @@ pub(crate) fn lower_function_expr_with_id(
     } else {
         ret_type.clone()
     };
-    // A scalar numeric width change on the return path (e.g. a `Float32` body value returned
-    // where the declaration says `Float64`, or a narrower int) is a representation change codegen
-    // must materialize via fpext/fptrunc/sext (`compile_ir_coerce`'s numeric-widening arm), just
-    // like at a binding/slot store (`coerce_to_slot_type`). Without it the raw (e.g. `float`) value
-    // flowed straight into the `Return`/box site and emitted invalid LLVM (a `float` operand where
-    // the signature declares `double`). `type_repr_differs` only covers the union/Json box boundary,
-    // so the scalar-numeric case is checked separately — mirroring `coerce_to_slot_type`.
     // ADR-143: a closure declared to return a scalar or a `String` whose body is a dynamic
     // (`AnyVal`) value returns it through the boxed closure ABI, and the caller reads the box as
     // the declared type. Check the box's kind here, as a named function's return conversion does
@@ -586,6 +579,13 @@ pub(crate) fn lower_function_expr_with_id(
         let dst = inner_builder.alloc_temp(ret_type.clone());
         inner_builder.emit(Instruction::Coerce { dst, src: raw_ret, from_ty: body_ty.clone(), to_ty: ret_type.clone() });
     }
+    // A scalar numeric width change on the return path (e.g. a `Float32` body value returned
+    // where the declaration says `Float64`, or a narrower int) is a representation change codegen
+    // must materialize via fpext/fptrunc/sext (`compile_ir_coerce`'s numeric-widening arm), just
+    // like at a binding/slot store (`coerce_to_slot_type`). Without it the raw (e.g. `float`) value
+    // flowed straight into the `Return`/box site and emitted invalid LLVM (a `float` operand where
+    // the signature declares `double`). `type_repr_differs` only covers the union/Json box boundary,
+    // so the scalar-numeric case is checked separately — mirroring `coerce_to_slot_type`.
     let ret_coerced;
     // #206: an anonymous closure (uniform boxed-return ABI) whose body is an unboxed-sum value
     // returns it KEEP-PACKED: a `TaggedVal(TAG_SUMNODE)` shell over a retained node (O(1)), instead

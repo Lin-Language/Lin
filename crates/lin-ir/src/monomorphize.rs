@@ -2369,7 +2369,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     for (p, a) in params.iter().zip(args.iter()) {
                         lin_check::weak_anyval_bind(&p.ty, &a.ty(), &mut subs);
                     }
-                    {
+                    if g.origin.as_deref() == Some("std/array") && g.name == "push" {
                         let ptys: Vec<Type> = params.iter().map(|p| p.ty.clone()).collect();
                         let atys: Vec<Type> = args.iter().map(|a| a.ty()).collect();
                         lin_check::dynamic_container_record_item_bind(&ptys, &atys, &mut subs);

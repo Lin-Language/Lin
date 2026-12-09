@@ -242,6 +242,9 @@ impl Checker {
             },
             Type::Object { .. } | Type::Map { .. } if want_object => Some(target.clone()),
             Type::Array(_) | Type::FixedArray(_) if !want_object => Some(target.clone()),
+            // A union with a dynamic member (`{ "x": Int32 } | AnyVal`) takes the literal as it is:
+            // the `AnyVal` arm accepts any shape, so nothing is converted (or faulted) on the way in.
+            Type::Union(ms) if ms.iter().any(|m| crate::compat::mentions_anyval_or_typevar(m, Some(&self.env))) => None,
             Type::Union(ms) => {
                 let mut found = ms.iter().filter_map(|m| self.literal_target_shape(m, want_object, depth + 1));
                 let first = found.next()?;
@@ -293,6 +296,15 @@ impl Checker {
                         (k, v)
                     })
                     .collect();
+                // A computed key (`{ [k]: j["a"] }`) only arises in a map literal: its value goes to
+                // the map's value slot like a static key's.
+                let computed_fields = match value_slot {
+                    Some(slot) => computed_fields
+                        .into_iter()
+                        .map(|(k, v)| (k, self.coerce_literal_part(v, slot, depth)))
+                        .collect(),
+                    None => computed_fields,
+                };
                 TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span }
             }
             TypedExpr::MakeArray { elements, spreads, ty, span } => {

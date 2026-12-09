@@ -513,6 +513,9 @@ impl Checker {
                             if is_sort_key_checked(path, &binding.name) {
                                 self.sort_key_slots.insert(slot);
                             }
+                            if path == "std/array" && binding.name == "push" {
+                                self.std_push_slots.insert(slot);
+                            }
                             import_slots.push(ImportSlot {
                                 name: binding.name.clone(),
                                 slot,
@@ -572,6 +575,9 @@ impl Checker {
                     }
                     if is_sort_key_checked(path, &binding.name) {
                         self.sort_key_slots.insert(slot);
+                    }
+                    if path == "std/array" && binding.name == "push" {
+                        self.std_push_slots.insert(slot);
                     }
                     // Record this binding's origin so a later `replace <local_name> = ...`
                     // (ADR-046) can resolve the imported export it targets.

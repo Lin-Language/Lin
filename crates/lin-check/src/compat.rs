@@ -758,6 +758,15 @@ fn explain_walk(
                     ));
                     return;
                 }
+                if !exact_literal && value_fields.contains_key(k) && anyval_into_concrete(&value_field_ty, tf, env) {
+                    // ADR-143: only a record literal written where the type is expected
+                    // converts its `AnyVal` fields (a checked unbox); one built with a spread,
+                    // or returned from an unannotated lambda, keeps the `AnyVal` field type.
+                    out.push(format!(
+                        "field \"{k}\" is `{value_field_ty}` but `{tf}` is expected: an `AnyVal` field is converted (checked at run time) only in a record literal written directly where the record type is expected, not one built with a `...spread` or returned from a lambda without a return type; bind the value to a typed `val` first (e.g. `val {k}: {tf} = v`) or annotate the lambda's return type"
+                    ));
+                    return;
+                }
                 if !is_compatible_env(&value_field_ty, tf, env, lenient_json, &mut 0) {
                     if !value_fields.contains_key(k) {
                         out.push(format!(

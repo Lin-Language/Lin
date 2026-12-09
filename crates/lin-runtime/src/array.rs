@@ -696,6 +696,17 @@ pub unsafe extern "C" fn lin_array_push(arr: *mut LinArray, elem_ptr: *const u8,
         (*arr).len = len + 1;
         return;
     }
+    // A FLAT scalar destination (`elem_tag` a scalar `TAG_*`): its slots are raw 1-8 byte values,
+    // not 16-byte tagged elements, so the tagged write below would overflow the buffer. It is
+    // reached when an `AnyVal` array is handed to a typed push (`push(anyval, record)`, ADR-143).
+    // Convert like the dynamic push does, then drop the moved-in reference (a flat slot keeps
+    // only a scalar).
+    if flat_elem_size_align((*arr).elem_tag).0 != std::mem::size_of::<LinArrayElem>() {
+        let tv = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: *(elem_ptr as *const u64) };
+        lin_push_dyn(arr, &tv);
+        crate::tagged::release_tagged_payload_pub(&tv);
+        return;
+    }
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {

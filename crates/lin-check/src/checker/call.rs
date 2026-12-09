@@ -1225,7 +1225,7 @@ impl Checker {
                 for (p, a) in params.iter().zip(typed_args.iter()) {
                     weak_anyval_bind(p, &a.ty(), &mut subs);
                 }
-                {
+                if matches!(&typed_func, TypedExpr::LocalGet { slot, .. } if self.std_push_slots.contains(slot)) {
                     let arg_tys: Vec<Type> = typed_args.iter().map(|a| a.ty()).collect();
                     super::helpers::dynamic_container_record_item_bind(&params, &arg_tys, &mut subs);
                 }
