@@ -7611,7 +7611,7 @@ print(toString(app((b: Boolean): Boolean => !b, true)))
     want.push("false".into());
     assert_eq!(out, want);
     let ir = build_ir(src);
-    assert!(ir.contains("define internal ptr @\"app$String") || ir.contains("@\"app$String"),
+    assert!(ir.contains("define internal ptr @\"app$String"),
         "later type instantiations must still specialise");
 }
 
@@ -7664,6 +7664,41 @@ print(toString(firstWhere([1, 3, 6], (x: Int32): Boolean => x > 2)))
     let ir = build_ir(&main);
     assert!(ir.contains("@\"firstWhere$Int32__cb"), "imported generic forwarding to find must be devirtualised");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_devirt_keeps_tail_recursion_loops() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+val inc = (v: Int64): Int64 => v + 1
+val dbl = (v: Int64): Int64 => v * 2
+val applyN = (f: (Int64) => Int64, n: Int64): Int64 =>
+  val loop = (i: Int64, acc: Int64): Int64 =>
+    if i >= n then acc else loop(i + 1, f(acc) % 1000003)
+  loop(0, 1)
+val go = (f: (Int64) => Int64, g: (Int64) => Int64, n: Int64, acc: Int64): Int64 =>
+  if n <= 0 then acc else go(g, f, n - 1, f(acc) % 1000003)
+val skip = (f: (Int64) => Int64, n: Int64, acc: Int64): Int64 =>
+  if n <= 0 then acc else skip(dbl, n - 1, f(acc) % 1000003)
+print(toString(applyN(inc, 10000000)))
+print(toString(go(inc, dbl, 5000000, 1)))
+print(toString(skip(inc, 5000000, 1)))
+range(0, 1).for(i => print(toString(i)))
+"#);
+    assert_eq!(out, vec!["999974", "31248", "395509", "0"]);
+}
+
+#[test]
+fn test_anon_layout_spec_body_with_lambda_callback() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val app = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
+val area = (p: { "w": Int32, "h": Int32 }): Int32 => app((v: Int32): Int32 => v * 2, p["w"] * p["h"])
+val big = { "w": 3, "h": 4, "name": "x" }
+print(toString(area(big)))
+"#);
+    assert_eq!(out, vec!["24"]);
 }
 
 #[test]

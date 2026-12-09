@@ -1145,6 +1145,7 @@ fn monomorphize_inner(
     let mut materialized: Vec<TypedStmt> = Vec::new();
     // Coverage attribution for cross-module specializations: spec slot → origin module path.
     let mut spec_origins: HashMap<usize, String> = HashMap::new();
+    loop {
     while let Some(key) = state.worklist.pop() {
         let (generic_slot, spec_slot, spec_name, subs, callback_devirt) = {
             let info = &state.specs[&key];
@@ -1189,7 +1190,7 @@ fn monomorphize_inner(
         // reaches into the nested `item => …f…` closure passed to `lin_while`: rewriting `f`→`L`
         // there removes `f` from that closure's capture set (it now names a top-level symbol).
         if let Some(cb) = &callback_devirt {
-            apply_callback_devirt(&mut func, cb, &mut state);
+            apply_callback_devirt(&mut func, cb, generic_slot, &mut state);
         }
         // Re-monomorphize calls inside the now-concrete body (worklist fixpoint). The calls in a
         // re-homed body were checked in its ORIGIN module (stdlib bodies with `lenient_json`), so
@@ -1263,7 +1264,11 @@ fn monomorphize_inner(
             rehome_imported_body(&mut func, origin_path, &mut state);
         }
         // Re-run the call rewriter so any generic calls inside the specialised body are handled.
+        state.current_source = Some(fn_slot);
+        state.current_origin = origin.clone();
         rewrite_expr(&mut func, &mut state);
+        state.current_source = None;
+        state.current_origin = None;
         let ty = func.ty();
         materialized.push(TypedStmt::Val {
             slot: spec_slot,
@@ -1273,6 +1278,10 @@ fn monomorphize_inner(
             annotated: false,
             span,
         });
+    }
+    if state.worklist.is_empty() && state.anon_worklist.is_empty() {
+        break;
+    }
     }
 
     materialized.append(&mut state.lifted_callbacks);
@@ -1737,7 +1746,7 @@ fn rehome_imported_body(func: &mut TypedExpr, origin_path: &str, state: &mut Mon
 /// arity (a predicate `(T) => Boolean` passed where the body calls `f(item, idx)`). References inside
 /// the nested `item => …f…` closure are rewritten too, and `f` drops out of that closure's capture
 /// set — it now names a top-level symbol, not a captured slot, so the per-element call lowers Direct.
-fn apply_callback_devirt(func: &mut TypedExpr, cb: &CallbackDevirt, state: &MonoState<'_>) {
+fn apply_callback_devirt(func: &mut TypedExpr, cb: &CallbackDevirt, self_slot: usize, state: &MonoState<'_>) {
     let TypedExpr::Function { params, body, .. } = func else { return };
     let Some(cb_param) = params.get(cb.param_index) else { return };
     let cb_slot = cb_param.slot;
@@ -1746,20 +1755,50 @@ fn apply_callback_devirt(func: &mut TypedExpr, cb: &CallbackDevirt, state: &Mono
         None => return,
     };
     devirt_walk(body, cb_slot, cb.l_slot, &l_ty, cb.l_arity);
-    clear_diverging_tail_calls(body, cb);
+    clear_diverging_tail_calls(body, cb, self_slot);
 }
 
 /// A self-recursive tail call is compiled as a jump back to the function's entry with the callback
-/// parameter overwritten. The devirtualised body no longer reads that parameter, so a tail call that
-/// passes anything other than the substituted function must be an ordinary call.
-fn clear_diverging_tail_calls(expr: &mut TypedExpr, cb: &CallbackDevirt) {
-    if let TypedExpr::Call { args, is_tail, .. } = expr {
+/// parameter overwritten. The devirtualised body no longer reads that parameter, so a tail call of
+/// `self_slot` that passes anything other than the substituted function must be an ordinary call.
+/// Nested functions have their own tail positions and are left alone.
+fn clear_diverging_tail_calls(expr: &mut TypedExpr, cb: &CallbackDevirt, self_slot: usize) {
+    if let TypedExpr::Call { func, args, is_tail, .. } = expr {
+        let self_call = matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if *slot == self_slot);
         let keeps = matches!(args.get(cb.param_index), Some(TypedExpr::LocalGet { slot, .. }) if *slot == cb.l_slot);
-        if *is_tail && !keeps {
+        if *is_tail && self_call && !keeps {
             *is_tail = false;
         }
     }
-    for_each_child_mut(expr, &mut |c| clear_diverging_tail_calls(c, cb));
+    for_each_child_mut(expr, &mut |c| {
+        if !matches!(c, TypedExpr::Function { .. }) {
+            clear_diverging_tail_calls(c, cb, self_slot);
+        }
+    });
+}
+
+/// True when every self tail call of `self_slot` in `body` (outside nested functions) passes each
+/// function-typed parameter through unchanged; otherwise a clone with one callback fixed would
+/// turn that loop into ordinary recursion between specialisations.
+fn self_tail_calls_forward_callbacks(body: &TypedExpr, self_slot: usize, params: &[TypedParam]) -> bool {
+    if let TypedExpr::Call { func, args, is_tail: true, .. } = body {
+        if matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if *slot == self_slot) {
+            let forwarded = params.iter().enumerate().all(|(i, p)| {
+                !matches!(p.ty, Type::Function { .. })
+                    || matches!(args.get(i), Some(TypedExpr::LocalGet { slot, .. }) if *slot == p.slot)
+            });
+            if !forwarded {
+                return false;
+            }
+        }
+    }
+    let mut ok = true;
+    for_each_child(body, &mut |c| {
+        if ok && !matches!(c, TypedExpr::Function { .. }) {
+            ok = self_tail_calls_forward_callbacks(c, self_slot, params);
+        }
+    });
+    ok
 }
 
 /// Recursive worker for `apply_callback_devirt`. Rewrites `LocalGet{cb_slot}` → `LocalGet{l_slot}`,
@@ -2593,7 +2632,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // (the boxed-fallback routing below takes priority); a field/index callback, a
                     // capturing closure, or an inline lambda is not a bare no-capture-fn `LocalGet`,
                     // so it stays on the closure-indirect path.
-                    let callback_devirt = find_callback_devirt(&params, &body, state.generics.get(&gslot).and_then(|g| g.origin.clone()).as_deref(), args, &subs, state);
+                    let callback_devirt = find_callback_devirt(&params, &body, gslot, state.generics.get(&gslot).and_then(|g| g.origin.clone()).as_deref(), args, &subs, state);
 
                     // `std/object`'s callback `entries(map, f)` over a typed `{ K: V }` map: keep the
                     // call on the imported generic symbol (`std_object_entries…`) instead of
@@ -3004,11 +3043,15 @@ fn is_callback_intrinsic(name: &str) -> bool {
 fn find_callback_devirt(
     params: &[TypedParam],
     body: &TypedExpr,
+    self_slot: usize,
     origin: Option<&str>,
     args: &[TypedExpr],
     subs: &HashMap<u32, Type>,
     state: &MonoState<'_>,
 ) -> Option<CallbackDevirt> {
+    if origin.is_none() && !self_tail_calls_forward_callbacks(body, self_slot, params) {
+        return None;
+    }
     params.iter().enumerate().find_map(|(i, p)| {
         if !matches!(p.ty, Type::Function { .. }) || !callback_param_is_called(body, p.slot, origin, state) {
             return None;
@@ -3098,7 +3141,7 @@ fn lift_capture_free_callback(
     subs: &HashMap<u32, Type>,
     state: &mut MonoState<'_>,
 ) -> Option<CallbackDevirt> {
-    if let Some(cb) = find_callback_devirt(params, body, origin, args, subs, state) {
+    if let Some(cb) = find_callback_devirt(params, body, gslot, origin, args, subs, state) {
         return Some(cb);
     }
     if state.current_source == Some(gslot)
@@ -3128,7 +3171,7 @@ fn lift_capture_free_callback(
             *n = Some(name.clone());
         }
         state.no_capture_fn_slots.insert(slot, lam_ty.clone());
-        match find_callback_devirt(params, body, origin, args, subs, state) {
+        match find_callback_devirt(params, body, gslot, origin, args, subs, state) {
             Some(cb) if cb.param_index == i => {
                 state.lifted_slots.insert(slot);
                 if let Some(path) = &state.current_origin {
