@@ -513,16 +513,51 @@ pub fn nullable_record_target_is_identity(src: &crate::repr::Repr, to: &Type) ->
 }
 
 /// Whether a crossing the type table calls a fresh projection (`SealedRecordBox`, `NullableRecordProject`,
-/// `SumReproject`) really builds a new +1 value for a source of representation `src`. The first repr-dependent
-/// conversion codegen tries decides: none (the type-driven cascade builds the value), a sum target
-/// (`sumnode_project_from_boxed`), or a nullable record target that re-projects. Every other repr conversion may
-/// carry the same pointer (a no-op sum carry, a nullable record re-typed, a boxed passthrough), so it is not modelled.
+/// `SumReproject`, `NullableSumConv`) really builds a new +1 value for a source of representation `src`. The first
+/// repr-dependent conversion codegen tries decides: none (the type-driven cascade builds the value), a sum target
+/// (`sumnode_project_from_boxed`), a nullable record target that re-projects, a nullable sum target that projects
+/// (`conv_nullable_sum_target`), or a `*SumNode` source materialised or re-projected out of its node
+/// (`conv_sumnode_source`). Every other repr conversion may carry the same pointer (a no-op sum carry, a nullable
+/// record re-typed, a boxed passthrough), so it is not modelled.
 pub fn repr_projection_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type) -> bool {
     match repr_conversions(src, from, to).first() {
         None | Some(ReprConv::SumTarget) => true,
         Some(ReprConv::NullableRecordTarget) => !matches!(from, Type::Null) && !nullable_record_target_is_identity(src, to),
+        Some(ReprConv::NullableSumTarget) => nullable_sum_target_is_fresh(src, from, to),
+        Some(ReprConv::SumNodeSource) => sumnode_source_is_fresh(src, to),
         Some(_) => false,
     }
+}
+
+/// `conv_nullable_sum_target`: the same pointer for a `*SumNode` of the destination's tag layout, the recursive `Named`
+/// alias or `Null`; every other source (a boxed union / generic, an unsealed object, a sealed variant, a node of another
+/// layout) is projected into a fresh +1 node (or null), the source only read.
+fn nullable_sum_target_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type) -> bool {
+    let Some(to_sum) = crate::repr::nullable_sum(to) else { return false };
+    !matches!(from, Type::Null | Type::Named(_)) && !src.sumnode_sum_ty().is_some_and(|s| Type::same_sum_tags(s, &to_sum))
+}
+
+/// `conv_sumnode_source` into a map, an unsealed object, a boxed union / generic or a sum of another tag layout: the
+/// node is materialised (and re-projected or boxed) into a fresh +1 value, the node only read. The same sum is carried
+/// as is; a sealed variant target is not modelled here.
+fn sumnode_source_is_fresh(src: &crate::repr::Repr, to: &Type) -> bool {
+    let Some(sum) = src.sumnode_sum_ty() else { return false };
+    if to == sum || crate::repr::sealed_fields(to).is_some() {
+        return false;
+    }
+    matches!(to, Type::Map { .. } | Type::Object { sealed: false, .. } | Type::TypeVar(_))
+        || lin_check::classify::classify(to).is_boxed_union_codegen()
+        || (crate::repr::sum_type_eligible(to) && !Type::same_sum_tags(sum, to))
+}
+
+/// `Named("T") -> T` (a sealed record): the type table calls it the identity (the same struct pointer), but codegen
+/// always hands back a fresh +1. A `Named` value the repr pass holds BOXED (an element read out of a `T[]` with boxed
+/// elements) goes through the type-driven cascade, `sealed_project_from_hint`, which builds a fresh struct or retains the
+/// record a `TAG_RECORD` box holds. A source that is already the raw struct pointer gets the identity plus a retain
+/// (the `Coerce` arm of `compile_module_from_ir`). Either way the source keeps its own reference. (Codegen's identity checker
+/// exempts the crossing for this reason.)
+pub fn named_record_projection_is_fresh(from: &Type, to: &Type) -> bool {
+    matches!(from, Type::Named(_)) && crate::repr::sealed_fields(to).is_some()
 }
 
 /// Whether a crossing from a raw nullable record or a raw nullable sum node (by the source's representation `src`) into a

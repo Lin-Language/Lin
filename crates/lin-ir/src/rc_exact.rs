@@ -157,7 +157,21 @@ pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, 
 
 /// A temp the model gives a count: a concrete refcounted value or a boxed union / `AnyVal` box.
 fn is_tracked_ty(ty: &Type) -> bool {
-    is_concrete_rc_ty(ty) || (lin_check::classify::classify(ty).is_boxed_union() && !crate::repr::sum_type_eligible(ty) && !crate::repr::is_named_nullable_union(ty))
+    counted_rc_ty(ty)
+        || (lin_check::classify::classify(ty).is_boxed_union() && !crate::repr::sum_type_eligible(ty) && !crate::repr::is_named_nullable_union(ty))
+        || named_nullable_is_boxed(ty)
+}
+
+/// A refcounted pointer counted directly (not a `TaggedVal*` box): `is_concrete_rc_ty`, plus the raw form of a
+/// `Named("T") | Null` (`classify::named_nullable_is_raw`), which is the same nullable `*T` as an inline `T | Null`.
+pub(crate) fn counted_rc_ty(ty: &Type) -> bool {
+    is_concrete_rc_ty(ty) || lin_check::classify::named_nullable_is_raw(ty)
+}
+
+/// The boxed form of a `Named("T") | Null` whose `T` does not resolve to a sealed record (#181): a `TaggedVal*` box,
+/// tracked like any boxed union (only where the repr pass holds it boxed, see [`is_tracked_temp`]).
+fn named_nullable_is_boxed(ty: &Type) -> bool {
+    crate::repr::is_named_nullable_union(ty) && !lin_check::classify::named_nullable_is_raw(ty)
 }
 
 /// A temp the model gives a count: its type is tracked and, for a union-shaped type, the temp really is
@@ -168,6 +182,10 @@ pub(crate) fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
     if is_concrete_rc_ty(&ty) {
         return true;
     }
+    // the raw `Named("T") | Null` (its alias resolves to a sealed record): counted like an inline `T | Null`
+    if lin_check::classify::named_nullable_is_raw(&ty) {
+        return true;
+    }
     // A boxed union of only scalars, literals and `Null` is tracked too: its payload needs no release, but its box is a
     // fresh 16-byte shell unless the scalar is in the small-int cache (`lin_box_int32`). A flat `Scalar | Null`
     // (`Repr::FlatNullable`) has no box at all.
@@ -175,7 +193,7 @@ pub(crate) fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
 }
 
 fn is_heap(func: &LinFunction, t: Temp) -> bool {
-    func.temp_types.get(&t).map(|ty| is_concrete_rc_ty(ty)).unwrap_or(false)
+    func.temp_types.get(&t).map(counted_rc_ty).unwrap_or(false)
 }
 
 // ---- alias classes ----------------------------------------------------------------------------
@@ -230,7 +248,10 @@ fn build_classes(func: &LinFunction) -> Classes {
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => c.union(*dst, *src),
                 Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if (conv::aliases_source(from_ty, to_ty) && is_tracked_ty(from_ty) && is_tracked_ty(to_ty))
+                    if (conv::aliases_source(from_ty, to_ty)
+                        && is_tracked_ty(from_ty)
+                        && is_tracked_ty(to_ty)
+                        && !conv::named_record_projection_is_fresh(from_ty, to_ty))
                         || boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
                 {
                     c.union(*dst, *src)
@@ -411,7 +432,7 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
     // reference across the call; a callee that keeps a callback retains it first).
     let mut init = State::new();
     for (t, ty) in &func.params {
-        if is_tracked_ty(ty) && (is_concrete_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
+        if is_tracked_ty(ty) && (counted_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
             init.insert(cx.rep(*t), Acct::View(0));
         }
     }
@@ -469,7 +490,7 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
         let _ = run_block(&cx, func.block(bid).unwrap(), st, &mut sink);
     }
     for (t, ty) in &func.temp_types {
-        if is_concrete_rc_ty(ty) {
+        if counted_rc_ty(ty) {
             classes_seen.insert(cx.rep(*t));
         }
     }
@@ -538,7 +559,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // A merged boxed union is not followed through the merge: codegen forwards or clones
                     // the box per path (the lowerer then clones before returning), so the count of the
                     // merge box is not an IR fact. The incoming that was moved in is simply dropped.
-                    let merge_box = !is_concrete_rc_ty(&ty_of(cx.func, *dst));
+                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst));
                     results.push((*dst, if merge_box { None } else { given }, if moved { Some(r) } else { None }));
                 }
                 None => results.push((*dst, None, None)),
@@ -794,7 +815,7 @@ fn consume_if_tracked(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink
     let r = cx.rep(t);
     let last = matches!(st.get(&r), Some(Acct::Held(1)));
     take(cx, st, t, block, sink, what, false);
-    if last && !is_concrete_rc_ty(&ty) {
+    if last && !counted_rc_ty(&ty) {
         st.insert(r, Acct::Shell);
     }
 }
@@ -809,6 +830,10 @@ fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option
     // not follow yet: a conversion out of or into one is not tracked.
     if !is_tracked_ty(to) || crate::repr::sum_type_eligible(from) || crate::lower::is_nullable_sum(from) || crate::lower::is_nullable_sum(to) {
         return None;
+    }
+    // a `Named("T")` projected into its sealed record: a fresh +1 the table calls the identity (as `rc_insert` models it)
+    if conv::named_record_projection_is_fresh(from, to) {
+        return Some(Acct::Held(1));
     }
     if conv::aliases_source(from, to) {
         return None; // an alias class (identity, or a sealed array passed through as an `AnyVal[]`)
@@ -1510,6 +1535,24 @@ mod tests {
             arr_ty(),
         );
         assert!(run(&f).is_empty(), "{:?}", run(&f));
+    }
+
+    #[test]
+    fn a_named_nullable_is_boxed_only_when_its_alias_is_not_a_sealed_record() {
+        // `Named("T") | Null` is the raw nullable `*T` when `T` is a registered sealed record alias (#181), and a
+        // `TaggedVal*` box otherwise. Only the boxed form is tracked as a box; the raw form is counted directly.
+        let rec = Type::Object { fields: [("v".to_string(), Type::Int32)].into_iter().collect(), sealed: true, name: None };
+        assert!(Type::register_record_alias("RcExactRawRec", &rec));
+        let raw = Type::Union(vec![Type::Named("RcExactRawRec".into()), Type::Null]);
+        let boxed = Type::Union(vec![Type::Named("RcExactUnregistered".into()), Type::Null]);
+        assert!(!named_nullable_is_boxed(&raw));
+        assert!(counted_rc_ty(&raw));
+        assert!(named_nullable_is_boxed(&boxed));
+        assert!(!counted_rc_ty(&boxed));
+        assert!(is_tracked_ty(&raw) && is_tracked_ty(&boxed));
+        // neither is a plain record or a non-nullable alias
+        assert!(!named_nullable_is_boxed(&rec));
+        assert!(!named_nullable_is_boxed(&Type::Named("RcExactRawRec".into())));
     }
 
     #[test]
