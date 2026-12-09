@@ -50254,3 +50254,37 @@ print(j)
     };
     assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
 }
+
+/// #507 re-review: a write into a nested field of an anon-layout specialisation's result was lost. The
+/// packed child converted into the caller's open slot (`{ "x": <open> }`, `<open>[]`) was boxed by
+/// pointer as a `TAG_RECORD`, which every read unboxes into a fresh copy, so `w["x"]["b"] = 9` wrote
+/// to the copy. The child is now materialised into a real map. Wider and exact-layout arguments.
+const ANON_SPEC_NESTED_WRITE_507: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val wrapO = (o: { "b": Int32 }) => { "x": o }
+val wrapA = (o: { "b": Int32 }) => [o]
+val w = wrapO({ "b": 1, "a": "s" })
+w["x"]["b"] = 9
+print(toString(w["x"]["b"]))
+val w2 = wrapO({ "b": 1 })
+w2["x"]["b"] = 8
+print(toString(w2["x"]["b"]))
+val a = wrapA({ "b": 1, "a": "s" })
+a[0]["b"] = 7
+print(toString(a[0]["b"]))
+val a2 = wrapA({ "b": 1 })
+a2[0]["b"] = 6
+print(toString(a2[0]["b"]))
+print(toString(w))
+print(toString(a))
+"#;
+
+#[test]
+fn test_anon_layout_specialisation_nested_write_into_result() {
+    let expected = vec!["9", "8", "7", "6", r#"{"x": {"b": 9, "a": "s"}}"#, r#"[{"b": 7, "a": "s"}]"#];
+    assert_eq!(run(ANON_SPEC_NESTED_WRITE_507), expected);
+    assert_eq!(run_env(ANON_SPEC_NESTED_WRITE_507, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(ANON_SPEC_NESTED_WRITE_507, true, true) {
+        assert_eq!(output, expected);
+    }
+}

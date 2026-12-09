@@ -1196,6 +1196,12 @@ impl<'ctx> Codegen<'ctx> {
             if matches!(to_ty, Type::Array(e) if matches!(e.as_ref(), Type::TypeVar(_))) {
                 return val;
             }
+            // An array of OPEN records (`{ "b": Int32 }[]`, an anon-layout specialisation's packed
+            // `[o]` returned to an open-typed caller, #507): every element becomes a map, so a nested
+            // write (`a[0]["b"] = 7`) reaches the element itself.
+            if matches!(to_ty, Type::Array(e) if matches!(e.as_ref(), Type::Object { sealed: false, .. }) && Self::sealed_fields(e).is_none()) {
+                return self.sealed_array_to_map_array(val, from_ty);
+            }
             // Non-union target (a plain `Object[]` Json array): materialize to the tagged view.
             return self.sealed_array_to_tagged(val, from_ty);
         }

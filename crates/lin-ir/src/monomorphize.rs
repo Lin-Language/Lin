@@ -1463,9 +1463,16 @@ fn monomorphize_inner(
             rename_inner_fns(body, inner_suffix);
         }
         // Re-run the call rewriter so any generic calls inside the specialised body are handled.
+        // A re-homed body's calls were checked in its ORIGIN module: merge their argument bindings
+        // under that module's `lenient_json`, as the generic drain does.
+        state.lenient_json = match &origin {
+            Some(path) => state.imports.get(path).map_or(module_lenient, |m| m.lenient_json),
+            None => module_lenient,
+        };
         state.in_anon_spec = true;
         rewrite_expr(&mut func, &mut state);
         state.in_anon_spec = false;
+        state.lenient_json = module_lenient;
         let ty = func.ty();
         materialized.push(TypedStmt::Val {
             slot: spec_slot,

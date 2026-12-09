@@ -1419,20 +1419,13 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) || sum_read_out_of_non_sum(result_ty, obj_ty, field) {
                 return vec![];
             }
-<<<<<<< HEAD
-            if crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) {
-                return one(*dst, Def::Owned);
-            }
-            if is_rc(func, *object) { one(*dst, Def::View(*object)) } else { one(*dst, Def::RetainAtDef) }
-=======
-            if crate::rc_exact::field_get_fresh(func, *object, field) {
+            if crate::rc_exact::field_get_fresh(func, *object, field) || crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) {
                 one(*dst, Def::Owned)
             } else if is_rc(func, *object) {
                 one(*dst, Def::View(*object))
             } else {
                 one(*dst, Def::RetainAtDef)
             }
->>>>>>> origin/master
         }
         SealedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } | BoxedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } => {
             if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *array)) || sum_read_out_of_non_sum(result_ty, arr_ty, field) {

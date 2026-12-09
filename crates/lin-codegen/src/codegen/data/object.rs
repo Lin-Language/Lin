@@ -1100,16 +1100,20 @@ impl<'ctx> Codegen<'ctx> {
                     return (v, src_fty, false);
                 }
                 // A packed child record into an UNSEALED object slot (a tagged slot: `{ "x": { "b" } }`
-                // re-projected to `{ "x": <open { "b": Int32 }> }`, #507) is read RAW at its own type too:
-                // the tagged-slot store boxes it by pointer as `TAG_RECORD`. Read at the slot's type, the
-                // packed pointer was boxed as a `TAG_MAP` and then released as a map.
+                // re-projected to `{ "x": <open { "b": Int32 }> }`, #507) is MATERIALISED into the map the
+                // slot holds: a fresh +1 the store moves in. Read at the slot's type, the packed pointer
+                // was boxed as a `TAG_MAP` and released as a map (a UAF). Boxed by pointer as a
+                // `TAG_RECORD` instead, every read of the slot unboxes it into a fresh copy, so a nested
+                // write (`w["x"]["b"] = 9`) landed on the copy and was lost.
                 if !record_slot
                     && matches!(fty, Type::Object { sealed: false, .. })
                     && Self::field_slot(fty).is_tagged()
                     && Self::sealed_scalar_fields(&src_fty).is_some()
                 {
-                    let v = self.sealed_field_get(*obj, k, src_fields, &src_fty);
-                    return (v, src_fty, false);
+                    let child = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    let child_fields = Self::sealed_scalar_fields(&src_fty).cloned().unwrap();
+                    let map = self.sealed_materialize_to_map(child, &child_fields);
+                    return (map, fty.clone(), true);
                 }
                 // A nested NULLABLE record of another layout (the `next` of a reordered recursive
                 // list, #501) cannot be reinterpreted either: read the raw pointer at its source type

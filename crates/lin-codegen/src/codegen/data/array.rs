@@ -621,6 +621,47 @@ impl<'ctx> Codegen<'ctx> {
             .try_as_basic_value().unwrap_basic()
     }
 
+    /// [`Self::sealed_array_to_tagged`] for an array of OPEN records: each `TAG_RECORD` element of the
+    /// fresh tagged copy is replaced by a `TAG_MAP` of its fields. A `TAG_RECORD` element read at an
+    /// open type is unboxed into a fresh map on every read (`lin_union_force_to_map`), so a write
+    /// through one (`a[0]["b"] = 7`) was made to a copy and lost (#507).
+    pub(crate) fn sealed_array_to_map_array(&mut self, arr: BasicValueEnum<'ctx>, arr_ty: &Type) -> BasicValueEnum<'ctx> {
+        let tagged = self.sealed_array_to_tagged(arr, arr_ty);
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let void_ty = self.context.void_type();
+        let len_fn = self.get_or_declare_fn("lin_array_length", i64_ty.fn_type(&[ptr_ty.into()], false));
+        let get_fn = self.get_or_declare_fn("lin_array_get", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        let to_map_fn = self.get_or_declare_fn("lin_union_force_to_map", ptr_ty.fn_type(&[ptr_ty.into()], false));
+        let set_fn = self.get_or_declare_fn("lin_array_set", void_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+        let free_box = self.get_or_declare_fn("lin_tagged_free_box", void_ty.fn_type(&[ptr_ty.into()], false));
+        let len = self.builder.call(len_fn, &[tagged.into()], "smap_len").try_as_basic_value().unwrap_basic().into_int_value();
+        let idx_slot = self.builder.alloca(i64_ty, "smap_i");
+        self.builder.store(idx_slot, i64_ty.const_zero());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let head = self.context.append_basic_block(llvm_fn, "smap_head");
+        let body = self.context.append_basic_block(llvm_fn, "smap_body");
+        let done = self.context.append_basic_block(llvm_fn, "smap_done");
+        self.builder.unconditional_branch(head);
+        self.builder.position_at_end(head);
+        let i = self.builder.load(i64_ty, idx_slot, "smap_iv").into_int_value();
+        let cond = self.builder.int_compare(IntPredicate::SLT, i, len, "smap_cond");
+        self.builder.conditional_branch(cond, body, done);
+        self.builder.position_at_end(body);
+        // The slot (borrowed) -> a fresh +1 map; `lin_array_set` releases the record the slot held and
+        // takes the map's reference from the copied box, whose shell is then freed.
+        let elem = self.builder.call(get_fn, &[tagged.into(), i.into()], "smap_elem").try_as_basic_value().unwrap_basic();
+        let map = self.builder.call(to_map_fn, &[elem.into()], "smap_map").try_as_basic_value().unwrap_basic();
+        let boxed = self.builder.call(self.rt.box_map, &[map.into()], "smap_box").try_as_basic_value().unwrap_basic();
+        self.builder.call(set_fn, &[tagged.into(), i.into(), boxed.into()], "");
+        self.builder.call(free_box, &[boxed.into()], "");
+        let next = self.builder.int_add(i, i64_ty.const_int(1, false), "smap_next");
+        self.builder.store(idx_slot, next);
+        self.builder.unconditional_branch(head);
+        self.builder.position_at_end(done);
+        tagged
+    }
+
     /// Load element `idx` of a packed sealed-record array as an owned (+1) sealed struct pointer.
     ///
     /// Dispatches on the runtime `elem_tag` (byte at arr+4):

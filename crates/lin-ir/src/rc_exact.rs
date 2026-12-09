@@ -913,7 +913,7 @@ fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, Hash
     let mut made: HashSet<Temp> = HashSet::new();
     for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         match i {
-            Instruction::FieldGet { dst, object, field, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, field) => views.push((*dst, *object)),
+            Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, field) && !tagged_open_object_field_read(obj_ty, field, result_ty) => views.push((*dst, *object)),
             Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } if is_tracked_temp(func, *dst) => views.push((*dst, *array)),
             Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if is_tracked_temp(func, *dst) && !index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => views.push((*dst, *object)),
             Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } => {
@@ -1192,11 +1192,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
 
             // ---- borrowed reads ----
-<<<<<<< HEAD
-            Instruction::FieldGet { dst, obj_ty, field, result_ty, .. } if tagged_open_object_field_read(obj_ty, field, result_ty) => {
-=======
-            Instruction::FieldGet { dst, object, field, .. } if field_get_fresh(func, *object, field) => {
->>>>>>> origin/master
+            Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. }
+                if field_get_fresh(func, *object, field) || tagged_open_object_field_read(obj_ty, field, result_ty) =>
+            {
                 if is_tracked_temp(func, *dst) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                 }

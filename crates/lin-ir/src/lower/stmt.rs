@@ -344,6 +344,9 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     // a sealed-record element of a boxed array / tuple is projected into a fresh +1 struct by codegen: the
                     // binding owns it (#368: `([a, b]: [P, P]) =>` leaked both records)
                     builder.register_owned(dst, field_ty.clone());
+                } else if crate::rc_exact::array_open_object_elem_read(&arr_obj_ty, field_ty) {
+                    // an open-object element is unboxed into a fresh +1 map (#507)
+                    builder.register_owned(dst, field_ty.clone());
                 }
                 builder.slots.insert(*binding_slot, dst);
                 publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
