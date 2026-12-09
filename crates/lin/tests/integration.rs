@@ -7537,6 +7537,136 @@ print(toString(shortCb((a: Int64, b: Int64): Int64 => a - b, 9)))
 }
 
 #[test]
+fn test_lambda_callback_specs_do_not_consume_type_budget() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val app = <T>(f: (T) => T, x: T): T => f(x)
+print(toString(app((v: Int32): Int32 => v + 0, 1)))
+print(toString(app((v: Int32): Int32 => v + 1, 1)))
+print(toString(app((v: Int32): Int32 => v + 2, 1)))
+print(toString(app((v: Int32): Int32 => v + 3, 1)))
+print(toString(app((v: Int32): Int32 => v + 4, 1)))
+print(toString(app((v: Int32): Int32 => v + 5, 1)))
+print(toString(app((v: Int32): Int32 => v + 6, 1)))
+print(toString(app((v: Int32): Int32 => v + 7, 1)))
+print(toString(app((v: Int32): Int32 => v + 8, 1)))
+print(toString(app((v: Int32): Int32 => v + 9, 1)))
+print(toString(app((v: Int32): Int32 => v + 10, 1)))
+print(toString(app((v: Int32): Int32 => v + 11, 1)))
+print(toString(app((v: Int32): Int32 => v + 12, 1)))
+print(toString(app((v: Int32): Int32 => v + 13, 1)))
+print(toString(app((v: Int32): Int32 => v + 14, 1)))
+print(toString(app((v: Int32): Int32 => v + 15, 1)))
+print(toString(app((v: Int32): Int32 => v + 16, 1)))
+print(toString(app((v: Int32): Int32 => v + 17, 1)))
+print(toString(app((v: Int32): Int32 => v + 18, 1)))
+print(toString(app((v: Int32): Int32 => v + 19, 1)))
+print(toString(app((v: Int32): Int32 => v + 20, 1)))
+print(toString(app((v: Int32): Int32 => v + 21, 1)))
+print(toString(app((v: Int32): Int32 => v + 22, 1)))
+print(toString(app((v: Int32): Int32 => v + 23, 1)))
+print(toString(app((v: Int32): Int32 => v + 24, 1)))
+print(toString(app((v: Int32): Int32 => v + 25, 1)))
+print(toString(app((v: Int32): Int32 => v + 26, 1)))
+print(toString(app((v: Int32): Int32 => v + 27, 1)))
+print(toString(app((v: Int32): Int32 => v + 28, 1)))
+print(toString(app((v: Int32): Int32 => v + 29, 1)))
+print(toString(app((v: Int32): Int32 => v + 30, 1)))
+print(toString(app((v: Int32): Int32 => v + 31, 1)))
+print(toString(app((v: Int32): Int32 => v + 32, 1)))
+print(toString(app((v: Int32): Int32 => v + 33, 1)))
+print(toString(app((v: Int32): Int32 => v + 34, 1)))
+print(toString(app((v: Int32): Int32 => v + 35, 1)))
+print(toString(app((v: Int32): Int32 => v + 36, 1)))
+print(toString(app((v: Int32): Int32 => v + 37, 1)))
+print(toString(app((v: Int32): Int32 => v + 38, 1)))
+print(toString(app((v: Int32): Int32 => v + 39, 1)))
+print(toString(app((v: Int32): Int32 => v + 40, 1)))
+print(toString(app((v: Int32): Int32 => v + 41, 1)))
+print(toString(app((v: Int32): Int32 => v + 42, 1)))
+print(toString(app((v: Int32): Int32 => v + 43, 1)))
+print(toString(app((v: Int32): Int32 => v + 44, 1)))
+print(toString(app((v: Int32): Int32 => v + 45, 1)))
+print(toString(app((v: Int32): Int32 => v + 46, 1)))
+print(toString(app((v: Int32): Int32 => v + 47, 1)))
+print(toString(app((v: Int32): Int32 => v + 48, 1)))
+print(toString(app((v: Int32): Int32 => v + 49, 1)))
+print(toString(app((v: Int32): Int32 => v + 50, 1)))
+print(toString(app((v: Int32): Int32 => v + 51, 1)))
+print(toString(app((v: Int32): Int32 => v + 52, 1)))
+print(toString(app((v: Int32): Int32 => v + 53, 1)))
+print(toString(app((v: Int32): Int32 => v + 54, 1)))
+print(toString(app((v: Int32): Int32 => v + 55, 1)))
+print(toString(app((v: Int32): Int32 => v + 56, 1)))
+print(toString(app((v: Int32): Int32 => v + 57, 1)))
+print(toString(app((v: Int32): Int32 => v + 58, 1)))
+print(toString(app((v: Int32): Int32 => v + 59, 1)))
+print(app((s: String): String => "${s}!", "late"))
+print(toString(app((b: Boolean): Boolean => !b, true)))
+"#;
+    let (stderr, out) = run_with_spec_budget(src, "50");
+    assert!(!stderr.contains("specialization budget"), "unexpected budget warning:\n{}", stderr);
+    let mut want: Vec<String> = vec!["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60"].into_iter().map(String::from).collect();
+    want.push("late!".into());
+    want.push("false".into());
+    assert_eq!(out, want);
+    let ir = build_ir(src);
+    assert!(ir.contains("define internal ptr @\"app$String") || ir.contains("@\"app$String"),
+        "later type instantiations must still specialise");
+}
+
+#[test]
+fn test_recursive_hof_lambda_chain_is_bounded() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range } from "std/iter"
+val dbl = (v: Int32): Int32 => v * 2
+val rec = (f: (Int32) => Int32, x: Int32, n: Int32): Int32 =>
+  if n <= 0 then x else rec((y: Int32): Int32 => f(y) + 1, f(x), n - 1)
+print(toString(rec(dbl, 1, 5)))
+print(toString(rec((v: Int32): Int32 => v + 3, 1, 5)))
+"#;
+    let (stderr, out) = run_with_spec_budget(src, "50");
+    assert!(!stderr.contains("specialization budget"), "unexpected budget warning:\n{}", stderr);
+    assert_eq!(out, vec!["58", "26"]);
+    let ir = build_ir(src);
+    let specs = ir.matches("define internal i32 @\"rec__cb").count() + ir.matches("define internal i32 @\"rec$__cb").count();
+    assert!(specs <= 4, "recursive HOF minted {} callback specs", specs);
+}
+
+#[test]
+fn test_find_named_callback_is_direct_in_ir() {
+    let ir = build_ir(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { find, some } from "std/iter"
+val isEven = (x: Int32): Boolean => x % 2 == 0
+print(toString(find([1, 3, 6], isEven)))
+print(toString(some([1, 3, 6], isEven)))
+"#);
+    assert!(ir.contains("@\"find$Int32__cb"), "find with a named callback must get a devirtualised spec");
+    assert!(ir.contains("@\"some$Int32__cb"), "some with a named callback must get a devirtualised spec");
+}
+
+#[test]
+fn test_cross_module_generic_forwarding_callback_devirt() {
+    let dir = std::env::temp_dir().join(format!("lin_xcb_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("h.lin"), "import { find } from \"std/iter\"\nexport val firstWhere = <T>(xs: T[], f: (T) => Boolean): T | Null => find(xs, f)\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ firstWhere }} from "{}/h"
+val isEven = (x: Int32): Boolean => x % 2 == 0
+print(toString(firstWhere([1, 3, 6], isEven)))
+print(toString(firstWhere([1, 3, 6], (x: Int32): Boolean => x > 2)))
+"#, dir.display());
+    let out = run(&main);
+    assert_eq!(out, vec!["6", "3"]);
+    let ir = build_ir(&main);
+    assert!(ir.contains("@\"firstWhere$Int32__cb"), "imported generic forwarding to find must be devirtualised");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_stdlib_array_flatmap_indexof_reverse() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
