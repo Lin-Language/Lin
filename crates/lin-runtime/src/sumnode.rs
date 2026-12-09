@@ -59,6 +59,10 @@ pub const SUMNODE_TAG_OFFSET: usize = 16;
 /// Numeric alias of `sealed::KIND_MAP`; safe because the two descriptor namespaces are disjoint.
 pub const KIND_SUMNODE: u32 = crate::sealed::KIND_MAP;
 
+/// A `{ String: T }` map field of a variant → `lin_map_release` on drop. Distinct from every sealed
+/// kind (1-6) so a map slot is never read as a sum-node child (`KIND_SUMNODE` equals `KIND_MAP`).
+pub const KIND_VARIANT_MAP: u32 = 7;
+
 /// Byte offset of the heap-field drop table within a SumDesc. The descriptor begins with an 8-byte
 /// MATERIALIZER fn-ptr (`*SumNode -> *LinObject`, the keep-packed-through-record-fields boundary
 /// materializer) and an 8-byte pointer to the per-variant field-table array (one `NamedDesc*` per
@@ -410,6 +414,8 @@ pub enum VariantSlot {
     Sealed(*mut *mut u8),
     /// A recursive `*SumNode` child (`KIND_SUMNODE`).
     Child(*mut *mut u8),
+    /// A `{ String: T }` map (`KIND_VARIANT_MAP`).
+    Map(*mut *mut u8),
 }
 
 /// THE variant-descriptor walk: calls `f` for every heap slot of `node`'s CURRENT variant (selected by
@@ -451,6 +457,7 @@ pub unsafe fn for_each_variant_slot(node: *mut u8, desc: *const u8, reverse: boo
             crate::sealed::KIND_ARRAY => f(VariantSlot::Array(slot)),
             crate::sealed::KIND_SEALED => f(VariantSlot::Sealed(slot)),
             KIND_SUMNODE => f(VariantSlot::Child(slot)),
+            KIND_VARIANT_MAP => f(VariantSlot::Map(slot)),
             _ => debug_assert!(false, "sumnode descriptor: unknown kind {kind} — possible namespace violation"),
         }
     };
@@ -496,6 +503,11 @@ unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(DropChild))
                 on_child(DropChild::Sum(*p))
             }
         }
+        VariantSlot::Map(p) => {
+            if !(*p).is_null() {
+                crate::map::lin_map_release(*p as *mut crate::map::LinMap)
+            }
+        }
     });
 }
 
@@ -535,6 +547,11 @@ pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
         VariantSlot::Child(p) => {
             if !(*p).is_null() {
                 lin_sumnode_freeze(*p)
+            }
+        }
+        VariantSlot::Map(p) => {
+            if !(*p).is_null() {
+                crate::frozen::freeze_map(*p as *mut crate::map::LinMap)
             }
         }
     });
@@ -743,6 +760,34 @@ mod tests {
                 .spawn(move || lin_sealed_release(top as *mut u8, rec_size))
                 .map(|h| h.join().unwrap())
                 .unwrap();
+        }
+    }
+
+    /// A variant's `{ String: T }` map field has its own descriptor kind: release, deep clone and
+    /// freeze must treat it as a map, never as a sum-node child (both are numerically `KIND_MAP`).
+    #[test]
+    fn variant_map_field_is_released_cloned_and_frozen_as_a_map() {
+        let mut desc = vec![0u8; SUMDESC_TABLE_OFFSET];
+        for w in [1u32, 1, SUMNODE_HEADER as u32, KIND_VARIANT_MAP] {
+            desc.extend_from_slice(&w.to_le_bytes());
+        }
+        let size = SUMNODE_HEADER + 8;
+        unsafe {
+            let node = lin_sumnode_alloc(size, desc.as_ptr());
+            *((node.add(SUMNODE_TAG_OFFSET)) as *mut u32) = 0;
+            let map = crate::map::lin_map_alloc(4, 0);
+            *((node.add(SUMNODE_HEADER)) as *mut *mut u8) = map as *mut u8;
+            let copy = crate::transfer::clone_sumnode_pub(node);
+            let copied_map = *((copy.add(SUMNODE_HEADER)) as *const *mut u8);
+            assert!(!copied_map.is_null() && copied_map != map as *mut u8, "the map is deep-cloned");
+            lin_sumnode_release(node, size);
+            lin_sumnode_release(copy, size);
+
+            let frozen = lin_sumnode_alloc(size, desc.as_ptr());
+            *((frozen.add(SUMNODE_TAG_OFFSET)) as *mut u32) = 0;
+            *((frozen.add(SUMNODE_HEADER)) as *mut *mut u8) = crate::map::lin_map_alloc(4, 0) as *mut u8;
+            lin_sumnode_freeze(frozen);
+            assert!(*(frozen as *const u32) >= crate::string::IMMORTAL_RC);
         }
     }
 

@@ -128,6 +128,10 @@ unsafe fn clone_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
 /// Deep-copy a `*SumNode` for cross-thread transfer. Allocates a fresh SumNode of the same total
 /// size (read from header offset 4) and descriptor, byte-copies the header+payload, then recursively
 /// deep-clones any heap fields listed in the variant's SumDesc entry. The fresh node has refcount 1.
+pub(crate) unsafe fn clone_sumnode_pub(src: *mut u8) -> *mut u8 {
+    clone_sumnode(src)
+}
+
 unsafe fn clone_sumnode(src: *mut u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
@@ -154,6 +158,7 @@ unsafe fn clone_sumnode(src: *mut u8) -> *mut u8 {
             VariantSlot::Array(p) => (p, |x| clone_array(x as *const LinArray) as *mut u8),
             VariantSlot::Sealed(p) => (p, |x| clone_sealed(x as *const u8)),
             VariantSlot::Child(p) => (p, |x| clone_sumnode(x)),
+            VariantSlot::Map(p) => (p, |x| clone_map(x as *const crate::map::LinMap) as *mut u8),
         };
         if !(*p).is_null() {
             *p = f(*p);

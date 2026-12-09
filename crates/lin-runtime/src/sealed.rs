@@ -406,6 +406,9 @@ pub unsafe extern "C" fn lin_sealed_release_depth(ptr: *mut u8, depth: u32) {
     if ptr.is_null() {
         return;
     }
+    if crate::memory::RC_COUNT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let rc = ptr as *mut u32;
     if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
         return;

@@ -334,8 +334,13 @@ impl<'ctx> Codegen<'ctx> {
                     } else if let Some(kind) = Self::field_slot(fty).heap_kind() {
                         // `heap_kind()` returns KIND_SUMNODE_FIELD (5) for a non-recursive sum-type
                         // field, valid only in sealed descriptors; a SumDesc walk only understands
-                        // kinds 1-4, so it is recorded as KIND_SUMNODE (4).
-                        let sumdesc_kind = if kind == Self::KIND_SUMNODE_FIELD { Self::KIND_SUMNODE } else { kind };
+                        // kinds 1-4 and 7, so a sum field is recorded as KIND_SUMNODE (4).
+                        // A map's `KIND_MAP` (4) would alias `KIND_SUMNODE`, so it gets its own SumDesc kind.
+                        let sumdesc_kind = match kind {
+                            Self::KIND_SUMNODE_FIELD => Self::KIND_SUMNODE,
+                            Self::KIND_MAP => Self::KIND_VARIANT_MAP,
+                            other => other,
+                        };
                         heap.push((Self::sumnode_field_offset(&payload, k), sumdesc_kind, false, fty.clone()));
                     }
                 }

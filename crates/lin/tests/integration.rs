@@ -30175,6 +30175,29 @@ print(size(build(10)))
     }
 }
 
+const DROP_SUM_VARIANT_WITH_MAP: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type A = { "k": "a", "m": { String: Int32 } }
+type B = { "k": "b", "n": Int32 }
+type E = A | B
+val mk = (i: Int32): E => { "k": "a", "m": { "x": i } }
+var n = 0
+range(0, 100).for(i =>
+  val e = mk(i)
+  n = n + 1
+)
+print(n)
+"#;
+
+#[test]
+fn test_sum_variant_with_a_map_field_drops_cleanly() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(DROP_SUM_VARIANT_WITH_MAP, asan, asan) {
+            assert_eq!(out, vec!["100"]);
+        }
+    }
+}
+
 #[test]
 fn test_sum_alias_registry_two_modules_same_name() {
     // PR #198 review: the sum-alias registry was keyed by bare name, so two modules that each

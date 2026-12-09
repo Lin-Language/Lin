@@ -393,6 +393,7 @@ impl<'ctx> Codegen<'ctx> {
                 match *kind {
                     Self::KIND_STRING => { self.builder.call(self.rt.string_release, &[v.into()], ""); }
                     Self::KIND_ARRAY => { self.builder.call(self.rt.array_release, &[v.into()], ""); }
+                    Self::KIND_VARIANT_MAP => { self.builder.call(self.rt.map_release, &[v.into()], ""); }
                     Self::KIND_SEALED => match Self::sealed_child_fields(fty) {
                         Some(cf) => {
                             let cf_fn = self.sealed_drop_fn(&cf);
