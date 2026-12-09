@@ -3,7 +3,7 @@
 // of the Lin/calc algorithm. Integer math uses Math.trunc on division to match
 // C/Rust/Go/Lin truncating division. Prints exactly one stdout line "RESULT=<int>".
 //
-// Parameters (identical across all languages): REPS=10000 over 8 fixed exprs.
+// Parameters (identical across all languages): REPS=300000 over 8 fixed exprs.
 'use strict';
 
 const REPS = 300000;

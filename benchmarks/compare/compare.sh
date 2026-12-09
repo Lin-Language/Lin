@@ -17,7 +17,7 @@
 #   benchmarks/compare/compare.sh recursion        # only matching workloads
 #   RUNS=10 benchmarks/compare/compare.sh          # more samples (default 5)
 #   LABEL=baseline benchmarks/compare/compare.sh   # tag the results file
-#   LANGS="lin rs py" benchmarks/compare/compare.sh  # restrict languages
+#   LANGS="lin rs py" benchmarks/compare/compare.sh  # choose languages (py is opt-in, default is lin rs go js)
 #   USE_HYPERFINE=1 benchmarks/compare/compare.sh  # use hyperfine if present
 #   FAST_BUILD=1 benchmarks/compare/compare.sh     # skip the runtime rebuild
 set -euo pipefail
@@ -27,7 +27,7 @@ cd "$(dirname "$0")/../.."
 RUNS="${RUNS:-2}"
 FILTER="${1:-}"
 LABEL="${LABEL:-$(git rev-parse --short HEAD 2>/dev/null || echo local)}"
-LANGS="${LANGS:-lin rs go py js}"
+LANGS="${LANGS:-lin rs go js}"
 # Normalize friendly language aliases to the internal keys (lin rs go py js).
 _normlangs=""
 for _l in $LANGS; do

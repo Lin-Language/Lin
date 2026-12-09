@@ -42,7 +42,7 @@ all languages and are the single source of truth:
 
 | Workload   | What it exercises | Fixed parameters | Pinned `RESULT` |
 |------------|-------------------|------------------|-----------------|
-| `dijkstra` | In-code graph generation + linear-scan-PQ shortest path (pure algorithm, no file I/O) | N=90000 nodes, ~750k edges, source `n0`, target `n29999` | `216225834` |
+| `dijkstra` | In-code graph generation + linear-scan-PQ shortest path (pure algorithm, no file I/O) | N=90000 nodes, ~750k edges, source `n0`, target `n89999` | `216225834` |
 | `interp`   | Expression interpreter: tokenize → recursive-descent parse → tree-walk eval | REPS=300000 over 8 fixed exprs | `313800000` |
 | `parallel` | CPU-bound fan-out across threads/processes | START=27, ITERS=1200000000, CHUNKS=8 | `8694857295656` |
 | `recursion`| Recursive call overhead (`fib`) + iterative loop (`sumTo`) | FIB_N=44, SUM_N=50000000 | `702658737934861131` |
@@ -52,14 +52,16 @@ all languages and are the single source of truth:
 | `nbody`    | Floating-point numerics: symplectic n-body integrator (Float64 mul/add + sqrt over body pairs) | N=30000000 steps, dt=0.01, 5 bodies | `-171649496` |
 | `knucleotide` | String-keyed hash-map throughput + per-window substring allocation (k-mer frequency count) | N=40000000 bases, K=8 | `24453572421` |
 | `binarytrees` | Allocation / refcount-vs-GC churn: bottom-up allocate + traverse + reclaim many 2-pointer nodes | MIN_DEPTH=4, MAX_DEPTH=19 | `136664414` |
-| `revcomp`  | Byte-buffer throughput: generate + reverse-complement + checksum a large contiguous buffer | N=160000000 bases | `688762047` |
+| `revcomp`  | Byte-buffer throughput: generate + reverse-complement + checksum a large contiguous buffer | N=100000000 bases | `933549858` |
 
 Workload sizes are chosen so the Lin build runs roughly 1-2 s (on the reference
 development machine), so fixed overhead (process start, thread spawn) is a small
 fraction and a 10% change is measurable — a workload that finishes in ~10-100ms
 hides the real per-operation gap behind startup and noise (see the scaling notes in
 `## Caveats`). Python versions are kept in step with the same constants but are
-not run at these sizes (they take minutes).
+not run at these sizes (they take minutes). Peak memory per process stays under ~1 GB
+(`revcomp` N=100M is ~0.8 GB in Lin). The slowest compiled/JIT leg is Node on
+`parallel` (~17 s), then `records` (BigInt, N=400M, ~8.5 s).
 
 Per-workload checksum definitions:
 
@@ -72,7 +74,7 @@ Per-workload checksum definitions:
   algorithm itself — not file I/O or parsing. For N=90000 → `216225834`.
 - **interp**: a faithful port of `examples/calc/` — a tokenizer → recursive-descent
   parser (`expr = term (('+'|'-') term)*`, standard precedence) → tree-walking
-  evaluator, run over 8 fixed integer expressions REPS=10000 times. Every
+  evaluator, run over 8 fixed integer expressions REPS=300000 times. Every
   expression evaluates successfully (no div-by-zero) and uses truncating integer
   division, so the result is deterministic. `RESULT` = sum of all evaluated values
   = (14+20+10+24+21+10+31+916) × 300000 = `313800000`. This is a second *generalized*
@@ -133,27 +135,28 @@ Per-workload checksum definitions:
   iteration checks) + longLivedCheck` (the long-lived tree is referenced after the churn
   loop so it stays alive across it) → `136664414`.
 - **revcomp**: a checksum form of the Computer Language Benchmarks Game
-  "reverse-complement" — the same Park-Miller generator fills an N=160000000-base ACGT
+  "reverse-complement" — the same Park-Miller generator fills an N=100000000-base ACGT
   buffer; it is reverse-complemented (`A<->T`, `C<->G`, read back-to-front) into a second
   buffer; then a rolling checksum `h = (h*31 + code) mod 1000000007` is folded over the
   result (`h < 1e9` keeps `h*31 < 2^53`, so it is bit-identical across all languages).
   This is large contiguous-buffer **allocate + write-pass + read-pass** — a memory-
   bandwidth / flat-array workload distinct from `binarytrees`' small-object churn
-  (Lin uses flat scalar `Int32[]` buffers, its strong path) → `688762047`.
+  (Lin uses flat scalar `Int32[]` buffers, its strong path) → `933549858`.
 
 ## How to run
 
 ```bash
-benchmarks/compare/compare.sh                    # all workloads, all languages
+benchmarks/compare/compare.sh                    # all workloads; lin rs go js (python is opt-in)
 benchmarks/compare/compare.sh recursion          # only workloads matching "recursion"
 RUNS=10 benchmarks/compare/compare.sh            # more samples (default 5)
 LABEL=mybox benchmarks/compare/compare.sh        # tag the results file (default: git short sha)
-LANGS="lin rs py" benchmarks/compare/compare.sh  # restrict languages
+LANGS="lin rs go py js" benchmarks/compare/compare.sh  # include python (very slow at these sizes)
 USE_HYPERFINE=1 benchmarks/compare/compare.sh    # use hyperfine if installed (auto = if present)
 FAST_BUILD=1 benchmarks/compare/compare.sh       # skip the forced lin-runtime rebuild
 ```
 
-`LANGS` accepts both the short keys and friendly aliases:
+`LANGS` defaults to `lin rs go js`: the Python versions take minutes per workload at
+the deepened sizes (and use several GB on `revcomp`), so they are opt-in. `LANGS` accepts both the short keys and friendly aliases:
 `lin`, `rs`/`rust`, `go`/`golang`, `py`/`python`, `js`/`node`/`nodejs`.
 
 Results are written to `benchmarks/compare/results/<LABEL>.txt` and echoed to
@@ -283,7 +286,7 @@ checksum — is bit-identical across Lin/Go/Rust i64, Python int, and JS Number)
 
 Graph shape (N=90000 nodes `n0..n89999`): for each node `i`, a forward edge to each
 of `i+1 .. i+8` that is in range (weight `nxt%100 + 1`), which guarantees `n0`
-reaches `n29999`; then with probability ~0.3 (`nxt%10 < 3`) one extra forward
+reaches `n89999`; then with probability ~0.3 (`nxt%10 < 3`) one extra forward
 "skip" edge to a random `j` in `(i, N)` (weight `nxt%100 + 1`). The order of `nxt()`
 calls is the single source of truth and is identical in every implementation
 (`benchmarks/compare/dijkstra/dijkstra.{lin,py,js,go,rs}`); ~750k edges total.

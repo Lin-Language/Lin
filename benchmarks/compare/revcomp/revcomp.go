@@ -5,12 +5,12 @@
 // the result. Prints exactly one stdout line "RESULT=<int>".
 //
 // RESULT = fold h = (h*31 + code) mod 1000000007 over the reverse-complement.
-// Parameters (identical across all languages): N=160000000.
+// Parameters (identical across all languages): N=100000000.
 package main
 
 import "fmt"
 
-const n = 160000000
+const n = 100000000
 
 func main() {
 	codes := [4]byte{65, 67, 71, 84}

@@ -22,8 +22,8 @@
 // is deterministic. RESULT = sum of all evaluated values across all REPS.
 // Prints exactly one stdout line "RESULT=<int>".
 //
-// Parameters (identical across all languages): REPS=10000 over 8 fixed exprs.
-// Pinned RESULT = 1046 (sum of the 8 expr values) * 10000 = 10460000.
+// Parameters (identical across all languages): REPS=300000 over 8 fixed exprs.
+// Pinned RESULT = 1046 (sum of the 8 expr values) * 300000 = 313800000.
 import { print } from "std/io"
 import { toString, charCode, substring, at } from "std/string"
 import { parseInt32 } from "std/number"

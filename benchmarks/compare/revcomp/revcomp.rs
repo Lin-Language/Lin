@@ -5,8 +5,8 @@
 // the result. Prints exactly one stdout line "RESULT=<int>".
 //
 // RESULT = fold h = (h*31 + code) mod 1000000007 over the reverse-complement.
-// Parameters (identical across all languages): N=160000000.
-const N: usize = 160000000;
+// Parameters (identical across all languages): N=100000000.
+const N: usize = 100000000;
 
 fn main() {
     let codes = [65u8, 67, 71, 84];
