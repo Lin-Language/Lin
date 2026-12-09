@@ -766,7 +766,6 @@ impl<'ctx> Codegen<'ctx> {
     ) {
         let i64_ty = self.context.i64_type();
         let i8_ty = self.context.i8_type();
-        let void_ty = self.context.void_type();
         let old_tag = self.builder.load(i8_ty, slot, "ts_old_tag").into_int_value();
         let payload_ptr = unsafe { self.builder.gep(i8_ty, slot, &[i64_ty.const_int(8, false)], "ts_payload_p") };
         let old_payload = self.builder.load(i64_ty, payload_ptr, "ts_old_pl").into_int_value();
@@ -782,16 +781,25 @@ impl<'ctx> Codegen<'ctx> {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let rel_bb = self.context.append_basic_block(llvm_fn, "ts_rel_old");
         let cont_bb = self.context.append_basic_block(llvm_fn, "ts_cont");
-        let is_heap = self.builder.int_compare(
-            inkwell::IntPredicate::UGT,
+        let tag_is = |this: &mut Self, t: u8| {
+            this.builder.int_compare(inkwell::IntPredicate::EQ, old_tag, i8_ty.const_int(t as u64, false), "ts_old_is")
+        };
+        let is_str = tag_is(self, lin_common::tags::TAG_STR);
+        let is_arr = tag_is(self, lin_common::tags::TAG_ARRAY);
+        let is_fn = tag_is(self, lin_common::tags::TAG_FUNCTION);
+        let is_handle = self.builder.int_compare(
+            inkwell::IntPredicate::UGE,
             old_tag,
-            i8_ty.const_int(lin_common::tags::TAG_FLOAT64 as u64, false),
-            "ts_old_heap",
+            i8_ty.const_int(lin_common::tags::TAG_PROMISE as u64, false),
+            "ts_old_ge_promise",
         );
+        let h1 = self.builder.or(is_str, is_arr, "ts_h1");
+        let h2 = self.builder.or(is_fn, is_handle, "ts_h2");
+        let is_heap = self.builder.or(h1, h2, "ts_old_heap");
         self.builder.conditional_branch(is_heap, rel_bb, cont_bb);
         self.builder.position_at_end(rel_bb);
-        let rel_fn = self.get_or_declare_fn("lin_tagged_payload_release", void_ty.fn_type(&[i8_ty.into(), i64_ty.into()], false));
-        self.builder.call(rel_fn, &[old_tag.into(), old_payload.into()], "");
+        let tag64 = self.builder.int_z_extend(old_tag, i64_ty, "ts_old_tag64");
+        self.builder.call(self.rt.tagged_payload_release, &[tag64.into(), old_payload.into()], "");
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
     }

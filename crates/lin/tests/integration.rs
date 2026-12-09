@@ -42348,7 +42348,9 @@ print(nullableKind(null))
 print(plain("error", null))
 "#);
     assert_eq!(output, vec!["14843393", "1", "3", "2", "none", "101"]);
+}
 
+#[test]
 fn test_inline_tagged_slot_stores_balance_and_overwrite() {
     // Inline tagged-slot stores (#600): heap over scalar, scalar over heap, heap over heap,
     // self-assignment and an immortal literal, repeated under a memory cap.
@@ -42364,6 +42366,7 @@ range(0, 600000).for(i =>
   row["w"] = i * 0.5
   row["name"] = ss[i % 2]
   row["name"] = row["name"]
+  if row["name"] is String then row["name"] = row["name"]
   if i % 3 == 0 then row["name"] = "lit"
   if i % 5 == 0 then row["w"] = null
   if i % 7 == 0 then row["name"] = null
