@@ -49887,6 +49887,33 @@ range(0, {n}).for(i => count(conv(l), 0) + count(conv(mk(i, l)), 0))
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+/// #547: a record literal's recursive `Named | Null` field built from an `if` over two differently ordered
+/// record aliases (`Node | Null` and `NodeR | Null`, merged into a boxed `Node | Null | NodeR`) is projected
+/// into the field's `Node` layout. The boxed merge value was stored as the raw struct pointer: garbage
+/// output and a heap-buffer-overflow. Both arms, under ASan with leak detection.
+#[test]
+fn test_record_field_from_if_of_reordered_recursive_aliases() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "v": Int32, "name": String, "next": NodeR | Null }
+val ga: Node = { "name": "a", "next": { "name": "a2", "next": null, "v": 2 }, "v": 1 }
+val gb: NodeR = { "v": 3, "name": "b", "next": { "v": 4, "name": "b2", "next": null } }
+val wrap2 = (a: Node, b: NodeR, c: Boolean): Node => { "name": "w", "next": if c then a["next"] else b["next"], "v": 0 }
+val show = (w: Node): String =>
+  val n = w["next"]
+  if n == null then "nil" else "${w["name"]}:${n["name"]}/${n["v"]}"
+range(0, 2).for(i =>
+  print(show(wrap2(ga, gb, true)))
+  print(show(wrap2(ga, gb, false))))
+"#;
+    let expected = vec!["w:a2/2", "w:b2/4", "w:a2/2", "w:b2/4"];
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+    assert_eq!(run(src), expected);
+}
+
 /// `LIN_SANITIZE=address` must never silently link the uninstrumented runtime: with no ASan runtime
 /// found (here an explicit override at a nonexistent path, built from a temp cwd) the build fails and
 /// says how to fix it.
