@@ -49148,6 +49148,141 @@ range(0, {n}).for(i => stat("{f}.missing"))
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
 }
 
+// ADR-139, second batch: http `fetch`/`fetchWith`/`postJson`/`fetchJson` (`HttpResponse | Error`),
+// url `parse` (`Url | Error`), net `udpRecvFrom`/`tcpAccept` (`Datagram`/`TcpPeer | Null | Error`),
+// process `exec`/`shell` (`ExecResult | Error`) and `memInfo` (`MemInfo | Error`) return records
+// the runtime builds in the caller's layout. Output, error paths, and per-call ownership.
+#[test]
+fn test_runtime_built_sealed_records_net_process_http() {
+    let port = spawn_header_echo_server();
+    let out = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString, trim }} from "std/string"
+import {{ fetch, fetchWith, postJson, fetchJson, parse, build }} from "std/http"
+import {{ exec, shell, memInfo }} from "std/process"
+
+val u = parse("https://user:pw@example.com:8443/a/b?x=1#frag")
+if u is Error then print("url err") else print("${{u["host"]}} ${{toString(u["port"])}} ${{toString(u["query"])}} ${{build(u)}}")
+val v = parse("/rel/path")
+if v is Error then print("url err") else print(toString(v))
+val bad = parse("http://[::1")
+if bad is Error then print("url error") else print("unexpected")
+val r = exec("echo", ["hi"])
+if r is Error then print("exec err") else print("${{toString(r["status"])}} ${{trim(r["stdout"])}}")
+val s = shell("echo oops 1>&2; exit 3")
+if s is Error then print("shell err") else print("${{toString(s["status"])}} ${{trim(s["stderr"])}}")
+val nx = exec("/nonexistent/binary", [])
+if nx is Error then print("exec error") else print("unexpected")
+val m = memInfo()
+if m is Error then print("mem err") else print(toString(m["total"] > 0))
+val f = fetch("http://127.0.0.1:{port}/x")
+if f is Error then print("fetch err") else print("${{toString(f["status"])}} ${{toString(f["headers"])}}")
+val fw = fetchWith("http://127.0.0.1:{port}/x", {{ "method": "PUT", "headers": {{ "X-A": "1" }}, "body": "b" }})
+if fw is Error then print("fetch err") else print(toString(fw["status"]))
+val pj = postJson("http://127.0.0.1:{port}/x", {{ "k": 1 }})
+if pj is Error then print("fetch err") else print(toString(pj["status"]))
+val fe = fetch("http://127.0.0.1:1/x")
+if fe is Error then print("fetch error") else print("unexpected")
+val fj = fetchJson("http://127.0.0.1:1/x")
+if fj is Error then print("fetchJson error") else print("unexpected")
+"#));
+    assert_eq!(out, vec![
+        "example.com 8443 x=1 https://user:pw@example.com:8443/a/b?x=1#frag",
+        r#"{"scheme": "", "userinfo": null, "host": "", "port": null, "path": "/rel/path", "query": null, "fragment": null}"#,
+        "url error",
+        "0 hi",
+        "3 oops",
+        "exec error",
+        "true",
+        "200 {}",
+        "200",
+        "200",
+        "fetch error",
+        "fetchJson error",
+    ]);
+    // UDP/TCP on loopback.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { udpBind, udpSendTo, udpRecvFrom, udpClose, tcpListen, tcpConnect, tcpAccept, tcpClose } from "std/net"
+
+val sock = udpBind(39427)
+if sock is Error then print("udp err") else
+  udpSendTo(sock, "127.0.0.1", 39427, [72, 105, 33])
+  val buf: UInt8[] = [0, 0, 0, 0, 0, 0, 0, 0]
+  val d = udpRecvFrom(sock, buf)
+  if d is Error then print("recv err") else if d == null then print("none") else print("${toString(d["len"])} ${d["addr"]} ${toString(d["port"])}")
+  udpClose(sock)
+val l = tcpListen(39428)
+if l is Error then print("listen err") else
+  val c = tcpConnect("127.0.0.1", 39428)
+  val p = tcpAccept(l)
+  if p is Error then print("accept err") else if p == null then print("none") else print("peer ${p["addr"]} ${toString(p["fd"] > 0)}")
+  if c is Error then null else tcpClose(c)
+  tcpClose(l)
+"#);
+    assert_eq!(out, vec!["3 127.0.0.1 39427", "peer 127.0.0.1 true"]);
+    let prog = |n: u32| format!(r#"import {{ fetch, parse }} from "std/http"
+import {{ exec, memInfo }} from "std/process"
+import {{ range, for }} from "std/iter"
+
+range(0, {n}).for(i => parse("https://u@h.example:8/p?q#f"))
+range(0, {n}).for(i => parse("http://[::1"))
+range(0, {n}).for(i => memInfo())
+range(0, {n}).for(i => fetch("http://127.0.0.1:{port}/x"))
+range(0, {n} / 10).for(i => exec("true", []))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "rt_records2_a"),
+        live_allocs_with_leak_runtime(&prog(200), "rt_records2_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
+}
+
+// #518: `compile` leaked every compiled pattern (`Box::leak`). A `Regex` is now a refcounted
+// `TAG_HANDLE`: compiling in a loop (and sharing a pattern with a worker) must not grow live
+// allocations, and a pattern stays usable while any value still refers to it.
+#[test]
+fn test_regex_handles_are_freed() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { compile, isMatch, replace } from "std/regex"
+import { map } from "std/iter"
+
+val mk = (p: String) => compile(p)
+val res = ["a+", "[0-9]+", "x"].map(p => mk(p))
+val r0 = res[0]
+if r0 is Error then print("bad") else print(toString(isMatch(r0, "baaa")))
+val r1 = res[1]
+if r1 is Error then print("bad") else print(replace(r1, "a1b22", "#"))
+val bad = compile("(")
+if bad is Error then print("error") else print("unexpected")
+"##);
+    assert_eq!(out, vec!["true", "a#b22", "error"]);
+    let prog = |n: u32| format!(r#"import {{ compile, isMatch }} from "std/regex"
+import {{ range, for }} from "std/iter"
+import {{ worker, request, close }} from "std/async"
+
+range(0, {n}).for(i =>
+  val re = compile("(?P<w>[a-z]+)[0-9]*")
+  if re is Error then null else isMatch(re, "ab12")
+)
+range(0, {n}).for(i => compile("("))
+val shared = compile("[0-9]+")
+if shared is Error then null else
+  val w = worker(s => isMatch(shared, s), () => null)
+  range(0, {n}).for(i => request(w, "a1"))
+  close(w)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(5), "regex_handles_a"),
+        live_allocs_with_leak_runtime(&prog(200), "regex_handles_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with compile count ({a} -> {b}): regex handle leak");
+}
+
 /// #493: non-record match arms over a raw record sum (`Shape = Circle | Square`, a `*SumNode`) never
 /// match and are not lowered. An array arm (`is [_]`, `is [[_]]`, `is [x, ...rest]`, `has [_]`) used to
 /// fail in codegen (`lin_map_get` on the node), and `is Boolean` matched every value. Literal, type-check
@@ -49516,4 +49651,57 @@ fn test_asan_missing_runtime_is_an_error() {
         stderr.contains("scripts/build-asan-runtime.sh"),
         "unhelpful error: {stderr}"
     );
+}
+
+// #511: a `Named("Node") | Null` field read crossing into the expanded `Node | Null` type (the same
+// layout) is the same pointer. The conversion table called it a fresh projection, so the exact
+// verifier saw a top-level `val q2 = q["next"]` hold a reference it never released. `conv::boundary`
+// now resolves the named layout with `Type::nullable_record_fields`, as codegen does.
+#[test]
+fn test_named_nullable_record_into_same_layout_nullable_record_is_identity() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+val mk = (i: Int32, rest: Node | Null): Node => {{ "name": "n${{i}}", "next": rest, "v": i }}
+val q: Node | Null = mk(1, mk(2, null))
+val q2 = q["next"]
+var total = 0
+range(0, {n}).for(i =>
+  val r = mk(i, mk(i + 1, null))
+  val n = r["next"]
+  total = total + (if n == null then 0 else n["v"]))
+print(if q2 == null then "nil" else q2["name"])
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["n2", "6"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "named_nr_same_a"),
+        live_allocs_with_leak_runtime(&prog(30), "named_nr_same_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
+
+// #511 / #495: the same crossing from a DIFFERENT layout (`Named("NodeR") | Null`, fields reordered,
+// into `Node | Null`) is still a fresh re-projection, owned and released by the caller.
+#[test]
+fn test_named_nullable_record_into_reordered_nullable_record_is_reprojected() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+type NodeR = {{ "v": Int32, "name": String, "next": NodeR | Null }}
+val nameOf = (n: Node | Null): String => if n == null then "nil" else n["name"]
+val mk = (i: Int32): NodeR => {{ "v": i, "name": "a${{i}}", "next": {{ "v": i + 1, "name": "b${{i}}", "next": null }} }}
+var total = 0
+range(0, {n}).for(i =>
+  val r = mk(i)
+  val s = nameOf(r["next"])
+  total = total + (if s == "nil" then 0 else 1))
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["3"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "named_nr_diff_a"),
+        live_allocs_with_leak_runtime(&prog(30), "named_nr_diff_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
 }

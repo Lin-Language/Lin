@@ -29,10 +29,8 @@ use std::os::fd::AsRawFd;
 use std::sync::Mutex;
 
 use crate::array::{lin_array_length, LinArray};
-use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
-use crate::map::{lin_map_alloc, lin_map_set};
-use crate::string::lin_string_release;
-use crate::tagged::{alloc_tagged, lin_box_int32, TaggedVal, TAG_ARRAY, TAG_INT32, TAG_MAP, TAG_STR};
+use crate::fs::{make_error_tagged, resolve_lin_str};
+use crate::tagged::{lin_box_int32, TaggedVal, TAG_ARRAY};
 
 enum SocketKind {
     Udp(UdpSocket),
@@ -106,42 +104,13 @@ unsafe fn buf_parts(buf: *const u8) -> Option<(*mut u8, usize)> {
     Some((data, len))
 }
 
-unsafe fn map_set_int32(map: *mut crate::map::LinMap, key: &str, val: i32) {
-    let k = make_string(key);
-    let mut tv: TaggedVal = std::mem::zeroed();
-    tv.tag = TAG_INT32;
-    tv.payload = val as i64 as u64;
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-}
-
-unsafe fn map_set_str(map: *mut crate::map::LinMap, key: &str, val: &str) {
-    let k = make_string(key);
-    let v = make_string(val);
-    let mut tv: TaggedVal = std::mem::zeroed();
-    tv.tag = TAG_STR;
-    tv.payload = v as u64;
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-    lin_string_release(v);
-}
-
-/// Build a `{ "len": Int32, "addr": String, "port": Int32 }` LinMap box (TAG_MAP).
-unsafe fn make_len_addr_port(len: i32, addr: &str, port: i32) -> *mut u8 {
-    let map = lin_map_alloc(4, 0);
-    map_set_int32(map, "len", len);
-    map_set_str(map, "addr", addr);
-    map_set_int32(map, "port", port);
-    alloc_tagged(TAG_MAP, map as u64)
-}
-
-/// Build a `{ "fd": Int32, "addr": String, "port": Int32 }` LinMap box (TAG_MAP).
-unsafe fn make_fd_addr_port(fd: i32, addr: &str, port: i32) -> *mut u8 {
-    let map = lin_map_alloc(4, 0);
-    map_set_int32(map, "fd", fd);
-    map_set_str(map, "addr", addr);
-    map_set_int32(map, "port", port);
-    alloc_tagged(TAG_MAP, map as u64)
+/// A `{ <key>: Int32, "addr": String, "port": Int32 } | Null | Error` success value (ADR-139):
+/// `Datagram` (`key` = "len") or `TcpPeer` (`key` = "fd") in the caller's sealed layout, boxed as
+/// `TAG_RECORD`.
+unsafe fn make_n_addr_port(key: &'static str, n: i32, addr: &str, port: i32, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+    use crate::sealed::fv;
+    let fields = [(key, fv::int32(n)), ("addr", fv::str(addr)), ("port", fv::int32(port))];
+    crate::sealed::boxed_record_from_fields(&fields, named_desc, heap_desc)
 }
 
 // ===========================================================================
@@ -183,9 +152,10 @@ pub unsafe extern "C" fn lin_udp_recv(fd: i32, buf: *const u8) -> *mut u8 {
     }
 }
 
-/// udpRecvFrom: (fd, buf) => { len, addr, port } | Null | Error.
+/// udpRecvFrom: (fd, buf) => Datagram | Null | Error. The call passes `Datagram`'s descriptors
+/// (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_udp_recv_from(fd: i32, buf: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_udp_recv_from(fd: i32, buf: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let (data, cap) = match buf_parts(buf) {
         Some(p) => p,
         None => return make_error_tagged("invalid buffer"),
@@ -200,7 +170,7 @@ pub unsafe extern "C" fn lin_udp_recv_from(fd: i32, buf: *const u8) -> *mut u8 {
     match result {
         None => make_error_tagged("not a bound UDP socket"),
         Some(Ok((n, peer))) => {
-            make_len_addr_port(n as i32, &peer.ip().to_string(), peer.port() as i32)
+            make_n_addr_port("len", n as i32, &peer.ip().to_string(), peer.port() as i32, named_desc, heap_desc)
         }
         Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => std::ptr::null_mut(),
         Some(Err(e)) => make_error_tagged(&e.to_string()),
@@ -275,10 +245,10 @@ pub unsafe extern "C" fn lin_tcp_listen(port: i32) -> *mut u8 {
     }
 }
 
-/// tcpAccept: (fd) => { fd, addr, port } | Null | Error. The accepted stream is
-/// registered under its own fd. Null = would-block (listener is non-blocking).
+/// tcpAccept: (fd) => TcpPeer | Null | Error. The accepted stream is registered under its own fd.
+/// Null = would-block (listener is non-blocking). The call passes `TcpPeer`'s descriptors (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_tcp_accept(fd: i32) -> *mut u8 {
+pub unsafe extern "C" fn lin_tcp_accept(fd: i32, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let result = with_registry(|m| match m.get(&fd) {
         Some(SocketKind::TcpListener(listener)) => Some(listener.accept()),
         _ => None,
@@ -297,7 +267,7 @@ pub unsafe extern "C" fn lin_tcp_accept(fd: i32) -> *mut u8 {
             let ip = peer.ip().to_string();
             let port = peer.port() as i32;
             with_registry(|m| m.insert(new_fd, SocketKind::TcpStream(stream)));
-            make_fd_addr_port(new_fd, &ip, port)
+            make_n_addr_port("fd", new_fd, &ip, port, named_desc, heap_desc)
         }
         Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => std::ptr::null_mut(),
         Some(Err(e)) => make_error_tagged(&e.to_string()),

@@ -152,4 +152,12 @@ pub const RUNTIME_RECORD_FFI: &[(&str, usize)] = &[
     ("lin_regex_find_all", 2),
     ("lin_fs_stat", 1),
     ("lin_fs_lstat", 1),
+    ("lin_http_fetch", 1),
+    ("lin_http_fetch_with", 2),
+    ("lin_url_parse", 1),
+    ("lin_udp_recv_from", 2),
+    ("lin_tcp_accept", 1),
+    ("lin_process_exec", 2),
+    ("lin_process_shell", 1),
+    ("lin_os_mem_info", 0),
 ];

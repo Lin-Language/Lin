@@ -2,15 +2,13 @@
 //! backtracking, no ReDoS) behind a thin set of `lin_regex_*` intrinsics.
 //!
 //! ## Handle model
-//! A compiled pattern is an opaque, **program-lifetime immortal** handle, exactly like a
-//! `Timer` (`std/time`): `compile` `Box::leak`s a `regex::Regex` and returns the raw pointer
-//! as an `i64`. The handle is never freed — a regex compiled once and reused for the life of
-//! the program is the overwhelmingly common case, and immortality removes the whole class of
-//! cross-thread / use-after-free handle bugs (the regex is `Sync`, so the handle is freely
-//! shareable across worker boundaries by value). The cost is one leaked `Regex` per distinct
-//! pattern compiled, which is bounded and intended. A `0` handle is the "invalid pattern"
-//! sentinel; `compile` returns the canonical `{type:error,message}` value in that case and
-//! never hands back a `0` handle for a usable regex.
+//! A compiled pattern is an opaque `TAG_HANDLE` runtime handle (`LinRegex`, handle kind
+//! `HANDLE_KIND_REGEX`), atomically refcounted like a thread pool or worker handle: the generic
+//! tag-aware retain/release (`async_rt::handle_retain` / `handle_release`) keeps it alive while any
+//! value refers to it, and the last release frees the compiled `regex::Regex` (#518; it used to be
+//! `Box::leak`ed, so a pattern compiled per request grew without bound). `regex::Regex` is `Sync`,
+//! so a handle crosses worker boundaries by sharing (an atomic +1, `transfer.rs`'s `TAG_HANDLE` arm).
+//! `compile` returns the canonical `{type:error,message}` value for an invalid pattern.
 //!
 //! ## Offsets
 //! All offsets exposed to Lin are **codepoint** offsets (Lin strings are codepoint-aware).
@@ -21,26 +19,49 @@ use crate::array::{lin_array_alloc, lin_array_push_tagged};
 use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
 use crate::map::{lin_map_alloc, lin_map_set};
 use crate::string::{lin_string_release, LinString};
-use crate::tagged::{TaggedVal, TAG_ARRAY, TAG_INT32, TAG_MAP, TAG_NULL, TAG_STR};
+use crate::tagged::{alloc_tagged, TaggedVal, TAG_ARRAY, TAG_INT32, TAG_MAP, TAG_NULL, TAG_STR};
 
 use regex::Regex;
 
-/// Recover the leaked `&'static Regex` from a boxed handle. The handle reaches us as a
-/// `Json`-typed argument: a `TaggedVal*(Int64)` whose payload is the leaked `regex::Regex`
-/// pointer. (`Regex` is aliased to `Json` on the Lin side rather than `Int64`, because an
-/// `X | Error` union with a *scalar* `X` hits an `is Error` narrowing/codegen gap — see the
-/// module's design notes; a boxed `Json` member narrows correctly.) Returns `None` for a null
-/// pointer or a `0` payload (the invalid-pattern sentinel) so callers degenerate gracefully.
-unsafe fn handle_to_regex(handle: *const u8) -> Option<&'static Regex> {
+/// A compiled pattern behind a `TAG_HANDLE` box. The first two words are the handle header every
+/// `TAG_HANDLE` payload shares (`{ kind, rc }`, see `async_rt::handle_retain`).
+#[repr(C)]
+pub(crate) struct LinRegex {
+    kind: u32,
+    rc: std::sync::atomic::AtomicU32,
+    re: Regex,
+}
+
+/// Take one more reference on a `LinRegex` handle.
+pub(crate) unsafe fn regex_retain(h: *const LinRegex) {
+    (*h).rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Drop one reference on a `LinRegex` handle; the last one frees the compiled pattern.
+pub(crate) unsafe fn regex_release(h: *mut LinRegex) {
+    if (*h).rc.fetch_sub(1, std::sync::atomic::Ordering::Release) != 1 {
+        return;
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    drop(Box::from_raw(h));
+}
+
+/// Borrow the `Regex` behind a boxed `Regex` argument (`TaggedVal*(TAG_HANDLE)` of kind
+/// `HANDLE_KIND_REGEX`). The caller holds a reference for the duration of the call. Returns `None`
+/// for a null pointer or any other value, so callers degenerate gracefully.
+unsafe fn handle_to_regex<'a>(handle: *const u8) -> Option<&'a Regex> {
     if handle.is_null() {
         return None;
     }
-    let payload = (*(handle as *const TaggedVal)).payload as usize;
-    if payload == 0 {
-        None
-    } else {
-        Some(&*(payload as *const Regex))
+    let tv = &*(handle as *const TaggedVal);
+    if tv.tag != crate::tagged::TAG_HANDLE || tv.payload == 0 {
+        return None;
     }
+    let h = tv.payload as *const LinRegex;
+    if (*h).kind != crate::async_rt::HANDLE_KIND_REGEX {
+        return None;
+    }
+    Some(&(*h).re)
 }
 
 /// Build a tagged `String` value (`TaggedVal*(Str)`) owning a fresh `LinString`.
@@ -105,11 +126,9 @@ unsafe fn match_fields(s: &str, re: &Regex, caps: &regex::Captures) -> Vec<(&'st
     ]
 }
 
-/// Compile a pattern. On success returns a boxed `Int64` handle (an i64 pointer to a leaked
-/// `regex::Regex`). On an invalid pattern returns the canonical `{type:error,message}` value.
-///
-/// Declared on the Lin side as `=> Json` and re-annotated to `Regex | Error` in the wrapper:
-/// the success value is a boxed Int64 (the handle), the failure value a tagged Object.
+/// Compile a pattern. Declared `=> Regex | Error`: on success returns a fresh `TAG_HANDLE` box
+/// owning the only reference to a new `LinRegex`; on an invalid pattern, the canonical
+/// `{type:error,message}` value.
 #[no_mangle]
 pub unsafe extern "C" fn lin_regex_compile(pattern: *const u8) -> *mut u8 {
     let pat = match resolve_lin_str(pattern) {
@@ -118,9 +137,12 @@ pub unsafe extern "C" fn lin_regex_compile(pattern: *const u8) -> *mut u8 {
     };
     match Regex::new(&pat) {
         Ok(re) => {
-            let leaked: &'static Regex = Box::leak(Box::new(re));
-            let handle = leaked as *const Regex as usize as i64;
-            crate::tagged::lin_box_int64(handle)
+            let h = Box::into_raw(Box::new(LinRegex {
+                kind: crate::async_rt::HANDLE_KIND_REGEX,
+                rc: std::sync::atomic::AtomicU32::new(1),
+                re,
+            }));
+            alloc_tagged(crate::tagged::TAG_HANDLE, h as u64)
         }
         Err(e) => make_error_tagged(&format!("regex: {e}")),
     }
@@ -236,7 +258,7 @@ pub unsafe extern "C" fn lin_regex_split(handle: *const u8, s: *const u8) -> *mu
 mod tests {
     use super::*;
     use crate::string::lin_string_from_bytes;
-    use crate::tagged::{alloc_tagged, lin_tagged_release, TAG_INT32};
+    use crate::tagged::{lin_tagged_release, TAG_INT32};
 
     unsafe fn lin_str(s: &str) -> *mut u8 {
         alloc_tagged(
@@ -280,8 +302,16 @@ mod tests {
     fn compile_ok_and_bad() {
         unsafe {
             let h = lin_regex_compile(lin_str("[0-9]+"));
-            assert_eq!((*tv(h)).tag, crate::tagged::TAG_INT64);
+            assert_eq!((*tv(h)).tag, crate::tagged::TAG_HANDLE);
             assert_ne!((*tv(h)).payload, 0);
+            // A second owner keeps the pattern alive after the box (and its reference) is released;
+            // the last release frees it.
+            let raw = (*tv(h)).payload as *const u8;
+            crate::async_rt::handle_retain(raw);
+            lin_tagged_release(h);
+            assert_eq!((*(raw as *const LinRegex)).rc.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!((*(raw as *const LinRegex)).re.is_match("42"));
+            crate::async_rt::handle_release(raw);
 
             let bad = lin_regex_compile(lin_str("(unbalanced"));
             assert_eq!((*tv(bad)).tag, TAG_MAP);
