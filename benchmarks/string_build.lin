@@ -3,13 +3,18 @@
 import { print } from "std/io"
 import { toString } from "std/string"
 import { length } from "std/array"
-import { range, map, reduce } from "std/iter"
-val n = 25000000
+import { range, map, reduce, for } from "std/iter"
+val n = 500000
+val reps = 50
 
 // Interpolate each integer into a short string, then reduce by total length.
 // Each iteration allocates a fresh LinString (no SSO today) and releases it.
-val totalLen = range(0, n)
-  .map(i => "item-${toString(i)}")
-  .reduce(0, (acc, s) => acc + length(s))
+var totalLen = 0
+range(0, reps).for(_ =>
+  val part = range(0, n)
+    .map(i => "item-${toString(i)}")
+    .reduce(0, (acc, s) => acc + length(s))
+  totalLen = totalLen + part
+)
 
 print(toString(totalLen))

@@ -8,8 +8,9 @@
 // guard that it does.
 import { print } from "std/io"
 import { toString } from "std/string"
-import { range, map, filter, reduce } from "std/iter"
-val n = 300000000
+import { range, map, filter, reduce, for } from "std/iter"
+val n = 2000000
+val reps = 500
 
 // `base`, `lo`, `hi`, `seed` are captured by the callbacks below (closures over outer vals).
 val base = 7
@@ -19,10 +20,14 @@ val seed = 3
 
 // map/filter/reduce where EVERY callback captures an outer value → each is a capturing
 // closure with a one-slot env, created once and consumed synchronously by the combinator.
-val total = range(0, n)
-  .map(x => x * base)
-  .filter(x => x > lo)
-  .filter(x => x < hi)
-  .reduce(seed, (acc, x) => acc + x)
+var total = 0
+range(0, reps).for(_ =>
+  val part = range(0, n)
+    .map(x => x * base)
+    .filter(x => x > lo)
+    .filter(x => x < hi)
+    .reduce(seed, (acc, x) => acc + x)
+  total = total + part
+)
 
 print(toString(total))
