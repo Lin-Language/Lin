@@ -50168,3 +50168,80 @@ print(it[1][3])
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
     }
 }
+
+/// A boxed record array of more than 1M elements converts to a `P[]` without a capacity fault.
+#[test]
+fn test_large_boxed_record_array_converts_to_sealed() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { map, range } from "std/iter"
+import { fromJson } from "std/json"
+
+type P = { "a": Int64, "b": Int64 }
+val raw: AnyVal[] = range(0, 1500000).map(i => ({ "a": i, "b": 1 }))
+val r = P[].fromJson(raw)
+match r
+  is Error => print("err")
+  else => print(toString(length(r)))
+"#;
+    assert_eq!(run(src), vec!["1500000"]);
+}
+
+/// Record-array literals, push and slice over a record with heap fields and one without.
+#[test]
+fn test_record_array_static_heap_descriptor() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push, slice } from "std/array"
+import { for, range } from "std/iter"
+
+type S = { "a": Int64, "b": Int64 }
+type H = { "n": String, "xs": Int64[] }
+range(0, 3).for(i =>
+  val ss: S[] = [{ "a": i, "b": 1 }, { "a": 2, "b": i }]
+  val hs: H[] = [{ "n": "x${i}", "xs": [i] }, { "n": "y", "xs": [1, 2] }]
+  push(ss, { "a": 9, "b": 9 })
+  push(hs, { "n": "z${i}", "xs": [] })
+  val s2 = slice(ss, 1, 3)
+  val h2 = slice(hs, 0, 2)
+  print("${toString(length(ss))} ${toString(ss[2]["a"])} ${toString(s2[0]["b"])} ${hs[2]["n"]} ${h2[0]["n"]}"))
+"#;
+    assert_eq!(run(src), vec!["3 9 0 z0 x0", "3 9 1 z1 x1", "3 9 2 z2 x2"]);
+}
+
+/// A negative record-array length inside `async` faults the thunk and surfaces as an `Error` at `await`.
+#[test]
+fn test_async_record_array_alloc_bad_length_is_error() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { arrayAllocateFilled } from "std/array"
+
+type P = { "a": Int64, "b": Int64 }
+val n = 0 - 5
+val fill: P = { "a": 1, "b": 2 }
+val p = async(() => arrayAllocateFilled(n, fill))
+val r = await(p)
+print(r["type"])
+print("continued")
+"#;
+    assert_eq!(run(src), vec!["error", "continued"]);
+}
+
+/// A negative record-array length is reported as a negative-length fault, not a huge capacity.
+#[test]
+fn test_record_array_alloc_negative_length_message() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { arrayAllocateFilled } from "std/array"
+
+type P = { "a": Int64, "b": Int64 }
+val n = 0 - 5
+val fill: P = { "a": 1, "b": 2 }
+val r = await(async(() => arrayAllocateFilled(n, fill)))
+print(r["message"])
+"#;
+    let out = run(src);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].contains("array length -5 is negative"), "got {out:?}");
+}

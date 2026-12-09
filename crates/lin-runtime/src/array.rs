@@ -104,6 +104,9 @@ pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     let cap = initial_cap.max(4);
     let arr_layout = array_layout();
     let ptr = alloc(arr_layout) as *mut LinArray;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(arr_layout);
+    }
     (*ptr).refcount = 1;
     (*ptr).elem_tag = 0xFF;
     (*ptr)._pad3 = [0; 3];
@@ -446,24 +449,42 @@ unsafe fn ptr_array_data_layout(cap: u64) -> Layout {
 /// `elem_stride` is set to 8 (pointer size). `elem_desc` is derived from `named_desc` (heap-only
 /// field descriptor for the set/push-from-boxed path; NULL for scalar-only types).
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_ptr_array_alloc(initial_cap: u64, named_desc: *const u8) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc(initial_cap: u64, named_desc: *const u8) -> *mut LinArray {
     lin_sealed_ptr_array_alloc_with(initial_cap, named_desc, crate::sealed::build_heap_desc_from_named_desc(named_desc))
+}
+
+/// `lin_sealed_ptr_array_alloc` with a statically emitted heap descriptor (NULL for a scalar-only
+/// record), so no per-call derivation from `named_desc` is needed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc_d(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
+    lin_sealed_ptr_array_alloc_with(initial_cap, named_desc, heap_desc)
 }
 
 /// `lin_sealed_ptr_array_alloc` with the heap descriptor supplied by a caller that already has it
 /// (a runtime-built `R[]` FFI result, ADR-139), skipping the memoised derivation.
 pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
-    if initial_cap > 1_000_000 {
-        panic!("lin_sealed_ptr_array_alloc: suspicious initial_cap={:#x} ({})", initial_cap, initial_cap as i64);
+    if (initial_cap as i64) < 0 {
+        crate::fault::runtime_fault(&format!("Runtime error: array length {} is negative", initial_cap as i64));
+    }
+    if initial_cap > (isize::MAX as u64) / 8 {
+        crate::fault::runtime_fault(&format!("Runtime error: record array capacity {} is too large", initial_cap));
     }
     let cap = initial_cap.max(4);
     let ptr = alloc(array_layout()) as *mut LinArray;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(array_layout());
+    }
     (*ptr).refcount = 1;
     (*ptr).elem_tag = SEALED_PTR_ARRAY_TAG;
     (*ptr)._pad3 = [0; 3];
     (*ptr).len = 0;
     (*ptr).cap = cap;
-    (*ptr).data = alloc(ptr_array_data_layout(cap)) as *mut LinArrayElem;
+    let data_layout = ptr_array_data_layout(cap);
+    let data = alloc(data_layout) as *mut LinArrayElem;
+    if data.is_null() {
+        std::alloc::handle_alloc_error(data_layout);
+    }
+    (*ptr).data = data;
     (*ptr).elem_stride = 8;
     (*ptr).elem_desc = heap_desc;
     (*ptr).elem_named_desc = named_desc;
@@ -1861,9 +1882,7 @@ unsafe fn alloc_like(src: *const LinArray, extra: u64) -> *mut LinArray {
     // sealed `push` and `IndexSet` always use the pointer-backed (8-byte slot) write paths, which
     // would corrupt a fresh 0xFE (stride-sized slot) buffer.
     if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
-        // `lin_sealed_ptr_array_alloc` rejects a huge initial cap (a sanity guard) and the push path
-        // grows by doubling, so start small rather than at `len + extra`.
-        return lin_sealed_ptr_array_alloc(cap.min(1024), (*src).elem_named_desc);
+        return lin_sealed_ptr_array_alloc_with(cap, (*src).elem_named_desc, (*src).elem_desc);
     }
     match et {
         TAG_INT32   => lin_flat_array_alloc_i32(cap.max(1)),
@@ -2368,6 +2387,9 @@ pub unsafe extern "C" fn lin_array_alloc_null(len: u64) -> *mut LinArray {
     let cap = len.max(1);
     let arr_layout = array_layout();
     let ptr = alloc(arr_layout) as *mut LinArray;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(arr_layout);
+    }
     (*ptr).refcount = 1;
     (*ptr).elem_tag = 0xFF;
     (*ptr)._pad3 = [0; 3];

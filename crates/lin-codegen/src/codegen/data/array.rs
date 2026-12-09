@@ -548,6 +548,15 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
+    /// Allocate an empty pointer-backed record array, passing the static named and heap descriptors
+    /// so the runtime never derives the heap descriptor per call.
+    pub(crate) fn sealed_ptr_array_alloc(&mut self, cap: inkwell::values::IntValue<'ctx>, fields: &indexmap::IndexMap<String, Type>, name: &str) -> BasicValueEnum<'ctx> {
+        let named_desc = self.sealed_named_descriptor(fields);
+        let heap_desc = self.sealed_descriptor(fields);
+        self.builder.call(self.rt.sealed_ptr_array_alloc_d, &[cap.into(), named_desc.into(), heap_desc.into()], name)
+            .try_as_basic_value().unwrap_basic()
+    }
+
     /// Element-by-element rebuild of a sealed-record array from a genuinely-boxed `Object[]` source
     /// (each element a boxed `LinObject` projected into the sealed element layout). The cold path of
     /// `sealed_array_project_owned` — used only when the source is NOT already a sealed 0xFE/0xFD
@@ -560,15 +569,11 @@ impl<'ctx> Codegen<'ctx> {
             Some(f) => f.clone(),
             None => return ptr_ty.const_null().into(),
         };
-        let named_desc = self.sealed_named_descriptor(&fields);
         // len = lin_array_length(src_raw)
         let len_fn = self.get_or_declare_fn("lin_array_length", i64_ty.fn_type(&[ptr_ty.into()], false));
         let len = self.builder.call(len_fn, &[src_raw.into()], "sarrp_len").try_as_basic_value().unwrap_basic().into_int_value();
-        // Stage 1: out = lin_sealed_ptr_array_alloc(len, named_desc) — produces a 0xFD pointer-backed array.
-        let alloc_fn = self.get_or_declare_fn("lin_sealed_ptr_array_alloc",
-            ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-        let out = self.builder.call(alloc_fn, &[len.into(), named_desc.into()], "sarrp_out")
-            .try_as_basic_value().unwrap_basic();
+        // Stage 1: out = lin_sealed_ptr_array_alloc_d(len, named_desc, heap_desc) — produces a 0xFD pointer-backed array.
+        let out = self.sealed_ptr_array_alloc(len, &fields, "sarrp_out");
         // Push each projected struct via lin_sealed_ptr_array_push (retains the struct pointer).
         let push_fn = self.get_or_declare_fn("lin_sealed_ptr_array_push",
             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
