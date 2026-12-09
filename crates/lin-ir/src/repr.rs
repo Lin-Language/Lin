@@ -1664,8 +1664,18 @@ pub fn flat_nullable_temps(func: &LinFunction) -> HashSet<Temp> {
     flat
 }
 
-/// Marks every provably-flat `Scalar | Null` temp as `Repr::FlatNullable`. Runs after every other
-/// IR pass so no later pass sees or invalidates the proof. Codegen holds a temp as a `{ i1, i64 }`
+/// The flat proof [`mark_flat_nullable`] made still holds: every `FlatNullable` temp only meets flat-aware
+/// definitions and uses. Run at the end of the pipeline, after every pass that rewrites the IR. A temp a later
+/// pass removed outright (no definition and no use left, e.g. a box/unbox pair cancelled to a `Copy`) keeps its
+/// stale `FlatNullable` entry, which nothing reads, so it is not a violation.
+pub fn assert_flat_nullable(module: &LinModule) {
+    let violations: Vec<String> = module.functions.iter().flat_map(|f| verify_flat_nullable_in(f, true)).collect();
+    assert!(violations.is_empty(), "flat-nullable proof broken by a later pass:\n{}", violations.join("\n"));
+}
+
+/// Marks every provably-flat `Scalar | Null` temp as `Repr::FlatNullable`. Runs right after `repr::run`,
+/// before any ownership pass (box-shell resolution, `rc_insert`, `rc_elide`), so representation is settled
+/// before ownership; [`assert_flat_nullable`] re-checks the proof at the end of the pipeline. Codegen holds a temp as a `{ i1, i64 }`
 /// aggregate iff `func.repr_of(t)` is `FlatNullable`; every other `Scalar | Null` temp is a boxed
 /// `TaggedVal*`, produced once at its definition.
 pub fn mark_flat_nullable(module: &mut LinModule) {
@@ -1690,18 +1700,36 @@ pub fn mark_flat_nullable(module: &mut LinModule) {
     }
 }
 
+/// Every temp an instruction or terminator of `func` defines or uses, plus its parameters.
+fn mentioned_temps(func: &LinFunction) -> HashSet<Temp> {
+    let mut out: HashSet<Temp> = func.params.iter().map(|(t, _)| *t).collect();
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            let (uses, defs) = crate::liveness::instr_use_def(instr);
+            out.extend(uses.into_iter().chain(defs));
+        }
+        out.extend(crate::liveness::terminator_uses(&block.terminator));
+    }
+    out
+}
+
 /// Re-checks the flat-nullable invariant against the stored repr table: every `FlatNullable` temp
 /// is a defined, non-parameter `Scalar | Null` temp and every definition and use of it is flat-aware.
 pub fn verify_flat_nullable(func: &LinFunction) -> Vec<String> {
+    verify_flat_nullable_in(func, false)
+}
+
+fn verify_flat_nullable_in(func: &LinFunction, skip_removed: bool) -> Vec<String> {
     let fname = func.name.clone().unwrap_or_else(|| format!("fn#{}", func.id.0));
     let flat: HashSet<Temp> = (0..func.temp_count)
         .map(Temp)
         .filter(|t| func.repr_of(*t).is_flat_nullable())
         .collect();
     let candidates = flat_candidates(func);
+    let mentioned: HashSet<Temp> = if skip_removed { mentioned_temps(func) } else { HashSet::new() };
     let mut bad = Vec::new();
     for t in &flat {
-        if !candidates.contains(t) {
+        if !candidates.contains(t) && !(skip_removed && !mentioned.contains(t)) {
             bad.push(format!("{fname}: t{} is FlatNullable but is a parameter, undefined, or not Scalar | Null", t.0));
         }
     }

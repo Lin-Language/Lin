@@ -433,6 +433,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             emit_ownership_shadow_report(&ir_module, &opts.source_path.to_string_lossy());
         }
         lin_ir::repr::run(&mut ir_module);
+        // Representation is settled before ownership, by one authority: which `Scalar | Null` temps are held flat
+        // is decided here, and every later pass (shell-free resolution, insertion, elision) reads it.
+        lin_ir::repr::mark_flat_nullable(&mut ir_module);
         // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
         cg.import_ret_alias = {
             let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
@@ -473,7 +476,8 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         lin_ir::bounds_elide::elide_bounds(&mut ir_module);
         lin_ir::substr_map_fuse::run(&mut ir_module);
         lin_ir::getset_map_fuse::run(&mut ir_module);
-        lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        // (the flat proof made before ownership still holds after every pass)
+        lin_ir::repr::assert_flat_nullable(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
         // OFF by default so it can never affect a normal build. Runs on the FINAL lowered IR (after
         // RC insertion + rc_elide + escape stack-alloc) and reports per-path leak / over-release /
