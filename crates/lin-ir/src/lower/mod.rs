@@ -74,8 +74,8 @@ pub fn lower_module_with_imports(
 /// `entry_key` is the entry's canonical module key (`mangle_module_key` is applied here). The
 /// entry is then the ONLY compiled copy of itself: its top-level functions are emitted under their
 /// import-style symbols `{module_key}_{name}` (the symbols the cycle members' `Named` calls already
-/// target), and each top-level non-function `val` also gets a `{module_key}_{name}__val` wrapper that
-/// reads the entry's own module global. Importers therefore share the entry's globals/`var`s and its
+/// target), and each top-level non-function `val` also gets `{module_key}_{name}__valref` (borrowed)
+/// and `__val` (owned) wrappers that read the entry's own module global. Importers therefore share the entry's globals/`var`s and its
 /// init runs exactly once, in `main`. `None` is the ordinary program lowering.
 pub fn lower_entry_module_with_imports(
     module: &TypedModule,
@@ -299,7 +299,7 @@ pub fn lower_entry_module_with_imports(
     builder.push_scope();
     for (i, stmt) in module.statements.iter().enumerate() {
         if let Some((sym, bound)) = ctx.entry_stmt_init.get(&i).cloned() {
-            emit_entry_init_fn(stmt, i as u32, i as u64, &sym, &mut ctx);
+            emit_entry_init_fn(stmt, i as u32, i as u64, &sym, &bound, &mut ctx);
             let dst = builder.alloc_temp(Type::Null);
             builder.emit(Instruction::Call { dst, callee: CallTarget::Named(sym), args: vec![], ret_ty: Type::Null });
             if !matches!(stmt, TypedStmt::Var { .. }) {
@@ -417,17 +417,25 @@ fn init_guard_id(module_key: &str, stmt_index: usize) -> u64 {
     h | (1 << 63)
 }
 
-/// Emit the once-guarded init function for one entry-module top-level definition (#298): `if done
-/// return; if lin_entry_begin(id) == 0 return; <definition>; done = true; lin_entry_end(id)`.
-/// `lin_entry_begin` (runtime, `entry_once.rs`) makes the definition run exactly once across threads:
-/// the same thread re-entering it while it runs gets 0 (and sees the partly initialised global),
-/// another thread waits until it is done. The done flag is a module global per statement.
-fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, ctx: &mut LowerCtx) {
+/// Emit the once-guarded init function for one top-level definition (#298): `if done return;
+/// r = lin_entry_begin(id); if r == 2 fault; if r == 0 return; <definition>; make the bound values
+/// immortal; done = true; lin_entry_end(id)`. `lin_entry_begin` (runtime, `entry_once.rs`) makes the
+/// definition run exactly once across threads: the same thread re-entering it while it runs is
+/// reading the definition during its own initialisation (a runtime fault), another thread waits
+/// until it is done. The done flag is a module global per statement, stored release / loaded
+/// acquire (codegen `is_init_flag_slot`).
+///
+/// The value of a `val`/destructuring is a program-lifetime global shared by every thread that
+/// reads it, so it is made immortal: retain/release become no-ops and a racing non-atomic count
+/// can never free it. A `var` is reassigned, so its values stay ordinary.
+fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, bound: &[(usize, Type)], ctx: &mut LowerCtx) {
     // A per-statement flag global; ids are small indices, so these never collide with real slots.
     let flag_slot = usize::MAX - 1 - id as usize;
     let fid = ctx.alloc_func_id();
     let mut ib = FuncBuilder::new(fid, Some(sym.to_string()), vec![], false, Type::Null, ctx.intrinsics.clone());
     let begin = ib.alloc_block("entry_init_begin");
+    let cycle = ib.alloc_block("entry_init_cycle");
+    let check = ib.alloc_block("entry_init_check");
     let do_init = ib.alloc_block("entry_init_do");
     let done = ib.alloc_block("entry_init_done");
     let flag = ib.alloc_temp(Type::Bool);
@@ -437,6 +445,21 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, ctx: &mu
     let id_t = ib.const_temp(Const::Int(rt_id as i64, Type::Int64));
     let go = ib.alloc_temp(Type::Int32);
     ib.emit(Instruction::Call { dst: go, callee: CallTarget::Named("lin_entry_begin".to_string()), args: vec![id_t], ret_ty: Type::Int32 });
+    let two = ib.const_temp(Const::Int(2, Type::Int32));
+    let reentered = ib.alloc_temp(Type::Bool);
+    ib.emit(Instruction::Binary { dst: reentered, op: BinOp::Eq, lhs: go, rhs: two, operand_ty: Type::Int32, ty: Type::Bool });
+    ib.terminate(Terminator::CondJump { cond: reentered, then_block: cycle, else_block: check });
+    ib.switch_to(cycle);
+    let name = match stmt {
+        TypedStmt::Val { name: Some(n), .. } | TypedStmt::Var { name: Some(n), .. } => n.clone(),
+        TypedStmt::Destructure { fields, .. } => fields.first().map(|(n, _, _)| n.clone()).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let msg = ib.const_temp(Const::Str(format!("value `{}` read during its own initialisation", name)));
+    let fault_dst = ib.alloc_temp(Type::Null);
+    ib.emit(Instruction::Call { dst: fault_dst, callee: CallTarget::Named("lin_type_fault".to_string()), args: vec![msg], ret_ty: Type::Null });
+    ib.terminate(Terminator::Unreachable);
+    ib.switch_to(check);
     let zero = ib.const_temp(Const::Int(0, Type::Int32));
     let run = ib.alloc_temp(Type::Bool);
     ib.emit(Instruction::Binary { dst: run, op: BinOp::NotEq, lhs: go, rhs: zero, operand_ty: Type::Int32, ty: Type::Bool });
@@ -445,6 +468,19 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, ctx: &mu
     ib.push_scope();
     lower_stmt(stmt, &mut ib, ctx);
     ib.pop_scope_releasing(Temp(u32::MAX));
+    if !matches!(stmt, TypedStmt::Var { .. }) {
+        for (slot, ty) in bound {
+            let kind = cell_content_kind(ty).code();
+            if kind == 0 || kind == 6 {
+                continue;
+            }
+            let g = ib.alloc_temp(ty.clone());
+            ib.emit(Instruction::GlobalValGet { dst: g, slot: *slot, ty: ty.clone(), immutable: false });
+            let k = ib.const_temp(Const::Int(kind as i64, Type::UInt8));
+            let imm_dst = ib.alloc_temp(Type::Null);
+            ib.emit(Instruction::Call { dst: imm_dst, callee: CallTarget::Named("lin_immortalize".to_string()), args: vec![g, k], ret_ty: Type::Null });
+        }
+    }
     let t = ib.const_temp(Const::Bool(true));
     ib.emit(Instruction::GlobalValSet { slot: flag_slot, value: t, ty: Type::Bool, immutable: false });
     let end_dst = ib.alloc_temp(Type::Null);
@@ -456,8 +492,8 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, ctx: &mu
     ctx.functions.push(ib.finish());
 }
 
-/// #298: before a read/write of a top-level global of an entry module that importers can reach, run
-/// its once-guarded initialiser (a no-op call once initialised). Nothing for any other slot.
+/// Before a read/write of a once-guarded top-level global (an imported module's, or an entry
+/// module's that importers can reach), run its once-guarded initialiser (a no-op call once initialised). Nothing for any other slot.
 pub(crate) fn ensure_entry_init(slot: usize, builder: &mut FuncBuilder, ctx: &LowerCtx) {
     if let Some(sym) = ctx.entry_lazy.get(&slot) {
         let dst = builder.alloc_temp(Type::Null);
@@ -669,12 +705,12 @@ pub fn lower_import_module_with_imports(
     // initialised once by a once-guarded per-definition init function (`lin_entry_begin`) that every
     // reader runs first (`ensure_entry_init`): a `val`'s initialiser runs at most once per program,
     // and a `var` is persistent shared state an exported function mutates. Initialisation stays lazy
-    // per definition, so import cycles see the same definitions they always did. A `var` that is
+    // per definition, so import cycles keep their current initialisation order. A `var` that is
     // mutably captured by a closure is already a heap cell (MakeCell) — that path takes priority in
     // `lower_stmt`, so it is NOT also made a global (the global would never be written and reads
     // would route to it incorrectly).
     ctx.lazy_global_init = true;
-    let mut init_stmts: Vec<(usize, String)> = Vec::new();
+    let mut init_stmts: Vec<(usize, String, Vec<(usize, Type)>)> = Vec::new();
     for (i, stmt) in module.statements.iter().enumerate() {
         let bound: Vec<(usize, Type)> = match stmt {
             TypedStmt::Val { slot, value, ty, name, .. } => {
@@ -709,7 +745,7 @@ pub fn lower_import_module_with_imports(
             ctx.global_val_slots.insert(*sl, t.clone());
             ctx.entry_lazy.insert(*sl, sym.clone());
         }
-        init_stmts.push((i, sym));
+        init_stmts.push((i, sym, bound));
     }
 
     // Resolve this module's OWN imports/foreign bindings into the slot maps so function
@@ -743,8 +779,8 @@ pub fn lower_import_module_with_imports(
         }
     }
 
-    for (i, sym) in &init_stmts {
-        emit_entry_init_fn(&module.statements[*i], *i as u32, init_guard_id(module_key, *i), sym, &mut ctx);
+    for (i, sym, bound) in &init_stmts {
+        emit_entry_init_fn(&module.statements[*i], *i as u32, init_guard_id(module_key, *i), sym, bound, &mut ctx);
     }
 
     // Lower each exported top-level function body under its forced mangled symbol name and

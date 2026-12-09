@@ -1137,8 +1137,9 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Compile a `LinModule` (produced by `lin_ir::lower_module` + `elide_rc`) to LLVM IR.
     /// This is the sole compilation backend (the legacy TypedAST path has been removed).
-    /// The reserved global slots of once-init "done" flags (`usize::MAX - 1 - id` for an entry-module
-    /// definition, `usize::MAX` for an import's var-init guard). Real slots are small indices.
+    /// The reserved global slots of once-init "done" flags (`usize::MAX - 1 - statement index`, one per
+    /// guarded top-level definition of any module). Real slots are small indices. The flag is stored
+    /// with release and loaded with acquire ordering.
     fn is_init_flag_slot(slot: usize) -> bool {
         slot > usize::MAX - (1 << 24)
     }

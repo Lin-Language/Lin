@@ -1511,7 +1511,7 @@ fn classify_origin_slot(
                     return Some(OriginRef::Intrinsic(intr));
                 }
                 // Otherwise: a real sibling, resolved through a Named symbol under the origin's
-                // mangled prefix (`{key}_{name}` for fns, `{key}_{name}__val` for non-fn vals).
+                // mangled prefix (`{key}_{name}` for fns, `{key}_{name}__valref` for non-fn vals).
                 return Some(OriginRef::Sibling {
                     path: origin_path.to_string(),
                     name: name.clone(),

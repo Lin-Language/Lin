@@ -414,7 +414,7 @@ pub(crate) fn lower_container_base_borrowed(
         builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty, immutable: false });
         return Some(dst);
     }
-    // An entry-module `val` read by a dependency (#298): borrowed through its `__valref` wrapper.
+    // A `val` of another module read by an importer: borrowed through its `__valref` wrapper.
     if ctx.import_val_borrowed.contains(slot) {
         if let Some((wrapper, vty)) = ctx.import_val_slots.get(slot).cloned() {
             if is_union_ty(&vty) {

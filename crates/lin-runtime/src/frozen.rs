@@ -70,6 +70,12 @@ extern "C" fn freeze_stats_atexit() {
     }
 }
 
+thread_local! {
+    /// Set while `lin_immortalize` walks a graph: a 0xFD pointer-backed array is sealed in place
+    /// instead of repacked to 0xFE, so the value stays mutable and keeps its layout.
+    static KEEP_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Recursively seal a `LinString` immortal (idempotent). `pub(crate)` so the sum-node freeze walk
 /// (`sumnode::lin_sumnode_freeze`) can seal a variant's string fields with the same primitive.
 pub(crate) unsafe fn freeze_string(s: *mut LinString) {
@@ -141,7 +147,7 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
                 break;
             }
         }
-        if exclusive {
+        if exclusive && !KEEP_LAYOUT.with(|k| k.get()) {
             repack_ptr_array_to_inline(arr);
         } else {
             // Freeze each element shell in place (immortalize + recurse heap fields); keep 0xFD layout.
@@ -417,6 +423,37 @@ pub unsafe extern "C" fn lin_freeze(v: *mut u8) -> *mut u8 {
     // it as the caller's owned box — the INNER graph is what's frozen and shared. Return as-is (the
     // codegen caller clones the box when it needs an independently-owned result).
     v
+}
+
+/// Make the graph rooted at a module global immortal: refcounts saturate so retain/release from any
+/// thread are no-ops and the program-lifetime value is never freed under a racing non-atomic
+/// count. `kind` is the `transfer::CAP_*` code of the value's type. Unlike `lin_freeze` this never
+/// repacks, so a mutable record or array keeps its layout and later mutations stay visible.
+#[no_mangle]
+pub unsafe extern "C" fn lin_immortalize(ptr: *mut u8, kind: u8) {
+    use crate::transfer::{CAP_ARRAY, CAP_CLOSURE, CAP_OBJECT, CAP_SEALED, CAP_STR, CAP_SUMNODE, CAP_TAGGED};
+    if ptr.is_null() {
+        return;
+    }
+    let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+    match kind {
+        CAP_STR => freeze_string(ptr as *mut LinString),
+        CAP_ARRAY => freeze_array(ptr as *mut LinArray),
+        CAP_OBJECT => freeze_map(ptr as *mut LinMap),
+        CAP_SEALED => freeze_sealed(ptr),
+        CAP_SUMNODE => crate::sumnode::lin_sumnode_freeze(ptr),
+        CAP_TAGGED => {
+            lin_freeze(ptr);
+        }
+        CAP_CLOSURE => {
+            let rc = ptr as *mut u32;
+            if *rc < IMMORTAL_RC {
+                *rc = IMMORTAL_RC;
+            }
+        }
+        _ => {}
+    }
+    KEEP_LAYOUT.with(|k| k.set(prev));
 }
 
 #[cfg(test)]

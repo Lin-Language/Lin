@@ -4908,6 +4908,72 @@ print(toString(once))
 }
 
 #[test]
+fn test_imported_closure_vals_in_import_cycle() {
+    let proj = TempProject::new("closure_cycle", &[
+        ("a.lin", "import { bAdd } from \"./b\"\n\
+                   export val makeAdder = (n: Int64): ((Int64) => Int64) => (x: Int64): Int64 => x + n\n\
+                   export val aAdd = makeAdder(1)\n\
+                   export val useB = (x: Int64): Int64 => bAdd(x)\n"),
+        ("b.lin", "import { aAdd, makeAdder } from \"./a\"\n\
+                   export val bAdd: (Int64) => Int64 = makeAdder(10)\n\
+                   export val viaA = (x: Int64): Int64 => aAdd(x)\n"),
+    ]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ useB }} from "{}"
+import {{ viaA }} from "{}"
+print(toString(useB(1)))
+print(toString(viaA(1)))
+"#, proj.path("a"), proj.path("b"));
+    assert_eq!(run(&main), vec!["11", "2"]);
+}
+
+#[test]
+fn test_imported_val_read_during_its_own_initialisation_faults() {
+    let proj = TempProject::new("val_reentrant", &[(
+        "lib.lin",
+        "export val f = (): Int64 => g()\n\
+         export val x: Int64 = f()\n\
+         export val g = (): Int64 => x\n",
+    )]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ x }} from "{}"
+print(toString(x))
+"#, proj.path("lib"));
+    let err = run_expecting_fault(&main);
+    assert!(err.contains("value `x` read during its own initialisation"), "got: {err}");
+}
+
+#[test]
+fn test_imported_aggregate_vals_stay_mutable_and_survive_thread_refcount_hammering() {
+    let proj = TempProject::new("val_hammer", &[(
+        "lib.lin",
+        "import { length } from \"std/array\"\n\
+         export type Cfg = { \"a\": Int64, \"b\": Int64 }\n\
+         export val table: Int64[] = [1, 2, 3, 4]\n\
+         export val cfg: Cfg = { \"a\": 3, \"b\": 4 }\n\
+         export val readA = (): Int64 => cfg[\"a\"]\n",
+    )]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+import {{ map, range, reduce }} from "std/iter"
+import {{ length, push }} from "std/array"
+import {{ toString }} from "std/string"
+import {{ table, cfg, readA }} from "{}"
+cfg["a"] = 9
+table.push(5)
+val work = (): Int64 =>
+  range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 => acc + [table, table].length() + [cfg, cfg].length())
+val ps = [async(work), async(work), async(work), async(work)]
+print(toString(ps.map(p => await(p))))
+print(toString(readA()))
+print(toString(table))
+"#, proj.path("lib"));
+    assert_eq!(run(&main), vec!["[800000, 800000, 800000, 800000]", "9", "[1, 2, 3, 4, 5]"]);
+}
+
+#[test]
 fn test_replace_of_imported_closure_val() {
     let proj = TempProject::new("val_replace", &[
         ("lib.lin", "export val makeAdder = (n: Int64): ((Int64) => Int64) => (x: Int64): Int64 => x + n\n\
