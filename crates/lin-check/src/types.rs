@@ -929,15 +929,24 @@ impl Type {
         let fields = Type::sealed_fields(elem)?;
         // A self-recursive nullable field (`next: T | Null`, the cycle-breaking `Named` form) is
         // packable ONLY when it names the element record itself: the array's named descriptor points
-        // that nested row back at itself. A `Named` naming some OTHER record has no descriptor to point
-        // at, so such an array stays boxed.
+        // that nested row back at itself. A `Named` naming a record of some OTHER layout has no
+        // descriptor to point at, so such an array stays boxed.
+        //
+        // "Names the element record" is decided by STRUCTURE, not by the element's `name`: the
+        // monomorphizer (and other type rebuilds) drop an Object's `name`, so `Tree[]` at a call site
+        // and the same type inside `first<T>` specialized at `Tree` must classify alike, or the caller
+        // passes a packed array the callee reads as a boxed one (#555). The name match is kept as a
+        // fast path (and for an alias the registry does not know); otherwise the alias must be a
+        // registered record whose layout is exactly this element's. `same_layout` compares the
+        // `Named` row by name and never resolves it, so the check cannot cycle.
         let elem_name = match elem {
             Type::Object { name, .. } => name.as_deref(),
             _ => None,
         };
         let packable = |f: &Type| {
             f.is_sealed_array_field_packable()
-                || Type::nullable_named_name(f).is_some_and(|n| Some(n.as_str()) == elem_name)
+                || Type::nullable_named_name(f)
+                    .is_some_and(|n| Some(n.as_str()) == elem_name || Type::record_alias_has_layout(&n, fields))
         };
         if fields.values().all(packable) {
             Some(fields)
@@ -1148,6 +1157,14 @@ impl Type {
         RECORD_ALIASES.with(|m| match m.borrow().get(n.as_str()).map(|v| v.as_slice()) {
             Some([only]) => Some(only.clone()),
             _ => None,
+        })
+    }
+
+    /// True iff `name` is a registered sealed record alias with ONE layout and that layout is
+    /// `fields` (`same_layout`: ordered field names and physical slots; record names are ignored).
+    pub fn record_alias_has_layout(name: &str, fields: &IndexMap<String, Type>) -> bool {
+        RECORD_ALIASES.with(|m| {
+            matches!(m.borrow().get(name).map(|v| v.as_slice()), Some([only]) if Type::same_layout(only, fields))
         })
     }
 

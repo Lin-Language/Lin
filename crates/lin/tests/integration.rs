@@ -49741,3 +49741,97 @@ print(total)
     ) else { return };
     assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
 }
+
+// #555: a generic over an array of a self-recursive record (`type Tree = { ..., "l": Tree | Null }`)
+// segfaulted. The sealed-array gate admitted the `Named("Tree") | Null` row only when the element
+// Object's `name` was `Tree`, and the monomorphizer drops names, so `Tree[]` was a packed pointer
+// array at the call site and a boxed array inside `first$SObj_...`. The gate now matches the alias by
+// layout. Covers first/last/index, a generic map/filter, an anonymous record of the same shape, and a
+// nested recursive record.
+#[test]
+fn test_generic_over_recursive_record_array_keeps_the_packed_repr() {
+    let out = run_rc_exact(r#"import { print } from "std/io"
+import { map, filter } from "std/iter"
+import { length, at } from "std/array"
+import { toString } from "std/string"
+type Tree = { "v": Int32, "tag": String, "l": Tree | Null }
+type Inner = { "x": Int32, "s": String }
+type Deep = { "in": Inner, "name": String, "next": Deep | Null }
+val first = <T>(xs: T[]): T => xs[0]
+val lastOf = <T>(xs: T[]): T => xs[length(xs) - 1]
+val pick = <T>(xs: T[], i: Int32): T => xs[i]
+val ident = <T>(xs: T[]): T[] => xs
+val t0: Tree = { "v": 0, "tag": "leaf", "l": null }
+val t1: Tree = { "v": 1, "tag": "a", "l": t0 }
+val t2: Tree = { "v": 2, "tag": "b", "l": t1 }
+val ts: Tree[] = [t1, t2]
+print(first(ts)["tag"])
+print(lastOf(ts)["tag"])
+print(pick(ts, 1)["v"])
+val la = ts.at(1)
+print(if la is Null then "none" else la["tag"])
+val l = first(ts)["l"]
+print(if l is Null then "null" else l["tag"])
+print(ident(ts).map(t => t["tag"]))
+print(ts.filter(t => t["v"] > 1).map(t => t["tag"]))
+print(ts.map(t => first([t, t])["v"]))
+print(first(ident(ts))["tag"])
+val anon = [{ "v": 7, "tag": "anon", "l": null }]
+print(first(anon)["tag"])
+val d1: Deep = { "in": { "x": 1, "s": "p" }, "name": "d1", "next": null }
+val d2: Deep = { "in": { "x": 2, "s": "q" }, "name": "d2", "next": d1 }
+val ds: Deep[] = [d2, d1]
+print(first(ds)["in"]["s"])
+print(lastOf(ds)["name"])
+val dn = first(ds)["next"]
+print(if dn is Null then "null" else dn["in"]["x"].toString())
+print(ident(ds).map(d => d["name"]))
+"#);
+    assert_eq!(
+        out,
+        vec!["a", "b", "2", "b", "leaf", "[\"a\", \"b\"]", "[\"b\"]", "[1, 2]", "a", "anon", "q", "d1", "1", "[\"d2\", \"d1\"]"]
+    );
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Tree = {{ "v": Int32, "tag": String, "l": Tree | Null }}
+val first = <T>(xs: T[]): T => xs[0]
+var total = 0
+range(0, {n}).for(i =>
+  val t: Tree = {{ "v": i, "tag": "t${{i}}", "l": {{ "v": i + 1, "tag": "c", "l": null }} }}
+  val ts: Tree[] = [t, t]
+  total = total + first(ts)["v"])
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["3"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "generic_rec_arr_a"),
+        live_allocs_with_leak_runtime(&prog(30), "generic_rec_arr_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
+
+// #555: the same crossing through generics imported from another module, at a record type that
+// module exports.
+#[test]
+fn test_imported_generic_over_recursive_record_array() {
+    let dir = std::env::temp_dir().join(format!("lin_555_xmod_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"), r#"export type Node = { "id": Int32, "label": String, "next": Node | Null }
+export val head = <T>(xs: T[]): T => xs[0]
+export val mk = (id: Int32, label: String, next: Node | Null): Node => { "id": id, "label": label, "next": next }
+"#).unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ head, mk, Node }} from "{}/lib"
+val first = <T>(xs: T[]): T => xs[0]
+val n1 = mk(1, "one", null)
+val n2 = mk(2, "two", n1)
+val ns: Node[] = [n2, n1]
+print(head(ns)["label"])
+print(first(ns)["label"])
+val nx = head(ns)["next"]
+print(if nx is Null then "null" else nx["label"])
+"#, dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["two", "two", "one"]);
+}
