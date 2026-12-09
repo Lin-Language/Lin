@@ -1,2 +1,2 @@
-main: lin_alloc=1 lin_box_int64=1 lin_box_str=1 lin_closure_release=1 lin_panic=1 lin_sealed_alloc=1 lin_sealed_drop_at_zero=3 lin_string_build_n=1 lin_string_release=3 lin_tagged_free_box=1 lin_tagged_release=1
+main: lin_alloc=1 lin_box_int64=1 lin_box_str=1 lin_closure_release=1 lin_panic=1 lin_sealed_alloc=1 lin_sealed_free=3 lin_string_build_n=1 lin_string_release=3 lin_tagged_free_box=1 lin_tagged_release=1
 makeIncoming: lin_sealed_alloc=1
