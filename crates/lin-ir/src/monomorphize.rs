@@ -68,15 +68,6 @@ fn mentions_generic_tv(ty: &Type) -> bool {
     }
 }
 
-/// A field type permitted in a PACKED sealed record element — delegates to the SINGLE source of
-/// truth `Type::is_sealed_array_field_packable` (ADR-063 gate consolidation), in lockstep with
-/// `Codegen::sealed_array_elem_field_packable`, lower.rs `is_sealed_array_elem_field_packable`, and
-/// `repr::sealed_array_elem_field_packable`. A combinator over a packed sealed element must take the
-/// boxed-fallback detour, else the native specialization reads packed bytes through boxed machinery.
-fn field_packed_scalar(ty: &Type) -> bool {
-    ty.is_sealed_array_field_packable()
-}
-
 /// True if `ty` is (or contains, transitively) a PACKED SEALED record/array — the representation
 /// codegen lays out as a contiguous unboxed buffer (elem_tag 0xFE) / packed struct (not a
 /// `LinObject`). The unsound generic combinators (see `combinator_unsound_over_sealed`) read such
@@ -88,13 +79,12 @@ fn field_packed_scalar(ty: &Type) -> bool {
 /// through the generic combinator's boxed body correctly and do NOT need the detour.
 fn mentions_sealed(ty: &Type) -> bool {
     match ty {
-        // A sealed record whose fields are ALL scalar (numeric/Bool) is the PACKED representation
-        // codegen lays out as a contiguous struct / unboxed array (elem_tag 0xFE) — the boxed-vs-packed
-        // mismatch source for the unsound combinators. MUST mirror the codegen packed gate
-        // (`Codegen::sealed_array_elem` / lower.rs `is_sealed_array_elem_field_packable`) via the
-        // shared `field_packed_scalar` predicate (scalar-field sealed records only).
-        Type::Object { fields, sealed: true, .. } =>
-            !fields.is_empty() && fields.values().all(field_packed_scalar),
+        // A sealed record that packs into an array row is the PACKED representation codegen lays out
+        // as a contiguous struct / packed array — the boxed-vs-packed mismatch source for the unsound
+        // combinators. This IS the packing gate (`Type::packed_sealed_elem`, which `sealed_array_elem`
+        // uses), so the two cannot drift: a self-recursive `Named(T) | Null` row it admits is routed
+        // here too (#570 review: `reverse` over such an array read the packed buffer natively).
+        Type::Object { sealed: true, .. } => Type::packed_sealed_elem(ty).is_some(),
         Type::Object { fields, sealed: false, .. } => fields.values().any(mentions_sealed),
         Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => mentions_sealed(t),
         Type::Map { value: t, .. } => mentions_sealed(t),
@@ -145,12 +135,7 @@ fn is_receiver_inplace_mutator(name: &str) -> bool {
 /// receiver would be MATERIALIZED (detached) by a packed-sealed specialization — `obj[k]` reads a
 /// `Json`/union value whose stored array must be mutated through the boxed path instead.
 fn is_packed_sealed_array(ty: &Type) -> bool {
-    match ty {
-        Type::Array(elem) => matches!(elem.as_ref(),
-            Type::Object { fields, sealed: true, .. }
-                if !fields.is_empty() && fields.values().all(field_packed_scalar)),
-        _ => false,
-    }
+    Type::sealed_array_elem(ty).is_some()
 }
 
 /// True when this call is a RECEIVER-mutating in-place op (`push`/`set`) whose receiver (arg0) is a

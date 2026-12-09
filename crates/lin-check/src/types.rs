@@ -920,33 +920,35 @@ impl Type {
     }
 
     /// THE sealed-record-ARRAY gate. `Some(elem_fields)` iff `ty` is `Array(elem)` whose element
-    /// is a sealed record with all fields packable. FAIL SAFE: `None` → boxed/flat array path.
+    /// is a sealed record with all fields packable ([`Type::packed_sealed_elem`]). FAIL SAFE: `None`
+    /// → boxed/flat array path.
     pub fn sealed_array_elem(ty: &Type) -> Option<&IndexMap<String, Type>> {
-        let elem = match ty {
-            Type::Array(e) => e.as_ref(),
-            _ => return None,
-        };
-        let fields = Type::sealed_fields(elem)?;
-        // A self-recursive nullable field (`next: T | Null`, the cycle-breaking `Named` form) is
-        // packable ONLY when it names the element record itself: the array's named descriptor points
-        // that nested row back at itself. A `Named` naming a record of some OTHER layout has no
-        // descriptor to point at, so such an array stays boxed.
-        //
-        // "Names the element record" is decided by STRUCTURE, not by the element's `name`: the
-        // monomorphizer (and other type rebuilds) drop an Object's `name`, so `Tree[]` at a call site
-        // and the same type inside `first<T>` specialized at `Tree` must classify alike, or the caller
-        // passes a packed array the callee reads as a boxed one (#555). The name match is kept as a
-        // fast path (and for an alias the registry does not know); otherwise the alias must be a
-        // registered record whose layout is exactly this element's. `same_layout` compares the
-        // `Named` row by name and never resolves it, so the check cannot cycle.
-        let elem_name = match elem {
-            Type::Object { name, .. } => name.as_deref(),
+        match ty {
+            Type::Array(e) => Type::packed_sealed_elem(e),
             _ => None,
-        };
+        }
+    }
+
+    /// The element half of the sealed-record-array gate: `Some(fields)` iff `elem` is a sealed
+    /// record every field of which can be a packed array row. The monomorphizer's boxed-fallback
+    /// routing (`mentions_sealed`) asks the same question, so it calls this too.
+    ///
+    /// A self-recursive nullable field (`next: T | Null`, the cycle-breaking `Named` form) is
+    /// packable ONLY when it names the element record itself: the array's named descriptor points
+    /// that nested row back at itself. A `Named` naming a record of some OTHER layout has no
+    /// descriptor to point at, so such an array stays boxed.
+    ///
+    /// "Names the element record" is decided by STRUCTURE, never by the element's `name`: the
+    /// monomorphizer (and other type rebuilds) drop an Object's `name`, so `Tree[]` at a call site
+    /// and the same type inside `first<T>` specialized at `Tree` must classify alike, or the caller
+    /// passes a packed array the callee reads as a boxed one (#555). The alias must be a registered
+    /// record whose layout is exactly this element's. `same_layout` compares the `Named` row by name
+    /// and never resolves it, so the check cannot cycle.
+    pub fn packed_sealed_elem(elem: &Type) -> Option<&IndexMap<String, Type>> {
+        let fields = Type::sealed_fields(elem)?;
         let packable = |f: &Type| {
             f.is_sealed_array_field_packable()
-                || Type::nullable_named_name(f)
-                    .is_some_and(|n| Some(n.as_str()) == elem_name || Type::record_alias_has_layout(&n, fields))
+                || Type::nullable_named_str(f).is_some_and(|n| Type::record_alias_has_layout(n, fields))
         };
         if fields.values().all(packable) {
             Some(fields)
@@ -1102,11 +1104,16 @@ impl Type {
 
     /// The `n` of a field type that is exactly `Named(n) | Null` (either member order).
     pub fn nullable_named_name(ty: &Type) -> Option<String> {
+        Type::nullable_named_str(ty).map(str::to_string)
+    }
+
+    /// [`Type::nullable_named_name`] without the copy.
+    pub fn nullable_named_str(ty: &Type) -> Option<&str> {
         let Type::Union(ms) = ty else { return None };
         if ms.len() != 2 || !ms.iter().any(|m| matches!(m, Type::Null)) {
             return None;
         }
-        ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n.clone()) } else { None })
+        ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n.as_str()) } else { None })
     }
 
     /// Record a resolved non-generic type alias whose body is a SEALED RECORD (ADR-101). The sum

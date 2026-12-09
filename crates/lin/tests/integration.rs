@@ -49907,10 +49907,11 @@ print(total)
 #[test]
 fn test_generic_over_recursive_record_array_keeps_the_packed_repr() {
     let out = run_rc_exact(r#"import { print } from "std/io"
-import { map, filter } from "std/iter"
-import { length, at } from "std/array"
+import { map, filter, take, drop } from "std/iter"
+import { length, at, reverse, zip, slice } from "std/array"
 import { toString } from "std/string"
 type Tree = { "v": Int32, "tag": String, "l": Tree | Null }
+type S = { "x": Int32, "nxt": S | Null }
 type Inner = { "x": Int32, "s": String }
 type Deep = { "in": Inner, "name": String, "next": Deep | Null }
 val first = <T>(xs: T[]): T => xs[0]
@@ -49942,10 +49943,21 @@ print(lastOf(ds)["name"])
 val dn = first(ds)["next"]
 print(if dn is Null then "null" else dn["in"]["x"].toString())
 print(ident(ds).map(d => d["name"]))
+val ss: S[] = [{ "x": 1, "nxt": { "x": 2, "nxt": null } }, { "x": 3, "nxt": null }]
+print(ss.reverse())
+print(ts.reverse().map(t => t["tag"]))
+print(ts.zip(ts).map(p => p[0]["tag"]))
+print(ts.take(1).map(t => t["tag"]))
+print(ts.drop(1).map(t => t["tag"]))
+print(ts.slice(1, 2).map(t => t["tag"]))
 "#);
     assert_eq!(
         out,
-        vec!["a", "b", "2", "b", "leaf", "[\"a\", \"b\"]", "[\"b\"]", "[1, 2]", "a", "anon", "q", "d1", "1", "[\"d2\", \"d1\"]"]
+        vec![
+            "a", "b", "2", "b", "leaf", "[\"a\", \"b\"]", "[\"b\"]", "[1, 2]", "a", "anon", "q", "d1", "1", "[\"d2\", \"d1\"]",
+            "[{\"x\": 3, \"nxt\": null}, {\"x\": 1, \"nxt\": {\"x\": 2, \"nxt\": null}}]",
+            "[\"b\", \"a\"]", "[\"a\", \"b\"]", "[\"a\"]", "[\"b\"]", "[\"b\"]",
+        ]
     );
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
 import {{ range, for }} from "std/iter"
@@ -49992,8 +50004,9 @@ print(if nx is Null then "null" else nx["label"])
     assert_eq!(output, vec!["two", "two", "one"]);
 }
 
-// #556: a `: Null` function whose body ends in a sum value discards it. Codegen materialized the
-// `*SumNode` into a fresh map for the `Coerce` to `Null` and never released it. The discard now
+// #556: a `: Null` function whose body ends in a sum value discards it (an owned call result, or a
+// borrowed parameter). Codegen materialized the `*SumNode` into a fresh map for the `Coerce` to
+// `Null` and never released it. The discard now
 // yields the null constant (the source keeps its own Release), as it already did for a sealed record.
 #[test]
 fn test_sum_value_discarded_into_null_does_not_leak() {
@@ -50004,7 +50017,11 @@ type Neg = {{ "k": "neg", "e": E }}
 type E = Num | Neg
 val mkE = (i: Int32): E => if i % 2 == 0 then {{ "k": "num", "n": i }} else {{ "k": "neg", "e": {{ "k": "num", "n": i }} }}
 val discard = (i: Int32): Null => mkE(i)
+val discardP = (e: E): Null => e
 range(0, {n}).for(i => discard(i))
+range(0, {n}).for(i =>
+  val e = mkE(i)
+  discardP(e))
 print("done")
 "#);
     assert_eq!(run_rc_exact(&prog(3)), vec!["done"]);

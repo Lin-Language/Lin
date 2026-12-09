@@ -1351,9 +1351,11 @@ impl<'ctx> Codegen<'ctx> {
                 // Without this, lin_array_alloc_null produces a 0xFF tagged array, but
                 // type_seed(Array(SealedRecord)) = Packed(SealedPtrArray) → the consumer
                 // uses 0xFD load logic → garbage-pointer crash on first field read.
+                // `n` null slots, like `lin_array_alloc_null` (a `len` 0 array made every later `set`
+                // out of bounds).
                 if let Some(fields) = Self::sealed_array_elem(ret_ty).map(|f| f.clone()) {
                     let named_desc = self.sealed_named_descriptor(&fields);
-                    let alloc_fn = self.get_or_declare_fn("lin_sealed_ptr_array_alloc",
+                    let alloc_fn = self.get_or_declare_fn("lin_sealed_ptr_array_alloc_null",
                         ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
                     return self.builder.call(alloc_fn, &[n_i64.into(), named_desc.into()], "ir_alloc_sarr").try_as_basic_value().unwrap_basic();
                 }

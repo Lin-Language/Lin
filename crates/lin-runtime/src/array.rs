@@ -470,6 +470,18 @@ pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *con
     ptr
 }
 
+/// `arrayAllocate(n)` over a sealed-record element: a pointer-backed array of `n` NULL slots, the
+/// 0xFD twin of the null-filled boxed `lin_array_alloc_null`. Each slot is filled by
+/// `lin_sealed_ptr_array_set` before it is read; release skips null slots. (Allocating with capacity
+/// `n` but `len` 0 made every later `set` out of bounds, so the writes were lost.)
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_ptr_array_alloc_null(n: u64, named_desc: *const u8) -> *mut LinArray {
+    let arr = lin_sealed_ptr_array_alloc(n, named_desc);
+    std::ptr::write_bytes((*arr).data as *mut *mut u8, 0, n as usize);
+    (*arr).len = n;
+    arr
+}
+
 /// Push a sealed struct pointer into a pointer-backed array, RETAINING the struct (+1 rc).
 /// The caller keeps its own reference; the array gets an independent +1. Grows by doubling.
 #[no_mangle]
@@ -510,13 +522,17 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArra
 /// pointer and stores the new one (retaining it, since the array takes shared ownership). The
 /// `new_sptr` must be a valid sealed-struct pointer; ownership is transferred to the slot (array
 /// takes its own +1 via retain, so the caller's ref is NOT consumed — use with RETAINING semantics).
-/// No-op if index is out of bounds or the array is null.
+/// An out-of-bounds index is a runtime fault, as in `lin_sealed_ptr_array_get` (spec §6.1): silently
+/// dropping the write turned a bad index (e.g. a result buffer allocated with capacity but `len` 0)
+/// into a wrong answer. No-op if the array is null.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx: i64, new_sptr: *mut u8) {
     if arr.is_null() || new_sptr.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len { return; }
+    if actual < 0 || actual >= len {
+        crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
+    }
     let slot = ((*arr).data as *mut *mut u8).add(actual as usize);
     let old_sptr = *slot;
     // Retain the new struct FIRST (in case old == new), then release the old one.
