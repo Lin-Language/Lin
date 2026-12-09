@@ -478,7 +478,7 @@ fn sum_read_out_of_non_sum(result_ty: &Type, container_ty: &Type, field: &str) -
 /// modelled; a read out of one it does not (a sum node, say) is left to the lowerer, as before nullable records were
 /// classes: pinning it here would add a retain and a release the lowerer's borrow never paid.
 fn is_nullable_record(ty: &Type) -> bool {
-    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::NullableRecord)
+    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::NullableRecord) || lin_check::classify::named_nullable_is_raw(ty)
 }
 
 /// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records, maps, closures),
@@ -486,7 +486,10 @@ fn is_nullable_record(ty: &Type) -> bool {
 /// lowerer for now.
 fn managed_ty(ty: &Type) -> bool {
     let c = lin_check::classify::classify(ty);
-    c.is_plain_rc() || matches!(c, lin_check::classify::TypeClass::NullableRecord | lin_check::classify::TypeClass::NullableSum | lin_check::classify::TypeClass::Sum)
+    c.is_plain_rc()
+        || matches!(c, lin_check::classify::TypeClass::NullableRecord | lin_check::classify::TypeClass::NullableSum | lin_check::classify::TypeClass::Sum)
+        // the raw `Named("T") | Null` (the alias resolves to a sealed record): the same nullable `*T` as `T | Null`
+        || lin_check::classify::named_nullable_is_raw(ty)
 }
 
 fn ty_of(func: &LinFunction, t: Temp) -> Type {
@@ -500,7 +503,7 @@ fn is_rc(func: &LinFunction, t: Temp) -> bool {
 /// A temp that is a boxed union (`TaggedVal*`) with a heap-capable payload: the same temps `rc_exact` gives a count.
 /// The pass models its ownership as two tokens, the 16-byte SHELL and the PAYLOAD reference (see [`Class::ukind`]).
 fn is_union(func: &LinFunction, t: Temp) -> bool {
-    func.temp_types.get(&t).is_some_and(|ty| !crate::ir::is_concrete_rc_ty(ty)) && crate::rc_exact::is_tracked_temp(func, t)
+    func.temp_types.get(&t).is_some_and(|ty| !crate::rc_exact::counted_rc_ty(ty)) && crate::rc_exact::is_tracked_temp(func, t)
 }
 
 /// A temp the pass can make a class of: a plain managed heap pointer or a boxed union.
@@ -598,6 +601,14 @@ impl Cx<'_> {
 ///   an identity coerce, so it never reaches this table).
 fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool, src_is_union: bool, from: &Type, to: &Type) -> Option<Def> {
     use conv::{ConvKind::*, Ownership::*};
+    // `Null` into a managed slot (a nullable record / sum) is the null pointer: nothing to count.
+    if matches!(from, Type::Null) && managed_ty(to) {
+        return Some(Def::Immortal);
+    }
+    // a boxed `Named("T")` into its sealed record `T`: codegen projects (or retains) a fresh +1, the box only read
+    if conv::named_record_projection_is_fresh(src_repr, from, to) {
+        return Some(Def::Owned);
+    }
     let p = conv::convert(from, to)?;
     if !managed_ty(to) {
         return None;
@@ -635,6 +646,8 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
         // unwraps) and only reads its source. Gated on the source's repr the way codegen picks its executor: a same-layout
         // packed struct into a nullable record, or a sum carried as is, is the SAME pointer (`conv::repr_projection_is_fresh`)
         (SealedRecordBox | NullableRecordProject | SumReproject, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
+        // a nullable sum projected out of an unsealed object / a boxed value / a node of another layout (`conv_nullable_sum_target`)
+        (NullableSumConv, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
         _ => None,
     }
 }
@@ -1534,7 +1547,11 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                     // `lin_box_record` retains the sealed record it boxes (the box is an owner, `union_def`): the record is only read
                     || (is_union(func, *dst) && (sealed_record_box(from_ty, to_ty) || sum_materialised_box(func, *src, from_ty, to_ty)))
                     // the new box of a raw nullable record / sum node takes its own reference: the source is only read
-                    || (is_union(func, *dst) && conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty));
+                    || (is_union(func, *dst) && conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty))
+                    // a crossing into `Null` produces the null constant, and a `Null` source is the null constant: the source
+                    // is only read either way
+                    || matches!(to_ty, Type::Null)
+                    || matches!(from_ty, Type::Null);
                 if modelled {
                     v.push((*src, Use::Borrow));
                 } else if cx.owning_box(dst, from_ty, to_ty) {
