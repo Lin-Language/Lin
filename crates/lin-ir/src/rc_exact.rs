@@ -734,6 +734,11 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         || crate::repr::sum_type_eligible(result_ty)
         || (lin_check::classify::classify(obj_ty).is_boxed_union()
             && open_object_key_ty(key_ty))
+        // An `AnyVal` receiver read at an integer key (`lin_union_get_int`, an owned box) at a concrete heap type: codegen's
+        // `finish_owned_box_result` unboxes it and takes the payload's own +1 before dropping the box. An array pattern over
+        // a boxed scrutinee reads its elements this way (`is [a, _]` over `String[]`); calling it a borrow leaked each (#539).
+        || (obj_ty.is_any_val() && !crate::lower::is_union_ty(key_ty) && key_ty.is_integer()
+            && matches!(result_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Map { .. }))
         || array_open_object_elem_read(obj_ty, result_ty)
 }
 

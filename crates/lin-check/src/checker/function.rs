@@ -350,6 +350,9 @@ impl Checker {
                         // AnyVal is the correct static type for a field destructured from a dynamic record.
                         Type::TypeVar(u32::MAX)
                     };
+                    // ADR-095: a recursive record's `Named | Null` field is unrolled one level at the
+                    // read, exactly as `n["next"]` is (#538).
+                    let field_ty = self.unroll_named_nullable_record(field_ty);
                     let fslot = match &f.pattern {
                         Pattern::Ident(fname, name_span) => {
                             self.check_shadowing(fname, *name_span);
