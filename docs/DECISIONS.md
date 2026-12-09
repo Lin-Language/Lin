@@ -3987,7 +3987,19 @@ The rule now, in each place:
 - `rc_exact` links each borrowed read to its container. A read that holds no reference of its own (`View(0)`) and is live at, or used by, such an instruction is an error (`exact-view-clobbered`). This predicate is written separately from the pass's. It applies to the classes the pass took (`rc_taken`). The lowerer's hand placement of the rest is not held to it, and goes when every class is taken.
 - All three judge a call's heap effects with the same facts. `rc_insert::run` records the whole-program facts it is given on the module (`LinModule::heap_facts`), and `Writes::build` uses them. Before, `rc_elide` and the verifier treated every call to another module as a heap write while the pass trusted the facts.
 
-Cost: the dynamic allocation count (the leak-count runtime's `total_allocs`) is unchanged on 43 of the 44 benchmarks; `worker_roundtrip` makes 5 more allocations out of 282951. Unit tests: `the_exact_verifier_flags_a_view_used_after_a_call_that_may_change_its_container`, `a_clone_of_a_read_is_kept_across_a_call_that_may_change_the_container`, `a_retained_field_read_live_across_a_call_in_a_loop_keeps_its_pair`; integration test `test_borrowed_read_survives_a_call_that_changes_its_container`.
+Cost: the dynamic allocation count (the leak-count runtime's `total_allocs`, which counts every clone) is unchanged on 43 of the 44 benchmarks. `worker_roundtrip`'s count varies by a few allocations from run to run (282951 to 282956 on either compiler), because its threads interleave differently. The IR snapshots show no new retain, release or clone in any benchmark. Unit tests: `the_exact_verifier_flags_a_view_used_after_a_call_that_may_change_its_container`, `a_clone_of_a_read_is_kept_across_a_call_that_may_change_the_container`, `a_retained_field_read_live_across_a_call_in_a_loop_keeps_its_pair`; integration test `test_borrowed_read_survives_a_call_that_changes_its_container`.
+
+**Addendum (stage 10g): the audited tail.** Each of these was read against its definition in `lin-runtime` or codegen:
+- **Runtime symbols that only read their union arguments** (`RUNTIME_BORROWS_UNION_ARGS`): the regex calls, `lin_stream_for`, `lin_fs_write_json{,_compact}` and `lin_http_fetch_with`.
+- **Runtime symbols with fresh results** (`RUNTIME_FRESH_RESULT`): `lin_regex_find_all`, the process calls, and `lin_map_raw_{key,value}_at`.
+- **`lin_stream_for` borrows its body closure.** It retains the closure itself (`retain_closure`), so the exact verifier checks it like a Lin callee.
+- **`Push` of a packed record never takes over the record's reference.** A packed sealed array retains the struct. A tagged array stores a map materialised from it. The dynamic path pushes a retaining box and frees the box.
+- **A partial application owns its arguments** (#399: codegen's `own_partial_arg` retains each one, or clones a union box). The caller only lends them, so a call that may build one is an ordinary call.
+- **`lin_box_sumnode` takes over the node's reference.** The node is consumed into the box.
+- **A union module slot takes its box whole, mutable or not.** Codegen stores the pointer and releases the old box on the next store. The exact verifier now consumes the whole box at a global store, and records immutable union stores in `consumed_global_slots` as well. A read of a mutable slot is a view of the slot, handled like a union cell read: never pinned, and the class stays with the lowerer if it is consumed.
+- **A raw nullable record or nullable sum node boxed into a boxed destination is a new box** (`conv::repr_box_is_fresh`, which follows the order of codegen's `conv_nullable_{record,sum}_source` executors). The source is only read.
+
+Coverage after: 34053 of 34062 classes (99.97%; 9 untaken).
 
 ## ADR-127: `sortBy` keys have their own total order; object keys are a compile-time error
 

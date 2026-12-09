@@ -4,8 +4,8 @@
 // against any string. All offsets exposed here are codepoint offsets, since Lin strings are
 // codepoint-aware.
 //
-// A `Regex` is a program-lifetime handle: a compiled pattern is never freed, which makes it
-// freely shareable. Treat it as an opaque value.
+// A `Regex` is an opaque, refcounted handle: it is freed once nothing refers to it, and it can be
+// shared freely, including with workers.
 //
 // The only fault case in the module is an invalid pattern, which surfaces as an `Error` value
 // from `compile`. Everything downstream of a successfully compiled `Regex` is total: it returns
