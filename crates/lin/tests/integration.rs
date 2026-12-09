@@ -10486,7 +10486,7 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     live_allocs_with_leak_runtime_env(source, tag, &[])
 }
 
-/// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_NO_LOWERER_RC=1`).
+/// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_LOWERER_RC=1`).
 fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
     let ws = workspace_root();
     let rt = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
@@ -10507,8 +10507,8 @@ fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .env("LIN_RUNTIME_LIB", &rt)
-        // each leg sets its own mode: an inherited `LIN_NO_LOWERER_RC` must not leak into the default leg
-        .env_remove("LIN_NO_LOWERER_RC")
+        // each leg sets its own mode: an inherited `LIN_LOWERER_RC` must not leak into the default leg
+        .env_remove("LIN_LOWERER_RC")
         .envs(env.iter().copied())
         .current_dir(&ws)
         .output()
@@ -52283,7 +52283,7 @@ range(0, {n}).for(i =>
 print(t)
 print(j)
 "#);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_max_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("rest_max_b_{mode}"), env),
@@ -52314,7 +52314,7 @@ range(0, {n}).for(i =>
 )
 print(t)
 "#);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("ilu_fg_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("ilu_fg_b_{mode}"), env),
@@ -52342,7 +52342,7 @@ range(0, {n}).for(i =>
 )
 print(t)
 "#);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("bnr_elem_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("bnr_elem_b_{mode}"), env),
@@ -52373,7 +52373,7 @@ range(0, 3).for(i =>
 "#;
     let expected = vec!["0s0", "0s0", "1s1", "1s1", "2s2", "2s2"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
@@ -52398,7 +52398,7 @@ range(0, {n}).for(i =>
 print(t)
 "#);
     assert_eq!(run_rc_exact(&prog(3)), vec!["21"]);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("nr_fallback_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("nr_fallback_b_{mode}"), env),
@@ -52428,7 +52428,7 @@ print(t)
 print(it[1][3])
 "#);
     assert_eq!(run_rc_exact(&prog(3)), vec!["6", r#"{"4": {}}"#]);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("itree_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("itree_b_{mode}"), env),
@@ -52461,7 +52461,7 @@ range(0, {n}).for(i =>
 print(t)
 "#);
     assert_eq!(run_rc_exact(&prog(6)), vec!["24"]);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("bnr_narrow_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("bnr_narrow_b_{mode}"), env),
@@ -52505,7 +52505,7 @@ print(last)
     // allocations alive on purpose (a trivial `range(0, 10).for(i => t = t + i)` keeps the same ones), and the
     // leak-count oracle only cancels what BOTH runs keep (see `leak_count.rs`), so straddling that point compares
     // two different baselines. A per-iteration leak still shows: it would grow by 300 between these two.
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(300), &format!("tree613_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(600), &format!("tree613_b_{mode}"), env),
@@ -53427,7 +53427,7 @@ range(0, {n}).for(i =>
 // `make_error_tagged`, the value its reducer returned, or -- for an empty stream -- the `init` accumulator it
 // consumed; never the stream's or the closure's box. Until the pass modelled that, the result counted as an
 // unmanaged borrowed read of its arguments, so the stream, the closure AND the outcome were all left to the
-// lowerer's hand-placed RC (12 exact-leaks in `stdlib/csv.test.lin` with `LIN_NO_LOWERER_RC=1`).
+// lowerer's hand-placed RC, which the flip no longer emits (12 exact-leaks in `stdlib/csv.test.lin`).
 #[test]
 fn test_stream_reduce_outcome_and_its_stream_are_owned_per_iteration() {
     let prog = |n: u32| {
@@ -53448,7 +53448,7 @@ print(t)
 "#
         )
     };
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("sreduce_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("sreduce_b_{mode}"), env),
@@ -53482,7 +53482,7 @@ print(t)
 "#
         )
     };
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("sfind_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("sfind_b_{mode}"), env),
@@ -53536,7 +53536,7 @@ print(t)
 "#
         )
     };
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("ffiunion_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("ffiunion_b_{mode}"), env),

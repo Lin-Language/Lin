@@ -121,7 +121,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             continue;
         }
         run_fn(f, &mut stats, &arity, &writes);
-        // the residual is counted BEFORE the measurement switch strips it
+        // the residual is counted BEFORE the strip removes it
         if k.stats {
             let (a, b, c, d) = residual_counts(f);
             residual.0 += a;
@@ -202,16 +202,18 @@ fn flat_temps(func: &LinFunction) -> HashSet<Temp> {
     (0..func.temp_count).map(Temp).filter(|t| func.repr_of(*t).is_flat_nullable()).collect()
 }
 
-/// `LIN_NO_LOWERER_RC=1` (measurement only; exactly the value `1`).
+/// Whether the lowerer's hand-placed RC is dropped after the pass (stage 9, the flip): the default. `LIN_LOWERER_RC=1`
+/// (exactly the value `1`) keeps it on the classes the pass did not take, the pre-flip behaviour, for bisecting only.
+/// (`LIN_NO_LOWERER_RC=1`, the measurement switch the flip made the default, is accepted and changes nothing.)
 fn no_lowerer_rc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LIN_NO_LOWERER_RC").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var("LIN_LOWERER_RC").is_ok_and(|v| v == "1"))
 }
 
-/// Measurement only: drop every RC instruction the lowerer placed on a temp of a class the pass did NOT take in a
-/// function the pass ran on (an untaken `CloneBox` becomes a plain `Copy`, so the consumers share the one box), so
-/// what still fails (a leak, a use after free) is what depends on the hand-placed RC. Done after the analysis, which
-/// reads those instructions as evidence.
+/// Drop every RC instruction the lowerer placed on a temp of a class the pass did NOT take in a function the pass ran
+/// on (an untaken `CloneBox` becomes a plain `Copy`, so the consumers share the one box): the pass's own RC is the
+/// whole of a function's RC. Done after the analysis, which still reads those instructions as evidence. (The lowerer's
+/// RC emission itself is deleted in the next step.)
 fn strip_lowerer_rc(f: &mut LinFunction) {
     let taken = f.rc_taken.clone();
     let flat = flat_temps(f);
