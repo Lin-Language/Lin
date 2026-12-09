@@ -1,4 +1,4 @@
-__drop_24S?,32S?: lin_sealed_drop_at_zero=3 lin_sealed_free=1
+__drop_24S?,32S?: lin_sealed_drop_at_zero=3 lin_sealed_free=1 lin_sealed_release_deep=2
 __lin_sproj_Tree_H: lin_get_tag=3 lin_map_get=2 lin_map_release=1 lin_named_desc_same=1 lin_record_read_ptr_retain=2 lin_sealed_alloc=2 lin_unbox_ptr=1 lin_union_force_to_map=1
 main: lin_alloc=3 lin_array_length=1 lin_array_release=1 lin_box_int64=1 lin_box_str=1 lin_closure_release=3 lin_flat_array_get_i32=1 lin_string_build_n=1 lin_string_release=3 lin_tagged_free_box=1 lin_tagged_release=1
 make: lin_sealed_alloc=2
