@@ -907,10 +907,10 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
         }
         Instruction::CallIntrinsic { intrinsic, args, .. } => {
             // An intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed; it changes anything else only by
-            // running code it can reach through an argument (`can_hold_code`: a closure, stream, iterator or handle, anything
-            // boxed or generic, or a container of those). An unaudited one may do anything.
+            // running code it is handed as a callable (`rc_insert::intrinsic_arg_runs_code`: a closure, stream, iterator,
+            // handle, shared cell or promise). An unaudited one may do anything.
             let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
-            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(crate::rc_insert::can_hold_code));
+            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(crate::rc_insert::intrinsic_arg_runs_code));
             let handed = args.iter().enumerate().any(|(k, a)| cx.rep(*a) == rc && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
             handed || (runs_code && (!local || passed(args)))
         }

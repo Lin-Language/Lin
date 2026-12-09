@@ -104,7 +104,7 @@ fn lin_cmd() -> Command {
     // Link against the debug-stripped runtime copy (see `stripped_runtime_lib`) to cut per-test
     // link time. Best-effort: absent → `lin build` falls back to the canonical archive.
     // Under `LIN_SANITIZE=address` the ASan runtime (found by `lin build`, or via an explicit
-    // `LIN_RUNTIME_LIB` in the environment) must be linked: never override it with the stripped copy.
+    // `LIN_ASAN_RUNTIME_LIB`) must be linked: never override it with the stripped copy.
     if std::env::var_os("LIN_SANITIZE").is_none() {
         if let Some(rt) = stripped_runtime_lib() {
             cmd.env("LIN_RUNTIME_LIB", rt);
@@ -49076,6 +49076,42 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+/// #546 review: `redundant_read` must not CSE a flat `Int32 | Null` map read and a boxed read of the same key into a
+/// `Copy` (the flat decision is made before the pass; a `Copy` joins two temps of one representation).
+#[test]
+fn test_redundant_read_keeps_a_flat_and_a_boxed_read_of_one_key_apart() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (m: { String: Int32 }): String =>
+  val a = m["x"]
+  val b = m["x"]
+  val s = if a == null then "n" else "y"
+  "${s}${b.toString()}"
+print(f({ "x": 5 }))
+"#;
+    assert_eq!(run(src), vec!["y5"]);
+    assert_eq!(run_rc_exact(src), vec!["y5"]);
+}
+
+/// #533 dropped `rc_insert`'s `Intrinsic::Worker` exclusion from the alias-box use check: a worker's handler and
+/// close callback are borrowed (its audited conventions), so workers built over union state stay balanced.
+#[test]
+fn test_worker_over_union_state_is_balanced_without_the_worker_exclusion() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+val tag: String | Int32 = "t${toString(7)}"
+val w = worker((m: String | Int32): String | Int32 => if m == tag then "hit" else m, () => null)
+print(toString(request(w, "t7")))
+print(toString(request(w, 41)))
+close(w)
+"#;
+    assert_eq!(run_rc_exact(src), vec!["hit", "41"]);
+    if let Some(out) = run_rc_insert(src, true) {
+        assert_eq!(out, vec!["hit", "41"]);
+    }
+}
+
 // ADR-139: `lin-runtime` FFI decls returning a sealed record get the record's descriptors as hidden
 // trailing args and build it in the caller's layout. regex `find`/`findAll` (`Match | Null`,
 // `Match[]`) and fs `stat`/`lstat` (`FileStat | Error`) return typed records directly. Field reads,
@@ -49146,6 +49182,141 @@ range(0, {n}).for(i => stat("{f}.missing"))
     let _ = fs::remove_dir_all(&dir);
     let (Some(a), Some(b)) = counts else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
+}
+
+// ADR-139, second batch: http `fetch`/`fetchWith`/`postJson`/`fetchJson` (`HttpResponse | Error`),
+// url `parse` (`Url | Error`), net `udpRecvFrom`/`tcpAccept` (`Datagram`/`TcpPeer | Null | Error`),
+// process `exec`/`shell` (`ExecResult | Error`) and `memInfo` (`MemInfo | Error`) return records
+// the runtime builds in the caller's layout. Output, error paths, and per-call ownership.
+#[test]
+fn test_runtime_built_sealed_records_net_process_http() {
+    let port = spawn_header_echo_server();
+    let out = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString, trim }} from "std/string"
+import {{ fetch, fetchWith, postJson, fetchJson, parse, build }} from "std/http"
+import {{ exec, shell, memInfo }} from "std/process"
+
+val u = parse("https://user:pw@example.com:8443/a/b?x=1#frag")
+if u is Error then print("url err") else print("${{u["host"]}} ${{toString(u["port"])}} ${{toString(u["query"])}} ${{build(u)}}")
+val v = parse("/rel/path")
+if v is Error then print("url err") else print(toString(v))
+val bad = parse("http://[::1")
+if bad is Error then print("url error") else print("unexpected")
+val r = exec("echo", ["hi"])
+if r is Error then print("exec err") else print("${{toString(r["status"])}} ${{trim(r["stdout"])}}")
+val s = shell("echo oops 1>&2; exit 3")
+if s is Error then print("shell err") else print("${{toString(s["status"])}} ${{trim(s["stderr"])}}")
+val nx = exec("/nonexistent/binary", [])
+if nx is Error then print("exec error") else print("unexpected")
+val m = memInfo()
+if m is Error then print("mem err") else print(toString(m["total"] > 0))
+val f = fetch("http://127.0.0.1:{port}/x")
+if f is Error then print("fetch err") else print("${{toString(f["status"])}} ${{toString(f["headers"])}}")
+val fw = fetchWith("http://127.0.0.1:{port}/x", {{ "method": "PUT", "headers": {{ "X-A": "1" }}, "body": "b" }})
+if fw is Error then print("fetch err") else print(toString(fw["status"]))
+val pj = postJson("http://127.0.0.1:{port}/x", {{ "k": 1 }})
+if pj is Error then print("fetch err") else print(toString(pj["status"]))
+val fe = fetch("http://127.0.0.1:1/x")
+if fe is Error then print("fetch error") else print("unexpected")
+val fj = fetchJson("http://127.0.0.1:1/x")
+if fj is Error then print("fetchJson error") else print("unexpected")
+"#));
+    assert_eq!(out, vec![
+        "example.com 8443 x=1 https://user:pw@example.com:8443/a/b?x=1#frag",
+        r#"{"scheme": "", "userinfo": null, "host": "", "port": null, "path": "/rel/path", "query": null, "fragment": null}"#,
+        "url error",
+        "0 hi",
+        "3 oops",
+        "exec error",
+        "true",
+        "200 {}",
+        "200",
+        "200",
+        "fetch error",
+        "fetchJson error",
+    ]);
+    // UDP/TCP on loopback.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { udpBind, udpSendTo, udpRecvFrom, udpClose, tcpListen, tcpConnect, tcpAccept, tcpClose } from "std/net"
+
+val sock = udpBind(39427)
+if sock is Error then print("udp err") else
+  udpSendTo(sock, "127.0.0.1", 39427, [72, 105, 33])
+  val buf: UInt8[] = [0, 0, 0, 0, 0, 0, 0, 0]
+  val d = udpRecvFrom(sock, buf)
+  if d is Error then print("recv err") else if d == null then print("none") else print("${toString(d["len"])} ${d["addr"]} ${toString(d["port"])}")
+  udpClose(sock)
+val l = tcpListen(39428)
+if l is Error then print("listen err") else
+  val c = tcpConnect("127.0.0.1", 39428)
+  val p = tcpAccept(l)
+  if p is Error then print("accept err") else if p == null then print("none") else print("peer ${p["addr"]} ${toString(p["fd"] > 0)}")
+  if c is Error then null else tcpClose(c)
+  tcpClose(l)
+"#);
+    assert_eq!(out, vec!["3 127.0.0.1 39427", "peer 127.0.0.1 true"]);
+    let prog = |n: u32| format!(r#"import {{ fetch, parse }} from "std/http"
+import {{ exec, memInfo }} from "std/process"
+import {{ range, for }} from "std/iter"
+
+range(0, {n}).for(i => parse("https://u@h.example:8/p?q#f"))
+range(0, {n}).for(i => parse("http://[::1"))
+range(0, {n}).for(i => memInfo())
+range(0, {n}).for(i => fetch("http://127.0.0.1:{port}/x"))
+range(0, {n} / 10).for(i => exec("true", []))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "rt_records2_a"),
+        live_allocs_with_leak_runtime(&prog(200), "rt_records2_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
+}
+
+// #518: `compile` leaked every compiled pattern (`Box::leak`). A `Regex` is now a refcounted
+// `TAG_HANDLE`: compiling in a loop (and sharing a pattern with a worker) must not grow live
+// allocations, and a pattern stays usable while any value still refers to it.
+#[test]
+fn test_regex_handles_are_freed() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { compile, isMatch, replace } from "std/regex"
+import { map } from "std/iter"
+
+val mk = (p: String) => compile(p)
+val res = ["a+", "[0-9]+", "x"].map(p => mk(p))
+val r0 = res[0]
+if r0 is Error then print("bad") else print(toString(isMatch(r0, "baaa")))
+val r1 = res[1]
+if r1 is Error then print("bad") else print(replace(r1, "a1b22", "#"))
+val bad = compile("(")
+if bad is Error then print("error") else print("unexpected")
+"##);
+    assert_eq!(out, vec!["true", "a#b22", "error"]);
+    let prog = |n: u32| format!(r#"import {{ compile, isMatch }} from "std/regex"
+import {{ range, for }} from "std/iter"
+import {{ worker, request, close }} from "std/async"
+
+range(0, {n}).for(i =>
+  val re = compile("(?P<w>[a-z]+)[0-9]*")
+  if re is Error then null else isMatch(re, "ab12")
+)
+range(0, {n}).for(i => compile("("))
+val shared = compile("[0-9]+")
+if shared is Error then null else
+  val w = worker(s => isMatch(shared, s), () => null)
+  range(0, {n}).for(i => request(w, "a1"))
+  close(w)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(5), "regex_handles_a"),
+        live_allocs_with_leak_runtime(&prog(200), "regex_handles_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with compile count ({a} -> {b}): regex handle leak");
 }
 
 /// #493: non-record match arms over a raw record sum (`Shape = Circle | Square`, a `*SumNode`) never
@@ -49480,6 +49651,42 @@ range(0, {n}).for(i => count(conv(l), 0) + count(conv(mk(i, l)), 0))
         live_allocs_with_leak_runtime(&prog(240), "nrr501_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+/// `LIN_SANITIZE=address` must never silently link the uninstrumented runtime: with no ASan runtime
+/// found (here an explicit override at a nonexistent path, built from a temp cwd) the build fails and
+/// says how to fix it.
+#[test]
+fn test_asan_missing_runtime_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("lin_asan_missing_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("x.lin"),
+        "import { print } from \"std/io\"\nprint(\"hi\")\n",
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .env("LIN_SANITIZE", "address")
+        .env_remove("LIN_RUNTIME_LIB")
+        .env(
+            "LIN_ASAN_RUNTIME_LIB",
+            dir.join("nonexistent/liblin_runtime.a"),
+        )
+        .env("LIN_LINKER", "system")
+        .args(["build", "x.lin", "-o", "x"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to invoke lin binary");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !out.status.success(),
+        "build must fail without the ASan runtime"
+    );
+    assert!(
+        stderr.contains("scripts/build-asan-runtime.sh"),
+        "unhelpful error: {stderr}"
+    );
 }
 
 // #511: a `Named("Node") | Null` field read crossing into the expanded `Node | Null` type (the same

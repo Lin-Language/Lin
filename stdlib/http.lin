@@ -11,10 +11,10 @@
 //   import { fetch, fetchJson, fetchWith, postJson } from "std/http"
 //   import { serve, json, text, redirect, notFound, badRequest, matchPath, parseBody } from "std/http"
 import foreign "lin-runtime"
-  val lin_http_fetch: (String) => AnyVal
-  val lin_url_parse: (String) => AnyVal
+  val lin_http_fetch: (String) => HttpResponse | Error
+  val lin_url_parse: (String) => Url | Error
   val lin_url_join: (String, String) => String
-  val lin_http_fetch_with: (String, AnyVal) => AnyVal
+  val lin_http_fetch_with: (String, AnyVal) => HttpResponse | Error
   val lin_parse_json: (String) => AnyVal
   val lin_server_path_match: (String, String) => { String: String } | Null
 
@@ -36,15 +36,7 @@ export type HttpOptions = { "method": String | Null, "headers": { String: String
 // @returns an `HttpResponse`, or an `Error` (`{ "type":"error", ... }`) if the request fails.
 // @example val result = fetch("https://example.com/ping")   // then result["status"]
 export val fetch = (url: String): HttpResponse | Error =>
-  val r = lin_http_fetch(url)
-  if r is Error then
-    { "type": r["type"], "message": r["message"] }
-  else
-    {
-      "status": r["status"],
-      "headers": r["headers"],
-      "body": r["body"]
-    }
+  lin_http_fetch(url)
 
 // Issue a request to `url` with a custom method/headers/body.
 // Every entry in `headers` is sent as a request header. String values are sent unchanged and
@@ -59,15 +51,7 @@ export val fetch = (url: String): HttpResponse | Error =>
 //          that differ only in case.
 // @example fetchWith("https://api.example.com/items", { "method": "DELETE" })
 export val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error =>
-  val r = lin_http_fetch_with(url, options)
-  if r is Error then
-    { "type": r["type"], "message": r["message"] }
-  else
-    {
-      "status": r["status"],
-      "headers": r["headers"],
-      "body": r["body"]
-    }
+  lin_http_fetch_with(url, options)
 
 // GET `url` and parse the response body as JSON.
 // @param url  the URL to fetch.
@@ -76,10 +60,7 @@ export val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error
 // @example val users = fetchJson("https://api.example.com/users")   // then users.for(u => ...)
 export val fetchJson = (url: String): AnyVal | Error =>
   val response = lin_http_fetch(url)
-  if response["type"] == "error" then
-    response
-  else
-    lin_parse_json(response["body"])
+  if response is Error then response else lin_parse_json(response["body"])
 
 // POST `body` to `url` as `application/json`.
 // @param url  the target URL.
@@ -87,19 +68,11 @@ export val fetchJson = (url: String): AnyVal | Error =>
 // @returns an `HttpResponse`, or an `Error` if the request fails.
 // @example postJson("https://api.example.com/users", { "name": "Alice" })
 export val postJson = (url: String, body: AnyVal): HttpResponse | Error =>
-  val r = lin_http_fetch_with(url, {
+  lin_http_fetch_with(url, {
     "method": "POST",
     "headers": { "Content-Type": "application/json" },
     "body": lin_to_string(body)
   })
-  if r is Error then
-    { "type": r["type"], "message": r["message"] }
-  else
-    {
-      "status": r["status"],
-      "headers": r["headers"],
-      "body": r["body"]
-    }
 
 // Build an `application/json` response with the given status and a JSON-serialised body.
 // @param status  the HTTP status code.
@@ -190,19 +163,7 @@ export type Url = { "scheme": String, "userinfo": String | Null, "host": String,
 // @param s  the URL string.
 // @returns the parsed `Url`, or an `Error` if `s` violates the generic URI syntax.
 export val parse = (s: String): Url | Error =>
-  val raw = lin_url_parse(s)
-  if raw["type"] == "error" then
-    raw
-  else
-    {
-      "scheme": raw["scheme"],
-      "userinfo": raw["userinfo"],
-      "host": raw["host"],
-      "port": raw["port"],
-      "path": raw["path"],
-      "query": raw["query"],
-      "fragment": raw["fragment"]
-    }
+  lin_url_parse(s)
 
 // Serialise a `Url` back to a string — the inverse of `parse`. Components are emitted verbatim
 // (already-encoded); separators are inserted only for the components that are present.

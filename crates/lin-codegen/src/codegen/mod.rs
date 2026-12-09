@@ -1833,6 +1833,13 @@ impl<'ctx> Codegen<'ctx> {
                                     temp_map.insert(*dst, v);
                                     continue;
                                 }
+                                // A boxed source into a flat destination: the flat value is a copy of the box's tag
+                                // and scalar payload, so no clone is needed (and nothing is owned).
+                                if let (lin_ir::repr::Repr::FlatNullable { scalar }, true) = (func.repr_of(*dst), v.is_pointer_value()) {
+                                    let flat = self.borrowed_tagged_to_flat_union(v.into_pointer_value(), &scalar);
+                                    temp_map.insert(*dst, flat);
+                                    continue;
+                                }
                                 // UNBOXED SUM TYPE: a SumNode value (repr Packed(SumNode)) is NOT a
                                 // boxed TaggedVal — an "owning read" of one bumps the SumNode's own
                                 // refcount (offset-0 u32, via lin_rc_retain) and keeps the SAME
