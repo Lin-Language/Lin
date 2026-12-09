@@ -235,6 +235,10 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub sumnode_free: FunctionValue<'ctx>,
     /// `lin_sumnode_release_deep(ptr)`: iteratively finish a sum node whose rc just hit zero.
     pub sumnode_release_deep: FunctionValue<'ctx>,
+    /// `lin_sumnode_release_depth(ptr, depth)`: release one reference to a sum node at drop depth `depth`.
+    pub sumnode_release_depth: FunctionValue<'ctx>,
+    /// `lin_sealed_release_depth(ptr, depth)`: release one reference to a sealed record at drop depth `depth`.
+    pub sealed_release_depth: FunctionValue<'ctx>,
     /// Stage 2: `lin_record_get_field(sealed_ptr: ptr, key: ptr) -> ptr`
     /// Read one field by name from a TAG_RECORD sealed struct. Returns an OWNED +1 TaggedVal*
     /// (heap box; caller must `lin_tagged_release` it). Null when field absent or ptr is null.
@@ -550,6 +554,16 @@ impl<'ctx> RuntimeFns<'ctx> {
             void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
             None,
         ));
+        let sumnode_release_depth = decl("lin_sumnode_release_depth", MemClass::RC, module.add_function(
+            "lin_sumnode_release_depth",
+            void_type.fn_type(&[ptr_type.into(), i32_type.into()], false),
+            None,
+        ));
+        let sealed_release_depth = decl("lin_sealed_release_depth", MemClass::RC, module.add_function(
+            "lin_sealed_release_depth",
+            void_type.fn_type(&[ptr_type.into(), i32_type.into()], false),
+            None,
+        ));
         let sumnode_release_deep = decl("lin_sumnode_release_deep", MemClass::RC, module.add_function(
             "lin_sumnode_release_deep",
             void_type.fn_type(&[ptr_type.into()], false),
@@ -652,6 +666,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             tagged_slot_release,
             sumnode_free,
             sumnode_release_deep,
+            sumnode_release_depth,
+            sealed_release_depth,
             record_get_field,
             record_read_i64,
             record_read_ptr_retain,

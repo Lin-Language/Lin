@@ -255,34 +255,13 @@ unsafe fn release_ptr_slot(kind: PtrKind, payload: *mut u8) {
 /// `MAX_DROP_DEPTH`), the deep path pushes it on a `DropStack` (`drop_pending`), so a deep chain of
 /// records drops in bounded native stack.
 #[inline]
-unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(*mut u8)) {
+pub(crate) unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(crate::sumnode::DropChild)) {
     for_each_slot(ptr, desc_of(ptr), 0, |slot| match slot {
         Slot::Tagged(tv) => crate::tagged::release_tagged_payload_pub(&*tv),
-        Slot::Ptr(PtrKind::Sealed, p) if !(*p).is_null() => on_child(*p),
+        Slot::Ptr(PtrKind::Sealed, p) if !(*p).is_null() => on_child(crate::sumnode::DropChild::Sealed(*p)),
+        Slot::Ptr(PtrKind::SumNode, p) if !(*p).is_null() => on_child(crate::sumnode::DropChild::Sum(*p)),
         Slot::Ptr(kind, p) => release_ptr_slot(kind, *p),
     });
-}
-
-/// Release every deferred nested sealed child (see `release_heap_fields`) iteratively: each is one
-/// owned reference (the `lin_sealed_release_self` contract), whose own children join the stack.
-#[inline]
-unsafe fn drop_pending(pending: &mut crate::sumnode::DropStack) {
-    while let Some(p) = pending.pop() {
-        if crate::memory::RC_COUNT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-            crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        let rc = p as *mut u32;
-        if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-            continue;
-        }
-        *rc -= 1;
-        if *rc == 0 {
-            let size = *((p as *const u32).add(1)) as usize;
-            release_heap_fields(p, |c| pending.push(c));
-            let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
-            dealloc(p, layout);
-        }
-    }
 }
 
 /// Shallow path of a sealed drop: the block's rc just reached zero. Release its heap fields,
@@ -290,21 +269,24 @@ unsafe fn drop_pending(pending: &mut crate::sumnode::DropStack) {
 /// A child at the bound is finished by the cold iterative `release_deep`.
 #[inline(never)]
 unsafe fn drop_rec(ptr: *mut u8, size: usize, depth: u32) {
-    release_heap_fields(ptr, |c| {
-        if crate::memory::RC_COUNT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-            crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        let rc = c as *mut u32;
-        if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-            return;
-        }
-        *rc -= 1;
-        if *rc == 0 {
-            let csize = *((c as *const u32).add(1)) as usize;
-            if depth < crate::sumnode::MAX_DROP_DEPTH {
-                drop_rec(c, csize, depth + 1);
-            } else {
-                release_deep(c, csize);
+    release_heap_fields(ptr, |child| match child {
+        crate::sumnode::DropChild::Sum(c) => crate::sumnode::lin_sumnode_release_depth(c, depth + 1),
+        crate::sumnode::DropChild::Sealed(c) => {
+            if crate::memory::RC_COUNT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+                crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let rc = c as *mut u32;
+            if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
+                return;
+            }
+            *rc -= 1;
+            if *rc == 0 {
+                let csize = *((c as *const u32).add(1)) as usize;
+                if depth < crate::sumnode::MAX_DROP_DEPTH {
+                    drop_rec(c, csize, depth + 1);
+                } else {
+                    release_deep(c, csize);
+                }
             }
         }
     });
@@ -320,7 +302,7 @@ unsafe fn release_deep(ptr: *mut u8, size: usize) {
     release_heap_fields(ptr, |c| pending.push(c));
     let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
     dealloc(ptr, layout);
-    drop_pending(&mut pending);
+    crate::sumnode::drain_pending(&mut pending);
 }
 
 /// Release a sealed-record struct: decrement its refcount and, on reaching zero, release each heap

@@ -29967,28 +29967,42 @@ print(buildTree(200000))
     assert_eq!(out, vec!["200001", "1"]);
 }
 
+/// A sum chain whose nodes each own a record child. (A cycle that alternates records and sum nodes
+/// is not sum-eligible: such types stay boxed. The runtime's mixed-kind depth carrying is covered by
+/// `alternating_record_and_sum_chain_drops_in_bounded_stack` in lin-runtime.)
 #[cfg(target_os = "linux")]
 #[test]
-fn test_generated_drop_alternating_record_and_sum_chain_in_small_stack() {
-    let out = run_with_stack_kb(r#"import { print } from "std/io"
-import { range, for } from "std/iter"
+fn test_generated_sum_drop_with_record_children_in_small_stack() {
+    let src = r#"import { print } from "std/io"
 type Num = { "k": "num", "v": Int32 }
-type Box = { "e": Ex }
-type Wrap = { "k": "wrap", "b": Box }
-type Ex = Num | Wrap
-val depth = (e: Ex, acc: Int32): Int32 => match e
-  is Wrap => depth(e["b"]["e"], acc + 1)
-  else => acc
+type Tag = { "name": String, "n": Int32 }
+type Pair = { "k": "pair", "l": Ex, "t": Tag }
+type Ex = Num | Pair
+val go = (i: Int32, n: Int32, acc: Ex): Ex =>
+  if i == n then acc else go(i + 1, n, { "k": "pair", "l": acc, "t": { "name": "t", "n": i } })
 val build = (n: Int32): Int32 =>
-  var acc: Ex = { "k": "num", "v": 0 }
-  range(0, n).for(i =>
-    val b: Box = { "e": acc }
-    acc = { "k": "wrap", "b": b }
-  )
-  depth(acc, 0)
+  val r = go(0, n, { "k": "num", "v": 0 })
+  n
 print(build(200000))
-"#, 1024);
-    assert_eq!(out, vec!["200000"]);
+"#;
+    assert_eq!(run_with_stack_kb(src, 1024), vec!["200000"]);
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, src).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "build failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(bin_path.with_extension("ll")).unwrap();
+    let _ = fs::remove_file(bin_path.with_extension("ll"));
+    let _ = fs::remove_file(&bin_path);
+    assert!(ll.contains("__dropS_"), "the sum type must be laid out as a sum node with a generated drop");
 }
 
 const DROP_SLOT_KINDS: &str = r#"import { print } from "std/io"
@@ -30118,11 +30132,18 @@ fn test_generated_drop_frees_nested_children_by_their_own_size() {
 fn test_generated_drop_functions_build_and_run_with_debug_info() {
     let ws = workspace_root();
     let sources = [
-        {
-            let bt = std::fs::read_to_string(ws.join("benchmarks/compare/binarytrees/binarytrees.lin")).unwrap();
-            assert!(bt.contains("val MAX_DEPTH = 16"), "binarytrees.lin no longer declares `val MAX_DEPTH = 16`");
-            bt.replace("val MAX_DEPTH = 16", "val MAX_DEPTH = 8")
-        },
+        r#"import { print } from "std/io"
+type Tree = { "l": Tree | Null, "r": Tree | Null }
+val make = (d: Int32): Tree =>
+  if d == 0 then
+    { "l": null, "r": null }
+  else
+    { "l": make(d - 1), "r": make(d - 1) }
+val check = (t: Tree | Null): Int32 => match t
+  is Null => 0
+  else => 1 + check(t["l"]) + check(t["r"])
+print(check(make(8)))
+"#.to_string(),
         DROP_DISTINCT_SUM_FIELDS.to_string(),
         r#"import { print } from "std/io"
 type Num = { "k": "num", "v": Int32 }
