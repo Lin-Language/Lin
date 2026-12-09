@@ -1898,6 +1898,9 @@ fn bare_fn_call_target(
         return Some((CallTarget::Direct(fid), params));
     }
     if let Some((sym, param_tys)) = ctx.import_fn_slots.get(slot) {
+        if ctx.runtime_record_ret_slots.contains_key(slot) {
+            crate::lower::runtime_ffi::reject_indirect_use(sym, "passed as a callback", expr.span());
+        }
         let ptys = if param_tys.is_empty() { params } else { param_tys.clone() };
         return Some((CallTarget::Named(sym.clone()), ptys));
     }

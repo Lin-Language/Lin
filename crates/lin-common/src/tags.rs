@@ -141,3 +141,15 @@ pub const fn nkind_size_align(nkind: u32) -> (u32, u32) {
         _ => (8, 8),
     }
 }
+
+/// Every `import foreign "lin-runtime"` decl that returns a runtime-built sealed record (ADR-139),
+/// with its DECLARED argument count. Codegen appends two hidden descriptor args to each call, so
+/// the Rust symbol takes `declared + 2` arguments. Both sides check against this list: lin-runtime
+/// asserts each symbol's real signature at compile time (`sealed::runtime_record_ffi!`), and
+/// lowering rejects a stdlib decl whose record return and this list disagree.
+pub const RUNTIME_RECORD_FFI: &[(&str, usize)] = &[
+    ("lin_regex_find", 2),
+    ("lin_regex_find_all", 2),
+    ("lin_fs_stat", 1),
+    ("lin_fs_lstat", 1),
+];
