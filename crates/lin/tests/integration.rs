@@ -49787,3 +49787,34 @@ print(j)
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
     }
 }
+
+// Stage 9 (ADR-126): a read of an int-literal union field out of a record (`mk(i)["status"]`) is a fresh
+// `lin_box_int32` box (`rc_exact::field_get_fresh`), whether the record is packed, a non-null nullable record or a
+// sealed record held boxed. The insertion pass and the exact model must both own it, with or without the lowerer's RC.
+#[test]
+fn test_int_literal_union_field_read_is_an_owned_box_per_iteration() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+
+type Job = {{ "name": String, "status": 0 | 1 | 2 }}
+val mk = (i: Int32): Job => {{ "name": "job-${{i}}", "status": if i % 3 == 0 then 0 else if i % 3 == 1 then 1 else 2 }}
+val find = (i: Int32): Job | Null => if i % 2 == 0 then mk(i) else null
+var t = 0
+range(0, {n}).for(i =>
+  val s = mk(i)["status"]
+  val j = find(i)
+  val u = if j != null then j["status"] else 0
+  t = t + (if s == 2 then 1 else 0) + (if u == 1 then 1 else 0)
+)
+print(t)
+"#);
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("ilu_fg_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("ilu_fg_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}

@@ -979,6 +979,8 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
                 }
                 // a borrowed read whose result is a pointer the pass does not manage (a boxed union
                 // element) points into its container
+                // (a fresh int-literal field box is not one: `rc_exact::field_get_fresh`)
+                Instruction::FieldGet { object, obj_ty, field, .. } if crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) => {}
                 Instruction::Index { dst, object, result_ty, .. } | Instruction::FieldGet { dst, object, result_ty, .. }
                     if !managed_ty(result_ty) && !is_value_ty(result_ty) && func.temp_types.get(object).is_some_and(managed_ty) =>
                 {
@@ -1342,6 +1344,8 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
             }
         }
         Index { object, obj_ty, key_ty, result_ty, .. } if crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => Def::Owned,
+        // an int-literal field boxed into a new box (`rc_exact::field_get_fresh`)
+        FieldGet { object, obj_ty, field, .. } if crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) => Def::Owned,
         // a borrowed read out of a container that is only read at an instant: it holds nothing, and the container outlives it
         Index { dst, .. } | FieldGet { dst, .. } | SealedArrayFieldGet { dst, .. } | BoxedArrayFieldGet { dst, .. } if cx.quiet_reads.contains(dst) => Def::Stable,
         Index { .. } => Def::Unknown("union view"),
@@ -1429,12 +1433,17 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
         MakeObject { dst, stack, .. } => one(*dst, if *stack { Def::Unknown("stack object") } else { Def::Owned }),
         MakeArray { dst, .. } => one(*dst, Def::Owned),
         Index { dst, object, obj_ty, key_ty, result_ty, .. } => {
-            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) {
+            if !managed_ty(result_ty) {
                 return vec![];
             }
+            // a fresh read (a nullable record projected out of a map or a union, say) is owned whatever its container
             if crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) {
-                one(*dst, Def::Owned)
-            } else if is_rc(func, *object) {
+                return one(*dst, Def::Owned);
+            }
+            if is_nullable_record(result_ty) && !is_rc(func, *object) {
+                return vec![];
+            }
+            if is_rc(func, *object) {
                 one(*dst, Def::View(*object))
             } else {
                 one(*dst, Def::RetainAtDef)
@@ -1444,7 +1453,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) || sum_read_out_of_non_sum(result_ty, obj_ty, field) {
                 return vec![];
             }
-            if crate::rc_exact::field_get_fresh(func, *object, field) {
+            if crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) {
                 one(*dst, Def::Owned)
             } else if is_rc(func, *object) {
                 one(*dst, Def::View(*object))
