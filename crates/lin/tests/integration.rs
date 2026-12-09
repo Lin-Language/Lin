@@ -49076,6 +49076,77 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+// ADR-139: `lin-runtime` FFI decls returning a sealed record get the record's descriptors as hidden
+// trailing args and build it in the caller's layout. regex `find`/`findAll` (`Match | Null`,
+// `Match[]`) and fs `stat`/`lstat` (`FileStat | Error`) return typed records directly. Field reads,
+// display, null/error results, symlinks, and per-call ownership.
+#[cfg(unix)]
+#[test]
+fn test_runtime_built_sealed_records() {
+    let dir = std::env::temp_dir().join(format!("lin_rt_records_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("f.txt");
+    fs::write(&file, "hello").unwrap();
+    let link = dir.join("ln");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let (f, l) = (file.to_str().unwrap(), link.to_str().unwrap());
+    let out = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ compile, find, findAll }} from "std/regex"
+import {{ stat, lstat }} from "std/fs"
+import {{ for }} from "std/iter"
+
+val re = compile("(?P<word>[a-z]+)(\\d)?")
+if re is Error then print("bad") else
+  val m = find(re, "  hello1 world")
+  if m == null then print("none") else
+    print("${{m["text"]}} ${{toString(m["start"])}} ${{toString(m["end"])}} ${{toString(m["groups"])}} ${{toString(m["named"])}}")
+  print(toString(find(re, "123")))
+  val all = findAll(re, "ab1 cd")
+  all.for(x => print("${{x["text"]}} ${{toString(x["end"])}} ${{toString(x["groups"])}}"))
+  print(toString(all))
+  print(toString(findAll(re, "!!!")))
+val s = stat("{f}")
+if s is Error then print("err") else print("${{toString(s["size"])}} ${{toString(s["isFile"])}} ${{toString(s["isDir"])}} ${{toString(s["isSymlink"])}}")
+val e = stat("{f}.missing")
+if e is Error then print("error") else print("unexpected")
+val ln = lstat("{l}")
+if ln is Error then print("err") else print("link ${{toString(ln["isSymlink"])}}")
+val fl = stat("{l}", {{ "follow": true }})
+if fl is Error then print("err") else print("follow ${{toString(fl["isSymlink"])}} ${{toString(fl["size"])}}")
+"#));
+    assert_eq!(out, vec![
+        r#"hello1 2 8 ["hello1", "hello", "1"] {"word": "hello"}"#,
+        "null",
+        r#"ab1 3 ["ab1", "ab", "1"]"#,
+        r#"cd 6 ["cd", "cd", null]"#,
+        r#"[{"text": "ab1", "start": 0, "end": 3, "groups": ["ab1", "ab", "1"], "named": {"word": "ab"}}, {"text": "cd", "start": 4, "end": 6, "groups": ["cd", "cd", null], "named": {"word": "cd"}}]"#,
+        "[]",
+        "5 true false false",
+        "error",
+        "link true",
+        "follow false 5",
+    ]);
+    let prog = |n: u32| format!(r#"import {{ compile, find, findAll }} from "std/regex"
+import {{ stat }} from "std/fs"
+import {{ range, for }} from "std/iter"
+
+val re = compile("(?P<w>[a-z]+)(\\d)?")
+if re is Error then null else
+  range(0, {n}).for(i => find(re, "  ab1 cd"))
+  range(0, {n}).for(i => findAll(re, "ab1 cd ef2"))
+range(0, {n}).for(i => stat("{f}"))
+range(0, {n}).for(i => stat("{f}.missing"))
+"#);
+    let counts = (
+        live_allocs_with_leak_runtime(&prog(10), "rt_records_a"),
+        live_allocs_with_leak_runtime(&prog(300), "rt_records_b"),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let (Some(a), Some(b)) = counts else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
+}
 
 /// #493: non-record match arms over a raw record sum (`Shape = Circle | Square`, a `*SumNode`) never
 /// match and are not lowered. An array arm (`is [_]`, `is [[_]]`, `is [x, ...rest]`, `has [_]`) used to
