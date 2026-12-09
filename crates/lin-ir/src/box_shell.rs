@@ -90,6 +90,16 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_fs_write_file_bytes",
     "lin_jq_query",
     "lin_regex_find",
+    // a new array of new `Match` objects, on every path
+    "lin_regex_find_all",
+    // `alloc_tagged` of a retained key / value (or of null), on every path
+    "lin_map_raw_key_at",
+    "lin_map_raw_value_at",
+    // `make_exec_result` / `lin_box_int64` / `lin_box_int32` of a new value, or `make_error_tagged`
+    "lin_process_exec",
+    "lin_process_shell",
+    "lin_process_spawn",
+    "lin_process_read_stdout",
     "lin_http_fetch_with",
     "lin_template_render",
     "lin_template_render_path",
@@ -510,7 +520,7 @@ mod tests {
     }
 
     fn module(functions: Vec<LinFunction>) -> LinModule {
-        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new() }
+        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None }
     }
 
     fn caller(callee: CallTarget) -> LinFunction {
