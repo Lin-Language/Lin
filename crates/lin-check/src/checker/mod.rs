@@ -175,6 +175,8 @@ pub struct Checker {
     /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
     /// bare names, i.e. the pre-stage-3 behaviour.
     pub module_tag: String,
+    /// First id of this module's quantified type-parameter range (0: the shared legacy range).
+    pub generic_tv_base: u32,
     /// Import path -> the tag of the module that path resolved to, so an imported type's id
     /// (`Name@<tag>`) can be rebuilt on the importing side.
     pub import_module_tags: std::collections::HashMap<String, String>,
@@ -252,25 +254,49 @@ impl Default for Checker {
 }
 
 impl Checker {
-    /// Set the module's identity tag and give its quantified type parameters a module-unique id
-    /// range (#508 review). Every module used to number them from 9001, so an imported generic's
-    /// leftover parameter (`E` of an imported `ok`) had the same id as the importer's own rigid
-    /// parameter and was mistaken for it. The base is a pure function of the tag, so cached modules
-    /// keep their ids; 65536 ids per module, below the `AnyVal` wildcard `u32::MAX`.
+    /// Set the module's identity tag and give its quantified type parameters their own id range
+    /// (#508 review), with no other module's range to avoid (the LSP's single-buffer check).
     pub fn set_module_tag(&mut self, tag: impl Into<String>) {
-        self.module_tag = tag.into();
-        self.next_generic_tv = Self::generic_tv_base(&self.module_tag);
+        self.set_module_tag_avoiding(tag, std::iter::empty())
     }
 
-    fn generic_tv_base(tag: &str) -> u32 {
+    /// Set the module's identity tag and give its quantified type parameters an id range disjoint
+    /// from every range in `taken` (the modules it can see: its imports, SCC peers). Every module
+    /// used to number them from 9001, so an imported generic's leftover parameter (`E` of an
+    /// imported `ok`) had the same id as the importer's own rigid parameter and was mistaken for it.
+    /// The range is picked from a hash of the tag and, on a collision, the next free one, so it
+    /// depends only on the tag and the ranges it must avoid (cache-stable: those are fixed by the
+    /// imports, which are part of the cache key). Ranges are 65536 ids wide in buckets 1..=64999;
+    /// bucket 0 (from 9001) is left to the checker's hard-coded intrinsic ids, and the top stays
+    /// below the `AnyVal` wildcard `u32::MAX` (#525 re-review).
+    pub fn set_module_tag_avoiding(&mut self, tag: impl Into<String>, taken: impl IntoIterator<Item = u32>) {
+        self.module_tag = tag.into();
+        let taken: std::collections::HashSet<u32> = taken.into_iter().collect();
+        self.generic_tv_base = Self::pick_generic_tv_base(&self.module_tag, &taken);
+        if self.generic_tv_base != 0 {
+            self.next_generic_tv = self.generic_tv_base;
+        }
+    }
+
+    /// The range base `set_module_tag_avoiding` picks for `tag` (0: tag-less, the legacy 9001 range).
+    pub fn pick_generic_tv_base(tag: &str, taken: &std::collections::HashSet<u32>) -> u32 {
+        const BUCKETS: u32 = 64_999;
         if tag.is_empty() {
-            return 9001;
+            return 0;
         }
         let mut h: u32 = 0x811c_9dc5;
         for b in tag.bytes() {
             h = (h ^ b as u32).wrapping_mul(0x0100_0193);
         }
-        9001 + (h % 65000) * 65536
+        let mut bucket = 1 + h % BUCKETS;
+        for _ in 0..BUCKETS {
+            let base = 9001 + bucket * 65536;
+            if !taken.contains(&base) {
+                return base;
+            }
+            bucket = bucket % BUCKETS + 1;
+        }
+        9001 + (1 + h % BUCKETS) * 65536
     }
 
     pub fn new() -> Self {
@@ -315,6 +341,7 @@ impl Checker {
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
             module_tag: String::new(),
+            generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),
             own_decls: Vec::new(),
             stream_only_calls: Vec::new(),
@@ -532,6 +559,7 @@ impl Checker {
                 spec_origins: std::collections::HashMap::new(),
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
                 module_tag: self.module_tag.clone(),
+                generic_tv_base: self.generic_tv_base,
                 decls: self.collect_own_decls(module),
                 lenient_json: self.lenient_json,
             };
@@ -1350,3 +1378,26 @@ mod snapshot_tests {
     }
 }
 
+
+#[cfg(test)]
+mod generic_tv_base_tests {
+    use super::Checker;
+    use std::collections::HashSet;
+
+    /// #525 re-review: a module's type-parameter range never overlaps the intrinsic ids (bucket 0,
+    /// from 9001) or a range it has to avoid, and stays below the `AnyVal` wildcard.
+    #[test]
+    fn picked_ranges_avoid_taken_ones_and_the_intrinsic_range() {
+        let mut taken = HashSet::new();
+        for i in 0..5000 {
+            let base = Checker::pick_generic_tv_base(&format!("tag{i}"), &taken);
+            assert!(base >= 9001 + 65536, "bucket 0 is the intrinsics' range");
+            assert!(base.checked_add(65536).is_some_and(|end| end < u32::MAX));
+            assert!(taken.insert(base), "range of tag{i} collides with an earlier one");
+        }
+        assert_eq!(Checker::pick_generic_tv_base("", &taken), 0);
+        // Deterministic: the same tag and taken set give the same range.
+        let t = HashSet::new();
+        assert_eq!(Checker::pick_generic_tv_base("m", &t), Checker::pick_generic_tv_base("m", &t));
+    }
+}

@@ -698,6 +698,30 @@ fn with_stamp(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The generic type-parameter id ranges a module of an import cycle must avoid: every loaded
+/// module's, plus its SCC peers' (#525 re-review). Peers are not loaded yet, so their ranges are
+/// assigned here deterministically, in tag order, each avoiding the loaded ones and the earlier
+/// peers; the walk stops at `tag`, whose own range `set_module_tag_avoiding` then derives the
+/// same way.
+fn scc_taken_generic_bases(
+    tag: &str,
+    loaded: &HashMap<String, TypedModule>,
+    peer_tags: &HashMap<String, String>,
+) -> Vec<u32> {
+    let mut taken: std::collections::HashSet<u32> = loaded.values().map(|m| m.generic_tv_base).collect();
+    let mut peers: Vec<&String> = peer_tags.values().collect();
+    peers.sort();
+    peers.dedup();
+    for p in peers {
+        if p == tag {
+            break;
+        }
+        let base = Checker::pick_generic_tv_base(p, &taken);
+        taken.insert(base);
+    }
+    taken.into_iter().collect()
+}
+
 /// Try to load a cached `TypedModule` for cache `key` from `.lin-cache/`.
 /// Returns `None` if no cache entry exists, it is unreadable, or its version stamp is incompatible.
 fn load_cache(key: &str, base_dir: &Path) -> Option<TypedModule> {
@@ -831,7 +855,7 @@ fn check_module_with_imports(
         }
     }
     let mut checker = Checker::new();
-    checker.set_module_tag(tag.to_string());
+    checker.set_module_tag_avoiding(tag.to_string(), imported_modules.values().map(|m| m.generic_tv_base));
     checker.import_module_tags = import_module_tags;
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
@@ -907,7 +931,7 @@ fn check_module_with_seeded_imports(
         import_type_decls.insert((path.clone(), name.clone()), decl.clone());
     }
     let mut checker = Checker::new();
-    checker.set_module_tag(tag.to_string());
+    checker.set_module_tag_avoiding(tag.to_string(), scc_taken_generic_bases(tag, imported_modules, peer_tags));
     checker.import_module_tags = import_module_tags;
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
@@ -1575,7 +1599,7 @@ fn check_scc(
         let before = provisional_types.clone();
         for m in &members {
             let mut checker = Checker::new();
-            checker.set_module_tag(m.tag.clone());
+            checker.set_module_tag_avoiding(m.tag.clone(), scc_taken_generic_bases(&m.tag, cache, &peer_tags));
             checker.seed_foreign_decls(cache.values().flat_map(|t| t.decls.iter()));
             checker.import_module_tags = acyclic_tags.clone();
             checker.import_module_tags.extend(peer_tags.clone());

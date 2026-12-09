@@ -1065,6 +1065,19 @@ impl Checker {
                     if matches!(arg, Expr::IntLit(_, None, _)) {
                         if let Type::TypeVar(id) = param_ty {
                             if *id != u32::MAX && !subs.contains_key(id) {
+                                // A seed literal whose variable a callback merges with a `Number`
+                                // var (`xs.reduce(0, (a, b) => a + b)` over `xs: Number[]`: `U` meets
+                                // `T = Number` in `(U, T, Int32) => U`) adopts that var, so the fold
+                                // runs at each instantiation's type instead of narrowing it into
+                                // `Int32` (#525 re-review N2).
+                                if let Some(nv) = self.number_var_merged_with(*id, params, &subs) {
+                                    if let Some(Some(TypedExpr::IntLit(v, _, sp))) = partially_typed.get(i) {
+                                        let (v, sp) = (*v, *sp);
+                                        partially_typed[i] = Some(TypedExpr::IntLit(v, nv.clone(), sp));
+                                        subs.insert(*id, nv);
+                                        continue;
+                                    }
+                                }
                                 if let Some(typed) = &partially_typed[i] {
                                     self.collect_and_save_subs(param_ty, &typed.ty(), &mut subs);
                                 }
@@ -2410,4 +2423,45 @@ fn is_definitely_stream(ty: &Type) -> bool {
 /// source intrinsic unions onto a `Stream`. Compared structurally against `resolve::error_type()`.
 fn is_error_shape(ty: &Type) -> bool {
     ty == &crate::resolve::error_type()
+}
+
+impl Checker {
+    /// The `Number` var that type variable `id` is merged with by a callback parameter of the same
+    /// call: a function-typed parameter that mentions `id` and another variable already bound to
+    /// a `Number` var (`(U, T, Int32) => U` with `T = Number`). `None` when there is none.
+    fn number_var_merged_with(&self, id: u32, params: &[Type], subs: &std::collections::HashMap<u32, Type>) -> Option<Type> {
+        fn ids(t: &Type, out: &mut Vec<u32>) {
+            match t {
+                Type::TypeVar(i) => out.push(*i),
+                Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => ids(e, out),
+                Type::FixedArray(es) | Type::Union(es) => es.iter().for_each(|e| ids(e, out)),
+                Type::Function { params, ret, .. } => {
+                    params.iter().for_each(|p| ids(p, out));
+                    ids(ret, out);
+                }
+                _ => {}
+            }
+        }
+        for p in params {
+            if !matches!(p, Type::Function { .. }) {
+                continue;
+            }
+            let mut found = Vec::new();
+            ids(p, &mut found);
+            if !found.contains(&id) {
+                continue;
+            }
+            for other in found {
+                if other == id {
+                    continue;
+                }
+                if let Some(Type::TypeVar(n)) = subs.get(&other) {
+                    if self.numeric_tvs.contains(n) {
+                        return Some(Type::TypeVar(*n));
+                    }
+                }
+            }
+        }
+        None
+    }
 }

@@ -1092,6 +1092,7 @@ fn monomorphize_inner(
         per_generic_count: HashMap::new(),
         boxed_fallback_used: std::collections::HashSet::new(),
         force_boxed,
+        replaced,
         next_slot,
         used_generic_slots: std::collections::HashSet::new(),
         diagnostics: Vec::new(),
@@ -1823,6 +1824,23 @@ fn rehome_import_binding(
             bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol: None }],
             span,
         });
+        // A re-homed body's call to a GENERIC sibling (`g`'s `f(x)` when both are exported from
+        // an imported module) is specialised like a direct cross-module generic call, so its
+        // body is substituted and verified (#525 re-review B1). Left as a plain binding, the
+        // call went through the boxed original, which read a `Float64` argument as an integer
+        // and was never checked: `g(2.5)` printed `0`.
+        if let Some(func) = state.imports.get(origin_path).and_then(|m| find_exported_fn(m, name, None)) {
+            let generic = matches!(&func, TypedExpr::Function { params, .. } if params.iter().any(|p| mentions_generic_tv(&p.ty)));
+            if generic {
+                if state.replaced.get(origin_path).is_some_and(|r| r.contains(name)) {
+                    state.force_boxed.insert(fresh);
+                }
+                state.generics.insert(
+                    fresh,
+                    GenericFn { name: name.to_string(), func, origin: Some(origin_path.to_string()) },
+                );
+            }
+        }
     }
     Some(fresh)
 }
@@ -1955,6 +1973,9 @@ struct MonoState<'a> {
     boxed_fallback_used: std::collections::HashSet<usize>,
     /// ADR-046: generic slots mocked by a test `replace`; calls always take the boxed fallback.
     force_boxed: HashSet<usize>,
+    /// The mocked exports (`replace`), per module path: a re-homed sibling generic that is mocked
+    /// is registered force-boxed like a directly imported one.
+    replaced: &'a ReplacedExports,
     next_slot: usize,
     /// Generic slots still referenced as plain first-class values (kept, not dropped).
     used_generic_slots: std::collections::HashSet<usize>,
@@ -3626,8 +3647,17 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     let ret_was_generic = matches!(expr, TypedExpr::Function { ret_type: Type::TypeVar(_), .. });
     let set_was_generic = matches!(expr, TypedExpr::LocalSet { ty: Type::TypeVar(_), .. });
     match expr {
-        TypedExpr::IntLit(_, ty, _)
-        | TypedExpr::FloatLit(_, ty, _)
+        TypedExpr::IntLit(v, ty, span) => {
+            *ty = subst_type(ty, subs);
+            // An integer literal that adopted a `Number` var (`if x > 0 then x else 0`, a `reduce`
+            // seed) is a float constant at a float instantiation: lowering emits an `IntLit` as an
+            // integer constant whatever its type.
+            if ty.is_float() {
+                let (v, ty, span) = (*v, ty.clone(), *span);
+                *expr = TypedExpr::FloatLit(v as f64, ty, span);
+            }
+        }
+        TypedExpr::FloatLit(_, ty, _)
         | TypedExpr::StringLit(_, ty, _) => *ty = subst_type(ty, subs),
         TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => {}
         TypedExpr::LocalGet { ty, .. } | TypedExpr::LocalSet { ty, .. } => {

@@ -1955,6 +1955,17 @@ impl Checker {
         let then_lset = top_level_lambda_set(&then_ty);
         let else_lset = top_level_lambda_set(&else_ty);
         let any_opaque = then_ty.is_opaque_function() || else_ty.is_opaque_function();
+        let mut typed_then = typed_then;
+        let mut typed_else = typed_else;
+        if let Some(nv) = self.adopt_number_var(&mut [(then_branch, &mut typed_then), (else_branch, &mut typed_else)]) {
+            return Ok(TypedExpr::If {
+                cond: Box::new(typed_cond),
+                then_br: Box::new(typed_then),
+                else_br: Box::new(typed_else),
+                result_type: nv,
+                span,
+            });
+        }
         let result_type = self.join_branch_types(then_ty, else_ty);
         // Path-11: stamp the result with the join of the branch lambda sets (inert metadata).
         let result_type = with_joined_lambda_set(result_type, &then_lset, &else_lset);
@@ -1966,6 +1977,42 @@ impl Checker {
             result_type,
             span,
         })
+    }
+
+    /// Branches merging a `Number` var with bare integer literals (`if x > 0 then x else 0`): the
+    /// literals adopt the var, as a literal checked against a `Number` already does, so the merge
+    /// is the var and each instantiation computes at its own type (#525 re-review N2). Without it
+    /// the join picked the literal's `Int32` and an `Int64`/`Float64` instantiation narrowed.
+    /// Returns the var when every non-literal branch has that one `Number` var type (at least one
+    /// does) and every other branch is an unsuffixed integer literal, retyping those literals.
+    /// The post-mono verifier rejects a literal that does not fit an instantiation.
+    pub(crate) fn adopt_number_var(&self, branches: &mut [(&Expr, &mut TypedExpr)]) -> Option<Type> {
+        let mut var: Option<u32> = None;
+        let mut has_literal = false;
+        for (src, typed) in branches.iter() {
+            let is_lit = matches!(src, Expr::IntLit(_, None, _)) && matches!(typed, TypedExpr::IntLit(..));
+            if is_lit {
+                has_literal = true;
+                continue;
+            }
+            match typed.ty() {
+                Type::TypeVar(id) if self.numeric_tvs.contains(&id) && var.is_none_or(|v| v == id) => var = Some(id),
+                Type::Never => {}
+                _ => return None,
+            }
+        }
+        let id = var?;
+        if !has_literal {
+            return None;
+        }
+        for (src, typed) in branches.iter_mut() {
+            if matches!(src, Expr::IntLit(_, None, _)) {
+                if let TypedExpr::IntLit(_, t, _) = &mut **typed {
+                    *t = Type::TypeVar(id);
+                }
+            }
+        }
+        Some(Type::TypeVar(id))
     }
 
     /// Resolve the static type of an `if`/`else` expression given the independently-inferred types
@@ -2434,7 +2481,14 @@ impl Checker {
             typed_arms.push(typed_arm);
         }
         self.consumed_streams = consumed_union;
-        let result_type = if arm_types.is_empty() { Type::Never } else { unify_types(&drop_empty_array_arms(&arm_types)) };
+        let adopted = {
+            let mut pairs: Vec<(&Expr, &mut TypedExpr)> =
+                arms.iter().zip(typed_arms.iter_mut()).map(|(a, t)| (&a.body, &mut t.body)).collect();
+            self.adopt_number_var(&mut pairs)
+        };
+        let result_type = if let Some(nv) = adopted {
+            nv
+        } else if arm_types.is_empty() { Type::Never } else { unify_types(&drop_empty_array_arms(&arm_types)) };
         // Path-11: a function-typed match (arms returning distinct lambdas) carries the JOIN of the
         // arms' inhabitant sets, since `unify_types`/PartialEq ignore `lset`.
         let result_type = join_arm_lambda_sets(result_type, &arm_types);

@@ -49079,12 +49079,11 @@ fn test_generic_specialisation_verifier_rejects_ill_typed_instantiation() {
             "This call instantiates `f` with type arguments [Float64]",
             "the function body has type Float64, expected Int32",
         ),
+        // A callback's own mismatch is worded as the lambda's: `sort`'s comparator returns `Int32`.
         (
-            "val sum = (xs: Number[]): Number => xs.reduce(0, (a, b, i) => a + b)\nprint(sum([1, 2]))\nprint(sum([1.5, 2.25]))\n",
-            "This call instantiates `sum` with type arguments [Float64]",
-            // The callback keeps `reduce`'s `U = Int32` (from the `0` seed) as its return, so the
-            // `Float64` sum is an implicit narrowing into it.
-            "the function body has type Float64, expected Int32",
+            "import { sort } from \"std/array\"\nval desc = (xs: Number[]) => xs.sort((a, b) => b - a)\nprint(desc([1, 2]))\nprint(desc([1.5, 2.25]))\n",
+            "This call instantiates `desc` with type arguments [Float64]",
+            "the lambda's body has type Float64, expected Int32",
         ),
     ];
     for (body, at, what) in cases {
@@ -49220,6 +49219,63 @@ fn test_generic_nested_instantiation_error_is_reported_once_outermost_first() {
     assert!(ih < ig && ig < iff, "chain must read outermost first:\n{err}");
     assert!(err.contains("here:"), "the offending expression must keep its label:\n{err}");
     assert!(!err.contains("add a bound"), "a `Number` param must not be told to add a `Number` bound:\n{err}");
+}
+
+/// #525 re-review B1: an imported generic that calls another generic of its own module has that
+/// inner call specialised and verified too (it used to go through the boxed original unchecked:
+/// `g(2.5)` printed `0`, `g(big)` at `Int64` printed `705032704`).
+#[test]
+fn test_imported_generic_calling_sibling_generic_is_verified() {
+    let dir = std::env::temp_dir().join(format!("lin_sibling_generic_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(dir.join("imp"));
+    std::fs::write(
+        dir.join("imp/lib.lin"),
+        "export val f = (x: Number): Int32 => x\nexport val g = (x: Number): Int32 => f(x)\nexport val h = (x: Number): Number => f(x) + 1\n",
+    )
+    .unwrap();
+    let lib = dir.join("imp/lib");
+    let lib = lib.to_str().unwrap();
+    let bad = [
+        ("print(g(2.5))\n", "has type Float64, expected Int32"),
+        ("val big: Int64 = 5000000000\nprint(g(big))\n", "has type Int64, expected Int32"),
+        ("val v: UInt32 = 4000000000\nprint(g(v))\n", "has type UInt32, expected Int32"),
+    ];
+    for (body, msg) in bad {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nimport {{ g }} from \"{lib}\"\n{body}"));
+        assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains("`g` with type arguments"), "the chain names `g`:\n{err}");
+    }
+    let ok = run(&format!(
+        "import {{ print }} from \"std/io\"\nimport {{ g, h }} from \"{lib}\"\nval s: Int16 = -7\nval u: UInt8 = 200\nprint(g(s))\nprint(g(u))\nprint(g(3))\nprint(h(u))\n"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(ok, vec!["-7", "200", "3", "201"]);
+}
+
+/// #525 re-review N2: an integer literal merging with a `Number` (an `if`/`match` branch, a
+/// `reduce` seed) adopts the instantiated type, so `Int64`/`Float64` instantiations do not narrow.
+#[test]
+fn test_generic_number_literal_branches_and_seeds_adopt_the_instantiation() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val pos = (x: Number): Number => if x > 0 then x else 0
+val sign = (x: Number): Number => match x
+  is 0 => 0
+  else => x
+val sum = (xs: Number[]): Number => xs.reduce(0, (a, b, i) => a + b)
+val product = (xs: Number[]): Number => xs.reduce(1, (a, b, i) => a * b)
+val big: Int64 = 5000000000
+val bigs: Int64[] = [5000000000, 1]
+print(pos(big))
+print(pos(2.5))
+print(pos(-3))
+print(sign(big))
+print(sum([1.5, 2.25]))
+print(sum(bigs))
+print(sum([1, 2, 3]))
+print(product([1.5, 2.0]))
+"#;
+    assert_eq!(run(src), vec!["5000000000", "2.5", "0", "5000000000", "3.75", "5000000001", "6", "3.0"]);
 }
 
 /// #525 review: diagnostics never show internal type-variable ids.

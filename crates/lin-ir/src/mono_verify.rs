@@ -36,6 +36,9 @@ struct Verifier<'a> {
     env: &'a TypeEnv,
     lenient: bool,
     found: Option<Violation>,
+    /// Nesting of `Function` nodes: 0 while in the specialised function itself, so a mismatch in
+    /// a nested lambda is worded as the lambda's, not "the function body".
+    fn_depth: usize,
 }
 
 fn concrete(t: &Type) -> bool {
@@ -337,9 +340,12 @@ impl Verifier<'_> {
                         self.expr(d);
                     }
                 }
+                self.fn_depth += 1;
                 self.expr(body);
+                self.fn_depth -= 1;
                 if !matches!(ret_type, Type::Null) {
-                    self.flows_from(Some(body), &body.ty(), ret_type, *span, "the function body");
+                    let what = if self.fn_depth == 0 { "the function body" } else { "the lambda's body" };
+                    self.flows_from(Some(body), &body.ty(), ret_type, *span, what);
                 }
             }
             TypedExpr::MakeObject { fields, spreads, computed_fields, ty, .. } => {
@@ -460,7 +466,7 @@ pub(crate) fn verify_specialisation(
     env: &TypeEnv,
     lenient: bool,
 ) -> Option<Violation> {
-    let mut v = Verifier { env, lenient, found: None };
+    let mut v = Verifier { env, lenient, found: None, fn_depth: 0 };
     v.expr(func);
     if let (Some(declared), TypedExpr::Function { ret_type, body, .. }) = (declared_ret, func) {
         if ret_type != declared && !matches!(declared, Type::Null) {
