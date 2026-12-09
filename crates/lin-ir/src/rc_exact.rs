@@ -157,7 +157,21 @@ pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, 
 
 /// A temp the model gives a count: a concrete refcounted value or a boxed union / `AnyVal` box.
 fn is_tracked_ty(ty: &Type) -> bool {
-    is_concrete_rc_ty(ty) || (lin_check::classify::classify(ty).is_boxed_union() && !crate::repr::sum_type_eligible(ty) && !crate::repr::is_named_nullable_union(ty))
+    counted_rc_ty(ty)
+        || (lin_check::classify::classify(ty).is_boxed_union() && !crate::repr::sum_type_eligible(ty) && !crate::repr::is_named_nullable_union(ty))
+        || named_nullable_is_boxed(ty)
+}
+
+/// A refcounted pointer counted directly (not a `TaggedVal*` box): `is_concrete_rc_ty`, plus the raw form of a
+/// `Named("T") | Null` (`classify::named_nullable_is_raw`), which is the same nullable `*T` as an inline `T | Null`.
+pub(crate) fn counted_rc_ty(ty: &Type) -> bool {
+    is_concrete_rc_ty(ty) || lin_check::classify::named_nullable_is_raw(ty)
+}
+
+/// The boxed form of a `Named("T") | Null` whose `T` does not resolve to a sealed record (#181): a `TaggedVal*` box,
+/// tracked like any boxed union (only where the repr pass holds it boxed, see [`is_tracked_temp`]).
+fn named_nullable_is_boxed(ty: &Type) -> bool {
+    crate::repr::is_named_nullable_union(ty) && !lin_check::classify::named_nullable_is_raw(ty)
 }
 
 /// A temp the model gives a count: its type is tracked and, for a union-shaped type, the temp really is
@@ -166,6 +180,10 @@ fn is_tracked_ty(ty: &Type) -> bool {
 pub(crate) fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
     let ty = ty_of(func, t);
     if is_concrete_rc_ty(&ty) {
+        return true;
+    }
+    // the raw `Named("T") | Null` (its alias resolves to a sealed record): counted like an inline `T | Null`
+    if lin_check::classify::named_nullable_is_raw(&ty) {
         return true;
     }
     is_tracked_ty(&ty)
@@ -185,7 +203,7 @@ fn union_has_heap_payload(ty: &Type) -> bool {
 }
 
 fn is_heap(func: &LinFunction, t: Temp) -> bool {
-    func.temp_types.get(&t).map(|ty| is_concrete_rc_ty(ty)).unwrap_or(false)
+    func.temp_types.get(&t).map(counted_rc_ty).unwrap_or(false)
 }
 
 // ---- alias classes ----------------------------------------------------------------------------
@@ -220,7 +238,10 @@ fn build_classes(func: &LinFunction) -> Classes {
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => c.union(*dst, *src),
                 Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if conv::aliases_source(from_ty, to_ty) && is_tracked_ty(from_ty) && is_tracked_ty(to_ty) =>
+                    if conv::aliases_source(from_ty, to_ty)
+                        && is_tracked_ty(from_ty)
+                        && is_tracked_ty(to_ty)
+                        && !conv::named_record_projection_is_fresh(&func.repr_of(*src), from_ty, to_ty) =>
                 {
                     c.union(*dst, *src)
                 }
@@ -239,6 +260,9 @@ struct Cx<'a> {
     writes: &'a crate::rc_elide::Writes,
     /// Each borrowed read out of a container: (the read, its container).
     views: Vec<(Temp, Temp)>,
+    /// The `Copy` / `Bind` / aliasing-`Coerce` class mates of each view, by class representative: the view is still
+    /// needed while any of them is live, not only the read temp itself.
+    view_mates: HashMap<Temp, Vec<Temp>>,
     /// Class representatives of containers this function allocated that never leave it.
     local_containers: HashSet<Temp>,
     cls: std::cell::RefCell<Classes>,
@@ -315,10 +339,25 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
     }
     let mut cls0 = build_classes(func);
     let (views, local_containers) = view_links(func, &mut cls0);
+    let view_mates = {
+        let reps: HashSet<Temp> = views.iter().map(|(v, _)| cls0.find(*v)).collect();
+        let mut m: HashMap<Temp, Vec<Temp>> = reps.iter().map(|r| (*r, vec![*r])).collect();
+        let keys: Vec<Temp> = cls0.parent.keys().copied().collect();
+        for t in keys {
+            let r = cls0.find(t);
+            if t != r {
+                if let Some(ms) = m.get_mut(&r) {
+                    ms.push(t);
+                }
+            }
+        }
+        m
+    };
     let cx = Cx {
         func,
         writes,
         views,
+        view_mates,
         local_containers,
         cls: std::cell::RefCell::new(cls0),
         // Liveness with the phis removed: a phi operand is a use on its own edge, not in the merge
@@ -382,7 +421,7 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
     // reference across the call; a callee that keeps a callback retains it first).
     let mut init = State::new();
     for (t, ty) in &func.params {
-        if is_tracked_ty(ty) && (is_concrete_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
+        if is_tracked_ty(ty) && (counted_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
             init.insert(cx.rep(*t), Acct::View(0));
         }
     }
@@ -440,7 +479,7 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
         let _ = run_block(&cx, func.block(bid).unwrap(), st, &mut sink);
     }
     for (t, ty) in &func.temp_types {
-        if is_concrete_rc_ty(ty) {
+        if counted_rc_ty(ty) {
             classes_seen.insert(cx.rep(*t));
         }
     }
@@ -502,7 +541,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // A merged boxed union is not followed through the merge: codegen forwards or clones
                     // the box per path (the lowerer then clones before returning), so the count of the
                     // merge box is not an IR fact. The incoming that was moved in is simply dropped.
-                    let merge_box = !is_concrete_rc_ty(&ty_of(cx.func, *dst));
+                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst));
                     results.push((*dst, if merge_box { None } else { given }, if moved { Some(r) } else { None }));
                 }
                 None => results.push((*dst, None, None)),
@@ -737,7 +776,7 @@ fn consume_if_tracked(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink
     let r = cx.rep(t);
     let last = matches!(st.get(&r), Some(Acct::Held(1)));
     take(cx, st, t, block, sink, what, false);
-    if last && !is_concrete_rc_ty(&ty) {
+    if last && !counted_rc_ty(&ty) {
         st.insert(r, Acct::Shell);
     }
 }
@@ -752,6 +791,10 @@ fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option
     // not follow yet: a conversion out of or into one is not tracked.
     if !is_tracked_ty(to) || crate::repr::sum_type_eligible(from) || crate::lower::is_nullable_sum(from) || crate::lower::is_nullable_sum(to) {
         return None;
+    }
+    // a boxed `Named("T")` projected into its sealed record: a fresh +1 the table calls the identity (as `rc_insert` models it)
+    if conv::named_record_projection_is_fresh(&cx.func.repr_of(src), from, to) {
+        return Some(Acct::Held(1));
     }
     if conv::aliases_source(from, to) {
         return None; // an alias class (identity, or a sealed array passed through as an `AnyVal[]`)
@@ -864,12 +907,10 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
         }
         Instruction::CallIntrinsic { intrinsic, args, .. } => {
             // An intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed; it changes anything else only by
-            // running code: a closure, a stream, an iterator or a handle it is given. An unaudited one may do anything.
+            // running code it is handed as a callable (`rc_insert::intrinsic_arg_runs_code`: a closure, stream, iterator,
+            // handle, shared cell or promise). An unaudited one may do anything.
             let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
-            let runs_code = args.iter().any(|a| match func.temp_types.get(a) {
-                Some(t) => matches!(t, Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..)),
-                None => true,
-            });
+            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(crate::rc_insert::intrinsic_arg_runs_code));
             let handed = args.iter().enumerate().any(|(k, a)| cx.rep(*a) == rc && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
             handed || (runs_code && (!local || passed(args)))
         }
@@ -886,7 +927,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
         // the classes the insertion pass took: the lowerer's hand placement of the rest is not held to this rule, and
         // goes once every class is taken.)
         for &(v, c) in &cx.views {
-            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.live.is_live_before(block.id, k, v) && container_may_change(cx, c, instr) {
+            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) && container_may_change(cx, c, instr) {
                 sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change t{}", v.0, c.0, c.0));
             }
         }
