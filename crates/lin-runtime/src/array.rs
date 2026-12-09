@@ -529,6 +529,72 @@ pub unsafe extern "C" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sptr: *mu
     (*arr).len = len + 1;
 }
 
+/// Copy elements `[start, end)` of a pointer-backed (0xFD) record array into a fresh 0xFD array of
+/// the same element descriptor: one spine allocation, a pointer `memcpy`, and one retain per record
+/// (immortal counts are left alone). Records are reference types, so the copy shares the records.
+unsafe fn sealed_ptr_array_copy_range(src: *const LinArray, start: u64, end: u64) -> *mut LinArray {
+    let count = end - start;
+    let out = alloc(array_layout()) as *mut LinArray;
+    (*out).refcount = 1;
+    (*out).elem_tag = SEALED_PTR_ARRAY_TAG;
+    (*out)._pad3 = [0; 3];
+    (*out).len = count;
+    let cap = count.max(4);
+    (*out).cap = cap;
+    (*out).data = alloc(ptr_array_data_layout(cap)) as *mut LinArrayElem;
+    (*out).elem_stride = 8;
+    (*out).elem_desc = (*src).elem_desc;
+    (*out).elem_named_desc = (*src).elem_named_desc;
+    let from = ((*src).data as *const *mut u8).add(start as usize);
+    let to = (*out).data as *mut *mut u8;
+    std::ptr::copy_nonoverlapping(from, to, count as usize);
+    for i in 0..count as usize {
+        let rec = *to.add(i);
+        if !rec.is_null() {
+            let rc = rec as *mut u32;
+            if *rc < crate::string::IMMORTAL_RC {
+                *rc += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Re-view a tagged (0xFF) array whose elements are all `TAG_RECORD` boxes of the record type
+/// `named_desc` as a pointer-backed (0xFD) array: one spine allocation, the record pointers copied
+/// and retained, no per-element box or projection. Returns NULL when any element is not such a
+/// record (a map, a null, another layout) so the caller falls back to the element-wise rebuild.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_ptr_array_from_tagged_records(src: *const LinArray, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
+    use crate::tagged::{TaggedVal, TAG_RECORD};
+    if src.is_null() || (*src).elem_tag != 0xFF {
+        return std::ptr::null_mut();
+    }
+    let len = (*src).len as usize;
+    for i in 0..len {
+        let tv = (*src).data.add(i) as *const TaggedVal;
+        if (*tv).tag != TAG_RECORD {
+            return std::ptr::null_mut();
+        }
+        let rec = (*tv).payload as *const u8;
+        if rec.is_null() || *(rec.add(16) as *const *const u8) != named_desc {
+            return std::ptr::null_mut();
+        }
+    }
+    let out = lin_sealed_ptr_array_alloc(len as u64, named_desc);
+    let to = (*out).data as *mut *mut u8;
+    for i in 0..len {
+        let rec = (*((*src).data.add(i) as *const TaggedVal)).payload as *mut u8;
+        let rc = rec as *mut u32;
+        if *rc < crate::string::IMMORTAL_RC {
+            *rc += 1;
+        }
+        *to.add(i) = rec;
+    }
+    (*out).len = len as u64;
+    out
+}
+
 /// Get the sealed struct pointer at index `idx` (bounds-checked, Python-style negative index).
 /// Returns the RAW pointer BORROWED from the array slot — the caller must retain it if it outlives
 /// any potential array mutation. Used by codegen static field-read paths (which GEP into the struct
@@ -1455,9 +1521,41 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
             let v = *((*arr).data as *const u32).add(idx as usize);
             return crate::tagged::lin_box_int64(v as i64) as *mut TaggedVal;
         }
+        SEALED_ARRAY_TAG => {
+            // Stage 4c: a 0xFE element is a packed HEADER-LESS sealed-record payload of
+            // `elem_stride` bytes. Allocate a fresh standalone sealed struct, copy the payload in,
+            // retain heap fields, and return as TAG_RECORD — no intermediate LinMap.
+            let payload = ((*arr).data as *const u8).add((idx as u64 * (*arr).elem_stride) as usize);
+            let out_tv = crate::sealed::sealed_elem_payload_to_record_box(
+                payload,
+                (*arr).elem_named_desc,
+                (*arr).elem_stride as u32,
+            );
+            debug_assert!(
+                (*out_tv).tag == TAG_RECORD || (*out_tv).tag == TAG_NULL,
+                "record element must be TAG_RECORD, never TAG_MAP (ADR-088)"
+            );
+            return out_tv;
+        }
+        SEALED_PTR_ARRAY_TAG => {
+            // Pointer-backed sealed-record array (0xFD): each slot is a `*mut u8` struct pointer.
+            // Return the struct lazily as TAG_RECORD (retain + box) — no materialization.
+            // lin_tagged_release on TAG_RECORD calls lin_sealed_release_self to balance.
+            let sptr = *(((*arr).data as *const *mut u8).add(idx as usize));
+            if sptr.is_null() {
+                return crate::tagged::lin_box_null() as *mut TaggedVal;
+            }
+            // lin_box_record retains (+1 for the caller's owned box).
+            let out_tv = crate::tagged::lin_box_record(sptr) as *mut TaggedVal;
+            debug_assert!(
+                (*out_tv).tag == TAG_RECORD || (*out_tv).tag == TAG_NULL,
+                "record element must be TAG_RECORD, never TAG_MAP (ADR-088)"
+            );
+            return out_tv;
+        }
         _ => {}
     }
-    // Remaining arms allocate a fresh box (floats / UInt64 / tagged copy / sealed materialize).
+    // Remaining arms allocate a fresh box (floats / UInt64 / tagged copy).
     let tv_layout = Layout::from_size_align_unchecked(
         std::mem::size_of::<TaggedVal>(),
         std::mem::align_of::<TaggedVal>(),
@@ -1481,40 +1579,6 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
             (*tv).tag = TAG_UINT64;
             (*tv)._pad = [0; 7];
             (*tv).payload = v;
-        }
-        SEALED_ARRAY_TAG => {
-            // Stage 4c: a 0xFE element is a packed HEADER-LESS sealed-record payload of
-            // `elem_stride` bytes. Allocate a fresh standalone sealed struct, copy the payload in,
-            // retain heap fields, and return as TAG_RECORD — no intermediate LinMap.
-            dealloc(tv as *mut u8, tv_layout);
-            let payload = ((*arr).data as *const u8).add((idx as u64 * (*arr).elem_stride) as usize);
-            let out_tv = crate::sealed::sealed_elem_payload_to_record_box(
-                payload,
-                (*arr).elem_named_desc,
-                (*arr).elem_stride as u32,
-            );
-            debug_assert!(
-                (*out_tv).tag == TAG_RECORD || (*out_tv).tag == TAG_NULL,
-                "record element must be TAG_RECORD, never TAG_MAP (ADR-088)"
-            );
-            return out_tv;
-        }
-        SEALED_PTR_ARRAY_TAG => {
-            // Pointer-backed sealed-record array (0xFD): each slot is a `*mut u8` struct pointer.
-            // Return the struct lazily as TAG_RECORD (retain + box) — no materialization.
-            // lin_tagged_release on TAG_RECORD calls lin_sealed_release_self to balance.
-            dealloc(tv as *mut u8, tv_layout);
-            let sptr = *(((*arr).data as *const *mut u8).add(idx as usize));
-            if sptr.is_null() {
-                return crate::tagged::lin_box_null() as *mut TaggedVal;
-            }
-            // lin_box_record retains (+1 for the caller's owned box).
-            let out_tv = crate::tagged::lin_box_record(sptr) as *mut TaggedVal;
-            debug_assert!(
-                (*out_tv).tag == TAG_RECORD || (*out_tv).tag == TAG_NULL,
-                "record element must be TAG_RECORD, never TAG_MAP (ADR-088)"
-            );
-            return out_tv;
         }
         _ => {
             // Tagged array: elem is already a LinArrayElem (16 bytes) = TaggedVal layout.
@@ -1670,6 +1734,12 @@ pub unsafe extern "C-unwind" fn lin_array_slice_dyn(arr: *const u8, start: i64, 
     };
     let out: *mut LinArray = match (*lin_arr).elem_tag {
         0xFF => lin_array_slice_tagged(lin_arr, start, end),
+        SEALED_PTR_ARRAY_TAG => {
+            let len = (*lin_arr).len as i64;
+            let start = start.max(0).min(len);
+            let end = end.max(start).min(len);
+            sealed_ptr_array_copy_range(lin_arr, start as u64, end as u64)
+        }
         TAG_INT32 => lin_flat_array_slice_i32(lin_arr, start, end),
         TAG_INT64 => lin_flat_array_slice_i64(lin_arr, start, end),
         TAG_FLOAT32 => lin_flat_array_slice_f32(lin_arr, start, end),
@@ -1934,6 +2004,13 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
         TAG_INT16   => lin_flat_array_concat_into_i16(out, src),
         TAG_UINT32  => lin_flat_array_concat_into_u32(out, src),
         TAG_UINT64  => lin_flat_array_concat_into_u64(out, src),
+        SEALED_PTR_ARRAY_TAG if (*out).elem_tag == SEALED_PTR_ARRAY_TAG => {
+            let len = (*src).len as usize;
+            let from = (*src).data as *const *mut u8;
+            for i in 0..len {
+                lin_sealed_ptr_array_push(out, *from.add(i));
+            }
+        }
         SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG => {
             // Sealed-record source (#182): box each element as an owned TAG_RECORD and push it
             // into the same-layout `out` (lin_push_dyn retains/packs; we release our box).
