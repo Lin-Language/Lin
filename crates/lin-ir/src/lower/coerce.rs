@@ -1860,6 +1860,13 @@ pub(crate) fn coerce_if_branch(
         if is_sealed_scalar_repr(value_ty) {
             return (boxed, vec![boxed], true);
         }
+        // A nullable sealed record (`R | Null`, a raw nullable struct pointer) is boxed the same way
+        // (`NullableRecordBox`, `box_nullable_record` -> the retaining `lin_box_record`, a fresh +1 in
+        // the conversion table): the branch keeps its own reference to release (keeping `raw` leaked
+        // a `NodeR | Null` call result per evaluation of `if c then head["next"] else mkN(i)`, #523).
+        if is_nullable_sealed_record(value_ty) && boxed != raw {
+            return (boxed, vec![boxed], true);
+        }
         return (boxed, vec![boxed, raw], true);
     }
     // Concrete merge, concrete branch (or scalar unbox): the existing coercion, no extra
