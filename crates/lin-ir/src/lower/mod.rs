@@ -21,9 +21,10 @@ mod coerce;
 mod stmt;
 mod expr;
 mod call;
+mod runtime_ffi;
 mod combinator;
 mod conv;
-pub use conv::{aliases_source, nullable_record_target_is_identity, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
+pub use conv::{aliases_source, nullable_record_target_is_identity, repr_box_is_fresh, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
 mod func;
 pub use func::cell_content_kind;
@@ -893,6 +894,10 @@ pub(crate) struct LowerCtx {
     /// the symbol already exists; the IR `CallTarget::Named` resolver looks it up by name.
     /// Param types drive arg boxing (concrete → Json param).
     import_fn_slots: HashMap<usize, (String, Vec<Type>)>,
+    /// `lin-runtime` FFI slots whose declared return type carries a sealed record: slot -> that
+    /// record. A call through one gets the record's descriptors as hidden trailing args (ADR-139,
+    /// `runtime_ffi`).
+    runtime_record_ret_slots: HashMap<usize, Type>,
     /// Import binding slots for non-function exported vals. slot → (val-wrapper symbol
     /// name `{module_key}_{name}__val`, value type). Reading the binding calls the
     /// zero-arg wrapper to compute the value.
@@ -1040,6 +1045,7 @@ impl LowerCtx {
             global_fn_params: HashMap::new(),
             global_var_slots: std::collections::HashSet::new(),
             import_fn_slots: HashMap::new(),
+            runtime_record_ret_slots: HashMap::new(),
             import_val_slots: HashMap::new(),
             mutable_cell_slots: std::collections::HashSet::new(),
             branch_reassigned_var_slots: std::collections::HashSet::new(),

@@ -225,6 +225,18 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     // Stage 3 NullableRecord boundary. sealed -> NullableRecord and Null -> NullableRecord are
     // IDENTITY; NullableRecord -> union/Json boxes; union/Json -> NullableRecord projects.
     if is_nullable_sealed_record(from) || is_nullable_sealed_record(to) {
+        // A nullable record against the self-recursive `Named("T") | Null` form of a record (#511): both are
+        // raw nullable struct pointers. Resolve `T`'s layout with the resolver codegen uses
+        // (`Type::nullable_record_fields`): the same layout is the same pointer, a different one (a
+        // reordered `NodeR | Null`, #495) is re-projected. Checked first: the arms below do not know the
+        // `Named` form and called it a box or a projection whatever the layouts.
+        let named_side = crate::repr::is_named_nullable_union(from) || crate::repr::is_named_nullable_union(to);
+        // An alias that does not resolve falls through to the arms below, as before.
+        if named_side {
+            if let (Some(a), Some(b)) = (Type::nullable_record_fields(from), Type::nullable_record_fields(to)) {
+                return if Type::same_layout(&a, &b) { None } else { Some(NullableRecordReproject) };
+            }
+        }
         if is_nullable_sealed_record(from) && !is_nullable_sealed_record(to) {
             if is_sealed_scalar_repr(to) || matches!(to, Type::Null) {
                 return None;
@@ -510,6 +522,35 @@ pub fn repr_projection_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type)
         None | Some(ReprConv::SumTarget) => true,
         Some(ReprConv::NullableRecordTarget) => !matches!(from, Type::Null) && !nullable_record_target_is_identity(src, to),
         Some(_) => false,
+    }
+}
+
+/// Whether a crossing from a raw nullable record or a raw nullable sum node (by the source's representation `src`) into a
+/// boxed destination (a boxed union, `AnyVal` or a generic) builds a NEW box that owns its own reference, leaving the
+/// source's reference with the source. It follows the order of codegen's executors (`match.rs`):
+/// - `conv_nullable_record_source`: a nullable-record or `Named | Null` destination is re-projected or carried, a sealed
+///   record or `Null` destination is carried; anything else is `box_nullable_record` (`lin_box_record` retains the struct,
+///   or the null box);
+/// - `conv_nullable_sum_source`: the same tag layout or the `Named` alias is carried, `Null` and a sealed variant are
+///   not boxes; a boxed union / generic destination that is not itself a sum or nullable sum is `box_nullable_sumnode`, a
+///   fresh +1 box (or null).
+pub fn repr_box_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type) -> bool {
+    use lin_check::classify::{classify, is_named_nullable_union};
+    let to_boxed = matches!(to, Type::TypeVar(_)) || classify(to).is_boxed_union_codegen();
+    if !to_boxed {
+        return false;
+    }
+    match repr_conversions(src, from, to).first() {
+        Some(ReprConv::NullableRecordSource) => crate::repr::nullable_sealed_record(to).is_none() && !is_named_nullable_union(to),
+        Some(ReprConv::NullableSumSource) => {
+            let sum = src.nullable_sumnode_sum_ty();
+            !Type::same_sum_tags(from, to)
+                && !sum.is_some_and(|s| Type::same_sum_tags(s, to))
+                && !matches!(to, Type::Named(_))
+                && crate::repr::nullable_sum(to).is_none()
+                && !crate::repr::sum_type_eligible(to)
+        }
+        _ => false,
     }
 }
 

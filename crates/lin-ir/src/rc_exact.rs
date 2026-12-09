@@ -1019,9 +1019,13 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             // lowerer's own RC is never balanced by a release (the entry scope outlives the program), so it only counts as
             // a consume for a class the insertion pass took, which moves its token into the global (recorded by slot in
             // `consumed_global_slots`, so a later pass renaming the operand does not lose it).
+            // A boxed union (or handle) is taken whole, shell and payload: codegen stores the box pointer and releases the
+            // old box on the next store.
             Instruction::GlobalValSet { slot, value, immutable, .. } => {
                 if !*immutable || func.consumed_global_slots.contains(slot) {
-                    consume_if_heap(cx, &mut st, *value, block, sink, "a global store");
+                    if is_tracked_temp(func, *value) {
+                        take(cx, &mut st, *value, block, sink, "a global store", false);
+                    }
                 }
             }
 
@@ -1030,7 +1034,8 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // Whether a runtime symbol called by name keeps or only borrows a callback is per symbol
                 // (`lin_iter` and the stream builders keep it, `lin_stream_for` does not), so a function
                 // argument to one is not judged either way.
-                let runtime_symbol = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_"));
+                // (`lin_stream_for` retains the body closure it calls, so it only borrows it: checked like a Lin callee)
+                let runtime_symbol = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_") && n != "lin_stream_for");
                 // The runtime symbols the lowerer emits by name that take over a reference.
                 if let CallTarget::Named(n) = callee {
                     let consumed: &[usize] = match n.as_str() {
