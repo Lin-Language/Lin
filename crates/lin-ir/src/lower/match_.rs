@@ -1824,13 +1824,36 @@ pub(crate) fn lower_typed_pattern_bindings(
             // causes a tagged lin_map_get path which is safe even if slower.
             let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
             for field in fields {
-                if let Some(slot) = field.binding_slot {
-                    // #554: a boxed field of a boxed (AnyVal / union) scrutinee is read by codegen's
-                    // tag-dispatch union read, a fresh +1 box: emit the `scrut["k"]` it is and own it
-                    // (a `FieldGet` is a borrowed read, and the box leaked once per match). A sum type
-                    // is a `*SumNode` read by offset, not a box.
+                // A nullable sealed-record field (`R | Null`, incl. a recursive record's unrolled `next`) read off a BOXED
+                // scrutinee: the boxed read hands back an owned `TaggedVal` box, never the raw nullable struct pointer the
+                // binding's type implies (a box read as a record, #538). Read it boxed (an owned `obj[key]` box), and
+                // project it into a fresh +1 struct (or null) the arm owns, as an `is x: R | Null` binding does.
+                if let Some(slot) = field.binding_slot.filter(|_| is_union_ty(&scrut_ty) && is_nullable_sealed_record(&field.ty)) {
+                    let json_ty = Type::TypeVar(u32::MAX);
+                    let key = builder.const_temp(Const::Str(field.key.clone()));
+                    let boxed = builder.alloc_temp(json_ty.clone());
+                    builder.emit(Instruction::Index {
+                        dst: boxed,
+                        object: scrut,
+                        key,
+                        obj_ty: scrut_ty.clone(),
+                        key_ty: Type::Str,
+                        result_ty: json_ty.clone(),
+                        nonneg: false,
+                        proven_inbounds: false,
+                    });
+                    builder.register_owned(boxed, json_ty.clone());
+                    let t = builder.alloc_temp(field.ty.clone());
+                    builder.emit(Instruction::Coerce { dst: t, src: boxed, from_ty: json_ty, to_ty: field.ty.clone() });
+                    builder.register_owned(t, field.ty.clone());
+                    builder.slots.insert(slot, t);
+                } else if let Some(slot) = field.binding_slot {
+                    // #554: a boxed field (or a nullable sum, projected fresh) of a boxed (AnyVal / union)
+                    // scrutinee is read by codegen's tag-dispatch union read, a fresh +1: emit the
+                    // `scrut["k"]` it is and own it (a `FieldGet` is a borrowed read, and the box leaked
+                    // once per match). A sum type is a `*SumNode` read by offset, not a box.
                     let boxed = |t: &Type| is_union_ty(t) && !crate::repr::sum_type_eligible(t);
-                    let t = if boxed(&scrut_ty) && boxed(&field.ty) {
+                    let t = if boxed(&scrut_ty) && (boxed(&field.ty) || is_nullable_sum(&field.ty)) {
                         let key = builder.const_temp(Const::Str(field.key.clone()));
                         let t = builder.alloc_temp(field.ty.clone());
                         builder.emit(Instruction::Index {

@@ -157,7 +157,21 @@ pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, 
 
 /// A temp the model gives a count: a concrete refcounted value or a boxed union / `AnyVal` box.
 fn is_tracked_ty(ty: &Type) -> bool {
-    is_concrete_rc_ty(ty) || (lin_check::classify::classify(ty).is_boxed_union() && !crate::repr::sum_type_eligible(ty) && !crate::repr::is_named_nullable_union(ty))
+    counted_rc_ty(ty)
+        || (lin_check::classify::classify(ty).is_boxed_union() && !crate::repr::sum_type_eligible(ty) && !crate::repr::is_named_nullable_union(ty))
+        || named_nullable_is_boxed(ty)
+}
+
+/// A refcounted pointer counted directly (not a `TaggedVal*` box): `is_concrete_rc_ty`, plus the raw form of a
+/// `Named("T") | Null` (`classify::named_nullable_is_raw`), which is the same nullable `*T` as an inline `T | Null`.
+pub(crate) fn counted_rc_ty(ty: &Type) -> bool {
+    is_concrete_rc_ty(ty) || lin_check::classify::named_nullable_is_raw(ty)
+}
+
+/// The boxed form of a `Named("T") | Null` whose `T` does not resolve to a sealed record (#181): a `TaggedVal*` box,
+/// tracked like any boxed union (only where the repr pass holds it boxed, see [`is_tracked_temp`]).
+fn named_nullable_is_boxed(ty: &Type) -> bool {
+    crate::repr::is_named_nullable_union(ty) && !lin_check::classify::named_nullable_is_raw(ty)
 }
 
 /// A temp the model gives a count: its type is tracked and, for a union-shaped type, the temp really is
@@ -166,6 +180,10 @@ fn is_tracked_ty(ty: &Type) -> bool {
 pub(crate) fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
     let ty = ty_of(func, t);
     if is_concrete_rc_ty(&ty) {
+        return true;
+    }
+    // the raw `Named("T") | Null` (its alias resolves to a sealed record): counted like an inline `T | Null`
+    if lin_check::classify::named_nullable_is_raw(&ty) {
         return true;
     }
     is_tracked_ty(&ty)
@@ -185,7 +203,7 @@ fn union_has_heap_payload(ty: &Type) -> bool {
 }
 
 fn is_heap(func: &LinFunction, t: Temp) -> bool {
-    func.temp_types.get(&t).map(|ty| is_concrete_rc_ty(ty)).unwrap_or(false)
+    func.temp_types.get(&t).map(counted_rc_ty).unwrap_or(false)
 }
 
 // ---- alias classes ----------------------------------------------------------------------------
@@ -220,7 +238,10 @@ fn build_classes(func: &LinFunction) -> Classes {
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => c.union(*dst, *src),
                 Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if conv::aliases_source(from_ty, to_ty) && is_tracked_ty(from_ty) && is_tracked_ty(to_ty) =>
+                    if conv::aliases_source(from_ty, to_ty)
+                        && is_tracked_ty(from_ty)
+                        && is_tracked_ty(to_ty)
+                        && !conv::named_record_projection_is_fresh(&func.repr_of(*src), from_ty, to_ty) =>
                 {
                     c.union(*dst, *src)
                 }
@@ -400,7 +421,7 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
     // reference across the call; a callee that keeps a callback retains it first).
     let mut init = State::new();
     for (t, ty) in &func.params {
-        if is_tracked_ty(ty) && (is_concrete_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
+        if is_tracked_ty(ty) && (counted_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
             init.insert(cx.rep(*t), Acct::View(0));
         }
     }
@@ -458,7 +479,7 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
         let _ = run_block(&cx, func.block(bid).unwrap(), st, &mut sink);
     }
     for (t, ty) in &func.temp_types {
-        if is_concrete_rc_ty(ty) {
+        if counted_rc_ty(ty) {
             classes_seen.insert(cx.rep(*t));
         }
     }
@@ -520,7 +541,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // A merged boxed union is not followed through the merge: codegen forwards or clones
                     // the box per path (the lowerer then clones before returning), so the count of the
                     // merge box is not an IR fact. The incoming that was moved in is simply dropped.
-                    let merge_box = !is_concrete_rc_ty(&ty_of(cx.func, *dst));
+                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst));
                     results.push((*dst, if merge_box { None } else { given }, if moved { Some(r) } else { None }));
                 }
                 None => results.push((*dst, None, None)),
@@ -713,6 +734,13 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         || crate::repr::sum_type_eligible(result_ty)
         || (lin_check::classify::classify(obj_ty).is_boxed_union()
             && open_object_key_ty(key_ty))
+        // An `AnyVal` receiver read at an integer key (`lin_union_get_int`, an owned box) at a concrete heap type: codegen's
+        // `finish_owned_box_result` unboxes it and takes the payload's own +1 before dropping the box. An array pattern over
+        // a boxed scrutinee reads its elements this way (`is [a, _]` over `String[]`); calling it a borrow leaked each (#539).
+        // Every heap-pointer result is retained there (codegen's `result_is_heap_pointer`), and an `IntLit` key indexes too.
+        || (obj_ty.is_any_val() && !crate::lower::is_union_ty(key_ty) && (key_ty.is_integer() || matches!(key_ty, Type::IntLit(_)))
+            && matches!(result_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Map { .. }
+                | Type::Function { .. } | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..)))
 }
 
 /// [`index_result_fresh`] for a concrete `Index` instruction, for the passes that run on a function with representations
@@ -755,7 +783,7 @@ fn consume_if_tracked(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink
     let r = cx.rep(t);
     let last = matches!(st.get(&r), Some(Acct::Held(1)));
     take(cx, st, t, block, sink, what, false);
-    if last && !is_concrete_rc_ty(&ty) {
+    if last && !counted_rc_ty(&ty) {
         st.insert(r, Acct::Shell);
     }
 }
@@ -770,6 +798,10 @@ fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option
     // not follow yet: a conversion out of or into one is not tracked.
     if !is_tracked_ty(to) || crate::repr::sum_type_eligible(from) || crate::lower::is_nullable_sum(from) || crate::lower::is_nullable_sum(to) {
         return None;
+    }
+    // a boxed `Named("T")` projected into its sealed record: a fresh +1 the table calls the identity (as `rc_insert` models it)
+    if conv::named_record_projection_is_fresh(&cx.func.repr_of(src), from, to) {
+        return Some(Acct::Held(1));
     }
     if conv::aliases_source(from, to) {
         return None; // an alias class (identity, or a sealed array passed through as an `AnyVal[]`)

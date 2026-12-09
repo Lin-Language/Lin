@@ -447,6 +447,9 @@ impl Checker {
                     } else {
                         self.env.fresh_type_var()
                     };
+                    // ADR-095: a recursive record's `Named | Null` field is unrolled one level at the
+                    // read, exactly as `n["next"]` is (#538).
+                    let field_ty = self.unroll_named_nullable_record(field_ty);
 
                     // `{ "c": Int32 }` / `{ "c": Person }`: an identifier sub-pattern that names a
                     // type (and is not a value in scope) is a per-field `is T` test, not a
@@ -724,6 +727,7 @@ impl Checker {
                             format!("Cannot destructure non-object type {}", ty),
                         ));
                     };
+                    let field_ty = self.unroll_named_nullable_record(field_ty);
 
                     self.bind_pattern(&field.pattern, &field_ty, mutable)?;
                 }
