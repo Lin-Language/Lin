@@ -236,14 +236,14 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // threadPool(n) → lin_thread_pool_new(n): scalar in, fresh *LinThreadPool out (boxed handle →
         // Own). CONFIDENT (async_rt.rs:632).
         ThreadPool => IntrinsicConv::new(vec![Own], Own),
-        // worker(handler, onClose) → lin_worker_new(…): EXCEPTION — the runtime takes an OWNING
-        // reference to BOTH closure structs (`lin_rc_retain` on on_msg_cls / on_close_cls), holding
-        // them for the worker thread's whole lifetime and releasing them in `lin_worker_close`. This
-        // is the textbook Own (ownership transferred into the worker). ret = fresh *LinWorker (boxed
-        // handle → Own). CONFIDENT (async_rt.rs:717 lin_worker_new + :829 lin_worker_close). NOTE: the
-        // IR `args` are the 2 closure VALUES (handler, onClose); codegen later explodes each into
-        // fn/env/has/cls C-ABI args, but the table is positional over the IR `args` vector.
-        Worker => IntrinsicConv::new(vec![Own, Own], Own),
+        // worker(handler, onClose) → lin_worker_new(…): BORROWS both closures. Since #403 the runtime
+        // deep-copies their captured state into private env copies and does NOT retain the closure
+        // structs (it only reads their static code pointers), so the building frame keeps (and
+        // releases) its own reference. ret = fresh *LinWorker (boxed handle → Own). CONFIDENT
+        // (async_rt.rs lin_worker_new). NOTE: the IR `args` are the 2 closure VALUES (handler,
+        // onClose); codegen later explodes each into fn/env/has/cls C-ABI args, but the table is
+        // positional over the IR `args` vector.
+        Worker => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // serve(handler, port) → lin_serve(…): reads the handler closure (invoked per request; blocks
         // forever, never returns), port scalar. ret = Null. The handler is borrowed (the call never
         // returns to free anything; treat as read). CONFIDENT (intrinsics.rs:512; server.rs lin_serve).
@@ -1444,8 +1444,8 @@ mod tests {
     }
 
     /// Async/worker/shared/stream/FromJson families are now audited (no longer table GAPs). Pin the
-    /// load-bearing decisions — including the two consuming EXCEPTIONS (`Worker`, `StreamPromise`,
-    /// `StreamReduce` init) and the borrowed-through `Freeze` — so a future edit cannot drift them.
+    /// load-bearing decisions — including the borrowing `Worker` (#403) and `StreamPromise`, the consuming
+    /// `StreamReduce` init and the borrowed-through `Freeze` — so a future edit cannot drift them.
     #[test]
     fn intrinsic_table_async_stream_families_audited() {
         // Borrow-in / Own-out is the dominant async/stream shape.
@@ -1455,10 +1455,10 @@ mod tests {
         assert_eq!(intrinsic_conventions(&Intrinsic::Async).unwrap().ret, Convention::Own);
         assert_eq!(intrinsic_conventions(&Intrinsic::SharedNew).unwrap().params, vec![Convention::Borrow]);
 
-        // EXCEPTION 1 — Worker RETAINS both handler closures → Own (ownership into the worker).
+        // Worker deep-copies the closures' captured state and does not retain them → Borrow (#403).
         assert_eq!(
             intrinsic_conventions(&Intrinsic::Worker).unwrap().params,
-            vec![Convention::Own, Convention::Own]
+            vec![Convention::Borrow, Convention::Borrow]
         );
         // StreamPromise clones the stream box for its worker (the caller keeps its own ref) → Borrow.
         assert_eq!(intrinsic_conventions(&Intrinsic::StreamPromise).unwrap().params, vec![Convention::Borrow]);
