@@ -12,7 +12,7 @@
 // Prints exactly one stdout line "RESULT=<int>".
 //
 // RESULT = total after ROUNDS rounds. Parameters (identical across all languages):
-// ROWS=20000, ROUNDS=150.
+// ROWS=20000, ROUNDS=300.
 import { print } from "std/io"
 import { toString, charCode, split, join } from "std/string"
 import { push, length } from "std/array"
@@ -20,7 +20,7 @@ import { for, range } from "std/iter"
 import { parseInt32 } from "std/number"
 
 val ROWS = 20000
-val ROUNDS = 150
+val ROUNDS = 300
 val P = 1000000007i64
 
 val next = (s: Int64): Int64 => (s * 16807i64) % 2147483647i64

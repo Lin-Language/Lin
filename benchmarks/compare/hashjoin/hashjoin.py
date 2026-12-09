@@ -2,7 +2,7 @@
 # int-keyed and str-keyed dicts with read-modify-write updates.
 # Prints "RESULT=<int>". See hashjoin.lin for the definition.
 CUSTOMERS = 60000
-EVENTS = 8000000
+EVENTS = 32000000
 
 
 def main():

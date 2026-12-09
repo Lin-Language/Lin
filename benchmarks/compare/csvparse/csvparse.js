@@ -5,7 +5,7 @@
 'use strict';
 
 const ROWS = 20000;
-const ROUNDS = 150;
+const ROUNDS = 300;
 const P = 1000000007;
 
 const next = (s) => (s * 16807) % 2147483647;

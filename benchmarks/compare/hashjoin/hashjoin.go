@@ -9,7 +9,7 @@ import (
 )
 
 const customerCount = 60000
-const events = 8000000
+const events = 32000000
 
 func next(s int64) int64 { return (s * 16807) % 2147483647 }
 

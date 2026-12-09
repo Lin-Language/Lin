@@ -11,14 +11,14 @@
 //
 // RESULT = sum over customers of totals["c<id>"] * (region + 1)  (0 when absent)
 //        + sum over buckets b of misses[b] * (b + 1).
-// Parameters (identical across all languages): CUSTOMERS=60000, EVENTS=8000000.
+// Parameters (identical across all languages): CUSTOMERS=60000, EVENTS=32000000.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range } from "std/iter"
 import { toInt32 } from "std/number"
 
 val CUSTOMERS = 60000
-val EVENTS = 8000000
+val EVENTS = 32000000
 
 val next = (s: Int64): Int64 => (s * 16807i64) % 2147483647i64
 

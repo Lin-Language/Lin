@@ -2,7 +2,7 @@
 # it into lines and fields, parse integers, scan a field with ord() and build output
 # strings. Prints "RESULT=<int>". See csvparse.lin for the definition.
 ROWS = 20000
-ROUNDS = 150
+ROUNDS = 300
 P = 1000000007
 
 

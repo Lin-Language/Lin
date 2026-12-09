@@ -11,7 +11,7 @@
 // Prints exactly one stdout line "RESULT=<int>".
 //
 // RESULT = sum over rounds of (topSum + groupAcc + cheapestId).
-// Parameters (identical across all languages): ROWS=60000, ROUNDS=20, TOP=500.
+// Parameters (identical across all languages): ROWS=60000, ROUNDS=30, TOP=500.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { push, length, slice, sortBy, partition, groupBy, minBy } from "std/array"
@@ -20,7 +20,7 @@ import { for, range, reduce } from "std/iter"
 import { toInt32 } from "std/number"
 
 val ROWS = 60000
-val ROUNDS = 20
+val ROUNDS = 30
 val TOP = 500
 
 type Row = { "id": Int32, "region": String, "qty": Int32, "price": Int64, "score": Int32 }

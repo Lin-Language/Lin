@@ -63,9 +63,9 @@ all languages and are the single source of truth:
 | `closures` | Closure-heavy: capturing closures from factory functions stored in typed records in an array, folded by a user-defined higher-order fn and composed into one nested closure | EVENTS=1500000, HANDLERS=16, M=1000003 | `1437877387671` |
 | `optres`   | `T \| Null` / `T \| Error` values returned, forwarded through a second function and matched on every iteration of a hot loop | EVENTS=20000000, M=1000003 | `2875234197523097` |
 | `bytecode` | Sum-type dispatch over an array: a stack-machine VM whose program is an array of a tagged union of instruction records, matched per executed instruction | N=1500000 loop iterations (22.5M instructions) | `499949025999648` |
-| `analytics`| Record-array data processing with the non-fused combinators: `partition`, `sortBy`, `slice`, `groupBy`, `minBy` | ROWS=60000, ROUNDS=20, TOP=500 | `556011951` |
-| `csvparse` | String processing: build a CSV with interpolation + `join`, `split` lines and fields, parse ints, `charCode` scan, build output strings | ROWS=20000, ROUNDS=150 | `273904462` |
-| `hashjoin` | Hash-map heavy: join an event stream against a customer table with an integer-keyed map and string-keyed read-modify-write totals | CUSTOMERS=60000, EVENTS=8000000 | `10068541515` |
+| `analytics`| Record-array data processing with the non-fused combinators: `partition`, `sortBy`, `slice`, `groupBy`, `minBy` | ROWS=60000, ROUNDS=30, TOP=500 | `876708459` |
+| `csvparse` | String processing: build a CSV with interpolation + `join`, `split` lines and fields, parse ints, `charCode` scan, build output strings | ROWS=20000, ROUNDS=300 | `79133736` |
+| `hashjoin` | Hash-map heavy: join an event stream against a customer table with an integer-keyed map and string-keyed read-modify-write totals | CUSTOMERS=60000, EVENTS=32000000 | `40288022443` |
 
 Workload sizes are chosen so the Lin build runs roughly 1-2 s (on the reference
 development machine), so fixed overhead (process start, thread spawn) is a small
@@ -178,23 +178,23 @@ Per-workload checksum definitions:
   `RESULT = acc*1000000007 + steps` → `499949025999648`. Rust uses an `enum`, Go an
   interface with a type switch, JS/Python objects/dicts tagged by `op`.
 - **analytics**: a ROWS=60000 table of `{ id, region, qty, price, score }` rows
-  (seed 2024). Each of ROUNDS=20 rounds with threshold `t = (round*7) mod 100`:
+  (seed 2024). Each of ROUNDS=30 rounds with threshold `t = (round*7) mod 100`:
   `partition` by `score >= t`; `sortBy (price*100000 + id)` and take the first
   TOP=500 (the key is unique, so every language's sort agrees); `groupBy region` over
   the rest, folding each group to `count*31 + cheapest price` (`minBy`); and `minBy
   (qty*100000 + id)` over the passing rows. Rows are shared references through every
-  stage (pointers in Go, `&Row` in Rust). `RESULT` = sum over rounds → `556011951`.
-- **csvparse**: ROUNDS=150 rounds, each building ROWS=20000 lines
+  stage (pointers in Go, `&Row` in Rust). `RESULT` = sum over rounds → `876708459`.
+- **csvparse**: ROUNDS=300 rounds, each building ROWS=20000 lines
   `"<i>,item<a>,<b>,<c>"` (seed 31, carried across rounds) with interpolation, joining
   them with a newline, splitting back into lines and fields, parsing the integers,
   hashing the name field with a `charCode`/byte loop (`h = (h*31 + c) mod 1e9+7`) and
   building an output string `"<name>:<qty*price>"` per line. `RESULT` = the running
-  `total` → `273904462`. ASCII only, so byte and code-point lengths agree.
+  `total` → `79133736`. ASCII only, so byte and code-point lengths agree.
 - **hashjoin**: an integer-keyed customer map (`id = i*5+1 -> region`, CUSTOMERS=60000)
-  joined against EVENTS=8000000 draws (seed 5, `id = state mod 300000`, `amount =
+  joined against EVENTS=32000000 draws (seed 5, `id = state mod 300000`, `amount =
   (state/1000) mod 1000`). A hit does a string-keyed read-modify-write
   (`totals["c<id>"] += amount`); a miss increments an integer-keyed counter
-  (`id mod 1024`). `RESULT` folds both maps in a fixed order → `10068541515`.
+  (`id mod 1024`). `RESULT` folds both maps in a fixed order → `40288022443`.
 
 ## How to run
 

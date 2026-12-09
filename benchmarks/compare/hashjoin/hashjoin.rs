@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 const CUSTOMERS: i32 = 60000;
-const EVENTS: i32 = 8_000_000;
+const EVENTS: i32 = 32_000_000;
 
 fn next(s: i64) -> i64 {
     (s * 16807) % 2147483647

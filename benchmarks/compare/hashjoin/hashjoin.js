@@ -4,7 +4,7 @@
 'use strict';
 
 const CUSTOMERS = 60000;
-const EVENTS = 8000000;
+const EVENTS = 32000000;
 
 const next = (s) => (s * 16807) % 2147483647;
 

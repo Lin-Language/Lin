@@ -10,7 +10,7 @@ import (
 )
 
 const rows = 20000
-const rounds = 150
+const rounds = 300
 const p int64 = 1000000007
 
 func next(s int64) int64 { return (s * 16807) % 2147483647 }

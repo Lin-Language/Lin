@@ -2,7 +2,7 @@
 // it into lines and fields, parse integers, scan a field byte by byte and build output
 // strings. Prints "RESULT=<int>". See csvparse.lin for the definition.
 const ROWS: i64 = 20000;
-const ROUNDS: i32 = 150;
+const ROUNDS: i32 = 300;
 const P: i64 = 1000000007;
 
 fn next(s: i64) -> i64 {
