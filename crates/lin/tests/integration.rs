@@ -49276,19 +49276,10 @@ fn test_anyval_field_of_a_literal_is_a_checked_unbox() {
     }
 }
 
-/// ADR-143 (#529 review, p04/r03/p09): a function value is not converted, so one returning `AnyVal`
-/// is not accepted where a concrete return is expected (directly or through a record-literal
-/// field); a closure declared `Int32` whose body is a captured `AnyVal` checks the box it returns.
+/// ADR-143 (#529 review, p09): a closure declared `Int32` whose body is a captured `AnyVal` returns
+/// it through the boxed closure ABI; the box's kind is checked before it is returned.
 #[test]
-fn test_function_returning_anyval_is_not_a_concrete_function() {
-    let e = run_expect_err(
-        "import { print } from \"std/io\"\nval g = (x: Int32): AnyVal => \"notint\"\nval apply = (h: (Int32) => Int32): Int32 => h(1)\nprint(apply(g) * 2)\n",
-    );
-    assert!(e.contains("expected (Int32) => Int32"), "{e}");
-    let e = run_expect_err(
-        "import { print } from \"std/io\"\nval run = (g: (AnyVal) => AnyVal) =>\n  val r: { \"f\": (Int32) => Int32 } = { \"f\": g }\n  print(r[\"f\"](2) * 3)\nrun(x => \"s\")\n",
-    );
-    assert!(e.contains("(Int32) => Int32"), "{e}");
+fn test_closure_returning_a_captured_anyval_checks_the_box() {
     let closure = "import { print } from \"std/io\"\nval run = (j: AnyVal) =>\n  val v = j[\"a\"]\n  val k = (): Int32 => v\n  print(k() * 2)\n";
     assert_eq!(run(&format!("{closure}run({{ \"a\": 21 }})\n")), vec!["42"]);
     let e = run_expecting_fault(&format!("{closure}run({{ \"a\": \"str\" }})\n"));

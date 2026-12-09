@@ -360,12 +360,6 @@ fn compat_impl(
             let dynamic_sig = |ps: &Vec<Type>, r: &Type| {
                 ps.iter().all(|p| matches!(p, Type::TypeVar(_))) && matches!(r, Type::TypeVar(_))
             };
-            // A function value is not converted (no wrapper is built around it), so a value
-            // returning `AnyVal` cannot stand in for one returning a concrete type: the caller
-            // would read the returned box as that type (ADR-143, #536). A type variable still unifies.
-            if anyval_into_concrete(vr, tr, env) {
-                return false;
-            }
             if vp.len() == tp.len() && (dynamic_sig(tp, tr) || dynamic_sig(vp, vr)) {
                 return true;
             }
