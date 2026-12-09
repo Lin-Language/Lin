@@ -197,6 +197,11 @@ fn residual_counts(f: &LinFunction) -> (usize, usize, usize, usize) {
     (taken, left, tco, heur)
 }
 
+/// The temps `repr::mark_flat_nullable` holds as a flat `{ i1, i64 }` (decided before this pass runs).
+fn flat_temps(func: &LinFunction) -> HashSet<Temp> {
+    (0..func.temp_count).map(Temp).filter(|t| func.repr_of(*t).is_flat_nullable()).collect()
+}
+
 /// `LIN_NO_LOWERER_RC=1` (measurement only; exactly the value `1`).
 fn no_lowerer_rc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -209,6 +214,7 @@ fn no_lowerer_rc() -> bool {
 /// reads those instructions as evidence.
 fn strip_lowerer_rc(f: &mut LinFunction) {
     let taken = f.rc_taken.clone();
+    let flat = flat_temps(f);
     let drop_it = |i: &Instruction| {
         let subject = match i {
             Instruction::Retain { val, .. }
@@ -234,7 +240,7 @@ fn strip_lowerer_rc(f: &mut LinFunction) {
         for i in &mut b.instructions {
             // only when the clone's result is untaken too: a taken `dst` is released by the pass, which would free the box
             if let Instruction::CloneBox { dst, src, .. } = i {
-                if !taken.contains(src) && !taken.contains(dst) {
+                if !taken.contains(src) && !taken.contains(dst) && flat.contains(dst) == flat.contains(src) {
                     *i = Instruction::Copy { dst: *dst, src: *src };
                 }
             }
@@ -472,7 +478,7 @@ fn sum_read_out_of_non_sum(result_ty: &Type, container_ty: &Type, field: &str) -
 /// modelled; a read out of one it does not (a sum node, say) is left to the lowerer, as before nullable records were
 /// classes: pinning it here would add a retain and a release the lowerer's borrow never paid.
 fn is_nullable_record(ty: &Type) -> bool {
-    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::NullableRecord)
+    matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::NullableRecord) || lin_check::classify::named_nullable_is_raw(ty)
 }
 
 /// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records, maps, closures),
@@ -480,7 +486,10 @@ fn is_nullable_record(ty: &Type) -> bool {
 /// lowerer for now.
 fn managed_ty(ty: &Type) -> bool {
     let c = lin_check::classify::classify(ty);
-    c.is_plain_rc() || matches!(c, lin_check::classify::TypeClass::NullableRecord | lin_check::classify::TypeClass::NullableSum | lin_check::classify::TypeClass::Sum)
+    c.is_plain_rc()
+        || matches!(c, lin_check::classify::TypeClass::NullableRecord | lin_check::classify::TypeClass::NullableSum | lin_check::classify::TypeClass::Sum)
+        // the raw `Named("T") | Null` (the alias resolves to a sealed record): the same nullable `*T` as `T | Null`
+        || lin_check::classify::named_nullable_is_raw(ty)
 }
 
 fn ty_of(func: &LinFunction, t: Temp) -> Type {
@@ -494,7 +503,7 @@ fn is_rc(func: &LinFunction, t: Temp) -> bool {
 /// A temp that is a boxed union (`TaggedVal*`) with a heap-capable payload: the same temps `rc_exact` gives a count.
 /// The pass models its ownership as two tokens, the 16-byte SHELL and the PAYLOAD reference (see [`Class::ukind`]).
 fn is_union(func: &LinFunction, t: Temp) -> bool {
-    func.temp_types.get(&t).is_some_and(|ty| !crate::ir::is_concrete_rc_ty(ty)) && crate::rc_exact::is_tracked_temp(func, t)
+    func.temp_types.get(&t).is_some_and(|ty| !crate::rc_exact::counted_rc_ty(ty)) && crate::rc_exact::is_tracked_temp(func, t)
 }
 
 /// A temp the pass can make a class of: a plain managed heap pointer or a boxed union.
@@ -592,6 +601,14 @@ impl Cx<'_> {
 ///   an identity coerce, so it never reaches this table).
 fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool, src_is_union: bool, from: &Type, to: &Type) -> Option<Def> {
     use conv::{ConvKind::*, Ownership::*};
+    // `Null` into a managed slot (a nullable record / sum) is the null pointer: nothing to count.
+    if matches!(from, Type::Null) && managed_ty(to) {
+        return Some(Def::Immortal);
+    }
+    // a boxed `Named("T")` into its sealed record `T`: codegen projects (or retains) a fresh +1, the box only read
+    if conv::named_record_projection_is_fresh(src_repr, from, to) {
+        return Some(Def::Owned);
+    }
     let p = conv::convert(from, to)?;
     if !managed_ty(to) {
         return None;
@@ -629,6 +646,8 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
         // unwraps) and only reads its source. Gated on the source's repr the way codegen picks its executor: a same-layout
         // packed struct into a nullable record, or a sum carried as is, is the SAME pointer (`conv::repr_projection_is_fresh`)
         (SealedRecordBox | NullableRecordProject | SumReproject, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
+        // a nullable sum projected out of an unsealed object / a boxed value / a node of another layout (`conv_nullable_sum_target`)
+        (NullableSumConv, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
         _ => None,
     }
 }
@@ -868,12 +887,12 @@ pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide:
             }
         }
         // an intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed, and changes anything else only by
-        // running code it is given (a closure, a stream, an iterator, a handle); an unaudited one may do anything
+        // running code it is handed as a callable (`intrinsic_arg_runs_code`); an unaudited one may do anything
         CallIntrinsic { intrinsic, args, .. } => {
             let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
             let g = pointer_aliases(func, container);
             let handed = args.iter().enumerate().any(|(k, a)| g.contains(a) && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
-            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(|t| matches!(t, Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..))));
+            let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(intrinsic_arg_runs_code));
             handed || (runs_code && (!local || args.iter().any(|a| g.contains(a))))
         }
         _ => false,
@@ -1093,12 +1112,11 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
                                 && args.contains(&dst)
                         }
                         Instruction::CallIntrinsic { intrinsic, args, ret_ty, .. } => {
-                            !matches!(intrinsic, Intrinsic::Worker)
-                                && intrinsic_conventions(intrinsic).is_some_and(|c| {
-                                    // a borrowed result that is not a value the pass manages may alias the argument
-                                    (managed_ty(ret_ty) || is_value_ty(ret_ty) || c.ret == Convention::Own)
-                                        && args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
-                                })
+                            intrinsic_conventions(intrinsic).is_some_and(|c| {
+                                // a borrowed result that is not a value the pass manages may alias the argument
+                                (managed_ty(ret_ty) || is_value_ty(ret_ty) || c.ret == Convention::Own)
+                                    && args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
+                            })
                         }
                         _ => false,
                     };
@@ -1532,7 +1550,11 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                     // `lin_box_record` retains the sealed record it boxes (the box is an owner, `union_def`): the record is only read
                     || (is_union(func, *dst) && (sealed_record_box(from_ty, to_ty) || sum_materialised_box(func, *src, from_ty, to_ty)))
                     // the new box of a raw nullable record / sum node takes its own reference: the source is only read
-                    || (is_union(func, *dst) && conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty));
+                    || (is_union(func, *dst) && conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty))
+                    // a crossing into `Null` produces the null constant, and a `Null` source is the null constant: the source
+                    // is only read either way
+                    || matches!(to_ty, Type::Null)
+                    || matches!(from_ty, Type::Null);
                 if modelled {
                     v.push((*src, Use::Borrow));
                 } else if cx.owning_box(dst, from_ty, to_ty) {
@@ -1709,6 +1731,19 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
 /// Whether a value of this type can reach code to run: a function, stream, iterator or handle, anything
 /// boxed or unresolved (`AnyVal`, a union with such an arm, a generic), or a container of those (an array
 /// of closures, a record with a function field, a server config with a handler, a nullable inner).
+/// Whether an audited intrinsic may RUN code through an argument of this type: a closure, a stream or iterator (whose
+/// stages are closures), a handle, a shared cell or promise (whose callbacks / thunk it may run), or a union with such an
+/// arm. An intrinsic runs only what it is handed as a callable; an element it stores or reads (`Push(arr, x)` of an
+/// `AnyVal` or a record with a function field) is never called, so a value that merely CONTAINS code is not one
+/// ([`can_hold_code`] is the wider test for an unaudited call or store).
+pub(crate) fn intrinsic_arg_runs_code(ty: &Type) -> bool {
+    match ty {
+        Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..) | Type::Shared(_) | Type::Promise(_) => true,
+        Type::Union(es) => es.iter().any(intrinsic_arg_runs_code),
+        _ => false,
+    }
+}
+
 pub(crate) fn can_hold_code(ty: &Type) -> bool {
     match ty {
         Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(..) | Type::Named(_) | Type::TypeVar(_) => true,
@@ -3067,10 +3102,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         _ => None,
     }).collect();
     // A clone that is only read and is not live across a mutation / free of its container is just the read: an alias,
-    // no box of its own (the class holds no token; every use of it is also a use of the container).
+    // no box of its own (the class holds no token; every use of it is also a use of the container). A clone between a
+    // flat `Scalar | Null` and a box is a representation change, not an RC operation, and stays.
+    let flat = flat_temps(func);
     for b in func.blocks.iter_mut() {
         for i in b.instructions.iter_mut() {
             if let Instruction::CloneBox { dst, src, .. } = i {
+                if flat.contains(dst) != flat.contains(src) {
+                    continue;
+                }
                 if cls(*dst).is_some_and(|c| classes[c].ok() && classes[c].clone_view && !classes[c].pinned) {
                     *i = Instruction::Copy { dst: *dst, src: *src };
                 } else if retain_clones.contains(dst) && cls(*dst).is_some_and(|c| classes[c].ok()) {

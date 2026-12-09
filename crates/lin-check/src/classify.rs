@@ -150,6 +150,14 @@ pub fn is_named_nullable_union(ty: &Type) -> bool {
     has_named
 }
 
+/// The raw half of [`TypeClass::NamedNullable`]: a `Named(n) | Null` whose `n` resolves to a sealed record through the
+/// record-alias registry (`Type::nullable_record_fields`, which `repr` and codegen read) is a raw nullable `*n`, counted
+/// like an inline nullable record. The ownership passes (`rc_insert`, `rc_exact`) share this one predicate; an alias that
+/// does not resolve (a record that is not sealable, #181) stays a boxed union.
+pub fn named_nullable_is_raw(ty: &Type) -> bool {
+    is_named_nullable_union(ty) && Type::nullable_record_fields(ty).is_some()
+}
+
 impl TypeClass {
     /// The lowerer's / ownership verifier's "is a `TaggedVal*` box" (`lower::is_union_ty`,
     /// `ownership_verify::is_union_owning_ty`). Excludes the two raw nullable-pointer forms. Counts
