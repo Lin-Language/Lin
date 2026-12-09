@@ -50089,9 +50089,9 @@ print(it[1][3])
         };
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
     }
+}
 
-/// #602: converting a boxed record array of more than 1M elements into a `P[]` reached a
-/// capacity sanity panic in the pointer-backed record-array allocator.
+/// A boxed record array of more than 1M elements converts to a `P[]` without a capacity fault.
 #[test]
 fn test_large_boxed_record_array_converts_to_sealed() {
     let src = r#"import { print } from "std/io"
@@ -50110,8 +50110,7 @@ match r
     assert_eq!(run(src), vec!["1500000"]);
 }
 
-/// #602: record-array literals, push and slice over a record with heap fields and one without,
-/// both of which now receive a statically emitted heap descriptor.
+/// Record-array literals, push and slice over a record with heap fields and one without.
 #[test]
 fn test_record_array_static_heap_descriptor() {
     let src = r#"import { print } from "std/io"
@@ -50131,4 +50130,22 @@ range(0, 3).for(i =>
   print("${toString(length(ss))} ${toString(ss[2]["a"])} ${toString(s2[0]["b"])} ${hs[2]["n"]} ${h2[0]["n"]}"))
 "#;
     assert_eq!(run(src), vec!["3 9 0 z0 x0", "3 9 1 z1 x1", "3 9 2 z2 x2"]);
+}
+
+/// A negative record-array length inside `async` faults the thunk and surfaces as an `Error` at `await`.
+#[test]
+fn test_async_record_array_alloc_bad_length_is_error() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { arrayAllocateFilled } from "std/array"
+
+type P = { "a": Int64, "b": Int64 }
+val n = 0 - 5
+val fill: P = { "a": 1, "b": 2 }
+val p = async(() => arrayAllocateFilled(n, fill))
+val r = await(p)
+print(r["type"])
+print("continued")
+"#;
+    assert_eq!(run(src), vec!["error", "continued"]);
 }

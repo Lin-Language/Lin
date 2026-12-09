@@ -572,7 +572,7 @@ impl<'ctx> Codegen<'ctx> {
         // len = lin_array_length(src_raw)
         let len_fn = self.get_or_declare_fn("lin_array_length", i64_ty.fn_type(&[ptr_ty.into()], false));
         let len = self.builder.call(len_fn, &[src_raw.into()], "sarrp_len").try_as_basic_value().unwrap_basic().into_int_value();
-        // Stage 1: out = lin_sealed_ptr_array_alloc(len, named_desc) — produces a 0xFD pointer-backed array.
+        // Stage 1: out = lin_sealed_ptr_array_alloc_d(len, named_desc, heap_desc) — produces a 0xFD pointer-backed array.
         let out = self.sealed_ptr_array_alloc(len, &fields, "sarrp_out");
         // Push each projected struct via lin_sealed_ptr_array_push (retains the struct pointer).
         let push_fn = self.get_or_declare_fn("lin_sealed_ptr_array_push",

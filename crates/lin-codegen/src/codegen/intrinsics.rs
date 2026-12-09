@@ -1363,7 +1363,7 @@ impl<'ctx> Codegen<'ctx> {
                 let fill_val = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 // Sealed element (Stage 1 pointer-backed): the fill value is a struct pointer.
                 // Allocate a 0xFD array and push the fill N times (retaining per push). This mirrors
-                // the array-literal path for sealed elements (lin_sealed_ptr_array_alloc + push).
+                // the array-literal path for sealed elements (lin_sealed_ptr_array_alloc_d + push).
                 // Without this special case, the `else` branch below creates a 0xFF tagged array and
                 // stores TAG_RECORD struct-pointer TaggedVals — but later ops (IndexSet, field reads)
                 // assume 0xFD repr → wrong element layout → crash at runtime.

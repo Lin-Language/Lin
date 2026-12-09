@@ -446,14 +446,14 @@ unsafe fn ptr_array_data_layout(cap: u64) -> Layout {
 /// `elem_stride` is set to 8 (pointer size). `elem_desc` is derived from `named_desc` (heap-only
 /// field descriptor for the set/push-from-boxed path; NULL for scalar-only types).
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_ptr_array_alloc(initial_cap: u64, named_desc: *const u8) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc(initial_cap: u64, named_desc: *const u8) -> *mut LinArray {
     lin_sealed_ptr_array_alloc_with(initial_cap, named_desc, crate::sealed::build_heap_desc_from_named_desc(named_desc))
 }
 
 /// `lin_sealed_ptr_array_alloc` with a statically emitted heap descriptor (NULL for a scalar-only
 /// record), so no per-call derivation from `named_desc` is needed.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_ptr_array_alloc_d(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc_d(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
     lin_sealed_ptr_array_alloc_with(initial_cap, named_desc, heap_desc)
 }
 
@@ -470,7 +470,12 @@ pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *con
     (*ptr)._pad3 = [0; 3];
     (*ptr).len = 0;
     (*ptr).cap = cap;
-    (*ptr).data = alloc(ptr_array_data_layout(cap)) as *mut LinArrayElem;
+    let data_layout = ptr_array_data_layout(cap);
+    let data = alloc(data_layout) as *mut LinArrayElem;
+    if data.is_null() {
+        std::alloc::handle_alloc_error(data_layout);
+    }
+    (*ptr).data = data;
     (*ptr).elem_stride = 8;
     (*ptr).elem_desc = heap_desc;
     (*ptr).elem_named_desc = named_desc;

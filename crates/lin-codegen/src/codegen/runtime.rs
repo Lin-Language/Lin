@@ -455,7 +455,7 @@ impl<'ctx> RuntimeFns<'ctx> {
         // lin_sealed_alloc: alloc+zero, reads desc pointers only to store them → AllocatorNoRead
         let sealed_alloc = decl("lin_sealed_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_sealed_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
-        let sealed_ptr_array_alloc_d = decl("lin_sealed_ptr_array_alloc_d", MemClass::AllocatorNoRead, module.add_function(
+        let sealed_ptr_array_alloc_d = decl("lin_sealed_ptr_array_alloc_d", MemClass::Opaque, module.add_function(
             "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         // lin_sumnode_alloc: alloc+zero, reads desc pointer only to store it → AllocatorNoRead
         let sumnode_alloc = decl("lin_sumnode_alloc", MemClass::AllocatorNoRead, module.add_function(
