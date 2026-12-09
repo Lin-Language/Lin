@@ -284,9 +284,27 @@ fn analyze_fn(func: &mut LinFunction) {
         }
     };
 
+    // A class whose members include a value some OTHER instruction defined (a map / field read, a call, a projecting
+    // coerce, ...) merges a heap value with the literal: the RC the suppression below would delete is that value's
+    // (`m[k] ?? { "b": 0 }`, a phi of the read and the fallback literal, leaked the read's record once per call; #561).
+    // Such a class is treated as escaping. A literal candidate and the carry edges (Copy / Bind / Phi / carry Coerce)
+    // are not such sources; a parameter (the self-tail-call slot) is not defined by an instruction.
+    let candidate_dsts: std::collections::HashSet<Temp> = candidates.iter().map(|(_, _, d)| *d).collect();
     for block in &func.blocks {
         for instr in &block.instructions {
             classify_instr(instr, &mut uf, &mut escaping, &mark);
+            let carries = match instr {
+                Instruction::Copy { .. } | Instruction::Bind { .. } | Instruction::Phi { .. } => true,
+                Instruction::Coerce { from_ty, to_ty, .. } => carry::coerce_is_carry(from_ty, to_ty),
+                _ => false,
+            };
+            if !carries {
+                for d in crate::liveness::instr_use_def(instr).1 {
+                    if !candidate_dsts.contains(&d) {
+                        mark(&mut escaping, d);
+                    }
+                }
+            }
         }
         // Terminator handling.
         match &block.terminator {
