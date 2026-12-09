@@ -523,7 +523,7 @@ impl LinFn {
     /// Call the transform, CATCHING any unwinding fault (array OOB, division-by-zero, an explicit
     /// `panic`, …) and converting it to an in-band `Err(message)` (streams brief §8 fault
     /// boundary). This MUST wrap every transform call, because the surrounding drive path crosses
-    /// `extern "C"` (non-unwind) ABI boundaries (`lin_stream_drain`/`_drive_owned`) — an
+    /// ABI boundaries (`lin_stream_drain`/`_drive_owned`) — an
     /// uncaught panic there would ABORT the process ("panic in a function that cannot unwind")
     /// rather than surface as the awaited `Error`. The closure call itself is `extern "C-unwind"`,
     /// so the panic unwinds INTO this Rust frame, where `catch_unwind` can intercept it.

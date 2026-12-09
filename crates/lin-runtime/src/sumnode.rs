@@ -68,7 +68,7 @@ pub const SUMDESC_TABLE_OFFSET: usize = 8;
 /// The materializer function pointer signature: `*SumNode -> *LinMap` (the per-type
 /// `lin_summat_<key>` codegen emits). Used to materialize a kept-packed `TAG_SUMNODE` slot that
 /// escaped a record field into the type-erased dynamic domain (toString/eq/json).
-type SumMatFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
+type SumMatFn = unsafe extern "C-unwind" fn(*mut u8) -> *mut u8;
 
 /// Materialize an unboxed `*SumNode` to a fresh +1 `LinMap*`, via the per-type materializer
 /// fn-ptr stored at the head of the node's SumDesc. Returns a `*mut LinMap` cast as `*mut u8`.
@@ -77,7 +77,7 @@ type SumMatFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
 /// dynamic-boundary walkers (`lin_tagged_to_string` / `push_json_value` / `lin_tagged_eq`) for a
 /// TAG_SUMNODE payload.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sumnode_materialize(node: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_sumnode_materialize(node: *mut u8) -> *mut u8 {
     if node.is_null() {
         return std::ptr::null_mut();
     }

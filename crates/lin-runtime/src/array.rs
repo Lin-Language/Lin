@@ -446,7 +446,7 @@ unsafe fn ptr_array_data_layout(cap: u64) -> Layout {
 /// `elem_stride` is set to 8 (pointer size). `elem_desc` is derived from `named_desc` (heap-only
 /// field descriptor for the set/push-from-boxed path; NULL for scalar-only types).
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_ptr_array_alloc(initial_cap: u64, named_desc: *const u8) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc(initial_cap: u64, named_desc: *const u8) -> *mut LinArray {
     lin_sealed_ptr_array_alloc_with(initial_cap, named_desc, crate::sealed::build_heap_desc_from_named_desc(named_desc))
 }
 
@@ -565,9 +565,9 @@ pub unsafe extern "C" fn lin_sealed_ptr_array_to_tagged(arr: *const LinArray) ->
 /// becomes a boxed `LinMap` via the per-type codegen materializer. The `mat` thunk returns a fresh
 /// +1 `*mut LinMap`, tagged TAG_MAP.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_array_to_tagged(
+pub unsafe extern "C-unwind" fn lin_sealed_array_to_tagged(
     arr: *const LinArray,
-    mat: extern "C" fn(*const u8) -> *mut u8,
+    mat: extern "C-unwind" fn(*const u8) -> *mut u8,
 ) -> *mut LinArray {
     crate::repr_verify::repr_note("lin_sealed_array_to_tagged");
     use crate::tagged::*;
@@ -2476,7 +2476,7 @@ pub unsafe extern "C" fn lin_flat_array_alloc_filled_f64(len: u64, val: f64) -> 
 macro_rules! flat_set_slice {
     ($t:ty, $set:ident, $slice:ident, $alloc:ident) => {
         #[no_mangle]
-        pub unsafe extern "C" fn $set(arr: *mut LinArray, idx: i64, val: $t) {
+        pub unsafe extern "C-unwind" fn $set(arr: *mut LinArray, idx: i64, val: $t) {
             let len = (*arr).len as i64;
             let actual = if idx < 0 { len + idx } else { idx };
             if actual < 0 || actual >= len {
@@ -2558,7 +2558,7 @@ macro_rules! flat_small_int {
         }
 
         #[no_mangle]
-        pub unsafe extern "C" fn $get(arr: *const LinArray, idx: i64) -> $t {
+        pub unsafe extern "C-unwind" fn $get(arr: *const LinArray, idx: i64) -> $t {
             let len = (*arr).len as i64;
             let actual = if idx < 0 { len + idx } else { idx };
             if actual < 0 || actual >= len {
@@ -2569,7 +2569,7 @@ macro_rules! flat_small_int {
         }
 
         #[no_mangle]
-        pub unsafe extern "C" fn $set(arr: *mut LinArray, idx: i64, val: $t) {
+        pub unsafe extern "C-unwind" fn $set(arr: *mut LinArray, idx: i64, val: $t) {
             let len = (*arr).len as i64;
             let actual = if idx < 0 { len + idx } else { idx };
             if actual < 0 || actual >= len {

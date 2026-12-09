@@ -740,7 +740,7 @@ unsafe fn pack_named_payload_impl(
                     crate::memory::lin_rc_retain(payload as *mut u32);
                     payload as *mut u8
                 } else if (tag == TAG_MAP || tag == TAG_RECORD) && !nested.is_null() {
-                    let proj: unsafe extern "C" fn(*mut crate::map::LinMap) -> *mut u8 = std::mem::transmute(nested);
+                    let proj: unsafe extern "C-unwind" fn(*mut crate::map::LinMap) -> *mut u8 = std::mem::transmute(nested);
                     let map = crate::map::lin_union_force_to_map(tv as *const u8);
                     let n = proj(map);
                     crate::map::lin_map_release(map);

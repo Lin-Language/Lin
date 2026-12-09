@@ -2,6 +2,9 @@
 //! that can reach it must therefore be `extern "C-unwind"`: an `extern "C"` frame turns the
 //! unwind into a process abort ("panic in a function that cannot unwind").
 //!
+//! Function-pointer types (`extern "C" fn(..)`) are checked too: a callee reached through one can
+//! fault, and the unwind would cross a non-unwinding call.
+//!
 //! The check is a name-based call graph over the runtime sources: a function is fault-reachable
 //! if its body mentions `runtime_fault` or calls a fault-reachable function by name.
 
@@ -61,7 +64,7 @@ fn collect(text: &str, file: &str, funcs: &mut HashMap<String, Vec<Func>>) {
             continue;
         }
         let rest = &text[end..];
-        let name: String = rest.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let name: String = rest.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
         if name.is_empty() {
             continue;
         }
@@ -109,6 +112,7 @@ fn fault_reachable_exported_functions_are_c_unwind() {
         let rel = f.strip_prefix(&src).unwrap().display().to_string();
         collect(&text, &rel, &mut funcs);
     }
+    assert!(funcs.contains_key("$get") && funcs.contains_key("$set"), "scanner failed to see macro-generated functions");
     assert!(funcs.contains_key("runtime_fault"), "scanner failed to find runtime_fault");
 
     let mut calls: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -139,6 +143,22 @@ fn fault_reachable_exported_functions_are_c_unwind() {
             break;
         }
     }
+
+    let mut ptr_types = Vec::new();
+    for f in &files {
+        let text = strip_line_comments(&std::fs::read_to_string(f).unwrap());
+        for (n, l) in text.lines().enumerate() {
+            if l.contains("extern \"C\" fn(") || l.contains("extern \"C\" fn (") {
+                ptr_types.push(format!("{}:{}", f.strip_prefix(&src).unwrap().display(), n + 1));
+            }
+        }
+    }
+    assert!(
+        ptr_types.is_empty(),
+        "function-pointer types must be `extern \"C-unwind\" fn(..)`: a callee that faults inside an async \
+         boundary unwinds across the call:\n{}",
+        ptr_types.join("\n")
+    );
 
     let offenders: BTreeSet<String> = fault
         .iter()

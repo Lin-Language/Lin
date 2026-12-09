@@ -10884,6 +10884,24 @@ print("continued")
 }
 
 #[test]
+fn test_async_fault_flat_small_int_array_oob() {
+    // The macro-generated flat accessors (`lin_flat_array_get_u8`, ...) fault on the cold OOB path.
+    let output = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val p = async((): UInt8 =>
+  val xs: UInt8[] = [1, 2]
+  val i: Int32 = -5
+  xs[i]
+)
+val r = await(p)
+print(if r is Error then "caught" else "no")
+print("continued")
+"#);
+    assert_eq!(output, vec!["caught", "continued"]);
+}
+
+#[test]
 fn test_async_string_capture_transferred() {
     // A captured String val must be deep-copied across the thread boundary and usable there.
     let output = run(r#"import { print } from "std/io"

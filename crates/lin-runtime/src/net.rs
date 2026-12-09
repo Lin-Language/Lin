@@ -42,7 +42,7 @@ static REGISTRY: Mutex<Option<HashMap<i32, SocketKind>>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut HashMap<i32, SocketKind>) -> R) -> R {
     // Recover from a poisoned lock instead of `.unwrap()`-panicking: these registry ops run
-    // from `extern "C"` functions, where unwinding is UB / process abort. Poisoning only means a
+    // from runtime entry points that must not unwind on a poisoned lock. Poisoning only means a
     // prior thread panicked while holding the guard (plausible: handler closures run user code
     // under this registry on worker/async paths). The HashMap itself stays consistent, so we take
     // the inner guard and carry on.
