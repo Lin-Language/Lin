@@ -1202,6 +1202,10 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
         Phi { .. } => Def::Phi,
         Coerce { dst, src, from_ty, to_ty } => match conv::plan(from_ty, to_ty) {
             None if is_union(func, *src) => Def::Alias,
+            // a boxed `Scalar | Null` into a wider boxed union is the same box; a flat one is boxed into a new box (or a
+            // cached small-int / null box, whose release is a no-op)
+            Some(conv::ConvKind::FlatUnionBox) if crate::rc_exact::boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) => Def::Alias,
+            Some(conv::ConvKind::FlatUnionBox) if func.repr_of(*src).is_flat_nullable() => Def::Owned,
             Some(conv::ConvKind::Box) => {
                 if cx.ubox_payload.contains_key(dst) {
                     Def::AliasBox
@@ -1475,6 +1479,7 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use
                     Some(p) if p.result == conv::Ownership::Value => Use::Borrow,
                     // an identity between two spellings of a boxed union: the same box, one class (see the class union-find)
                     None if is_union(func, *dst) => Use::Borrow,
+                    Some(_) if crate::rc_exact::boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) => Use::Borrow,
                     _ => base,
                 };
             }
@@ -1941,7 +1946,13 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
                 Instruction::CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => uf.union(*dst, *src),
-                Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(from_ty, to_ty) || (conv::plan(from_ty, to_ty).is_none() && is_union(func, *dst) && is_union(func, *src)) => uf.union(*dst, *src),
+                Instruction::Coerce { dst, src, from_ty, to_ty }
+                    if is_alias_coerce(from_ty, to_ty)
+                        || (conv::plan(from_ty, to_ty).is_none() && is_union(func, *dst) && is_union(func, *src))
+                        || crate::rc_exact::boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
+                {
+                    uf.union(*dst, *src)
+                }
                 _ => {}
             }
         }

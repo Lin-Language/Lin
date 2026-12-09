@@ -168,20 +168,10 @@ pub(crate) fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
     if is_concrete_rc_ty(&ty) {
         return true;
     }
-    is_tracked_ty(&ty)
-        && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)
-        && union_has_heap_payload(&ty)
-}
-
-/// A union of only scalars, literals and `Null` boxes a payload that is cached/immortal: nothing for
-/// the lowerer to release, so such a temp is not tracked.
-fn union_has_heap_payload(ty: &Type) -> bool {
-    match ty {
-        Type::Union(vs) => vs.iter().any(|v| {
-            !(v.is_numeric() || matches!(v, Type::Bool | Type::Null | Type::IntLit(_)))
-        }),
-        _ => true,
-    }
+    // A boxed union of only scalars, literals and `Null` is tracked too: its payload needs no release, but its box is a
+    // fresh 16-byte shell unless the scalar is in the small-int cache (`lin_box_int32`). A flat `Scalar | Null`
+    // (`Repr::FlatNullable`) has no box at all.
+    is_tracked_ty(&ty) && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)
 }
 
 fn is_heap(func: &LinFunction, t: Temp) -> bool {
@@ -213,6 +203,16 @@ impl Classes {
     }
 }
 
+/// A `Scalar | Null` crossing into a wider boxed union (`ConvKind::FlatUnionBox`) whose source is a box, not a flat
+/// `{ i1, i64 }`: codegen boxes only a flat operand, so a boxed one is carried as the same `TaggedVal*`, one alias class.
+/// (The conversion table assumes the flat form; whether the source is flat is `repr::mark_flat_nullable`'s decision.)
+pub(crate) fn boxed_flat_union_crossing(func: &LinFunction, dst: Temp, src: Temp, from: &Type, to: &Type) -> bool {
+    matches!(conv::plan(from, to), Some(conv::ConvKind::FlatUnionBox))
+        && !func.repr_of(src).is_flat_nullable()
+        && is_tracked_temp(func, src)
+        && is_tracked_temp(func, dst)
+}
+
 fn build_classes(func: &LinFunction) -> Classes {
     let mut c = Classes { parent: HashMap::new() };
     for b in &func.blocks {
@@ -220,7 +220,8 @@ fn build_classes(func: &LinFunction) -> Classes {
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => c.union(*dst, *src),
                 Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if conv::aliases_source(from_ty, to_ty) && is_tracked_ty(from_ty) && is_tracked_ty(to_ty) =>
+                    if (conv::aliases_source(from_ty, to_ty) && is_tracked_ty(from_ty) && is_tracked_ty(to_ty))
+                        || boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
                 {
                     c.union(*dst, *src)
                 }
@@ -787,9 +788,11 @@ fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option
             Some(Acct::Held(1))
         }
         Some(p) => match p.result {
-            // The box of a flat `Scalar | Null` carries no heap payload (a cached/immortal scalar box,
-            // or null): nothing for the lowerer to release, so it is not tracked.
-            conv::Ownership::Fresh if p.kind == conv::ConvKind::FlatUnionBox => None,
+            // The box of a flat `Scalar | Null` is a new box (or a cached small-int / null box, whose release is a
+            // no-op); a boxed source is the same box (`boxed_flat_union_crossing`, an alias class).
+            conv::Ownership::Fresh if p.kind == conv::ConvKind::FlatUnionBox => {
+                if cx.func.repr_of(src).is_flat_nullable() { Some(Acct::Held(1)) } else { None }
+            }
             conv::Ownership::Fresh => Some(Acct::Held(1)),
             // An unbox that aliases the payload of a box this function owns: if the box's shell is
             // later freed alone, the payload reference moves here (see `Acct::Alias`).
