@@ -324,7 +324,11 @@ val s = suite("std/array", [
   ),
 
   test("slice over a record array shares the records and keeps the record layout", () =>
-    val xs: UniqueRec[] = [{ "name": "a", "score": 1 }, { "name": "b", "score": 2 }, { "name": "c", "score": 3 }]
+    val xs: UniqueRec[] = [
+      { "name": "a", "score": 1 },
+      { "name": "b", "score": 2 },
+      { "name": "c", "score": 3 }
+    ]
     val r = xs.slice(0, 2)
     val whole = xs.slice(0, 3)
     val empty = xs.slice(2, 2)
@@ -339,7 +343,11 @@ val s = suite("std/array", [
   ),
 
   test("reverse, take and chunk over a record array", () =>
-    val xs: UniqueRec[] = [{ "name": "a", "score": 1 }, { "name": "b", "score": 2 }, { "name": "c", "score": 3 }]
+    val xs: UniqueRec[] = [
+      { "name": "a", "score": 1 },
+      { "name": "b", "score": 2 },
+      { "name": "c", "score": 3 }
+    ]
     val rev = xs.reverse()
     val none: UniqueRec[] = []
     [
