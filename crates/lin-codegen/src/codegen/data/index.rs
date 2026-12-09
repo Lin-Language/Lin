@@ -178,7 +178,10 @@ impl<'ctx> Codegen<'ctx> {
             return res;
         }
         let unboxed = self.unbox_tagged_val_to_type(res, result_ty);
-        if Self::result_is_heap_pointer(result_ty) && unboxed.is_pointer_value() {
+        // An object result is already a fresh +1 (a sealed record is projected or aliased with a
+        // retain, an open object is `lin_union_force_to_map`'s +1 map): retaining it again leaked
+        // every record element an array pattern read out of a boxed `R[]` (#539).
+        if Self::result_is_heap_pointer(result_ty) && !matches!(result_ty, Type::Object { .. }) && unboxed.is_pointer_value() {
             self.emit_rc_retain_inline(unboxed.into_pointer_value());
         }
         self.builder.call(self.rt.tagged_release, &[res.into()], "");
