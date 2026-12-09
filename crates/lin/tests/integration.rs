@@ -104,7 +104,7 @@ fn lin_cmd() -> Command {
     // Link against the debug-stripped runtime copy (see `stripped_runtime_lib`) to cut per-test
     // link time. Best-effort: absent → `lin build` falls back to the canonical archive.
     // Under `LIN_SANITIZE=address` the ASan runtime (found by `lin build`, or via an explicit
-    // `LIN_RUNTIME_LIB` in the environment) must be linked: never override it with the stripped copy.
+    // `LIN_ASAN_RUNTIME_LIB`) must be linked: never override it with the stripped copy.
     if std::env::var_os("LIN_SANITIZE").is_none() {
         if let Some(rt) = stripped_runtime_lib() {
             cmd.env("LIN_RUNTIME_LIB", rt);
@@ -49642,4 +49642,93 @@ range(0, 2).for(i =>
         assert_eq!(output, expected);
     }
     assert_eq!(run(src), expected);
+}
+
+/// `LIN_SANITIZE=address` must never silently link the uninstrumented runtime: with no ASan runtime
+/// found (here an explicit override at a nonexistent path, built from a temp cwd) the build fails and
+/// says how to fix it.
+#[test]
+fn test_asan_missing_runtime_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("lin_asan_missing_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("x.lin"),
+        "import { print } from \"std/io\"\nprint(\"hi\")\n",
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .env("LIN_SANITIZE", "address")
+        .env_remove("LIN_RUNTIME_LIB")
+        .env(
+            "LIN_ASAN_RUNTIME_LIB",
+            dir.join("nonexistent/liblin_runtime.a"),
+        )
+        .env("LIN_LINKER", "system")
+        .args(["build", "x.lin", "-o", "x"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to invoke lin binary");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !out.status.success(),
+        "build must fail without the ASan runtime"
+    );
+    assert!(
+        stderr.contains("scripts/build-asan-runtime.sh"),
+        "unhelpful error: {stderr}"
+    );
+}
+
+// #511: a `Named("Node") | Null` field read crossing into the expanded `Node | Null` type (the same
+// layout) is the same pointer. The conversion table called it a fresh projection, so the exact
+// verifier saw a top-level `val q2 = q["next"]` hold a reference it never released. `conv::boundary`
+// now resolves the named layout with `Type::nullable_record_fields`, as codegen does.
+#[test]
+fn test_named_nullable_record_into_same_layout_nullable_record_is_identity() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+val mk = (i: Int32, rest: Node | Null): Node => {{ "name": "n${{i}}", "next": rest, "v": i }}
+val q: Node | Null = mk(1, mk(2, null))
+val q2 = q["next"]
+var total = 0
+range(0, {n}).for(i =>
+  val r = mk(i, mk(i + 1, null))
+  val n = r["next"]
+  total = total + (if n == null then 0 else n["v"]))
+print(if q2 == null then "nil" else q2["name"])
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["n2", "6"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "named_nr_same_a"),
+        live_allocs_with_leak_runtime(&prog(30), "named_nr_same_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
+
+// #511 / #495: the same crossing from a DIFFERENT layout (`Named("NodeR") | Null`, fields reordered,
+// into `Node | Null`) is still a fresh re-projection, owned and released by the caller.
+#[test]
+fn test_named_nullable_record_into_reordered_nullable_record_is_reprojected() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+type NodeR = {{ "v": Int32, "name": String, "next": NodeR | Null }}
+val nameOf = (n: Node | Null): String => if n == null then "nil" else n["name"]
+val mk = (i: Int32): NodeR => {{ "v": i, "name": "a${{i}}", "next": {{ "v": i + 1, "name": "b${{i}}", "next": null }} }}
+var total = 0
+range(0, {n}).for(i =>
+  val r = mk(i)
+  val s = nameOf(r["next"])
+  total = total + (if s == "nil" then 0 else 1))
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["3"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "named_nr_diff_a"),
+        live_allocs_with_leak_runtime(&prog(30), "named_nr_diff_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
 }
