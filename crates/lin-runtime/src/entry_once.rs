@@ -1,5 +1,5 @@
-//! Once-initialisation of an entry module's top-level definitions that a dependency imports back
-//! (ADR-120, #298). A definition may be reached first by `main` or by another thread through an
+//! Once-initialisation of a module's top-level definitions (ADR-120, #298): an entry module's that a
+//! dependency imports back, and every imported module's `val`s/`var`s. A definition may be reached first by `main` or by another thread through an
 //! importer; it must run exactly once, a thread that re-enters it while it runs sees the partly
 //! initialised global (as a self-referencing cycle always did), and any other thread waits until
 //! it is done.
@@ -16,13 +16,13 @@ enum State {
     Done,
 }
 
-static STATES: Mutex<Option<HashMap<u32, State>>> = Mutex::new(None);
+static STATES: Mutex<Option<HashMap<u64, State>>> = Mutex::new(None);
 static CHANGED: Condvar = Condvar::new();
 
 /// 1: the caller must run the definition (then call `lin_entry_end`). 0: it is already done, or
 /// this very thread is running it (a re-entrant read), or another thread finished it while we waited.
 #[no_mangle]
-pub extern "C" fn lin_entry_begin(id: u32) -> i32 {
+pub extern "C" fn lin_entry_begin(id: u64) -> i32 {
     let me = std::thread::current().id();
     let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -42,7 +42,7 @@ pub extern "C" fn lin_entry_begin(id: u32) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn lin_entry_end(id: u32) {
+pub extern "C" fn lin_entry_end(id: u64) {
     let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(HashMap::new).insert(id, State::Done);
     CHANGED.notify_all();

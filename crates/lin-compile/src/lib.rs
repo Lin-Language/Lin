@@ -364,7 +364,6 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     // those importers call; compiling it again here as an ordinary import would duplicate its
     // init and give it a second set of globals.
     let entry_imported_back = import_order.contains(&entry_key);
-    lin_ir::set_entry_module_key(if entry_imported_back { Some(entry_key.as_str()) } else { None });
     // Phase 1: lower every import (ownership conventions + representation inference). Whether an indirect call can
     // hand back its union argument depends on every function of the program (a callback is compiled after the stdlib
     // combinator that calls it), so the return-alias facts are computed over all modules before any pass that uses
@@ -819,8 +818,12 @@ fn check_module_with_imports(
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
     let mut import_module_tags: HashMap<String, String> = HashMap::new();
+    let mut import_value_exports: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for (path, imp_module) in imported_modules {
         let sig = ModuleSignature::from_module(imp_module);
+        for name in &sig.value_exports {
+            import_value_exports.insert((path.clone(), name.clone()));
+        }
         import_module_tags.insert(path.clone(), sig.module_tag.clone());
         for (name, ty) in sig.exports {
             import_type_map.insert((path.clone(), name), ty);
@@ -841,6 +844,7 @@ fn check_module_with_imports(
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
+    checker.import_value_exports = import_value_exports;
     checker.stdlib_export_index = build_stdlib_export_index();
     checker.import_type_decls = import_type_decls;
     // Every import here is a fully-resolved `TypedModule`, so unknown-export validation is safe.
@@ -883,9 +887,13 @@ fn check_module_with_seeded_imports(
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
     let mut import_module_tags: HashMap<String, String> = peer_tags.clone();
+    let mut import_value_exports: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // Already-resolved (acyclic) imports first.
     for (path, imp_module) in imported_modules {
         let sig = ModuleSignature::from_module(imp_module);
+        for name in &sig.value_exports {
+            import_value_exports.insert((path.clone(), name.clone()));
+        }
         import_module_tags.insert(path.clone(), sig.module_tag.clone());
         for (name, ty) in sig.exports {
             import_type_map.insert((path.clone(), name), ty);
@@ -917,6 +925,7 @@ fn check_module_with_seeded_imports(
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
+    checker.import_value_exports = import_value_exports;
     checker.stdlib_export_index = build_stdlib_export_index();
     checker.import_type_decls = import_type_decls;
     // Only the acyclic deps (`imported_modules`) are fully resolved. The seeded SCC peers carry

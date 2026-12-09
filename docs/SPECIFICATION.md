@@ -2360,7 +2360,7 @@ resolves to `myDir/anotherDir/aFile.lin`, located relative to the importing file
 
 ### 22.5 Import Resolution and Initialisation
 
-Imports are resolved **eagerly at compile time**: the entry-point module and all of its transitive imports are parsed and type-checked before code generation. Each imported module is type-checked once and cached by source hash (`.lin-cache/`), and a separate signature file records just its exported name→type map so dependents can verify their usage without re-checking the full module. Module-level `val`/`var` initialise in dependency order at program start.
+Imports are resolved **eagerly at compile time**: the entry-point module and all of its transitive imports are parsed and type-checked before code generation. Each imported module is type-checked once and cached by source hash (`.lin-cache/`), and a separate signature file records just its exported name→type map so dependents can verify their usage without re-checking the full module. A module-level `val`/`var` is evaluated at most once per program, lazily at its first read (an initialiser's side effects run once however often, and from however many threads, it is read); every importer shares the one value.
 
 **Import cycles are supported for function references.** Resolution loads the whole import graph up front and decomposes it into strongly-connected components; the members of a true cycle are type-checked together (a two-pass seed-and-recheck), so mutually-recursive functions across the import boundary compile **as written**, with no extra annotations. A diamond — the same module reached by two independent import paths — is not a cycle and is resolved once.
 

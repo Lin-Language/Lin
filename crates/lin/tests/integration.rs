@@ -4769,33 +4769,176 @@ print(toString(scale(5, 3)))
     assert_eq!(output, vec!["10", "15"]);
 }
 
+struct TempProject(PathBuf);
+
+impl TempProject {
+    fn new(tag: &str, files: &[(&str, &str)]) -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("lin_{}_{}_{}", tag, std::process::id(), id));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, src) in files {
+            fs::write(dir.join(name), src).unwrap();
+        }
+        TempProject(dir)
+    }
+
+    fn path(&self, module: &str) -> String {
+        self.0.join(module).to_str().unwrap().to_string()
+    }
+}
+
+impl Drop for TempProject {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn test_imported_closure_val_call_callback_and_store() {
-    // Regression (#649): an exported val with a function TYPE that is built by a call (not a
-    // function literal) has only a `__val` wrapper; the importer used to bind it to a nonexistent
-    // `{module}_{name}` function symbol and failed to link.
-    let dir = std::env::temp_dir().join(format!("lin_closure_val_xmod_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    std::fs::write(dir.join("lib.lin"),
+    let proj = TempProject::new("closure_val", &[(
+        "lib.lin",
         "export val makeAdder = (n: Int64): ((Int64) => Int64) => (x: Int64): Int64 => x + n\n\
          export val add1 = makeAdder(1)\n\
          export val k = 10\n\
          export val addK = makeAdder(k)\n\
-         export val inc = (x: Int64): Int64 => x + 1\n").unwrap();
+         export val inc = (x: Int64): Int64 => x + 1\n",
+    )]);
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ map }} from "std/iter"
 import {{ toString }} from "std/string"
-import {{ add1, addK, inc }} from "{}/lib"
+import {{ add1, addK, inc }} from "{}"
 print(toString(add1(5)))
 print(toString(addK(5)))
 print(toString(inc(5)))
 print(toString([1, 2].map(add1)))
 val g = add1
 print(toString(g(1)))
-"#, dir.to_str().unwrap());
-    let output = run(&main);
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(output, vec!["6", "15", "6", "[2, 3]", "2"]);
+"#, proj.path("lib"));
+    assert_eq!(run(&main), vec!["6", "15", "6", "[2, 3]", "2"]);
+}
+
+const STATEFUL_LIB: &str = "import { print } from \"std/io\"\n\
+    export val makeCounter = (): (() => Int64) =>\n\
+    \x20 var c = 0\n\
+    \x20 () =>\n\
+    \x20   c = c + 1\n\
+    \x20   c\n\
+    export val next = makeCounter()\n\
+    export val noisy = (tag: String, v: Int64): Int64 =>\n\
+    \x20 print(tag)\n\
+    \x20 v\n\
+    val traced = noisy(\"init\", 1)\n\
+    export val table: Int64[] = [1, 2, 3, 4]\n\
+    export val readTable = (): Int64 => table[0] + traced\n\
+    export val seed = (): Int64 =>\n\
+    \x20 print(\"seed\")\n\
+    \x20 7\n\
+    export val once = seed()\n";
+
+#[test]
+fn test_imported_val_initialiser_runs_once_and_closure_state_is_shared() {
+    let proj = TempProject::new("val_once", &[("lib.lin", STATEFUL_LIB)]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ next, once, table, readTable }} from "{}"
+print(toString(next()))
+print(toString(next()))
+print(toString(once + once + once))
+print(toString(readTable()))
+print(toString(readTable()))
+print(toString(table[3]))
+"#, proj.path("lib"));
+    assert_eq!(run(&main), vec!["1", "2", "seed", "21", "init", "2", "2", "4"]);
+}
+
+#[test]
+fn test_imported_closure_val_state_shared_through_intermediate_module() {
+    let proj = TempProject::new("val_reexport", &[
+        ("lib.lin", STATEFUL_LIB),
+        ("mid.lin", "import { next } from \"./lib\"\nexport val viaMid = (): Int64 => next()\n"),
+    ]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ next }} from "{}"
+import {{ viaMid }} from "{}"
+print(toString(next()))
+print(toString(viaMid()))
+print(toString(next()))
+"#, proj.path("lib"), proj.path("mid"));
+    assert_eq!(run(&main), vec!["1", "2", "3"]);
+}
+
+#[test]
+fn test_imported_vals_in_import_cycle() {
+    let proj = TempProject::new("val_cycle", &[
+        ("a.lin", "import { length } from \"std/array\"\n\
+                   import { bTable } from \"./b\"\n\
+                   export val aTable: Int64[] = [1, 2]\n\
+                   export val total = (): Int64 => bTable.length() + aTable.length()\n"),
+        ("b.lin", "import { length } from \"std/array\"\n\
+                   import { aTable } from \"./a\"\n\
+                   export val bTable: Int64[] = [10, 20, 30]\n\
+                   export val bSeesA = (): Int64 => aTable.length()\n"),
+    ]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ total }} from "{}"
+import {{ bSeesA }} from "{}"
+print(toString(total()))
+print(toString(bSeesA()))
+"#, proj.path("a"), proj.path("b"));
+    assert_eq!(run(&main), vec!["5", "2"]);
+}
+
+#[test]
+fn test_imported_val_read_from_two_threads() {
+    let proj = TempProject::new("val_threads", &[("lib.lin", STATEFUL_LIB)]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+import {{ toString }} from "std/string"
+import {{ readTable, once }} from "{}"
+val o = once
+val a = async(() => readTable() + o)
+val b = async(() => readTable() + o)
+print(toString(await(a)))
+print(toString(await(b)))
+print(toString(once))
+"#, proj.path("lib"));
+    assert_eq!(run(&main), vec!["seed", "init", "9", "9", "7"]);
+}
+
+#[test]
+fn test_replace_of_imported_closure_val() {
+    let proj = TempProject::new("val_replace", &[
+        ("lib.lin", "export val makeAdder = (n: Int64): ((Int64) => Int64) => (x: Int64): Int64 => x + n\n\
+                     export val add1 = makeAdder(1)\n\
+                     export val twice = (x: Int64): Int64 => add1(add1(x))\n"),
+    ]);
+    let fixture = proj.0.join("mock.test.lin");
+    fs::write(&fixture, format!(r#"import {{ expect, toBe, test, suite, run }} from "std/test"
+import {{ add1, twice }} from "{}"
+replace add1 = (x: Int64): Int64 => x + 100
+val s = suite("replace closure val", [
+  test("direct call and a sibling's call see the mock", () =>
+    [
+      expect(add1(1)).toBe(101),
+      expect(twice(1)).toBe(201)
+    ]
+  )
+])
+run(s)
+"#, proj.path("lib"))).unwrap();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .expect("failed to invoke lin test");
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

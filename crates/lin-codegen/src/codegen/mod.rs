@@ -1102,7 +1102,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Create the `_ir_gv_{slot}` LLVM global backing a top-level `val`/`var` slot.
     ///
     /// These globals are inherently translation-unit-local: nothing references them by name
-    /// across modules. Cross-module reads of an exported `val` go through a `__val` wrapper
+    /// across modules. Cross-module reads of an exported `val` go through a `__valref` wrapper
     /// FUNCTION (lower.rs), and an imported `var` is only read inside its own module's exported
     /// functions — never by the importer directly. Even though all modules share one LLVM module
     /// (and `_ir_gv_{slot}` names aren't module-prefixed, so two modules can both define slot N),

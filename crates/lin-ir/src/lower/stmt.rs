@@ -178,8 +178,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             // (non-function exports), matching the AST path's `compile_stmt` Import logic.
             let module_key = mangle_module_key(path);
             for b in bindings {
-                let is_fn_decl = !ctx.closure_val_exports.contains(&(path.clone(), b.name.clone()));
-                if let (true, Type::Function { params, .. }) = (is_fn_decl, &b.ty) {
+                if let (false, Type::Function { params, .. }) = (b.is_value, &b.ty) {
                     // ADR-074: an imported overload member carries the exporting module's exact
                     // mangled function name in `symbol`; use it so the target matches the emitted
                     // `{module_key}_{Function.name}`. Ordinary imports use the plain export name.
@@ -198,16 +197,16 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                             ctx.safe_combinator_slots.insert(b.slot, idx);
                         }
                     }
-                } else if ctx.entry_key_mangled.as_deref() == Some(module_key.as_str()) {
-                    // The ENTRY module's `val`: a program-lifetime global that is never reassigned.
-                    // Read it through the borrowed wrapper (no retain, no release, no copy), like a
-                    // main-module closure reads a global.
+                } else if ctx.replaced_syms.contains(&format!("{}_{}", module_key, b.name)) {
+                    let wrapper = format!("{}_{}__val", module_key, b.name);
+                    ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
+                } else {
+                    // A top-level `val` is one program-lifetime module global of its exporter,
+                    // initialised once; read it through the borrowed wrapper (no retain, no release,
+                    // no copy) like a closure reads a global of its own module.
                     let wrapper = format!("{}_{}__valref", module_key, b.name);
                     ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
                     ctx.import_val_borrowed.insert(b.slot);
-                } else {
-                    let wrapper = format!("{}_{}__val", module_key, b.name);
-                    ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
                 }
             }
         }

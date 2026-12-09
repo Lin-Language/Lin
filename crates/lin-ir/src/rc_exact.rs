@@ -1249,6 +1249,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
 
     // ---- terminator ----
     match &block.terminator {
+        // A `{key}_{name}__valref` wrapper hands back a BORROWED reference to a module global.
+        Terminator::Return(Some(t)) if func.name.as_deref().is_some_and(|n| n.ends_with("__valref")) => {
+            st.remove(&cx.rep(*t));
+        }
         Terminator::Return(Some(t)) => {
             // A Lin function returns an OWNED box: the caller frees the result's shell as its own (`box_shell`'s
             // convention, which drops the caller's `*IfDistinct` guards). A boxed union the function holds only as a

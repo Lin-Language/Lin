@@ -197,7 +197,12 @@ fn owning_producer_def(instr: &Instruction) -> Option<Temp> {
         //     (it is conservatively assumed accounted-for by that machinery). This drops the
         //     boxed-comparator-result noise (`f(x) < pivot` whose `f` returns `TypeVar`) while keeping
         //     the high-signal concrete-heap leaks (a returned `String`/`Array`/`Object` never freed).
-        Call { dst, ret_ty, .. } if is_concrete_rc_ty(ret_ty) => Some(*dst),
+        // `{key}_{name}__valref` returns a BORROWED reference to a module global: nothing to release.
+        Call { dst, ret_ty, callee, .. }
+            if is_concrete_rc_ty(ret_ty) && !matches!(callee, CallTarget::Named(n) if n.ends_with("__valref")) =>
+        {
+            Some(*dst)
+        }
         CallIntrinsic { dst, intrinsic, ret_ty, .. }
             if intrinsic_conventions(intrinsic).map(|c| c.ret) == Some(Convention::Own)
                 && intrinsic_ret_is_heap(intrinsic)

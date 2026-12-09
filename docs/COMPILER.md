@@ -217,7 +217,7 @@ Unreachable
 
 ### Lowering pass (`lower.rs`)
 
-`lower_module(typed: &TypedModule) -> LinModule` lowers the main module; `lower_import_module(typed, module_key)` lowers an imported module (named functions + `__val` wrappers, no `main`, symbols prefixed by the mangled module key). Both perform a single tree-walk:
+`lower_module(typed: &TypedModule) -> LinModule` lowers the main module; `lower_import_module(typed, module_key)` lowers an imported module (named functions + `__valref`/`__val` wrappers over once-initialised module globals, no `main`, symbols prefixed by the mangled module key). Both perform a single tree-walk:
 
 - Statements → sequences of instructions in the current block.
 - `If` → `CondJump` to then/else blocks, with a `Phi` at the merge block selecting each branch's result.
