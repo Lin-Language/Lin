@@ -11,4 +11,4 @@ parseTermLoop: lin_array_release=1 lin_sealed_alloc=2 lin_sealed_drop_at_zero=1 
 push$SObj_kind_String_text_String: lin_sealed_ptr_array_push=1
 scan: lin_array_release=1 lin_sealed_alloc=4 lin_sealed_drop_at_zero=4 lin_string_release=3
 scanNumberEnd: lin_string_release=1
-tokenize: lin_array_release=1 lin_sealed_ptr_array_alloc=1 lin_string_length=1
+tokenize: lin_array_release=1 lin_sealed_ptr_array_alloc_d=1 lin_string_length=1
