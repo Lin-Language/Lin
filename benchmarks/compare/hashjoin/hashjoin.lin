@@ -1,0 +1,71 @@
+// hashjoin.lin — hash-map heavy: a join of an event stream against a customer table
+// with integer-keyed and string-keyed maps and read-modify-write updates.
+//
+// The customer table maps id = i*5+1 (i < CUSTOMERS) to a region 0..15 in an
+// integer-keyed map. A deterministic Park-Miller MINSTD generator (state = state*16807
+// mod 2147483647, seed 5) draws EVENTS events: id = state mod 300000 and amount =
+// (state / 1000) mod 1000. An event whose id is in the table is joined: its amount is
+// added into a string-keyed totals map under "c<id>" (read-modify-write); an event
+// whose id is absent increments a miss counter in a second integer-keyed map under
+// id mod 1024. Prints exactly one stdout line "RESULT=<int>".
+//
+// RESULT = sum over customers of totals["c<id>"] * (region + 1)  (0 when absent)
+//        + sum over buckets b of misses[b] * (b + 1).
+// Parameters (identical across all languages): CUSTOMERS=60000, EVENTS=8000000.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { toInt32 } from "std/number"
+
+val CUSTOMERS = 60000
+val EVENTS = 8000000
+
+val next = (s: Int64): Int64 => (s * 16807i64) % 2147483647i64
+
+val customers: { Int32: Int32 } = {}
+range(0, CUSTOMERS).for(i => customers[i * 5 + 1] = i % 16)
+
+var totals: { String: Int64 } = {}
+var misses: { Int32: Int32 } = {}
+var state = 5i64
+
+range(0, EVENTS).for(_ =>
+  state = next(state)
+  val id = toInt32(state % 300000i64)
+  val amount = (state / 1000i64) % 1000i64
+  val region = customers[id]
+  match region
+    is Int32 =>
+      val key = "c${id}"
+      val cur = totals[key]
+      match cur
+        is Int64 => totals[key] = cur + amount
+        else => totals[key] = amount
+    else =>
+      val bucket = id % 1024
+      val cur = misses[bucket]
+      match cur
+        is Int32 => misses[bucket] = cur + 1
+        else => misses[bucket] = 1
+)
+
+var result = 0i64
+range(0, CUSTOMERS).for(i =>
+  val id = i * 5 + 1
+  val t = totals["c${id}"]
+  val region = customers[id]
+  match t
+    is Int64 =>
+      match region
+        is Int32 => result = result + t * (region + 1)
+        else => null
+    else => null
+)
+range(0, 1024).for(b =>
+  val m = misses[b]
+  match m
+    is Int32 => result = result + m * (b + 1)
+    else => null
+)
+
+print("RESULT=${toString(result)}")
