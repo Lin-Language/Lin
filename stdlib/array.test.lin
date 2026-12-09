@@ -323,6 +323,35 @@ val s = suite("std/array", [
     ]
   ),
 
+  test("slice over a record array shares the records and keeps the record layout", () =>
+    val xs: UniqueRec[] = [{ "name": "a", "score": 1 }, { "name": "b", "score": 2 }, { "name": "c", "score": 3 }]
+    val r = xs.slice(0, 2)
+    val whole = xs.slice(0, 3)
+    val empty = xs.slice(2, 2)
+    r[0]["score"] = 9
+    [
+      expect(xs[0]["score"]).toBe(9),
+      expect(whole[0]["score"]).toBe(9),
+      expect(r.length()).toBe(2),
+      expect(r[1]["name"]).toBe("b"),
+      expect(empty.length()).toBe(0)
+    ]
+  ),
+
+  test("reverse, take and chunk over a record array", () =>
+    val xs: UniqueRec[] = [{ "name": "a", "score": 1 }, { "name": "b", "score": 2 }, { "name": "c", "score": 3 }]
+    val rev = xs.reverse()
+    val none: UniqueRec[] = []
+    [
+      expect(rev[0]["name"]).toBe("c"),
+      expect(rev[2]["name"]).toBe("a"),
+      expect(none.reverse().length()).toBe(0),
+      expect(xs.take(2).length()).toBe(2),
+      expect(xs.chunk(2).length()).toBe(2),
+      expect(xs.chunk(2)[1][0]["name"]).toBe("c")
+    ]
+  ),
+
   // slice: optional end (defaults to length) and negative indices count from the end.
   test("slice with start only goes to end", () =>
     [
