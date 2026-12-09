@@ -2125,7 +2125,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     for b in &func.blocks {
         if let Terminator::TailCall { args, .. } = &b.terminator {
             for (a, (p, _)) in args.iter().zip(func.user_params()) {
-                if null_consts.contains(a) && !is_class_temp(func, *a) && is_class_temp(func, *p) && !func.repr_of(*p).is_flat_nullable() {
+                if null_consts.contains(a) && !is_class_temp(func, *a) && is_class_temp(func, *p) && !cell_temps.contains(p) && !func.repr_of(*p).is_flat_nullable() {
                     null_phi_incomings.push(*a);
                 }
             }

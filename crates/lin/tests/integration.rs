@@ -9210,6 +9210,8 @@ fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .env("LIN_RUNTIME_LIB", &rt)
+        // each leg sets its own mode: an inherited `LIN_NO_LOWERER_RC` must not leak into the default leg
+        .env_remove("LIN_NO_LOWERER_RC")
         .envs(env.iter().copied())
         .current_dir(&ws)
         .output()
@@ -49968,6 +49970,34 @@ print(t)
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("ilu_fg_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("ilu_fg_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// #575 review: an element read out of a boxed `T[] | Null` (`tr["children"][0]`) is a fresh `TaggedVal*`
+// (`lin_array_get_tagged`) whose static type is the nullable record `T | Null`. Its release must follow the repr
+// (a tagged release), not the type (the raw nullable-record release decremented the box's tag word and freed
+// nothing). Live allocations must not grow with the iteration count, with or without the lowerer's RC.
+#[test]
+fn test_boxed_nullable_record_element_read_is_released_as_a_box() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ fromJson }} from "std/json"
+type Tree = {{ "value": Int32, "children": Tree[] }}
+var t = 0
+range(0, {n}).for(i =>
+  val tr = Tree.fromJson({{ "value": 1, "children": [{{ "value": i, "children": [] }}] }})
+  t = t + (if tr["children"][0]["value"] == i then 1 else 0)
+)
+print(t)
+"#);
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("bnr_elem_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("bnr_elem_b_{mode}"), env),
         ) else {
             return;
         };
