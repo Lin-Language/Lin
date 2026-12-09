@@ -1,4 +1,4 @@
-__dropS_|32_3: lin_sealed_release_self=1 lin_sumnode_free=1 lin_sumnode_release_deep=1
+__dropS_H_|32_3: lin_sealed_release_self=1 lin_sumnode_free=1 lin_sumnode_release_deep=1
 __drop_24_1,40S?: lin_sealed_drop_at_zero=2 lin_sealed_free=1 lin_string_release=1
 __lin_sproj_B_H: lin_get_tag=2 lin_map_get=3 lin_map_release=1 lin_named_desc_same=1 lin_record_read_i64=1 lin_record_read_ptr_retain=2 lin_sealed_alloc=2 lin_unbox_int64=1 lin_unbox_ptr=2 lin_union_force_to_map=1
 __lin_sproj_anon_H: lin_get_tag=2 lin_map_get=3 lin_map_release=1 lin_named_desc_same=1 lin_record_read_i64=1 lin_record_read_ptr_retain=2 lin_sealed_alloc=2 lin_unbox_int64=1 lin_unbox_ptr=2 lin_union_force_to_map=1
