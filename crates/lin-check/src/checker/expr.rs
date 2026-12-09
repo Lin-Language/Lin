@@ -598,6 +598,8 @@ impl Checker {
         // each element against its declared type. This is deliberately gated on the final
         // expression being an array literal so `if`/`match`/`??` block-tail bodies are not
         // affected (they still go through `infer_expr`, preserving their existing inference).
+        // An expected array type whose block tails are all array literals also pushes
+        // (`array_literal_tails`).
         let block_push = expected_pushes_into_branches(expected)
             || array_literal_tails(expected, expr)
             || matches!((expected, final_expr_of_block(expr)), (Type::FixedArray(_), Some(Expr::Array(..))));
@@ -3673,8 +3675,8 @@ pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
     match ty {
         Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) | Type::Map { .. } => true,
         // An array pushes only when its element type would (sized scalar, record, map, nested
-        // array, ...), so literals in it adopt the element type; `Int32[]` / `Json[]` keep the
-        // old infer-then-check path (no behaviour change without a non-default expected element).
+        // array, ...), so literals in it adopt the element type. `Int32[]` / `Json[]` do not push
+        // here; a body built only of array literals is routed separately by `array_literal_tails`.
         // `AnyVal[]` pushes too (stage 7, decision 4): a fresh literal in any branch must adopt the `AnyVal`
         // element type, since a concrete `T[]` no longer widens to `AnyVal[]` after the fact.
         Type::Array(elem) if elem.is_any_val() => true,

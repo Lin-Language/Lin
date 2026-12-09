@@ -1287,6 +1287,13 @@ impl Checker {
             None if Self::expected_ret_drives_body(expected_ret) => {
                 self.check_expr(body, expected_ret)?
             }
+            // A concrete expected array return and a body made only of array literals: each literal
+            // adopts the expected element type (`call(() => [])` against `() => Int32[]`).
+            None if !expected_ret.contains_type_var()
+                && super::expr::array_literal_tails(expected_ret, body) =>
+            {
+                self.check_expr(body, expected_ret)?
+            }
             // No written return, but the callback's return type is the SAME generic slot as one of
             // its parameters (`reduce`: `(acc: U, x) => U`) and the user ANNOTATED that parameter
             // with a map type. The annotation fixes that slot, so the body's expected return is the
