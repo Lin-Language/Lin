@@ -85,5 +85,5 @@ range(0, n).for(i =>
 )
 
 // Expected matches = records where i % 5 != 0 = n - (n/5).
-// n = 400000, n/5 = 80000 exactly, so matches = 400000 - 80000 = 320000.
+// n = 100000000, n/5 = 20000000 exactly, so matches = 100000000 - 20000000 = 80000000.
 print("RESULT matches=${toString(matches)}")

@@ -87,7 +87,7 @@ changed.
 
 ## What each benchmark targets
 
-Each benchmark is sized to run roughly 0.5-2 s on the reference machine so that a 10% change is measurable above process-startup noise; when adding one, size it the same way.
+The benchmarks that were resized (see the PR history) target roughly 0.5-2 s on the reference machine so that a 10% change is measurable above process-startup noise; `array_pipeline` and `closures` stay near 0.2 s because larger `n` makes their intermediate arrays exceed ~2 GB (and `array_pipeline` hits an erratic slowdown above ~170M elements), and the sub-second `micro_*` files are deliberately small. When adding a benchmark, size it the same way unless memory prevents it. Lengthen a benchmark by raising its size constant, keeping its top-level shape, so earlier results stay comparable.
 
 | File | Hot path exercised |
 |------|--------------------|

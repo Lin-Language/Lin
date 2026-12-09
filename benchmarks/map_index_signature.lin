@@ -22,5 +22,5 @@ range(0, n).for(i =>
     else => sum = sum
 )
 
-// Expected: sum_{i=0..n-1} i = n*(n-1)/2 = 200000*199999/2 = 19999900000
+// Expected: sum_{i=0..n-1} i = n*(n-1)/2 = 3200000*3199999/2 = 5119998400000
 print(toString(sum))

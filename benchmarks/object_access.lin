@@ -3,23 +3,18 @@
 // objects and reads several fields from each in a loop.
 import { print } from "std/io"
 import { toString } from "std/string"
-import { range, map, reduce, for } from "std/iter"
-val n = 1000000
-val reps = 30
+import { range, map, reduce } from "std/iter"
+val n = 20000000
 
 // Build a record per element, then sum a derived value that touches three
 // fields. Field reads are the linear scan we want to measure; chained
 // access (point["x"] etc.) multiplies it.
-var total = 0
-range(0, reps).for(_ =>
-  val part = range(0, n)
-    .map(i => {
-      "x": i,
-      "y": i * 2,
-      "z": i * 3
-    })
-    .reduce(0, (acc, p) => acc + p["x"] + p["y"] + p["z"])
-  total = total + part
-)
+val total = range(0, n)
+  .map(i => {
+    "x": i,
+    "y": i * 2,
+    "z": i * 3
+  })
+  .reduce(0, (acc, p) => acc + p["x"] + p["y"] + p["z"])
 
 print(toString(total))
