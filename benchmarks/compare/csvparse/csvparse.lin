@@ -1,0 +1,56 @@
+// csvparse.lin — string processing: build a CSV document with string interpolation and
+// join, split it into lines and fields, parse integers, scan a field character by
+// character with charCode, and build output strings.
+//
+// A deterministic Park-Miller MINSTD generator (state = state*16807 mod 2147483647,
+// seed 31, carried across rounds) produces each line "<i>,item<a>,<b>,<c>" with
+// a = s1 mod 1000, b = s2 mod 97, c = s3 mod 10007. Each round builds ROWS lines,
+// joins them with "\n", splits them again and for every line computes:
+//   h   = polynomial hash of the name field, h = (h*31 + charCode) mod 1000000007;
+//   out = "<name>:<qty*price>" (a freshly built string);
+//   total = (total + h + qty*price + 3*length(out) + id) mod 1000000007.
+// Prints exactly one stdout line "RESULT=<int>".
+//
+// RESULT = total after ROUNDS rounds. Parameters (identical across all languages):
+// ROWS=20000, ROUNDS=150.
+import { print } from "std/io"
+import { toString, charCode, split, join } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+import { parseInt32 } from "std/number"
+
+val ROWS = 20000
+val ROUNDS = 150
+val P = 1000000007i64
+
+val next = (s: Int64): Int64 => (s * 16807i64) % 2147483647i64
+
+var state = 31i64
+var total = 0i64
+
+range(0, ROUNDS).for(_ =>
+  val lines: String[] = []
+  range(0, ROWS).for(i =>
+    val s1 = next(state)
+    val s2 = next(s1)
+    val s3 = next(s2)
+    state = s3
+    push(lines, "${i},item${s1 % 1000i64},${s2 % 97i64},${s3 % 10007i64}")
+  )
+  val text = lines.join("\n")
+
+  text
+    .split("\n")
+    .for(line =>
+      val f = line.split(",")
+      val id = parseInt32(f[0])
+      val name = f[1]
+      val qp = parseInt32(f[2]) * parseInt32(f[3])
+      var h = 0i64
+      range(0, length(name)).for(k => h = (h * 31i64 + charCode(name, k)) % P)
+      val out = "${name}:${qp}"
+      total = (total + h + qp + 3i64 * length(out) + id) % P
+    )
+)
+
+print("RESULT=${toString(total)}")
