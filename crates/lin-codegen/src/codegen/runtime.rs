@@ -188,6 +188,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// `lin_sealed_release(ptr, size: i64)` decrements its refcount and, on zero, releases each HEAP
     /// field per the descriptor then frees the struct.
     pub sealed_alloc: FunctionValue<'ctx>,
+    /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
+    pub sealed_ptr_array_alloc_d: FunctionValue<'ctx>,
     /// Unboxed tagged sum type (unboxed-sumtype Stage 1): `lin_sumnode_alloc(size: i64, desc: ptr) ->
     /// ptr` allocates a zeroed, refcount-1 `SumNode` (header `[rc|size|desc|tag|pad]`, payload sized
     /// to the max variant); `lin_sumnode_release(ptr, size: i64)` decrements its refcount and frees on
@@ -453,6 +455,8 @@ impl<'ctx> RuntimeFns<'ctx> {
         // lin_sealed_alloc: alloc+zero, reads desc pointers only to store them → AllocatorNoRead
         let sealed_alloc = decl("lin_sealed_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_sealed_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
+        let sealed_ptr_array_alloc_d = decl("lin_sealed_ptr_array_alloc_d", MemClass::AllocatorNoRead, module.add_function(
+            "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         // lin_sumnode_alloc: alloc+zero, reads desc pointer only to store it → AllocatorNoRead
         let sumnode_alloc = decl("lin_sumnode_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_sumnode_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into()], false), None));
@@ -581,6 +585,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             closure_release,
             tagged_release,
             sealed_alloc,
+            sealed_ptr_array_alloc_d,
             sumnode_alloc,
             sumnode_release,
             map_alloc,

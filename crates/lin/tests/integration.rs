@@ -50089,4 +50089,46 @@ print(it[1][3])
         };
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
     }
+
+/// #602: converting a boxed record array of more than 1M elements into a `P[]` reached a
+/// capacity sanity panic in the pointer-backed record-array allocator.
+#[test]
+fn test_large_boxed_record_array_converts_to_sealed() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { map, range } from "std/iter"
+import { fromJson } from "std/json"
+
+type P = { "a": Int64, "b": Int64 }
+val raw: AnyVal[] = range(0, 1500000).map(i => ({ "a": i, "b": 1 }))
+val r = P[].fromJson(raw)
+match r
+  is Error => print("err")
+  else => print(toString(length(r)))
+"#;
+    assert_eq!(run(src), vec!["1500000"]);
+}
+
+/// #602: record-array literals, push and slice over a record with heap fields and one without,
+/// both of which now receive a statically emitted heap descriptor.
+#[test]
+fn test_record_array_static_heap_descriptor() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push, slice } from "std/array"
+import { for, range } from "std/iter"
+
+type S = { "a": Int64, "b": Int64 }
+type H = { "n": String, "xs": Int64[] }
+range(0, 3).for(i =>
+  val ss: S[] = [{ "a": i, "b": 1 }, { "a": 2, "b": i }]
+  val hs: H[] = [{ "n": "x${i}", "xs": [i] }, { "n": "y", "xs": [1, 2] }]
+  push(ss, { "a": 9, "b": 9 })
+  push(hs, { "n": "z${i}", "xs": [] })
+  val s2 = slice(ss, 1, 3)
+  val h2 = slice(hs, 0, 2)
+  print("${toString(length(ss))} ${toString(ss[2]["a"])} ${toString(s2[0]["b"])} ${hs[2]["n"]} ${h2[0]["n"]}"))
+"#;
+    assert_eq!(run(src), vec!["3 9 0 z0 x0", "3 9 1 z1 x1", "3 9 2 z2 x2"]);
 }

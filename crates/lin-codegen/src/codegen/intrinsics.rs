@@ -354,11 +354,7 @@ impl<'ctx> Codegen<'ctx> {
                 // yields a 0xFF tagged array which mismatches the 0xFD read path and
                 // causes a garbage-pointer crash on field access (type_seed mismatch).
                 if let Some(fields) = Self::sealed_array_elem(ret_ty).map(|f| f.clone()) {
-                    let i64_ty = self.context.i64_type();
-                    let named_desc = self.sealed_named_descriptor(&fields);
-                    let alloc_fn = self.get_or_declare_fn("lin_sealed_ptr_array_alloc",
-                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                    return self.builder.call(alloc_fn, &[cap.into(), named_desc.into()], "ir_sarr_alloc").try_as_basic_value().unwrap_basic();
+                    return self.sealed_ptr_array_alloc(cap, &fields, "ir_sarr_alloc");
                 }
                 self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr_alloc").try_as_basic_value().unwrap_basic()
             }
@@ -1352,10 +1348,7 @@ impl<'ctx> Codegen<'ctx> {
                 // type_seed(Array(SealedRecord)) = Packed(SealedPtrArray) → the consumer
                 // uses 0xFD load logic → garbage-pointer crash on first field read.
                 if let Some(fields) = Self::sealed_array_elem(ret_ty).map(|f| f.clone()) {
-                    let named_desc = self.sealed_named_descriptor(&fields);
-                    let alloc_fn = self.get_or_declare_fn("lin_sealed_ptr_array_alloc",
-                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                    return self.builder.call(alloc_fn, &[n_i64.into(), named_desc.into()], "ir_alloc_sarr").try_as_basic_value().unwrap_basic();
+                    return self.sealed_ptr_array_alloc(n_i64, &fields, "ir_alloc_sarr");
                 }
                 let alloc_fn = self.get_or_declare_fn("lin_array_alloc_null",
                     ptr_ty.fn_type(&[i64_ty.into()], false));
@@ -1376,13 +1369,7 @@ impl<'ctx> Codegen<'ctx> {
                 // assume 0xFD repr → wrong element layout → crash at runtime.
                 if let Some(fill_fields) = arg_reprs.get(1).and_then(|r| r.packed_struct_fields()).filter(|_| Self::sealed_array_elem(ret_ty).is_some()) {
                     let fill_fields = fill_fields.clone();
-                    let named_desc = self.sealed_named_descriptor(&fill_fields);
-                    let alloc_fn = self.get_or_declare_fn(
-                        "lin_sealed_ptr_array_alloc",
-                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                    let arr = self.builder.call(alloc_fn,
-                        &[n_i64.into(), named_desc.into()], "ir_filsptr")
-                        .try_as_basic_value().unwrap_basic();
+                    let arr = self.sealed_ptr_array_alloc(n_i64, &fill_fields, "ir_filsptr");
                     let push_fn = self.get_or_declare_fn(
                         "lin_sealed_ptr_array_push",
                         self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));

@@ -2907,7 +2907,7 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);
                             // Sealed-record array: always 0xFD POINTER-BACKED --
-                            //   lin_sealed_ptr_array_alloc(cap, named_desc); each slot is an 8-byte
+                            //   lin_sealed_ptr_array_alloc_d(cap, named_desc, heap_desc); each slot is an 8-byte
                             //   struct pointer and lin_sealed_ptr_array_push retains the struct (+1).
                             //   Array and temp are independent owners; mutations to the original temp
                             //   are visible through arr[i] (reference semantics). (The runtime may
@@ -2922,13 +2922,7 @@ impl<'ctx> Codegen<'ctx> {
                             let arr_repr = func.repr_of(*dst);
                             let arr = if let Some(fields) = arr_repr.packed_sealed_array_layout() {
                                 let fields = fields.clone();
-                                let named_desc = self.sealed_named_descriptor(&fields);
-                                let alloc_fn = self.get_or_declare_fn(
-                                    "lin_sealed_ptr_array_alloc",
-                                    ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                                let arr_v = self.builder.call(alloc_fn,
-                                    &[cap.into(), named_desc.into()],
-                                    "ir_sptrr").try_as_basic_value().unwrap_basic();
+                                let arr_v = self.sealed_ptr_array_alloc(cap, &fields, "ir_sptrr");
                                 let push_fn = self.get_or_declare_fn(
                                     "lin_sealed_ptr_array_push",
                                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
