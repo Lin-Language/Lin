@@ -1134,6 +1134,10 @@ impl Checker {
                 // Re-apply substitutions before each arg so earlier lambda results inform later ones.
                 let mut typed_args = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
+                    // Taken before the arg's first check so a seed-adoption retry (below) starts
+                    // from the same state, not on top of the first attempt's records.
+                    let pre_snap = (!literal_seeds.is_empty() && partially_typed[i].is_none())
+                        .then(|| self.checker_state_snapshot());
                     let typed = match partially_typed[i].take() {
                         Some(t) => t,
                         None => {
@@ -1224,14 +1228,14 @@ impl Checker {
                         super::collect_type_var_ids(&params[i], &mut ids);
                         let seeds: Vec<(usize, u32)> =
                             literal_seeds.iter().copied().filter(|(_, id)| ids.contains(id)).collect();
-                        if let (Some(n), false) = (body_nv, seeds.is_empty()) {
+                        if let (Some(n), false, Some(pre)) = (body_nv, seeds.is_empty(), pre_snap.as_ref()) {
                             let nv = Type::TypeVar(n);
                             let mut trial = subs.clone();
                             for (_, id) in &seeds {
                                 trial.insert(*id, nv.clone());
                             }
                             let expected = apply_type_subs(&params[i], &trial);
-                            let snap = self.checker_state_snapshot();
+                            self.restore_checker_state(pre.clone());
                             match self.check_expr(arg, &expected) {
                                 Ok(re) => {
                                     typed = re;
@@ -1244,7 +1248,18 @@ impl Checker {
                                     }
                                     literal_seeds.retain(|(j, _)| !seeds.iter().any(|(k, _)| k == j));
                                 }
-                                Err(_) => self.restore_checker_state(snap),
+                                Err(_) => {
+                                    // Redo the original check from the clean state.
+                                    self.restore_checker_state(pre.clone());
+                                    let orig = apply_type_subs(&params[i], &subs);
+                                    typed = match self.check_expr(arg, &orig) {
+                                        Ok(t) => t,
+                                        Err(_) => {
+                                            self.restore_checker_state(pre.clone());
+                                            self.infer_expr(arg)?
+                                        }
+                                    };
+                                }
                             }
                         }
                     }
@@ -2465,24 +2480,12 @@ impl Checker {
     /// call: a function-typed parameter that mentions `id` and another variable already bound to
     /// a `Number` var (`(U, T, Int32) => U` with `T = Number`). `None` when there is none.
     fn number_var_merged_with(&self, id: u32, params: &[Type], subs: &std::collections::HashMap<u32, Type>) -> Option<Type> {
-        fn ids(t: &Type, out: &mut Vec<u32>) {
-            match t {
-                Type::TypeVar(i) => out.push(*i),
-                Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => ids(e, out),
-                Type::FixedArray(es) | Type::Union(es) => es.iter().for_each(|e| ids(e, out)),
-                Type::Function { params, ret, .. } => {
-                    params.iter().for_each(|p| ids(p, out));
-                    ids(ret, out);
-                }
-                _ => {}
-            }
-        }
         for p in params {
             if !matches!(p, Type::Function { .. }) {
                 continue;
             }
             let mut found = Vec::new();
-            ids(p, &mut found);
+            super::collect_type_var_ids(p, &mut found);
             if !found.contains(&id) {
                 continue;
             }

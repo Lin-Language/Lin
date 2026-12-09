@@ -239,6 +239,25 @@ impl Checker {
             }
             _ => {}
         }
+        // The same rule for a `Number` var operand (#525 re-review): an unsuffixed literal next to
+        // a `Number` value adopts its var, so `acc + 1` at `UInt8` is a `UInt8` op (wrapping at 255,
+        // as the concrete `u8 + 1`) instead of `widen(UInt8, Int32) = Int64` flowing back into a
+        // `UInt8` slot. A literal that does not fit the instantiation is rejected by the verifier,
+        // as `u8 + 300` is rejected for a concrete `UInt8`.
+        if matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BAnd | BinOp::BOr | BinOp::BXor
+        ) {
+            let num_tv = |t: &TypedExpr| match t.ty() {
+                Type::TypeVar(id) if self.numeric_tvs.contains(&id) => Some(id),
+                _ => None,
+            };
+            if let (false, TypedExpr::IntLit(_, lit_ty, _), Some(id)) = (left_suffixed, &mut typed_left, num_tv(&typed_right)) {
+                *lit_ty = Type::TypeVar(id);
+            } else if let (false, TypedExpr::IntLit(_, lit_ty, _), Some(id)) = (right_suffixed, &mut typed_right, num_tv(&typed_left)) {
+                *lit_ty = Type::TypeVar(id);
+            }
+        }
 
         let left_ty = typed_left.ty();
         let right_ty = typed_right.ty();
@@ -328,6 +347,10 @@ impl Checker {
                 }
                 if left_ty.is_integer() && right_ty.is_integer() {
                     widen_numeric(&left_ty, &right_ty).unwrap_or(Type::Int32)
+                } else if left_num_tv && left_ty == right_ty {
+                    // `n & m` / `n & 1` (the literal adopted the var above) with `n, m` of one
+                    // `Number` var: the op runs at the instantiated width, as `u8 & u8` does.
+                    left_ty.clone()
                 } else if left_is_any && right_is_any {
                     Type::Int32
                 } else if left_is_any {
@@ -367,7 +390,9 @@ impl Checker {
                         format!("bitwise operator {:?} requires integer operands, got {}", op, right_ty),
                     ));
                 }
-                if left_ty.is_integer() {
+                if left_ty.is_integer() || left_num_tv {
+                    // The result has the left operand's type, also for a `Number` var (`n << 1`
+                    // at `UInt8` is a `UInt8`, as `u8 << 1` is).
                     left_ty.clone()
                 } else if left_is_any {
                     Type::Int32

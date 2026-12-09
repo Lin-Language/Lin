@@ -20,6 +20,7 @@ mod stmt;
 
 /// Transient checker state captured by `checker_state_snapshot` and rolled back by
 /// `restore_checker_state` when a speculative check is DISCARDED.
+#[derive(Clone)]
 pub(crate) struct CheckerSnapshot {
     function_scope_depths: usize,
     capture_frames: Vec<std::collections::HashSet<usize>>,

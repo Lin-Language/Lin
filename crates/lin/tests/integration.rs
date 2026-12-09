@@ -49388,6 +49388,82 @@ print(sum(bigs))
     assert_eq!(run(src), vec!["3", "2", "3.75", "5000000001"]);
 }
 
+/// #525 re-review: an unsuffixed literal operand next to a `Number` value adopts its var, so
+/// `acc = acc + 1` at `UInt8` is a `UInt8` op flowing into a `UInt8` slot, not
+/// `widen(UInt8, Int32) = Int64` rejected as a narrowing. Covers assignment, `*`/`-`, an
+/// indexed operand, a literal on the left, a call argument and a shift, at several types.
+#[test]
+fn test_generic_number_literal_operand_adopts_the_instantiation() {
+    for (ty, int) in [("UInt8", true), ("Int8", true), ("UInt16", true), ("Int16", true), ("UInt32", true), ("UInt64", true), ("Float32", false)] {
+        let shift = if int { "val shl = (n: Number) =>\n  var acc = n\n  acc = acc << 1\n  acc\n" } else { "" };
+        let shift_call = if int { "print(shl(x))\n" } else { "" };
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+val inc = (n: Number) =>
+  var acc = n
+  acc = acc + 1
+  acc
+val dbl = (n: Number) =>
+  var acc = n
+  acc = acc * 2
+  acc
+val dec = (n: Number) =>
+  var acc = n
+  acc = acc - 1
+  acc
+val first = (xs: Number[]) =>
+  var acc = xs[0]
+  acc = xs[0] + 1
+  acc
+val left = (n: Number) =>
+  var acc = n
+  acc = 1 + acc
+  acc
+val h = (x: {ty}) => x
+val viaCall = (n: Number) => h(n + 1)
+{shift}val x: {ty} = 3
+val xs: {ty}[] = [x, x]
+print(inc(x))
+print(dbl(x))
+print(dec(x))
+print(first(xs))
+print(left(x))
+print(viaCall(x))
+{shift_call}"#
+        );
+        let want: Vec<&str> = if int { vec!["4", "6", "2", "4", "4", "4", "6"] } else { vec!["4.0", "6.0", "2.0", "4.0", "4.0", "4.0"] };
+        assert_eq!(run(&src), want, "at {ty}");
+    }
+}
+
+/// #525 re-review: the adopted literal keeps the instantiated type's wraparound, as the same
+/// arithmetic on a concrete `UInt8`/`Int8` does (`255 + 1` is `0`).
+#[test]
+fn test_generic_number_literal_operand_wraps_at_the_instantiation() {
+    let src = r#"import { print } from "std/io"
+val inc = (n: Number) =>
+  var acc = n
+  acc = acc + 1
+  acc
+val dec = (n: Number) =>
+  var acc = n
+  acc = acc - 1
+  acc
+val mask = (n: Number) =>
+  var acc = n
+  acc = acc & 1
+  acc
+val max: UInt8 = 255
+val min8: Int8 = -128
+print(inc(max))
+print(dec(min8))
+print(mask(max))
+val g = (n: UInt8) => n + 1
+print(g(max))
+"#;
+    assert_eq!(run(src), vec!["0", "127", "1", "0"]);
+}
+
 /// #525 review: diagnostics never show internal type-variable ids.
 #[test]
 fn test_generic_diagnostics_do_not_leak_type_var_ids() {
