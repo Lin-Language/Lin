@@ -526,15 +526,27 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_rc_retain_inline(stored.into_pointer_value());
         }
         if how.replace_old {
-            let old = self.builder.load(self.context.ptr_type(AddressSpace::default()), slot_ptr, "sealed_set_old");
-            // A SumNode field holds a raw `*SumNode`, NOT a `*TaggedVal`: releasing it as a union would
-            // read offset 0 as a tag byte (wrong-tag dealloc).
-            let fld_repr = if slot == FieldSlot::Ptr(PtrSlot::SumNode) {
-                lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty: fld_ty.clone() })
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let old = self.builder.load(ptr_ty, slot_ptr, "sealed_set_old");
+            if slot == FieldSlot::Ptr(PtrSlot::Sealed) {
+                // A nested or nullable sealed-record field holds a raw sealed-struct pointer, possibly
+                // null. Release it as the runtime's own field drop does (`release_ptr_slot`, sealed
+                // kind): `lin_sealed_release_self` is null-safe and walks the record's heap fields.
+                // The type-dispatched release sent a self-recursive `Named | Null` field to
+                // `lin_tagged_release`, which freed the shell but none of its fields (#524).
+                let f = self.get_or_declare_fn("lin_sealed_release_self",
+                    self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                self.builder.call(f, &[old.into()], "");
             } else {
-                lin_ir::repr::Repr::boxed_opaque()
-            };
-            self.emit_release_repr(old, fld_ty, &fld_repr);
+                // A SumNode field holds a raw `*SumNode`, NOT a `*TaggedVal`: releasing it as a union
+                // would read offset 0 as a tag byte (wrong-tag dealloc).
+                let fld_repr = if slot == FieldSlot::Ptr(PtrSlot::SumNode) {
+                    lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty: fld_ty.clone() })
+                } else {
+                    lin_ir::repr::Repr::boxed_opaque()
+                };
+                self.emit_release_repr(old, fld_ty, &fld_repr);
+            }
         }
         self.builder.store(slot_ptr, stored);
     }
