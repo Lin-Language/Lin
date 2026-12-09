@@ -179,6 +179,9 @@ pub struct Codegen<'ctx> {
     /// evaluated ~457M string literals/run (constant object keys in hot scan loops); this turns
     /// each into a constant pointer the optimiser can hoist and CSE. See `compile_string_lit`.
     str_literal_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
+    /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
+    /// compare against a constant operand.
+    str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
     /// VA.1 CPR return-flattening: the set of IR functions that return a simple scalar nullable
     /// union (`T | Null` where T is a scalar) via a flat `{ i1 is_null, i64 value }` LLVM struct
     /// instead of a heap-allocated `TaggedVal*`. Direct call sites unpack the struct in registers;
@@ -240,6 +243,7 @@ impl<'ctx> Codegen<'ctx> {
             current_dbg_loc: std::cell::Cell::new(None),
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
+            str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),

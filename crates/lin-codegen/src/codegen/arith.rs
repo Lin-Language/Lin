@@ -136,6 +136,105 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(ok_bb);
     }
 
+    /// Inline `lin_string_eq(p, lit)` for a constant literal: pointer identity, null, length, then a
+    /// constant-width byte compare (one or two integer loads up to 16 bytes, `memcmp` beyond).
+    /// `p` may be null (a null never equals a string), exactly as in `lin_string_eq`.
+    fn emit_string_eq_literal(
+        &mut self,
+        p: inkwell::values::PointerValue<'ctx>,
+        lit: inkwell::values::PointerValue<'ctx>,
+        bytes: &[u8],
+    ) -> inkwell::values::IntValue<'ctx> {
+        use inkwell::IntPredicate::EQ;
+        let ctx = self.context;
+        let bool_ty = ctx.bool_type();
+        let i8_ty = ctx.i8_type();
+        let i32_ty = ctx.i32_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let entry_bb = self.builder.get_insert_block().unwrap();
+        let null_bb = ctx.append_basic_block(llvm_fn, "seql_null");
+        let len_bb = ctx.append_basic_block(llvm_fn, "seql_len");
+        let done_bb = ctx.append_basic_block(llvm_fn, "seql_done");
+
+        let same = self.builder.int_compare(EQ, p, lit, "seql_same");
+        self.builder.conditional_branch(same, done_bb, null_bb);
+
+        self.builder.position_at_end(null_bb);
+        let is_null = self.builder.int_compare(EQ, p, p.get_type().const_null(), "seql_isnull");
+        self.builder.conditional_branch(is_null, done_bb, len_bb);
+
+        self.builder.position_at_end(len_bb);
+        let len_ptr = unsafe { self.builder.gep(i8_ty, p, &[i32_ty.const_int(4, false)], "seql_lenp") };
+        let len = self.builder.load(i32_ty, len_ptr, "seql_len").into_int_value();
+        let len_ok = self.builder.int_compare(EQ, len, i32_ty.const_int(bytes.len() as u64, false), "seql_lenok");
+        if bytes.is_empty() {
+            self.builder.unconditional_branch(done_bb);
+            self.builder.position_at_end(done_bb);
+            let phi = self.builder.phi(bool_ty, "seql_res");
+            phi.add_incoming(&[
+                (&bool_ty.const_int(1, false), entry_bb),
+                (&bool_ty.const_zero(), null_bb),
+                (&len_ok, len_bb),
+            ]);
+            return phi.as_basic_value().into_int_value();
+        }
+        let bytes_bb = ctx.append_basic_block(llvm_fn, "seql_bytes");
+        self.builder.conditional_branch(len_ok, bytes_bb, done_bb);
+
+        self.builder.position_at_end(bytes_bb);
+        let data = unsafe { self.builder.gep(i8_ty, p, &[i32_ty.const_int(16, false)], "seql_data") };
+        let n = bytes.len();
+        let chunk = |this: &Self, off: usize, width: usize| {
+            let int_ty = match width {
+                1 => ctx.i8_type(),
+                2 => ctx.i16_type(),
+                4 => ctx.i32_type(),
+                _ => ctx.i64_type(),
+            };
+            let mut v: u64 = 0;
+            for (i, b) in bytes[off..off + width].iter().enumerate() {
+                v |= (*b as u64) << (8 * i);
+            }
+            let ptr = unsafe { this.builder.gep(i8_ty, data, &[i32_ty.const_int(off as u64, false)], "seql_cp") };
+            let load = this.builder.build_load(int_ty, ptr, "seql_w").unwrap();
+            inkwell::values::BasicValue::as_instruction_value(&load).unwrap().set_alignment(1).unwrap();
+            this.builder.int_compare(EQ, load.into_int_value(), int_ty.const_int(v, false), "seql_weq")
+        };
+        let bytes_ok = if n > 16 {
+            let i64_ty = ctx.i64_type();
+            let memcmp_ty = i32_ty.fn_type(&[p.get_type().into(), p.get_type().into(), i64_ty.into()], false);
+            let memcmp = self.get_or_declare_fn("memcmp", memcmp_ty);
+            let lit_data = unsafe { self.builder.gep(i8_ty, lit, &[i32_ty.const_int(16, false)], "seql_ldata") };
+            let r = self.builder
+                .call(memcmp, &[data.into(), lit_data.into(), i64_ty.const_int(n as u64, false).into()], "seql_memcmp")
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_int_value();
+            self.builder.int_compare(EQ, r, i32_ty.const_zero(), "seql_mcz")
+        } else {
+            let width = match n { 1 => 1, 2..=3 => 2, 4..=7 => 4, _ => 8 };
+            let first = chunk(self, 0, width);
+            if n == width {
+                first
+            } else {
+                let second = chunk(self, n - width, width);
+                self.builder.and(first, second, "seql_both")
+            }
+        };
+        let bytes_end_bb = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(done_bb);
+        let phi = self.builder.phi(bool_ty, "seql_res");
+        phi.add_incoming(&[
+            (&bool_ty.const_int(1, false), entry_bb),
+            (&bool_ty.const_zero(), null_bb),
+            (&bool_ty.const_zero(), len_bb),
+            (&bytes_ok, bytes_end_bb),
+        ]);
+        phi.as_basic_value().into_int_value()
+    }
+
     pub(crate) fn compile_eq(
         &mut self,
         lv: BasicValueEnum<'ctx>,
@@ -145,11 +244,22 @@ impl<'ctx> Codegen<'ctx> {
     ) -> BasicValueEnum<'ctx> {
         let i64_ty = self.context.i64_type();
         let result = if ty.is_string_ish() {
-            self.builder
-                .call(self.rt.string_eq, &[lv.into(), rv.into()], "seq")
-                .try_as_basic_value()
-                .unwrap_basic()
-                .into_int_value()
+            let lit_of = |this: &Self, v: BasicValueEnum<'ctx>| {
+                v.is_pointer_value()
+                    .then(|| this.str_literal_contents.borrow().get(&v.into_pointer_value()).cloned())
+                    .flatten()
+            };
+            if let Some(bytes) = lit_of(self, rv) {
+                self.emit_string_eq_literal(lv.into_pointer_value(), rv.into_pointer_value(), bytes.as_bytes())
+            } else if let Some(bytes) = lit_of(self, lv) {
+                self.emit_string_eq_literal(rv.into_pointer_value(), lv.into_pointer_value(), bytes.as_bytes())
+            } else {
+                self.builder
+                    .call(self.rt.string_eq, &[lv.into(), rv.into()], "seq")
+                    .try_as_basic_value()
+                    .unwrap_basic()
+                    .into_int_value()
+            }
         } else if matches!(ty, Type::Object { .. } | Type::Map { .. }) {
             // Structural object/map equality via runtime (order-independent). Phase 2: open objects
             // are LinMap* (TAG_MAP) so use lin_map_eq.
