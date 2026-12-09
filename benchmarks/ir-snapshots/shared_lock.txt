@@ -4,7 +4,7 @@ __lin_fn_12: lin_box_int32=1
 __lin_fn_13: lin_box_int32=1
 __lin_fn_14: lin_box_int32=1
 __lin_fn_15: lin_box_int32=1
-__lin_fn_7: lin_array_release=1 lin_unbox_ptr=1
+__lin_fn_7: lin_anyval_expect=1 lin_array_release=1 lin_get_tag=1 lin_unbox_ptr=1
 __lin_fn_8: lin_box_int32=1
 __lin_fn_9: lin_box_int32=1
 get$Arr_AnyVal: lin_shared_get=1 lin_tagged_free_box=1 lin_unbox_ptr=1

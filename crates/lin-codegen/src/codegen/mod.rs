@@ -1514,6 +1514,7 @@ impl<'ctx> Codegen<'ctx> {
             // Re-apply the fallback: a prologue path above may have cleared the location, and the
             // first block's calls to the inlinable helpers need a `!dbg`.
             self.set_fallback_debug_location(func.id);
+            let tested = anyval_tested_in_block(func);
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -3627,6 +3628,7 @@ impl<'ctx> Codegen<'ctx> {
                                 // reinterpretation of its payload.
                                 if Self::is_dynamic_source(from_ty)
                                     && matches!(src_repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown)
+                                    && !tested.get(&(block.id, *src)).is_some_and(|ts| ts.contains(to_ty))
                                 {
                                     self.emit_anyval_expect(sv, to_ty);
                                 }
@@ -4114,3 +4116,43 @@ fn set_layout_options() {
 /// LLVM's `cl::ParseCommandLineOptions` mutates process-global state and is not thread-safe;
 /// every caller (PGO-use, layout options) takes this lock.
 static LLVM_OPTIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `(block, temp) -> types` where `block` is entered only through the TRUE edge of a
+/// `temp is type` test: the single-predecessor `then_block` of a `CondJump` on an `IsType` /
+/// `MatchesSchema` result (the arm of `match v is T => ...`). A checked `AnyVal` unbox of `temp` to
+/// `type` there (ADR-143) is already proven by the test, so it is not repeated.
+fn anyval_tested_in_block(func: &lir::LinFunction) -> std::collections::HashMap<(lir::BlockId, lir::Temp), Vec<lin_check::types::Type>> {
+    use lir::{Instruction, Terminator};
+    let mut preds: std::collections::HashMap<lir::BlockId, usize> = std::collections::HashMap::new();
+    for b in &func.blocks {
+        let succs: Vec<lir::BlockId> = match &b.terminator {
+            Terminator::Jump(t) => vec![*t],
+            Terminator::CondJump { then_block, else_block, .. } => vec![*then_block, *else_block],
+            Terminator::Switch { cases, default, .. } => cases.iter().map(|(_, t)| *t).chain(std::iter::once(*default)).collect(),
+            // A TCO back-edge re-enters the loop header, never an arm block.
+            Terminator::Return(_) | Terminator::TailCall { .. } | Terminator::Unreachable => vec![],
+        };
+        for succ in succs {
+            *preds.entry(succ).or_default() += 1;
+        }
+    }
+    let mut out: std::collections::HashMap<(lir::BlockId, lir::Temp), Vec<lin_check::types::Type>> = std::collections::HashMap::new();
+    for b in &func.blocks {
+        let Terminator::CondJump { cond, then_block, .. } = &b.terminator else { continue };
+        if preds.get(then_block).copied() != Some(1) {
+            continue;
+        }
+        for ins in &b.instructions {
+            match ins {
+                Instruction::IsType { dst, val, ty } if dst == cond => {
+                    out.entry((*then_block, *val)).or_default().push(ty.clone());
+                }
+                Instruction::MatchesSchema { dst, val, target, .. } if dst == cond => {
+                    out.entry((*then_block, *val)).or_default().push(target.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
