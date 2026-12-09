@@ -231,11 +231,11 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
         // reordered `NodeR | Null`, #495) is re-projected. Checked first: the arms below do not know the
         // `Named` form and called it a box or a projection whatever the layouts.
         let named_side = crate::repr::is_named_nullable_union(from) || crate::repr::is_named_nullable_union(to);
+        // An alias that does not resolve falls through to the arms below, as before.
         if named_side {
-            return match (Type::nullable_record_fields(from), Type::nullable_record_fields(to)) {
-                (Some(a), Some(b)) if !Type::same_layout(&a, &b) => Some(NullableRecordReproject),
-                _ => None,
-            };
+            if let (Some(a), Some(b)) = (Type::nullable_record_fields(from), Type::nullable_record_fields(to)) {
+                return if Type::same_layout(&a, &b) { None } else { Some(NullableRecordReproject) };
+            }
         }
         if is_nullable_sealed_record(from) && !is_nullable_sealed_record(to) {
             if is_sealed_scalar_repr(to) || matches!(to, Type::Null) {
