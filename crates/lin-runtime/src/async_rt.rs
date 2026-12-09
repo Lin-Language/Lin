@@ -127,6 +127,8 @@ pub struct LinThreadPool {
 /// First word of every handle behind a `TAG_HANDLE` box.
 const HANDLE_KIND_POOL: u32 = 1;
 const HANDLE_KIND_WORKER: u32 = 2;
+/// A compiled `std/regex` pattern (`regex::LinRegex`, #518).
+pub(crate) const HANDLE_KIND_REGEX: u32 = 3;
 
 /// Retain the handle behind a `TAG_HANDLE` payload. Pools and workers are both atomically
 /// refcounted.
@@ -141,6 +143,7 @@ pub unsafe fn handle_retain(h: *const u8) {
         HANDLE_KIND_WORKER => {
             (*(h as *const LinWorker)).rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        HANDLE_KIND_REGEX => crate::regex::regex_retain(h as *const crate::regex::LinRegex),
         _ => {}
     }
 }
@@ -158,6 +161,10 @@ pub unsafe fn handle_release(h: *const u8) {
     }
     if *(h as *const u32) == HANDLE_KIND_WORKER {
         worker_release(h as *mut LinWorker);
+        return;
+    }
+    if *(h as *const u32) == HANDLE_KIND_REGEX {
+        crate::regex::regex_release(h as *mut crate::regex::LinRegex);
         return;
     }
     if *(h as *const u32) != HANDLE_KIND_POOL {

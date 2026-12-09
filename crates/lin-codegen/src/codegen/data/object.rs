@@ -526,15 +526,27 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_rc_retain_inline(stored.into_pointer_value());
         }
         if how.replace_old {
-            let old = self.builder.load(self.context.ptr_type(AddressSpace::default()), slot_ptr, "sealed_set_old");
-            // A SumNode field holds a raw `*SumNode`, NOT a `*TaggedVal`: releasing it as a union would
-            // read offset 0 as a tag byte (wrong-tag dealloc).
-            let fld_repr = if slot == FieldSlot::Ptr(PtrSlot::SumNode) {
-                lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty: fld_ty.clone() })
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let old = self.builder.load(ptr_ty, slot_ptr, "sealed_set_old");
+            if slot == FieldSlot::Ptr(PtrSlot::Sealed) {
+                // A nested or nullable sealed-record field holds a raw sealed-struct pointer, possibly
+                // null. Release it as the runtime's own field drop does (`release_ptr_slot`, sealed
+                // kind): `lin_sealed_release_self` is null-safe and walks the record's heap fields.
+                // The type-dispatched release sent a self-recursive `Named | Null` field to
+                // `lin_tagged_release`, which freed the shell but none of its fields (#524).
+                let f = self.get_or_declare_fn("lin_sealed_release_self",
+                    self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                self.builder.call(f, &[old.into()], "");
             } else {
-                lin_ir::repr::Repr::boxed_opaque()
-            };
-            self.emit_release_repr(old, fld_ty, &fld_repr);
+                // A SumNode field holds a raw `*SumNode`, NOT a `*TaggedVal`: releasing it as a union
+                // would read offset 0 as a tag byte (wrong-tag dealloc).
+                let fld_repr = if slot == FieldSlot::Ptr(PtrSlot::SumNode) {
+                    lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty: fld_ty.clone() })
+                } else {
+                    lin_ir::repr::Repr::boxed_opaque()
+                };
+                self.emit_release_repr(old, fld_ty, &fld_repr);
+            }
         }
         self.builder.store(slot_ptr, stored);
     }
@@ -1081,6 +1093,26 @@ impl<'ctx> Codegen<'ctx> {
                     let v = self.sealed_field_get(*obj, k, src_fields, &src_fty);
                     return (v, src_fty, false);
                 }
+                // A nested NULLABLE record of another layout (the `next` of a reordered recursive
+                // list, #501) cannot be reinterpreted either: read the raw pointer at its source type
+                // and re-project it here, deeply, through the per-layout-pair helper. The result is a
+                // fresh +1 the new struct takes over (`owned`).
+                if record_slot
+                    && (Self::nullable_sealed_record_type(&src_fty).is_some() || Self::is_named_nullable_union(&src_fty))
+                    && self.nullable_record_layouts_differ(&src_fty, fty)
+                {
+                    // Inside a cycle-safe re-projection worker (#501): defer or route through the
+                    // worker's map instead of starting a fresh conversion.
+                    let o = *obj;
+                    if let Some((v, owned)) = self.nrrp_ctx_field(o, k, &src_fty, fty, |cg| cg.sealed_field_get(o, k, src_fields, &src_fty)) {
+                        return (v, if owned { fty.clone() } else { Type::Null }, owned);
+                    }
+                    let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    if let Some(v) = self.reproject_nullable_record(raw, &src_fty, fty, llvm_fn) {
+                        return (v, fty.clone(), true);
+                    }
+                }
                 let v = self.sealed_field_get(*obj, k, src_fields, fty);
                 self.note_tagged_target_shell(src_fields, k, fty, v, shells);
                 (v, fty.clone(), false)
@@ -1183,6 +1215,12 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Project every field of `target_fields` out of `src` and build the fresh +1 packed struct.
+    /// Copy a packed struct of layout `src_fields` into a fresh struct of layout `target_fields` by
+    /// offset (the record projection the re-projection worker of #501 builds on).
+    pub(crate) fn project_record_offsets(&mut self, obj: BasicValueEnum<'ctx>, src_fields: &indexmap::IndexMap<String, Type>, target_fields: &indexmap::IndexMap<String, Type>) -> BasicValueEnum<'ctx> {
+        self.project_fields(&FieldSource::Offsets { obj, src_fields }, target_fields)
+    }
+
     fn project_fields(&mut self, src: &FieldSource<'_, 'ctx>, target_fields: &indexmap::IndexMap<String, Type>) -> BasicValueEnum<'ctx> {
         let mut vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = Vec::with_capacity(target_fields.len());
         let mut shells: Vec<(BasicValueEnum<'ctx>, u8, Type)> = Vec::new();

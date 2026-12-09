@@ -1,45 +1,20 @@
 /// HTTP fetch intrinsics for compiled Lin programs.
-use crate::fs::{make_string, resolve_lin_str};
-use crate::map::{lin_map_alloc, lin_map_set};
+use crate::fs::resolve_lin_str;
+use crate::map::lin_map_alloc;
 use crate::string::lin_string_release;
-use crate::tagged::{TAG_INT32, TAG_STR, TAG_MAP, alloc_tagged};
+use crate::tagged::{TAG_INT32, TAG_STR};
 use crate::tagged::TaggedVal;
 
-unsafe fn map_set_str(map: *mut crate::map::LinMap, key: &str, val: &str) {
-    let k = make_string(key);
-    let v = make_string(val);
-    let mut tv: TaggedVal = std::mem::zeroed();
-    tv.tag = TAG_STR;
-    tv.payload = v as u64;
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-    lin_string_release(v);
-}
-
-unsafe fn make_response_object(status: u16, body: &str) -> *mut u8 {
-    let map = lin_map_alloc(4, 0);
-
-    // status field (Int32)
-    let k = make_string("status");
-    let mut tv: TaggedVal = std::mem::zeroed();
-    tv.tag = TAG_INT32;
-    tv.payload = status as i32 as i64 as u64;
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-
-    // headers field (empty LinMap — typed as { String: String })
-    let headers_map = lin_map_alloc(1, 0);
-    let k = make_string("headers");
-    let mut tv: TaggedVal = std::mem::zeroed();
-    tv.tag = TAG_MAP;
-    tv.payload = headers_map as u64;
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-
-    // body field (Str)
-    map_set_str(map, "body", body);
-
-    alloc_tagged(TAG_MAP, map as u64)
+/// An `HttpResponse | Error` success value (ADR-139): `{ status, headers, body }` in the caller's
+/// sealed `HttpResponse` layout, boxed as `TAG_RECORD`. `headers` is an empty `{ String: String }`.
+unsafe fn make_response_object(status: u16, body: &str, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+    use crate::sealed::fv;
+    let fields = [
+        ("status", fv::int32(status as i32)),
+        ("headers", fv::map(lin_map_alloc(1, 0))),
+        ("body", fv::str(body)),
+    ];
+    crate::sealed::boxed_record_from_fields(&fields, named_desc, heap_desc)
 }
 
 unsafe fn make_error_object(msg: &str) -> *mut u8 {
@@ -158,11 +133,11 @@ unsafe fn opts_headers(opts: *const TaggedVal) -> Result<Vec<(String, String)>, 
     result
 }
 
-/// HTTP GET fetch. url is a LinString* or TaggedVal*(Str).
-/// Returns a TaggedVal*(Object) with { status: Int32, headers: Object, body: Str }.
-/// On network error returns { type: "error", message: Str }.
+/// HTTP GET fetch. url is a LinString* or TaggedVal*(Str). Declared `=> HttpResponse | Error`, so
+/// (ADR-139) the call passes `HttpResponse`'s descriptors; the result is a boxed sealed
+/// `{ status, headers, body }`, or `{ type: "error", message }` on a network error.
 #[no_mangle]
-pub unsafe extern "C" fn lin_http_fetch(url: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_http_fetch(url: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let url_str = match resolve_lin_str(url) {
         Some(s) => s,
         None => return make_error_object("invalid URL"),
@@ -171,11 +146,11 @@ pub unsafe extern "C" fn lin_http_fetch(url: *const u8) -> *mut u8 {
         Ok(resp) => {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
-            make_response_object(status, &body)
+            make_response_object(status, &body, named_desc, heap_desc)
         }
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
-            make_response_object(code, &body)
+            make_response_object(code, &body, named_desc, heap_desc)
         }
         Err(e) => make_error_object(&e.to_string()),
     }
@@ -185,9 +160,15 @@ pub unsafe extern "C" fn lin_http_fetch(url: *const u8) -> *mut u8 {
 /// opts is a TaggedVal*(Object) with optional fields: method (Str), body (Str), headers (a
 /// `{ String: String }` map or header record; see `opts_headers`). Returns same as lin_http_fetch,
 /// or an error object for an invalid method or header (non-scalar value, bad name, a reserved or
-/// duplicate header, or a value with anything but visible ASCII, space and tab).
+/// duplicate header, or a value with anything but visible ASCII, space and tab). Same result ABI as
+/// `lin_http_fetch` (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_http_fetch_with(url: *const u8, opts: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_http_fetch_with(
+    url: *const u8,
+    opts: *const u8,
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
     let url_str = match resolve_lin_str(url) {
         Some(s) => s,
         None => return make_error_object("invalid URL"),
@@ -281,11 +262,11 @@ pub unsafe extern "C" fn lin_http_fetch_with(url: *const u8, opts: *const u8) ->
         Ok(resp) => {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
-            make_response_object(status, &body)
+            make_response_object(status, &body, named_desc, heap_desc)
         }
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
-            make_response_object(code, &body)
+            make_response_object(code, &body, named_desc, heap_desc)
         }
         Err(e) => make_error_object(&e.to_string()),
     }

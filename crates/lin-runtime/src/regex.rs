@@ -2,15 +2,13 @@
 //! backtracking, no ReDoS) behind a thin set of `lin_regex_*` intrinsics.
 //!
 //! ## Handle model
-//! A compiled pattern is an opaque, **program-lifetime immortal** handle, exactly like a
-//! `Timer` (`std/time`): `compile` `Box::leak`s a `regex::Regex` and returns the raw pointer
-//! as an `i64`. The handle is never freed — a regex compiled once and reused for the life of
-//! the program is the overwhelmingly common case, and immortality removes the whole class of
-//! cross-thread / use-after-free handle bugs (the regex is `Sync`, so the handle is freely
-//! shareable across worker boundaries by value). The cost is one leaked `Regex` per distinct
-//! pattern compiled, which is bounded and intended. A `0` handle is the "invalid pattern"
-//! sentinel; `compile` returns the canonical `{type:error,message}` value in that case and
-//! never hands back a `0` handle for a usable regex.
+//! A compiled pattern is an opaque `TAG_HANDLE` runtime handle (`LinRegex`, handle kind
+//! `HANDLE_KIND_REGEX`), atomically refcounted like a thread pool or worker handle: the generic
+//! tag-aware retain/release (`async_rt::handle_retain` / `handle_release`) keeps it alive while any
+//! value refers to it, and the last release frees the compiled `regex::Regex` (#518; it used to be
+//! `Box::leak`ed, so a pattern compiled per request grew without bound). `regex::Regex` is `Sync`,
+//! so a handle crosses worker boundaries by sharing (an atomic +1, `transfer.rs`'s `TAG_HANDLE` arm).
+//! `compile` returns the canonical `{type:error,message}` value for an invalid pattern.
 //!
 //! ## Offsets
 //! All offsets exposed to Lin are **codepoint** offsets (Lin strings are codepoint-aware).
@@ -19,28 +17,51 @@
 
 use crate::array::{lin_array_alloc, lin_array_push_tagged};
 use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
-use crate::map::{lin_map_alloc, lin_map_set, lin_map_release};
+use crate::map::{lin_map_alloc, lin_map_set};
 use crate::string::{lin_string_release, LinString};
 use crate::tagged::{alloc_tagged, TaggedVal, TAG_ARRAY, TAG_INT32, TAG_MAP, TAG_NULL, TAG_STR};
 
 use regex::Regex;
 
-/// Recover the leaked `&'static Regex` from a boxed handle. The handle reaches us as a
-/// `Json`-typed argument: a `TaggedVal*(Int64)` whose payload is the leaked `regex::Regex`
-/// pointer. (`Regex` is aliased to `Json` on the Lin side rather than `Int64`, because an
-/// `X | Error` union with a *scalar* `X` hits an `is Error` narrowing/codegen gap — see the
-/// module's design notes; a boxed `Json` member narrows correctly.) Returns `None` for a null
-/// pointer or a `0` payload (the invalid-pattern sentinel) so callers degenerate gracefully.
-unsafe fn handle_to_regex(handle: *const u8) -> Option<&'static Regex> {
+/// A compiled pattern behind a `TAG_HANDLE` box. The first two words are the handle header every
+/// `TAG_HANDLE` payload shares (`{ kind, rc }`, see `async_rt::handle_retain`).
+#[repr(C)]
+pub(crate) struct LinRegex {
+    kind: u32,
+    rc: std::sync::atomic::AtomicU32,
+    re: Regex,
+}
+
+/// Take one more reference on a `LinRegex` handle.
+pub(crate) unsafe fn regex_retain(h: *const LinRegex) {
+    (*h).rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Drop one reference on a `LinRegex` handle; the last one frees the compiled pattern.
+pub(crate) unsafe fn regex_release(h: *mut LinRegex) {
+    if (*h).rc.fetch_sub(1, std::sync::atomic::Ordering::Release) != 1 {
+        return;
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    drop(Box::from_raw(h));
+}
+
+/// Borrow the `Regex` behind a boxed `Regex` argument (`TaggedVal*(TAG_HANDLE)` of kind
+/// `HANDLE_KIND_REGEX`). The caller holds a reference for the duration of the call. Returns `None`
+/// for a null pointer or any other value, so callers degenerate gracefully.
+unsafe fn handle_to_regex<'a>(handle: *const u8) -> Option<&'a Regex> {
     if handle.is_null() {
         return None;
     }
-    let payload = (*(handle as *const TaggedVal)).payload as usize;
-    if payload == 0 {
-        None
-    } else {
-        Some(&*(payload as *const Regex))
+    let tv = &*(handle as *const TaggedVal);
+    if tv.tag != crate::tagged::TAG_HANDLE || tv.payload == 0 {
+        return None;
     }
+    let h = tv.payload as *const LinRegex;
+    if (*h).kind != crate::async_rt::HANDLE_KIND_REGEX {
+        return None;
+    }
+    Some(&(*h).re)
 }
 
 /// Build a tagged `String` value (`TaggedVal*(Str)`) owning a fresh `LinString`.
@@ -61,78 +82,29 @@ fn byte_to_cp(s: &str, byte_off: usize) -> i32 {
     s[..byte_off].chars().count() as i32
 }
 
-/// Build a `Match` object as a +1-owned `*mut LinObject` from a `regex::Captures`.
-/// Shape (per the proposal):
-///   { text:String, start:Int32, end:Int32, groups:(String|Null)[], named:AnyVal }
+/// The fields of a `Match` from a `regex::Captures`, for `sealed::record_from_fields` (ADR-139):
+///   { text:String, start:Int32, end:Int32, groups:(String|Null)[], named:{ String: String } }
 /// `groups[0]` is the whole match; a non-participating positional group is a genuine `Null`
-/// hole. `named` is a LinMap (TAG_MAP) carrying only the named groups that matched —
-/// an absent named group reads back as `Null` via ordinary map indexing. `named` is stored
-/// as AnyVal in the Match type so the consumer uses the union tag-dispatch path (TAG_MAP-safe).
-///
-/// Returns the bare object pointer (NOT a tagged wrapper): `find` boxes it once with
-/// `alloc_tagged`, while `find_all` pushes it via a stack `TaggedVal` (transfer semantics),
-/// so neither path leaks a 16-byte wrapper shell.
-///
-/// Phase 2: `Match` is an unsealed open type (has AnyVal fields), so it is now backed by
-/// LinMap (TAG_MAP). Returns a +1-owned `*mut LinMap`.
-unsafe fn build_match(s: &str, re: &Regex, caps: &regex::Captures) -> *mut crate::map::LinMap {
+/// hole. `named` is a LinMap carrying only the named groups that matched, so an absent named group
+/// reads back as `Null` via ordinary map indexing. Each value holds one +1 payload reference.
+unsafe fn match_fields(s: &str, re: &Regex, caps: &regex::Captures) -> Vec<(&'static str, TaggedVal)> {
     let whole = caps.get(0).expect("captures always have group 0");
-    let obj = lin_map_alloc(5, 0); // 5 fields: text, start, end, groups, named
-
-    // text
-    let k_text = make_string("text");
-    let tv_text = tagged_str(whole.as_str());
-    lin_map_set(obj, k_text, &tv_text);
-    lin_string_release(k_text);
-    lin_string_release(tv_text.payload as *mut LinString);
-
-    // start / end (codepoint offsets)
-    let start_cp = byte_to_cp(s, whole.start());
-    let end_cp = byte_to_cp(s, whole.end());
-
-    let k_start = make_string("start");
-    let mut tv_start: TaggedVal = std::mem::zeroed();
-    tv_start.tag = TAG_INT32;
-    tv_start.payload = start_cp as i64 as u64;
-    lin_map_set(obj, k_start, &tv_start);
-    lin_string_release(k_start);
-
-    let k_end = make_string("end");
-    let mut tv_end: TaggedVal = std::mem::zeroed();
-    tv_end.tag = TAG_INT32;
-    tv_end.payload = end_cp as i64 as u64;
-    lin_map_set(obj, k_end, &tv_end);
-    lin_string_release(k_end);
+    let int32 = |v: i32| TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: v as i64 as u64 };
 
     // groups: (String | Null)[], one entry per capture group (index 0 = whole match).
     let ngroups = re.captures_len();
     let groups = lin_array_alloc(ngroups.max(1) as u64);
     for i in 0..ngroups {
-        match caps.get(i) {
-            Some(g) => {
-                // lin_array_push_tagged TRANSFERS ownership of the inner heap value into the
-                // array slot (no retain) — do NOT release the fresh LinString afterwards.
-                let tv = tagged_str(g.as_str());
-                lin_array_push_tagged(groups, &tv as *const TaggedVal as *const u8);
-            }
-            None => {
-                let mut tv: TaggedVal = std::mem::zeroed();
-                tv.tag = TAG_NULL;
-                tv.payload = 0;
-                lin_array_push_tagged(groups, &tv as *const TaggedVal as *const u8);
-            }
-        }
+        // lin_array_push_tagged TRANSFERS ownership of the inner heap value into the array slot
+        // (no retain): do NOT release the fresh LinString afterwards.
+        let tv = match caps.get(i) {
+            Some(g) => tagged_str(g.as_str()),
+            None => TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 },
+        };
+        lin_array_push_tagged(groups, &tv as *const TaggedVal as *const u8);
     }
-    let k_groups = make_string("groups");
-    let mut tv_groups: TaggedVal = std::mem::zeroed();
-    tv_groups.tag = TAG_ARRAY;
-    tv_groups.payload = groups as u64;
-    lin_map_set(obj, k_groups, &tv_groups);
-    lin_string_release(k_groups);
-    // lin_map_set retains the array payload; drop our local +1 from lin_array_alloc.
-    crate::array::lin_array_release(groups);
 
-    // named: { String: String } as LinMap (TAG_MAP) — only the groups that participated.
+    // named: only the groups that participated.
     let named = lin_map_alloc(4, 0);
     for name in re.capture_names().flatten() {
         if let Some(g) = caps.name(name) {
@@ -143,23 +115,20 @@ unsafe fn build_match(s: &str, re: &Regex, caps: &regex::Captures) -> *mut crate
             lin_string_release(tv.payload as *mut LinString);
         }
     }
-    let k_named = make_string("named");
-    let mut tv_named: TaggedVal = std::mem::zeroed();
-    tv_named.tag = TAG_MAP;
-    tv_named.payload = named as u64;
-    lin_map_set(obj, k_named, &tv_named);
-    lin_string_release(k_named);
-    // lin_map_set retains the named map; drop our local +1 from lin_map_alloc.
-    lin_map_release(named);
 
-    obj
+    vec![
+        ("text", tagged_str(whole.as_str())),
+        // codepoint offsets
+        ("start", int32(byte_to_cp(s, whole.start()))),
+        ("end", int32(byte_to_cp(s, whole.end()))),
+        ("groups", TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: groups as u64 }),
+        ("named", TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: named as u64 }),
+    ]
 }
 
-/// Compile a pattern. On success returns a boxed `Int64` handle (an i64 pointer to a leaked
-/// `regex::Regex`). On an invalid pattern returns the canonical `{type:error,message}` value.
-///
-/// Declared on the Lin side as `=> Json` and re-annotated to `Regex | Error` in the wrapper:
-/// the success value is a boxed Int64 (the handle), the failure value a tagged Object.
+/// Compile a pattern. Declared `=> Regex | Error`: on success returns a fresh `TAG_HANDLE` box
+/// owning the only reference to a new `LinRegex`; on an invalid pattern, the canonical
+/// `{type:error,message}` value.
 #[no_mangle]
 pub unsafe extern "C" fn lin_regex_compile(pattern: *const u8) -> *mut u8 {
     let pat = match resolve_lin_str(pattern) {
@@ -168,9 +137,12 @@ pub unsafe extern "C" fn lin_regex_compile(pattern: *const u8) -> *mut u8 {
     };
     match Regex::new(&pat) {
         Ok(re) => {
-            let leaked: &'static Regex = Box::leak(Box::new(re));
-            let handle = leaked as *const Regex as usize as i64;
-            crate::tagged::lin_box_int64(handle)
+            let h = Box::into_raw(Box::new(LinRegex {
+                kind: crate::async_rt::HANDLE_KIND_REGEX,
+                rc: std::sync::atomic::AtomicU32::new(1),
+                re,
+            }));
+            alloc_tagged(crate::tagged::TAG_HANDLE, h as u64)
         }
         Err(e) => make_error_tagged(&format!("regex: {e}")),
     }
@@ -190,50 +162,48 @@ pub unsafe extern "C" fn lin_regex_is_match(handle: *const u8, s: *const u8) -> 
     re.is_match(&hay) as u8
 }
 
-/// First (leftmost) match as a `Match` object, or `Null` if none. Declared `=> Json`,
-/// re-annotated `Match | Null` in the wrapper.
+/// The first (leftmost) match of `handle` in `s` as `Match` fields, or `None`.
+unsafe fn find_fields(handle: *const u8, s: *const u8) -> Option<Vec<(&'static str, TaggedVal)>> {
+    let re = handle_to_regex(handle)?;
+    let hay = resolve_lin_str(s)?;
+    re.captures(&hay).map(|caps| match_fields(&hay, re, &caps))
+}
+
+/// Every non-overlapping match, left to right, as `Match` fields.
+unsafe fn find_all_fields(handle: *const u8, s: *const u8) -> Vec<Vec<(&'static str, TaggedVal)>> {
+    let (Some(re), Some(hay)) = (handle_to_regex(handle), resolve_lin_str(s)) else {
+        return Vec::new();
+    };
+    re.captures_iter(&hay).map(|caps| match_fields(&hay, re, &caps)).collect()
+}
+
+/// First (leftmost) match, or null. Declared `=> Match | Null`, so (ADR-139) the call passes
+/// `Match`'s descriptors and the result is the raw sealed `Match` struct (the `Match | Null`
+/// nullable-record representation).
 #[no_mangle]
-pub unsafe extern "C" fn lin_regex_find(handle: *const u8, s: *const u8) -> *mut u8 {
-    let re = match handle_to_regex(handle) {
-        Some(r) => r,
-        None => return std::ptr::null_mut(),
-    };
-    let hay = match resolve_lin_str(s) {
-        Some(s) => s,
-        None => return std::ptr::null_mut(),
-    };
-    match re.captures(&hay) {
-        // Phase 2: Match is unsealed (has AnyVal fields) → LinMap (TAG_MAP).
-        Some(caps) => alloc_tagged(TAG_MAP, build_match(&hay, re, &caps) as u64),
+pub unsafe extern "C" fn lin_regex_find(
+    handle: *const u8,
+    s: *const u8,
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
+    match find_fields(handle, s) {
+        Some(fields) => crate::sealed::record_from_fields(&fields, named_desc, heap_desc),
         None => std::ptr::null_mut(),
     }
 }
 
-/// All non-overlapping matches left-to-right as a `Match[]` (empty array if none).
+/// All non-overlapping matches left-to-right (empty if none). Declared `=> Match[]`, so (ADR-139)
+/// the result is a raw pointer-backed sealed array of `Match` structs.
 #[no_mangle]
-pub unsafe extern "C" fn lin_regex_find_all(handle: *const u8, s: *const u8) -> *mut u8 {
-    let arr = lin_array_alloc(8);
-    let re = match handle_to_regex(handle) {
-        Some(r) => r,
-        None => return alloc_tagged(TAG_ARRAY, arr as u64),
-    };
-    let hay = match resolve_lin_str(s) {
-        Some(s) => s,
-        None => return alloc_tagged(TAG_ARRAY, arr as u64),
-    };
-    for caps in re.captures_iter(&hay) {
-        // build_match returns a +1-owned object. Push it via a STACK TaggedVal:
-        // lin_array_push_tagged copies the 16 bytes inline and TRANSFERS ownership of the
-        // object into the array slot (no retain, no wrapper to free) — the array_release at
-        // end of life will release the object.
-        // Phase 2: Match is unsealed (has AnyVal fields) → LinMap (TAG_MAP).
-        let obj = build_match(&hay, re, &caps);
-        let mut tv: TaggedVal = std::mem::zeroed();
-        tv.tag = TAG_MAP;
-        tv.payload = obj as u64;
-        lin_array_push_tagged(arr, &tv as *const TaggedVal as *const u8);
-    }
-    alloc_tagged(TAG_ARRAY, arr as u64)
+pub unsafe extern "C" fn lin_regex_find_all(
+    handle: *const u8,
+    s: *const u8,
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
+    let all = find_all_fields(handle, s);
+    crate::sealed::record_array_from_fields(all.into_iter(), named_desc, heap_desc) as *mut u8
 }
 
 /// Replace the first match (`all == 0`) or every match (`all != 0`) of `re` in `s` with
@@ -301,25 +271,30 @@ mod tests {
         p as *const TaggedVal
     }
 
-    // Phase 2: Match is a LinMap (TAG_MAP). Test helpers use lin_map_get.
-    unsafe fn map_str(map: *const crate::map::LinMap, key: &str) -> String {
-        let k = make_string(key);
-        let tv = crate::map::lin_map_get(map, k);
-        lin_string_release(k);
-        assert!(!tv.is_null(), "field {key} missing");
-        assert_eq!((*tv).tag, TAG_STR, "field {key} not a string");
-        let ls = (*tv).payload as *const LinString;
+    type Fields = Vec<(&'static str, TaggedVal)>;
+
+    unsafe fn field(fields: &Fields, key: &str) -> TaggedVal {
+        fields.iter().find(|(k, _)| *k == key).unwrap_or_else(|| panic!("field {key} missing")).1
+    }
+
+    unsafe fn map_str(fields: &Fields, key: &str) -> String {
+        let tv = field(fields, key);
+        assert_eq!(tv.tag, TAG_STR, "field {key} not a string");
+        let ls = tv.payload as *const LinString;
         let slice = std::slice::from_raw_parts((*ls).data.as_ptr(), (*ls).len as usize);
         std::str::from_utf8(slice).unwrap().to_owned()
     }
 
-    unsafe fn map_i32(map: *const crate::map::LinMap, key: &str) -> i32 {
-        let k = make_string(key);
-        let tv = crate::map::lin_map_get(map, k);
-        lin_string_release(k);
-        assert!(!tv.is_null(), "field {key} missing");
-        assert_eq!((*tv).tag, TAG_INT32);
-        (*tv).payload as i32
+    unsafe fn map_i32(fields: &Fields, key: &str) -> i32 {
+        let tv = field(fields, key);
+        assert_eq!(tv.tag, TAG_INT32);
+        tv.payload as i32
+    }
+
+    unsafe fn release(fields: Fields) {
+        for (_, tv) in &fields {
+            crate::tagged::release_tagged_payload_pub(tv);
+        }
     }
 
 
@@ -327,8 +302,16 @@ mod tests {
     fn compile_ok_and_bad() {
         unsafe {
             let h = lin_regex_compile(lin_str("[0-9]+"));
-            assert_eq!((*tv(h)).tag, crate::tagged::TAG_INT64);
+            assert_eq!((*tv(h)).tag, crate::tagged::TAG_HANDLE);
             assert_ne!((*tv(h)).payload, 0);
+            // A second owner keeps the pattern alive after the box (and its reference) is released;
+            // the last release frees it.
+            let raw = (*tv(h)).payload as *const u8;
+            crate::async_rt::handle_retain(raw);
+            lin_tagged_release(h);
+            assert_eq!((*(raw as *const LinRegex)).rc.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!((*(raw as *const LinRegex)).re.is_match("42"));
+            crate::async_rt::handle_release(raw);
 
             let bad = lin_regex_compile(lin_str("(unbalanced"));
             assert_eq!((*tv(bad)).tag, TAG_MAP);
@@ -345,14 +328,18 @@ mod tests {
             assert_eq!(lin_regex_is_match(h, lin_str("  hello world")), 1);
             assert_eq!(lin_regex_is_match(h, lin_str("123")), 0);
 
-            // Phase 2: Match is a LinMap (TAG_MAP).
-            let m = lin_regex_find(h, lin_str("  hello world"));
-            assert_eq!((*tv(m)).tag, TAG_MAP);
-            let map = (*tv(m)).payload as *const crate::map::LinMap;
-            assert_eq!(map_str(map, "text"), "hello");
-            assert_eq!(map_i32(map, "start"), 2);
-            assert_eq!(map_i32(map, "end"), 7);
-            lin_tagged_release(m);
+            let m = find_fields(h, lin_str("  hello world")).unwrap();
+            assert_eq!(map_str(&m, "text"), "hello");
+            assert_eq!(map_i32(&m, "start"), 2);
+            assert_eq!(map_i32(&m, "end"), 7);
+            release(m);
+            assert!(find_fields(h, lin_str("123")).is_none());
+            let all = find_all_fields(h, lin_str("ab 12 cd"));
+            assert_eq!(all.len(), 2);
+            assert_eq!(map_str(&all[1], "text"), "cd");
+            for m in all {
+                release(m);
+            }
         }
     }
 
@@ -361,22 +348,19 @@ mod tests {
         unsafe {
             let h = lin_regex_compile(lin_str("café"));
             // "a café here": 'café' starts at codepoint 2 (bytes 2), ends at codepoint 6.
-            // Phase 2: Match is a LinMap (TAG_MAP).
-            let m = lin_regex_find(h, lin_str("a café here"));
-            let map = (*tv(m)).payload as *const crate::map::LinMap;
-            assert_eq!(map_str(map, "text"), "café");
-            assert_eq!(map_i32(map, "start"), 2);
-            assert_eq!(map_i32(map, "end"), 6);
-            lin_tagged_release(m);
+            let m = find_fields(h, lin_str("a café here")).unwrap();
+            assert_eq!(map_str(&m, "text"), "café");
+            assert_eq!(map_i32(&m, "start"), 2);
+            assert_eq!(map_i32(&m, "end"), 6);
+            release(m);
 
             // An emoji before the match shifts codepoint vs byte offsets apart.
             let h2 = lin_regex_compile(lin_str("end"));
-            let m2 = lin_regex_find(h2, lin_str("🎉 the end"));
-            let map2 = (*tv(m2)).payload as *const crate::map::LinMap;
+            let m2 = find_fields(h2, lin_str("🎉 the end")).unwrap();
             // "🎉 the " = codepoints: 🎉(1) space(2) t(3)h(4)e(5) space(6) -> "end" at cp 6.
-            assert_eq!(map_i32(map2, "start"), 6);
-            assert_eq!(map_i32(map2, "end"), 9);
-            lin_tagged_release(m2);
+            assert_eq!(map_i32(&m2, "start"), 6);
+            assert_eq!(map_i32(&m2, "end"), 9);
+            release(m2);
         }
     }
 
