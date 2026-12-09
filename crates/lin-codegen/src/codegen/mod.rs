@@ -170,6 +170,9 @@ pub struct Codegen<'ctx> {
     /// cleared). Tracked here because inkwell 0.9's `Builder::get_current_debug_location` wraps the
     /// wrong LLVM object (a `MetadataAsValue`), yielding an invalid `!{}` location when re-set.
     current_dbg_loc: std::cell::Cell<Option<inkwell::debug_info::DILocation<'ctx>>>,
+    /// Set while the body of a cycle-safe deep re-projection worker is emitted (#501): see
+    /// `NrrpCtx` in `match.rs`.
+    nrrp_ctx: Option<r#match::NrrpCtx<'ctx>>,
     /// Content-keyed cache of compile-time-constant `LinString` globals (one immortal `LinString`
     /// in rodata per distinct literal). A string literal becomes a POINTER to its global — no
     /// runtime `lin_string_literal` call, no intern-cache hash, no per-occurrence work. RAPTOR
@@ -235,6 +238,7 @@ impl<'ctx> Codegen<'ctx> {
             debug,
             debug_info: None,
             current_dbg_loc: std::cell::Cell::new(None),
+            nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),

@@ -469,7 +469,44 @@ impl<'ctx> Codegen<'ctx> {
     /// True when a raw nullable record of `from_ty` cannot be reinterpreted as `to_ty` (another
     /// raw nullable record) because the two records' field layouts differ.
     pub(crate) fn nullable_record_layouts_differ(&self, from_ty: &Type, to_ty: &Type) -> bool {
-        self.nullable_record_layouts(from_ty, to_ty).is_some_and(|(f, t)| !Type::same_layout(&f, &t))
+        self.nullable_record_layouts(from_ty, to_ty).is_some_and(|(f, t)| !self.deep_same_layout(&f, &t))
+    }
+
+    /// `Type::same_layout`, with `Named` references (the recursive fields of a self-referential
+    /// record) resolved through `named_records` and compared structurally. Two differently named
+    /// recursive records with the same fields in the same order (`Node2` and `Node`) have the same
+    /// physical layout all the way down, so the pointer is reused and no deep re-projection is
+    /// emitted (#501). Coinductive: a pair of names already being compared counts as equal.
+    pub(crate) fn deep_same_layout(&self, a: &indexmap::IndexMap<String, Type>, b: &indexmap::IndexMap<String, Type>) -> bool {
+        let mut assumed = std::collections::HashSet::new();
+        self.deep_same_layout_in(a, b, &mut assumed)
+    }
+
+    fn deep_same_layout_in(&self, a: &indexmap::IndexMap<String, Type>, b: &indexmap::IndexMap<String, Type>, assumed: &mut std::collections::HashSet<(String, String)>) -> bool {
+        a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, ta), (kb, tb))| ka == kb && self.deep_layout_eq(ta, tb, assumed))
+    }
+
+    fn deep_layout_eq(&self, x: &Type, y: &Type, assumed: &mut std::collections::HashSet<(String, String)>) -> bool {
+        match (x, y) {
+            (Type::Named(n), Type::Named(m)) => {
+                if n == m || !assumed.insert((n.clone(), m.clone())) {
+                    return true;
+                }
+                match (self.named_records.get(n).cloned(), self.named_records.get(m).cloned()) {
+                    (Some(fa), Some(fb)) => self.deep_same_layout_in(&fa, &fb, assumed),
+                    _ => false,
+                }
+            }
+            (Type::Union(xs), Type::Union(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(p, q)| self.deep_layout_eq(p, q, assumed))
+            }
+            (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. })
+                if Type::sealed_fields(x).is_some() && Type::sealed_fields(y).is_some() =>
+            {
+                self.deep_same_layout_in(fa, fb, assumed)
+            }
+            _ => x.layout_eq(y),
+        }
     }
 
     /// A raw nullable record into a raw nullable-record slot of ANOTHER layout (narrower, or the same
@@ -479,34 +516,249 @@ impl<'ctx> Codegen<'ctx> {
     /// same (the pointer carries over) or do not resolve. `same_layout`, not `!=`: field-map equality
     /// ignores ORDER, so a reordered record compared equal and was read from the wrong slots (#490,
     /// #495).
-    pub(crate) fn reproject_nullable_record(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type, llvm_fn: inkwell::values::FunctionValue<'ctx>) -> Option<BasicValueEnum<'ctx>> {
+    pub(crate) fn reproject_nullable_record(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type, _llvm_fn: inkwell::values::FunctionValue<'ctx>) -> Option<BasicValueEnum<'ctx>> {
         if !val.is_pointer_value() {
             return None;
         }
         let (from_fields, to_fields) = self.nullable_record_layouts(from_ty, to_ty)?;
+        // The SHALLOW test (names compared as names), as the IR conversion table decides
+        // `NullableRecordReproject` (a fresh +1 the lowerer owns): a top-level crossing the table
+        // calls a re-projection must produce a fresh struct. Inside it, a nested field whose layout
+        // matches all the way down (`deep_same_layout`) keeps its pointer, so a differently named
+        // but identical recursive record costs one node copy, not a walk.
         if Type::same_layout(&from_fields, &to_fields) {
             return None;
         }
-        let inner_from = Type::sealed_object(from_fields);
+        let f = self.nullable_record_reproject_fn(&from_fields, &to_fields);
+        Some(self.builder.call(f, &[val.into()], "nr_rp").try_as_basic_value().unwrap_basic())
+    }
+
+    /// The helper `ptr(ptr)` that re-projects one raw nullable record of layout `from` into a fresh
+    /// struct of layout `to` (null -> null), emitted once per layout pair. It is DEEP (#501): a
+    /// nested nullable-record field whose layouts differ too (the `next` of a reordered recursive
+    /// list) is re-projected as well, so the whole structure ends up in the target layout. The cost
+    /// is one copy per record reached through differing layouts; nothing is emitted (the pointer is
+    /// reused) when the layouts match.
+    ///
+    /// A non-recursive record cannot nest deeper than its type, so its helper projects directly, as
+    /// does a recursive one none of whose own record fields needs re-projecting. Otherwise (a field
+    /// type mentions a `Named` record and some nested nullable-record field's layout differs) it goes
+    /// through `nrrp_worker_fn`, which is cycle-safe and walks the self-recursive tail field in a loop.
+    fn nullable_record_reproject_fn(&mut self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> inkwell::values::FunctionValue<'ctx> {
+        let fname = format!("__lin_nrrp_{}", Self::nrrp_key(from, to));
+        if let Some(f) = self.module.get_function(&fname) {
+            return f;
+        }
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
-        let pv = val.into_pointer_value();
-        let pi = self.builder.ptr_to_int(pv, i64_ty, "nr_rp_p2i");
+        // Only a record with a nested nullable-record field that itself needs re-projecting can be
+        // walked (or be cyclic through the walk); any other pair copies one level directly.
+        let recursive = (Self::fields_mention_named(from) || Self::fields_mention_named(to))
+            && to.iter().any(|(k, tf)| from.get(k).is_some_and(|sf| self.nullable_record_layouts_differ(sf, tf)));
+        // Declared before the body is emitted so a nested field of the same pair can call it.
+        let f = self.module.add_function(&fname, ptr_ty.fn_type(&[ptr_ty.into()], false), None);
+        let worker = if recursive { Some(self.nrrp_worker_fn(from, to)) } else { None };
+        let saved_bb = self.builder.get_insert_block().unwrap();
+        // No subprogram of its own: drop the caller's DILocation while emitting the body (as
+        // `project_named_nullable_field` does) and restore it afterwards.
+        let saved_loc = if self.debug_info.is_some() { self.current_dbg_loc.get() } else { None };
+        self.unset_dbg_loc();
+        let entry = self.context.append_basic_block(f, "entry");
+        let null_bb = self.context.append_basic_block(f, "nr_rp_null");
+        let nn_bb = self.context.append_basic_block(f, "nr_rp_nn");
+        self.builder.position_at_end(entry);
+        let arg = f.get_nth_param(0).unwrap().into_pointer_value();
+        let pi = self.builder.ptr_to_int(arg, i64_ty, "nr_rp_p2i");
         let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nr_rp_isnull");
-        let null_bb = self.context.append_basic_block(llvm_fn, "nr_rp_null");
-        let nn_bb = self.context.append_basic_block(llvm_fn, "nr_rp_nn");
-        let merge_bb = self.context.append_basic_block(llvm_fn, "nr_rp_merge");
         self.builder.conditional_branch(is_null, null_bb, nn_bb);
         self.builder.position_at_end(null_bb);
-        self.builder.unconditional_branch(merge_bb);
+        self.builder.build_return(Some(&ptr_ty.const_null())).unwrap();
         self.builder.position_at_end(nn_bb);
-        let proj = self.sealed_project_from_hint(val, &inner_from, &to_fields, None);
-        let nn_pred = self.builder.get_insert_block().unwrap();
-        self.builder.unconditional_branch(merge_bb);
-        self.builder.position_at_end(merge_bb);
-        let phi = self.builder.phi(ptr_ty, "nr_rp_phi");
-        phi.add_incoming(&[(&ptr_ty.const_null(), null_bb), (&proj, nn_pred)]);
-        Some(phi.as_basic_value())
+        if let Some(worker) = worker {
+            // One source->copy map per conversion: it is what makes a cyclic source terminate.
+            let new_fn = self.get_or_declare_fn("lin_ptrmap_new", ptr_ty.fn_type(&[], false));
+            let free_fn = self.get_or_declare_fn("lin_ptrmap_free", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+            let map = self.builder.call(new_fn, &[], "nr_rp_map").try_as_basic_value().unwrap_basic();
+            let r = self.builder.call(worker, &[arg.into(), map.into()], "nr_rp_w").try_as_basic_value().unwrap_basic();
+            self.builder.call(free_fn, &[map.into()], "");
+            self.builder.build_return(Some(&r)).unwrap();
+        } else {
+            let inner_from = Type::sealed_object(from.clone());
+            let proj = self.sealed_project_from_hint(arg.into(), &inner_from, to, None);
+            self.builder.build_return(Some(&proj)).unwrap();
+        }
+        self.builder.position_at_end(saved_bb);
+        if let Some(loc) = saved_loc {
+            self.set_dbg_loc(loc);
+        }
+        f
+    }
+
+    fn nrrp_key(from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}->{:?}", from, to).hash(&mut h);
+        format!("{:x}", h.finish())
+    }
+
+    /// True when some field type mentions a `Named` record reference, i.e. the record is recursive
+    /// (directly or through another record) and a value of it can be arbitrarily deep or cyclic.
+    fn fields_mention_named(fields: &indexmap::IndexMap<String, Type>) -> bool {
+        fn mentions(t: &Type) -> bool {
+            match t {
+                Type::Named(_) => true,
+                Type::Union(ms) => ms.iter().any(mentions),
+                Type::Object { fields, .. } => fields.values().any(mentions),
+                _ => false,
+            }
+        }
+        fields.values().any(mentions)
+    }
+
+    /// The cycle-safe worker `ptr(ptr src, ptr map)` behind a recursive pair's helper. `map` takes
+    /// each source struct already copied in this conversion to its copy:
+    ///
+    /// - a source found in `map` is not copied again; the copy gets another reference to the existing
+    ///   copy, so a cycle in the source (`a["next"] = a` through a `var`) is the same cycle in the copy;
+    /// - the copy is entered into `map` BEFORE any nested record field is filled, so a field that
+    ///   points back at its own record (or at an ancestor) finds it;
+    /// - the self-recursive TAIL field (the first nested field of this same layout pair, `next` of a
+    ///   list) is followed in a loop rather than by a call, so a long list costs no stack; any other
+    ///   nested field recurses into the worker of its own pair.
+    fn nrrp_worker_fn(&mut self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> inkwell::values::FunctionValue<'ctx> {
+        let key = Self::nrrp_key(from, to);
+        let fname = format!("__lin_nrrpw_{key}");
+        if let Some(f) = self.module.get_function(&fname) {
+            return f;
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let f = self.module.add_function(&fname, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false), None);
+        let saved_bb = self.builder.get_insert_block();
+        let saved_loc = if self.debug_info.is_some() { self.current_dbg_loc.get() } else { None };
+        self.unset_dbg_loc();
+        let get_fn = self.get_or_declare_fn("lin_ptrmap_get", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let ins_fn = self.get_or_declare_fn("lin_ptrmap_insert", self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+
+        let entry = self.context.append_basic_block(f, "entry");
+        let loop_bb = self.context.append_basic_block(f, "nrw_loop");
+        let nn_bb = self.context.append_basic_block(f, "nrw_nn");
+        let hit_bb = self.context.append_basic_block(f, "nrw_hit");
+        let miss_bb = self.context.append_basic_block(f, "nrw_miss");
+        let null_bb = self.context.append_basic_block(f, "nrw_null");
+        let done_bb = self.context.append_basic_block(f, "nrw_done");
+        self.builder.position_at_end(entry);
+        let src = f.get_nth_param(0).unwrap().into_pointer_value();
+        let map = f.get_nth_param(1).unwrap().into_pointer_value();
+        // `head` receives the first copy; `slot` is the address the next copy is stored to (first
+        // `head`, then the tail field of the previous copy).
+        let head = self.builder.build_alloca(ptr_ty, "nrw_head").unwrap();
+        self.builder.store(head, ptr_ty.const_null());
+        let slot_var = self.builder.build_alloca(ptr_ty, "nrw_slotv").unwrap();
+        self.builder.store(slot_var, head);
+        self.builder.unconditional_branch(loop_bb);
+
+        self.builder.position_at_end(loop_bb);
+        let cur = self.builder.build_phi(ptr_ty, "nrw_cur").unwrap();
+        cur.add_incoming(&[(&src, entry)]);
+        let cur_p = cur.as_basic_value().into_pointer_value();
+        let slot = self.builder.load(ptr_ty, slot_var, "nrw_slot").into_pointer_value();
+        let pi = self.builder.ptr_to_int(cur_p, i64_ty, "nrw_p2i");
+        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nrw_isnull");
+        self.builder.conditional_branch(is_null, null_bb, nn_bb);
+
+        self.builder.position_at_end(null_bb);
+        self.builder.store(slot, ptr_ty.const_null());
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(nn_bb);
+        let found = self.builder.call(get_fn, &[map.into(), cur_p.into()], "nrw_found").try_as_basic_value().unwrap_basic().into_pointer_value();
+        let fi = self.builder.ptr_to_int(found, i64_ty, "nrw_fi");
+        let is_hit = self.builder.int_compare(inkwell::IntPredicate::NE, fi, i64_ty.const_zero(), "nrw_ishit");
+        self.builder.conditional_branch(is_hit, hit_bb, miss_bb);
+
+        self.builder.position_at_end(hit_bb);
+        self.emit_rc_retain_inline(found);
+        self.builder.store(slot, found);
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(miss_bb);
+        // Copy this record with every nested re-projected record field left null (`NrrpCtx` defers
+        // them), so the copy can enter the map before anything reachable from it is visited.
+        let saved_ctx = self.nrrp_ctx.replace(NrrpCtx { obj: cur_p.into(), map, deferred: Vec::new() });
+        let new = self.project_record_offsets(cur_p.into(), from, to).into_pointer_value();
+        let deferred = std::mem::replace(&mut self.nrrp_ctx, saved_ctx).map(|c| c.deferred).unwrap_or_default();
+        self.builder.call(ins_fn, &[map.into(), cur_p.into(), new.into()], "");
+        self.builder.store(slot, new);
+        let mut tail: Option<(String, Type)> = None;
+        for (k, src_fty, dst_fty) in deferred {
+            let Some((pf, pt)) = self.nullable_record_layouts(&src_fty, &dst_fty) else { continue };
+            if tail.is_none() && Self::nrrp_key(&pf, &pt) == key {
+                tail = Some((k, src_fty));
+                continue;
+            }
+            let raw = self.sealed_field_get(cur_p.into(), &k, from, &src_fty);
+            let w = self.nrrp_worker_fn(&pf, &pt);
+            let v = self.builder.call(w, &[raw.into(), map.into()], "nrw_field").try_as_basic_value().unwrap_basic();
+            let fp = self.nrrp_field_ptr(new, to, &k);
+            self.builder.store(fp, v);
+        }
+        match tail {
+            Some((k, src_fty)) => {
+                let fp = self.nrrp_field_ptr(new, to, &k);
+                self.builder.store(slot_var, fp);
+                let next = self.sealed_field_get(cur_p.into(), &k, from, &src_fty);
+                let back = self.builder.get_insert_block().unwrap();
+                self.builder.unconditional_branch(loop_bb);
+                cur.add_incoming(&[(&next, back)]);
+            }
+            None => {
+                self.builder.unconditional_branch(done_bb);
+            }
+        }
+
+        self.builder.position_at_end(done_bb);
+        let r = self.builder.load(ptr_ty, head, "nrw_ret");
+        self.builder.build_return(Some(&r)).unwrap();
+        if let Some(bb) = saved_bb {
+            self.builder.position_at_end(bb);
+        }
+        if let Some(loc) = saved_loc {
+            self.set_dbg_loc(loc);
+        }
+        f
+    }
+
+    /// Address of field `k`'s slot in a packed struct of layout `fields`.
+    fn nrrp_field_ptr(&mut self, obj: inkwell::values::PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>, k: &str) -> inkwell::values::PointerValue<'ctx> {
+        let (offset, _) = Self::sealed_field_layout(fields, k);
+        let i64_ty = self.context.i64_type();
+        unsafe { self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "nrw_fld_p") }
+    }
+
+    /// Inside a re-projection worker body: route a nested nullable-record field of another layout.
+    /// A field of the record being copied (`obj`) is DEFERRED (stored null now and filled by the
+    /// worker once the copy is in the map, returning `None` with the null to store); a field of a
+    /// record nested inside it is re-projected through the worker of its pair with the same map.
+    pub(crate) fn nrrp_ctx_field(&mut self, obj: BasicValueEnum<'ctx>, k: &str, src_fty: &Type, fty: &Type, raw: impl FnOnce(&mut Self) -> BasicValueEnum<'ctx>) -> Option<(BasicValueEnum<'ctx>, bool)> {
+        let ctx = self.nrrp_ctx.as_ref()?;
+        if Self::field_slot(fty).is_tagged() {
+            return None;
+        }
+        let map = ctx.map;
+        if ctx.obj == obj {
+            self.nrrp_ctx.as_mut().unwrap().deferred.push((k.to_string(), src_fty.clone(), fty.clone()));
+            let null = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
+            return Some((null.into(), false));
+        }
+        let (pf, pt) = self.nullable_record_layouts(src_fty, fty)?;
+        if !(Self::fields_mention_named(&pf) || Self::fields_mention_named(&pt)) {
+            return None;
+        }
+        let v = raw(self);
+        let w = self.nrrp_worker_fn(&pf, &pt);
+        let r = self.builder.call(w, &[v.into(), map.into()], "nrw_nested").try_as_basic_value().unwrap_basic();
+        Some((r, true))
     }
 
     fn conv_nullable_record_source(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type, src_repr: &lin_ir::repr::Repr, llvm_fn: inkwell::values::FunctionValue<'ctx>) -> BasicValueEnum<'ctx> {
@@ -1111,4 +1363,13 @@ impl<'ctx> Codegen<'ctx> {
         if val.get_type() == self.llvm_type(to_ty) { val } else { ptr_ty.const_null().into() }
     }
 
+}
+/// State of the cycle-safe deep re-projection worker whose body is being emitted (#501). `obj` is
+/// the source struct being copied; its nested re-projected record fields are collected in
+/// `deferred` (field, source type, target type) instead of being projected, so the worker can enter
+/// the copy into `map` first. `map` is the worker's source->copy map argument.
+pub(crate) struct NrrpCtx<'ctx> {
+    pub(crate) obj: BasicValueEnum<'ctx>,
+    pub(crate) map: inkwell::values::PointerValue<'ctx>,
+    pub(crate) deferred: Vec<(String, Type, Type)>,
 }
