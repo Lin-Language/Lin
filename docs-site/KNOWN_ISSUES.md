@@ -117,3 +117,20 @@ It does not crash or corrupt anything: the cost is memory proportional to what t
 thunk held, per caught fault, which only matters for long-running programs that catch many
 faults. A fault outside any async boundary exits the process, so nothing leaks there. The
 sound fix is landing pads in codegen; the options are written up in issue #439.
+
+## 5. OPEN — an `AnyVal` value is checked only for its own kind at a typed boundary
+
+Since ADR-143 (#536), an `AnyVal` value converted to a concrete type (`Int32`, `String`, a record,
+an array, a typed map, a function) is a checked unbox: a value of the wrong kind is a runtime
+fault (`an AnyVal value used as Int32 is String`) instead of its payload being reinterpreted. Two
+crossings are still unchecked:
+
+- **A union-typed slot.** An `AnyVal` passed where an `Int32 | String` is expected is not tested
+  against the union's members. A value of another kind is only caught where it is used.
+- **The elements of a boxed-element container.** `val xs: String[] = j["names"]` checks that the
+  value is an array, not that every element is a `String`; the same holds for the values of a
+  `{ String: V }` map and for record fields. A flat scalar array (`Int32[]`, `Float64[]`, ...) is
+  the exception: it is converted element by element, and a non-number faults.
+
+Decode a dynamic value whose shape is not known (`T.fromJson(v)`, an `Error` on a mismatch) before
+using it as a typed container.

@@ -2604,7 +2604,7 @@ trunc(3.0)    // 3.0
 Import:
 
 ```txt
-import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
+import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty, unwrapOr } from "std/object"
 ```
 
 > **Typed maps (`{ String: T }`).** Two groups of `std/object` ops relate to the typed
@@ -2816,6 +2816,28 @@ Returns a new typed map containing only the keys listed in `keys`. Keys not pres
 val m: { String: Int32 } = { "a": 1, "b": 2, "c": 3 }
 m.pick(["a", "c"])   // { "a": 1, "c": 3 }
 m.pick(["a", "x"])   // { "a": 1 }
+```
+
+---
+
+### unwrapOr
+
+```txt
+val unwrapOr: <T, D>(x: T | Error | Null, default: D) -> T | D
+```
+
+Collapses the failure arm of a fallible value: returns `x` when it is neither an `Error` nor `null`, otherwise `default`. `T` binds to the success type of a `T | Error`, `T | Null` or `T | Error | Null` value. Like [`get`](#get), the default's type `D` is independent, so the result is `T | D` (ADR-142):
+
+- a same-typed default collapses the union: `parsePort(s).unwrapOr(80)` is `Int32`, usable in arithmetic;
+- a `null` default keeps the value nullable: `parse(s).unwrapOr(null)` over an `Int32 | Error` is `Int32 | Null`;
+- a differently-typed default keeps both arms: `parse(s).unwrapOr("none")` is `Int32 | String`.
+
+Over an `AnyVal` receiver `T` is `AnyVal`, so the result is `AnyVal | D`. That is not assignable to a concrete type: narrow it with `match` (or decode it) first.
+
+```txt
+val port = parsePort(input).unwrapOr(8080)     // Int32
+val name = config["name"].unwrapOr("anon")     // String (config: { String: String })
+val v = parse(s).unwrapOr(null)                // Int32 | Null
 ```
 
 ---

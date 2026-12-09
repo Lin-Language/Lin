@@ -288,10 +288,11 @@ export val isNull = (x: AnyVal): Boolean =>
 // success value is returned when `x` is neither an `Error` nor `Null`, otherwise `default`.
 // @example val port: Int32 = parsePort(input).unwrapOr(8080)    // T | Error -> T
 // @example val name: String = config["name"].unwrapOr("anon")   // T | Null  -> T
+// @example val v = parse(s).unwrapOr(null)                    // Int32 | Error -> Int32 | Null
 // @param x        a `T | Error`, `T | Null` or `T | Error | Null` value.
-// @param default  the fallback returned for the `Error`/`Null` arms; must be a `T`.
-// @returns the success value, or `default`, typed `T`.
-export val unwrapOr = <T>(x: T | Error | Null, default: T): T =>
+// @param default  the fallback returned for the `Error`/`Null` arms; pins `D`.
+// @returns the success value, or `default`, typed `T | D` (just `T` when the default is a `T`).
+export val unwrapOr = <T, D>(x: T | Error | Null, default: D): T | D =>
   match x
     is Error => default
     is Null => default

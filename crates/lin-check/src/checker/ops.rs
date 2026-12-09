@@ -253,8 +253,12 @@ impl Checker {
 
         let result_type = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                let left_is_any = matches!(left_ty, Type::TypeVar(_));
-                let right_is_any = matches!(right_ty, Type::TypeVar(_));
+                // A union with an `AnyVal` member (`AnyVal | Int32`, an `unwrapOr` over an `AnyVal`
+                // receiver) is as dynamic as `AnyVal` itself (ADR-143).
+                let has_any = |t: &Type| matches!(t, Type::TypeVar(_))
+                    || matches!(t, Type::Union(ms) if ms.iter().any(|m| m.is_any_val()));
+                let left_is_any = has_any(&left_ty);
+                let right_is_any = has_any(&right_ty);
                 if op == BinOp::Add && (left_ty.is_string_ish() || right_ty.is_string_ish()) {
                     return Err(Diagnostic::error(
                         span,

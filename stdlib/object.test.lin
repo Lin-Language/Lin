@@ -861,6 +861,16 @@ val resultSuite = suite("std/object", [
     ]
   ),
 
+  test("unwrapOr with a null default is nullable", () =>
+    val missing = parsePort("").unwrapOr(null)
+    val present = parsePort("80").unwrapOr(null)
+    val m: Int32 | Null = missing
+    [
+      expect(m).toBe(null),
+      expect(present).toBe(8080)
+    ]
+  ),
+
   // ── predicate use in a filter callback ────────────────────────────────────
   test("isOk filters successes out of a mixed AnyVal array", () =>
     val xs: AnyVal = [

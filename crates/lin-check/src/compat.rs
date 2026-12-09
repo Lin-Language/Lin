@@ -325,8 +325,10 @@ fn compat_impl(
             let exact = value_is_exact(value_type, *value_sealed, exact_literal);
             target_fields.iter().all(|(key, target_ty)| {
                 match value_fields.get(key) {
-                    // Record fields are not converted either (ADR-093).
-                    Some(vt) if anyval_into_concrete(vt, target_ty, env) => false,
+                    // Record fields are not converted either (ADR-093). A record LITERAL's field is
+                    // the exception: the literal is built at the target's layout, so each field is a
+                    // fresh conversion, which is a checked unbox out of `AnyVal` (ADR-143).
+                    Some(vt) if !exact_literal && anyval_into_concrete(vt, target_ty, env) => false,
                     // Record fields are INVARIANT in their numeric type (ADR-104): a `{ "x": UInt8 }`
                     // aliased as `{ "x": Int32 }` would let the receiver write an out-of-range value.
                     Some(vt) if field_numeric_widened(vt, target_ty) => false,

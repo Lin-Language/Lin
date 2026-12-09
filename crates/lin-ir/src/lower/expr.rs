@@ -1517,8 +1517,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // than only marking `operand_ty` — is what makes codegen's `lv.is_pointer_value()`
                 // gate fire for `10 + obj["k"]`, where the literal `10` would otherwise reach the op
                 // as a raw scalar.
-                let left_dyn = matches!(left_ty, Type::TypeVar(_));
-                let right_dyn = matches!(right_ty, Type::TypeVar(_));
+                // A union with an `AnyVal` member (`AnyVal | Int32`) is a dynamic box too (ADR-143).
+                let is_dyn = |t: &Type| matches!(t, Type::TypeVar(_))
+                    || matches!(t, Type::Union(ms) if ms.iter().any(|m| m.is_any_val()));
+                let left_dyn = is_dyn(&left_ty);
+                let right_dyn = is_dyn(&right_ty);
                 if left_dyn || right_dyn {
                     let json = Type::TypeVar(u32::MAX);
                     // Box whichever side is concrete (NOT a TypeVar) into a Json `TaggedVal*`; a

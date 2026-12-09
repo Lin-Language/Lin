@@ -16278,8 +16278,13 @@ val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
       is T => cur["a"]
       else => -1
   else
-    val nx: T = arr[j]
-    scan(arr, j + 1, n, nx)
+    // ADR-143: an `AnyVal` element is narrowed to the record before it is bound to a `T` slot.
+    val e = arr[j]
+    match e
+      is T =>
+        val nx: T = e
+        scan(arr, j + 1, n, nx)
+      else => -2
 val once = (i: Int32): Int32 =>
   var arr: AnyVal = []
   push(arr, { "a": i, "b": 0 })
@@ -21706,8 +21711,13 @@ val scanProj = (arr: AnyVal, i: Int32, n: Int32, trip: Trip | Null): Int32 =>
       is Trip => trip["dep"]
       else => -1
   else
-    val cur: Trip = arr[i]
-    scanProj(arr, i + 1, n, cur)
+    // ADR-143: an `AnyVal` element is narrowed to the record before it is bound to a `Trip` slot.
+    val e = arr[i]
+    match e
+      is Trip =>
+        val cur: Trip = e
+        scanProj(arr, i + 1, n, cur)
+      else => -2
 val build = (): Int32 =>
   var arr: AnyVal = []
   arr.push({ "id": "a", "dep": 7 })
@@ -22641,13 +22651,20 @@ val mk = (): AnyVal => { "listeners": {  }, "n": 0 }
 val readVia = (m: { String: Int32 }, k: String): Int32 =>
   get(m, k, -1)
 
+type Listeners = { String: Int32 }
+
 val main = (): Null =>
   val b = mk()
   b["listeners"]["tick"] = 1
-  // present key via the typed-map parameter (object → map materialize)
-  print("present=${toString(readVia(b["listeners"], "tick"))}")
-  // ABSENT key — this is the call that used to hang forever
-  print("absent=${toString(readVia(b["listeners"], "zzz"))}")
+  // ADR-143: an `AnyVal` field is narrowed to the typed map (object → map materialize) first.
+  val l = b["listeners"]
+  match l
+    is Listeners =>
+      // present key via the typed-map parameter
+      print("present=${toString(readVia(l, "tick"))}")
+      // ABSENT key — this is the call that used to hang forever
+      print("absent=${toString(readVia(l, "zzz"))}")
+    else => print("not a map")
 
 main()
 "#;
@@ -32130,8 +32147,13 @@ val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
       is T => cur["a"]
       else => -1
   else
-    val nx: T = arr[j]
-    scan(arr, j + 1, n, nx)
+    // ADR-143: an `AnyVal` element is narrowed to the record before it is bound to a `T` slot.
+    val e = arr[j]
+    match e
+      is T =>
+        val nx: T = e
+        scan(arr, j + 1, n, nx)
+      else => -2
 val once = (i: Int32): Int32 =>
   var arr: AnyVal = []
   push(arr, { "a": i, "b": 0 })
@@ -49037,7 +49059,8 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
-/// ADR-142: `unwrapOr` returns the success type `T`; a default of another type is a compile error.
+/// ADR-142: `unwrapOr` is `<T, D>(T | Error | Null, D): T | D`, so its result is the success type when the default
+/// is a `T`, and `T | D` otherwise (a `null` default gives `T | Null`, as before the retyping).
 #[test]
 fn test_unwrapor_is_typed_as_the_success_type() {
     let src = r#"import { print } from "std/io"
@@ -49049,16 +49072,119 @@ val n = parse("1").unwrapOr(9)
 val d = parse("2").unwrapOr(9)
 val s = m["b"].unwrapOr("anon")
 val j: AnyVal = 5
+val w = parse("2").unwrapOr("none")
 print(toString(n + d))
 print(s)
 print(toString(j.unwrapOr(0)))
+print(toString(w))
 "#;
-    assert_eq!(run(src), vec!["10", "anon", "5"]);
+    assert_eq!(run(src), vec!["10", "anon", "5", "none"]);
     let err = run_expect_err(r#"import { unwrapOr, error } from "std/object"
 val parse = (s: String): Int32 | Error => if s == "1" then 1 else error("bad")
-val n = parse("2").unwrapOr("none")
+val n: Int32 = parse("2").unwrapOr("none")
 "#);
-    assert!(err.contains("Argument 1 has type"), "expected a mismatch on the default's type: {err}");
+    assert!(err.contains("Int32 | String"), "expected the result to be typed Int32 | String: {err}");
+}
+
+/// ADR-142 review (u1): a `null` default binds `D` to `Null`, so `parse(s).unwrapOr(null)` over an
+/// `Int32 | Error` is an `Int32 | Null` (it compiled and printed `null` before the retyping, and must again).
+#[test]
+fn test_unwrapor_with_a_null_default_is_nullable() {
+    let src = r#"import { print } from "std/io"
+import { unwrapOr, error } from "std/object"
+val parse = (s: String): Int32 | Error => if s == "x" then error("bad") else 3
+val a = parse("x").unwrapOr(null)
+val b = parse("y").unwrapOr(null)
+print(a)
+print(b)
+val c: Int32 | Null = a
+print(c)
+"#;
+    assert_eq!(run(src), vec!["null", "3", "null"]);
+}
+
+/// ADR-142 review (u7, u8): over an `AnyVal` receiver `unwrapOr`'s result is `AnyVal | D`. Into an `Int32`
+/// slot with an `Int32` default that is a checked unbox (ADR-143), so a `String` behind the key is a clear
+/// runtime fault (it used to be read as an integer, then segfault); into a `String` slot with an `Int32`
+/// default it is a compile error, because the default's arm is not a `String`.
+#[test]
+fn test_unwrapor_over_anyval_does_not_launder_into_a_concrete_slot() {
+    let e = run_expecting_fault(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+import { range, for } from "std/iter"
+val run = (j: AnyVal) =>
+  val b: Int32 = j["b"].unwrapOr(5)
+  print(b * 2)
+  var t = 0
+  range(0, 3).for(i =>
+    t = t + j["b"].unwrapOr(1))
+  print(t)
+  val a: Int32 = j["a"].unwrapOr(5)
+  print(a * 2)
+run({ "a": "str", "b": 41 })
+"#);
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+    let out = run_failing_binary_stdout(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+import { range, for } from "std/iter"
+val run = (j: AnyVal) =>
+  val b: Int32 = j["b"].unwrapOr(5)
+  print(b * 2)
+  var t = 0
+  range(0, 3).for(i =>
+    t = t + j["b"].unwrapOr(1))
+  print(t)
+  val a: Int32 = j["a"].unwrapOr(5)
+  print(a * 2)
+run({ "a": "str", "b": 41 })
+"#);
+    assert_eq!(out, "82\n123\n");
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+val run = (j: AnyVal) =>
+  val q: String = j["b"].unwrapOr(5)
+  print(q)
+run({ "a": "str", "b": 41 })
+"#);
+    assert!(err.contains("AnyVal | Int32"), "expected the AnyVal | Int32 result to be rejected: {err}");
+}
+
+/// Build `src`, run it expecting a runtime fault, and return its STDOUT (what it printed before the fault).
+fn run_failing_binary_stdout(src: &str) -> String {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&path, src).unwrap();
+    let c = lin_cmd().args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let out = std::process::Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(!out.status.success(), "expected a runtime fault");
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// ADR-143 (#536, u9): an `AnyVal` value crossing into a concretely typed slot (a parameter, an
+/// annotated `val`, a generic bound to `AnyVal` returned into an `Int32`) is a checked unbox: a value of the
+/// wrong kind is a clear runtime fault instead of its payload being read as an integer.
+#[test]
+fn test_anyval_into_a_typed_slot_is_a_checked_unbox() {
+    let prelude = "import { print } from \"std/io\"\nval dbl = (x: Int32): Int32 => x * 2\nval id = <T>(x: T, d: T): T => x\n";
+    let e = run_expecting_fault(&format!("{prelude}val run = (j: AnyVal) =>\n  print(dbl(j[\"a\"]))\nrun({{ \"a\": \"str\" }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val run = (j: AnyVal) =>\n  val b: Int32 = id(j[\"a\"], 5)\n  print(b * 2)\nrun({{ \"a\": \"str\" }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val s = (x: String): String => x\nval run = (j: AnyVal) =>\n  print(s(j[\"a\"]))\nrun({{ \"a\": 41 }})\n"));
+    assert!(e.contains("AnyVal value used as String is Int32"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val run = (j: AnyVal) =>\n  print(dbl(j[\"missing\"]))\nrun({{ \"a\": 1 }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is Null"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val b8 = (x: UInt8): UInt8 => x\nval run = (j: AnyVal) =>\n  print(b8(j[\"a\"]))\nrun({{ \"a\": 300 }})\n"));
+    assert!(e.contains("AnyVal value used as UInt8 is the integer 300"), "{e}");
+    // The valid encodings still convert: another integer width that fits, an integer into a float, a
+    // packed record into an object type.
+    let ok = run(&format!("{prelude}val f = (x: Float64): Float64 => x\nval i64 = (x: Int64): Int64 => x\nval b8 = (x: UInt8): UInt8 => x\nval run = (j: AnyVal) =>\n  print(dbl(j[\"a\"]))\n  print(f(j[\"a\"]))\n  print(i64(j[\"a\"]))\n  print(b8(j[\"a\"]))\n  print(f(j[\"f\"]))\nrun({{ \"a\": 21, \"f\": 1.5 }})\n"));
+    assert_eq!(ok, vec!["42", "21.0", "21", "21", "1.5"]);
 }
 
 /// ADR-142: a generic predicate passed to a combinator inside a generic body is instantiated in each

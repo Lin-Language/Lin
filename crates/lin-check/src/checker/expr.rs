@@ -1071,6 +1071,13 @@ impl Checker {
                 Type::flatten_union(vec![(**val_ty).clone(), Type::Null])
             }
             Type::Null => Type::Null,
+            // Indexing an `AnyVal` reads an `AnyVal` (ADR-143): a fresh inference variable here was
+            // later unified with whatever the read was used as (`unwrapOr(5)` bound it to `Int32`),
+            // so a dynamic value was statically typed as a concrete one with nothing checking it.
+            // The trusted stdlib keeps the inference variable: its wrappers rebuild typed records
+            // and maps from the runtime's `AnyVal` results (`"headers": r["headers"]`), which the
+            // record-field and `AnyVal -> { K: V }` rules would otherwise reject.
+            Type::TypeVar(n) if *n == u32::MAX && !self.lenient_json => Type::TypeVar(u32::MAX),
             Type::TypeVar(_) => self.env.fresh_type_var(),
             Type::Union(variants) => {
                 // Peel Null out, compute result type for the non-null variants, then add Null back.
@@ -1494,6 +1501,13 @@ impl Checker {
                 Type::flatten_union(vec![(**val_ty).clone(), Type::Null])
             }
             Type::Null => Type::Null,
+            // Indexing an `AnyVal` reads an `AnyVal` (ADR-143): a fresh inference variable here was
+            // later unified with whatever the read was used as (`unwrapOr(5)` bound it to `Int32`),
+            // so a dynamic value was statically typed as a concrete one with nothing checking it.
+            // The trusted stdlib keeps the inference variable: its wrappers rebuild typed records
+            // and maps from the runtime's `AnyVal` results (`"headers": r["headers"]`), which the
+            // record-field and `AnyVal -> { K: V }` rules would otherwise reject.
+            Type::TypeVar(n) if *n == u32::MAX && !self.lenient_json => Type::TypeVar(u32::MAX),
             Type::TypeVar(_) => self.env.fresh_type_var(),
             Type::Union(variants) => {
                 // A Named alias resolving to a union (e.g. `type Ast = Num | BinOp`). Mirror the

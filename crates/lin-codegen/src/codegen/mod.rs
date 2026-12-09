@@ -3621,6 +3621,15 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 }
                                 let src_repr = func.repr_of(*src);
+                                // ADR-143 (#536): an `AnyVal` box (or an unresolved type variable, which
+                                // after monomorphisation is a dynamic box too) crossing into a concrete slot is a
+                                // CHECKED unbox: a value of the wrong kind is a runtime fault, never a
+                                // reinterpretation of its payload.
+                                if Self::is_dynamic_source(from_ty)
+                                    && matches!(src_repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown)
+                                {
+                                    self.emit_anyval_expect(sv, to_ty);
+                                }
                                 let result = self.compile_ir_coerce_with_repr(sv, from_ty, to_ty, &src_repr, llvm_fn);
                                 // Checker: a crossing the table calls the identity must not change the
                                 // value. `LIN_CONV_TRACE=1` lists the cases where the cascade does more

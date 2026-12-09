@@ -374,6 +374,91 @@ pub unsafe extern "C" fn lin_tagged_int_fits(p: *const u8, kind: u32) -> u8 {
     (v >= lo && v <= hi) as u8
 }
 
+/// What an `AnyVal` value must be to cross into a concretely typed slot (ADR-143, #536). The
+/// generated code tests the target's primary tag inline and only calls [`lin_anyval_expect`] when
+/// that test fails, so these codes name the slow-path rule, not the tag.
+pub const ANYVAL_EXPECT_INT8: u32 = 0;
+pub const ANYVAL_EXPECT_INT16: u32 = 1;
+pub const ANYVAL_EXPECT_INT32: u32 = 2;
+pub const ANYVAL_EXPECT_INT64: u32 = 3;
+pub const ANYVAL_EXPECT_UINT8: u32 = 4;
+pub const ANYVAL_EXPECT_UINT16: u32 = 5;
+pub const ANYVAL_EXPECT_UINT32: u32 = 6;
+pub const ANYVAL_EXPECT_UINT64: u32 = 7;
+pub const ANYVAL_EXPECT_INT_LIT: u32 = 8;
+pub const ANYVAL_EXPECT_FLOAT: u32 = 9;
+pub const ANYVAL_EXPECT_BOOL: u32 = 10;
+pub const ANYVAL_EXPECT_STRING: u32 = 11;
+pub const ANYVAL_EXPECT_ARRAY: u32 = 12;
+pub const ANYVAL_EXPECT_OBJECT: u32 = 13;
+pub const ANYVAL_EXPECT_FUNCTION: u32 = 14;
+
+/// The Lin kind of a boxed value, for the `AnyVal` boundary fault message.
+fn anyval_kind_name(tag: u8) -> &'static str {
+    match tag {
+        TAG_NULL => "Null",
+        TAG_BOOL => "Boolean",
+        TAG_INT8 => "Int8",
+        TAG_INT16 => "Int16",
+        TAG_INT32 => "Int32",
+        TAG_INT64 => "Int64",
+        TAG_UINT8 => "UInt8",
+        TAG_UINT16 => "UInt16",
+        TAG_UINT32 => "UInt32",
+        TAG_UINT64 => "UInt64",
+        TAG_FLOAT32 => "Float32",
+        TAG_FLOAT64 => "Float64",
+        TAG_STR => "String",
+        TAG_ARRAY => "an array",
+        TAG_OBJECT | TAG_MAP | TAG_RECORD | TAG_SUMNODE => "an object",
+        TAG_FUNCTION => "a function",
+        TAG_PROMISE => "a Promise",
+        TAG_STREAM => "a Stream",
+        TAG_SHARED => "a Shared value",
+        _ => "an opaque value",
+    }
+}
+
+/// The slow path of the checked `AnyVal` -> concrete boundary (ADR-143, #536). Returns when the
+/// boxed value `p` is a valid `expect` value even though its tag is not the target's primary tag
+/// (an integer of another width that fits, any number for a float, a packed record for an
+/// object); otherwise raises a runtime fault naming the target type `expected` and the value's
+/// actual kind. It never reinterprets the payload. `lit` is the value an `IntLit` target accepts.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_anyval_expect(p: *const u8, expect: u32, lit: i64, expected: *const crate::string::LinString) {
+    let tag = if p.is_null() { TAG_NULL } else { (*(p as *const TaggedVal)).tag };
+    let ok = match expect {
+        ANYVAL_EXPECT_INT8..=ANYVAL_EXPECT_UINT64 => lin_tagged_int_fits(p, expect) != 0,
+        ANYVAL_EXPECT_INT_LIT => lin_tagged_int_is(p, lit) != 0,
+        ANYVAL_EXPECT_FLOAT => is_int_tag(tag) || tag == TAG_FLOAT32 || tag == TAG_FLOAT64,
+        ANYVAL_EXPECT_BOOL => tag == TAG_BOOL,
+        ANYVAL_EXPECT_STRING => tag == TAG_STR,
+        ANYVAL_EXPECT_ARRAY => tag == TAG_ARRAY,
+        ANYVAL_EXPECT_OBJECT => matches!(tag, TAG_OBJECT | TAG_MAP | TAG_RECORD | TAG_SUMNODE),
+        ANYVAL_EXPECT_FUNCTION => tag == TAG_FUNCTION,
+        _ => true,
+    };
+    if ok {
+        return;
+    }
+    let name = if expected.is_null() {
+        "the expected type"
+    } else {
+        let s = std::slice::from_raw_parts((*expected).data.as_ptr(), (*expected).len as usize);
+        std::str::from_utf8_unchecked(s)
+    };
+    let actual = if is_int_tag(tag) && !matches!(expect, ANYVAL_EXPECT_FLOAT | ANYVAL_EXPECT_BOOL | ANYVAL_EXPECT_STRING
+        | ANYVAL_EXPECT_ARRAY | ANYVAL_EXPECT_OBJECT | ANYVAL_EXPECT_FUNCTION)
+    {
+        format!("the integer {}", crate::decode::num_as_i128(tag, (*(p as *const TaggedVal)).payload))
+    } else {
+        anyval_kind_name(tag).to_string()
+    };
+    crate::fault::runtime_fault(&format!(
+        "Runtime error: an AnyVal value used as {name} is {actual} (check it with `match v is {name}` first)"
+    ));
+}
+
 /// Is the value boxed in `p` the integer `lit`? For an integer-literal field type (`IntLit(n)`),
 /// which accepts only that value.
 #[no_mangle]
