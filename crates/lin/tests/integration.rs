@@ -4928,6 +4928,26 @@ print(toString(countMatching(["a", "b", "a"], s => s == "a")))
 }
 
 #[test]
+fn test_imported_generic_self_tail_call_swapping_callbacks() {
+    // Regression: an exported generic that tail-calls ITSELF with its callbacks swapped
+    // failed to build from another module (LLVM verifier error: PHI operand type mismatch),
+    // because the re-homed self-reference stayed a call to the boxed original.
+    let dir = std::env::temp_dir().join(format!("lin_swapcb_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"),
+        "export val go = <T>(f: (T) => T, g: (T) => T, n: Int32, acc: T): T =>\n  \
+           if n <= 0 then acc else go(g, f, n - 1, f(acc))\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ go }} from "{}/lib"
+print(toString(go(x => x + 1, x => x * 2, 3, 1)))
+"#, dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["5"]);
+}
+
+#[test]
 fn test_imported_type_used_in_annotation() {
     // An exported `type` decl can be imported and used in type position in a dependent
     // module — covering a plain object type, an aliased import (`as`), and a generic type.

@@ -1926,6 +1926,24 @@ fn rehome_import_binding(
     state.next_slot += 1;
     state.rehome_binding_cache.insert(key, fresh);
     let span = lin_common::Span::dummy();
+    if !foreign {
+        // A re-homed reference to a sibling that is itself generic must stay a generic call in the
+        // importer so the fixpoint specialises it at this body's concrete types; left as a plain
+        // Named call it would run the boxed original against unboxed arguments.
+        if let Some(func) = state.imports.get(origin_path).and_then(|m| find_exported_fn(m, name, None)) {
+            if let TypedExpr::Function { params, .. } = &func {
+                if params.iter().any(|p| mentions_generic_tv(&p.ty)) {
+                    let mut m = 0usize;
+                    max_slot_expr(&func, &mut m);
+                    state.next_slot = state.next_slot.max(m + 1);
+                    state.generics.insert(
+                        fresh,
+                        GenericFn { name: name.to_string(), func, origin: Some(origin_path.to_string()) },
+                    );
+                }
+            }
+        }
+    }
     if foreign {
         state.rehomed_imports.push(TypedStmt::ForeignImport {
             path: "lin-runtime".to_string(),
