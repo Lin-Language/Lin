@@ -49647,6 +49647,43 @@ print(acc)
     }
 }
 
+/// #538 review: the same `Named | Null` field bound by destructuring a function PARAMETER, by a bare
+/// destructuring lambda, and by a match over a boxed union scrutinee, merged through an `if` with a
+/// fresh `Node | Null`. Under ASan with leak detection.
+#[test]
+fn test_param_lambda_and_union_match_destructured_recursive_field_through_if_merge() {
+    let pre = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+type Node = { "v": Int32, "next": Node | Null }
+val head: Node = { "v": 0, "next": { "v": 1, "next": null } }
+val mk = (i: Int32): Node | Null => { "v": i, "next": null }
+"#;
+    let param = format!("{pre}val f = ({{ next }}: Node, i: Int32) => if i % 2 == 0 then next else mk(i)
+range(0, 4).for(i =>
+  val a = f(head, i)
+  print(if a == null then 0 else a[\"v\"]))
+");
+    let lambda = format!("{pre}range(0, 4).for(i =>
+  val xs = [head].map({{ next }} => if i % 2 == 0 then next else mk(i))
+  val a = xs[0]
+  print(if a == null then 0 else a[\"v\"]))
+");
+    let union_match = format!("{pre}val f = (n: Node | String, i: Int32) =>
+  match n
+    is {{ \"next\": nx }} => if i % 2 == 0 then nx else mk(i)
+    else => null
+range(0, 4).for(i =>
+  val a = f(head, i)
+  print(if a == null then 0 else a[\"v\"]))
+");
+    for src in [&param, &lambda, &union_match] {
+        if let Some(output) = run_asan_case(src, true, true) {
+            assert_eq!(output, vec!["1", "1", "1", "3"]);
+        }
+        assert_eq!(run(src), vec!["1", "1", "1", "3"]);
+    }
+}
+
 /// #539: array patterns over a boxed scrutinee (`AnyVal`, `String[]`, a record array) with `_` and
 /// `...rest` elements. An element read at a concrete heap type is a fresh +1 (the owned box's payload),
 /// not a borrow, and a record element is not retained twice. Checked under ASan's leak detector.

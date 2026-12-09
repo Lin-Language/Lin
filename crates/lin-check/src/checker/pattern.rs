@@ -727,6 +727,7 @@ impl Checker {
                             format!("Cannot destructure non-object type {}", ty),
                         ));
                     };
+                    let field_ty = self.unroll_named_nullable_record(field_ty);
 
                     self.bind_pattern(&field.pattern, &field_ty, mutable)?;
                 }
