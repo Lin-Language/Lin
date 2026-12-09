@@ -529,33 +529,43 @@ pub unsafe extern "C" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sptr: *mu
     (*arr).len = len + 1;
 }
 
+/// A fresh empty 0xFD array of the given descriptors with room for `count` pointers. The
+/// `lin_sealed_ptr_array_alloc_with` sanity cap applies to its initial capacity only, so a larger
+/// real count grows the spine afterwards.
+unsafe fn sealed_ptr_array_with_room(count: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
+    let out = lin_sealed_ptr_array_alloc_with(count.min(1_000_000), named_desc, heap_desc);
+    if count > (*out).cap {
+        (*out).data = realloc((*out).data as *mut u8, ptr_array_data_layout((*out).cap), (8 * count) as usize) as *mut LinArrayElem;
+        (*out).cap = count;
+    }
+    out
+}
+
 /// Copy elements `[start, end)` of a pointer-backed (0xFD) record array into a fresh 0xFD array of
-/// the same element descriptor: one spine allocation, a pointer `memcpy`, and one retain per record
-/// (immortal counts are left alone). Records are reference types, so the copy shares the records.
+/// the same element descriptor: one spine allocation, a pointer `memcpy`, and one retain per record.
+/// Records are reference types, so the copy shares the records.
 unsafe fn sealed_ptr_array_copy_range(src: *const LinArray, start: u64, end: u64) -> *mut LinArray {
     let count = end - start;
-    let out = alloc(array_layout()) as *mut LinArray;
-    (*out).refcount = 1;
-    (*out).elem_tag = SEALED_PTR_ARRAY_TAG;
-    (*out)._pad3 = [0; 3];
-    (*out).len = count;
-    let cap = count.max(4);
-    (*out).cap = cap;
-    (*out).data = alloc(ptr_array_data_layout(cap)) as *mut LinArrayElem;
-    (*out).elem_stride = 8;
-    (*out).elem_desc = (*src).elem_desc;
-    (*out).elem_named_desc = (*src).elem_named_desc;
+    let out = sealed_ptr_array_with_room(count, (*src).elem_named_desc, (*src).elem_desc);
     let from = ((*src).data as *const *mut u8).add(start as usize);
     let to = (*out).data as *mut *mut u8;
     std::ptr::copy_nonoverlapping(from, to, count as usize);
     for i in 0..count as usize {
-        let rec = *to.add(i);
-        if !rec.is_null() {
-            let rc = rec as *mut u32;
-            if *rc < crate::string::IMMORTAL_RC {
-                *rc += 1;
-            }
-        }
+        crate::memory::lin_rc_retain(*to.add(i) as *mut u32);
+    }
+    (*out).len = count;
+    out
+}
+
+/// Copy elements `[start, end)` of a packed (0xFE) record array into a fresh mutable 0xFD array,
+/// materialising one standalone record per element.
+unsafe fn sealed_packed_array_copy_range(src: *const LinArray, start: u64, end: u64) -> *mut LinArray {
+    let out = sealed_ptr_array_with_room(end - start, (*src).elem_named_desc, crate::sealed::build_heap_desc_from_named_desc((*src).elem_named_desc));
+    for i in start..end {
+        let boxed = lin_array_get_tagged(src, i as i64);
+        let rec = (*(boxed as *const crate::tagged::TaggedVal)).payload as *mut u8;
+        lin_sealed_ptr_array_push(out, rec);
+        crate::tagged::lin_tagged_release(boxed as *mut u8);
     }
     out
 }
@@ -577,18 +587,15 @@ pub unsafe extern "C" fn lin_sealed_ptr_array_from_tagged_records(src: *const Li
             return std::ptr::null_mut();
         }
         let rec = (*tv).payload as *const u8;
-        if rec.is_null() || *(rec.add(16) as *const *const u8) != named_desc {
+        if rec.is_null() || !crate::sealed::named_desc_same(*(rec.add(16) as *const *const u8), named_desc) {
             return std::ptr::null_mut();
         }
     }
-    let out = lin_sealed_ptr_array_alloc(len as u64, named_desc);
+    let out = sealed_ptr_array_with_room(len as u64, named_desc, crate::sealed::build_heap_desc_from_named_desc(named_desc));
     let to = (*out).data as *mut *mut u8;
     for i in 0..len {
         let rec = (*((*src).data.add(i) as *const TaggedVal)).payload as *mut u8;
-        let rc = rec as *mut u32;
-        if *rc < crate::string::IMMORTAL_RC {
-            *rc += 1;
-        }
+        crate::memory::lin_rc_retain(rec as *mut u32);
         *to.add(i) = rec;
     }
     (*out).len = len as u64;
@@ -1734,11 +1741,15 @@ pub unsafe extern "C-unwind" fn lin_array_slice_dyn(arr: *const u8, start: i64, 
     };
     let out: *mut LinArray = match (*lin_arr).elem_tag {
         0xFF => lin_array_slice_tagged(lin_arr, start, end),
-        SEALED_PTR_ARRAY_TAG => {
+        SEALED_PTR_ARRAY_TAG | SEALED_ARRAY_TAG => {
             let len = (*lin_arr).len as i64;
             let start = start.max(0).min(len);
             let end = end.max(start).min(len);
-            sealed_ptr_array_copy_range(lin_arr, start as u64, end as u64)
+            if (*lin_arr).elem_tag == SEALED_PTR_ARRAY_TAG {
+                sealed_ptr_array_copy_range(lin_arr, start as u64, end as u64)
+            } else {
+                sealed_packed_array_copy_range(lin_arr, start as u64, end as u64)
+            }
         }
         TAG_INT32 => lin_flat_array_slice_i32(lin_arr, start, end),
         TAG_INT64 => lin_flat_array_slice_i64(lin_arr, start, end),
@@ -2008,7 +2019,14 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
             let len = (*src).len as usize;
             let from = (*src).data as *const *mut u8;
             for i in 0..len {
-                lin_sealed_ptr_array_push(out, *from.add(i));
+                let sptr = *from.add(i);
+                if sptr.is_null() {
+                    let boxed = lin_array_get_tagged(src, i as i64);
+                    lin_push_dyn(out, boxed as *const TaggedVal);
+                    lin_tagged_release(boxed as *mut u8);
+                } else {
+                    lin_sealed_ptr_array_push(out, sptr);
+                }
             }
         }
         SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG => {
@@ -3296,4 +3314,30 @@ pub unsafe extern "C-unwind" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: 
         (*out).len = (i + 1) as u64;
     }
     out
+}
+
+#[cfg(test)]
+mod sealed_ptr_copy_tests {
+    use super::*;
+
+    #[test]
+    fn slice_range_shares_and_retains_records() {
+        static DESC: [u64; 8] = [0; 8];
+        unsafe {
+            let desc = DESC.as_ptr() as *const u8;
+            let mut recs = [[1u32; 8], [1u32; 8], [crate::string::IMMORTAL_RC; 8]];
+            let src = lin_sealed_ptr_array_alloc(4, desc);
+            for r in recs.iter_mut() {
+                (*src).len += 1;
+                *((*src).data as *mut *mut u8).add((*src).len as usize - 1) = r.as_mut_ptr() as *mut u8;
+            }
+            let out = sealed_ptr_array_copy_range(src, 1, 3);
+            assert_eq!((*out).len, 2);
+            assert_eq!((*out).elem_tag, SEALED_PTR_ARRAY_TAG);
+            assert_eq!(recs[0][0], 1);
+            assert_eq!(recs[1][0], 2);
+            assert_eq!(recs[2][0], crate::string::IMMORTAL_RC);
+            assert_eq!(*((*out).data as *const *mut u8), recs[1].as_mut_ptr() as *mut u8);
+        }
+    }
 }
