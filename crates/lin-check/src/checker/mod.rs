@@ -12,7 +12,7 @@ mod call;
 mod expr;
 mod function;
 mod helpers;
-pub use helpers::weak_anyval_bind;
+pub use helpers::{dynamic_container_record_item_bind, weak_anyval_bind};
 mod intrinsics;
 mod ops;
 mod pattern;

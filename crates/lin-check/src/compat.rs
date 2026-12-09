@@ -360,6 +360,12 @@ fn compat_impl(
             let dynamic_sig = |ps: &Vec<Type>, r: &Type| {
                 ps.iter().all(|p| matches!(p, Type::TypeVar(_))) && matches!(r, Type::TypeVar(_))
             };
+            // A function value is not converted (no wrapper is built around it), so a value
+            // returning `AnyVal` cannot stand in for one returning a concrete type: the caller
+            // would read the returned box as that type (ADR-143, #536). A type variable still unifies.
+            if anyval_into_concrete(vr, tr, env) {
+                return false;
+            }
             if vp.len() == tp.len() && (dynamic_sig(tp, tr) || dynamic_sig(vp, vr)) {
                 return true;
             }
@@ -454,6 +460,12 @@ fn compat_impl(
 /// True when `t` (unfolding non-generic `Named` aliases and union variants) is or contains the
 /// dynamic `AnyVal` wildcard (`TypeVar(MAX)`). With `any_typevar`, ANY `TypeVar` counts (used for
 /// the target side, where a generic/inference variable is as permissive as `AnyVal`).
+/// True when `t` is (or is a union / alias with a member that is) `AnyVal` or any other type
+/// variable: a slot of that type holds the box itself, so nothing is converted into it.
+pub fn mentions_anyval_or_typevar(t: &Type, env: Option<&TypeEnv>) -> bool {
+    mentions_anyval(t, env, true, 0)
+}
+
 fn mentions_anyval(t: &Type, env: Option<&TypeEnv>, any_typevar: bool, depth: usize) -> bool {
     if depth > 16 {
         return true;

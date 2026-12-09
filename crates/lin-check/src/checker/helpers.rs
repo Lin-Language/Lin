@@ -282,6 +282,32 @@ pub fn weak_anyval_bind(pattern: &Type, actual: &Type, subs: &mut std::collectio
     }
 }
 
+/// A dynamic `AnyVal` container argument for a `T[]` param binds `T = AnyVal` (the tagged runtime
+/// path), but when another argument fills a bare `T` param with an anonymous, unsealed record
+/// (`push(adj[i], { "to": j, "w": w })` with `adj` an `AnyVal`), `T` binds to that record instead.
+/// A boxed record array has the same representation as the tagged array the `AnyVal` holds, so the
+/// container crosses with only the checked `AnyVal -> Rec[]` unbox (ADR-143), no copy, and the call
+/// specialises at the record (`push$Obj_...`) instead of boxing every element (`lin_push_dyn`).
+/// Sealed / named records and scalars keep `AnyVal`: their arrays are laid out differently, so the
+/// crossing would copy the container and lose writes. Runs after `weak_anyval_bind`, in the checker
+/// and the monomorphizer alike, so both agree on `T`.
+pub fn dynamic_container_record_item_bind(params: &[Type], args: &[Type], subs: &mut std::collections::HashMap<u32, Type>) {
+    for (p, a) in params.iter().zip(args.iter()) {
+        let Type::Array(elem) = p else { continue };
+        let Type::TypeVar(id) = **elem else { continue };
+        if !is_quantified_tv(elem) || !a.is_any_val() || !subs.get(&id).is_some_and(|b| b.is_any_val()) {
+            continue;
+        }
+        let item = params.iter().zip(args.iter()).find_map(|(p2, a2)| match (p2, a2) {
+            (Type::TypeVar(i2), Type::Object { sealed: false, name: None, fields }) if *i2 == id && !fields.is_empty() => Some(a2),
+            _ => None,
+        });
+        if let Some(item) = item {
+            subs.insert(id, item.clone());
+        }
+    }
+}
+
 /// True for a QUANTIFIED generic type parameter (`TypeVar` in the ≥9001 range, excluding the
 /// `AnyVal` wildcard) — the only TypeVars a function's own `<K, V>` params resolve into.
 pub(crate) fn is_quantified_tv(ty: &Type) -> bool {

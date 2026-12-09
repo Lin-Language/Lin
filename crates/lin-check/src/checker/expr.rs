@@ -208,13 +208,157 @@ impl Checker {
             self.dynamic_literal = false;
             return r;
         }
-        if self.in_tail_position && !Self::inherits_tail_position(expr) {
+        let r = if self.in_tail_position && !Self::inherits_tail_position(expr) {
             self.in_tail_position = false;
             let r = self.check_expr_node(expr, expected);
             self.in_tail_position = true;
-            return r;
+            r
+        } else {
+            self.check_expr_node(expr, expected)
+        };
+        Ok(self.coerce_literal_dynamic_parts(r?, expected))
+    }
+
+    /// ADR-143: a record or array LITERAL checked against a concrete target is built fresh, so an
+    /// `AnyVal` value written into a concretely typed field or element is converted there. Each such
+    /// part is wrapped in a `Coerce` from the dynamic type to the slot type, which lowering emits as
+    /// the checked unbox (`lin_anyval_expect`); the literal's own type is updated to match. Recurses
+    /// into nested literals and through block tails and `if` / `match` branches. Anything that is
+    /// not a literal is returned unchanged.
+    pub(crate) fn coerce_literal_dynamic_parts(&self, typed: TypedExpr, target: &Type) -> TypedExpr {
+        self.coerce_literal_go(typed, target, 0)
+    }
+
+    /// `target` with a parameterless `Named` alias unfolded, and a union narrowed to its only member
+    /// of the literal's shape (`P | Null` for a record literal). `None` when there is no single one.
+    fn literal_target_shape(&self, target: &Type, want_object: bool, depth: usize) -> Option<Type> {
+        if depth > 8 {
+            return None;
         }
-        self.check_expr_node(expr, expected)
+        match target {
+            Type::Named(n) => match self.env.lookup_type(n) {
+                Some(decl) if decl.params.is_empty() => self.literal_target_shape(&decl.body.clone(), want_object, depth + 1),
+                _ => None,
+            },
+            Type::Object { .. } | Type::Map { .. } if want_object => Some(target.clone()),
+            Type::Array(_) | Type::FixedArray(_) if !want_object => Some(target.clone()),
+            Type::Union(ms) => {
+                let mut found = ms.iter().filter_map(|m| self.literal_target_shape(m, want_object, depth + 1));
+                let first = found.next()?;
+                found.next().is_none().then_some(first)
+            }
+            _ => None,
+        }
+    }
+
+    fn coerce_literal_part(&self, v: TypedExpr, slot: &Type, depth: usize) -> TypedExpr {
+        let vty = v.ty();
+        let dynamic = vty.is_any_val() || matches!(&vty, Type::Union(ms) if ms.iter().any(|m| m.is_any_val()));
+        if dynamic && !crate::compat::mentions_anyval_or_typevar(slot, Some(&self.env)) {
+            let span = v.span();
+            return TypedExpr::Coerce { span, from: vty, to: slot.clone(), expr: Box::new(v) };
+        }
+        self.coerce_literal_go(v, slot, depth + 1)
+    }
+
+    fn coerce_literal_go(&self, typed: TypedExpr, target: &Type, depth: usize) -> TypedExpr {
+        if depth > 16 {
+            return typed;
+        }
+        match typed {
+            TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span } => {
+                let shape = self.literal_target_shape(target, true, 0);
+                let (field_slot, value_slot): (Option<&indexmap::IndexMap<String, Type>>, Option<&Type>) = match &shape {
+                    Some(Type::Object { fields: tf, .. }) => (Some(tf), None),
+                    Some(Type::Map { value, .. }) => (None, Some(&**value)),
+                    _ => (None, None),
+                };
+                if field_slot.is_none() && value_slot.is_none() {
+                    return TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span };
+                }
+                let mut ty = ty;
+                let fields = fields
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let slot = field_slot.and_then(|tf| tf.get(&k)).or(value_slot);
+                        let Some(slot) = slot else { return (k, v) };
+                        let before = v.ty();
+                        let v = self.coerce_literal_part(v, slot, depth);
+                        let after = v.ty();
+                        if after != before {
+                            if let Type::Object { fields: tyf, .. } = &mut ty {
+                                tyf.insert(k.clone(), after);
+                            }
+                        }
+                        (k, v)
+                    })
+                    .collect();
+                TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span }
+            }
+            TypedExpr::MakeArray { elements, spreads, ty, span } => {
+                let shape = if spreads.is_empty() { self.literal_target_shape(target, false, 0) } else { None };
+                let slot_of = |i: usize| -> Option<Type> {
+                    match &shape {
+                        Some(Type::Array(e)) => Some((**e).clone()),
+                        Some(Type::FixedArray(es)) if es.len() == elements.len() => es.get(i).cloned(),
+                        _ => None,
+                    }
+                };
+                let slots: Vec<Option<Type>> = (0..elements.len()).map(slot_of).collect();
+                let mut changed = false;
+                let elements: Vec<TypedExpr> = elements
+                    .into_iter()
+                    .zip(slots.iter())
+                    .map(|(e, slot)| match slot {
+                        Some(slot) => {
+                            let before = e.ty();
+                            let e = self.coerce_literal_part(e, slot, depth);
+                            changed |= e.ty() != before;
+                            e
+                        }
+                        None => e,
+                    })
+                    .collect();
+                // The array is built at the slot's element type once every dynamic element is
+                // converted (a `[j["a"], 1]` literal typed `AnyVal[]` becomes an `Int32[]`).
+                let ty = match (&shape, changed) {
+                    (Some(Type::Array(e)), true) => Type::Array(e.clone()),
+                    (Some(Type::FixedArray(_)), true) => Type::FixedArray(elements.iter().map(|e| e.ty()).collect()),
+                    _ => ty,
+                };
+                TypedExpr::MakeArray { elements, spreads, ty, span }
+            }
+            TypedExpr::Block { stmts, expr, ty, span } => {
+                let before = expr.ty();
+                let e = self.coerce_literal_go(*expr, target, depth + 1);
+                let ty = if e.ty() != before { e.ty() } else { ty };
+                TypedExpr::Block { stmts, expr: Box::new(e), ty, span }
+            }
+            TypedExpr::If { cond, then_br, else_br, result_type, span } => {
+                let (tb, eb) = (then_br.ty(), else_br.ty());
+                let t = self.coerce_literal_go(*then_br, target, depth + 1);
+                let e = self.coerce_literal_go(*else_br, target, depth + 1);
+                // A converted branch is a value of the slot type: the `if` produces one too (each
+                // branch is then coerced to it like any other).
+                let result_type = if t.ty() != tb || e.ty() != eb { target.clone() } else { result_type };
+                TypedExpr::If { cond, then_br: Box::new(t), else_br: Box::new(e), result_type, span }
+            }
+            TypedExpr::Match { scrutinee, arms, result_type, span } => {
+                let mut changed = false;
+                let arms = arms
+                    .into_iter()
+                    .map(|mut a| {
+                        let before = a.body.ty();
+                        a.body = self.coerce_literal_go(a.body, target, depth + 1);
+                        changed |= a.body.ty() != before;
+                        a
+                    })
+                    .collect();
+                let result_type = if changed { target.clone() } else { result_type };
+                TypedExpr::Match { scrutinee, arms, result_type, span }
+            }
+            other => other,
+        }
     }
 
     fn check_expr_node(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {

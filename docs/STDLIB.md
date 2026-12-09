@@ -2832,7 +2832,7 @@ Collapses the failure arm of a fallible value: returns `x` when it is neither an
 - a `null` default keeps the value nullable: `parse(s).unwrapOr(null)` over an `Int32 | Error` is `Int32 | Null`;
 - a differently-typed default keeps both arms: `parse(s).unwrapOr("none")` is `Int32 | String`.
 
-Over an `AnyVal` receiver `T` is `AnyVal`, so the result is `AnyVal | D`. That is not assignable to a concrete type: narrow it with `match` (or decode it) first.
+Over an `AnyVal` receiver `T` is `AnyVal`, so the result is `AnyVal | D`, which is dynamic (ADR-143). Arithmetic on it is checked at run time, and binding it to a concrete type the default fits (`val n: Int32 = j["n"].unwrapOr(0)`) is a checked conversion: a value of the wrong kind is a runtime fault, not a misread. Binding it to a type the default does not fit (`val s: String = j["n"].unwrapOr(0)`) is a compile error. To handle a wrong-kind value yourself, narrow it with `match` (or decode it) first.
 
 ```txt
 val port = parsePort(input).unwrapOr(8080)     // Int32

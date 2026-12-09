@@ -1225,6 +1225,10 @@ impl Checker {
                 for (p, a) in params.iter().zip(typed_args.iter()) {
                     weak_anyval_bind(p, &a.ty(), &mut subs);
                 }
+                {
+                    let arg_tys: Vec<Type> = typed_args.iter().map(|a| a.ty()).collect();
+                    super::helpers::dynamic_container_record_item_bind(&params, &arg_tys, &mut subs);
+                }
 
                 // Omitted optional argument carrying a type-parameter default (`default: D = null`):
                 // an omitted optional arg is filled from its default value, so its type parameter

@@ -49250,6 +49250,74 @@ print(toString(countErrors(ys)))
     assert_eq!(run(src), vec!["2", "1"]);
 }
 
+/// ADR-143 (#529 review): an `AnyVal` read written into a concretely typed field, map value or
+/// element of a LITERAL is the same checked unbox as a binding. The literal used to store the box
+/// pointer raw (`MakeObject { fields: [("x", box)] }` into a packed `{ "x": Int32 }`), so the read
+/// printed garbage. Covers a packed record, a boxed record, a call argument, a nested literal, an
+/// array literal, a typed map, an `if` branch and a dot-call receiver.
+#[test]
+fn test_anyval_field_of_a_literal_is_a_checked_unbox() {
+    let pre = "import { print } from \"std/io\"\ntype P = { \"x\": Int32 }\n";
+    let bodies = [
+        "val run = (j: AnyVal) =>\n  val p: P = { \"x\": j[\"a\"] }\n  print(p[\"x\"] * 2)\n",
+        "type Q = { \"x\": Int32, \"s\": String }\nval run = (j: AnyVal) =>\n  val q: Q = { \"x\": j[\"a\"], \"s\": \"k\" }\n  print(q[\"x\"] * 2)\n",
+        "val f = (p: P): Int32 => p[\"x\"] * 2\nval run = (j: AnyVal) => print(f({ \"x\": j[\"a\"] }))\n",
+        "type O = { \"inner\": { \"x\": Int32 } }\nval run = (j: AnyVal) =>\n  val o: O = { \"inner\": { \"x\": j[\"a\"] } }\n  print(o[\"inner\"][\"x\"] * 2)\n",
+        "val run = (j: AnyVal) =>\n  val xs: Int32[] = [j[\"a\"], 1]\n  print(xs[0] * 2)\n",
+        "val run = (j: AnyVal) =>\n  val m: { String: Int32 } = { \"x\": j[\"a\"] }\n  print((m[\"x\"] ?? 0) * 2)\n",
+        "val run = (j: AnyVal) =>\n  val p: P = if j[\"c\"] == null then { \"x\": 3 } else { \"x\": j[\"a\"] }\n  print(p[\"x\"] * 2)\n",
+        "val dbl = (p: P, k: Int32): Int32 => p[\"x\"] * k\nval run = (j: AnyVal) => print({ \"x\": j[\"a\"] }.dbl(2))\n",
+    ];
+    for body in bodies {
+        let ok = run(&format!("{pre}{body}run({{ \"a\": 21, \"c\": 1 }})\n"));
+        assert_eq!(ok, vec!["42"], "{body}");
+        let e = run_expecting_fault(&format!("{pre}{body}run({{ \"a\": \"str\", \"c\": 1 }})\n"));
+        assert!(e.contains("AnyVal value used as Int32 is String"), "{body}\n{e}");
+    }
+}
+
+/// ADR-143 (#529 review, p04/r03/p09): a function value is not converted, so one returning `AnyVal`
+/// is not accepted where a concrete return is expected (directly or through a record-literal
+/// field); a closure declared `Int32` whose body is a captured `AnyVal` checks the box it returns.
+#[test]
+fn test_function_returning_anyval_is_not_a_concrete_function() {
+    let e = run_expect_err(
+        "import { print } from \"std/io\"\nval g = (x: Int32): AnyVal => \"notint\"\nval apply = (h: (Int32) => Int32): Int32 => h(1)\nprint(apply(g) * 2)\n",
+    );
+    assert!(e.contains("expected (Int32) => Int32"), "{e}");
+    let e = run_expect_err(
+        "import { print } from \"std/io\"\nval run = (g: (AnyVal) => AnyVal) =>\n  val r: { \"f\": (Int32) => Int32 } = { \"f\": g }\n  print(r[\"f\"](2) * 3)\nrun(x => \"s\")\n",
+    );
+    assert!(e.contains("(Int32) => Int32"), "{e}");
+    let closure = "import { print } from \"std/io\"\nval run = (j: AnyVal) =>\n  val v = j[\"a\"]\n  val k = (): Int32 => v\n  print(k() * 2)\n";
+    assert_eq!(run(&format!("{closure}run({{ \"a\": 21 }})\n")), vec!["42"]);
+    let e = run_expecting_fault(&format!("{closure}run({{ \"a\": \"str\" }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+}
+
+/// #529 review (dijkstra +8.6%): `push(adj[i], { "to": j, "w": w })` with `adj` an untyped
+/// `arrayAllocate` binds `T` to the record, as before ADR-143, so the call is specialised at the
+/// record (no per-element `lin_push_dyn` box). A scalar item still takes the dynamic push, which
+/// converts at run time.
+#[test]
+fn test_push_of_a_record_into_an_anyval_array_specialises_at_the_record() {
+    let src = r#"import { print } from "std/io"
+import { push, arrayAllocate, set } from "std/array"
+import { toString } from "std/string"
+var adj = arrayAllocate(2)
+set(adj, 0, [])
+set(adj, 1, [])
+push(adj[0], { "to": 1, "w": 2 })
+push(adj[0], { "to": 3, "w": 4 })
+push(adj[1], 7)
+print(toString(adj[0]))
+print(toString(adj[1]))
+"#;
+    let want = vec![r#"[{"to": 1, "w": 2}, {"to": 3, "w": 4}]"#, "[7]"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
 
 /// #546 review: `redundant_read` must not CSE a flat `Int32 | Null` map read and a boxed read of the same key into a
 /// `Copy` (the flat decision is made before the pass; a `Copy` joins two temps of one representation).

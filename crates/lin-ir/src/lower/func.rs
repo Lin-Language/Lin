@@ -572,6 +572,20 @@ pub(crate) fn lower_function_expr_with_id(
     // flowed straight into the `Return`/box site and emitted invalid LLVM (a `float` operand where
     // the signature declares `double`). `type_repr_differs` only covers the union/Json box boundary,
     // so the scalar-numeric case is checked separately — mirroring `coerce_to_slot_type`.
+    // ADR-143: a closure declared to return a scalar or a `String` whose body is a dynamic
+    // (`AnyVal`) value returns it through the boxed closure ABI, and the caller reads the box as
+    // the declared type. Check the box's kind here, as a named function's return conversion does
+    // (`(): Int32 => v` with `v` a `String` box faults instead of returning garbage). The checked
+    // conversion's result is unused: the box itself is still what is returned.
+    let body_dynamic = body_ty.is_any_val() || matches!(&body_ty, Type::Union(ms) if ms.iter().any(|m| m.is_any_val()));
+    if body_dynamic
+        && effective_ret != *ret_type
+        && !inner_builder.is_current_block_terminated()
+        && (ret_type.is_numeric() || matches!(ret_type, Type::Bool | Type::IntLit(_) | Type::Str))
+    {
+        let dst = inner_builder.alloc_temp(ret_type.clone());
+        inner_builder.emit(Instruction::Coerce { dst, src: raw_ret, from_ty: body_ty.clone(), to_ty: ret_type.clone() });
+    }
     let ret_coerced;
     // #206: an anonymous closure (uniform boxed-return ABI) whose body is an unboxed-sum value
     // returns it KEEP-PACKED: a `TaggedVal(TAG_SUMNODE)` shell over a retained node (O(1)), instead
