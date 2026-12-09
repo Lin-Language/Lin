@@ -1165,11 +1165,6 @@ impl Drop for RigidTypeParams {
     }
 }
 
-/// Add rigid parameters to the innermost `RigidTypeParams` scope (popped with it).
-pub(crate) fn push_rigid_type_params(ids: &[(u32, String)]) {
-    RIGID_TYPE_PARAMS.with(|r| r.borrow_mut().extend_from_slice(ids));
-}
-
 /// True when `id` is a type parameter of a generic function whose body is being checked.
 pub(crate) fn is_rigid_type_param(id: u32) -> bool {
     if RIGID_SUSPENDED.with(|r| r.borrow().contains(&id)) {
@@ -1202,10 +1197,6 @@ fn fits_rigid(value: &Type, id: u32, lenient: bool) -> bool {
         Type::Never => true,
         Type::Null => lenient,
         Type::Union(ms) => ms.iter().all(|m| fits_rigid(m, id, lenient)),
-        // A concrete number into a `Number` parameter is a numeric conversion the backend performs
-        // (`xs.reduce(0, ...)` over `Number[]`); a narrowing one is caught after monomorphization.
-        // Only the opposite direction, `Number` into a concrete type, is unsound here.
-        t if t.is_numeric() => rigid_type_param_name(id).is_some_and(|n| n == "Number"),
         _ => false,
     }
 }

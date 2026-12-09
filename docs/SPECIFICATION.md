@@ -695,7 +695,7 @@ callee, a `T`-typed field), `AnyVal`, or another generic function; compare it wi
 order two values of the same `T`. It is a compile error to use a `T` as anything else: a concrete
 type, a different type parameter, or `T[]`; to use a concrete value (a literal, a default) as a `T`;
 to apply any other operator to it; or to call it. A `Number` parameter (§3.2) permits arithmetic,
-but a `Number` value cannot be used where one concrete numeric type is expected. These errors are
+and widens into a concrete integer target (contextual integer widening, §21, ADR-096). These errors are
 reported at the generic definition:
 
 ```txt
@@ -710,8 +710,10 @@ val m = <T>(x: T): T | Null => x               // ok: the target is generic
 As a backstop, `lin build` re-checks every specialisation after its type parameters are
 substituted (call arguments, returns, bindings, literal entries, branches, operator operands and
 numeric conversions). A specialisation that does not type-check is a compile error at the call that
-instantiates it, naming the type arguments, so a program that builds never runs an ill-typed
-instantiation. A `match` arm that cannot apply to an instantiation (`is Int32` when `T = String`) is
+instantiates it, naming the type arguments, so an instantiation that is ill-typed at one of those
+points never reaches code generation: with `val f = (x: Number): Int32 => x`, `f(2)` builds but
+`f(2.5)` is an error, because a `Float64` has no conversion to `Int32`. Integer-to-integer flows widen or wrap as described in §21.
+A `match` arm that cannot apply to an instantiation (`is Int32` when `T = String`) is
 dropped from it. Indexing, field access and destructuring on a `T` remain dynamic, as on `AnyVal`.
 
 Outside its own body, a type parameter is not rigid: passing a generic function by name where a

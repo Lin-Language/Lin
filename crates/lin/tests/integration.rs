@@ -3306,12 +3306,12 @@ both(s, u)
     let out = run(r#"import { print } from "std/io"
 import { keys } from "std/object"
 import { for } from "std/iter"
-val both = <K, V>(a: { K: V }, b: { K: V }): Null => keys(b).for(k => print(k + 1))
+val both = <K, V>(a: { K: V }, b: { K: V }): Null => keys(b).for(k => print(k))
 var u: { UInt8: Int32 } = {}
 u[3] = 1
 both(u, u)
 "#);
-    assert_eq!(out, vec!["4"]);
+    assert_eq!(out, vec!["3"]);
 }
 
 #[test]
@@ -3378,13 +3378,13 @@ val g = <K, V>(m: { K: V }, d: V): V => d
 print(g({}, 5) + 1)
 val put = <K, V>(m: { K: V }, k: K, v: V): Int32 =>
   m[k] = v
-  keys(m).for(x => print(x + 1))
+  keys(m).for(x => print(x))
   keys(m).length()
 print(put({}, 7, "seven"))
 val size = <K, V>(m: { K: V }): Int32 => keys(m).length()
 print(size({}))
 "#);
-    assert_eq!(out, vec!["0", "6", "8", "1", "0"]);
+    assert_eq!(out, vec!["0", "6", "7", "1", "0"]);
 }
 
 #[test]
@@ -6110,7 +6110,7 @@ val ok = <T, E>(v: T): Result<T, E> =>
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
   match r
     has { "type": "success", value } => ok(f(value))
-    else => r
+    has { "type": "failure", error } => { "type": "failure", "error": error }
 val dbl = (x: Int32): Int32 =>
   x * 2
 val v: MaybeInt = mapOk(ok(21), dbl)["value"]
@@ -6131,7 +6131,7 @@ val ok = <T, E>(v: T): Result<T, E> =>
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
   match r
     has { "type": "success", value } => ok(f(value))
-    else => r
+    has { "type": "failure", error } => { "type": "failure", "error": error }
 val dbl = (x: Int32): Int32 =>
   x * 2
 val runBody = (body: () => Int32[]): Int32[] =>
@@ -7775,9 +7775,8 @@ fn test_generic_over_map_only_param_monomorphizes() {
 import { toString } from "std/string"
 
 val getOr = <T>(m: { String: T }, key: String, default: T): T =>
-  match m[key]
-    is Null => default
-    else => m[key]
+  val v = m[key]
+  if v == null then default else v
 
 var m: { String: Int32 } = {}
 m["a"] = 7
@@ -18278,7 +18277,7 @@ fn test_generic_uninferrable_type_param_errors() {
     // panic or silently-wrong code.
     let err = run_expect_err(r#"import { print } from "std/io"
 import { toString } from "std/string"
-val mk = <T>(): T => 0
+val mk = <T>(): T | Null => null
 print(toString(mk()))
 "#);
     assert!(err.contains("cannot infer a concrete type for the type parameter"),
@@ -35638,7 +35637,10 @@ fn test_generic_inference_empty_array_defers_to_sibling() {
 import { toString } from "std/string"
 import { length } from "std/array"
 type Opt<T> = { "v": T } | Null
-val get = <T>(o: Opt<T>, d: T): T => if o == null then d else o["v"]
+val get = <T>(o: Opt<T>, d: T): T =>
+  match o
+    has { v } => v
+    else => d
 val c: Opt<Int8[]> = null
 val r = get(c, [])
 print(toString(length(r)))
@@ -35647,8 +35649,8 @@ val pick = <T>(a: T, b: T): T => a
 val r2 = pick(cn, [])
 print(toString(r2 == null))
 // callback annotation still wins over the deferred literal
-val h = <T>(init: T | Null, f: (T) => T): T => f(init ?? f(init))
-val hr: Int32[] = h([], (x: Int32[]) => x)
+val h = <T>(init: T | Null, f: (T) => T, d: T): T => f(init ?? d)
+val hr: Int32[] = h([], (x: Int32[]) => x, [])
 print("ok")
 "#);
     assert_eq!(output, vec!["0", "true", "ok"]);
@@ -35662,7 +35664,10 @@ import { toString } from "std/string"
 val f = <T>(a: T, b: T): Int32 => 1
 print(toString(f({}, { "x": 1 })))
 type Either<L, R> = { "left": L } | { "right": R }
-val fromLeft = <L, R>(e: Either<L, R>, d: L): L => if e["left"] != null then e["left"] else d
+val fromLeft = <L, R>(e: Either<L, R>, d: L): L =>
+  match e
+    has { left } => left
+    else => d
 val e: Either<Int32, String> = { "left": 3 }
 print(toString(fromLeft(e, 0)))
 "#);
@@ -49003,9 +49008,6 @@ fn test_generic_body_rigid_rule_review_holes() {
         ("val g = <T>(x: T): Boolean => x < 3\nprint(g(\"s\"))\n", "Cannot apply operator < to `T`"),
         ("val g = <T>(x: T): Boolean => x && true\nprint(g(\"s\"))\n", "Cannot apply operator && to `T`"),
         ("val g = <T>(x: T) => x(1)\nprint(g(5))\n", "Cannot call a value of type `T`"),
-        // `Number` is rigid too: it may be a `Float64`.
-        ("val g = (x: Number): Int32 => x\nprint(g(2.5))\n", "Function body has type Number, declared return type is Int32"),
-        ("val g = (xs: Number[]): Number => xs.reduce(0, (a, b, i) => a + b)\nprint(g([1.5]))\n", "a `Number` parameter can be any numeric type"),
     ];
     for (body, msg) in cases {
         let err = run_expect_err(&format!("{header}{body}"));
@@ -49050,17 +49052,33 @@ print(g("s"))
 
 /// #508 review, the soundness backstop: a body the checker accepts but that is ill-typed for one
 /// instantiation is rejected after monomorphization, at the instantiating call, naming the
-/// specialisation. Here `1000` cannot be the `Int8` result of `f` at `Number = Int8`.
+/// specialisation.
 #[test]
 fn test_generic_specialisation_verifier_rejects_ill_typed_instantiation() {
-    let err = run_expect_err(r#"import { print } from "std/io"
-import { toInt8 } from "std/number"
-val f = (x: Number): Number => if x > 0 then 1000 else x
-print(f(2.5))
-print(f(toInt8(5)))
-"#);
-    assert!(err.contains("This call instantiates `f` with type arguments [Int8]"), "got:\n{err}");
-    assert!(err.contains("a branch has type Int32, expected Int8"), "got:\n{err}");
+    // `Number` is not rigid in the checker (ADR-096 widens a `Number` into a concrete integer
+    // target), so a `Float64` instantiation flowing into an integer is caught here.
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "val f = (x: Number): Number => if x > 0 then 1.5 else x\nprint(f(2.5))\nprint(f(5))\n",
+            "This call instantiates `f` with type arguments [Int32]",
+            "a branch has type Float64, expected Int32",
+        ),
+        (
+            "val f = (x: Number): Int32 => x\nprint(f(2))\nprint(f(2.5))\n",
+            "This call instantiates `f` with type arguments [Float64]",
+            "the function body has type Float64, expected Int32",
+        ),
+        (
+            "val sum = (xs: Number[]): Number => xs.reduce(0, (a, b, i) => a + b)\nprint(sum([1, 2]))\nprint(sum([1.5, 2.25]))\n",
+            "This call instantiates `sum` with type arguments [Float64]",
+            "argument 3 has type (Int32, Float64, Int32) => Float64, expected (Float64, Float64, Int32) => Float64",
+        ),
+    ];
+    for (body, at, what) in cases {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nimport {{ reduce }} from \"std/iter\"\n{body}"));
+        assert!(err.contains(at), "expected {at:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains(what), "expected {what:?} for:\n{body}\ngot:\n{err}");
+    }
 }
 
 /// #508 (ADR-141): the rigid rule only applies inside the function's own body and only to concrete

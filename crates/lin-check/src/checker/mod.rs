@@ -923,11 +923,6 @@ impl Checker {
     pub(crate) fn rigid_type_param_help(&self, value: &Type) -> Option<String> {
         let id = Self::find_rigid(value)?;
         let name = crate::compat::rigid_type_param_name(id)?;
-        if name == "Number" {
-            return Some(
-                "a `Number` parameter can be any numeric type (an `Int32` here, a `Float64` there), so its value cannot be used where one concrete numeric type is expected. Declare the target `Number` too, or convert it explicitly with a `std/number` conversion. A literal such as `0` is an `Int32`: to seed a `Number` accumulator, derive it from a `Number` value instead".to_string(),
-            );
-        }
         Some(format!(
             "`{name}` is a type parameter of this generic function, so it can be any type and cannot be used where a concrete type is expected. Make the target generic too (a type parameter, or a `{name}`-typed parameter), bound it (`Number` permits arithmetic), or take a concrete type instead of `{name}`"
         ))

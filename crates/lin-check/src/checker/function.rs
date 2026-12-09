@@ -91,24 +91,6 @@ impl Checker {
         guard
     }
 
-    /// Mark the `Number`-bounded variables in a parameter type rigid for the rest of the function
-    /// being checked (the enclosing `RigidTypeParams` guard pops them).
-    fn make_number_params_rigid(&self, ty: &Type) {
-        fn walk(t: &Type, numeric: &std::collections::HashSet<u32>, out: &mut Vec<(u32, String)>) {
-            match t {
-                Type::TypeVar(id) if numeric.contains(id) && !crate::compat::is_rigid_type_param(*id) => {
-                    out.push((*id, "Number".to_string()))
-                }
-                Type::Array(e) | Type::Iterator(e) => walk(e, numeric, out),
-                Type::Union(ms) | Type::FixedArray(ms) => ms.iter().for_each(|m| walk(m, numeric, out)),
-                _ => {}
-            }
-        }
-        let mut ids = Vec::new();
-        walk(ty, &self.numeric_tvs, &mut ids);
-        crate::compat::push_rigid_type_params(&ids);
-    }
-
     /// A parameter typed by a bare type parameter that no OTHER parameter mentions
     /// (`default: D = null` in `at`) is bound by its default when the argument is omitted, so the
     /// default is not checked as a value of the rigid parameter (#508). Returns that parameter's id.
@@ -582,9 +564,6 @@ impl Checker {
                 self.env.fresh_type_var()
             };
 
-            // A `Number` parameter is a bounded type parameter: rigid in this body like `<T>` (#508
-            // review), so `(x: Number): Int32 => x` cannot pass a `Float64` off as an `Int32`.
-            self.make_number_params_rigid(&ty);
             let (name, name_span) = match &param.pattern {
                 Pattern::Ident(name, span) => (name.clone(), Some(*span)),
                 _ => (format!("__param_{}", i), None),
@@ -1060,10 +1039,13 @@ impl Checker {
                 }
             } else if i < expected_params.len()
                 && (!matches!(expected_params[i], Type::TypeVar(_))
-                    || matches!(expected_params[i], Type::TypeVar(n) if crate::compat::is_rigid_type_param(n)))
+                    || matches!(expected_params[i], Type::TypeVar(n)
+                        if crate::compat::is_rigid_type_param(n) || self.numeric_tvs.contains(&n)))
             {
                 // A rigid type parameter of the enclosing generic body (#508) is a known type too:
-                // the untyped `x` of `xs.map(x => f(x))` over `xs: T[]` IS a `T`.
+                // the untyped `x` of `xs.map(x => f(x))` over `xs: T[]` IS a `T`. So is a `Number`
+                // var (`xs.reduce(0, (a, b, i) => a + b)` over `xs: Number[]`): left free, `b` would
+                // fall to `AnyVal` arithmetic, which unboxes a `Float64` element as an `Int32`.
                 expected_params[i].clone()
             } else if i < expected_params.len()
                 && matches!(expected_params[i], Type::TypeVar(n) if n == u32::MAX)
@@ -1081,9 +1063,6 @@ impl Checker {
                 self.env.fresh_type_var()
             };
 
-            // A `Number` parameter is a bounded type parameter: rigid in this body like `<T>` (#508
-            // review), so `(x: Number): Int32 => x` cannot pass a `Float64` off as an `Int32`.
-            self.make_number_params_rigid(&ty);
             let (name, name_span) = match &param.pattern {
                 Pattern::Ident(name, span) => (name.clone(), Some(*span)),
                 _ => (format!("__param_{}", i), None),

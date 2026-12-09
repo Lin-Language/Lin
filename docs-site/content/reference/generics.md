@@ -46,9 +46,9 @@ val n = <T>(x: T): T => 1           // error: the caller chooses `T`
 val k = (x: Number): Number => x + 1  // ok: `Number` is a numerically bounded type parameter
 ```
 
-The fix is to make the target generic, bound the parameter (`Number` permits arithmetic), or take the concrete type instead of `T`. A `Number` value cannot be used where one concrete numeric type such as `Int32` is expected either, because it may be a `Float64`.
+The fix is to make the target generic, bound the parameter (`Number` permits arithmetic), or take the concrete type instead of `T`.
 
-As a backstop, `lin build` re-checks each specialisation after substituting the type arguments. A body that the rules above let through but that is ill-typed for one particular call (`(x: Number): Number => if x > 0 then 1000 else x` called with an `Int8`) is reported at that call, naming the type arguments.
+As a backstop, `lin build` re-checks each specialisation after substituting the type arguments. A body that the rules above let through but that is ill-typed for one particular call is reported at that call, naming the type arguments: with `val f = (x: Number): Int32 => x`, `f(2)` builds but `f(2.5)` is an error because a `Float64` has no conversion to `Int32`.
 
 ## Type-argument inference is argument-driven
 

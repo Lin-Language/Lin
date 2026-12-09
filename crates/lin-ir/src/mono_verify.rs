@@ -56,6 +56,42 @@ impl Verifier<'_> {
         if self.found.is_some() || !concrete(value) || !concrete(target) {
             return;
         }
+        // A record literal's recorded field types can be stale after substitution re-widened a
+        // field value (ADR-096: `{ "d": x - y }` against `{ "d": Int64 }`); use the values' own.
+        if let (Some(TypedExpr::MakeObject { fields, spreads, ty: Type::Object { fields: ft, sealed, name }, .. }), Type::Object { fields: tf, .. }) = (e, target) {
+            if spreads.is_empty() {
+                for (k, v) in fields {
+                    if let Some(t) = tf.get(k) {
+                        self.flows_from(Some(v), &v.ty(), t, v.span(), &format!("field `{k}`"));
+                    }
+                }
+                let mut ft = ft.clone();
+                for (k, v) in fields {
+                    if let (Some(slot), Some(t)) = (ft.get_mut(k), tf.get(k)) {
+                        // Checked above; match the target so the whole-record check is about shape.
+                        if concrete(&v.ty()) {
+                            *slot = t.clone();
+                        }
+                    }
+                }
+                let rebuilt = Type::Object { fields: ft, sealed: *sealed, name: name.clone() };
+                if self.found.is_none()
+                    && !lin_check::compat::is_compatible_record_literal(&rebuilt, target, Some(self.env), self.lenient)
+                {
+                    self.fail(span, format!("{what} has type {value}, expected {target}"));
+                }
+                return;
+            }
+        }
+        // Numbers convert: an integer into a wider or narrower integer widens or wraps by design in a
+        // generic body (ADR-096: `takes32((x - y) + z)` keeps narrow semantics), and anything into a
+        // float converts. Only a float into an integer has no conversion; it would reinterpret.
+        if value.is_numeric() && target.is_numeric() {
+            if value.is_float() && target.is_integer() {
+                self.fail(span, format!("{what} has type {value}, expected {target}"));
+            }
+            return;
+        }
         let exact = matches!(e, Some(TypedExpr::MakeObject { spreads, .. }) if spreads.is_empty());
         if exact && lin_check::compat::is_compatible_record_literal(value, target, Some(self.env), self.lenient) {
             return;
@@ -65,16 +101,11 @@ impl Verifier<'_> {
         }
     }
 
-    /// An `if` / `match` branch against the expression's result type (`if x > 0 then 1000 else x`
-    /// at `Number = Int8`). An integer literal is converted to any numeric result it fits.
+    /// An `if` / `match` branch against the expression's result type (`if x > 0 then 1.5 else x`
+    /// at `Number = Int32`).
     fn branch(&mut self, b: &TypedExpr, result: &Type) {
         if matches!(result, Type::Null) {
             return;
-        }
-        if let TypedExpr::IntLit(v, _, _) = b {
-            if result.is_float() || int_fits(*v, result) == Some(true) {
-                return;
-            }
         }
         self.flows_from(Some(b), &b.ty(), result, b.span(), "a branch");
     }
@@ -155,8 +186,35 @@ impl Verifier<'_> {
                 match func.ty() {
                     Type::Function { params, opaque: false, .. } => {
                         if !*partial {
+                            // A callee that is still generic here (an imported generic called through
+                            // its boxed symbol) is checked at the bindings its concrete arguments
+                            // imply, as the checker inferred them: non-literal, non-function
+                            // arguments first, then callbacks for what is still unbound.
+                            let mut subs = std::collections::HashMap::new();
+                            if params.iter().any(|p| p.contains_type_var()) {
+                                for (a, p) in args.iter().zip(params.iter()) {
+                                    let at = a.ty();
+                                    if !matches!(a, TypedExpr::IntLit(..) | TypedExpr::FloatLit(..))
+                                        && !matches!(at, Type::Function { .. })
+                                        && concrete(&at)
+                                    {
+                                        crate::monomorphize::collect_subs(p, &at, &mut subs);
+                                    }
+                                }
+                                for (a, p) in args.iter().zip(params.iter()) {
+                                    let at = a.ty();
+                                    if matches!(at, Type::Function { .. }) && concrete(&at) {
+                                        let mut more = std::collections::HashMap::new();
+                                        crate::monomorphize::collect_subs(p, &at, &mut more);
+                                        for (k, v) in more {
+                                            subs.entry(k).or_insert(v);
+                                        }
+                                    }
+                                }
+                            }
                             for (i, (a, p)) in args.iter().zip(params.iter()).enumerate() {
-                                self.flows_from(Some(a), &a.ty(), p, a.span(), &format!("argument {}", i + 1));
+                                let p = crate::monomorphize::subst_type(p, &subs);
+                                self.flows_from(Some(a), &a.ty(), &p, a.span(), &format!("argument {}", i + 1));
                             }
                         }
                     }
@@ -256,22 +314,6 @@ impl Verifier<'_> {
     }
 }
 
-/// Whether integer literal `v` fits integer type `t` (`None` when `t` is not an integer type).
-fn int_fits(v: i64, t: &Type) -> Option<bool> {
-    let (lo, hi): (i128, i128) = match t {
-        Type::Int8 => (i8::MIN as i128, i8::MAX as i128),
-        Type::Int16 => (i16::MIN as i128, i16::MAX as i128),
-        Type::Int32 => (i32::MIN as i128, i32::MAX as i128),
-        Type::Int64 => (i64::MIN as i128, i64::MAX as i128),
-        Type::UInt8 => (0, u8::MAX as i128),
-        Type::UInt16 => (0, u16::MAX as i128),
-        Type::UInt32 => (0, u32::MAX as i128),
-        Type::UInt64 => (0, u64::MAX as i128),
-        _ => return None,
-    };
-    Some((lo..=hi).contains(&(v as i128)))
-}
-
 fn binop_symbol(op: BinOp) -> &'static str {
     match op {
         BinOp::Add => "+",
@@ -295,9 +337,22 @@ fn binop_symbol(op: BinOp) -> &'static str {
     }
 }
 
-/// Validate one specialised function (`func`, already substituted). `None` when it is sound.
-pub(crate) fn verify_specialisation(func: &TypedExpr, env: &TypeEnv, lenient: bool) -> Option<Violation> {
+/// Validate one specialised function (`func`, already substituted). `declared_ret` is its return
+/// type as written, when that was concrete: substitution re-syncs a numeric return to the body's
+/// type (ADR-014), so `(x: Number): Int32 => x` at `Number = Float64` ends up returning `Float64`,
+/// which must still fit the declared `Int32`. `None` when it is sound.
+pub(crate) fn verify_specialisation(
+    func: &TypedExpr,
+    declared_ret: Option<&Type>,
+    env: &TypeEnv,
+    lenient: bool,
+) -> Option<Violation> {
     let mut v = Verifier { env, lenient, found: None };
     v.expr(func);
+    if let (Some(declared), TypedExpr::Function { ret_type, body, .. }) = (declared_ret, func) {
+        if ret_type != declared && !matches!(declared, Type::Null) {
+            v.flows(ret_type, declared, body.span(), "the function body");
+        }
+    }
     v.found
 }

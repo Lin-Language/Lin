@@ -186,7 +186,7 @@ struct GenericFn {
 }
 
 /// Substitute quantified TypeVars throughout a type.
-fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
+pub(crate) fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
     match ty {
         Type::TypeVar(id) => subs.get(id).cloned().unwrap_or_else(|| ty.clone()),
         Type::Array(t) => Type::Array(Box::new(subst_type(t, subs))),
@@ -307,7 +307,7 @@ fn erase_nonconcrete_typevars(ty: &Type) -> Type {
 
 /// Unify a generic `pattern` type against a concrete `actual` type, accumulating
 /// `TypeVar id -> concrete` bindings. Only quantified ids (≥ base) are recorded.
-fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
+pub(crate) fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
     match (pattern, actual) {
         (Type::TypeVar(id), t) if *id >= GENERIC_TV_BASE && *id != u32::MAX => {
             // Within one unification the later binding wins (a `T | Null` is never narrowed back):
@@ -1130,6 +1130,11 @@ fn monomorphize_inner(
         let origin = state.generics[&generic_slot].origin.clone();
         let mut func = state.generics[&generic_slot].func.clone();
         let span = func.span();
+        // A concretely declared return, before `subst_expr` may re-sync a numeric one to the body.
+        let declared_ret = match &func {
+            TypedExpr::Function { ret_type, .. } if !ret_type.contains_type_var() => Some(ret_type.clone()),
+            _ => None,
+        };
         subst_expr(&mut func, &subs);
         prune_dead_type_arms(&mut func);
         if let TypedExpr::Function { name, body, .. } = &mut func {
@@ -1173,7 +1178,7 @@ fn monomorphize_inner(
         state.current_spec = None;
         // #508 backstop: the substituted body must be well typed at its concrete types. A violation
         // is a type error at the outermost instantiating call in this module.
-        if let Some(v) = crate::mono_verify::verify_specialisation(&func, &state.bind_env, state.lenient_json) {
+        if let Some(v) = crate::mono_verify::verify_specialisation(&func, declared_ret.as_ref(), &state.bind_env, state.lenient_json) {
             let d = instantiation_error(&state, &key, origin.is_none(), v);
             state.diagnostics.push(d);
         }
