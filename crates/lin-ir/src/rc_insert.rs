@@ -598,6 +598,14 @@ impl Cx<'_> {
 ///   an identity coerce, so it never reaches this table).
 fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool, src_is_union: bool, from: &Type, to: &Type) -> Option<Def> {
     use conv::{ConvKind::*, Ownership::*};
+    // `Null` into a managed slot (a nullable record / sum) is the null pointer: nothing to count.
+    if matches!(from, Type::Null) && managed_ty(to) {
+        return Some(Def::Immortal);
+    }
+    // a boxed `Named("T")` into its sealed record `T`: codegen projects (or retains) a fresh +1, the box only read
+    if conv::named_record_projection_is_fresh(src_repr, from, to) {
+        return Some(Def::Owned);
+    }
     let p = conv::convert(from, to)?;
     if !managed_ty(to) {
         return None;
@@ -635,6 +643,8 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
         // unwraps) and only reads its source. Gated on the source's repr the way codegen picks its executor: a same-layout
         // packed struct into a nullable record, or a sum carried as is, is the SAME pointer (`conv::repr_projection_is_fresh`)
         (SealedRecordBox | NullableRecordProject | SumReproject, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
+        // a nullable sum projected out of an unsealed object / a boxed value / a node of another layout (`conv_nullable_sum_target`)
+        (NullableSumConv, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
         _ => None,
     }
 }
@@ -1534,7 +1544,11 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                     // `lin_box_record` retains the sealed record it boxes (the box is an owner, `union_def`): the record is only read
                     || (is_union(func, *dst) && (sealed_record_box(from_ty, to_ty) || sum_materialised_box(func, *src, from_ty, to_ty)))
                     // the new box of a raw nullable record / sum node takes its own reference: the source is only read
-                    || (is_union(func, *dst) && conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty));
+                    || (is_union(func, *dst) && conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty))
+                    // a crossing into `Null` produces the null constant, and a `Null` source is the null constant: the source
+                    // is only read either way
+                    || matches!(to_ty, Type::Null)
+                    || matches!(from_ty, Type::Null);
                 if modelled {
                     v.push((*src, Use::Borrow));
                 } else if cx.owning_box(dst, from_ty, to_ty) {
