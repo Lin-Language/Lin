@@ -224,6 +224,10 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub sealed_release_deep: FunctionValue<'ctx>,
     /// `lin_tagged_slot_release(slot)`: release the payload of an inline `TaggedVal` record slot.
     pub tagged_slot_release: FunctionValue<'ctx>,
+    /// `lin_sumnode_free(ptr, size)`: deallocate a sum node whose fields are already released.
+    pub sumnode_free: FunctionValue<'ctx>,
+    /// `lin_sumnode_release_deep(ptr)`: iteratively finish a sum node whose rc just hit zero.
+    pub sumnode_release_deep: FunctionValue<'ctx>,
     /// Stage 2: `lin_record_get_field(sealed_ptr: ptr, key: ptr) -> ptr`
     /// Read one field by name from a TAG_RECORD sealed struct. Returns an OWNED +1 TaggedVal*
     /// (heap box; caller must `lin_tagged_release` it). Null when field absent or ptr is null.
@@ -529,6 +533,17 @@ impl<'ctx> RuntimeFns<'ctx> {
             None,
         ));
 
+        let sumnode_free = decl("lin_sumnode_free", MemClass::RC, module.add_function(
+            "lin_sumnode_free",
+            void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
+            None,
+        ));
+        let sumnode_release_deep = decl("lin_sumnode_release_deep", MemClass::RC, module.add_function(
+            "lin_sumnode_release_deep",
+            void_type.fn_type(&[ptr_type.into()], false),
+            None,
+        ));
+
         // lin_record_get_field(sealed_ptr: ptr, key: ptr) -> ptr — owned +1 TaggedVal* for one field
         let record_get_field = module.add_function(
             "lin_record_get_field",
@@ -620,6 +635,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             sealed_free,
             sealed_release_deep,
             tagged_slot_release,
+            sumnode_free,
+            sumnode_release_deep,
             record_get_field,
             record_read_i64,
             record_read_ptr_retain,

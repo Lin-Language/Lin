@@ -381,6 +381,27 @@ unsafe fn release_iter(ptr: *mut u8, size: usize) {
     }
 }
 
+/// Free a sum node whose rc is already zero and whose heap fields are already released
+/// (generated per-type drop functions).
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_free(ptr: *mut u8, size: usize) {
+    dealloc(ptr, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));
+}
+
+/// Finish, iteratively, a sum node whose rc just reached zero: release its heap fields, free it, and
+/// drain its recursive children. Called by generated drop functions at `MAX_DROP_DEPTH`, so a deep
+/// chain drops in bounded native stack.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_release_deep(ptr: *mut u8) {
+    let size = *((ptr as *const u32).add(1)) as usize;
+    let mut pending = DropStack::new();
+    release_heap_fields(ptr, |c| pending.push(c));
+    lin_sumnode_free(ptr, size);
+    while let Some(next) = pending.pop() {
+        release_iter(next, *((next as *const u32).add(1)) as usize);
+    }
+}
+
 /// Release a `SumNode`, reading its byte `size` from the header (offset 4) instead of taking it as an
 /// argument. Used where the caller does NOT have the size — a `KIND_SUMNODE` recursive child (Stage
 /// 2) and the closure-capture / thread-transfer release walks (which carry only a one-byte kind).

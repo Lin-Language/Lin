@@ -28306,6 +28306,128 @@ print(cnt(buildT(200000), 0))
     assert_eq!(output, vec!["200000", "200000", "200001"]);
 }
 
+/// Like `run`, but executes the binary under `ulimit -s <kb>`.
+#[cfg(target_os = "linux")]
+fn run_with_stack_kb(source: &str, kb: u64) -> Vec<String> {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -s {kb}; exec \"$0\""))
+        .arg(&bin_path)
+        .output()
+        .expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(
+        run_out.status.success(),
+        "runtime error (stack {kb} KB): {:?}\nstderr: {}",
+        run_out.status,
+        String::from_utf8_lossy(&run_out.stderr),
+    );
+    String::from_utf8_lossy(&run_out.stdout).lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_generated_drop_deep_chain_in_small_stack() {
+    let out = run_with_stack_kb(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type T = { "v": Int32, "c": T | Null }
+type Tree = { "l": Tree | Null, "r": Tree | Null }
+val mkT = (v: Int32, c: T | Null): T => { "v": v, "c": c }
+val cnt = (x: T | Null, acc: Int32): Int32 => match x
+  is Null => acc
+  else => cnt(x["c"], acc + 1)
+val build = (n: Int32): Int32 =>
+  var acc = mkT(0, null)
+  range(0, n).for(i =>
+    acc = mkT(i, acc)
+  )
+  cnt(acc, 0)
+val mkTree = (l: Tree | Null, r: Tree | Null): Tree => { "l": l, "r": r }
+val buildTree = (n: Int32): Int32 =>
+  var left = mkTree(null, null)
+  var right = mkTree(null, null)
+  range(0, n).for(i =>
+    left = mkTree(left, null)
+    right = mkTree(null, right)
+  )
+  1
+print(build(200000))
+print(buildTree(200000))
+"#, 1024);
+    assert_eq!(out, vec!["200001", "1"]);
+}
+
+const DROP_SLOT_KINDS: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { length } from "std/array"
+type Leaf = { "n": Int32, "s": String }
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "e": String }
+type Ex = Num | Neg
+type Rec = {
+  "i": Int32,
+  "f": Float64,
+  "b": Boolean,
+  "s": String,
+  "a": Int32[],
+  "m": { String: Int32 },
+  "r": Leaf,
+  "ol": Leaf | Null,
+  "e": Ex,
+  "x": String | Null
+}
+val mk = (n: Int32): Rec =>
+  {
+    "i": n,
+    "f": 1.5,
+    "b": true,
+    "s": "str${n}",
+    "a": [n, n + 1],
+    "m": { "k": n },
+    "r": { "n": n, "s": "leaf${n}" },
+    "ol": { "n": n, "s": "ol${n}" },
+    "e": { "k": "neg", "e": "neg${n}" },
+    "x": "x${n}"
+  }
+val once = (n: Int32): Int32 =>
+  val r = mk(n)
+  r["a"].length()
+val twice = (n: Int32): Int32 =>
+  val r = mk(n)
+  val xs = [r, r]
+  val ys = [r, r]
+  xs.length() + ys.length()
+range(0, COUNT).for(i =>
+  once(i)
+  twice(i)
+)
+print("done")
+"#;
+
+#[test]
+fn test_generated_drop_every_slot_kind_does_not_leak() {
+    let prog = |n: u32| DROP_SLOT_KINDS.replace("COUNT", &n.to_string());
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(1), "drop_slots_a"),
+        live_allocs_with_leak_runtime(&prog(40), "drop_slots_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): a slot kind leaks");
+}
+
 #[test]
 fn test_sum_alias_registry_two_modules_same_name() {
     // PR #198 review: the sum-alias registry was keyed by bare name, so two modules that each

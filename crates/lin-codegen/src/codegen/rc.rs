@@ -138,6 +138,175 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(cont_bb);
     }
+    /// Inline release of one owned reference to a `*SumNode` of sum type `sum_ty` (null-, zero-rc- and
+    /// IMMORTAL-safe). At zero it calls the generated `__dropS_*` function. Replaces a call to
+    /// `lin_sumnode_release(ptr, total)`.
+    pub(crate) fn emit_sumnode_release_inline(&mut self, ptr: PointerValue<'ctx>, sum_ty: &Type) {
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let zero32 = i32_ty.const_zero();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let cont_bb = self.context.append_basic_block(llvm_fn, "snrel_cont");
+        let rc_bb = self.context.append_basic_block(llvm_fn, "snrel_rc");
+        let live_bb = self.context.append_basic_block(llvm_fn, "snrel_live");
+        let zero_bb = self.context.append_basic_block(llvm_fn, "snrel_zero");
+
+        let pi = self.builder.ptr_to_int(ptr, i64_ty, "snrel_pi");
+        let is_null = self.builder.int_compare(IntPredicate::EQ, pi, i64_ty.const_zero(), "snrel_isnull");
+        self.builder.conditional_branch(is_null, cont_bb, rc_bb);
+
+        self.builder.position_at_end(rc_bb);
+        let rc = self.builder.load(i32_ty, ptr, "snrel_rc").into_int_value();
+        let is_zero = self.builder.int_compare(IntPredicate::EQ, rc, zero32, "snrel_iszero");
+        let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
+        let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "snrel_isimm");
+        let skip = self.builder.or(is_zero, is_imm, "snrel_skip");
+        self.builder.conditional_branch(skip, cont_bb, live_bb);
+
+        self.builder.position_at_end(live_bb);
+        let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "snrel_new");
+        self.builder.store(ptr, new_rc);
+        let now_zero = self.builder.int_compare(IntPredicate::EQ, new_rc, zero32, "snrel_nowzero");
+        self.builder.conditional_branch(now_zero, zero_bb, cont_bb);
+
+        self.builder.position_at_end(zero_bb);
+        match self.sumnode_drop_fn(sum_ty) {
+            Some(drop_fn) => {
+                self.builder.call(drop_fn, &[ptr.into(), zero32.into()], "");
+            }
+            None => {
+                let total = i64_ty.const_int(Self::sumnode_total_size(sum_ty), false);
+                self.builder.call(self.rt.sumnode_free, &[ptr.into(), total.into()], "");
+            }
+        }
+        self.builder.unconditional_branch(cont_bb);
+        self.builder.position_at_end(cont_bb);
+    }
+
+    /// The generated at-zero drop function `void(ptr node, i32 depth)` for sum type `sum_ty`: switches on
+    /// the inline tag, releases the variant's heap slots in reverse layout order (the runtime walk's
+    /// order), then frees the node. `None` when no variant has a heap slot (the caller frees directly).
+    /// Self-recursive children recurse directly below `MAX_DROP_DEPTH` and finish in the runtime's
+    /// iterative path beyond it.
+    pub(crate) fn sumnode_drop_fn(&mut self, sum_ty: &Type) -> Option<FunctionValue<'ctx>> {
+        let variants = Self::sumnode_variant_heap_slots(sum_ty)?;
+        if variants.iter().all(|v| v.is_empty()) {
+            return None;
+        }
+        let name = format!(
+            "__dropS_{}",
+            variants
+                .iter()
+                .map(|v| v.iter().map(|(o, k, r)| format!("{o}_{k}{}", if *r { "r" } else { "" })).collect::<Vec<_>>().join(","))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        if let Some(f) = self.module.get_function(&name) {
+            return Some(f);
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let void_ty = self.context.void_type();
+        let f = self.module.add_function(
+            &name,
+            void_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false),
+            Some(inkwell::module::Linkage::Internal),
+        );
+        if variants.iter().flatten().any(|(_, _, r)| *r) {
+            let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(kind, 0));
+        }
+        let saved_bb = self.builder.get_insert_block();
+        let entry = self.context.append_basic_block(f, "entry");
+        let free_bb = self.context.append_basic_block(f, "free");
+        self.builder.position_at_end(entry);
+        let p = f.get_nth_param(0).unwrap().into_pointer_value();
+        let depth = f.get_nth_param(1).unwrap().into_int_value();
+        let max_depth = i32_ty.const_int(MAX_DROP_DEPTH as u64, false);
+        let release_self = self.get_or_declare_fn("lin_sumnode_release_self", void_ty.fn_type(&[ptr_ty.into()], false));
+        let sealed_release_self = self.get_or_declare_fn("lin_sealed_release_self", void_ty.fn_type(&[ptr_ty.into()], false));
+
+        let tag_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(Self::SUMNODE_TAG_OFFSET, false)], "dropS_tag_p") };
+        let tag = self.builder.load(i32_ty, tag_p, "dropS_tag").into_int_value();
+        let variant_bbs: Vec<_> = variants
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i, v, if v.is_empty() { free_bb } else { self.context.append_basic_block(f, "variant") }))
+            .collect();
+        let cases: Vec<_> = variant_bbs
+            .iter()
+            .filter(|(_, v, _)| !v.is_empty())
+            .map(|(i, _, bb)| (i32_ty.const_int(*i as u64, false), *bb))
+            .collect();
+        self.builder.switch(tag, free_bb, &cases);
+
+        for (_, slots, bb) in variant_bbs.iter().filter(|(_, v, _)| !v.is_empty()) {
+            self.builder.position_at_end(*bb);
+            for (off, kind, recursive) in slots.iter().rev() {
+                let slot_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(*off, false)], "dropS_slot") };
+                let v = self.builder.load(ptr_ty, slot_p, "dropS_v").into_pointer_value();
+                match *kind {
+                    Self::KIND_STRING => { self.builder.call(self.rt.string_release, &[v.into()], ""); }
+                    Self::KIND_ARRAY => { self.builder.call(self.rt.array_release, &[v.into()], ""); }
+                    Self::KIND_SEALED => { self.builder.call(sealed_release_self, &[v.into()], ""); }
+                    _ if !*recursive => { self.builder.call(release_self, &[v.into()], ""); }
+                    _ => {
+                        let nn_bb = self.context.append_basic_block(f, "dropS_nn");
+                        let live_bb = self.context.append_basic_block(f, "dropS_live");
+                        let zero_bb = self.context.append_basic_block(f, "dropS_zero");
+                        let shallow_bb = self.context.append_basic_block(f, "dropS_shallow");
+                        let deep_bb = self.context.append_basic_block(f, "dropS_deep");
+                        let next_bb = self.context.append_basic_block(f, "dropS_next");
+                        let ci = self.builder.ptr_to_int(v, i64_ty, "dropS_ci");
+                        let is_null = self.builder.int_compare(IntPredicate::EQ, ci, i64_ty.const_zero(), "dropS_isnull");
+                        self.builder.conditional_branch(is_null, next_bb, nn_bb);
+
+                        self.builder.position_at_end(nn_bb);
+                        let rc = self.builder.load(i32_ty, v, "dropS_rc").into_int_value();
+                        let is_zero = self.builder.int_compare(IntPredicate::EQ, rc, i32_ty.const_zero(), "dropS_rc0");
+                        let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
+                        let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "dropS_imm");
+                        let skip = self.builder.or(is_zero, is_imm, "dropS_skip");
+                        self.builder.conditional_branch(skip, next_bb, live_bb);
+
+                        self.builder.position_at_end(live_bb);
+                        let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "dropS_newrc");
+                        self.builder.store(v, new_rc);
+                        let now_zero = self.builder.int_compare(IntPredicate::EQ, new_rc, i32_ty.const_zero(), "dropS_nowzero");
+                        self.builder.conditional_branch(now_zero, zero_bb, next_bb);
+
+                        self.builder.position_at_end(zero_bb);
+                        let below = self.builder.int_compare(IntPredicate::ULT, depth, max_depth, "dropS_below");
+                        self.builder.conditional_branch(below, shallow_bb, deep_bb);
+                        self.builder.position_at_end(shallow_bb);
+                        let nd = self.builder.int_add(depth, i32_ty.const_int(1, false), "dropS_nd");
+                        self.builder.call(f, &[v.into(), nd.into()], "");
+                        self.builder.unconditional_branch(next_bb);
+                        self.builder.position_at_end(deep_bb);
+                        self.builder.call(self.rt.sumnode_release_deep, &[v.into()], "");
+                        self.builder.unconditional_branch(next_bb);
+                        self.builder.position_at_end(next_bb);
+                    }
+                }
+            }
+            self.builder.unconditional_branch(free_bb);
+        }
+
+        self.builder.position_at_end(free_bb);
+        let sz_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(4, false)], "dropS_sz_p") };
+        let sz = self.builder.load(i32_ty, sz_p, "dropS_sz").into_int_value();
+        let sz64 = self.builder.int_z_extend(sz, i64_ty, "dropS_sz64");
+        self.builder.call(self.rt.sumnode_free, &[p.into(), sz64.into()], "");
+        self.builder.r#return(None);
+
+        if let Some(bb) = saved_bb {
+            self.builder.position_at_end(bb);
+        }
+        Some(f)
+    }
+
     /// Key identifying a generated drop function: the heap slots in layout order, with a resolved
     /// nested record contributing its own key and an unresolved self-reference contributing `?`.
     fn sealed_drop_key(fields: &indexmap::IndexMap<String, Type>) -> String {
@@ -209,7 +378,7 @@ impl<'ctx> Codegen<'ctx> {
         let depth = f.get_nth_param(1).unwrap().into_int_value();
         let max_depth = i32_ty.const_int(MAX_DROP_DEPTH as u64, false);
         let sumnode_release_self = self.get_or_declare_fn("lin_sumnode_release_self", void_ty.fn_type(&[ptr_ty.into()], false));
-        for ((off, slot, _), child) in slots.iter().zip(&children) {
+        for ((off, slot, fty), child) in slots.iter().zip(&children) {
             let slot_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(*off, false)], "drop_slot") };
             match slot {
                 FieldSlot::Scalar => {}
@@ -229,8 +398,11 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(self.rt.map_release, &[v.into()], "");
                 }
                 FieldSlot::Ptr(PtrSlot::SumNode) => {
-                    let v = self.builder.load(ptr_ty, slot_p, "drop_v");
-                    self.builder.call(sumnode_release_self, &[v.into()], "");
+                    let v = self.builder.load(ptr_ty, slot_p, "drop_v").into_pointer_value();
+                    match Self::nullable_sum_type(fty).or_else(|| Self::is_sum_type(fty).then(|| fty.clone())) {
+                        Some(sum_ty) => self.emit_sumnode_release_inline(v, &sum_ty),
+                        None => { self.builder.call(sumnode_release_self, &[v.into()], ""); }
+                    }
                 }
                 FieldSlot::Ptr(PtrSlot::Sealed) => {
                     let c = self.builder.load(ptr_ty, slot_p, "drop_child").into_pointer_value();
@@ -470,25 +642,15 @@ impl<'ctx> Codegen<'ctx> {
             // UNBOXED SUM TYPE (unboxed-sumtype Stage 1) → `lin_sumnode_release(ptr, total_size)`.
             // Stage 1 is scalar-only so this is a refcount decrement + free (no per-field walk).
             Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty }) => {
-                let total = Self::sumnode_total_size(sum_ty);
-                let i64_ty = self.context.i64_type();
-                self.builder.call(
-                    self.rt.sumnode_release,
-                    &[val.into_pointer_value().into(), i64_ty.const_int(total, false).into()],
-                    "",
-                );
+                let sum_ty = sum_ty.clone();
+                self.emit_sumnode_release_inline(val.into_pointer_value(), &sum_ty);
                 return;
             }
             // ADR-099 NullableSumNode: `lin_sumnode_release` is null-safe, so a nullable `*SumNode`
             // releases exactly like a SumNode.
             Repr::Packed(lin_ir::repr::Layout::NullableSumNode { sum_ty }) => {
-                let total = Self::sumnode_total_size(sum_ty);
-                let i64_ty = self.context.i64_type();
-                self.builder.call(
-                    self.rt.sumnode_release,
-                    &[val.into_pointer_value().into(), i64_ty.const_int(total, false).into()],
-                    "",
-                );
+                let sum_ty = sum_ty.clone();
+                self.emit_sumnode_release_inline(val.into_pointer_value(), &sum_ty);
                 return;
             }
             // Stage 3 NullableRecord: a nullable sealed struct pointer. Release the sealed struct only
@@ -587,18 +749,14 @@ impl<'ctx> Codegen<'ctx> {
             // release by static type (cell/global release-old) goes to the null-safe SumNode release.
             Type::Union(_) if Self::nullable_sum_type(ty).is_some() => {
                 let sum_ty = Self::nullable_sum_type(ty).unwrap();
-                let total = Self::sumnode_total_size(&sum_ty);
-                let i64_ty = self.context.i64_type();
-                self.builder.call(self.rt.sumnode_release, &[ptr.into(), i64_ty.const_int(total, false).into()], "");
+                self.emit_sumnode_release_inline(ptr, &sum_ty);
             }
             // A plain eligible sum `S` is likewise a raw `*SumNode` wherever it is released by static
             // type (a captured `var` cell's release-old / FreeCell, a global reassign): routing it to
             // `lin_tagged_release` read the node's refcount as a tag and freed it as a 16-byte box
             // (`var acc: Ex` reassigned inside a closure crashed).
             Type::Union(_) if Self::is_sum_type(ty) => {
-                let total = Self::sumnode_total_size(ty);
-                let i64_ty = self.context.i64_type();
-                self.builder.call(self.rt.sumnode_release, &[ptr.into(), i64_ty.const_int(total, false).into()], "");
+                self.emit_sumnode_release_inline(ptr, ty);
             }
             Type::TypeVar(_) | Type::Union(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
             // Stream<T> is a boxed TaggedVal*(TAG_STREAM); its release dispatches the tag-aware

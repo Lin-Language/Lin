@@ -1940,12 +1940,7 @@ impl<'ctx> Codegen<'ctx> {
                                             "FreeBoxShell of a SumNode temp t{} not defined by a Coerce", val.0
                                         );
                                         if fresh_sum_coerce.contains(val) {
-                                            let total = Self::sumnode_total_size(&sum_ty);
-                                            self.builder.call(
-                                                self.rt.sumnode_release,
-                                                &[v.into(), i64_ty.const_int(total, false).into()],
-                                                "",
-                                            );
+                                            self.emit_sumnode_release_inline(v.into_pointer_value(), &sum_ty);
                                         }
                                         continue;
                                     }
@@ -1975,8 +1970,6 @@ impl<'ctx> Codegen<'ctx> {
                                             "FreeBoxShellIfDistinct of a SumNode temp t{} not defined by a Coerce", val.0
                                         );
                                         if fresh_sum_coerce.contains(val) {
-                                            let total = Self::sumnode_total_size(&sum_ty);
-                                            let size_arg = i64_ty.const_int(total, false);
                                             match temp_map.get(other) {
                                                 Some(&o) if o.is_pointer_value() => {
                                                     let pa = self.builder.ptr_to_int(v.into_pointer_value(), i64_ty, "sn_sh_a");
@@ -1986,12 +1979,12 @@ impl<'ctx> Codegen<'ctx> {
                                                     let cont_bb = self.context.append_basic_block(llvm_fn, "sn_sh_cont");
                                                     self.builder.conditional_branch(distinct, rel_bb, cont_bb);
                                                     self.builder.position_at_end(rel_bb);
-                                                    self.builder.call(self.rt.sumnode_release, &[v.into(), size_arg.into()], "");
+                                                    self.emit_sumnode_release_inline(v.into_pointer_value(), &sum_ty);
                                                     self.builder.unconditional_branch(cont_bb);
                                                     self.builder.position_at_end(cont_bb);
                                                 }
                                                 _ => {
-                                                    self.builder.call(self.rt.sumnode_release, &[v.into(), size_arg.into()], "");
+                                                    self.emit_sumnode_release_inline(v.into_pointer_value(), &sum_ty);
                                                 }
                                             }
                                         }

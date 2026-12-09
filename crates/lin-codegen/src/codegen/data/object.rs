@@ -230,6 +230,43 @@ impl<'ctx> Codegen<'ctx> {
         global.as_pointer_value()
     }
 
+    /// The heap slots of each variant of a sum type, in declaration (tag) order: `(offset, kind,
+    /// self_recursive)`. `kind` is the SumDesc kind (a non-recursive sum field also uses
+    /// `KIND_SUMNODE`); `self_recursive` marks a child of the sum type itself. The single source for
+    /// both the SumDesc table and the generated per-type drop function. `None` when `sum_ty` is not
+    /// a sum type.
+    pub(crate) fn sumnode_variant_heap_slots(sum_ty: &Type) -> Option<Vec<Vec<(u64, u32, bool)>>> {
+        let disc_key = Self::sum_type_discriminant(sum_ty)?;
+        let self_name = Self::sum_recursive_self_name(sum_ty);
+        let variants = match sum_ty {
+            Type::Union(vs) => vs,
+            _ => return None,
+        };
+        let mut per_variant: Vec<Vec<(u64, u32, bool)>> = Vec::with_capacity(variants.len());
+        for v in variants {
+            let mut heap: Vec<(u64, u32, bool)> = Vec::new();
+            if let Type::Object { fields, .. } = v {
+                let payload = Self::sumnode_variant_payload_fields(fields, &disc_key);
+                for (k, fty) in payload.iter() {
+                    let is_recursive = self_name
+                        .as_deref()
+                        .is_some_and(|n| Self::is_sum_recursive_child(fty, n));
+                    if is_recursive {
+                        heap.push((Self::sumnode_field_offset(&payload, k), Self::KIND_SUMNODE, true));
+                    } else if let Some(kind) = Self::field_slot(fty).heap_kind() {
+                        // `heap_kind()` returns KIND_SUMNODE_FIELD (5) for a non-recursive sum-type
+                        // field, valid only in sealed descriptors; a SumDesc walk only understands
+                        // kinds 1-4, so it is recorded as KIND_SUMNODE (4).
+                        let sumdesc_kind = if kind == Self::KIND_SUMNODE_FIELD { Self::KIND_SUMNODE } else { kind };
+                        heap.push((Self::sumnode_field_offset(&payload, k), sumdesc_kind, false));
+                    }
+                }
+            }
+            per_variant.push(heap);
+        }
+        Some(per_variant)
+    }
+
     /// Emit (and cache) the static `SumDesc` global for a sum type and return a pointer to it (NULL
     /// pointer constant when NO variant has a heap/recursive field — a Stage-1 scalar-only sum type,
     /// whose drop is a pure refcount decrement + free). The descriptor is the variant-indexed
@@ -244,55 +281,13 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn sumnode_descriptor(&mut self, sum_ty: &Type) -> inkwell::values::PointerValue<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
-        let disc_key = match Self::sum_type_discriminant(sum_ty) {
-            Some(k) => k,
+        let per_variant: Vec<Vec<(u64, u32)>> = match Self::sumnode_variant_heap_slots(sum_ty) {
+            Some(pv) => pv
+                .into_iter()
+                .map(|v| v.into_iter().map(|(o, k, _)| (o, k)).collect())
+                .collect(),
             None => return ptr_ty.const_null(),
         };
-        let self_name = Self::sum_recursive_self_name(sum_ty);
-        let variants = match sum_ty {
-            Type::Union(vs) => vs,
-            _ => return ptr_ty.const_null(),
-        };
-        // Per-variant heap-field lists, in declaration (tag) order.
-        let mut per_variant: Vec<Vec<(u64, u32)>> = Vec::with_capacity(variants.len());
-        let mut any_heap = false;
-        for v in variants {
-            let mut heap: Vec<(u64, u32)> = Vec::new();
-            if let Type::Object { fields, .. } = v {
-                let payload = Self::sumnode_variant_payload_fields(fields, &disc_key);
-                for (k, fty) in payload.iter() {
-                    let is_recursive = self_name
-                        .as_deref()
-                        .is_some_and(|n| Self::is_sum_recursive_child(fty, n));
-                    if is_recursive {
-                        let offset = Self::sumnode_field_offset(&payload, k);
-                        heap.push((offset, Self::KIND_SUMNODE));
-                        any_heap = true;
-                    } else if let Some(kind) = Self::field_slot(fty).heap_kind() {
-                        // Heap-field SumNode Stage 3: String/Array/nested-sealed fields need a
-                        // descriptor entry so the runtime drop walk releases them. Uses the same
-                        // KIND_STRING/KIND_ARRAY/KIND_SEALED constants as sealed records.
-                        //
-                        // CRITICAL: `field_slot(..).heap_kind()` returns KIND_SUMNODE_FIELD (5) for a
-                        // non-recursive sum-type field — that code is valid ONLY in sealed record
-                        // descriptors (walked by `sealed::release_field`). In a SumDesc, the drop
-                        // walk is `sumnode::release_field`, which only understands kinds 1–4.
-                        // A `*SumNode` field inside a SumNode variant must use KIND_SUMNODE (4)
-                        // so the runtime calls `lin_sumnode_release_self`, not panics on kind 5.
-                        let sumdesc_kind = if kind == Self::KIND_SUMNODE_FIELD {
-                            Self::KIND_SUMNODE
-                        } else {
-                            kind
-                        };
-                        let offset = Self::sumnode_field_offset(&payload, k);
-                        heap.push((offset, sumdesc_kind));
-                        any_heap = true;
-                    }
-                }
-            }
-            per_variant.push(heap);
-        }
-        let _ = any_heap;
         // SumDesc layout (keep-packed-through-record-fields extension): the descriptor now ALWAYS
         // begins with an 8-byte MATERIALIZER fn-ptr (`*SumNode -> *LinObject`, the per-type
         // `lin_summat_<key>`), so the runtime can materialize a kept-packed `TAG_SUMNODE` slot that
