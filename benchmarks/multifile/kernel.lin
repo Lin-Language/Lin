@@ -1,0 +1,13 @@
+// Hot-loop module: every iteration reads imported module-level `val`s (a record, an array
+// and a scalar) from `params.lin`, both inside `run`'s own loop and inside the exported `mix`
+// that the importer calls once per iteration.
+import { for, range } from "std/iter"
+import { MOD, CONFIG, WEIGHTS } from "./params"
+
+export val mix = (acc: Int64, i: Int32): Int64 =>
+  (acc * CONFIG["scale"] + WEIGHTS[i % 8] + CONFIG["bias"] + i % CONFIG["limit"]) % MOD
+
+export val run = (n: Int32, seed: Int64): Int64 =>
+  var acc = seed
+  range(0, n).for(i => acc = mix(acc, i))
+  acc
