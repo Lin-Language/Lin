@@ -118,7 +118,7 @@ thunk held, per caught fault, which only matters for long-running programs that 
 faults. A fault outside any async boundary exits the process, so nothing leaks there. The
 sound fix is landing pads in codegen; the options are written up in issue #439.
 
-## 5. OPEN — an `AnyVal` value is checked only for its own kind at a typed boundary
+## 5. OPEN — an `AnyVal` value is checked only for its own kind at a typed boundary (#552)
 
 Since ADR-143 (#536), an `AnyVal` value converted to a concrete type (`Int32`, `String`, a record,
 an array, a typed map, a function) is a checked unbox: a value of the wrong kind is a runtime
