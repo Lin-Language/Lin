@@ -49076,6 +49076,42 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+/// #546 review: `redundant_read` must not CSE a flat `Int32 | Null` map read and a boxed read of the same key into a
+/// `Copy` (the flat decision is made before the pass; a `Copy` joins two temps of one representation).
+#[test]
+fn test_redundant_read_keeps_a_flat_and_a_boxed_read_of_one_key_apart() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (m: { String: Int32 }): String =>
+  val a = m["x"]
+  val b = m["x"]
+  val s = if a == null then "n" else "y"
+  "${s}${b.toString()}"
+print(f({ "x": 5 }))
+"#;
+    assert_eq!(run(src), vec!["y5"]);
+    assert_eq!(run_rc_exact(src), vec!["y5"]);
+}
+
+/// #533 dropped `rc_insert`'s `Intrinsic::Worker` exclusion from the alias-box use check: a worker's handler and
+/// close callback are borrowed (its audited conventions), so workers built over union state stay balanced.
+#[test]
+fn test_worker_over_union_state_is_balanced_without_the_worker_exclusion() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+val tag: String | Int32 = "t${toString(7)}"
+val w = worker((m: String | Int32): String | Int32 => if m == tag then "hit" else m, () => null)
+print(toString(request(w, "t7")))
+print(toString(request(w, 41)))
+close(w)
+"#;
+    assert_eq!(run_rc_exact(src), vec!["hit", "41"]);
+    if let Some(out) = run_rc_insert(src, true) {
+        assert_eq!(out, vec!["hit", "41"]);
+    }
+}
+
 // ADR-139: `lin-runtime` FFI decls returning a sealed record get the record's descriptors as hidden
 // trailing args and build it in the caller's layout. regex `find`/`findAll` (`Match | Null`,
 // `Match[]`) and fs `stat`/`lstat` (`FileStat | Error`) return typed records directly. Field reads,
