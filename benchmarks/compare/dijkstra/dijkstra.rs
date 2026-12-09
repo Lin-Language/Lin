@@ -1,7 +1,7 @@
 // dijkstra.rs — linear-scan priority-queue Dijkstra (O(V^2)) over an in-code graph.
 // Graph generated in memory by a portable deterministic generator (no file I/O).
 // Prints exactly one stdout line "RESULT=<int>". Generator: Park-Miller MINSTD.
-const N: usize = 30000;
+const N: usize = 90000;
 const INF: i64 = 1000000000;
 
 fn main() {

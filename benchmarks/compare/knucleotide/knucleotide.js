@@ -5,8 +5,8 @@
 // within Number's safe-integer range (no BigInt). Prints "RESULT=<int>".
 //
 // RESULT = (sum over keys of count^2) + (number of distinct keys) — order-independent.
-// Parameters (identical across all languages): N=4000000, K=8.
-const N = 4000000;
+// Parameters (identical across all languages): N=40000000, K=8.
+const N = 40000000;
 const K = 8;
 const CODES = "ACGT";
 

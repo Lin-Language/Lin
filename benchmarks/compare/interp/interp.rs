@@ -6,7 +6,7 @@
 //
 // Parameters (identical across all languages): REPS=10000 over 8 fixed exprs.
 
-const REPS: i64 = 10000;
+const REPS: i64 = 300000;
 
 const EXPRS: [&str; 8] = [
     "2 + 3 * 4",

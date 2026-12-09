@@ -6,7 +6,7 @@
 # Parameters (identical across all languages): REPS=10000 over 8 fixed exprs.
 import sys
 
-REPS = 10000
+REPS = 300000
 
 EXPRS = [
     "2 + 3 * 4",

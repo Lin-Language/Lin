@@ -4,8 +4,8 @@
 # Prints exactly one stdout line "RESULT=<int>".
 #
 # RESULT = (sum over keys of count^2) + (number of distinct keys) — order-independent.
-# Parameters (identical across all languages): N=4000000, K=8.
-N = 4000000
+# Parameters (identical across all languages): N=40000000, K=8.
+N = 40000000
 K = 8
 CODES = "ACGT"
 

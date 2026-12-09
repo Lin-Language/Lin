@@ -8,13 +8,13 @@
 // A node is a named record with two optional children; a leaf has both null.
 // RESULT = stretchCheck + (sum of all iteration checks) + longLivedCheck — the
 // long-lived tree is referenced after the churn loop so it stays alive across it.
-// Parameters (identical across all languages): MIN_DEPTH=4, MAX_DEPTH=16.
+// Parameters (identical across all languages): MIN_DEPTH=4, MAX_DEPTH=19.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range, reduce } from "std/iter"
 
 val MIN_DEPTH = 4
-val MAX_DEPTH = 16
+val MAX_DEPTH = 19
 
 type Tree = { "l": Tree | Null, "r": Tree | Null }
 

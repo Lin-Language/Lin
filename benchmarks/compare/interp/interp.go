@@ -12,7 +12,7 @@ import (
 	"strconv"
 )
 
-const reps = 10000
+const reps = 300000
 
 var exprs = [8]string{
 	"2 + 3 * 4",

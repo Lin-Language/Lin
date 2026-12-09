@@ -1,12 +1,12 @@
 // records.go — record-access-bound stateful simulation. A single value-semantics
 // struct threaded through field-read + reconstruct cycles. Prints "RESULT=<int>".
 //
-// Parameters (identical across all languages): N=50000000, MOD=2147483647.
+// Parameters (identical across all languages): N=400000000, MOD=2147483647.
 package main
 
 import "fmt"
 
-const n = 50000000
+const n = 400000000
 const mod = 2147483647
 
 type State struct {

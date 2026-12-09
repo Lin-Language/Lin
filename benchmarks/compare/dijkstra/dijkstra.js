@@ -2,7 +2,7 @@
 // dijkstra.js — linear-scan priority-queue Dijkstra (O(V^2)) over an in-code graph.
 // Graph generated in memory by a portable deterministic generator (no file I/O).
 // Prints exactly one stdout line "RESULT=<int>". Generator: Park-Miller MINSTD.
-const N = 30000;
+const N = 90000;
 const INF = 1000000000;
 
 function main() {

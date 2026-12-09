@@ -7,7 +7,7 @@
 // ordinary runtime float64, matching the other languages. Prints "RESULT=<int>".
 //
 // RESULT = int64(energy * 1e9) (truncate toward zero).
-// Parameters (identical across all languages): N=5000000, dt=0.01.
+// Parameters (identical across all languages): N=30000000, dt=0.01.
 package main
 
 import (
@@ -15,7 +15,7 @@ import (
 	"math"
 )
 
-const n = 5000000
+const n = 30000000
 
 var x, y, z, vx, vy, vz, mass [5]float64
 

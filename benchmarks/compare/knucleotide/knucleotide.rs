@@ -5,10 +5,10 @@
 // Prints exactly one stdout line "RESULT=<int>".
 //
 // RESULT = (sum over keys of count^2) + (number of distinct keys) — order-independent.
-// Parameters (identical across all languages): N=4000000, K=8.
+// Parameters (identical across all languages): N=40000000, K=8.
 use std::collections::HashMap;
 
-const N: usize = 4000000;
+const N: usize = 40000000;
 const K: usize = 8;
 const CODES: &[u8; 4] = b"ACGT";
 

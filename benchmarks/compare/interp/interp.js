@@ -6,7 +6,7 @@
 // Parameters (identical across all languages): REPS=10000 over 8 fixed exprs.
 'use strict';
 
-const REPS = 10000;
+const REPS = 300000;
 
 const EXPRS = [
   "2 + 3 * 4",

@@ -179,7 +179,7 @@ val exprs = [
   "1000 - 7 * (11 + 13) / 2"
 ]
 
-val REPS = 10000
+val REPS = 300000
 
 var total = 0i64
 range(0, REPS).for(_ =>

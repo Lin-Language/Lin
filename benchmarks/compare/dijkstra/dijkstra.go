@@ -5,7 +5,7 @@ package main
 
 import "fmt"
 
-const n = 30000
+const n = 90000
 const INF = 1000000000
 
 type edge struct{ to, w int }
