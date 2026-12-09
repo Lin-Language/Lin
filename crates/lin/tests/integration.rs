@@ -50348,7 +50348,6 @@ type N = {{ "name": String, "p": P }}
 
 val sum = (a1: P): Int64 => a1["y"] + a1["x"]
 val dbl = (a2: P): Int64 => a2["y"] * 2 + a2["x"]
-val fs: ((P) => Int64)[] = [sum, dbl]
 val p0: P = {{ "x": 5, "y": 1 }}
 val w0: W = {{ "x": 1, "y": 2, "z": 3 }}
 val r0: R = {{ "y": 10, "x": 20 }}
@@ -50378,6 +50377,102 @@ print(toString(acc))
     let (Some(a), Some(b)) = (
         live_allocs_with_leak_runtime(&prog(100), "closure_rec_a"),
         live_allocs_with_leak_runtime(&prog(1000), "closure_rec_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with the call count ({a} -> {b})");
+}
+
+/// #588 review: through a function value the closure ABI behaves exactly like the equivalent direct
+/// call whatever the callee's real parameter/return types are: a record returned where a union is
+/// expected is the callee's record (not a copy), a record passed to a union-typed parameter is the
+/// caller's record, and a record bound by partial application is shared like one passed in a full call.
+#[test]
+fn test_closure_record_abi_matches_direct_calls() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type P = { "x": Int64, "y": Int64 }
+
+val cap1: P = { "x": 40, "y": 2 }
+val cap2: P = { "x": 40, "y": 2 }
+val getcap1 = (a: P): P => cap1
+val getcap2 = (a: P): P => cap2
+val cs: ((P) => AnyVal)[] = [getcap2]
+val p0: P = { "x": 5, "y": 1 }
+val d: AnyVal = getcap1(p0)
+d["x"] = 0
+val r = cs[0](p0)
+r["x"] = 0
+print(toString(cap1["x"]))
+print(toString(cap2["x"]))
+
+val g = (m: AnyVal): Int64 =>
+  m["x"] = 99
+  0
+val hs: ((P) => Int64)[] = [g]
+val e0: P = { "x": 5, "y": 1 }
+val e1: P = { "x": 5, "y": 1 }
+g(e0)
+hs[0](e1)
+print(toString(e0["x"]))
+print(toString(e1["x"]))
+
+val bumpk = (a: P, k: Int64): Int64 =>
+  a["x"] = a["x"] + k
+  a["x"]
+val bs: ((P, Int64) => Int64)[] = [bumpk]
+val q0: P = { "x": 1, "y": 2 }
+val q1: P = { "x": 1, "y": 2 }
+val q2: P = { "x": 1, "y": 2 }
+val q3: P = { "x": 1, "y": 2 }
+bumpk(q0, 100)
+bs[0](q1, 100)
+val part = bs[0](q2,)
+part(100)
+val dpart = bumpk(q3,)
+dpart(100)
+print(toString(q0["x"]))
+print(toString(q1["x"]))
+print(toString(q2["x"]))
+print(toString(q3["x"]))
+"#;
+    let expected = vec!["0", "0", "99", "99", "101", "101", "101", "101"];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+#[test]
+fn test_closure_record_abi_union_paths_do_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ for, range }} from "std/iter"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+type P = {{ "x": Int64, "y": Int64 }}
+val cap: P = {{ "x": 40, "y": 2 }}
+val getcap = (a: P): P => cap
+val cs: ((P) => AnyVal)[] = [getcap]
+val g = (m: AnyVal): Int64 =>
+  m["x"]
+val hs: ((P) => Int64)[] = [g]
+val bumpk = (a: P, k: Int64): Int64 =>
+  a["x"] = a["x"] + k
+  a["x"]
+val bs: ((P, Int64) => Int64)[] = [bumpk]
+var acc: Int64 = 0
+range(0, {n}).for(i =>
+  val q: P = {{ "x": i, "y": 2 }}
+  val r = cs[0](q)
+  val part = bs[0](q,)
+  acc = acc + hs[0](q) + r["x"] + part(1)
+)
+print(toString(acc))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(500), "closure_rec_u_a"),
+        live_allocs_with_leak_runtime(&prog(2000), "closure_rec_u_b"),
     ) else {
         return;
     };

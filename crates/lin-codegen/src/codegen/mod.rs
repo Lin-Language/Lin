@@ -2375,7 +2375,8 @@ impl<'ctx> Codegen<'ctx> {
                                                 let (partials, partial_kinds): (Vec<BasicValueEnum>, Vec<u8>) = arg_vals
                                                     .iter()
                                                     .zip(arg_temps.iter())
-                                                    .map(|(a, a_temp)| {
+                                                    .enumerate()
+                                                    .map(|(ai, (a, a_temp))| {
                                                         let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
                                                         let repr = func.repr_of(*a_temp).clone();
                                                         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -2390,7 +2391,7 @@ impl<'ctx> Codegen<'ctx> {
                                                             };
                                                             return self.own_partial_arg(v, &arg_ty, &repr);
                                                         }
-                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty, None);
+                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                         if !boxed.is_pointer_value() {
                                                             return (boxed, 0);
                                                         }
