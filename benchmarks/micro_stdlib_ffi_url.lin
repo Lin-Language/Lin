@@ -1,0 +1,26 @@
+// Micro: url `parse` and process `memInfo`, whose records the runtime builds in the caller's
+// sealed layout (ADR-139) instead of returning AnyVal maps the wrapper copies field by field.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { parse } from "std/http"
+import { memInfo } from "std/process"
+
+var total = 0
+range(0, 200000).for(i =>
+  val u = parse("https://user@example.com:8443/a/b?x=1#frag")
+  if u is Error then
+    null
+  else if u["port"] == null then
+    null
+  else
+    total = total + u["port"]
+)
+range(0, 20000).for(i =>
+  val m = memInfo()
+  if m is Error then
+    null
+  else if m["total"] > 0 then
+    total = total + 1
+)
+print(toString(total))
