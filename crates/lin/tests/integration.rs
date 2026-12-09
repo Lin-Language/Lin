@@ -49835,3 +49835,26 @@ print(if nx is Null then "null" else nx["label"])
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(output, vec!["two", "two", "one"]);
 }
+
+// #556: a `: Null` function whose body ends in a sum value discards it. Codegen materialized the
+// `*SumNode` into a fresh map for the `Coerce` to `Null` and never released it. The discard now
+// yields the null constant (the source keeps its own Release), as it already did for a sealed record.
+#[test]
+fn test_sum_value_discarded_into_null_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Num = {{ "k": "num", "n": Int32 }}
+type Neg = {{ "k": "neg", "e": E }}
+type E = Num | Neg
+val mkE = (i: Int32): E => if i % 2 == 0 then {{ "k": "num", "n": i }} else {{ "k": "neg", "e": {{ "k": "num", "n": i }} }}
+val discard = (i: Int32): Null => mkE(i)
+range(0, {n}).for(i => discard(i))
+print("done")
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["done"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sum_discard_null_a"),
+        live_allocs_with_leak_runtime(&prog(30), "sum_discard_null_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}

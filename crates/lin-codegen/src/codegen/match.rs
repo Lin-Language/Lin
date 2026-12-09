@@ -322,10 +322,13 @@ impl<'ctx> Codegen<'ctx> {
     ) -> BasicValueEnum<'ctx> {
         // A packed value coerced to `Null` is DISCARDED (a function whose body ends in an assignment
         // expression but is declared `: Null`, e.g. `set`): produce the null constant, never the
-        // materialisation (a fresh map the discard would leak).
+        // materialisation (a fresh map the discard would leak). A sum value held as a `*SumNode` is
+        // discarded the same way (#556): the source keeps its own Release.
         if matches!(to_ty, Type::Null)
             && !matches!(from_ty, Type::Null)
-            && (Self::sealed_fields(from_ty).is_some() || Self::sealed_array_elem(from_ty).is_some())
+            && (Self::sealed_fields(from_ty).is_some()
+                || Self::sealed_array_elem(from_ty).is_some()
+                || src_repr.sumnode_sum_ty().is_some())
         {
             return self.context.ptr_type(AddressSpace::default()).const_null().into();
         }
