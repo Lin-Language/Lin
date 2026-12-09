@@ -53,6 +53,10 @@ pub enum ExactKind {
     UseAfterRelease,
     /// The held count differs between the paths that reach a merge and the value is used afterwards.
     PathDependent,
+    /// A borrowed read (a view into a container, holding no reference of its own) is live, or used, at an
+    /// instruction that may change its container (a store through it, or a call that may write the heap): the store
+    /// frees the value the view points at.
+    ViewClobbered,
 }
 
 impl ExactKind {
@@ -63,6 +67,7 @@ impl ExactKind {
             ExactKind::ConsumeUnowned => "exact-consume-unowned",
             ExactKind::UseAfterRelease => "exact-use-after-release",
             ExactKind::PathDependent => "exact-path-dependent",
+            ExactKind::ViewClobbered => "exact-view-clobbered",
         }
     }
 }
@@ -143,8 +148,9 @@ pub fn verify_module(module: &LinModule) -> Vec<ExactViolation> {
 pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, Coverage) {
     let mut out = Vec::new();
     let mut cov = Coverage::default();
+    let writes = crate::rc_elide::Writes::build(module);
     for func in &module.functions {
-        verify_fn(func, &mut out, &mut cov);
+        verify_fn(func, &writes, &mut out, &mut cov);
     }
     (out, cov)
 }
@@ -229,6 +235,12 @@ fn build_classes(func: &LinFunction) -> Classes {
 
 struct Cx<'a> {
     func: &'a LinFunction,
+    /// The module's call effects (which calls provably leave the heap alone).
+    writes: &'a crate::rc_elide::Writes,
+    /// Each borrowed read out of a container: (the read, its container).
+    views: Vec<(Temp, Temp)>,
+    /// Class representatives of containers this function allocated that never leave it.
+    local_containers: HashSet<Temp>,
     cls: std::cell::RefCell<Classes>,
     live: Liveness,
     phis_of: HashMap<BlockId, usize>,
@@ -297,13 +309,18 @@ fn successors(term: &Terminator) -> Vec<BlockId> {
     }
 }
 
-fn verify_fn(func: &LinFunction, out: &mut Vec<ExactViolation>, cov: &mut Coverage) {
+fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec<ExactViolation>, cov: &mut Coverage) {
     if func.blocks.is_empty() {
         return;
     }
+    let mut cls0 = build_classes(func);
+    let (views, local_containers) = view_links(func, &mut cls0);
     let cx = Cx {
         func,
-        cls: std::cell::RefCell::new(build_classes(func)),
+        writes,
+        views,
+        local_containers,
+        cls: std::cell::RefCell::new(cls0),
         // Liveness with the phis removed: a phi operand is a use on its own edge, not in the merge
         // block, so counting it there makes every loop-carried incoming look live around the loop.
         live: {
@@ -774,11 +791,105 @@ fn move_style_box(ty: &Type) -> bool {
     matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Map { .. })
 }
 
+/// The borrowed reads of the function (a field / element / key read out of a tracked container that takes no
+/// reference) with their containers, and the containers that are local: allocated here and never handed to anything
+/// (no call, closure, store, phi or return sees their class), so only a store through them changes them.
+fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, HashSet<Temp>) {
+    let mut views = Vec::new();
+    let mut made: HashSet<Temp> = HashSet::new();
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        match i {
+            Instruction::FieldGet { dst, object, .. } if is_tracked_temp(func, *dst) => views.push((*dst, *object)),
+            Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } if is_tracked_temp(func, *dst) => views.push((*dst, *array)),
+            Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if is_tracked_temp(func, *dst) && !index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => views.push((*dst, *object)),
+            Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } => {
+                made.insert(cls.find(*dst));
+            }
+            _ => {}
+        }
+    }
+    let mut escaped: HashSet<Temp> = HashSet::new();
+    for b in &func.blocks {
+        for i in &b.instructions {
+            let (uses, _) = instr_use_def(i);
+            for u in uses {
+                let r = cls.find(u);
+                if !made.contains(&r) {
+                    continue;
+                }
+                let stays = match i {
+                    Instruction::Copy { .. } | Instruction::Bind { .. } | Instruction::Retain { .. } | Instruction::Release { .. } => true,
+                    Instruction::Index { object, key, .. } => *object == u && *key != u,
+                    Instruction::FieldGet { object, .. } => *object == u,
+                    Instruction::SealedArrayFieldGet { array, .. } | Instruction::BoxedArrayFieldGet { array, .. } => *array == u,
+                    Instruction::IndexSet { object, key, value, .. } => *object == u && *key != u && *value != u,
+                    Instruction::FieldSet { object, value, .. } => *object == u && *value != u,
+                    _ => false,
+                };
+                if !stays {
+                    escaped.insert(r);
+                }
+            }
+        }
+        for u in crate::liveness::terminator_uses(&b.terminator) {
+            escaped.insert(cls.find(u));
+        }
+    }
+    let local = made.difference(&escaped).copied().collect();
+    (views, local)
+}
+
+/// May `instr` change the container `c` (store over a slot a view into it points at, or run code that does)? Read
+/// against codegen / the runtime, independently of the insertion pass: a store through a value that may be `c` (its
+/// class, or, for a container that is not local, the same or a loose static type), a cell / module-slot store or a call
+/// that may write the heap (unless `c` is local and not an argument). A call proven to leave the heap alone, and an
+/// intrinsic that only borrows plain data, change nothing.
+fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
+    let func = cx.func;
+    let rc = cx.rep(c);
+    let local = cx.local_containers.contains(&rc);
+    let loose = |t: &Type| matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_));
+    let passed = |args: &[Temp]| args.iter().any(|a| cx.rep(*a) == rc);
+    match instr {
+        Instruction::IndexSet { object, obj_ty, .. } | Instruction::FieldSet { object, obj_ty, .. } => {
+            let cty = ty_of(func, c);
+            cx.rep(*object) == rc || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
+        }
+        Instruction::CellSet { .. } | Instruction::GlobalValSet { .. } => !local,
+        Instruction::Call { args, .. } => {
+            if cx.writes.call_leaves_heap(&func.temp_types, instr) {
+                return false;
+            }
+            !local || passed(args)
+        }
+        Instruction::CallIntrinsic { intrinsic, args, .. } => {
+            // An intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed; it changes anything else only by
+            // running code: a closure, a stream, an iterator or a handle it is given. An unaudited one may do anything.
+            let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
+            let runs_code = args.iter().any(|a| match func.temp_types.get(a) {
+                Some(t) => matches!(t, Type::Function { .. } | Type::Stream(_) | Type::Iterator(_) | Type::Opaque(..)),
+                None => true,
+            });
+            let handed = args.iter().enumerate().any(|(k, a)| cx.rep(*a) == rc && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
+            handed || (runs_code && (!local || passed(args)))
+        }
+        _ => false,
+    }
+}
+
 fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> State {
     let func = cx.func;
     let mut st = entry;
     let nphi = cx.phis_of.get(&block.id).copied().unwrap_or(0);
-    for instr in &block.instructions[nphi..] {
+    for (k, instr) in block.instructions[nphi..].iter().enumerate() {
+        // A view that holds no reference of its own is only valid while its container is unchanged. (Only the views of
+        // the classes the insertion pass took: the lowerer's hand placement of the rest is not held to this rule, and
+        // goes once every class is taken.)
+        for &(v, c) in &cx.views {
+            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.live.is_live_before(block.id, k, v) && container_may_change(cx, c, instr) {
+                sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change t{}", v.0, c.0, c.0));
+            }
+        }
         // Reads of fully released values.
         match instr {
             Instruction::Release { .. }
@@ -1200,7 +1311,8 @@ mod tests {
     fn run(f: &LinFunction) -> Vec<ExactViolation> {
         let mut out = Vec::new();
         let mut cov = Coverage::default();
-        verify_fn(f, &mut out, &mut cov);
+        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+        verify_fn(f, &crate::rc_elide::Writes::build(&m), &mut out, &mut cov);
         out
     }
 

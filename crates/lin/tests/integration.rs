@@ -48924,6 +48924,45 @@ range(0, {n}).for(i =>
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+/// #519: a borrowed union read `v = m["a"]` stays valid across a call that stores over `m["a"]` (a module-level `var`
+/// assigned by another function, a map handed to a mutator, a closure capturing the map). The read keeps its own box
+/// instead of pointing into the slot the call frees.
+#[test]
+fn test_borrowed_read_survives_a_call_that_changes_its_container() {
+    let global = r#"import { print } from "std/io"
+import { toString } from "std/string"
+var m: { String: String | Int32 } = { "a": "hello${toString(1)}" }
+val mutate = (): Null => m["a"] = "bye${toString(2)}"
+val run = (): Null =>
+  val v = m["a"]
+  mutate()
+  print(toString(v))
+run()
+"#;
+    let passed = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val mutate = (mm: { String: String | Int32 }): Null => mm["a"] = "bye${toString(2)}"
+val run = (): Null =>
+  val m: { String: String | Int32 } = { "a": "hello${toString(1)}" }
+  val v = m["a"]
+  mutate(m)
+  print(toString(v))
+run()
+"#;
+    let captured = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (): Null =>
+  val m: { String: String | Int32 } = { "a": "hello${toString(1)}" }
+  val f = (): Null => m["a"] = "bye${toString(2)}"
+  val v = m["a"]
+  f()
+  print(toString(v))
+run()
+"#;
+    for src in [global, passed, captured] {
+        assert_eq!(run(src), vec!["hello1"]);
+    }
+}
 
 /// A map narrowed out of a `Map | Object` union (e.g. `E | Error` from `fromJson`) goes through `lin_to_map`, which
 /// returns a +1 map. The exact verifier modelled it as a borrow of the union, so a merge of that branch with a fresh
