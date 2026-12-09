@@ -349,7 +349,7 @@ impl Checker {
                 }
                 // `is <Opaque>` (ADR-132): only the handle kinds the runtime can tell apart (`Worker`,
                 // `ThreadPool`) and the boxed numeric/archive kinds have a runtime test. Any other
-                // opaque type (e.g. `Regex`, a boxed Int64) has no tag, so the test could never
+                // opaque type (e.g. `Regex`, a handle kind no `is` test reads) has no tag, so the test could never
                 // succeed; reject it rather than silently evaluating to false.
                 if let Some(bad) = Self::untestable_opaque(&ty) {
                     return Err(Diagnostic::error(

@@ -8,7 +8,7 @@ parseExprLoop: lin_array_release=1 lin_sealed_alloc=2 lin_sealed_drop_at_zero=1 
 parseFactor: lin_sealed_alloc=2 lin_sealed_drop_at_zero=1 lin_sealed_ptr_array_get_ptr=1 lin_string_eq=1 lin_string_release=1 lin_sumnode_alloc=1 lin_sumnode_release=1
 parseTerm: lin_sealed_drop_at_zero=1
 parseTermLoop: lin_array_release=1 lin_sealed_alloc=2 lin_sealed_drop_at_zero=1 lin_sealed_ptr_array_get_ptr=1 lin_string_eq=3 lin_string_release=1 lin_sumnode_alloc=1 lin_sumnode_release=2
-push$SObj_kind_String_text_String: lin_sealed_drop_at_zero=1 lin_sealed_ptr_array_push=1
+push$SObj_kind_String_text_String: lin_sealed_ptr_array_push=1
 scan: lin_array_release=1 lin_sealed_alloc=4 lin_sealed_drop_at_zero=4 lin_string_release=3
 scanNumberEnd: lin_string_release=1
 tokenize: lin_array_release=1 lin_sealed_ptr_array_alloc=1 lin_string_length=1
