@@ -2978,6 +2978,7 @@ impl<'ctx> Codegen<'ctx> {
                                         void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false)))
                                 } else { None };
                                 let mut spread_idx = 0;
+                                let mut boxed_nr_shells: Vec<lin_ir::ir::Temp> = Vec::new();
                                 for (elem_idx, e_temp) in elements.iter().enumerate() {
                                     while spread_idx < spreads.len() && spreads[spread_idx].0 <= elem_idx {
                                         let (_, s_temp) = &spreads[spread_idx];
@@ -3000,7 +3001,39 @@ impl<'ctx> Codegen<'ctx> {
                                             self.push_raw_nullable_record(arr_v, ev.into_pointer_value());
                                         } else {
                                             self.tagged_array_push_value(arr_v, ev, elem_ty);
+                                            // A boxed element whose static type is a raw nullable record (an element read
+                                            // out of a boxed `T[] | Null`): the slot copies the box's payload reference and
+                                            // the shell is left over. The ownership model counts no shell for that type, so
+                                            // free it here, once per box, after every slot has copied it (#613). Only when
+                                            // nothing else uses the box (its other uses are the retains that pin it for these
+                                            // slots): a later read or release of it would touch the freed shell.
+                                            let ety = func.temp_types.get(e_temp);
+                                            let only_stored_here = || {
+                                                func.blocks.iter().all(|b| {
+                                                    !matches!(&b.terminator, lin_ir::ir::Terminator::Return(Some(t)) if t == e_temp)
+                                                        && !matches!(&b.terminator, lin_ir::ir::Terminator::TailCall { args, .. } if args.contains(e_temp))
+                                                        && b.instructions.iter().all(|i| {
+                                                            std::ptr::eq(i, instr)
+                                                                || matches!(i, Instruction::Retain { val, .. } if val == e_temp)
+                                                                || !lin_ir::liveness::instr_use_def(i).0.contains(e_temp)
+                                                        })
+                                                })
+                                            };
+                                            if ev.is_pointer_value()
+                                                && matches!(er, lin_ir::repr::Repr::Boxed(_))
+                                                && ety.is_some_and(|t| Self::nullable_sealed_record_type(t).is_some() || Self::is_named_nullable_union(t))
+                                                && !boxed_nr_shells.contains(e_temp)
+                                                && only_stored_here()
+                                            {
+                                                boxed_nr_shells.push(*e_temp);
+                                            }
                                         }
+                                    }
+                                }
+                                for t in &boxed_nr_shells {
+                                    if let Some(&ev) = temp_map.get(t) {
+                                        let free_fn = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                                        self.builder.call(free_fn, &[ev.into()], "");
                                     }
                                 }
                                 while spread_idx < spreads.len() {
@@ -3324,6 +3357,7 @@ impl<'ctx> Codegen<'ctx> {
                                 // Globals hold the uniform boxed representation; the classifier
                                 // boxes flat temps stored here at their definition.
                                 debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a global");
+                                let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                 self.builder.store(glob.as_pointer_value(), v);
                             }
                         }
@@ -3412,6 +3446,7 @@ impl<'ctx> Codegen<'ctx> {
                                         self.emit_release(old, ty);
                                     }
                                     debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a cell");
+                                    let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                     self.builder.store(c.into_pointer_value(), v);
                                 }
                             }

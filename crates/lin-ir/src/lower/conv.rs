@@ -560,6 +560,17 @@ pub fn named_record_projection_is_fresh(from: &Type, to: &Type) -> bool {
     matches!(from, Type::Named(_)) && crate::repr::sealed_fields(to).is_some()
 }
 
+/// A nullable record (`T | Null` / `Named("T") | Null`) the repr pass holds BOXED (an element read out of a boxed
+/// `T[] | Null`, `lin_array_get_tagged`) narrowed into its sealed record `T`: the type table calls it the identity (the
+/// raw nullable pointer), but no repr conversion applies to a box, so codegen's type-driven cascade projects it
+/// (`sealed_project_from_hint`: a fresh struct, or the `TAG_RECORD` payload retained). The result is a fresh +1 and
+/// the box keeps its own reference (#578). Shared by `rc_insert` and `rc_exact`.
+pub fn nullable_record_projection_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type) -> bool {
+    matches!(src, crate::repr::Repr::Boxed(_))
+        && (crate::repr::nullable_sealed_record(from).is_some() || lin_check::classify::is_named_nullable_union(from))
+        && crate::repr::sealed_fields(to).is_some()
+}
+
 /// Whether a crossing from a raw nullable record or a raw nullable sum node (by the source's representation `src`) into a
 /// boxed destination (a boxed union, `AnyVal` or a generic) builds a NEW box that owns its own reference, leaving the
 /// source's reference with the source. It follows the order of codegen's executors (`match.rs`):

@@ -252,7 +252,8 @@ fn build_classes(func: &LinFunction) -> Classes {
                     if (conv::aliases_source(from_ty, to_ty)
                         && is_tracked_ty(from_ty)
                         && is_tracked_ty(to_ty)
-                        && !conv::named_record_projection_is_fresh(from_ty, to_ty))
+                        && !conv::named_record_projection_is_fresh(from_ty, to_ty)
+                        && !conv::nullable_record_projection_is_fresh(&func.repr_of(*src), from_ty, to_ty))
                         || boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
                 {
                     c.union(*dst, *src)
@@ -846,6 +847,10 @@ fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option
     }
     // a `Named("T")` projected into its sealed record: a fresh +1 the table calls the identity (as `rc_insert` models it)
     if conv::named_record_projection_is_fresh(from, to) {
+        return Some(Acct::Held(1));
+    }
+    // ... and so is a BOXED `T | Null` narrowed into `T` (#578)
+    if conv::nullable_record_projection_is_fresh(&cx.func.repr_of(src), from, to) {
         return Some(Acct::Held(1));
     }
     if conv::aliases_source(from, to) {

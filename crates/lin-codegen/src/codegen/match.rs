@@ -847,6 +847,21 @@ impl<'ctx> Codegen<'ctx> {
         return self.sumnode_project_from_boxed(val, from_ty, to_ty, llvm_fn);
     }
 
+    /// A value stored into a slot (a module global, a `var` cell) whose type is a raw nullable record (`T | Null`,
+    /// `Named("T") | Null`) while the value itself is held BOXED (an element read out of a boxed `T[] | Null`,
+    /// `lin_array_get_tagged`): the slot is read back as the raw nullable pointer, so the box is projected into a fresh +1
+    /// record (or null) and the box, which the store consumes, is released (#613). Any other value is stored as it is.
+    pub(crate) fn slot_value_for_raw_nullable_record(&mut self, v: BasicValueEnum<'ctx>, value_repr: &lin_ir::repr::Repr, ty: &Type) -> BasicValueEnum<'ctx> {
+        let raw_nr = Self::nullable_sealed_record_type(ty).is_some() || Self::is_named_nullable_union(ty);
+        if !raw_nr || !matches!(value_repr, lin_ir::repr::Repr::Boxed(_)) || !v.is_pointer_value() {
+            return v;
+        }
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let Some(rec) = self.project_into_nullable_record(v, &Type::TypeVar(u32::MAX), ty, llvm_fn) else { return v };
+        self.builder.call(self.rt.tagged_release, &[v.into()], "");
+        rec
+    }
+
     /// Project a non-sealed source (a raw unsealed `LinMap*`, or a boxed `TaggedVal*` Json/union
     /// value) into a raw nullable sealed pointer for a NullableRecord destination (`{...} | Null` or
     /// the self-recursive `Named("T") | Null` alias, #181): `Null` -> null pointer, otherwise a fresh

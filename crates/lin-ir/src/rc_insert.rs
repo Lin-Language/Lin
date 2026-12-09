@@ -563,8 +563,13 @@ fn is_value_ty(ty: &Type) -> bool {
     matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar)
 }
 
-fn is_alias_coerce(from_ty: &Type, to_ty: &Type) -> bool {
-    conv::aliases_source(from_ty, to_ty) && managed_ty(from_ty) && managed_ty(to_ty)
+/// A `Coerce` whose result is the same managed pointer as its source. A boxed nullable record narrowed into its record is
+/// not one, even though the type table calls it the identity: codegen projects a fresh +1 (`nullable_record_projection_is_fresh`).
+fn is_alias_coerce(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+    conv::aliases_source(from_ty, to_ty)
+        && managed_ty(from_ty)
+        && managed_ty(to_ty)
+        && !conv::nullable_record_projection_is_fresh(&func.repr_of(src), from_ty, to_ty)
 }
 
 /// Module-wide facts the tables need besides the instruction itself.
@@ -654,6 +659,10 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
     }
     // a `Named("T")` into its sealed record `T`: codegen projects (or retains) a fresh +1, the source only read
     if conv::named_record_projection_is_fresh(from, to) {
+        return Some(Def::Owned);
+    }
+    // ... and so does a BOXED `T | Null` narrowed into `T` (#578)
+    if conv::nullable_record_projection_is_fresh(src_repr, from, to) {
         return Some(Def::Owned);
     }
     let p = conv::convert(from, to)?;
@@ -856,7 +865,7 @@ fn pointer_aliases(func: &LinFunction, t: Temp) -> HashSet<Temp> {
         for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
             let pair = match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => Some((*dst, *src)),
-                Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(from_ty, to_ty) => Some((*dst, *src)),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(func, *src, from_ty, to_ty) => Some((*dst, *src)),
                 _ => None,
             };
             if let Some((d, s)) = pair {
@@ -1397,7 +1406,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
         Phi { dst, .. } => one(*dst, Def::Phi),
         Unary { .. } | Binary { .. } => vec![],
         Coerce { dst, src, from_ty, to_ty } => {
-            if is_alias_coerce(from_ty, to_ty) {
+            if is_alias_coerce(func, *src, from_ty, to_ty) {
                 one(*dst, Def::Alias)
             } else if cx.box_parent.contains_key(dst) {
                 // the box is an unmanaged temp whose payload is kept alive through `box_parent`
@@ -1627,7 +1636,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             v.push((*rhs, Use::Borrow));
         }
         Coerce { dst, src, from_ty, to_ty } => {
-            if !is_alias_coerce(from_ty, to_ty) {
+            if !is_alias_coerce(func, *src, from_ty, to_ty) {
                 let modelled = cx.box_parent.contains_key(dst)
                     || cx.ubox_payload.contains_key(dst)
                     || conv_def(cx, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()
@@ -2068,7 +2077,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
                 Instruction::CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => uf.union(*dst, *src),
                 Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if is_alias_coerce(from_ty, to_ty)
+                    if is_alias_coerce(func, *src, from_ty, to_ty)
                         || (conv::plan(from_ty, to_ty).is_none() && is_union(func, *dst) && is_union(func, *src))
                         || crate::rc_exact::boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
                 {
