@@ -1229,6 +1229,13 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     define(cx, &mut st, *dst, a, block, sink);
                 }
             }
+            // `{ a, ...rest }` builds a new map (the kept entries copied by the retaining `lin_map_copy_except`) and boxes
+            // it: a new +1 box; the source is only read
+            Instruction::ObjectRest { dst, .. } => {
+                if is_tracked_temp(func, *dst) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                }
+            }
             Instruction::Box { val, .. } => {
                 if move_style_box(&ty_of(func, *val)) {
                     st.remove(&cx.rep(*val));
