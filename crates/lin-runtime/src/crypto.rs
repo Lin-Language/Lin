@@ -4,8 +4,9 @@
 //!
 //! These primitives cannot be written in Lin (block-compression rotates, OS entropy pool); the
 //! whole module lowers here. Buffer arguments and results are the runtime's packed `UInt8[]`
-//! representation (a flat `LinArray` with `elem_tag == TAG_UINT8`), declared `Json` on the foreign
-//! side and annotated `UInt8[]` in the Lin wrapper. `=> String` returns are a bare `LinString*`
+//! representation (a flat `LinArray` with `elem_tag == TAG_UINT8`), declared `UInt8[]` on the
+//! foreign side: a `=> UInt8[]` result is the bare `LinArray*`, not a boxed `TaggedVal(Array)`
+//! (see `make_byte_buf`). `=> String` returns are a bare `LinString*`
 //! (cf. `lin_process_cwd`), NOT a boxed `TaggedVal(Str)`. Errors use the canonical
 //! `{ "type":"error", "message":... }` tagged object.
 //!
@@ -15,10 +16,10 @@
 //! handing a raw pointer across the FFI boundary and reuses the proven, ASan-clean registry
 //! pattern (no `Box::into_raw`/`from_raw` lifetime hazards).
 
-use crate::array::{lin_array_length, lin_flat_array_alloc_u8, lin_flat_array_push_u8, LinArray};
+use crate::array::{lin_array_length, lin_flat_array_alloc_u8, LinArray};
 use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
 use crate::tagged::{
-    alloc_tagged, lin_box_int64, TaggedVal, TAG_ARRAY, TAG_INT8, TAG_UINT8,
+    lin_box_int64, TaggedVal, TAG_ARRAY, TAG_INT8, TAG_UINT8,
 };
 
 use std::collections::HashMap;
@@ -82,13 +83,16 @@ unsafe fn read_byte_buf(arr: *const u8) -> Vec<u8> {
     bytes
 }
 
-/// Build an owned `TaggedVal*(Array)` packed `UInt8[]` from a byte slice.
+/// Build an owned raw packed `UInt8[]` (`LinArray*`) from a byte slice, for a `=> UInt8[]` foreign
+/// return: codegen expects the bare array pointer, not a boxed `TaggedVal(Array)` (cf.
+/// `lin_string_utf8_bytes`).
 unsafe fn make_byte_buf(bytes: &[u8]) -> *mut u8 {
-    let arr = lin_flat_array_alloc_u8(bytes.len().max(4) as u64);
-    for b in bytes {
-        lin_flat_array_push_u8(arr, *b);
+    let arr = lin_flat_array_alloc_u8(bytes.len() as u64);
+    if !bytes.is_empty() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*arr).data as *mut u8, bytes.len());
     }
-    alloc_tagged(TAG_ARRAY, arr as u64)
+    (*arr).len = bytes.len() as u64;
+    arr as *mut u8
 }
 
 /// Build an owned raw `LinString*` for a `=> String` foreign return (codegen expects the bare

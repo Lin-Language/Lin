@@ -4730,7 +4730,7 @@ fn test_imported_generic_object_message_across_worker() {
     std::fs::write(dir.join("emit.lin"),
         "import { worker, message, request, Worker } from \"std/async\"\n\
          type Msg<T> = { \"kind\": String, \"value\": T }\n\
-         export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Worker =>\n\
+         export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Worker<Msg<T>, S> =>\n\
         \x20 var state = initial\n\
         \x20 worker(\n\
         \x20   (m: Msg<T>): S =>\n\
@@ -4741,9 +4741,9 @@ fn test_imported_generic_object_message_across_worker() {
         \x20         state,\n\
         \x20   (): Null => null\n\
         \x20 )\n\
-         export val send = <T>(e: Worker, value: T): Null =>\n\
+         export val send = <T, S>(e: Worker<Msg<T>, S>, value: T): Null =>\n\
         \x20 message(e, { \"kind\": \"event\", \"value\": value })\n\
-         export val drainSink = <T, S>(e: Worker, sample: T): S | Error =>\n\
+         export val drainSink = <T, S>(e: Worker<Msg<T>, S>, sample: T): S | Error =>\n\
         \x20 request(e, { \"kind\": \"drain\", \"value\": sample })\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
@@ -8470,7 +8470,7 @@ fn test_worker_request_reply() {
 import { toString } from "std/string"
 import { worker, request, close } from "std/async"
 
-val w = worker(msg => msg * 2, () => null)
+val w = worker((msg: Int32): Int32 => msg * 2, () => null)
 val reply = request(w, 21)
 close(w)
 print(toString(reply))
@@ -8489,15 +8489,15 @@ import { worker, request, close } from "std/async"
 import { for, range } from "std/iter"
 
 var total = 0
-val acc = worker(n =>
+val acc = worker((n: Int32): Int32 =>
   total = total + n
   total, () => null)
-val echo = worker(m => m, () => null)
-val flag = worker(n => n > 100, () => null)
-val half = worker(n => n * 0.5, () => null)
-val nothing = worker(n => null, () => null)
-val text = worker(n => "n=${toString(n)}", () => null)
-var last = 0
+val echo = worker((m: AnyVal): AnyVal => m, () => null)
+val flag = worker((n: Int32): Boolean => n > 100, () => null)
+val half = worker((n: Int32): Float64 => n * 0.5, () => null)
+val nothing = worker((n: Int32): Null => null, () => null)
+val text = worker((n: Int32): String => "n=${toString(n)}", () => null)
+var last: Int32 | Error = 0
 range(0, 300).for(i => last = request(acc, i))
 print(toString(last))
 print(toString(request(echo, 7)))
@@ -8507,7 +8507,7 @@ print(toString(request(flag, 500)))
 print(toString(request(flag, 5)))
 print(toString(request(half, 5)))
 print(toString(request(nothing, 5)))
-print(request(text, 9))
+print(toString(request(text, 9)))
 close(acc)
 close(echo)
 close(flag)
@@ -8531,19 +8531,19 @@ import { toString } from "std/string"
 import { range, for } from "std/iter"
 import { worker, request, close, Worker } from "std/async"
 
-val mk = (w: Worker): (Int32) => Null => (i: Int32) => null
+val mk = (w: Worker<Int32, Int32>): (Int32) => Null => (i: Int32) => null
 
 val run = (): Int32 =>
   var total = 0
   range(0, 2).for(i =>
-    val w = worker(n =>
+    val w = worker((n: Int32): Int32 =>
       total = total + n
       total, () => null)
     print(toString(request(w, 5)))
     print(toString(request(w, 5)))
     close(w)
   )
-  range(0, 1).for(mk(worker(n =>
+  range(0, 1).for(mk(worker((n: Int32): Int32 =>
     total = total + n
     total, () => null)))
   total
@@ -8592,7 +8592,7 @@ fn test_worker_captured_var_factory_escape() {
 import { toString } from "std/string"
 import { worker, request, close, Worker } from "std/async"
 
-val makeCounter = (): Worker =>
+val makeCounter = (): Worker<String, Int32> =>
   var count = 0
   val onMsg = (msg: String): Int32 =>
     count = count + 1
@@ -9104,19 +9104,25 @@ import { range, for } from "std/iter"
 
 var cache: Int32[] = []
 val w = worker(
-  n =>
+  (n: Int32): Int32[] =>
     push(cache, n)
     cache,
   () => null
 )
 range(0, 50).for(i =>
   val r = request(w, i)
-  push(r, 99)
-  push(r, 99)
+  match r
+    is Error => null
+    else =>
+      push(r, 99)
+      push(r, 99)
 )
 val last = request(w, 7)
 close(w)
-print(toString(length(last)))
+val lastLen = match last
+  is Error => 0
+  else => length(last)
+print(toString(lastLen))
 "#);
     assert_eq!(output, vec!["51"]);
 }
@@ -9172,11 +9178,14 @@ import { toString } from "std/string"
 import { worker, request, message, close } from "std/async"
 import { length } from "std/array"
 
-val w = worker(m => m, () => null)
+val w = worker((m: Int32[]): Int32[] => m, () => null)
 message(w, [1, 2, 3])
 val r = request(w, [4, 5])
 close(w)
-print(toString(length(r)))
+val n = match r
+  is Error => 0
+  else => length(r)
+print(toString(n))
 "#);
     assert_eq!(output, vec!["2"]);
 }
@@ -9213,6 +9222,61 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     Some(n)
 }
 
+// #510: `make_response_object` stored a fresh empty `headers` map in the response with `lin_map_set`
+// (which retains it) and never dropped its own +1, so every `fetch`/`fetchWith`/`fetchJson`/
+// `postJson` response leaked that map (2 allocations). Live allocations must not grow with the
+// number of requests. A loopback server answers every request (blocking accept, no timeout).
+#[test]
+fn test_http_responses_do_not_leak_per_call() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read the head and any Content-Length body before answering, so the client never
+            // sees a reset.
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= i + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"ok": 1}"#;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let prog = |n: u32| format!(r#"import {{ fetch, fetchWith, fetchJson, postJson }} from "std/http"
+import {{ range, for }} from "std/iter"
+
+val url = "http://127.0.0.1:{port}/x"
+range(0, {n}).for(i => fetch(url))
+range(0, {n}).for(i => fetchWith(url, {{ "method": "PUT", "headers": {{}}, "body": "x" }}))
+range(0, {n}).for(i => fetchJson(url))
+range(0, {n}).for(i => postJson(url, {{ "a": 1 }}))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(2), "http_resp_a"),
+        live_allocs_with_leak_runtime(&prog(8), "http_resp_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with request count ({a} -> {b}): per-response leak");
+}
+
 // #500: `json_to_tagged` copied each array element into the array and leaked the element's 16-byte
 // box shell, one allocation per element per parse. Live allocations must not grow with the number
 // of parses. This covers top-level arrays, arrays in record fields, nested arrays and null elements.
@@ -9246,9 +9310,9 @@ fn test_worker_does_not_leak_per_message() {
     // The worker loop must release the transferred message and the reply of every request/message,
     // including a forwarding handler whose reply is the message's own box (`m => m`).
     for (handler, tag) in [
-        ("n => n", "fwd"),
-        ("n => if length(n) > 1 then n else [0]", "cond"),
-        ("n => [1, 2, 3]", "fresh"),
+        ("(n: Int32[]): Int32[] => n", "fwd"),
+        ("(n: Int32[]): Int32[] => if length(n) > 1 then n else [0]", "cond"),
+        ("(n: Int32[]): Int32[] => [1, 2, 3]", "fresh"),
     ] {
         let prog = |n: u32| format!(r#"import {{ worker, request, message, close }} from "std/async"
 import {{ range, for }} from "std/iter"
@@ -9270,6 +9334,33 @@ close(w)
     }
 }
 
+// Stream `sliding`/`pairwise` build each window with `window_array_from`, which pushed a clone of
+// every held item and never freed the clone's box shell: one leaked box per item per window. Live
+// allocations must not grow with the number of lines.
+#[test]
+fn test_stream_sliding_and_pairwise_do_not_leak_per_window() {
+    let ws = workspace_root();
+    for (op, tag) in [("sliding(3)", "sliding"), ("pairwise()", "pairwise")] {
+        let prog = |n: u32| {
+            let path = ws.join(format!("target/lin_leak_stream_{tag}_{n}.txt"));
+            let text: Vec<String> = (0..n).map(|i| format!("line{i}")).collect();
+            fs::write(&path, text.join("\n")).unwrap();
+            format!(r#"import {{ readStream, lines, drain }} from "std/stream"
+import {{ sliding, pairwise }} from "std/iter"
+
+readStream("{}").lines().{op}.drain()
+"#, path.display())
+        };
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime(&prog(5), &format!("stream_{tag}_a")),
+            live_allocs_with_leak_runtime(&prog(50), &format!("stream_{tag}_b")),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{op}: live allocations grew with line count ({a} -> {b}): per-window leak");
+    }
+}
+
 #[test]
 fn test_worker_forwarded_reply_carries_its_own_payload_reference() {
     // `reply == msg`: a forwarding handler returns the message's own box shell with the payload
@@ -9280,8 +9371,8 @@ import { toString } from "std/string"
 import { worker, request, close } from "std/async"
 import { length } from "std/array"
 
-val fwd = worker(m => m, () => null)
-val cond = worker(m => if length(m) > 1 then m else [0], () => null)
+val fwd = worker((m: Int32[]): Int32[] => m, () => null)
+val cond = worker((m: Int32[]): Int32[] => if length(m) > 1 then m else [0], () => null)
 val a = request(fwd, [1, 2, 3])
 val b = request(cond, [4, 5])
 val c = request(cond, [6])
@@ -9552,8 +9643,11 @@ print(evN(get(sn)))
 set(sn, u)
 print(evN(withLock(sn, x => x)))
 
-val w = worker(m => m, () => null)
-val r: Ex = request(w, t)
+val w = worker((m: Ex): Ex => m, () => null)
+val r0: Ex | Error = request(w, t)
+val r: Ex = match r0
+  is Error => u
+  else => r0
 print(ev(r))
 message(w, u)
 close(w)
@@ -9574,7 +9668,7 @@ val sa = shared([1, 2])
 val ss = shared("x")
 val si = shared(7)
 val sf = shared(2.5)
-val w = worker(m => m, () => null)
+val w = worker((m: AnyVal): AnyVal => m, () => null)
 range(0, {n}).for(i =>
   set(sa, [i, i])
   set(ss, "y")
@@ -9692,17 +9786,21 @@ range(0, {n}).for(i =>
 fn test_narrowing_a_non_sum_anyval_to_a_sum_reports_a_type_error() {
     // #410: projecting an AnyVal whose discriminant matches no variant used to read the last
     // variant's fields out of a foreign map and recurse until the stack overflowed (segfault).
+    // The original reproduction: the AnyVal is the Error reply of a request to a closed worker
+    // (typed `AnyVal` handler since ADR-137).
     let err = run_expect_err(r#"import { worker, request, close } from "std/async"
 
 type Num = { "k": "num", "v": Int32 }
 type Neg = { "k": "neg", "x": Ex }
 type Ex = Num | Neg
 val t: Ex = { "k": "num", "v": 3 }
-val w = worker(m => m, () => null)
+val w = worker((m: AnyVal): AnyVal => m, () => null)
 close(w)
-val r: Ex = request(w, t)
+val r: AnyVal = request(w, t)
+val e: Ex = r
 "#);
     assert!(err.contains("not of the expected sum type"), "unexpected error: {err}");
+    // The same projection from an AnyVal built directly.
     let err2 = run_expect_err(r#"import { print } from "std/io"
 
 type Num = { "k": "num", "v": Int32 }
@@ -9915,9 +10013,9 @@ import { worker, request, message, close } from "std/async"
 
 type P = { "x": Int32, "y": Int32 }
 val pick = (b: Boolean, n: Int32): P | Null => if b then { "x": n, "y": 2 } else null
-val w = worker(m => m, () => null)
-val a: P | Null = request(w, pick(true, 7))
-val b: P | Null = request(w, pick(false, 0))
+val w = worker((m: P | Null): P | Null => m, () => null)
+val a: P | Null | Error = request(w, pick(true, 7))
+val b: P | Null | Error = request(w, pick(false, 0))
 message(w, pick(true, 1))
 close(w)
 print(toString(a))
@@ -9929,10 +10027,10 @@ import {{ range, for }} from "std/iter"
 
 type P = {{ "x": Int32, "y": Int32 }}
 val pick = (b: Boolean, n: Int32): P | Null => if b then {{ "x": n, "y": 2 }} else null
-val w = worker(m => m, () => null)
+val w = worker((m: P | Null): P | Null => m, () => null)
 range(0, {n}).for(i =>
   message(w, pick(true, i))
-  val r: P | Null = request(w, pick(true, i))
+  val r: P | Null | Error = request(w, pick(true, i))
   r
 )
 close(w)
@@ -9969,12 +10067,15 @@ val evN = (e: Ex | Null): Int32 => match e
 val t: Ex = {{ "k": "add", "l": {{ "k": "num", "v": 3 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }} }}
 val s: Shared<Ex> = shared(t)
 val sn: Shared<Ex | Null> = shared(t)
-val w = worker(m => m, () => null)
+val w = worker((m: Ex): Ex => m, () => null)
 range(0, {n}).for(i =>
   set(s, t)
   set(sn, t)
   message(w, t)
-  val r: Ex = request(w, t)
+  val r0: Ex | Error = request(w, t)
+  val r: Ex = match r0
+    is Error => t
+    else => r0
   ev(get(s)) + ev(withLock(s, x => x)) + evN(get(sn)) + evN(withLock(sn, x => x)) + ev(r)
 )
 close(w)
@@ -10154,7 +10255,7 @@ fn test_worker_handler_fault_surfaces_error() {
 import { worker, request, close } from "std/async"
 
 val z = 0
-val w = worker(n => n / z, () => null)
+val w = worker((n: Int32): Int32 => n / z, () => null)
 val r = request(w, 5)
 close(w)
 print(r["type"])
@@ -10168,7 +10269,7 @@ fn test_worker_send_after_close_errors() {
     let output = run(r#"import { print } from "std/io"
 import { worker, request, close } from "std/async"
 
-val w = worker(msg => msg, () => null)
+val w = worker((msg: Int32): Int32 => msg, () => null)
 close(w)
 val r = request(w, 1)
 print(r["type"])
@@ -10233,8 +10334,11 @@ import { for, range } from "std/iter"
 
 var total = 0
 range(0, 30).for(i =>
-  val w = worker(msg => msg + 1, () => null)
-  total = total + request(w, i)
+  val w = worker((msg: Int32): Int32 => msg + 1, () => null)
+  val r: Int32 | Error = request(w, i)
+  match r
+    is Error => null
+    else => total = total + r
   close(w)
 )
 print(toString(total))
@@ -12209,6 +12313,117 @@ val result = fetch("http://127.0.0.1:1")
 print(result["type"])
 "#);
     assert_eq!(output, vec!["error"]);
+}
+
+/// Start a loopback HTTP server that answers every request with the request's method and its
+/// `x-*`/`content-type` headers (names lowercased, sorted, joined by `|`) as the body. It uses a plain
+/// blocking `accept` with no timeout, so a slow compile under a loaded test run can't make it give up
+/// before the client connects. The thread is detached and dies with the test process.
+fn spawn_header_echo_server() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read the head, then any Content-Length body, so the client never sees a reset.
+            let head_end = loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(i);
+                }
+            };
+            let Some(head_end) = head_end else { continue };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let mut lines = head.split("\r\n");
+            let method = lines.next().unwrap_or("").split(' ').next().unwrap_or("").to_string();
+            let mut shown: Vec<String> = Vec::new();
+            let mut content_len = 0usize;
+            for line in lines {
+                let Some((name, value)) = line.split_once(':') else { continue };
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.trim();
+                if name == "content-length" {
+                    content_len = value.parse().unwrap_or(0);
+                }
+                if name.starts_with("x-") || name == "content-type" {
+                    shown.push(format!("{name}={value}"));
+                }
+            }
+            while buf.len() < head_end + 4 + content_len {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            shown.sort();
+            let body = format!("{method} {}", shown.join("|"));
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    port
+}
+
+// #497: `fetchWith` must send `options.headers`. They can arrive as a header record literal, as a
+// `{ String: String }` map, or inside an options value built ahead of time (the http guide example).
+// `postJson` sends its JSON `Content-Type`. Numbers and booleans are stringified, a null value omits
+// the header, and a structured value or a CR/LF value is rejected as an Error instead of being sent.
+// The framing/routing headers (Content-Length, Transfer-Encoding, Host), case-only duplicate names,
+// a method that isn't a token (request-line injection) and a non-ASCII value are rejected too, and
+// the value is never echoed in the error.
+#[test]
+fn test_http_fetch_with_sends_headers() {
+    let port = spawn_header_echo_server();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ fetchWith, postJson }} from "std/http"
+
+val url = "http://127.0.0.1:{port}/items/7"
+val show = (r) => if r is Error then "error: ${{r["message"]}}" else r["body"]
+
+print(show(fetchWith(url, {{ "method": "GET", "headers": {{ "X-One": "1", "X-Two": "two" }} }})))
+val h: {{ String: String }} = {{ "X-Map": "from a map" }}
+print(show(fetchWith(url, {{ "method": "POST", "headers": h, "body": "x" }})))
+val opts = {{ "method": "PUT", "headers": {{ "Content-Type": "application/json" }}, "body": "{{\"done\": true}}" }}
+print(show(fetchWith(url, opts)))
+print(show(fetchWith(url, {{ "method": "DELETE" }})))
+print(show(postJson(url, {{ "name": "Ada" }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-N": 5, "X-B": true, "X-Gone": null }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Bad": [1, 2] }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Inject": "a\r\nX-Evil: 1" }} }})))
+print(show(fetchWith(url, {{ "method": "POST", "headers": {{ "Content-Length": "2" }}, "body": "12345678" }})))
+print(show(fetchWith(url, {{ "headers": {{ "transfer-encoding": "chunked" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "Host": "evil.example" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Dup": "1", "x-dup": "2" }} }})))
+print(show(fetchWith(url, {{ "method": "GET /evil HTTP/1.1\r\nX-Evil: 1\r\n\r\nGET" }})))
+print(show(fetchWith(url, {{ "method": "GET /x" }})))
+print(show(fetchWith(url, {{ "headers": {{ "Authorization": "Bearer sécret" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Spaced": "a b\tc" }} }})))
+"#));
+    assert_eq!(output, vec![
+        "GET x-one=1|x-two=two",
+        "POST x-map=from a map",
+        "PUT content-type=application/json",
+        "DELETE ",
+        "POST content-type=application/json",
+        "GET x-b=true|x-n=5",
+        "error: header \"X-Bad\" must be a String",
+        "error: header \"X-Inject\" contains a line break or NUL",
+        "error: header \"Content-Length\" is set by the HTTP client and cannot be overridden",
+        "error: header \"transfer-encoding\" is set by the HTTP client and cannot be overridden",
+        "error: header \"Host\" is set by the HTTP client and cannot be overridden",
+        "error: duplicate header \"x-dup\" (header names are case-insensitive)",
+        "error: invalid HTTP method: it must be a token such as GET or POST",
+        "error: invalid HTTP method: it must be a token such as GET or POST",
+        "error: header \"Authorization\" must contain only visible ASCII characters",
+        "GET x-spaced=a b\tc",
+    ]);
+    // The secret in the rejected Authorization value must not be echoed anywhere in the output.
+    assert!(!output.iter().any(|l| l.contains("cret")), "{output:?}");
 }
 
 // End-to-end FFI test
@@ -26020,7 +26235,7 @@ fn test_worker_typed_handler_regression() {
 import { toString } from "std/string"
 import { worker, request, close } from "std/async"
 
-val w = worker(msg => msg, () => null)
+val w = worker((msg: String): String => msg, () => null)
 val reply = request(w, "hello")
 close(w)
 print(toString(reply))
@@ -46390,7 +46605,7 @@ val body = (i: Int32): Int32 =>
   val s = shared([i, i + 1])
   val g = get(s)
   val n = withLock(s, a => length(a))
-  val w = worker(m => m, () => null)
+  val w = worker((m: String): String => m, () => null)
   val e = request(w, "x")
   close(w)
   match r
@@ -47373,10 +47588,10 @@ fn test_is_opaque_handle_kinds_at_runtime() {
     let output = run(r#"import { print } from "std/io"
 import { worker, close, threadPool, Worker, ThreadPool } from "std/async"
 
-val isW = (x: Worker | ThreadPool): Boolean => x is Worker
-val isP = (x: Worker | ThreadPool): Boolean => x is ThreadPool
-val isWorkerOrStr = (x: Worker | String): Boolean => x is Worker
-val kind = (x: Worker | String): String =>
+val isW = (x: Worker<String, String> | ThreadPool): Boolean => x is Worker
+val isP = (x: Worker<String, String> | ThreadPool): Boolean => x is ThreadPool
+val isWorkerOrStr = (x: Worker<String, String> | String): Boolean => x is Worker
+val kind = (x: Worker<String, String> | String): String =>
   match x
     is Worker => "worker"
     is String => "string"
@@ -47884,6 +48099,75 @@ print(toString(p))
     assert_eq!(out[0], "2");
 }
 
+// ADR-137: `type Worker<Msg, Reply> = opaque` — a worker handle records its handler's message and
+// reply types, so `request`/`message` are checked against them.
+#[test]
+fn test_parameterised_worker_types_request_and_message() {
+    let out = run(r#"import { print } from "std/io"
+import { worker, request, message, close, Worker } from "std/async"
+import { length } from "std/array"
+
+val w: Worker<String, Int32> = worker((m: String): Int32 => length(m), (): Null => null)
+val n = request(w, "hello")
+message(w, "x")
+val len: Int32 = match n
+  is Error => 0 - 1
+  else => n
+print("${len}")
+close(w)
+"#);
+    assert_eq!(out, vec!["5"]);
+}
+
+#[test]
+fn test_parameterised_worker_rejects_wrong_message_and_mismatched_args() {
+    let wrong_msg = run_expect_err(r#"import { worker, request } from "std/async"
+val w = worker((m: String): String => m, (): Null => null)
+val r = request(w, 5)
+"#);
+    assert!(wrong_msg.contains("Argument 2 has type Int32, expected String"), "{wrong_msg}");
+
+    // Invariant: a different argument is rejected, and so is widening the arguments to AnyVal.
+    let mismatch = run_expect_err(r#"import { worker, Worker } from "std/async"
+val w = worker((m: String): String => m, (): Null => null)
+val w2: Worker<Int32, String> = w
+"#);
+    assert!(mismatch.contains("Worker<Int32, String>") && mismatch.contains("Worker<String, String>"), "{mismatch}");
+
+    let into_anyval = run_expect_err(r#"import { worker, Worker } from "std/async"
+val w = worker((m: String): String => m, (): Null => null)
+val w2: Worker<AnyVal, AnyVal> = w
+"#);
+    assert!(into_anyval.contains("Worker<"), "{into_anyval}");
+
+    // A bare `Worker` (no arguments) is an error, like any generic alias.
+    let bare = run_expect_err(r#"import { worker, Worker } from "std/async"
+val w: Worker = worker((m: String): String => m, (): Null => null)
+"#);
+    assert!(bare.contains("requires 2 type argument"), "{bare}");
+}
+
+#[test]
+fn test_emitter_is_typed_by_payload_and_state() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { emitter, send, drain, stop, Emitter } from "std/event"
+
+val sink: Emitter<Int32, Int32> = emitter((x: Int32, n: Int32): Int32 => n + x, 0, 0)
+send(sink, 4)
+send(sink, 6)
+val total: Int32 | Error = drain(sink, 0)
+stop(sink)
+print(toString(total))
+"#);
+    assert_eq!(out, vec!["10"]);
+    let bad = run_expect_err(r#"import { emitter, send } from "std/event"
+val sink = emitter((x: Int32, n: Int32): Int32 => n + x, 0, 0)
+send(sink, "not an int")
+"#);
+    assert!(bad.contains("Int32"), "{bad}");
+}
+
 /// #454 follow-up: `std/test` discriminates its assertion and result records with `is Fail` /
 /// `match ... is Fail` / `is TestPass` / `is TestFail` / `is TestSkip` (the `x["type"] == ...` workaround for #455 is
 /// gone). A failing assertion that carries `null` expected/actual fields, and one that carries
@@ -47988,12 +48272,17 @@ print("unreachable")
     let request = run_expect_err(r#"import { print } from "std/io"
 import { worker, request, close } from "std/async"
 val cb = (y: Int32): Int32 => y + 1
-val w = worker(msg => msg, () => null)
+val w = worker((msg: AnyVal): AnyVal => msg, () => null)
 val r = request(w, { "cb": cb })
 close(w)
 print("unreachable")
 "#);
-    assert!(request.contains("expected AnyVal"), "unexpected error: {request}");
+    // With a typed `request` (ADR-137) the closure-carrying record cannot reach the worker's
+    // `AnyVal` message either: it is rejected against the handle's message type.
+    assert!(
+        request.contains("expected AnyVal") || request.contains(r#"expected Worker<{ "cb": (Int32) => Int32 }, AnyVal>"#),
+        "unexpected error: {request}"
+    );
 }
 
 /// The observers still take a function-containing value (an array of records with a closure field).
@@ -48008,6 +48297,167 @@ print(length(bs))
 print(toString(bs[0]["id"]))
 "#);
     assert_eq!(out, vec!["1", "1"]);
+}
+
+// ADR-137 review: a bare `is Worker` over a union of two Worker instantiations cannot tell them
+// apart at runtime, so it must be rejected rather than narrowing to the first member (which sent
+// a String to the Int32 handler and printed garbage).
+#[test]
+fn test_bare_is_worker_over_two_instantiations_is_rejected() {
+    let err = run_expect_err(r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val ws = worker((s: String): String => "${s}!", () => null)
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<String, String> | Worker<Int32, Int32> => if b then wi else ws
+val x = pick(true)
+match x
+  is Worker => print(toString(request(x, "s")))
+  else => print("else")
+close(ws)
+close(wi)
+"#);
+    assert!(err.contains("`is Worker` cannot tell"), "unexpected error: {err}");
+    assert!(err.contains("Worker<String, String>") && err.contains("Worker<Int32, Int32>"), "{err}");
+    // The `if` form is rejected the same way.
+    let err2 = run_expect_err(r#"import { worker, close, Worker } from "std/async"
+import { print } from "std/io"
+val ws = worker((s: String): String => "${s}!", () => null)
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<String, String> | Worker<Int32, Int32> => if b then wi else ws
+val x = pick(true)
+if x is Worker then print("w")
+close(ws)
+close(wi)
+"#);
+    assert!(err2.contains("`is Worker` cannot tell"), "unexpected error: {err2}");
+}
+
+// ADR-137 review: `if x is Worker then ...` narrows `Worker<..> | Null` to the Worker member (the
+// `if` path used to resolve the bare name, fail, and silently drop the narrowing), and an `is` on
+// a generic alias of a Worker (`type W1<T> = Worker<T, T>`) fills the opaque's two arguments.
+#[test]
+fn test_if_is_worker_narrows_to_the_matching_member() {
+    let out = run(r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+type W1<T> = Worker<T, T>
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<Int32, Int32> | Null => if b then wi else null
+val x = pick(true)
+if x is Worker then print(toString(request(x, 41)))
+match x
+  is Worker => print(toString(request(x, 1)))
+  else => print("null")
+match x
+  is W1 => print(toString(request(x, 2)))
+  else => print("null")
+if x is W1 then print(toString(request(x, 3)))
+val kind = (y: String | Worker<Int32, Int32>): String => if y is Worker then "w" else "s"
+print(kind("a"))
+print(kind(wi))
+val none = pick(false)
+if none is Worker then print("unreachable") else print("none")
+close(wi)
+"#);
+    assert_eq!(out, vec!["42", "2", "3", "4", "s", "w", "none"]);
+}
+
+// ADR-137 review: an annotated binding seeds a bare-lambda handler's `Msg`/`Reply`; with no
+// annotation at all, the error is reported at the `worker(...)` call (not a later `request`).
+#[test]
+fn test_worker_handler_types_infer_from_binding_annotation() {
+    let out = run(r#"import { worker, request, message, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val w: Worker<Int32, Int32> = worker(n => n + 1, () => null)
+message(w, 5)
+print(toString(request(w, 41)))
+close(w)
+"#);
+    assert_eq!(out, vec!["42"]);
+    let err = run_expect_err(r#"import { worker, request, close } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val w = worker(n => n + 1, () => null)
+print(toString(request(w, 1)))
+close(w)
+"#);
+    assert!(err.contains("cannot infer the type arguments of this `Worker` handle"), "unexpected error: {err}");
+    assert!(err.contains("val w: Worker<Int32, Int32> = worker("), "missing annotation hint: {err}");
+    assert!(err.contains(":4:"), "error should point at the worker(...) call on line 4: {err}");
+    assert!(!err.contains("generic function 'request'"), "error leaked to the request call: {err}");
+}
+
+// ADR-137 re-review: a bare `is Worker` on a value whose type is (or includes) a type parameter
+// is rejected. `T` may be specialised to a Worker with OTHER arguments, which the runtime test
+// cannot tell apart, and the monomorphizer does not re-check the narrowing: these used to
+// narrow to `Worker<Int32, Int32>` (or fall back to `Worker<AnyVal, AnyVal>`) and send the wrong
+// message type to the handler (segfault / garbage).
+#[test]
+fn test_bare_is_worker_on_a_type_parameter_is_rejected() {
+    let cases = [
+        // `T | Worker<Int32, Int32>`, `match` form, called with a String worker.
+        r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(x: T | Worker<Int32, Int32>): Int32 =>
+  match x
+    is Worker =>
+      match request(x, 1)
+        is Int32 => 1
+        else => 2
+    else => 0
+val ws = worker((s: String): String => "${s}!", () => null)
+print(toString(f(ws)))
+close(ws)
+"#,
+        // `T | Worker<Int32, Int32>`, `if` form.
+        r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(x: T | Worker<Int32, Int32>): Null =>
+  if x is Worker then print(toString(request(x, 41))) else null
+val ws = worker((s: String): String => "${s}!", () => null)
+f(ws)
+close(ws)
+"#,
+        // A bare `T`: the `Worker<AnyVal, AnyVal>` fallback would accept any message.
+        r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val f = <T>(x: T): Null =>
+  if x is Worker then print(toString(request(x, "str"))) else null
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+f(wi)
+close(wi)
+"#,
+    ];
+    for src in cases {
+        let err = run_expect_err(src);
+        assert!(err.contains("`is Worker` cannot be checked on a value whose type is (or includes) a type parameter"), "unexpected error: {err}");
+    }
+}
+
+// ADR-137 re-review: a guard-free `is Worker` arm removes the Worker member from later arms, so
+// the `else` arm of `Worker<Int32, Int32> | String` sees a `String`.
+#[test]
+fn test_is_worker_arm_excludes_the_worker_member_from_else() {
+    let out = run(r#"import { worker, request, close, Worker } from "std/async"
+import { print } from "std/io"
+import { toString } from "std/string"
+val wi = worker((n: Int32): Int32 => n + 1, () => null)
+val pick = (b: Boolean): Worker<Int32, Int32> | String => if b then wi else "s"
+val needS = (s: String): String => "${s}!"
+val show = (x: Worker<Int32, Int32> | String): String =>
+  match x
+    is Worker => toString(request(x, 1))
+    else => needS(x)
+print(show(pick(true)))
+print(show(pick(false)))
+close(wi)
+"#);
+    assert_eq!(out, vec!["2", "s!"]);
 }
 
 // #492 / ADR-138: an OPEN record type (an unsealed `{}` annotation, an anonymous-record parameter)
@@ -48590,6 +49040,51 @@ print(toString(c()["b"]))
     assert_eq!(run(src), expected);
     assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
     if let Some(output) = run_asan_case(src, true, false) {
+
+/// #495: a reordered nullable record (`PR | Null`) passed to a `P | Null` parameter, or stored into a
+/// self-recursive `Node | Null` slot (a literal field, a field set, a nested literal, a recursive call's
+/// `Named | Null` parameter), is re-projected into the destination layout instead of being reinterpreted.
+#[test]
+fn test_reordered_nullable_record_into_param_and_recursive_slot_is_reprojected() {
+    let src = r#"import { print } from "std/io"
+type P = { "name": String, "n": Int32 }
+type PR = { "n": Int32, "name": String }
+type Node = { "v": Int32, "name": String, "next": Node | Null }
+type NodeR = { "name": String, "next": Node | Null, "v": Int32 }
+val mkP = (i: Int32): PR | Null => if i > 0 then { "n": i, "name": "nm${i}" } else null
+val takeP = (p: P | Null): String => if p == null then "none" else p["name"]
+val mk = (i: Int32): NodeR => { "name": "n${i}", "next": null, "v": i }
+val mkN = (i: Int32): NodeR | Null => if i > 0 then mk(i) else null
+val wrap = (i: Int32): Node => { "v": 0, "name": "head", "next": mkN(i) }
+val show = (n: Node): String =>
+  val nx = n["next"]
+  if nx == null then "${n["name"]}:end" else "${n["name"]}->${nx["name"]}/${nx["v"]}"
+val len = (n: Node | Null, acc: Int32): Int32 => if n == null then acc else len(n["next"], acc + n["v"])
+val chain = (i: Int32): Node => { "v": 100, "name": "c", "next": { "v": 10, "name": "m", "next": mkN(i) } }
+val asField = (i: Int32): String =>
+  var h: Node = { "v": 1, "name": "h", "next": null }
+  h["next"] = mkN(i)
+  val nx = h["next"]
+  if nx == null then "nil" else nx["name"]
+val viaVar = (i: Int32): String =>
+  var x: Node | Null = null
+  x = mkN(i)
+  if x == null then "nil" else "${x["name"]}:${x["v"]}"
+print(takeP(mkP(5)))
+print(takeP(mkP(0)))
+print(show(wrap(6)))
+print(show(wrap(0)))
+print(len(mkN(3), 0))
+print(len(chain(4), 0))
+print(asField(2))
+print(asField(0))
+print(viaVar(6))
+print(viaVar(0))
+"#;
+    let expected = vec!["nm5", "none", "head->n6/6", "head:end", "3", "114", "n2", "nil", "n6:6", "nil"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
 }
@@ -48621,6 +49116,286 @@ range(0, {n}).for(i =>
     let (Some(a), Some(b)) = (
         live_allocs_with_leak_runtime(&prog(30), "open507_a"),
         live_allocs_with_leak_runtime(&prog(240), "open507_b"),
+
+/// #495: the re-projected records (call argument, record field, field set) are released (no per-call leak).
+#[test]
+fn test_reordered_nullable_record_arg_and_field_reprojection_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type P = {{ "name": String, "n": Int32 }}
+type PR = {{ "n": Int32, "name": String }}
+type Node = {{ "v": Int32, "name": String, "next": Node | Null }}
+type NodeR = {{ "name": String, "next": Node | Null, "v": Int32 }}
+val mkP = (i: Int32): PR | Null => if i % 3 > 0 then {{ "n": i, "name": "nm${{i}}" }} else null
+val takeP = (p: P | Null): Int32 => if p == null then 0 else p["n"]
+val mkN = (i: Int32): NodeR | Null => if i % 3 > 0 then {{ "name": "n${{i}}", "next": null, "v": i }} else null
+val len = (n: Node | Null, acc: Int32): Int32 => if n == null then acc else len(n["next"], acc + n["v"])
+val chain = (i: Int32): Node => {{ "v": 1, "name": "c", "next": {{ "v": 2, "name": "m", "next": mkN(i) }} }}
+val asField = (i: Int32): Int32 =>
+  var h: Node = {{ "v": 1, "name": "h", "next": null }}
+  h["next"] = mkN(i)
+  len(h, 0)
+range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asField(i))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "nrr495_a"),
+        live_allocs_with_leak_runtime(&prog(240), "nrr495_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+
+/// #493: non-record match arms over a raw record sum (`Shape = Circle | Square`, a `*SumNode`) never
+/// match and are not lowered. An array arm (`is [_]`, `is [[_]]`, `is [x, ...rest]`, `has [_]`) used to
+/// fail in codegen (`lin_map_get` on the node), and `is Boolean` matched every value. Literal, type-check
+/// and `Null` arms, and the nullable `Shape | Null` form, agree with `x is P` (#491).
+#[test]
+fn test_non_record_match_arms_over_a_raw_sum_never_match() {
+    let raw = r#"import { print } from "std/io"
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (c: Shape): String =>
+  match c
+    is [_] => "arr"
+    is [[_]] => "nested"
+    is [x, ...rest] => "rest"
+    has [_] => "has"
+    is "circle" => "lit"
+    is 1 => "int-lit"
+    is true => "true"
+    is String => "str"
+    is Int32 => "int"
+    is Boolean => "bool"
+    is Float64 => "float"
+    is Null => "null"
+    is Circle => "circle"
+    else => "other"
+print(f({ "kind": "circle", "r": 1 }))
+print(f({ "kind": "square", "s": 2 }))
+"#;
+    let expected = vec!["circle", "other"];
+    assert_eq!(run(raw), expected);
+    assert_eq!(run_env(raw, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(raw, true, true) {
+        assert_eq!(output, expected);
+    }
+    let nullable = r#"import { print } from "std/io"
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (c: Shape | Null): String =>
+  match c
+    is [x, ...rest] => "rest"
+    is "circle" => "lit"
+    is Boolean => "bool"
+    is String => "str"
+    is null => "null"
+    is Circle => "circle"
+    else => "other"
+print(f({ "kind": "circle", "r": 1 }))
+print(f({ "kind": "square", "s": 2 }))
+print(f(null))
+"#;
+    assert_eq!(run(nullable), vec!["circle", "other", "null"]);
+}
+
+
+/// #501: converting a reordered RECURSIVE nullable record (`NodeR | Null` -> `Node | Null`) re-projects the
+/// whole structure, not just the top record: `next` used to keep pointing at a `NodeR` struct, so walking the
+/// list read garbage and segfaulted. Covers a list (call argument, `if` result, record field), a binary
+/// tree, mutually recursive records, and a long list.
+#[test]
+fn test_reordered_recursive_nullable_record_is_reprojected_deeply() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+type T = { "l": T | Null, "r": T | Null, "k": Int32 }
+type TR = { "k": Int32, "r": TR | Null, "l": TR | Null }
+type A = { "b": B | Null, "a": Int32 }
+type B = { "a2": A | Null, "s": String }
+type AR = { "a": Int32, "b": BR | Null }
+type BR = { "s": String, "a2": AR | Null }
+type Holder = { "head": Node | Null, "tag": String }
+val mk = (i: Int32, rest: NodeR | Null): NodeR => { "name": "n${i}", "next": rest, "v": i }
+val walk = (n: Node | Null, acc: String): String => if n == null then acc else walk(n["next"], "${acc}${n["name"]}/${n["v"]};")
+val conv = (r: NodeR | Null): Node | Null => r
+val pick = (c: Boolean, r: NodeR | Null): Node | Null => if c then r else null
+val hold = (r: NodeR | Null): Holder => { "head": r, "tag": "h" }
+val sumT = (t: T | Null): Int32 => if t == null then 0 else t["k"] + sumT(t["l"]) * 10 + sumT(t["r"]) * 100
+val convT = (t: TR | Null): T | Null => t
+val convA = (x: AR | Null): A | Null => x
+val showA = (x: A | Null): String =>
+  if x == null then "." else
+    val b = x["b"]
+    if b == null then "${x["a"]}" else "${x["a"]}(${b["s"]}:${showA(b["a2"])})"
+val big = (n: Int32, acc: NodeR | Null): NodeR | Null => if n == 0 then acc else big(n - 1, mk(n, acc))
+val count = (n: Node | Null, c: Int32): Int32 => if n == null then c else count(n["next"], c + n["v"] - n["v"] + 1)
+val l = mk(1, mk(2, mk(3, null)))
+val second = (n: Node | Null): String =>
+  if n == null then "nil" else
+    val nx = n["next"]
+    if nx == null then "nil" else nx["name"]
+val q = conv(l)
+print(second(q))
+print(walk(q, ""))
+print(walk(pick(true, l), ""))
+print(walk(hold(l)["head"], ""))
+val t: TR = { "k": 1, "l": { "k": 2, "l": null, "r": null }, "r": { "k": 3, "l": { "k": 4, "l": null, "r": null }, "r": null } }
+print(sumT(convT(t)))
+val ar: AR = { "a": 1, "b": { "s": "x", "a2": { "a": 2, "b": { "s": "y", "a2": null } } } }
+print(showA(convA(ar)))
+print(count(big(20000, null), 0))
+print(walk(l, ""))
+"#;
+    let expected = vec![
+        "n2", "n1/1;n2/2;n3/3;", "n1/1;n2/2;n3/3;", "n1/1;n2/2;n3/3;", "4321", "1(x:2(y:.))", "20000",
+        "n1/1;n2/2;n3/3;",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #501: a recursive record that differs from the target only by NAME (same fields, same order all the
+/// way down) keeps its nested pointers: at most the head node is copied, never a walk of the list.
+#[test]
+fn test_identically_laid_out_recursive_record_is_not_deep_reprojected() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type Node2 = { "next": Node2 | Null, "name": String, "v": Int32 }
+val mk = (i: Int32, rest: Node2 | Null): Node2 => { "next": rest, "name": "n${i}", "v": i }
+val conv = (r: Node2 | Null): Node | Null => r
+val walk = (n: Node | Null, acc: String): String => if n == null then acc else walk(n["next"], "${acc}${n["name"]};")
+print(walk(conv(mk(1, mk(2, null))), ""))
+"#;
+    assert_eq!(run(src), vec!["n1;n2;"]);
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, src).unwrap();
+    let out = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(bin_path.with_extension("ll")).unwrap_or_default();
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(bin_path.with_extension("ll"));
+    // The top-level crossing may copy the head node (the names differ), but the nested `next` keeps its
+    // pointer: no re-projection helper calls another (the deep walk would).
+    let mut rest = ll.as_str();
+    while let Some(start) = rest.find("define ptr @__lin_nrrp_") {
+        let body = &rest[start..];
+        let end = body.find("\n}\n").unwrap_or(body.len());
+        let body = &body[..end];
+        let calls = body.matches("@__lin_nrrp_").count();
+        assert_eq!(calls, 1, "a deep re-projection walk was emitted for an identical layout:\n{body}");
+        rest = &rest[start + end..];
+    }
+    assert!(!ll.contains("@__lin_nrrpw_"), "a cycle-safe walk worker was emitted for an identical layout");
+}
+
+/// #501 review: a `var`-built cyclic list (`a["next"] = b; b["next"] = a`, and a self-loop) converted
+/// to another layout keeps its cycle in the copy instead of copying forever. A converted `Node2` (same
+/// layout, other name) copies only the head and SHARES the chain: a write through the copy's `next`
+/// is visible through the original (spec §5.9.1, ADR-140).
+#[test]
+fn test_cyclic_recursive_record_reprojection_preserves_the_cycle() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+type Node2 = { "next": Node2 | Null, "name": String, "v": Int32 }
+type T = { "l": T | Null, "r": T | Null, "k": Int32 }
+type TR = { "k": Int32, "r": TR | Null, "l": TR | Null }
+val conv = (r: NodeR | Null): Node | Null => r
+val conv2 = (r: Node2 | Null): Node | Null => r
+val convT = (t: TR | Null): T | Null => t
+val walk = (n: Node | Null, k: Int32, acc: String): String =>
+  if n == null || k == 0 then acc else walk(n["next"], k - 1, "${acc}${n["name"]}${n["v"]};")
+val same = (n: Node | Null): Boolean =>
+  if n == null then false else
+    val nx = n["next"]
+    if nx == null then false else
+      val nn = nx["next"]
+      nn == n
+val leftOfRight = (t: T | Null): Int32 =>
+  if t == null then -1 else
+    val r = t["r"]
+    if r == null then -2 else
+      val l = r["l"]
+      if l == null then -3 else l["k"]
+val bump = (n: Node | Null): Null =>
+  if n == null then null else
+    val nx = n["next"]
+    if nx == null then null else
+      nx["v"] = 9
+      null
+val main = (): Null =>
+  var a: NodeR = { "name": "a", "next": null, "v": 1 }
+  val b: NodeR = { "name": "b", "next": a, "v": 2 }
+  a["next"] = b
+  val ca = conv(a)
+  print(walk(ca, 5, ""))
+  var s: NodeR = { "name": "s", "next": null, "v": 1 }
+  s["next"] = s
+  print(walk(conv(s), 3, ""))
+  var t: TR = { "k": 1, "r": null, "l": null }
+  val u: TR = { "k": 2, "r": null, "l": t }
+  t["r"] = u
+  print(leftOfRight(convT(t)))
+  val tail: Node2 = { "next": null, "name": "y", "v": 2 }
+  val h: Node2 = { "next": tail, "name": "x", "v": 1 }
+  bump(conv2(h))
+  print(tail["v"])
+  null
+main()
+"#;
+    let expected = vec!["a1;b2;a1;b2;a1;", "s1;s1;s1;", "1", "9"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+}
+
+/// #501 review: the deep re-projection follows a list's recursive tail field in a loop, so a
+/// million-node reordered list converts without exhausting the stack (it overflowed at ~1M before).
+#[test]
+fn test_million_node_reordered_list_reprojects_without_stack_overflow() {
+    let src = r#"import { print } from "std/io"
+type Node = { "next": Node | Null, "name": String, "v": Int32 }
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
+val mk = (i: Int32, rest: NodeR | Null): NodeR => { "name": "n", "next": rest, "v": i }
+val big = (n: Int32, acc: NodeR | Null): NodeR | Null => if n == 0 then acc else big(n - 1, mk(n, acc))
+val count = (n: Node | Null, c: Int32, last: Int32): String =>
+  if n == null then "${c} ${last}" else count(n["next"], c + 1, n["v"])
+val conv = (r: NodeR | Null): Node | Null => r
+val main = (): Null =>
+  print(count(conv(big(1000000, null)), 0, 0))
+  null
+main()
+"#;
+    assert_eq!(run(src), vec!["1000000 1000000"]);
+}
+
+/// #501: the deep re-projection of a list releases every copied node (no per-call leak), walked each time.
+#[test]
+fn test_deep_recursive_reprojection_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+type Node = {{ "next": Node | Null, "name": String, "v": Int32 }}
+type NodeR = {{ "name": String, "next": NodeR | Null, "v": Int32 }}
+val mk = (i: Int32, rest: NodeR | Null): NodeR => {{ "name": "n${{i}}", "next": rest, "v": i }}
+val conv = (r: NodeR | Null): Node | Null => r
+val count = (n: Node | Null, c: Int32): Int32 => if n == null then c else count(n["next"], c + n["v"])
+val l = mk(1, mk(2, mk(3, null)))
+range(0, {n}).for(i => count(conv(l), 0) + count(conv(mk(i, l)), 0))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "nrr501_a"),
+        live_allocs_with_leak_runtime(&prog(240), "nrr501_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }

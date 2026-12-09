@@ -272,14 +272,16 @@ pub unsafe extern "C" fn lin_regex_split(handle: *const u8, s: *const u8) -> *mu
             // lin_array_push_tagged TRANSFERS the fresh LinString into the slot — no release.
             let tv = tagged_str(&hay);
             lin_array_push_tagged(arr, &tv as *const TaggedVal as *const u8);
-            return alloc_tagged(TAG_ARRAY, arr as u64);
+            return arr as *mut u8;
         }
     };
     for piece in re.split(&hay) {
         let tv = tagged_str(piece);
         lin_array_push_tagged(arr, &tv as *const TaggedVal as *const u8);
     }
-    alloc_tagged(TAG_ARRAY, arr as u64)
+    // A raw `String[]` (`LinArray*` of TAG_STR elements, like `lin_string_split`): the stdlib
+    // declares `=> String[]`, so codegen expects the bare array pointer, not a boxed TaggedVal.
+    arr as *mut u8
 }
 
 #[cfg(test)]
@@ -387,9 +389,9 @@ mod tests {
             assert_eq!(std::str::from_utf8(slice).unwrap(), "a_b   c");
             lin_string_release(r1);
 
-            let split = lin_regex_split(h, lin_str("the   quick\tbrown"));
-            assert_eq!((*tv(split)).tag, TAG_ARRAY);
-            lin_tagged_release(split);
+            let split = lin_regex_split(h, lin_str("the   quick\tbrown")) as *mut crate::array::LinArray;
+            assert_eq!(crate::array::lin_array_length(split), 3);
+            crate::array::lin_array_release(split);
 
             // named-capture substitution
             let hd = lin_regex_compile(lin_str(r"(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})"));

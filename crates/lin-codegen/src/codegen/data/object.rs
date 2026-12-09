@@ -725,8 +725,10 @@ impl<'ctx> Codegen<'ctx> {
                     None => false,
                 };
             }
-            if Self::is_named_nullable_union(from) { return false; }
-            if Self::nullable_sealed_record_type(from).is_some() { return false; }
+            // A raw nullable record is the same pointer only with the same record layout (#495).
+            if Self::is_named_nullable_union(from) || Self::nullable_sealed_record_type(from).is_some() {
+                return self.nullable_record_layouts_differ(from, to);
+            }
             return true; // boxed/union source needs coerce
         }
         if from.is_string_ish() && to.is_string_ish() { return false; }
@@ -951,6 +953,11 @@ impl<'ctx> Codegen<'ctx> {
         }
         let Type::Union(ms) = fty else { return None };
         let n = ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n.clone()) } else { None })?;
+        // The shared resolver first (the record-alias registry the lowering passes read too, #495);
+        // the codegen-harvested table covers a named record the registry does not hold.
+        if let Some(f) = Type::nullable_record_fields(fty) {
+            return Some((n, f));
+        }
         let f = self.named_records.get(&n)?.clone();
         Some((n, f))
     }
@@ -1074,6 +1081,26 @@ impl<'ctx> Codegen<'ctx> {
                     let v = self.sealed_field_get(*obj, k, src_fields, &src_fty);
                     return (v, src_fty, false);
                 }
+                // A nested NULLABLE record of another layout (the `next` of a reordered recursive
+                // list, #501) cannot be reinterpreted either: read the raw pointer at its source type
+                // and re-project it here, deeply, through the per-layout-pair helper. The result is a
+                // fresh +1 the new struct takes over (`owned`).
+                if record_slot
+                    && (Self::nullable_sealed_record_type(&src_fty).is_some() || Self::is_named_nullable_union(&src_fty))
+                    && self.nullable_record_layouts_differ(&src_fty, fty)
+                {
+                    // Inside a cycle-safe re-projection worker (#501): defer or route through the
+                    // worker's map instead of starting a fresh conversion.
+                    let o = *obj;
+                    if let Some((v, owned)) = self.nrrp_ctx_field(o, k, &src_fty, fty, |cg| cg.sealed_field_get(o, k, src_fields, &src_fty)) {
+                        return (v, if owned { fty.clone() } else { Type::Null }, owned);
+                    }
+                    let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    if let Some(v) = self.reproject_nullable_record(raw, &src_fty, fty, llvm_fn) {
+                        return (v, fty.clone(), true);
+                    }
+                }
                 let v = self.sealed_field_get(*obj, k, src_fields, fty);
                 self.note_tagged_target_shell(src_fields, k, fty, v, shells);
                 (v, fty.clone(), false)
@@ -1176,6 +1203,12 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Project every field of `target_fields` out of `src` and build the fresh +1 packed struct.
+    /// Copy a packed struct of layout `src_fields` into a fresh struct of layout `target_fields` by
+    /// offset (the record projection the re-projection worker of #501 builds on).
+    pub(crate) fn project_record_offsets(&mut self, obj: BasicValueEnum<'ctx>, src_fields: &indexmap::IndexMap<String, Type>, target_fields: &indexmap::IndexMap<String, Type>) -> BasicValueEnum<'ctx> {
+        self.project_fields(&FieldSource::Offsets { obj, src_fields }, target_fields)
+    }
+
     fn project_fields(&mut self, src: &FieldSource<'_, 'ctx>, target_fields: &indexmap::IndexMap<String, Type>) -> BasicValueEnum<'ctx> {
         let mut vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = Vec::with_capacity(target_fields.len());
         let mut shells: Vec<(BasicValueEnum<'ctx>, u8, Type)> = Vec::new();
