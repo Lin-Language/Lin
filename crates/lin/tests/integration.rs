@@ -9193,6 +9193,11 @@ print(toString(n))
 /// Build `source` against the leak-count runtime and return its `live_allocs`, or `None` when that
 /// runtime has not been built (`scripts/build-leakcount-runtime.sh`).
 fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
+    live_allocs_with_leak_runtime_env(source, tag, &[])
+}
+
+/// [`live_allocs_with_leak_runtime`] with extra build environment (e.g. `LIN_NO_LOWERER_RC=1`).
+fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, envs: &[(&str, &str)]) -> Option<u64> {
     let ws = workspace_root();
     let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
     if !rt.exists() {
@@ -9205,6 +9210,7 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .env("LIN_RUNTIME_LIB", &rt)
+        .envs(envs.iter().copied())
         .current_dir(&ws)
         .output()
         .expect("failed to invoke lin");
@@ -50069,4 +50075,67 @@ print(j)
         return;
     };
     assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+}
+
+/// #565 review follow-ups: a field bound next to `...rest` over `AnyVal` / a union, `has` over `AnyVal`, `has` on
+/// typed heap fields of a boxed union (`R | Int32`, `P | Q`, `P | Q | Null`) and `has` on a nullable sum all read
+/// through the owned `scrut["k"]`: live allocations must not grow with the iteration count, in either RC mode.
+#[test]
+fn test_rest_and_has_field_reads_over_boxed_scrutinees_do_not_leak_per_iteration() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ keys }} from "std/object"
+import {{ length }} from "std/array"
+type U = {{ "a": Int32, "b": String, "c": Int32[] }} | String
+type P = {{ "k": "p", "a": String, "r": Int32[] }}
+type Q = {{ "k": "q", "b": String }}
+type Num = {{ "k": "num", "n": Int32 }}
+type Add = {{ "k": "add", "l": Expr, "r": Expr }}
+type Expr = Num | Add
+val r1 = (o: AnyVal): Int32 =>
+  val {{ "a": x, ...rest }} = o
+  rest.keys().length()
+val r2 = (o: U): Int32 =>
+  val {{ "a": x, ...rest }} = o
+  rest.keys().length()
+val r3 = (o: AnyVal): Int32 => match o
+  has {{ "a": x, ...rest }} => rest.keys().length()
+  else => -1
+val h1 = (o: AnyVal): Int32 => match o
+  has {{ "b": b }} => 1
+  else => 0
+val h2 = (x: {{ "a": String, "r": Int32[] }} | Int32): Int32 => match x
+  has {{ "a": s, "r": r }} => r.length()
+  else => 0
+val h3 = (x: P | Q): Int32 => match x
+  has {{ "a": s, "r": r }} => r.length()
+  has {{ "b": b }} => 1
+  else => 0
+val h4 = (x: P | Q | Null): Int32 => match x
+  is P => 1
+  has {{ "b": b }} => 2
+  else => 0
+val h5 = (e: Expr | Null): Int32 => match e
+  has {{ "n": n }} => n
+  has {{ "l": l }} => 1
+  else => 0
+var t = 0
+range(0, {n}).for(i =>
+  val o: AnyVal = {{ "a": i, "b": "s${{i}}", "c": [i] }}
+  val u: U = {{ "a": i, "b": "t${{i}}", "c": [i, i] }}
+  val e: Expr | Null = {{ "k": "add", "l": {{ "k": "num", "n": i }}, "r": {{ "k": "num", "n": 1 }} }}
+  t = t + r1(o) + r2(u) + r3(o) + h1(o) + h2({{ "a": "a${{i}}", "r": [i] }}) + h2(i)
+    + h3({{ "k": "p", "a": "p${{i}}", "r": [i] }}) + h3({{ "k": "q", "b": "q${{i}}" }}) + h4({{ "k": "q", "b": "h${{i}}" }}) + h4(null)
+    + h5(e) + h5(null))
+print(t)
+"#);
+    for (mode, envs) in [("lowerer", &[][..]), ("no_lowerer", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_has_{mode}_a"), envs),
+            live_allocs_with_leak_runtime_env(&prog(200), &format!("rest_has_{mode}_b"), envs),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
 }
