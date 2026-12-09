@@ -2509,7 +2509,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // UNSOUND when native-specialized at a packed sealed element type — their body
                     // builds a `T`-typed merge/result buffer (`arrayAllocateFilled(n, arr[0])`) or
                     // stores/returns whole `T` elements, then reads/writes them through the boxed
-                    // `Object[]`/`Json` machinery (`set`/`lin_array_get_tagged`/`_keyedPairs`),
+                    // `Object[]`/`Json` machinery (`set`/`lin_array_get_tagged`),
                     // a boxed-vs-packed mismatch → silent corruption / misaligned deref (verified on
                     // master: `sort` → `7 7 7 7`, `sortBy` → segfault; also `minBy`/`maxBy`/`partition`/
                     // `reverse`/`unique`/`take`/`drop`). Route THOSE through the type-erased boxed

@@ -731,6 +731,87 @@ val s = suite("std/array", [
     ]
   ),
 
+  test("minBy and maxBy keep the first element on a key tie", () =>
+    val rows = [
+      { "id": 1, "k": 5 },
+      { "id": 2, "k": 2 },
+      { "id": 3, "k": 2 },
+      { "id": 4, "k": 5 }
+    ]
+    [
+      expect(rows.minBy(r => r["k"])["id"]).toBe(2),
+      expect(rows.maxBy(r => r["k"])["id"]).toBe(1)
+    ]
+  ),
+
+  test("minBy and maxBy on a single element and over scalar and String elements", () =>
+    val one: Int32[] = [7]
+    val words = ["pear", "fig", "apple"]
+    [
+      expect(one.minBy(x => x)).toBe(7),
+      expect(one.maxBy(x => x)).toBe(7),
+      expect([3, -4, 2].minBy(x => x)).toBe(-4),
+      expect([3, -4, 2].maxBy(x => 0 - x)).toBe(-4),
+      expect([2.5, -1.5, 0.5].minBy(x => x)).toBe(-1.5),
+      expect(words.minBy(w => length(w))).toBe("fig"),
+      expect(words.maxBy(w => length(w))).toBe("apple")
+    ]
+  ),
+
+  test("sortBy is stable, and handles empty and single-element arrays", () =>
+    val rows = [
+      { "id": 1, "k": 2 },
+      { "id": 2, "k": 1 },
+      { "id": 3, "k": 2 },
+      { "id": 4, "k": 1 }
+    ]
+    val empty: Int32[] = []
+    [
+      expect(rows.sortBy(r => r["k"]).map(r => r["id"]).toString()).toBe("[2, 4, 1, 3]"),
+      expect(empty.sortBy(x => x).toString()).toBe("[]"),
+      expect([9].sortBy(x => x).toString()).toBe("[9]")
+    ]
+  ),
+
+  test("minBy and maxBy evaluate the key function once per element", () =>
+    var calls = 0
+    val xs = [4, 2, 9, 2]
+    val lo = xs.minBy(x =>
+      calls = calls + 1
+      x
+    )
+    val afterMin = calls
+    val hi = xs.maxBy(x =>
+      calls = calls + 1
+      x
+    )
+    [
+      expect(lo).toBe(2),
+      expect(hi).toBe(9),
+      expect(afterMin).toBe(4),
+      expect(calls).toBe(8)
+    ]
+  ),
+
+  test("sortBy orders tuple, flat-array, String, Float64 and narrow-int keys", () =>
+    val pairs: [String, Int32][] = [["b", 2], ["a", 9], ["b", 1]]
+    val lists: Int32[][] = [[2, 1], [1, 9], [2]]
+    val names = ["pear", "fig", "apple", "fig"]
+    val nan = 0.0 / 0.0
+    val floats = [2.5, nan, -1.5, 0.5]
+    val bytes: UInt8[] = [200, 3, 90]
+    val sortedFloats = floats.sortBy(f => f)
+    [
+      expect(pairs.sortBy(p => p).toString()).toBe("[[\"a\", 9], [\"b\", 1], [\"b\", 2]]"),
+      expect(lists.sortBy(l => l).toString()).toBe("[[1, 9], [2], [2, 1]]"),
+      expect(names.sortBy(n => n).toString()).toBe("[\"apple\", \"fig\", \"fig\", \"pear\"]"),
+      expect(sortedFloats[0]).toBe(-1.5),
+      expect(sortedFloats[2]).toBe(2.5),
+      expect(sortedFloats[3] == sortedFloats[3]).toBe(false),
+      expect(bytes.sortBy(b => b).toString()).toBe("[3, 90, 200]")
+    ]
+  ),
+
   test("range 2-arg fast path unchanged", () =>
     val result: Int32[] = []
     range(0, 5).for(x => result.push(x))

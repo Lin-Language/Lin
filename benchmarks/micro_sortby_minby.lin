@@ -1,0 +1,21 @@
+// Micro: keyed array ops (sortBy/minBy/maxBy) over a flat Int32[] and a record array, 100k elements.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { length, sortBy, minBy, maxBy } from "std/array"
+type P = { "id": Int32, "w": Int32 }
+val ps: P[] = range(0, 100000).map((i: Int32): P => { "id": i, "w": (i * 7919) % 1000 })
+val ns: Int32[] = range(0, 100000).map((i: Int32): Int32 => (i * 7919) % 1000)
+var total: Int64 = 0
+range(0, 5).for(rep =>
+  val r = ps.sortBy(a => a["w"])
+  val rn = ns.sortBy(a => a)
+  total = total + length(r) + r[0]["id"] + rn[0]
+)
+range(0, 20).for(rep =>
+  val m = ps.minBy(a => a["w"])
+  val x = ps.maxBy(a => a["w"])
+  val mn = ns.minBy(a => a)
+  total = total + m["id"] + x["id"] + mn
+)
+print(toString(total))
