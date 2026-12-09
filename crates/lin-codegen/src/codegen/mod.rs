@@ -2390,7 +2390,7 @@ impl<'ctx> Codegen<'ctx> {
                                                             };
                                                             return self.own_partial_arg(v, &arg_ty, &repr);
                                                         }
-                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty);
+                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty, None);
                                                         if !boxed.is_pointer_value() {
                                                             return (boxed, 0);
                                                         }
@@ -2463,9 +2463,9 @@ impl<'ctx> Codegen<'ctx> {
                                                 let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
                                                 let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
                                                 let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                                for (av, a_temp) in arg_vals.iter().zip(args.iter()) {
+                                                for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
                                                     let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                    let boxed = self.box_arg_for_closure_abi(*av, &arg_ty);
+                                                    let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                     if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
                                                     else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
                                                     fn_param_types.push(ptr_ty.into());
@@ -2519,9 +2519,9 @@ impl<'ctx> Codegen<'ctx> {
                                             let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
                                             let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
                                             let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                            for (av, a_temp) in arg_vals.iter().zip(args.iter()) {
+                                            for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
                                                 let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                let boxed = self.box_arg_for_closure_abi(*av, &arg_ty);
+                                                let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                 if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
                                             else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
                                                 fn_param_types.push(ptr_ty.into());

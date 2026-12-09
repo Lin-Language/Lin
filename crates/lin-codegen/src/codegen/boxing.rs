@@ -23,6 +23,7 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         val: BasicMetadataValueEnum<'ctx>,
         arg_ty: &Type,
+        param_ty: Option<&Type>,
     ) -> BasicValueEnum<'ctx> {
         let basic: BasicValueEnum<'ctx> = match val {
             BasicMetadataValueEnum::IntValue(v) => v.into(),
@@ -37,7 +38,25 @@ impl<'ctx> Codegen<'ctx> {
         if Self::is_union_type(arg_ty) {
             return basic;
         }
+        // A packed record headed for a callee parameter of the SAME layout is boxed by pointer
+        // (`TAG_RECORD`, a +1 on the struct) and the wrapper reads it back through the
+        // same-descriptor alias. Any other parameter type (a wider/reordered record, a union, an
+        // opaque `Function`) still gets the materialised map view.
+        if let (Some(pt), true) = (param_ty, basic.is_pointer_value()) {
+            if Self::sealed_scalar_fields(arg_ty).is_some() && Self::same_slot_record_layout(arg_ty, pt) {
+                return self.builder.call(self.rt.box_record, &[basic.into()], "box_arg_rec").try_as_basic_value().unwrap_basic();
+            }
+        }
         self.box_value(basic, arg_ty)
+    }
+
+    /// The declared type of parameter `i` of a function value's static type; `None` for an opaque
+    /// `Function` (its params are placeholders).
+    pub(crate) fn closure_param_ty(callee_ty: &Type, i: usize) -> Option<&Type> {
+        match callee_ty {
+            Type::Function { params, opaque: false, .. } => params.get(i),
+            _ => None,
+        }
     }
 
     /// Box `val` for a DYNAMIC container slot whose declared element/value type is `slot_ty` (a typed

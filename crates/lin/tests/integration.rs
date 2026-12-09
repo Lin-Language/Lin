@@ -50245,3 +50245,141 @@ print(r["message"])
     assert_eq!(out.len(), 1);
     assert!(out[0].contains("array length -5 is negative"), "got {out:?}");
 }
+
+/// #588: a sealed record crossing the closure ABI is boxed by pointer (`TAG_RECORD`) and read back
+/// through the same-descriptor alias. A closure that mutates its record argument therefore mutates
+/// the caller's record, exactly as a direct call does (`101`, `101` below; it used to mutate a copy).
+#[test]
+fn test_closure_record_abi_boxes_by_pointer() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+
+type P = { "x": Int64, "y": Int64 }
+type W = { "x": Int64, "y": Int64, "z": Int64 }
+type R = { "y": Int64, "x": Int64 }
+type N = { "name": String, "p": P }
+
+val sum = (a1: P): Int64 => a1["y"] + a1["x"]
+val dbl = (a2: P): Int64 => a2["y"] * 2 + a2["x"]
+val fs: ((P) => Int64)[] = [sum, dbl]
+val p0: P = { "x": 5, "y": 1 }
+print(toString(fs[0](p0)))
+print(toString(fs[1](p0)))
+
+val w0: W = { "x": 1, "y": 2, "z": 3 }
+print(toString(fs[0](w0)))
+val r0: R = { "y": 10, "x": 20 }
+print(toString(fs[1](r0)))
+
+val nm = (n1: N): String => "${n1["name"]}${n1["p"]["x"]}"
+val gs: ((N) => String)[] = [nm]
+val n0: N = { "name": "abc", "p": { "x": 7, "y": 8 } }
+print(gs[0](n0))
+
+val bump = (a3: P): Int64 =>
+  a3["x"] = a3["x"] + 100
+  a3["x"]
+val hs: ((P) => Int64)[] = [bump]
+val q0: P = { "x": 1, "y": 2 }
+print(toString(hs[0](q0)))
+print(toString(q0["x"]))
+
+val ident = (a4: P): P => a4
+val mk = (a5: P): P => { "x": a5["y"] + 1, "y": a5["x"] }
+val rs: ((P) => P)[] = [ident, mk]
+val ra = rs[0](p0)
+val rb = rs[1](p0)
+print(toString(ra["x"] + ra["y"]))
+print("${rb["x"]} ${rb["y"]}")
+
+val cap: P = { "x": 40, "y": 2 }
+val getcap = (a6: P): P => cap
+val cs: ((P) => P)[] = [getcap]
+val rc = cs[0](p0)
+print(toString(rc["x"]))
+
+val add3 = (k: Int64, a7: P): Int64 => k + a7["x"]
+val ps: ((Int64, P) => Int64)[] = [add3]
+print(toString(ps[0](3, p0)))
+
+val add3b = (a: P, k: Int64): Int64 => k + a["x"]
+val psb: ((P, Int64) => Int64)[] = [add3b]
+val partb = psb[0](p0,)
+print(toString(partb(3)))
+
+val narrowb = (a: { "x": Int64 }): Int64 => a["x"] + 1
+val ns: (({ "x": Int64 }) => Int64)[] = [narrowb]
+print(toString(ns[0](w0)))
+
+val wide = (a: W): W => a
+val ws2: ((W) => W)[] = [wide]
+val w1 = ws2[0](w0)
+print(toString(w1["z"]))
+
+val job = (a: P): Int64 => a["x"] * 2
+val th = async(() => job(p0))
+print(toString(await(th)))
+
+val anyf = (a: AnyVal): Int64 => 1
+val af: ((AnyVal) => Int64)[] = [anyf]
+print(toString(af[0](p0)))
+"#;
+    let expected = vec!["6", "7", "3", "40", "abc7", "101", "101", "6", "2 5", "40", "8", "8", "2", "3", "10", "1"];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #588: the by-pointer record box is released by the caller (arguments) and after projection
+/// (returns); live allocations must not grow with the call count.
+#[test]
+fn test_closure_record_abi_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ for, range }} from "std/iter"
+import {{ length }} from "std/array"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+type P = {{ "x": Int64, "y": Int64 }}
+type W = {{ "x": Int64, "y": Int64, "z": Int64 }}
+type R = {{ "y": Int64, "x": Int64 }}
+type N = {{ "name": String, "p": P }}
+
+val sum = (a1: P): Int64 => a1["y"] + a1["x"]
+val dbl = (a2: P): Int64 => a2["y"] * 2 + a2["x"]
+val fs: ((P) => Int64)[] = [sum, dbl]
+val p0: P = {{ "x": 5, "y": 1 }}
+val w0: W = {{ "x": 1, "y": 2, "z": 3 }}
+val r0: R = {{ "y": 10, "x": 20 }}
+val n0: N = {{ "name": "abc", "p": {{ "x": 7, "y": 8 }} }}
+val cap: P = {{ "x": 40, "y": 2 }}
+val getcap = (a6: P): P => cap
+val ident = (a4: P): P => a4
+val mk = (a5: P): P => {{ "x": a5["y"] + 1, "y": a5["x"] }}
+val nm = (n1: N): String => "${{n1["name"]}}${{n1["p"]["x"]}}"
+val bump = (a3: P): Int64 =>
+  a3["x"] = a3["x"] + 1
+  a3["x"]
+val add3 = (k: Int64, a7: P): Int64 => k + a7["x"]
+val fs: ((P) => Int64)[] = [sum, dbl, bump]
+val rs: ((P) => P)[] = [ident, mk, getcap]
+val gs: ((N) => String)[] = [nm]
+val ps: ((Int64, P) => Int64)[] = [add3]
+var acc: Int64 = 0
+range(0, {n}).for(i =>
+  val q: P = {{ "x": i, "y": 2 }}
+  acc = acc + fs[i % 3](p0) + fs[0](w0) + fs[1](r0) + fs[2](q) + ps[0](1, q)
+  val a = rs[i % 3](q)
+  acc = acc + a["x"] + a["y"] + length(gs[0](n0))
+)
+print(toString(acc))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(100), "closure_rec_a"),
+        live_allocs_with_leak_runtime(&prog(1000), "closure_rec_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with the call count ({a} -> {b})");
+}
