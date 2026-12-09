@@ -1,7 +1,7 @@
 # Lin cross-language comparison suite
 
 A self-contained suite that compares **Lin** against **Go, Rust, Python and
-Node.js** on eleven identical workloads, and prints a single table of min
+Node.js** on seventeen identical workloads, and prints a single table of min
 wall-clock milliseconds (lower = faster).
 
 The first seven (`dijkstra`…`async_io`) are macro/realistic + concurrency
@@ -10,6 +10,13 @@ ports of the classic numeric/string/hash/allocation micro-benchmarks that every
 standard cross-language suite (Computer Language Benchmarks Game, Are-We-Fast-Yet,
 kostya) treats as table stakes, added so the set covers the float, string,
 hash-map and GC/refcount axes the original seven did not.
+The last six (`closures`, `optres`, `bytecode`, `analytics`, `csvparse`, `hashjoin`)
+are code shapes the classic set does not exercise: closures stored in records and
+composed, optional/error values in a hot loop, tagged-union dispatch over an array,
+non-fused record-array combinators, string splitting/indexing/building, and
+integer- plus string-keyed map read-modify-write. A JSON round-trip workload is not
+included because Rust has no JSON in its standard library and the suite uses no
+third-party packages.
 
 This is **indicative, not authoritative**. It measures whole-process wall-clock
 on one machine — it is *not* a definitive cross-language ranking. See
@@ -33,7 +40,7 @@ factored out.
 Lin and Rust binaries are built once per run and timed; Go is built with
 `go build`; Python and Node run their scripts directly.
 
-## The eleven workloads
+## The seventeen workloads
 
 Every implementation prints **exactly one** stdout line `RESULT=<int>` (all
 other logging goes to stderr); the runner uses that value as a correctness gate
@@ -53,6 +60,12 @@ all languages and are the single source of truth:
 | `knucleotide` | String-keyed hash-map throughput + per-window substring allocation (k-mer frequency count) | N=40000000 bases, K=8 | `24453572421` |
 | `binarytrees` | Allocation / refcount-vs-GC churn: bottom-up allocate + traverse + reclaim many 2-pointer nodes | MIN_DEPTH=4, MAX_DEPTH=19 | `136664414` |
 | `revcomp`  | Byte-buffer throughput: generate + reverse-complement + checksum a large contiguous buffer | N=100000000 bases | `933549858` |
+| `closures` | Closure-heavy: capturing closures from factory functions stored in typed records in an array, folded by a user-defined higher-order fn and composed into one nested closure | EVENTS=1500000, HANDLERS=16, M=1000003 | `1437877387671` |
+| `optres`   | `T \| Null` / `T \| Error` values returned, forwarded through a second function and matched on every iteration of a hot loop | EVENTS=20000000, M=1000003 | `2875234197523097` |
+| `bytecode` | Sum-type dispatch over an array: a stack-machine VM whose program is an array of a tagged union of instruction records, matched per executed instruction | N=1500000 loop iterations (22.5M instructions) | `499949025999648` |
+| `analytics`| Record-array data processing with the non-fused combinators: `partition`, `sortBy`, `slice`, `groupBy`, `minBy` | ROWS=60000, ROUNDS=20, TOP=500 | `556011951` |
+| `csvparse` | String processing: build a CSV with interpolation + `join`, `split` lines and fields, parse ints, `charCode` scan, build output strings | ROWS=20000, ROUNDS=150 | `273904462` |
+| `hashjoin` | Hash-map heavy: join an event stream against a customer table with an integer-keyed map and string-keyed read-modify-write totals | CUSTOMERS=60000, EVENTS=8000000 | `10068541515` |
 
 Workload sizes are chosen so the Lin build runs roughly 1-2 s (on the reference
 development machine), so fixed overhead (process start, thread spawn) is a small
@@ -142,6 +155,46 @@ Per-workload checksum definitions:
   This is large contiguous-buffer **allocate + write-pass + read-pass** — a memory-
   bandwidth / flat-array workload distinct from `binarytrees`' small-object churn
   (Lin uses flat scalar `Int32[]` buffers, its strong path) → `933549858`.
+- **closures**: EVENTS=1500000 Park-Miller draws (seed 7, `x = state mod 1000003`) are
+  each pushed through 16 handler closures twice: once by a user-defined `applyAll`
+  that folds over an array of `{ kind, run }` records, once through a single closure
+  built by composing the handlers in reverse order. Handlers are made by a factory
+  (`kind = i mod 4`, `k = i+1`): `(x+k)%M`, `(x*(k+1))%M`, `x/2 if even else (3x+k)%M`,
+  `(x*x+k)%M`. `RESULT` = sum of `applyAll(x) + chain(x)` → `1437877387671`.
+  Exercises closure creation/capture, indirect calls through record fields, and
+  closures returning closures.
+- **optres**: EVENTS=20000000 draws (seed 99, `x = state mod 1000003`). `halve(x)`
+  returns `x/2` or `Null`, and is applied again to a non-null result; `divide(x, x mod
+  7)` returns an `Error` when the divisor is 0, flows through `addOne` (which forwards
+  an `Error`), and is matched. The error is one shared preallocated value in every
+  language (a static `&str` in Rust, a sentinel `error` in Go, a constant object in
+  JS), so the workload measures the optional/result representation and `match`, not
+  error allocation. `RESULT = sumA + sumB + misses*1000003 + errs*1000000007` →
+  `2875234197523097` (< 2^53, so exact in JS).
+- **bytecode**: a stack-machine VM over an array of a 9-way tagged union of
+  instruction records (`push`/`load`/`store`/`add`/`sub`/`mul`/`mod`/`jnz`/`halt`),
+  dispatched per executed instruction. The program loops N=1500000 times computing
+  `acc = (acc + i*i + 7) mod 1000003`; 15 instructions execute per iteration.
+  `RESULT = acc*1000000007 + steps` → `499949025999648`. Rust uses an `enum`, Go an
+  interface with a type switch, JS/Python objects/dicts tagged by `op`.
+- **analytics**: a ROWS=60000 table of `{ id, region, qty, price, score }` rows
+  (seed 2024). Each of ROUNDS=20 rounds with threshold `t = (round*7) mod 100`:
+  `partition` by `score >= t`; `sortBy (price*100000 + id)` and take the first
+  TOP=500 (the key is unique, so every language's sort agrees); `groupBy region` over
+  the rest, folding each group to `count*31 + cheapest price` (`minBy`); and `minBy
+  (qty*100000 + id)` over the passing rows. Rows are shared references through every
+  stage (pointers in Go, `&Row` in Rust). `RESULT` = sum over rounds → `556011951`.
+- **csvparse**: ROUNDS=150 rounds, each building ROWS=20000 lines
+  `"<i>,item<a>,<b>,<c>"` (seed 31, carried across rounds) with interpolation, joining
+  them with a newline, splitting back into lines and fields, parsing the integers,
+  hashing the name field with a `charCode`/byte loop (`h = (h*31 + c) mod 1e9+7`) and
+  building an output string `"<name>:<qty*price>"` per line. `RESULT` = the running
+  `total` → `273904462`. ASCII only, so byte and code-point lengths agree.
+- **hashjoin**: an integer-keyed customer map (`id = i*5+1 -> region`, CUSTOMERS=60000)
+  joined against EVENTS=8000000 draws (seed 5, `id = state mod 300000`, `amount =
+  (state/1000) mod 1000`). A hit does a string-keyed read-modify-write
+  (`totals["c<id>"] += amount`); a miss increments an integer-keyed counter
+  (`id mod 1024`). `RESULT` folds both maps in a fixed order → `10068541515`.
 
 ## How to run
 
