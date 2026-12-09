@@ -58,7 +58,9 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
             | StreamFlatMap | StreamFlatten | StreamConcat | StreamChunks | StreamLines | StreamManifest | StreamFiles
             | StreamGunzip | StreamGzip | StreamInflate | StreamDeflate | StreamWrite | StreamWriteLines | StreamDrain
             | StreamCollect | StreamReadText | StreamPromise | StreamFor | StreamUntar | StreamTarEntries | TarBody | TarHeader
-    )
+            // `lin_from_json` (decode.rs): a rebuilt value, `lin_tagged_clone` of the input (a new `alloc_tagged` box, or a
+            // cached static scalar box nothing frees) or a new decode `Error`; never the input box itself
+    ) || matches!(i, FromJson { .. })
 }
 
 /// Runtime symbols audited in `lin-runtime` to return a FRESH value on every path (a new `alloc_tagged` box, a
@@ -136,6 +138,32 @@ fn can_be_shell(ty: &lin_check::types::Type) -> bool {
 fn freeze_clones_box(f: &LinFunction, args: &[Temp]) -> bool {
     use lin_check::classify::{classify, TypeClass};
     args.first().is_some_and(|a| f.temp_types.get(a).is_some_and(|ty| matches!(classify(ty), TypeClass::Boxed(_))) && is_tagged_box(f, *a))
+}
+
+/// What `freeze(v)` hands back, read off codegen's `Intrinsic::Freeze` (same branch order):
+/// - a raw `*SumNode` / nullable sum node, or a raw nullable record: the graph is sealed in place and the SAME
+///   pointer comes back, now immortal (`Immortal`);
+/// - a boxed union / `AnyVal`: sealed in place, then a NEW box over the immortal payload (`lin_tagged_clone`, `FreshBox`);
+/// - a closure: not sealed, the same pointer with its own retain (`Retained`, an owned +1);
+/// - any other heap value (a packed record, a string, an array, a map): sealed in place, the same pointer (`Immortal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreezeResult {
+    Immortal,
+    FreshBox,
+    Retained,
+}
+
+pub fn freeze_result(ty: &lin_check::types::Type, repr: &Repr) -> FreezeResult {
+    use crate::repr::Layout;
+    if crate::repr::sum_type_eligible(ty) || crate::repr::nullable_sum(ty).is_some() || matches!(repr, Repr::Packed(Layout::NullableRecord { .. })) {
+        FreezeResult::Immortal
+    } else if lin_check::classify::classify(ty).is_boxed_union_codegen() {
+        FreezeResult::FreshBox
+    } else if matches!(ty, lin_check::types::Type::Function { .. }) {
+        FreezeResult::Retained
+    } else {
+        FreezeResult::Immortal
+    }
 }
 
 /// Is `t` held as a `TaggedVal*` box according to the representation table? Anything not proven boxed (a packed
