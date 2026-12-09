@@ -9915,6 +9915,10 @@ fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let ws = workspace_root();
     let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
     if !rt.exists() {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+            "leak-count runtime not built (scripts/build-leakcount-runtime.sh) but LIN_REQUIRE_LEAKCOUNT_RUNTIME is set"
+        );
         eprintln!("skipped: leak-count runtime not built");
         return None;
     }

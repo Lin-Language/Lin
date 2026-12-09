@@ -389,7 +389,14 @@ fn leak_runtime() -> Option<PathBuf> {
         Some(p) => PathBuf::from(p),
         None => workspace_root().join("target/leakcount-runtime/debug/liblin_runtime.a"),
     };
-    if p.exists() { Some(p) } else { None }
+    if p.exists() {
+        return Some(p);
+    }
+    assert!(
+        std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+        "leak-count runtime not built (scripts/build-leakcount-runtime.sh) but LIN_REQUIRE_LEAKCOUNT_RUNTIME is set"
+    );
+    None
 }
 
 /// Build `source` and run it. `envs` are extra environment variables for the build.

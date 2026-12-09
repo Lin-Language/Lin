@@ -84,8 +84,15 @@ jobs:
             exit 1
           }
 
+      - name: Build the leak-count runtime (leak-oracle tests skip without it)
+        if: runner.os == 'Linux'
+        run: scripts/build-leakcount-runtime.sh
+
       - name: Test
         timeout-minutes: 50
+        env:
+          # The leak-count tests skip silently when target/leakcount-runtime is absent; fail instead.
+          LIN_REQUIRE_LEAKCOUNT_RUNTIME: ${{ runner.os == 'Linux' && '1' || '' }}
         run: cargo test --workspace
 
       - name: Benchmark IR snapshot gate
@@ -96,14 +103,6 @@ jobs:
         env:
           LIN_CONV_DRIFT: "1"
         run: python3 scripts/ir_snapshot.py --check
-
-      - name: Boundary fuzzer smoke run with the leak-count oracle
-        if: runner.os == 'Linux'
-        # `cargo test --workspace` above already ran the fixed-seed fuzz smoke without the leak
-        # oracle. Build the counting runtime (~20s) and repeat it with oracle 5 active.
-        run: |
-          scripts/build-leakcount-runtime.sh
-          cargo test -p lin --test boundary_fuzz boundary_fuzz_smoke
 
       - name: Build FFI example archive (native object format)
         run: |
