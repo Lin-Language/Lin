@@ -116,7 +116,7 @@ impl<'ctx> Codegen<'ctx> {
     /// a fresh owned payload (`box_value_yields_fresh_owned`, e.g. a sealed record materialised into
     /// a map) is released in full. Other kinds (unsealed objects, whose boxing may retain) are left
     /// as they were.
-    pub(crate) fn release_materialised_sum_box(&mut self, orig: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool) {
+    pub(crate) fn release_materialised_sum_box(&mut self, orig: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool, repr: Option<&lin_ir::repr::Repr>) {
         if boxed == orig || !boxed.is_pointer_value() {
             return;
         }
@@ -127,7 +127,9 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
             return;
         }
-        if Self::box_value_yields_fresh_owned(ty) {
+        // Only a value that really is a packed struct was materialised into a fresh map; a boxed-repr
+        // value of the same static type is the caller's own map and must not be released here.
+        if Self::box_value_yields_fresh_owned(ty) && repr.is_some_and(|r| r.packed_struct_fields().is_some()) {
             self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
             return;
         }

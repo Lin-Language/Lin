@@ -614,7 +614,7 @@ impl<'ctx> Codegen<'ctx> {
                 let v_boxed = self.box_arg_for_runtime(v, &v_ty, raw_nr(0));
                 let f = self.get_or_declare_fn("lin_shared_new", ptr_ty.fn_type(&[ptr_ty.into()], false));
                 let r = self.builder.call(f, &[v_boxed.into()], "ir_shared_new").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr(0));
+                self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr(0), arg_reprs.get(0));
                 r
             }
             // get(s) → lin_shared_get(s) → boxed snapshot (unboxed to the concrete result type).
@@ -654,7 +654,7 @@ impl<'ctx> Codegen<'ctx> {
                 let v_boxed = self.box_arg_for_runtime(v, &v_ty, raw_nr);
                 let f = self.get_or_declare_fn("lin_shared_set", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let r = self.builder.call(f, &[s.into(), v_boxed.into()], "ir_shared_set").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr);
+                self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr, arg_reprs.get(1));
                 r
             }
             // withLock(s, f) → lin_shared_with_lock(s, fclosure) → boxed result (unboxed to ret).
@@ -778,7 +778,7 @@ impl<'ctx> Codegen<'ctx> {
                 let req_fn = self.get_or_declare_fn("lin_worker_request",
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let tagged = self.builder.call(req_fn, &[worker.into(), msg_ptr.into()], "ir_w_reply").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr);
+                self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr, arg_reprs.get(1));
                 if Self::raw_union_repr_result(ret_ty) {
                     self.finish_owned_union_box(tagged, ret_ty)
                 } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
@@ -806,7 +806,7 @@ impl<'ctx> Codegen<'ctx> {
                 let msg_fn = self.get_or_declare_fn("lin_worker_message",
                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 self.builder.call(msg_fn, &[worker.into(), msg_ptr.into()], "");
-                self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr);
+                self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr, arg_reprs.get(1));
                 ptr_ty.const_null().into()
             }
             // w.close() → lin_worker_close(w) (void).
@@ -1113,7 +1113,7 @@ impl<'ctx> Codegen<'ctx> {
                 let fnv = self.get_or_declare_fn("lin_stream_intersperse", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let r = self.builder.call(fnv, &[s.into(), sep.into()], "ir_stream_intersperse").try_as_basic_value().unwrap_basic();
                 // The runtime clones its own reference to the separator: reclaim the box made here.
-                self.release_materialised_sum_box(sep_orig, sep, &sep_ty, sep_nr);
+                self.release_materialised_sum_box(sep_orig, sep, &sep_ty, sep_nr, arg_reprs.get(1));
                 r
             }
             // zipWith(stream, b, f): (stream, boxed b array, closure) → Stream. `b` is a value (box a
@@ -1132,7 +1132,7 @@ impl<'ctx> Codegen<'ctx> {
                 } else { func };
                 let fnv = self.get_or_declare_fn("lin_stream_zip_with", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
                 let r = self.builder.call(fnv, &[s.into(), b.into(), func.into()], "ir_stream_zip_with").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(b_orig, b, &b_ty, b_nr);
+                self.release_materialised_sum_box(b_orig, b, &b_ty, b_nr, arg_reprs.get(1));
                 r
             }
             // count(start, step): (i64, i64) → infinite Stream<Int32>. No upstream, no value boxing.
@@ -1163,7 +1163,7 @@ impl<'ctx> Codegen<'ctx> {
                 } else { i64_ty.const_int((-1i64) as u64, true) };
                 let fnv = self.get_or_declare_fn("lin_stream_repeat", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
                 let r = self.builder.call(fnv, &[value.into(), n_i64.into()], "ir_stream_repeat").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(value_orig, value, &value_ty, value_nr);
+                self.release_materialised_sum_box(value_orig, value, &value_ty, value_nr, arg_reprs.get(0));
                 r
             }
             // cycle(arr): (boxed array) → Stream<T>. Box a concrete array; pass a boxed Json through.
@@ -1175,7 +1175,7 @@ impl<'ctx> Codegen<'ctx> {
                 let arr = self.box_arg_for_runtime(arr, &arr_ty, arr_nr);
                 let fnv = self.get_or_declare_fn("lin_stream_cycle", ptr_ty.fn_type(&[ptr_ty.into()], false));
                 let r = self.builder.call(fnv, &[arr.into()], "ir_stream_cycle").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(arr_orig, arr, &arr_ty, arr_nr);
+                self.release_materialised_sum_box(arr_orig, arr, &arr_ty, arr_nr, arg_reprs.get(0));
                 r
             }
             // object_set_dyn(obj, key, val) => Null. Phase 2: open objects are LinMap*.

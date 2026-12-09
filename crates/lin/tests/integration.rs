@@ -9825,9 +9825,47 @@ import {{ collect }} from "std/stream"
 
 range(0, {n}).for(i =>
   collect(repeat({{ "x": i, "name": "a" }}, 2))
-  intersperse([{{ "x": i, "name": "a" }}, {{ "x": i, "name": "b" }}], {{ "x": 0, "name": "sep" }})
+  collect(intersperse(repeat({{ "x": i, "name": "a" }}, 3), {{ "x": 0, "name": "sep" }}))
 )
 "#), "stream_sealed");
+}
+
+#[test]
+fn test_sealed_record_through_generic_and_anyval_paths_keeps_caller_value_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { Worker, shared, get, set, worker, message, close } from "std/async"
+import { range, for } from "std/iter"
+
+type P = { "x": Int32, "name": String }
+
+val setIt = <T>(sp: Shared<T>, v: T): Null =>
+  set(sp, v)
+
+val msgIt = <T>(w: Worker<AnyVal, AnyVal>, v: T): Null =>
+  message(w, v)
+
+val anyOf = (i: Int32): AnyVal => { "x": i, "name": "a" }
+
+val sp = shared({ "x": 1, "name": "a" })
+val sa = shared(anyOf(1))
+val w = worker((m: AnyVal): AnyVal => m, () => null)
+val rec: P = { "x": 5, "name": "keep" }
+range(0, 50).for(i =>
+  setIt(sp, rec)
+  setIt(sa, anyOf(i))
+  msgIt(w, rec)
+  val a = anyOf(i)
+  set(sa, a)
+  message(w, a)
+)
+close(w)
+print(toString(rec["name"]))
+print(toString(get(sp)["x"]))
+"#;
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, vec!["keep", "5"]);
+    }
 }
 
 #[test]
@@ -9848,7 +9886,7 @@ message(w, { "x": 1, "name": "m" })
 val r = request(w, { "x": 2, "name": "r" })
 close(w)
 val st = collect(repeat({ "x": 3, "name": "s" }, 2))
-val ie = intersperse([{ "x": 4, "name": "i" }, { "x": 5, "name": "j" }], { "x": 0, "name": "sep" })
+val ie = collect(intersperse(repeat({ "x": 4, "name": "i" }, 3), { "x": 0, "name": "sep" }))
 print(toString(p["x"]))
 print(toString(get(sp)["name"]))
 print(toString(r["name"]))
@@ -9856,7 +9894,7 @@ print(toString(st.length()))
 print(toString(ie.length()))
 "#;
     if let Some(output) = run_asan_case(src, true, true) {
-        assert_eq!(output, vec!["1", "c", "r", "2", "3"]);
+        assert_eq!(output, vec!["1", "c", "r", "2", "5"]);
     }
 }
 
