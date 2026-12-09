@@ -448,34 +448,56 @@ fn is_scalar_temp(func: &LinFunction, t: Temp) -> bool {
 /// tagged box? Only then is it equivalent to a plain `FreeBoxShell` (codegen's plain free skips nullable-record / nullable-sum
 /// representations, while the guarded path always calls `lin_tagged_free_box`). The `ReleaseIfDistinct` / `ReleaseRawIfDistinct`
 /// forms release a payload reference, not a shell, and are modelled by their own "if-distinct" reason, so they are not covered here.
-fn is_unconditional_shell_free(func: &LinFunction, ins: &Instruction) -> Option<Temp> {
-    match ins {
-        Instruction::FreeBoxShellIfDistinct { val, other } if is_scalar_temp(func, *other) && matches!(func.repr_of(*val), crate::repr::Repr::Boxed(_)) => Some(*val),
-        // ... or its `other` is a merge of fresh boxes, never the same live box as `val` (`is_fresh_box_merge`)
-        Instruction::FreeBoxShellIfDistinct { val, other } if matches!(func.repr_of(*val), crate::repr::Repr::Boxed(_)) && is_union(func, *val) && is_fresh_box_merge(func, *other) => Some(*val),
-        _ => None,
+fn is_unconditional_shell_free(func: &LinFunction, cx: &Cx, ins: &Instruction) -> Option<Temp> {
+    let Instruction::FreeBoxShellIfDistinct { val, other } = ins else { return None };
+    if !matches!(func.repr_of(*val), crate::repr::Repr::Boxed(_)) || !is_union(func, *val) {
+        return None;
     }
+    if is_scalar_temp(func, *other) {
+        return Some(*val);
+    }
+    // ... or its `other` is a merge of fresh boxes (`fresh_box_merges`) none of which is `val` itself
+    let root = |t: Temp| cx.alias_root.get(&t).copied().unwrap_or(t);
+    let incomings = cx.fresh_merges.get(other)?;
+    let v = root(*val);
+    (v != root(*other) && incomings.iter().all(|t| root(*t) != v)).then_some(*val)
 }
 
-/// Is `other` an if/else merge of fresh boxes: a `Phi` each of whose incomings is a `CloneBox` of a boxed union
-/// (`lin_tagged_clone`, a new shell, or the very same pointer only for a cached static box nothing frees)? Then
-/// `other` is never the same live box as any other temp, so a `FreeBoxShellIfDistinct { val, other }` against it
-/// always frees `val`'s shell (the generic `max` / `min`: `if x > acc then x else acc` over a boxed accumulator, each
-/// arm a clone, guarded against the box of `acc`), and is a plain shell free of `val` plus a read of `other`.
-fn is_fresh_box_merge(func: &LinFunction, other: Temp) -> bool {
-    let defs: HashMap<Temp, &Instruction> = func
+/// The if/else merges of fresh boxes, with their incomings: a boxed (not flat) `Phi` each of whose incomings is a
+/// `CloneBox` of a boxed union at a union type (`lin_tagged_clone`, a new shell, or the very same pointer only for a
+/// cached static box nothing frees; a `CloneBox` at a non-union type retains and forwards the same pointer). Such a
+/// merge is never the same live box as a temp that is neither it nor one of its incomings, so a
+/// `FreeBoxShellIfDistinct { val, other }` against it always frees `val`'s shell (the generic `max` / `min`:
+/// `if x > acc then x else acc` over a boxed accumulator, each arm a clone, guarded against the box of `acc`), and is
+/// a plain shell free of `val` plus a read of `other`. Computed once per function.
+fn fresh_box_merges(func: &LinFunction) -> HashMap<Temp, Vec<Temp>> {
+    let clones: HashSet<Temp> = func
         .blocks
         .iter()
         .flat_map(|b| b.instructions.iter())
         .filter_map(|i| match i {
-            Instruction::Phi { dst, .. } | Instruction::CloneBox { dst, .. } => Some((*dst, i)),
+            Instruction::CloneBox { dst, src, ty }
+                if lin_check::classify::classify(ty).is_boxed_union() && is_union(func, *src) && matches!(func.repr_of(*src), crate::repr::Repr::Boxed(_)) =>
+            {
+                Some(*dst)
+            }
             _ => None,
         })
         .collect();
-    let fresh_clone = |t: &Temp| {
-        matches!(defs.get(t), Some(Instruction::CloneBox { src, .. }) if is_union(func, *src) && matches!(func.repr_of(*src), crate::repr::Repr::Boxed(_)))
-    };
-    matches!(defs.get(&other), Some(Instruction::Phi { incomings, .. }) if !incomings.is_empty() && incomings.iter().all(|(t, _)| fresh_clone(t)))
+    func.blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            Instruction::Phi { dst, incomings, .. }
+                if !incomings.is_empty()
+                    && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_))
+                    && incomings.iter().all(|(t, _)| clones.contains(t)) =>
+            {
+                Some((*dst, incomings.iter().map(|(t, _)| *t).collect()))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Is `ty` a raw sum or nullable sum node type?
@@ -590,6 +612,8 @@ pub(crate) struct Cx<'a> {
     /// clone-free store or copy into a container of the read itself): the pass takes them as `Def::Stable`, a value that
     /// holds nothing, kept valid by the container's liveness (every use of the read is also a borrow of the container).
     quiet_reads: HashSet<Temp>,
+    /// [`fresh_box_merges`] of the function.
+    fresh_merges: HashMap<Temp, Vec<Temp>>,
 }
 
 impl Cx<'_> {
@@ -940,6 +964,7 @@ fn container_may_change_under(func: &LinFunction, writes: &crate::rc_elide::Writ
 }
 
 fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Writes) -> Cx<'a> {
+    let fresh_merges = fresh_box_merges(func);
     let mut shelled = HashSet::new();
     let mut candidates: Vec<(Temp, Temp)> = Vec::new();
     let mut read_candidates: Vec<(Temp, Temp)> = Vec::new();
@@ -954,6 +979,8 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
                 }
                 // a borrowed read whose result is a pointer the pass does not manage (a boxed union
                 // element) points into its container
+                // (a fresh int-literal field box is not one: `rc_exact::field_get_fresh`)
+                Instruction::FieldGet { object, obj_ty, field, .. } if crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) => {}
                 Instruction::Index { dst, object, result_ty, .. } | Instruction::FieldGet { dst, object, result_ty, .. }
                     if !managed_ty(result_ty) && !is_value_ty(result_ty) && func.temp_types.get(object).is_some_and(managed_ty) =>
                 {
@@ -988,7 +1015,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
     }
     let temps: Vec<Temp> = uf.parent.keys().copied().collect();
     let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
-    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new(), clone_views: HashMap::new(), quiet_reads: HashSet::new() };
+    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone() };
     // Union boxes of a string / array / map that are classes of their own: every use is in the union use table
     // (borrowing calls, a payload store, a return, a phi, ...), none is a guarded or unaudited one.
     let mut ubox_payload: HashMap<Temp, Temp> = HashMap::new();
@@ -1202,7 +1229,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
     owner_boxes.retain(|b| !ubox_payload.contains_key(b));
     // clones of a modelled read that are only borrowed
     let mut clone_views: HashMap<Temp, Temp> = HashMap::new();
-    let cx1 = Cx { arity, box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new(), quiet_reads: HashSet::new() };
+    let cx1 = Cx { arity, box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone() };
     'cv: for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         let Instruction::CloneBox { dst, src, .. } = i else { continue };
         let (Some(container), true) = (box_parent.get(dst).copied(), is_union(func, *dst) && is_union(func, *src) && box_parent.contains_key(src)) else { continue };
@@ -1227,7 +1254,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
         }
         clone_views.insert(*dst, container);
     }
-    Cx { arity, box_parent, shelled, alias_root, owner_boxes, ubox_payload, clone_views, quiet_reads }
+    Cx { arity, box_parent, shelled, alias_root, owner_boxes, ubox_payload, clone_views, quiet_reads, fresh_merges }
 }
 
 /// What the definition of a boxed-union temp gives the function.
@@ -1317,6 +1344,8 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
             }
         }
         Index { object, obj_ty, key_ty, result_ty, .. } if crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => Def::Owned,
+        // an int-literal field boxed into a new box (`rc_exact::field_get_fresh`)
+        FieldGet { object, obj_ty, field, .. } if crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) => Def::Owned,
         // a borrowed read out of a container that is only read at an instant: it holds nothing, and the container outlives it
         Index { dst, .. } | FieldGet { dst, .. } | SealedArrayFieldGet { dst, .. } | BoxedArrayFieldGet { dst, .. } if cx.quiet_reads.contains(dst) => Def::Stable,
         Index { .. } => Def::Unknown("union view"),
@@ -1404,12 +1433,17 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
         MakeObject { dst, stack, .. } => one(*dst, if *stack { Def::Unknown("stack object") } else { Def::Owned }),
         MakeArray { dst, .. } => one(*dst, Def::Owned),
         Index { dst, object, obj_ty, key_ty, result_ty, .. } => {
-            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) {
+            if !managed_ty(result_ty) {
                 return vec![];
             }
+            // a fresh read (a nullable record projected out of a map or a union, say) is owned whatever its container
             if crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) {
-                one(*dst, Def::Owned)
-            } else if is_rc(func, *object) {
+                return one(*dst, Def::Owned);
+            }
+            if is_nullable_record(result_ty) && !is_rc(func, *object) {
+                return vec![];
+            }
+            if is_rc(func, *object) {
                 one(*dst, Def::View(*object))
             } else {
                 one(*dst, Def::RetainAtDef)
@@ -1419,7 +1453,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) || sum_read_out_of_non_sum(result_ty, obj_ty, field) {
                 return vec![];
             }
-            if crate::rc_exact::field_get_fresh(func, *object, field) {
+            if crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) {
                 one(*dst, Def::Owned)
             } else if is_rc(func, *object) {
                 one(*dst, Def::View(*object))
@@ -1472,7 +1506,7 @@ fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)>
     let mut v = uses_of_base(func, instr, cx);
     for (t, u) in v.iter_mut() {
         if is_union(func, *t) {
-            *u = union_use(func, instr, *t, *u);
+            *u = union_use(func, instr, *t, *u, cx);
         }
     }
     // every use of a union box that is a class of its own is also a borrow of its payload
@@ -1514,14 +1548,14 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_http_fetch_with",
 ];
 
-fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use) -> Use {
+fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &Cx) -> Use {
     use Instruction::*;
     if let Use::Unknown(_) = base {
         // a few the base table leaves open that the union model decides itself
         match instr {
             CloneBox { src, .. } if *src == t => return Use::Borrow,
             FreeBoxShell { val } if *val == t => return Use::Borrow,
-            FreeBoxShellIfDistinct { .. } if is_unconditional_shell_free(func, instr) == Some(t) => return Use::Borrow,
+            FreeBoxShellIfDistinct { .. } if is_unconditional_shell_free(func, cx, instr) == Some(t) => return Use::Borrow,
             Coerce { dst, src, from_ty, to_ty } if *src == t => {
                 return match conv::convert(from_ty, to_ty) {
                     Some(p) if p.result == conv::Ownership::Value => Use::Borrow,
@@ -1757,9 +1791,9 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         // codegen emits nothing for a guarded release of a value that is not a pointer (a scalar element of a combinator
         // loop): not a use of either operand
         ReleaseIfDistinct { val, .. } if is_value_ty(&ty_of(func, *val)) || matches!(func.repr_of(*val), crate::repr::Repr::FlatScalar(_) | crate::repr::Repr::FlatNullable { .. }) => {}
-        // a guarded shell free against a merge of fresh boxes always frees (`is_fresh_box_merge`): a plain shell free of `val`
+        // a guarded shell free against a merge of fresh boxes always frees (`fresh_box_merges`): a plain shell free of `val`
         // (a borrow, like `FreeBoxShell`; the pass strips it and ends the class itself) and a pointer comparison with `other`
-        FreeBoxShellIfDistinct { val, other } if !is_scalar_temp(func, *other) && is_unconditional_shell_free(func, instr) == Some(*val) => {
+        FreeBoxShellIfDistinct { val, other } if !is_scalar_temp(func, *other) && is_unconditional_shell_free(func, cx, instr) == Some(*val) => {
             v.push((*val, Use::Borrow));
             v.push((*other, Use::Borrow));
         }
@@ -2077,6 +2111,16 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         if let Instruction::Phi { dst, incomings, .. } = i {
             if is_class_temp(func, *dst) && !cell_temps.contains(dst) && !func.repr_of(*dst).is_flat_nullable() {
                 null_phi_incomings.extend(incomings.iter().map(|(t, _)| *t).filter(|t| null_consts.contains(t) && !is_class_temp(func, *t)));
+            }
+        }
+    }
+    // ... and the same for one passed straight to a managed parameter slot of a self tail call (`f(..., null, ...)`)
+    for b in &func.blocks {
+        if let Terminator::TailCall { args, .. } = &b.terminator {
+            for (a, (p, _)) in args.iter().zip(func.user_params()) {
+                if null_consts.contains(a) && !is_class_temp(func, *a) && is_class_temp(func, *p) && !cell_temps.contains(p) && !func.repr_of(*p).is_flat_nullable() {
+                    null_phi_incomings.push(*a);
+                }
             }
         }
     }
@@ -2498,7 +2542,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     }
 
     // ---- strip the hand-placed retains / releases of taken classes ----
-    let uncond_free: HashSet<(usize, usize)> = func.blocks.iter().enumerate().flat_map(|(bi, b)| b.instructions.iter().enumerate().filter(|(_, i)| is_unconditional_shell_free(func, i).is_some_and(|v| taken(v))).map(move |(k, _)| (bi, k))).collect();
+    let uncond_free: HashSet<(usize, usize)> = func.blocks.iter().enumerate().flat_map(|(bi, b)| b.instructions.iter().enumerate().filter(|(_, i)| is_unconditional_shell_free(func, cx, i).is_some_and(|v| taken(v))).map(move |(k, _)| (bi, k))).collect();
     for (bi, b) in func.blocks.iter_mut().enumerate() {
         let spans = std::mem::take(&mut b.instr_spans);
         let sync = spans.len() == b.instructions.len();

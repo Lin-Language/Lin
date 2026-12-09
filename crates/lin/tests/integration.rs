@@ -9193,6 +9193,11 @@ print(toString(n))
 /// Build `source` against the leak-count runtime and return its `live_allocs`, or `None` when that
 /// runtime has not been built (`scripts/build-leakcount-runtime.sh`).
 fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
+    live_allocs_with_leak_runtime_env(source, tag, &[])
+}
+
+/// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_NO_LOWERER_RC=1`).
+fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
     let ws = workspace_root();
     let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
     if !rt.exists() {
@@ -9205,6 +9210,9 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .env("LIN_RUNTIME_LIB", &rt)
+        // each leg sets its own mode: an inherited `LIN_NO_LOWERER_RC` must not leak into the default leg
+        .env_remove("LIN_NO_LOWERER_RC")
+        .envs(env.iter().copied())
         .current_dir(&ws)
         .output()
         .expect("failed to invoke lin");
@@ -49927,13 +49935,74 @@ range(0, {n}).for(i =>
 print(t)
 print(j)
 "#);
-    let (Some(a), Some(b)) = (
-        live_allocs_with_leak_runtime(&prog(10), "rest_max_a"),
-        live_allocs_with_leak_runtime(&prog(400), "rest_max_b"),
-    ) else {
-        return;
-    };
-    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_max_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("rest_max_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// Stage 9 (ADR-126): a read of an int-literal union field out of a record (`mk(i)["status"]`) is a fresh
+// `lin_box_int32` box (`rc_exact::field_get_fresh`), whether the record is packed, a non-null nullable record or a
+// sealed record held boxed. The insertion pass and the exact model must both own it, with or without the lowerer's RC.
+#[test]
+fn test_int_literal_union_field_read_is_an_owned_box_per_iteration() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+
+type Job = {{ "name": String, "status": 0 | 1 | 2 }}
+val mk = (i: Int32): Job => {{ "name": "job-${{i}}", "status": if i % 3 == 0 then 0 else if i % 3 == 1 then 1 else 2 }}
+val find = (i: Int32): Job | Null => if i % 2 == 0 then mk(i) else null
+var t = 0
+range(0, {n}).for(i =>
+  val s = mk(i)["status"]
+  val j = find(i)
+  val u = if j != null then j["status"] else 0
+  t = t + (if s == 2 then 1 else 0) + (if u == 1 then 1 else 0)
+)
+print(t)
+"#);
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("ilu_fg_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("ilu_fg_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// #575 review: an element read out of a boxed `T[] | Null` (`tr["children"][0]`) is a fresh `TaggedVal*`
+// (`lin_array_get_tagged`) whose static type is the nullable record `T | Null`. Its release must follow the repr
+// (a tagged release), not the type (the raw nullable-record release decremented the box's tag word and freed
+// nothing). Live allocations must not grow with the iteration count, with or without the lowerer's RC.
+#[test]
+fn test_boxed_nullable_record_element_read_is_released_as_a_box() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ fromJson }} from "std/json"
+type Tree = {{ "value": Int32, "children": Tree[] }}
+var t = 0
+range(0, {n}).for(i =>
+  val tr = Tree.fromJson({{ "value": 1, "children": [{{ "value": i, "children": [] }}] }})
+  t = t + (if tr["children"][0]["value"] == i then 1 else 0)
+)
+print(t)
+"#);
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("bnr_elem_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("bnr_elem_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
 }
 
 /// #554: a field destructured or matched out of an `AnyVal` value is the fresh +1 box codegen's
