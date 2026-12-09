@@ -482,17 +482,19 @@ fn the_argument_of_an_intrinsic_with_an_unmanaged_result_is_left_to_the_lowerer(
     assert_eq!((count(&f, true), count(&f, false)), (1, 1), "untouched");
 }
 
+/// `{ a, ...rest }` builds a new boxed map from its source (`lin_map_copy_except` retains what it copies): the rest
+/// is an owned box and the source is only read, so each is released once after its last use and nothing is retained.
 #[test]
-fn the_source_of_an_object_rest_is_left_to_the_lowerer() {
+fn an_object_rest_is_owned_and_only_reads_its_source() {
     let mut t = temps(1, rec_ty());
-    t.push((Temp(1), Type::Null));
-    let f = run_one(func(
+    t.push((Temp(1), any_val()));
+    let mut f = func(
         vec![blk(
             0,
             vec![
                 Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(3)), args: vec![], ret_ty: rec_ty() },
                 Instruction::Retain { val: Temp(0), ty: rec_ty() },
-                Instruction::ObjectRest { dst: Temp(1), src: Temp(0), src_ty: rec_ty(), exclude: vec![] },
+                Instruction::ObjectRest { dst: Temp(1), src: Temp(0), src_ty: rec_ty(), exclude: vec!["a".into()] },
                 Instruction::Release { val: Temp(0), ty: rec_ty() },
             ],
             Terminator::Return(None),
@@ -500,8 +502,12 @@ fn the_source_of_an_object_rest_is_left_to_the_lowerer() {
         vec![],
         t,
         Type::Null,
-    ));
-    assert_eq!((count(&f, true), count(&f, false)), (1, 1), "untouched");
+    );
+    f.repr = vec![crate::repr::Repr::boxed_opaque(); 8];
+    let f = run_one(f);
+    assert_eq!(names(&f), vec!["call", "-", "release", "release"], "{f:#?}");
+    assert!(f.rc_taken.contains(&Temp(0)) && f.rc_taken.contains(&Temp(1)), "{f:#?}");
+    assert_exact_clean(&f);
 }
 
 /// Review nit 4: a view handed to a loop phi while its parent dies at the latch, with a call in an inner
@@ -1998,5 +2004,49 @@ fn a_raw_named_nullable_record_is_counted_like_a_nullable_record() {
     let (f, _) = run_stats(f);
     assert!(f.rc_taken.contains(&Temp(0)), "{f:#?}");
     assert_eq!((count(&f, true), count(&f, false)), (0, 1), "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// The generic `max` / `min` merge: `if x > acc then x else acc` over a boxed accumulator, each arm a fresh `CloneBox`,
+/// and the lowerer's `FreeBoxShellIfDistinct { val: acc_box, other: merge }`. A merge of fresh clones is never the same
+/// live box as `acc_box`, so the guarded free is a plain shell free: the pass takes every class, drops the guard and
+/// ends the accumulator box itself.
+#[test]
+fn a_guarded_shell_free_against_a_merge_of_fresh_clones_is_taken() {
+    let u = any_val();
+    let mut f = func(
+        vec![
+            blk(
+                0,
+                vec![
+                    Instruction::Const { dst: Temp(1), val: Const::Int(1, Type::Int32) },
+                    Instruction::Coerce { dst: Temp(2), src: Temp(1), from_ty: Type::Int32, to_ty: u.clone() },
+                    union_call(3),
+                ],
+                Terminator::CondJump { cond: Temp(0), then_block: BlockId(1), else_block: BlockId(2) },
+            ),
+            blk(1, vec![Instruction::CloneBox { dst: Temp(4), src: Temp(3), ty: u.clone() }], Terminator::Jump(BlockId(3))),
+            blk(2, vec![Instruction::CloneBox { dst: Temp(5), src: Temp(2), ty: u.clone() }], Terminator::Jump(BlockId(3))),
+            blk(
+                3,
+                vec![
+                    Instruction::Phi { dst: Temp(6), ty: u.clone(), incomings: vec![(Temp(4), BlockId(1)), (Temp(5), BlockId(2))] },
+                    Instruction::FreeBoxShellIfDistinct { val: Temp(2), other: Temp(6) },
+                    Instruction::Release { val: Temp(3), ty: u.clone() },
+                ],
+                Terminator::Return(Some(Temp(6))),
+            ),
+        ],
+        vec![(Temp(0), Type::Bool)],
+        vec![(Temp(1), Type::Int32), (Temp(2), u.clone()), (Temp(3), u.clone()), (Temp(4), u.clone()), (Temp(5), u.clone()), (Temp(6), u.clone())],
+        u,
+    );
+    f.repr = vec![crate::repr::Repr::boxed_opaque(); 10];
+    f.repr[1] = crate::repr::Repr::FlatScalar(crate::repr::ScalarTy::I32);
+    let f = run_one(f);
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::FreeBoxShellIfDistinct { .. })), 0, "{f:#?}");
+    for t in [2, 3, 6] {
+        assert!(f.rc_taken.contains(&Temp(t)), "t{t} not taken: {f:#?}");
+    }
     assert_exact_clean(&f);
 }
