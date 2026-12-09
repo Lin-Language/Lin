@@ -179,7 +179,11 @@ fn named_nullable_is_boxed(ty: &Type) -> bool {
 /// a sum is a `*SumNode`, neither of which is a count the lowerer manages as a box).
 pub(crate) fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
     let ty = ty_of(func, t);
-    if counted_rc_ty(&ty) {
+    if is_concrete_rc_ty(&ty) {
+        return true;
+    }
+    // the raw `Named("T") | Null` (its alias resolves to a sealed record): counted like an inline `T | Null`
+    if lin_check::classify::named_nullable_is_raw(&ty) {
         return true;
     }
     is_tracked_ty(&ty)
