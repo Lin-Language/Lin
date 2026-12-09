@@ -1,0 +1,4 @@
+addOne: lin_box_int64=1 lin_box_map=1 lin_box_str=1 lin_get_tag=1 lin_map_get=1 lin_map_release=1 lin_panic=1 lin_record_get_field=1 lin_string_eq=1 lin_tagged_clone=2 lin_tagged_eq=1 lin_tagged_free_box=1 lin_tagged_release=2 lin_tagged_retain=1 lin_unbox_int64=1 lin_unbox_ptr=2 lin_union_force_to_map=1 lin_value_has_field=2
+divide: lin_box_int64=1 lin_box_record=1 lin_panic=1
+halve: lin_panic=2
+main: lin_alloc=3 lin_box_int64=1 lin_box_str=2 lin_closure_release=3 lin_get_tag=1 lin_map_get=1 lin_panic=6 lin_record_get_field=1 lin_sealed_drop_at_zero=1 lin_string_build_n=1 lin_string_eq=1 lin_string_release=3 lin_tagged_clone=1 lin_tagged_eq=1 lin_tagged_free_box=2 lin_tagged_release=5 lin_unbox_int64=1 lin_unbox_ptr=2 lin_value_has_field=2
