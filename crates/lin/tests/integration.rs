@@ -4903,6 +4903,31 @@ print(toString(f(21)))
 }
 
 #[test]
+fn test_imported_generic_forwards_callback_to_sibling_generic() {
+    // Regression: an exported generic that forwards its callback parameter to a sibling
+    // generic whose body builds a closure over that callback failed to build when called
+    // from another module (LLVM verifier error: return type mismatch in the specialisation).
+    let dir = std::env::temp_dir().join(format!("lin_fwdcb_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"),
+        "import { reduce } from \"std/iter\"\n\
+         val countIf = <T>(xs: T[], f: (T) => Boolean): Int32 =>\n  \
+           xs.reduce(0, (acc, x) => if f(x) then acc + 1 else acc)\n\
+         export val countMatching = <T>(xs: T[], f: (T) => Boolean): Int32 => countIf(xs, f)\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ countMatching }} from "{}/lib"
+val big = (x: Int32): Boolean => x > 1
+print(toString(countMatching([1, 2, 3], x => x > 1)))
+print(toString(countMatching([1, 2, 3], big)))
+print(toString(countMatching(["a", "b", "a"], s => s == "a")))
+"#, dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["2", "2", "2"]);
+}
+
+#[test]
 fn test_imported_type_used_in_annotation() {
     // An exported `type` decl can be imported and used in type position in a dependent
     // module — covering a plain object type, an aliased import (`as`), and a generic type.
