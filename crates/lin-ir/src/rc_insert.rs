@@ -106,7 +106,6 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
     let k = knobs();
     let mut stats = Stats::default();
     let arity = Env {
-        arity: module.functions.iter().map(|f| (f.id, f.user_params().len())).collect(),
         ret_alias: module.functions.iter().map(|f| (f.id, f.ret_may_alias)).collect(),
         named_alias: module.functions.iter().filter_map(|f| f.name.clone().map(|n| (n, f.ret_may_alias))).chain(imported.iter().map(|(k, v)| (k.clone(), *v))).collect(),
         any_alias: !closed_world || imported.get(crate::box_shell::ANY_ALIAS_KEY).copied().unwrap_or(false) || module.functions.iter().any(|f| f.ret_may_alias),
@@ -517,8 +516,6 @@ fn is_alias_coerce(from_ty: &Type, to_ty: &Type) -> bool {
 /// Module-wide facts the tables need besides the instruction itself.
 #[derive(Default)]
 pub(crate) struct Env {
-    /// Number of user parameters per function (a call with fewer arguments is a partial application).
-    pub arity: HashMap<FuncId, usize>,
     /// `box_shell`'s fact per function: a `Return` operand may be an alias of a union parameter.
     pub ret_alias: HashMap<FuncId, bool>,
     /// The same by symbol name, this module's functions and its imports'.
@@ -1213,6 +1210,8 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
                 }
             }
             _ if sum_materialised_box(func, *src, from_ty, to_ty) => Def::Owned,
+            // a raw nullable record / sum node boxed into a new box of its own (`conv::repr_box_is_fresh`)
+            _ if conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty) => Def::Owned,
             _ => Def::Unknown("union conversion"),
         },
         Call { callee, args, .. } => match callee {
@@ -1528,7 +1527,9 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                     || cx.ubox_payload.contains_key(dst)
                     || conv_def(cx, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()
                     // `lin_box_record` retains the sealed record it boxes (the box is an owner, `union_def`): the record is only read
-                    || (is_union(func, *dst) && (sealed_record_box(from_ty, to_ty) || sum_materialised_box(func, *src, from_ty, to_ty)));
+                    || (is_union(func, *dst) && (sealed_record_box(from_ty, to_ty) || sum_materialised_box(func, *src, from_ty, to_ty)))
+                    // the new box of a raw nullable record / sum node takes its own reference: the source is only read
+                    || (is_union(func, *dst) && conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty));
                 if modelled {
                     v.push((*src, Use::Borrow));
                 } else if cx.owning_box(dst, from_ty, to_ty) {
@@ -1539,16 +1540,8 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 }
             }
         }
-        Call { callee, args, ret_ty, .. } => {
+        Call { callee, args, .. } => {
             let runtime = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_"));
-            // A call that returns a closure may be a PARTIAL APPLICATION (`f(x,)`): the closure captures
-            // the supplied arguments with borrow semantics (no retain), so they must outlive it, which
-            // only the lowerer's scope end knows. A direct call that supplies every parameter is not one.
-            let may_capture = matches!(ret_ty, Type::Function { .. })
-                && match callee {
-                    CallTarget::Direct(f) => cx.arity.arity.get(f).is_none_or(|n| args.len() < *n),
-                    _ => !runtime,
-                };
             let consumed: &[usize] = match callee {
                 CallTarget::Named(n) => match n.as_str() {
                     "lin_strbuf_push_owned" => &[1],
@@ -1561,12 +1554,11 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 v.push((*t, Use::Borrow));
             }
             for (i, a) in args.iter().enumerate() {
-                let u = if may_capture {
-                    Use::Unknown("argument of a call that may be a partial application")
-                } else if matches!(callee, CallTarget::Named(n) if n == "lin_box_sumnode") {
-                    // the box takes no reference of its own (the node's +1 moves into the box, which the lowerer ends)
-                    Use::Unknown("sum node boxed without a reference")
-                } else if consumed.contains(&i) {
+                // (a partial application's closure takes its own reference to each argument it is given: codegen's
+                // `own_partial_arg` retains it, or clones a union box, so the caller only lends it)
+                // (`lin_box_sumnode` takes no reference of its own: the node's +1 moves into the box, which releases
+                // the node with it)
+                let u = if consumed.contains(&i) || matches!(callee, CallTarget::Named(n) if n == "lin_box_sumnode") {
                     Use::Consume
                 } else if matches!(ty_of(func, *a), Type::Function { .. }) {
                     // (`lin_stream_for` retains the body closure it calls: `retain_closure`, stream.rs)
@@ -2045,6 +2037,13 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                                 Instruction::Call { callee: CallTarget::Direct(g), .. } => format!(" direct#{}", g.0),
                                 Instruction::Call { callee: CallTarget::Indirect(_), .. } => " indirect".to_string(),
                                 Instruction::CallIntrinsic { intrinsic, .. } => format!(" {intrinsic:?}"),
+                                Instruction::Coerce { src, from_ty, to_ty, .. } => format!(
+                                    " {:?} {:?} {} -> {}",
+                                    conv::plan(from_ty, to_ty),
+                                    conv::repr_conversions(&func.repr_of(*src), from_ty, to_ty).first(),
+                                    format!("{from_ty:?}").chars().take(60).collect::<String>(),
+                                    format!("{to_ty:?}").chars().take(60).collect::<String>()
+                                ),
                                 _ => String::new(),
                             };
                             eprintln!("[rc-why] def {why} :: {head}{extra} fn={}", func.name.as_deref().unwrap_or("?"));
