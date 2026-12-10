@@ -47,17 +47,12 @@ fn stripped_runtime_lib() -> Option<&'static Path> {
             if !canonical.exists() {
                 return None;
             }
-            let stripped = workspace_root().join("target/debug/liblin_runtime.stripped.a");
-
-            // Rebuild the stripped copy if missing or older than the canonical archive (so a
-            // freshly rebuilt runtime is always reflected). Both checks are best-effort.
-            let needs_rebuild = match (fs::metadata(&stripped), fs::metadata(&canonical)) {
-                (Ok(s), Ok(c)) => match (s.modified(), c.modified()) {
-                    (Ok(sm), Ok(cm)) => sm < cm,
-                    _ => true,
-                },
-                _ => true,
-            };
+            // Keyed on the canonical archive's size and mtime, so a copy stripped from an older
+            // archive (e.g. one restored from a build cache with a newer mtime) is never reused.
+            let meta = fs::metadata(&canonical).ok()?;
+            let stamp = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+            let stripped = workspace_root().join(format!("target/debug/liblin_runtime.stripped.{}.{}.a", meta.len(), stamp));
+            let needs_rebuild = !stripped.exists();
 
             if needs_rebuild {
                 // Build into a process-unique temp, then atomically rename into place. This keeps
@@ -55148,3 +55143,180 @@ print(c)
 "#);
     assert_pattern_review_both_modes(&src, &["obj", "obj", "other"], true);
 }
+
+#[test]
+fn test_field_write_through_sum_typed_var_is_a_compile_error() {
+    let prelude = r#"type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+var a: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+"#;
+    let msg = "cannot assign to a field of a sum-typed value";
+    for body in [
+        "a[\"v\"] = 99\n",
+        "if a is Cons then\n  a[\"v\"] = 99\n",
+        "if a[\"k\"] == \"cons\" then\n  a[\"v\"] = 99\n",
+        "if a is Cons then\n  a[\"rest\"][\"k\"] = \"nil\"\n",
+    ] {
+        let err = run_expect_err(&format!("{prelude}{body}"));
+        assert!(err.contains(msg), "{body}: got: {err}");
+    }
+}
+
+#[test]
+fn test_rebuilding_a_sum_typed_var_still_works() {
+    let output = run(r#"import { print } from "std/io"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+var a: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+if a is Cons then
+  a = { "k": "cons", "v": 99, "rest": { "k": "nil" } }
+print(a["k"])
+"#);
+    assert_eq!(output, vec!["cons"]);
+}
+
+const PAPP_FIXTURE_PROG: &str = r#"import { print } from "std/io"
+import { expect, toBe, withFixture } from "std/test"
+type Conn = { "conn": Int32 }
+val setup = (): Conn => { "conn": 7 }
+val teardown = (c: Conn): Null => null
+val withConn = withFixture(setup, teardown,)
+"#;
+
+// The wrapper of a partial application boxes the callee's owned return for the uniform closure ABI and
+// must drop the callee's reference when boxing copies (a sum node is materialized into a fresh map).
+#[test]
+fn test_partial_application_sum_return_does_not_leak_under_asan() {
+    let src = format!(
+        r#"{PAPP_FIXTURE_PROG}val r = withConn("a", db => [expect(db["conn"]).toBe(7)])
+print(r["type"])
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["pass"]);
+    }
+}
+
+#[test]
+fn test_partial_application_sum_return_does_not_leak_per_call() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{PAPP_FIXTURE_PROG}
+range(0, {n}).for(i =>
+  val r = withConn("a", db => [expect(db["conn"]).toBe(7)])
+  val t = r["type"]
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "papp_sum_a"),
+        live_allocs_with_leak_runtime(&prog(500), "papp_sum_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): partial-application wrapper leaks its sum result");
+}
+
+const PAPP_SUM_DECLS: &str = r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+type Leaf = { "n": Int32 }
+val g: Ex = { "k": "neg", "x": { "k": "num", "v": 1 } }
+val keep = (tag: Int32, e: Ex): Ex => e
+val global = (tag: Int32, n: Int32): Ex => g
+val find = (tag: Int32, n: Int32): Ex | Null => if n == 0 then null else { "k": "num", "v": n }
+val leaf = (tag: Int32, n: Int32): Leaf | Null => if n == 0 then null else { "n": n }
+val kept = keep(1,)
+val fromGlobal = global(1,)
+val finder = find(1,)
+val leafer = leaf(1,)
+val tagOf = (e: Ex | Null): String => match e
+  is Null => "null"
+  is Num => "num"
+  is Neg => "neg"
+"#;
+
+// A partially applied function that returns one of its sum-typed parameters or a global sum constant
+// returns a reference it owns, so the wrapper's release must not over-decrement it.
+#[test]
+fn test_partial_application_sum_returning_param_and_global_under_asan() {
+    let src = format!(
+        r#"{PAPP_SUM_DECLS}print(tagOf(kept(g)))
+print(tagOf(kept(g)))
+print(tagOf(fromGlobal(0)))
+print(tagOf(fromGlobal(0)))
+print(tagOf(kept({{ "k": "num", "v": 2 }})))
+print(tagOf(g))
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["neg", "neg", "neg", "neg", "num", "neg"]);
+    }
+}
+
+// `S | Null` and `Record | Null` returns through a partial application, for null and non-null results.
+#[test]
+fn test_partial_application_nullable_returns_do_not_leak_under_asan() {
+    let src = format!(
+        r#"{PAPP_SUM_DECLS}print(tagOf(finder(0)))
+print(tagOf(finder(5)))
+val l0 = leafer(0)
+val l5 = leafer(5)
+print(match l0
+  is Null => "null"
+  else => "leaf")
+print(match l5
+  is Null => "null"
+  else => "leaf ${{l5["n"]}}")
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["null", "num", "null", "leaf 5"]);
+    }
+}
+
+#[test]
+fn test_partial_application_nullable_returns_do_not_leak_per_call() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{PAPP_SUM_DECLS}
+range(0, {n}).for(i =>
+  val a = tagOf(finder(i % 2))
+  val b = leafer(i % 2)
+  val c = tagOf(kept(g))
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "papp_null_a"),
+        live_allocs_with_leak_runtime(&prog(500), "papp_null_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): partial-application wrapper leaks a nullable return");
+}
+
+// A scalar-nullable union (`Int32 | Null`) is returned as a flat `{ i1, i64 }` struct; the partial-application
+// wrapper unpacks it into a boxed scalar or null like the named-function wrapper does.
+#[test]
+fn test_partial_application_scalar_nullable_return() {
+    let out = run(r#"import { print } from "std/io"
+val f = (a: Int32, b: Int32): Int32 | Null => if b == 0 then null else a + b
+val g = f(1,)
+print(g(2))
+print(g(0))
+val h = (a: Float64, b: Float64): Float64 | Null => if b < 0.0 then null else a * b
+val k = h(1.5,)
+print(k(2.0))
+print(k(-1.0))
+"#);
+    assert_eq!(out, vec!["3", "null", "3.0", "null"]);
+}
+

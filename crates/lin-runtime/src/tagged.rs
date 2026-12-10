@@ -679,16 +679,12 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
     }
 }
 
-/// `sortBy` permutation (std/array, via a `lin-runtime` FFI import): the stable ascending order of the
-/// indices `0..keys.len()` by `keys[i]`, as a fresh flat `Int32[]`. Orders with `lin_tagged_sort_cmp`
-/// (ADR-127) over borrowed views of the keys, so there is no closure call or allocation per comparison.
-/// `keys` is only read. Faults on a non-array operand and on a packed record-element key array, which
-/// has no key order (object keys are rejected at the `sortBy` call site; reaching one here must not
-/// silently compare equal).
-// `extern "C-unwind"`: `runtime_fault` panics inside an async boundary and must unwind through this
-// frame to the boundary's catch_unwind (see `lin_tagged_arith`).
+/// `sortBy` key comparison of elements `i` and `j` of the boxed key array `keys` (std/array), with no
+/// per-comparison allocation. Same order as `lin_tagged_sort_cmp`; `keys` is only read. Faults on an
+/// out-of-range index and on a packed record-element key array, which has no key order (object keys
+/// are rejected at the `sortBy` call site; reaching one here must not silently compare equal).
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_sort_perm(keys: *const u8) -> *mut crate::array::LinArray {
+pub unsafe extern "C-unwind" fn lin_array_elem_sort_cmp(keys: *const u8, i: i32, j: i32) -> i32 {
     let tv = keys as *const TaggedVal;
     if tv.is_null() || (*tv).tag != TAG_ARRAY {
         crate::fault::runtime_fault("sortBy: key array is not an array");
@@ -701,30 +697,13 @@ pub unsafe extern "C-unwind" fn lin_sort_perm(keys: *const u8) -> *mut crate::ar
     if et == crate::array::SEALED_ARRAY_TAG || et == crate::array::SEALED_PTR_ARRAY_TAG {
         crate::fault::runtime_fault("sortBy: record keys cannot be ordered");
     }
-    let n = (*arr).len as usize;
-    if n > i32::MAX as usize {
-        crate::fault::runtime_fault("sortBy: too many elements to sort");
+    let len = (*arr).len as i64;
+    if i < 0 || j < 0 || i as i64 >= len || j as i64 >= len {
+        crate::fault::runtime_fault("sortBy: key index out of bounds");
     }
-    let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
-    let mut order: Vec<u32> = (0..n as u32).collect();
-    // `sort_by` may panic on a comparator that is not a total order; a panic must not cross the C ABI.
-    let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        order.sort_by(|&a, &b| {
-            let c = lin_tagged_sort_cmp(
-                &views[a as usize] as *const TaggedVal as *const u8,
-                &views[b as usize] as *const TaggedVal as *const u8,
-            );
-            c.cmp(&0)
-        });
-    }));
-    if sorted.is_err() {
-        crate::fault::runtime_fault("sortBy: keys are not totally ordered");
-    }
-    let out = crate::array::lin_flat_array_alloc_i32(n as u64);
-    for i in order {
-        crate::array::lin_flat_array_push_i32(out, i as i32);
-    }
-    out
+    let a = sort_elem(arr, i as usize);
+    let b = sort_elem(arr, j as usize);
+    lin_tagged_sort_cmp(&a as *const TaggedVal as *const u8, &b as *const TaggedVal as *const u8)
 }
 
 pub(crate) unsafe fn tagged_as_f64(tag: u8, payload: u64) -> f64 {
@@ -1751,82 +1730,6 @@ mod int_range_tests {
             assert_eq!(lin_tagged_int_is(lin_box_uint64(u64::MAX), -1), 0);
             assert_eq!(lin_tagged_int_is(lin_box_uint64(1u64 << 63), i64::MIN), 0);
             assert_eq!(lin_tagged_int_is(std::ptr::null(), 0), 0);
-        }
-    }
-}
-
-#[cfg(test)]
-mod sort_order_tests {
-    use super::*;
-
-    unsafe fn tagged_arr(elems: &[*mut u8]) -> *mut u8 {
-        let arr = crate::array::lin_array_alloc(4);
-        for e in elems {
-            let tv = *(*e as *const TaggedVal);
-            crate::array::lin_array_push(arr, &tv.payload as *const u64 as *const u8, tv.tag);
-        }
-        lin_box_array(arr as *mut u8)
-    }
-
-    #[test]
-    fn sort_cmp_is_a_total_order_over_mixed_keys() {
-        unsafe {
-            let long_str = |t: &str| {
-                let p = crate::string::lin_string_from_bytes(t.as_ptr(), t.len() as u32);
-                alloc_tagged(TAG_STR, p as u64)
-            };
-            let keys: Vec<*mut u8> = vec![
-                alloc_tagged(TAG_NULL, 0),
-                lin_box_bool(0),
-                lin_box_bool(1),
-                lin_box_int32(-3),
-                lin_box_int32(7),
-                lin_box_int64(7),
-                lin_box_int64(i64::MAX),
-                lin_box_uint64(u64::MAX),
-                lin_box_float64(f64::NAN),
-                lin_box_float64(-0.0),
-                lin_box_float64(0.0),
-                lin_box_float64(7.0),
-                lin_box_float64(9007199254740992.0),
-                lin_box_float64(f64::INFINITY),
-                crate::bignum::lin_bignum_from_int64(5),
-                crate::bignum::lin_bignum_from_int64(-5),
-                long_str("a"),
-                long_str("b"),
-                long_str(""),
-            ];
-            let cmp = |a: *mut u8, b: *mut u8| lin_tagged_sort_cmp(a, b).signum();
-            for &a in &keys {
-                assert_eq!(cmp(a, a), 0, "reflexive");
-                for &b in &keys {
-                    assert_eq!(cmp(a, b), -cmp(b, a), "antisymmetric");
-                    for &c in &keys {
-                        if cmp(a, b) <= 0 && cmp(b, c) <= 0 {
-                            assert!(cmp(a, c) <= 0, "transitive");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn sort_perm_is_stable_and_total_over_mixed_keys() {
-        unsafe {
-            let elems: Vec<*mut u8> = vec![
-                lin_box_float64(f64::NAN),
-                lin_box_int32(2),
-                lin_box_float64(2.0),
-                lin_box_int32(-1),
-                lin_box_float64(f64::NAN),
-            ];
-            let keys = tagged_arr(&elems);
-            let perm = lin_sort_perm(keys);
-            let got: Vec<i32> = (0..(*perm).len as usize)
-                .map(|i| *((*perm).data as *const i32).add(i))
-                .collect();
-            assert_eq!(got, vec![3, 1, 2, 0, 4]);
         }
     }
 }

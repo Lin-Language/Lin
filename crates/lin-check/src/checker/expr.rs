@@ -3578,6 +3578,30 @@ impl Checker {
                 ),
             ));
         }
+        // A sum-typed value (a union of tagged record variants) is one `*SumNode`; a field write
+        // through it, whether the place is still the whole sum or has been narrowed to one variant
+        // by a flow test, has no variant record to write into. Reject it rather than let codegen
+        // treat the node as a map or write to a projected copy.
+        {
+            let declared_root_ty = match object {
+                Expr::Ident(name, _) => self.env.lookup(name).map(|i| i.declared_ty.clone().unwrap_or_else(|| i.ty.clone())),
+                _ => None,
+            };
+            let is_sum = |t: &Type| {
+                let t = self.resolve_named_body(t).unwrap_or_else(|| t.clone());
+                let t = t.without_null().unwrap_or(t);
+                Type::sum_type_eligible(&t)
+            };
+            if is_sum(&obj_ty) || declared_root_ty.as_ref().is_some_and(|t| is_sum(t)) {
+                return Err(Diagnostic::error(
+                    span,
+                    format!(
+                        "cannot assign to a field of a sum-typed value (`{}`): a sum is an immutable tagged variant, so rebuild it instead (e.g. `x = {{ \"k\": .., .. }}`)",
+                        declared_root_ty.filter(|t| is_sum(t)).unwrap_or_else(|| obj_ty.clone())
+                    ),
+                ));
+            }
+        }
         let typed_value = match &obj_ty {
             Type::Object { fields, .. } => {
                 // A record (packed, or an open anonymous parameter specialised to a packed layout) has a
