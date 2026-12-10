@@ -30,6 +30,7 @@ mod literals;
 mod arith;
 mod call;
 mod data;
+use data::UpsertKey;
 mod intrinsics;
 mod rc;
 mod r#match;
@@ -3474,9 +3475,14 @@ impl<'ctx> Codegen<'ctx> {
                                 // lin_map_upsert_slot_bytes now and defer the actual value read;
                                 // the IndexSet emitter will write the new value to the slot directly.
                                 if func.getset_fuse.contains(dst) {
-                                    if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
+                                    let upsert_key = if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
+                                        Some(UpsertKey::Bytes(data_ptr, key_len))
+                                    } else {
+                                        temp_map.get(key).map(|&k| UpsertKey::Str(k))
+                                    };
+                                    if let Some(upsert_key) = upsert_key {
                                         result = Some(self.emit_upsert_index(
-                                            obj_v, data_ptr, key_len, obj_ty, result_ty,
+                                            obj_v, upsert_key, obj_ty, result_ty,
                                             *key, &mut upsert_slot_map, *dst,
                                         ));
                                     }

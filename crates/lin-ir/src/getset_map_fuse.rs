@@ -1,24 +1,26 @@
 //! Get-set map fusion pass.
 //!
-//! Identifies `Index` + `IndexSet` pairs on the same (`object`, `key`) where the key
-//! is already a byte-slice-fused substring temp (present in `func.substr_fuse`) and the
-//! `Index` result `cur` is used ONLY within the window between the two instructions
-//! (which may span multiple basic blocks when an if-expression computes the new value).
-//!
-//! Marks the `Index` dst in `func.getset_fuse` so codegen emits a single
-//! `lin_map_upsert_slot_bytes` probe instead of separate `get_bytes` + `set_bytes` calls.
+//! Identifies an `Index` on `{ String: T }` (T a flat scalar) whose key temp is later written back
+//! by an `IndexSet` of the same key to the same map, and marks the `Index` dst in
+//! `func.getset_fuse`. Codegen then emits ONE find-or-insert probe (`lin_map_upsert_slot_bytes` for a
+//! substring-fused key, `lin_map_upsert_slot` for a plain `String` key) at the Index and writes the
+//! new value straight through the returned slot at each matching `IndexSet`.
 //!
 //! # Soundness contract
 //!
-//! A temp `cur` (`Index { dst: cur, object: m, key: k }` in block B) is eligible when:
-//!   1. `k ∈ func.substr_fuse` — key bytes are available for the upsert call.
-//!   2. There exists `IndexSet { key: k, object: m' }` in some block J, where m and m' both
-//!      load from the same GlobalValGet slot S (same mutable `var`).
-//!   3. No GlobalValSet to slot S on any path from B to J (exclusive).
-//!   4. No other IndexSet loading from slot S on any intermediate block between B and J.
-//!   5. Every use of `cur` is in block B after ii (Index position) or in an intermediate
-//!      block on a path from B to J (not in J or any block outside the window).
-//!   6. The map value type is a flat scalar (Int/UInt/Float — no RC).
+//! An `Index { dst: cur, object: m, key: k }` is eligible when:
+//!   1. `k` is a substring-fused byte key, or the Index's key type is a plain `String`.
+//!   2. `m` is a `GlobalValGet` of slot S (the same mutable `var` / `val`).
+//!   3. EVERY control-flow path from the Index reaches an `IndexSet { key: k }` on slot S before
+//!      the function exits, and before any call, `GlobalValSet` of S, other `IndexSet` on S, or a
+//!      cycle back to the Index. (A path that left without setting would leave a fresh zero-valued
+//!      entry in the map; a call could grow the map and dangle the held slot pointer.)
+//!   4. Those `IndexSet`s are the ONLY `IndexSet`s on key temp `k` in the function, and each is
+//!      dominated by the Index (the slot pointer is defined at the Index).
+//!   5. At most one Index per key temp is fused.
+//!   6. The map value type is a flat scalar (Int/UInt/Float, no RC).
+//!
+//! `cur` is a stack copy of the old value, so it may be used anywhere after the Index.
 //!
 //! Gate: `LIN_NO_GETSET_FUSE=1` disables the pass.
 
@@ -36,10 +38,6 @@ pub fn run(module: &mut LinModule) {
 }
 
 fn run_fn(func: &mut LinFunction) {
-    if func.substr_fuse.is_empty() {
-        return;
-    }
-
     let n = func.blocks.len();
 
     // Map from temp → GlobalValGet slot (for temps that are direct GlobalValGet results).
@@ -51,124 +49,122 @@ fn run_fn(func: &mut LinFunction) {
             }
         }
     }
+    if gvg_slot.is_empty() {
+        return;
+    }
 
-    // Build successor lists for reachability.
     let succs: Vec<Vec<usize>> = (0..n).map(|b| block_succs(b, &func.blocks)).collect();
 
-    // Build predecessor lists for backward reachability.
-    let mut preds: Vec<Vec<usize>> = vec![vec![]; n];
-    for (b, ss) in succs.iter().enumerate() {
-        for &s in ss {
-            preds[s].push(b);
+    // Every IndexSet by key temp, so a candidate can prove it owns all of them.
+    let mut sets_by_key: HashMap<Temp, Vec<(usize, usize)>> = HashMap::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ii, instr) in block.instructions.iter().enumerate() {
+            if let Instruction::IndexSet { key, .. } = instr {
+                sets_by_key.entry(*key).or_default().push((bi, ii));
+            }
         }
     }
 
-    // All use sites of every temp in the function.
-    let use_sites = collect_use_sites(func);
+    let mut fused_keys: HashSet<Temp> = HashSet::new();
+    let mut fused: Vec<Temp> = Vec::new();
 
-    // Walk each block looking for eligible Index instructions.
     for bi in 0..n {
-        let block = &func.blocks[bi];
-        'index_scan: for ii in 0..block.instructions.len() {
-            let instr = &block.instructions[ii];
-
-            // Match Index { dst: cur, object: m, key: k } with k ∈ substr_fuse.
-            let (cur, m, k) = match instr {
-                Instruction::Index { dst, object, key, obj_ty, .. } => {
-                    if !func.substr_fuse.contains_key(key) { continue; }
+        for ii in 0..func.blocks[bi].instructions.len() {
+            let (cur, m, k) = match &func.blocks[bi].instructions[ii] {
+                Instruction::Index { dst, object, key, obj_ty, key_ty, .. } => {
+                    let byte_key = func.substr_fuse.contains_key(key);
+                    if !byte_key && !matches!(key_ty, Type::Str) { continue; }
                     if !is_flat_scalar_map(obj_ty) { continue; }
                     (*dst, *object, *key)
                 }
                 _ => continue,
             };
-
-            // Find the GlobalValGet slot that `m` was loaded from.
+            if fused_keys.contains(&k) { continue; }
             let slot_s = match gvg_slot.get(&m) {
                 Some(&s) => s,
-                None => continue, // m is not a direct GlobalValGet result; skip.
-            };
-
-            // Search ALL blocks for an IndexSet { key: k } whose object loads from slot_s.
-            let mut set_loc: Option<(usize, usize)> = None; // (block_idx, instr_idx)
-            'outer: for jj in 0..n {
-                let jblock = &func.blocks[jj];
-                for ji in 0..jblock.instructions.len() {
-                    if let Instruction::IndexSet { key: k2, object: m2, obj_ty, .. } = &jblock.instructions[ji] {
-                        if *k2 == k && is_flat_scalar_map(obj_ty) {
-                            if let Some(&s2) = gvg_slot.get(m2) {
-                                if s2 == slot_s {
-                                    // Ensure IndexSet is actually reachable from the Index block.
-                                    // (Quick check: jj != bi or ji > ii)
-                                    if jj != bi || ji > ii {
-                                        set_loc = Some((jj, ji));
-                                        break 'outer;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let (jj, ji) = match set_loc {
-                Some(loc) => loc,
                 None => continue,
             };
 
-            // Compute intermediate blocks: blocks on any path from bi to jj, exclusive.
-            let inter = intermediate_blocks(bi, jj, &succs, &preds, n);
+            // Every path from the Index must reach an IndexSet on (slot_s, k) before the function
+            // returns, with no call, no other write to the map and no loop back to the Index in between.
+            let mut reached: HashSet<(usize, usize)> = HashSet::new();
+            let mut in_progress: HashSet<usize> = HashSet::new();
+            let mut done: HashSet<usize> = HashSet::new();
+            in_progress.insert(bi);
+            let ok = paths_reach_set(
+                func, &succs, &gvg_slot, slot_s, k, bi, ii + 1,
+                &mut in_progress, &mut done, &mut reached,
+            );
+            if !ok || reached.is_empty() { continue; }
 
-            // Condition 3 + 4: in block bi (after ii) and in each intermediate block:
-            //   - No GlobalValSet to slot_s.
-            //   - No IndexSet whose object loads from slot_s (other than our target).
-            // Also check block bi instructions in (ii, end) and block jj instructions in [0, ji).
-            {
-                // Block bi: instructions after ii.
-                let bi_instrs = &func.blocks[bi].instructions;
-                for pos in (ii + 1)..bi_instrs.len() {
-                    if check_map_write(slot_s, &bi_instrs[pos], &gvg_slot) {
-                        continue 'index_scan;
-                    }
-                }
-                // Intermediate blocks: all instructions.
-                for &b in &inter {
-                    for instr2 in &func.blocks[b].instructions {
-                        if check_map_write(slot_s, instr2, &gvg_slot) {
-                            continue 'index_scan;
-                        }
-                    }
-                }
-                // Block jj: instructions before ji (the target IndexSet itself is fine).
-                let jj_instrs = &func.blocks[jj].instructions;
-                for pos in 0..ji {
-                    if check_map_write(slot_s, &jj_instrs[pos], &gvg_slot) {
-                        continue 'index_scan;
-                    }
+            // Each IndexSet on this key temp anywhere in the function must be one of those targets
+            // (a stray one would be fused against a slot pointer that does not dominate it).
+            let strays = sets_by_key.get(&k).map(|v| v.iter().any(|loc| !reached.contains(loc))).unwrap_or(false);
+            if strays { continue; }
+
+            // Every target must be dominated by the Index: no path from the entry block reaches a
+            // target without passing through the Index block.
+            let mut seen = vec![false; n];
+            let mut wl = vec![0usize];
+            seen[0] = true;
+            let mut dominated = true;
+            while let Some(b) = wl.pop() {
+                if b == bi { continue; }
+                if reached.iter().any(|&(rb, _)| rb == b) { dominated = false; break; }
+                for &s in &succs[b] {
+                    if !seen[s] { seen[s] = true; wl.push(s); }
                 }
             }
+            if !dominated { continue; }
 
-            // Condition 5: every use of `cur` is in block bi (instr_idx > ii) or in an
-            // intermediate block. NOT in jj, not in any other block.
-            let allowed: HashSet<usize> = {
-                let mut s = inter.iter().copied().collect::<HashSet<_>>();
-                s.insert(bi);
-                s
-            };
-            if let Some(sites) = use_sites.get(&cur) {
-                for &(use_bi, use_ii) in sites {
-                    let ok = if use_bi == bi {
-                        use_ii > ii // must be after the Index in block bi
-                    } else {
-                        allowed.contains(&use_bi) // in an intermediate block
-                    };
-                    if !ok {
-                        continue 'index_scan;
-                    }
-                }
-            }
-
-            func.getset_fuse.insert(cur);
+            fused_keys.insert(k);
+            fused.push(cur);
         }
     }
+    func.getset_fuse.extend(fused);
+}
+
+/// True when every control-flow path leaving `(block, start)` reaches an `IndexSet` of `key` on map
+/// slot `slot_s` without passing a hazard (`check_map_write`), a function exit, or a cycle. The
+/// `IndexSet`s that end each path are collected in `reached`.
+#[allow(clippy::too_many_arguments)]
+fn paths_reach_set(
+    func: &LinFunction,
+    succs: &[Vec<usize>],
+    gvg_slot: &HashMap<Temp, usize>,
+    slot_s: usize,
+    key: Temp,
+    block: usize,
+    start: usize,
+    in_progress: &mut HashSet<usize>,
+    done: &mut HashSet<usize>,
+    reached: &mut HashSet<(usize, usize)>,
+) -> bool {
+    let instrs = &func.blocks[block].instructions;
+    for pos in start..instrs.len() {
+        if let Instruction::IndexSet { key: k2, object: m2, obj_ty, .. } = &instrs[pos] {
+            if *k2 == key && gvg_slot.get(m2).copied() == Some(slot_s) && is_flat_scalar_map(obj_ty) {
+                reached.insert((block, pos));
+                return true;
+            }
+        }
+        if check_map_write(slot_s, &instrs[pos], gvg_slot) {
+            return false;
+        }
+    }
+    if succs[block].is_empty() {
+        return false;
+    }
+    for &s in &succs[block] {
+        if done.contains(&s) { continue; }
+        if in_progress.contains(&s) { return false; }
+        in_progress.insert(s);
+        let ok = paths_reach_set(func, succs, gvg_slot, slot_s, key, s, 0, in_progress, done, reached);
+        in_progress.remove(&s);
+        if !ok { return false; }
+        done.insert(s);
+    }
+    true
 }
 
 /// Returns true if `instr` could invalidate the held upsert slot pointer across the
@@ -207,66 +203,6 @@ fn block_succs(b: usize, blocks: &[BasicBlock]) -> Vec<usize> {
         }
         _ => vec![],
     }
-}
-
-/// Computes the set of blocks strictly between `start` and `end` on any path:
-/// blocks reachable from `start` (not re-entering `start`) that can reach `end`.
-fn intermediate_blocks(
-    start: usize,
-    end: usize,
-    succs: &[Vec<usize>],
-    preds: &[Vec<usize>],
-    n: usize,
-) -> Vec<usize> {
-    // Forward reachability from start (not re-entering start).
-    let mut fwd = vec![false; n];
-    fwd[start] = true;
-    let mut wl = vec![start];
-    while let Some(b) = wl.pop() {
-        for &s in &succs[b] {
-            if !fwd[s] && s != start {
-                fwd[s] = true;
-                wl.push(s);
-            }
-        }
-    }
-
-    // Backward reachability from end.
-    let mut bwd = vec![false; n];
-    bwd[end] = true;
-    let mut wl = vec![end];
-    while let Some(b) = wl.pop() {
-        for &p in &preds[b] {
-            if !bwd[p] && p != end {
-                bwd[p] = true;
-                wl.push(p);
-            }
-        }
-    }
-
-    (0..n).filter(|&b| fwd[b] && bwd[b] && b != start && b != end).collect()
-}
-
-/// Collect all use sites (block_idx, instr_idx) for each temp.
-/// Uses usize::MAX as instr_idx for terminator uses.
-fn collect_use_sites(func: &LinFunction) -> HashMap<Temp, Vec<(usize, usize)>> {
-    let mut map: HashMap<Temp, Vec<(usize, usize)>> = HashMap::new();
-    for (bi, block) in func.blocks.iter().enumerate() {
-        for (ii, instr) in block.instructions.iter().enumerate() {
-            for t in crate::substr_map_fuse::temps_used(instr) {
-                map.entry(t).or_default().push((bi, ii));
-            }
-        }
-        match &block.terminator {
-            Terminator::Return(Some(t)) => { map.entry(*t).or_default().push((bi, usize::MAX)); }
-            Terminator::CondJump { cond, .. } => { map.entry(*cond).or_default().push((bi, usize::MAX)); }
-            Terminator::TailCall { args, .. } => {
-                for t in args { map.entry(*t).or_default().push((bi, usize::MAX)); }
-            }
-            _ => {}
-        }
-    }
-    map
 }
 
 /// True when `ty` is a `{ String: T }` map where T is a flat scalar.

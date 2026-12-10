@@ -1631,6 +1631,58 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
     std::ptr::null_mut()
 }
 
+/// `lin_map_upsert_slot_bytes` for a `LinString` key: get-or-insert the slot of `key`, returning the
+/// raw slot pointer and writing `1` / `0` into `*is_new_out` for fresh / existing. A fresh slot
+/// retains `key` (as `lin_map_set` does), has its value region zeroed and is appended to the
+/// insertion order. The slot pointer stays valid until the next mutation of the map.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_slot(
+    map: *mut LinMap,
+    key: *mut LinString,
+    value_tag: u8,
+    is_new_out: *mut u8,
+) -> *mut u8 {
+    if map.is_null() || key.is_null() {
+        *is_new_out = 0;
+        return std::ptr::null_mut();
+    }
+    normalize_float_kind(map, value_tag);
+    note_value_tag(map, value_tag);
+    ensure_capacity(map);
+    let khash = hash_string_key(key);
+    let h2 = h2_of(khash);
+    let vk = (*map).value_kind;
+    let stride = slot_stride(vk);
+    let mask = (*map).cap as usize - 1;
+    let mut idx = (khash as usize) & mask;
+    for _ in 0..=mask {
+        let ctrl_byte = (*map).ctrl.add(idx);
+        let c = *ctrl_byte;
+        if c == CTRL_EMPTY {
+            order_push(map, key as u64);
+            *ctrl_byte = h2;
+            lin_string_inc_ref(key);
+            let slot = slot_at((*map).slots, idx, stride);
+            set_slot_key(slot, key as u64);
+            std::ptr::write_bytes(slot.add(SLOT_VAL_OFF), 0, value_bytes(vk));
+            (*map).len += 1;
+            *is_new_out = 1;
+            return slot;
+        }
+        if c == h2 {
+            let slot = slot_at((*map).slots, idx, stride);
+            let sk = slot_key(slot) as *const LinString;
+            if sk == key as *const LinString || string_key_eq(sk, key) {
+                *is_new_out = 0;
+                return slot;
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
+    *is_new_out = 0;
+    std::ptr::null_mut()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_has(map: *const LinMap, key: *const LinString) -> u8 {
     if lin_map_get(map, key).is_null() { 0 } else { 1 }

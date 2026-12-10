@@ -106,3 +106,71 @@ print(show(lit[dyn("abcdefgh", "ijklmnopz")]))
         ]
     );
 }
+
+#[test]
+fn test_map_read_modify_write_with_plain_string_keys() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { keys } from "std/object"
+
+val counts: { String: Int64 } = {}
+val words: String[] = ["a", "bb", "a", "ccc", "bb", "a"]
+range(0, 6).for(i =>
+  val k = words[i]
+  val cur = counts[k]
+  match cur
+    is Int64 => counts[k] = cur + 1
+    else => counts[k] = 1
+)
+print(toString(counts["a"] ?? -1))
+print(toString(counts["bb"] ?? -1))
+print(toString(counts["ccc"] ?? -1))
+print(toString(keys(counts)))
+"#);
+    assert_eq!(output, vec!["3", "2", "1", r#"["a", "bb", "ccc"]"#]);
+}
+
+#[test]
+fn test_map_read_without_write_on_every_path_does_not_insert() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { keys } from "std/object"
+
+val seen: { String: Int64 } = {}
+val words: String[] = ["x", "y", "x", "z"]
+range(0, 4).for(i =>
+  val k = words[i]
+  val cur = seen[k]
+  match cur
+    is Int64 => seen[k] = cur + 10
+    else => null
+)
+print(toString(length(keys(seen))))
+"#);
+    assert_eq!(output, vec!["0"]);
+}
+
+#[test]
+fn test_map_read_modify_write_key_set_elsewhere_and_dynamic_keys() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+val totals: { String: Int64 } = {}
+range(0, 10).for(i =>
+  val k = "k${i % 3}"
+  totals[k] = 100
+  val cur = totals[k]
+  match cur
+    is Int64 => totals[k] = cur + i
+    else => totals[k] = -1
+)
+print(toString(totals["k0"] ?? -1))
+print(toString(totals["k1"] ?? -1))
+print(toString(totals["k2"] ?? -1))
+"#);
+    assert_eq!(output, vec!["109", "107", "108"]);
+}

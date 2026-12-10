@@ -1186,7 +1186,7 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// Get-set fusion: emit `lin_map_upsert_slot_bytes` for the Index half of a fused pair.
+    /// Get-set fusion: emit `lin_map_upsert_slot_bytes` / `lin_map_upsert_slot` for the Index half of a fused pair.
     ///
     /// Called at Index-emit time when `dst ∈ func.getset_fuse` AND the key is a byte-slice temp.
     /// Emits ONE probe that finds-or-inserts the slot and returns the old value as a `TaggedVal*`.
@@ -1202,8 +1202,7 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn emit_upsert_index(
         &mut self,
         map_v: BasicValueEnum<'ctx>,
-        data_ptr: BasicValueEnum<'ctx>,
-        key_len: inkwell::values::IntValue<'ctx>,
+        key: UpsertKey<'ctx>,
         obj_ty: &lin_check::types::Type,
         result_ty: &lin_check::types::Type,
         key_temp: lin_ir::Temp,
@@ -1240,13 +1239,19 @@ impl<'ctx> Codegen<'ctx> {
             self.context.i8_type().array_type(16), "gs_old_tv");
 
         // Emit the single probe.
-        let slot_ptr = self.builder.call(
-            self.rt.map_upsert_slot_bytes,
-            &[map_ptr.into(), data_ptr.into(), key_len.into(),
-              i8_ty.const_int(value_tag as u64, false).into(),
-              is_new_alloca.into()],
-            "gs_slot",
-        ).try_as_basic_value().unwrap_basic().into_pointer_value();
+        let tag_v = i8_ty.const_int(value_tag as u64, false);
+        let slot_ptr = match key {
+            UpsertKey::Bytes(data_ptr, key_len) => self.builder.call(
+                self.rt.map_upsert_slot_bytes,
+                &[map_ptr.into(), data_ptr.into(), key_len.into(), tag_v.into(), is_new_alloca.into()],
+                "gs_slot",
+            ),
+            UpsertKey::Str(key_ptr) => self.builder.call(
+                self.rt.map_upsert_slot,
+                &[map_ptr.into(), key_ptr.into(), tag_v.into(), is_new_alloca.into()],
+                "gs_slot",
+            ),
+        }.try_as_basic_value().unwrap_basic().into_pointer_value();
 
         // Store keyed by key_temp: the IndexSet will look up by its own key temp.
         upsert_slot_map.insert(key_temp, (dst, slot_ptr, is_new_alloca));
@@ -2923,4 +2928,11 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.tagged_release, &[val_tagged.into()], "");
         }
     }
+}
+
+/// The key of a fused get-set pair: raw substring bytes, or a `LinString*`.
+#[derive(Clone, Copy)]
+pub(crate) enum UpsertKey<'ctx> {
+    Bytes(BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>),
+    Str(BasicValueEnum<'ctx>),
 }
