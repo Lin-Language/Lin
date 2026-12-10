@@ -59,6 +59,10 @@ pub const SUMNODE_TAG_OFFSET: usize = 16;
 /// Numeric alias of `sealed::KIND_MAP`; safe because the two descriptor namespaces are disjoint.
 pub const KIND_SUMNODE: u32 = crate::sealed::KIND_MAP;
 
+/// A `{ String: T }` map field of a variant → `lin_map_release` on drop. Distinct from every sealed
+/// kind (1-6) so a map slot is never read as a sum-node child (`KIND_SUMNODE` equals `KIND_MAP`).
+pub const KIND_VARIANT_MAP: u32 = 7;
+
 /// Byte offset of the heap-field drop table within a SumDesc. The descriptor begins with an 8-byte
 /// MATERIALIZER fn-ptr (`*SumNode -> *LinObject`, the keep-packed-through-record-fields boundary
 /// materializer) and an 8-byte pointer to the per-variant field-table array (one `NamedDesc*` per
@@ -240,9 +244,9 @@ unsafe fn set_field_by_rebuild(node: *mut u8, key: *const crate::string::LinStri
     }
     let size = *((node as *const u32).add(1)) as usize;
     // Drop the old payload's references (children included), then take over the rebuilt node's bytes.
-    release_heap_fields(node, |c| {
-        let csize = *((c as *const u32).add(1)) as usize;
-        lin_sumnode_release(c, csize);
+    release_heap_fields(node, |c| match c {
+        DropChild::Sum(c) => lin_sumnode_release_self(c),
+        DropChild::Sealed(c) => crate::sealed::lin_sealed_release_self(c),
     });
     std::ptr::copy_nonoverlapping(rebuilt.add(8), node.add(8), size.max(SUMNODE_HEADER) - 8);
     dealloc(rebuilt, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));
@@ -320,39 +324,82 @@ pub extern "C" fn lin_sumnode_alloc(size: usize, desc: *const u8) -> *mut u8 {
 /// cold iterative loop over a `DropStack` that finishes its whole subtree in constant native stack.
 /// Native stack use is therefore bounded by `MAX_DROP_DEPTH` frames however deep or lopsided the
 /// structure is, and ordinary (shallow) trees never touch the work-stack.
-pub(crate) const MAX_DROP_DEPTH: u32 = 64;
+pub(crate) use lin_common::tags::MAX_DROP_DEPTH;
+
+/// One owned child reference found by a drop walk: a nested sealed record or a sum node.
+#[derive(Clone, Copy)]
+pub(crate) enum DropChild {
+    Sealed(*mut u8),
+    Sum(*mut u8),
+}
 
 /// Pending child releases of an iterative drop walk: one inline slot plus a heap overflow that is
 /// only allocated when a node has two or more children to defer (a deep tree or chain is then
-/// dropped in constant native stack, whichever side it leans).
+/// dropped in constant native stack, whichever side it leans). Entries carry their kind in the low
+/// pointer bit (blocks are 8-aligned), so one stack drains chains that alternate records and sum
+/// nodes.
 pub(crate) struct DropStack {
-    first: *mut u8,
-    rest: Vec<*mut u8>,
+    first: usize,
+    rest: Vec<usize>,
 }
+
+const SUM_BIT: usize = 1;
 
 impl DropStack {
     pub(crate) fn new() -> Self {
-        DropStack { first: std::ptr::null_mut(), rest: Vec::new() }
+        DropStack { first: 0, rest: Vec::new() }
     }
     #[inline]
-    pub(crate) fn push(&mut self, p: *mut u8) {
-        if self.first.is_null() {
-            self.first = p;
+    pub(crate) fn push(&mut self, c: DropChild) {
+        let e = match c {
+            DropChild::Sealed(p) => p as usize,
+            DropChild::Sum(p) => p as usize | SUM_BIT,
+        };
+        if self.first == 0 {
+            self.first = e;
         } else {
-            self.rest.push(p);
+            self.rest.push(e);
         }
     }
     #[inline]
-    pub(crate) fn pop(&mut self) -> Option<*mut u8> {
-        if let Some(p) = self.rest.pop() {
-            return Some(p);
+    pub(crate) fn pop(&mut self) -> Option<DropChild> {
+        let e = match self.rest.pop() {
+            Some(e) => e,
+            None if self.first != 0 => std::mem::take(&mut self.first),
+            None => return None,
+        };
+        let p = (e & !SUM_BIT) as *mut u8;
+        Some(if e & SUM_BIT != 0 { DropChild::Sum(p) } else { DropChild::Sealed(p) })
+    }
+}
+
+/// Finish every pending child iteratively: each entry is one owned reference whose own children
+/// join the stack. Sealed and sum-node children share the stack, so an arbitrarily deep chain of
+/// either (or an alternation of both) drops in constant native stack.
+pub(crate) unsafe fn drain_pending(pending: &mut DropStack) {
+    while let Some(child) = pending.pop() {
+        let (p, is_sum) = match child {
+            DropChild::Sealed(p) => (p, false),
+            DropChild::Sum(p) => (p, true),
+        };
+        if !is_sum && crate::memory::RC_COUNT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if self.first.is_null() {
-            None
+        let rc = p as *mut u32;
+        if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
+            continue;
+        }
+        *rc -= 1;
+        if *rc != 0 {
+            continue;
+        }
+        let size = *((p as *const u32).add(1)) as usize;
+        if is_sum {
+            release_heap_fields(p, |c| pending.push(c));
+            dealloc(p, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));
         } else {
-            let p = self.first;
-            self.first = std::ptr::null_mut();
-            Some(p)
+            crate::sealed::release_heap_fields(p, |c| pending.push(c));
+            dealloc(p, Layout::from_size_align_unchecked(size.max(crate::sealed::SEALED_HEADER), 8));
         }
     }
 }
@@ -367,6 +414,8 @@ pub enum VariantSlot {
     Sealed(*mut *mut u8),
     /// A recursive `*SumNode` child (`KIND_SUMNODE`).
     Child(*mut *mut u8),
+    /// A `{ String: T }` map (`KIND_VARIANT_MAP`).
+    Map(*mut *mut u8),
 }
 
 /// THE variant-descriptor walk: calls `f` for every heap slot of `node`'s CURRENT variant (selected by
@@ -408,6 +457,7 @@ pub unsafe fn for_each_variant_slot(node: *mut u8, desc: *const u8, reverse: boo
             crate::sealed::KIND_ARRAY => f(VariantSlot::Array(slot)),
             crate::sealed::KIND_SEALED => f(VariantSlot::Sealed(slot)),
             KIND_SUMNODE => f(VariantSlot::Child(slot)),
+            KIND_VARIANT_MAP => f(VariantSlot::Map(slot)),
             _ => debug_assert!(false, "sumnode descriptor: unknown kind {kind} — possible namespace violation"),
         }
     };
@@ -431,7 +481,7 @@ pub unsafe fn for_each_variant_slot(node: *mut u8, desc: *const u8, reverse: boo
 /// (`release_iter`), so dropping a deep tree — left- or right-leaning, e.g.
 /// `{ "k": "add", "l": acc, "r": num }` built 200000 deep — uses bounded native stack.
 #[inline]
-unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(*mut u8)) {
+unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(DropChild)) {
     for_each_variant_slot(ptr, desc_of(ptr), true, |slot| match slot {
         VariantSlot::Str(p) => {
             if !(*p).is_null() {
@@ -445,12 +495,17 @@ unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(*mut u8)) {
         }
         VariantSlot::Sealed(p) => {
             if !(*p).is_null() {
-                crate::sealed::lin_sealed_release_self(*p)
+                on_child(DropChild::Sealed(*p))
             }
         }
         VariantSlot::Child(p) => {
             if !(*p).is_null() {
-                on_child(*p)
+                on_child(DropChild::Sum(*p))
+            }
+        }
+        VariantSlot::Map(p) => {
+            if !(*p).is_null() {
+                crate::map::lin_map_release(*p as *mut crate::map::LinMap)
             }
         }
     });
@@ -494,6 +549,11 @@ pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
                 lin_sumnode_freeze(*p)
             }
         }
+        VariantSlot::Map(p) => {
+            if !(*p).is_null() {
+                crate::frozen::freeze_map(*p as *mut crate::map::LinMap)
+            }
+        }
     });
 }
 
@@ -507,8 +567,8 @@ pub unsafe extern "C" fn lin_sumnode_release(ptr: *mut u8, size: usize) {
     release_rec(ptr, size, 0);
 }
 
-/// Shallow path: release one owned reference, recursing into recursive children up to
-/// `MAX_DROP_DEPTH`, then continuing in `release_iter`.
+/// Shallow path: release one owned reference, recursing into children up to `MAX_DROP_DEPTH`,
+/// then continuing in `release_iter`.
 unsafe fn release_rec(cur: *mut u8, size: usize, depth: u32) {
     if cur.is_null() {
         return;
@@ -520,13 +580,9 @@ unsafe fn release_rec(cur: *mut u8, size: usize, depth: u32) {
     }
     *rc -= 1;
     if *rc == 0 {
-        release_heap_fields(cur, |c| {
-            let csize = *((c as *const u32).add(1)) as usize;
-            if depth < MAX_DROP_DEPTH {
-                release_rec(c, csize, depth + 1);
-            } else {
-                release_iter(c, csize);
-            }
+        release_heap_fields(cur, |c| match c {
+            DropChild::Sum(c) => lin_sumnode_release_depth(c, depth + 1),
+            DropChild::Sealed(c) => crate::sealed::lin_sealed_release_depth(c, depth + 1),
         });
         let sz = size.max(SUMNODE_HEADER);
         let layout = Layout::from_size_align_unchecked(sz, 8);
@@ -534,38 +590,48 @@ unsafe fn release_rec(cur: *mut u8, size: usize, depth: u32) {
     }
 }
 
-/// Deep path: iterative over every recursive child (a work-stack), so an arbitrarily deep or
+/// Deep path: one owned reference, finished iteratively over every child, so an arbitrarily deep or
 /// lopsided subtree is dropped in constant native stack.
 #[cold]
 #[inline(never)]
-unsafe fn release_iter(ptr: *mut u8, size: usize) {
-    // Iterative over every recursive child (see `release_heap_fields`): a tree is dropped in
-    // constant native stack.
+unsafe fn release_iter(ptr: *mut u8) {
     let mut pending = DropStack::new();
-    let mut cur = ptr;
-    let mut size = size;
-    loop {
-        if !cur.is_null() {
-            let rc = cur as *mut u32;
-            // Zero-rc and IMMORTAL_RC (stack/immortal sentinel) nodes are inert to RC.
-            if *rc != 0 && *rc < crate::string::IMMORTAL_RC {
-                *rc -= 1;
-                if *rc == 0 {
-                    release_heap_fields(cur, |c| pending.push(c));
-                    let sz = size.max(SUMNODE_HEADER);
-                    let layout = Layout::from_size_align_unchecked(sz, 8);
-                    dealloc(cur, layout);
-                }
-            }
-        }
-        match pending.pop() {
-            Some(next) => {
-                cur = next;
-                size = *((cur as *const u32).add(1)) as usize;
-            }
-            None => return,
-        }
+    pending.push(DropChild::Sum(ptr));
+    drain_pending(&mut pending);
+}
+
+/// Release one reference to a sum node that sits at drop depth `depth` inside a generated drop walk,
+/// continuing the depth count so a chain alternating records and sum nodes stays bounded.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_release_depth(ptr: *mut u8, depth: u32) {
+    if ptr.is_null() {
+        return;
     }
+    let size = *((ptr as *const u32).add(1)) as usize;
+    if depth <= MAX_DROP_DEPTH {
+        release_rec(ptr, size, depth);
+    } else {
+        release_iter(ptr);
+    }
+}
+
+/// Free a sum node whose rc is already zero and whose heap fields are already released
+/// (generated per-type drop functions).
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_free(ptr: *mut u8, size: usize) {
+    dealloc(ptr, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));
+}
+
+/// Finish, iteratively, a sum node whose rc just reached zero: release its heap fields, free it, and
+/// drain its recursive children. Called by generated drop functions at `MAX_DROP_DEPTH`, so a deep
+/// chain drops in bounded native stack.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_release_deep(ptr: *mut u8) {
+    let size = *((ptr as *const u32).add(1)) as usize;
+    let mut pending = DropStack::new();
+    release_heap_fields(ptr, |c| pending.push(c));
+    lin_sumnode_free(ptr, size);
+    drain_pending(&mut pending);
 }
 
 /// Release a `SumNode`, reading its byte `size` from the header (offset 4) instead of taking it as an
@@ -660,6 +726,68 @@ mod tests {
             lin_sumnode_release(parent, size);
             // If the walk did NOT recurse, the child would leak (caught by ASan/Miri). If it
             // double-freed, this test would abort under the allocator. Reaching here = freed once.
+        }
+    }
+
+    /// A chain alternating sealed records and sum nodes drops in bounded native stack through every
+    /// entry point (shallow descriptor walk and the iterative path).
+    #[test]
+    fn alternating_record_and_sum_chain_drops_in_bounded_stack() {
+        use crate::sealed::{lin_sealed_alloc, lin_sealed_release, KIND_SUMNODE_FIELD, KIND_SEALED, SEALED_HEADER};
+        // Sealed descriptor: one heap field at SEALED_HEADER of kind KIND_SUMNODE_FIELD.
+        let sealed_desc: Vec<u32> = vec![1, SEALED_HEADER as u32, KIND_SUMNODE_FIELD];
+        // SumDesc: [matfn ptr | variant_count | variant0: heap_count, off, kind].
+        let mut sum_desc = vec![0u8; SUMDESC_TABLE_OFFSET];
+        for w in [1u32, 1, SUMNODE_HEADER as u32, KIND_SEALED] {
+            sum_desc.extend_from_slice(&w.to_le_bytes());
+        }
+        let rec_size = SEALED_HEADER + 8;
+        let node_size = SUMNODE_HEADER + 8;
+        unsafe {
+            let leaf = lin_sealed_alloc(rec_size, std::ptr::null(), std::ptr::null());
+            let mut cur = leaf;
+            for _ in 0..200_000 {
+                let node = lin_sumnode_alloc(node_size, sum_desc.as_ptr());
+                *((node.add(SUMNODE_TAG_OFFSET)) as *mut u32) = 0;
+                *((node.add(SUMNODE_HEADER)) as *mut *mut u8) = cur;
+                let rec = lin_sealed_alloc(rec_size, sealed_desc.as_ptr() as *const u8, std::ptr::null());
+                *((rec.add(SEALED_HEADER)) as *mut *mut u8) = node;
+                cur = rec;
+            }
+            let top = cur as usize;
+            std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || lin_sealed_release(top as *mut u8, rec_size))
+                .map(|h| h.join().unwrap())
+                .unwrap();
+        }
+    }
+
+    /// A variant's `{ String: T }` map field has its own descriptor kind: release, deep clone and
+    /// freeze must treat it as a map, never as a sum-node child (both are numerically `KIND_MAP`).
+    #[test]
+    fn variant_map_field_is_released_cloned_and_frozen_as_a_map() {
+        let mut desc = vec![0u8; SUMDESC_TABLE_OFFSET];
+        for w in [1u32, 1, SUMNODE_HEADER as u32, KIND_VARIANT_MAP] {
+            desc.extend_from_slice(&w.to_le_bytes());
+        }
+        let size = SUMNODE_HEADER + 8;
+        unsafe {
+            let node = lin_sumnode_alloc(size, desc.as_ptr());
+            *((node.add(SUMNODE_TAG_OFFSET)) as *mut u32) = 0;
+            let map = crate::map::lin_map_alloc(4, 0);
+            *((node.add(SUMNODE_HEADER)) as *mut *mut u8) = map as *mut u8;
+            let copy = crate::transfer::clone_sumnode(node);
+            let copied_map = *((copy.add(SUMNODE_HEADER)) as *const *mut u8);
+            assert!(!copied_map.is_null() && copied_map != map as *mut u8, "the map is deep-cloned");
+            lin_sumnode_release(node, size);
+            lin_sumnode_release(copy, size);
+
+            let frozen = lin_sumnode_alloc(size, desc.as_ptr());
+            *((frozen.add(SUMNODE_TAG_OFFSET)) as *mut u32) = 0;
+            *((frozen.add(SUMNODE_HEADER)) as *mut *mut u8) = crate::map::lin_map_alloc(4, 0) as *mut u8;
+            lin_sumnode_freeze(frozen);
+            assert!(*(frozen as *const u32) >= crate::string::IMMORTAL_RC);
         }
     }
 

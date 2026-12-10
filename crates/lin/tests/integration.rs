@@ -30084,6 +30084,300 @@ print(cnt(buildT(200000), 0))
     assert_eq!(output, vec!["200000", "200000", "200001"]);
 }
 
+/// Like `run`, but executes the binary under `ulimit -s <kb>`.
+#[cfg(target_os = "linux")]
+fn run_with_stack_kb(source: &str, kb: u64) -> Vec<String> {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -s {kb}; exec \"$0\""))
+        .arg(&bin_path)
+        .output()
+        .expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(
+        run_out.status.success(),
+        "runtime error (stack {kb} KB): {:?}\nstderr: {}",
+        run_out.status,
+        String::from_utf8_lossy(&run_out.stderr),
+    );
+    String::from_utf8_lossy(&run_out.stdout).lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_generated_drop_deep_chain_in_small_stack() {
+    let out = run_with_stack_kb(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type T = { "v": Int32, "c": T | Null }
+type Tree = { "l": Tree | Null, "r": Tree | Null }
+val mkT = (v: Int32, c: T | Null): T => { "v": v, "c": c }
+val cnt = (x: T | Null, acc: Int32): Int32 => match x
+  is Null => acc
+  else => cnt(x["c"], acc + 1)
+val build = (n: Int32): Int32 =>
+  var acc = mkT(0, null)
+  range(0, n).for(i =>
+    acc = mkT(i, acc)
+  )
+  cnt(acc, 0)
+val mkTree = (l: Tree | Null, r: Tree | Null): Tree => { "l": l, "r": r }
+val buildTree = (n: Int32): Int32 =>
+  var left = mkTree(null, null)
+  var right = mkTree(null, null)
+  range(0, n).for(i =>
+    left = mkTree(left, null)
+    right = mkTree(null, right)
+  )
+  1
+print(build(200000))
+print(buildTree(200000))
+"#, 1024);
+    assert_eq!(out, vec!["200001", "1"]);
+}
+
+/// A sum chain whose nodes each own a record child. (A cycle that alternates records and sum nodes
+/// is not sum-eligible: such types stay boxed. The runtime's mixed-kind depth carrying is covered by
+/// `alternating_record_and_sum_chain_drops_in_bounded_stack` in lin-runtime.)
+#[cfg(target_os = "linux")]
+#[test]
+fn test_generated_sum_drop_with_record_children_in_small_stack() {
+    let src = r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Tag = { "name": String, "n": Int32 }
+type Pair = { "k": "pair", "l": Ex, "t": Tag }
+type Ex = Num | Pair
+val go = (i: Int32, n: Int32, acc: Ex): Ex =>
+  if i == n then acc else go(i + 1, n, { "k": "pair", "l": acc, "t": { "name": "t", "n": i } })
+val build = (n: Int32): Int32 =>
+  val r = go(0, n, { "k": "num", "v": 0 })
+  n
+print(build(200000))
+"#;
+    assert_eq!(run_with_stack_kb(src, 1024), vec!["200000"]);
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&src_path, src).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "build failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(bin_path.with_extension("ll")).unwrap();
+    let _ = fs::remove_file(bin_path.with_extension("ll"));
+    let _ = fs::remove_file(&bin_path);
+    assert!(ll.contains("__dropS_"), "the sum type must be laid out as a sum node with a generated drop");
+}
+
+const DROP_SLOT_KINDS: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { length } from "std/array"
+type Leaf = { "n": Int32, "s": String }
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "e": String }
+type Ex = Num | Neg
+type Rec = {
+  "i": Int32,
+  "f": Float64,
+  "b": Boolean,
+  "s": String,
+  "a": Int32[],
+  "m": { String: Int32 },
+  "r": Leaf,
+  "ol": Leaf | Null,
+  "e": Ex,
+  "x": String | Null
+}
+val mk = (n: Int32): Rec =>
+  {
+    "i": n,
+    "f": 1.5,
+    "b": true,
+    "s": "str${n}",
+    "a": [n, n + 1],
+    "m": { "k": n },
+    "r": { "n": n, "s": "leaf${n}" },
+    "ol": { "n": n, "s": "ol${n}" },
+    "e": { "k": "neg", "e": "neg${n}" },
+    "x": "x${n}"
+  }
+val once = (n: Int32): Int32 =>
+  val r = mk(n)
+  r["a"].length()
+val twice = (n: Int32): Int32 =>
+  val r = mk(n)
+  val xs = [r, r]
+  val ys = [r, r]
+  xs.length() + ys.length()
+range(0, COUNT).for(i =>
+  once(i)
+  twice(i)
+)
+print("done")
+"#;
+
+#[test]
+fn test_generated_drop_every_slot_kind_does_not_leak() {
+    let prog = |n: u32| DROP_SLOT_KINDS.replace("COUNT", &n.to_string());
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(1), "drop_slots_a"),
+        live_allocs_with_leak_runtime(&prog(40), "drop_slots_b"),
+    ) else {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+            "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built"
+        );
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): a slot kind leaks");
+}
+
+const DROP_DISTINCT_SUM_FIELDS: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type E1a = { "k": "a", "s": String }
+type E1b = { "k": "b", "n": Int32 }
+type E1 = E1a | E1b
+type E2a = { "k": "a", "n": Int32 }
+type E2b = { "k": "b", "s": String }
+type E2 = E2a | E2b
+type A = { "e": E1 }
+type B = { "e": E2 }
+val mkA = (i: Int32): A => { "e": { "k": "a", "s": "a${i}" } }
+val mkA2 = (i: Int32): A => { "e": { "k": "b", "n": i } }
+val mkB = (i: Int32): B => { "e": { "k": "a", "n": i } }
+val mkB2 = (i: Int32): B => { "e": { "k": "b", "s": "b${i}" } }
+var n = 0
+range(0, 50).for(i =>
+  val a = mkA(i)
+  val a2 = mkA2(i)
+  val b = mkB(i)
+  val b2 = mkB2(i)
+  n = n + 1
+)
+print(n)
+"#;
+
+#[test]
+fn test_generated_drop_distinguishes_sum_fields_at_the_same_offset() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(DROP_DISTINCT_SUM_FIELDS, asan, asan) {
+            assert_eq!(out, vec!["50"]);
+        }
+    }
+}
+
+const DROP_DIFFERENT_SIZED_CHILDREN: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type C1 = { "a": Int32 }
+type C2 = { "a": Int64, "b": Int64, "c": Int64, "d": Int64 }
+type P1 = { "s": String, "c": C1 }
+type P2 = { "s": String, "c": C2 }
+val mk1 = (i: Int32): P1 => { "s": "p1-${i}", "c": { "a": i } }
+val mk2 = (i: Int32): P2 => { "s": "p2-${i}", "c": { "a": 1, "b": 2, "c": 3, "d": 4 } }
+var n = 0
+range(0, 50).for(i =>
+  val p = mk1(i)
+  val q = mk2(i)
+  n = n + 1
+)
+print(n)
+"#;
+
+#[test]
+fn test_generated_drop_frees_nested_children_by_their_own_size() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(DROP_DIFFERENT_SIZED_CHILDREN, asan, asan) {
+            assert_eq!(out, vec!["50"]);
+        }
+    }
+}
+
+#[test]
+fn test_generated_drop_functions_build_and_run_with_debug_info() {
+    let ws = workspace_root();
+    let sources = [
+        r#"import { print } from "std/io"
+type Tree = { "l": Tree | Null, "r": Tree | Null }
+val make = (d: Int32): Tree =>
+  if d == 0 then
+    { "l": null, "r": null }
+  else
+    { "l": make(d - 1), "r": make(d - 1) }
+val check = (t: Tree | Null): Int32 => match t
+  is Null => 0
+  else => 1 + check(t["l"]) + check(t["r"])
+print(check(make(8)))
+"#.to_string(),
+        DROP_DISTINCT_SUM_FIELDS.to_string(),
+        r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val build = (n: Int32): Ex => if n == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(n - 1), "r": build(n - 1) }
+val size = (e: Ex | Null): Int32 => match e
+  is Add => 1 + size(e["l"]) + size(e["r"])
+  is Num => 1
+  else => 0
+print(size(build(10)))
+"#.to_string(),
+    ];
+    for src in sources {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+        let bin_path = ws.join(format!("target/lin_test_{}", id));
+        fs::write(&src_path, &src).unwrap();
+        let compile = lin_cmd()
+            .args(["build", "--debug", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+        let _ = fs::remove_file(&src_path);
+        assert!(compile.status.success(), "debug build failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+        let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+        let _ = fs::remove_file(&bin_path);
+        assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+const DROP_SUM_VARIANT_WITH_MAP: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type A = { "k": "a", "m": { String: Int32 } }
+type B = { "k": "b", "n": Int32 }
+type E = A | B
+val mk = (i: Int32): E => { "k": "a", "m": { "x": i } }
+var n = 0
+range(0, 100).for(i =>
+  val e = mk(i)
+  n = n + 1
+)
+print(n)
+"#;
+
+#[test]
+fn test_sum_variant_with_a_map_field_drops_cleanly() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(DROP_SUM_VARIANT_WITH_MAP, asan, asan) {
+            assert_eq!(out, vec!["100"]);
+        }
+    }
+}
+
 #[test]
 fn test_sum_alias_registry_two_modules_same_name() {
     // PR #198 review: the sum-alias registry was keyed by bare name, so two modules that each
