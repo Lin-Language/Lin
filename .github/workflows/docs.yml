@@ -3,8 +3,15 @@ name: Docs
 on:
   push:
     branches: [master]
+  # On PRs only when the docs inputs change; every master push still runs it, which also catches
+  # compiler regressions that break the docs generator.
   pull_request:
     branches: [master]
+    paths:
+      - docs-site/**
+      - stdlib/**
+      - CHANGELOG.md
+      - .github/workflows/docs.yml
 
 # Build-only CI check: confirms the Lin-written docs generator still compiles and
 # runs. The site is DEPLOYED from the Lin-Language.github.io repo (the org root
