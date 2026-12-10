@@ -2307,6 +2307,57 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 }
                                 CallTarget::Named(name)
+                                    if name == "lin_string_char_code"
+                                        && arg_vals.len() == 2
+                                        && arg_vals[0].is_pointer_value()
+                                        && arg_vals[1].is_int_value()
+                                        && arg_vals[1].into_int_value().get_type().get_bit_width() == 32 =>
+                                {
+                                    // Open-code the ASCII fast path: when the cached hash word says
+                                    // the string is all ASCII (state bits, see lin_common::hash) and
+                                    // the index is in range, codepoint index == byte index. Anything
+                                    // else (negative or OOB index, non-ASCII, word not yet computed)
+                                    // goes to the runtime. The word is a plain load: the runtime only
+                                    // ever stores the same pure-function value with a relaxed atomic,
+                                    // so a racing read sees either 0 (slow path) or the final word.
+                                    let i8_ty = self.context.i8_type();
+                                    let i32_ty = self.context.i32_type();
+                                    let i64_ty = self.context.i64_type();
+                                    let sp = arg_vals[0].into_pointer_value();
+                                    let index = arg_vals[1].into_int_value();
+                                    let len_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(4, false)], "scc_len_p") };
+                                    let len = self.builder.load(i32_ty, len_p, "scc_len").into_int_value();
+                                    let word_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(8, false)], "scc_word_p") };
+                                    let word = self.builder.load(i64_ty, word_p, "scc_word").into_int_value();
+                                    let shifted = self.builder.right_shift(word, i64_ty.const_int(lin_common::hash::ASCII_STATE_SHIFT as u64, false), false, "scc_state_sh");
+                                    let state = self.builder.and(shifted, i64_ty.const_int(3, false), "scc_state");
+                                    let is_ascii = self.builder.int_compare(inkwell::IntPredicate::EQ, state, i64_ty.const_int(lin_common::hash::ASCII_STATE_ASCII, false), "scc_ascii");
+                                    let in_range = self.builder.int_compare(inkwell::IntPredicate::ULT, index, len, "scc_inrange");
+                                    let fast = self.builder.and(is_ascii, in_range, "scc_fast");
+                                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                                    let fast_b = self.context.append_basic_block(llvm_fn, "scc_fast");
+                                    let slow_b = self.context.append_basic_block(llvm_fn, "scc_slow");
+                                    let mrg = self.context.append_basic_block(llvm_fn, "scc_mrg");
+                                    self.builder.conditional_branch(fast, fast_b, slow_b);
+                                    self.builder.position_at_end(fast_b);
+                                    let idx64 = self.builder.int_z_extend_or_bit_cast(index, i64_ty, "scc_i64");
+                                    let data_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(16, false)], "scc_data") };
+                                    let byte_p = unsafe { self.builder.in_bounds_gep(i8_ty, data_p, &[idx64], "scc_byte_p") };
+                                    let byte = self.builder.load(i8_ty, byte_p, "scc_byte").into_int_value();
+                                    let byte_i32 = self.builder.int_z_extend(byte, i32_ty, "scc_zext");
+                                    self.builder.unconditional_branch(mrg);
+                                    self.builder.position_at_end(slow_b);
+                                    let f = self.get_or_declare_fn("lin_string_char_code",
+                                        i32_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false));
+                                    let slow_v = self.builder.call(f, &arg_vals, "scc_call").try_as_basic_value().unwrap_basic();
+                                    let slow_exit = self.builder.get_insert_block().unwrap();
+                                    self.builder.unconditional_branch(mrg);
+                                    self.builder.position_at_end(mrg);
+                                    let phi = self.builder.phi(i32_ty, "scc_phi");
+                                    phi.add_incoming(&[(&byte_i32, fast_b), (&slow_v, slow_exit)]);
+                                    phi.as_basic_value()
+                                }
+                                CallTarget::Named(name)
                                     if arg_vals.len() == 1
                                         && matches!(
                                             name.as_str(),

@@ -1,3 +1,4 @@
+pub mod hash;
 pub mod inline_lowered;
 
 /// Mangle a module key (the canonical import path, see `lin-compile`'s `module_key`) into the

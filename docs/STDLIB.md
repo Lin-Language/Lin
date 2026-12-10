@@ -522,7 +522,7 @@ codePointAt("café", 3)   // 233   (é)
 codePointAt("hi", -1)    // 105   (i)
 ```
 
-`codePointAt` is codepoint-indexed and therefore **O(n)** per call — a loop indexing `0..length(s)` with it is O(n²). For fast byte/ASCII scanning use [`byteAt`](#byteAt), which is O(1).
+`codePointAt` is codepoint-indexed: O(1) per call on an all-ASCII string (the runtime caches the ASCII flag in the string header once repeated operations have scanned the string, so a loop over a long string is linear and a one-off lookup stays a cheap prefix scan), O(n) on strings with non-ASCII text — there a loop indexing `0..length(s)` is O(n²). [`byteAt`](#byteAt) is O(1) regardless and is the right tool for byte-level scanning.
 
 ---
 

@@ -1,0 +1,15 @@
+// Micro: codepoint-indexed scan of a long ASCII string (charCode / at / length per index).
+import { print } from "std/io"
+import { toString, repeat, charCode, at } from "std/string"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+
+val s = repeat("abcdefghij", 20000)
+val s2 = repeat("abcdefghik", 20000)
+var t: Int64 = 0
+range(0, length(s)).for(i =>
+  t = t + charCode(s, i)
+  if at(s, i) == "a" then t = t + 1
+  if charCode(s, i) != charCode(s2, i) then t = t + 1
+)
+print(toString(t))

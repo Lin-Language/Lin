@@ -2476,7 +2476,7 @@ impl<'ctx> Codegen<'ctx> {
     ///
     /// Exactly mirrors the runtime semantics:
     ///   - Empty slot marker: `slot_hash == 0`
-    ///   - Hash: FNV-1a over key bytes (init=0xcbf29ce484222325, mul=0x100000001b3, 0→1)
+    ///   - Hash: FNV-1a over key bytes (init=0xcbf29ce484222325, mul=0x100000001b3, ASCII state in bits 55-56, never 0; see lin_common::hash)
     ///   - Key equality: `lin_string_eq`
     ///   - Return: for VKIND_MIXED an interior pointer to the 16-byte `TaggedVal` in the slot;
     ///     for homogeneous an entry-block-alloca `TaggedVal` built from `(value_kind_u8, payload)`.

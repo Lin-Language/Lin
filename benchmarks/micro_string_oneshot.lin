@@ -1,0 +1,10 @@
+// Micro: a handful of one-shot codepoint operations on a large, never-indexed string must scan
+// only a short prefix, not the whole string.
+import { print } from "std/io"
+import { toString, repeat, charCode, at, indexOf, substring } from "std/string"
+
+val s = repeat("abcdefghij", 500000)
+print(toString(charCode(s, 100)))
+print(at(s, 40))
+print(substring(s, 0, 100))
+print(toString(indexOf(s, "ghij")))

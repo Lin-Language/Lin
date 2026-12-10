@@ -45,15 +45,7 @@ impl<'ctx> Codegen<'ctx> {
         let i64_type = self.context.i64_type();
         let i8_type = self.context.i8_type();
 
-        // Precompute FNV-1a hash at compile time (matches runtime `fnv1a_bytes_str`).
-        let hash_val: u64 = {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for &b in bytes {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            if h == 0 { 1 } else { h }
-        };
+        let hash_val: u64 = lin_common::hash::hash_word(bytes);
 
         let refcount = i32_type.const_int(IMMORTAL_RC, false);
         let len = i32_type.const_int(bytes.len() as u64, false);
