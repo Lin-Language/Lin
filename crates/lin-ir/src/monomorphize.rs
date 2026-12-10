@@ -2040,7 +2040,10 @@ enum OriginRef {
     /// module. `path` is the module that actually DEFINES the symbol (the origin module itself for
     /// a local sibling, or the origin's own import source for an import-of-import — the symbol lives
     /// under THAT module's mangled prefix, never the intermediate importer's).
-    Sibling { path: String, name: String, ty: Type, is_value: bool },
+    ///
+    /// `symbol` is the exact mangled symbol of one member of an overload set (ADR-074); `None` for
+    /// an ordinary export, whose symbol derives from `name`.
+    Sibling { path: String, name: String, ty: Type, is_value: bool, symbol: Option<String> },
     /// A foreign (FFI) binding `name` with type `ty`. Re-declared as a ForeignImport so the raw
     /// symbol resolves.
     Foreign(String, Type),
@@ -2079,11 +2082,22 @@ fn classify_origin_slot(
                 }
                 // Otherwise: a real sibling, resolved through a Named symbol under the origin's
                 // mangled prefix (`{key}_{name}` for fns, `{key}_{name}__valref` for non-fn vals).
+                let overloaded = origin
+                    .statements
+                    .iter()
+                    .filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name))
+                    .count()
+                    > 1;
+                let symbol = match value {
+                    TypedExpr::Function { name: Some(f), .. } if overloaded => Some(f.clone()),
+                    _ => None,
+                };
                 return Some(OriginRef::Sibling {
                     path: origin_path.to_string(),
                     name: name.clone(),
                     ty: ty.clone(),
                     is_value: !matches!(value, TypedExpr::Function { .. }),
+                    symbol,
                 });
             }
             TypedStmt::ForeignImport { bindings, .. } => {
@@ -2135,6 +2149,7 @@ fn classify_origin_slot(
                             name: b.name.clone(),
                             ty: b.ty.clone(),
                             is_value: b.is_value,
+                            symbol: b.symbol.clone(),
                         });
                     }
                 }
@@ -2469,13 +2484,13 @@ fn rehome_free_slot(
             state.rehomed_intrinsics.insert(fresh, name);
             Some(fresh)
         }
-        OriginRef::Sibling { path, name, ty, is_value } => {
-            let fresh = rehome_import_binding(&path, &name, ty, false, is_value, state)?;
+        OriginRef::Sibling { path, name, ty, is_value, symbol } => {
+            let fresh = rehome_import_binding(&path, &name, ty, false, is_value, symbol, state)?;
             register_rehomed_anon_fn(fresh, &path, &name, state);
             Some(fresh)
         }
         OriginRef::Foreign(name, ty) => {
-            rehome_import_binding(origin_path, &name, ty, true, false, state)
+            rehome_import_binding(origin_path, &name, ty, true, false, None, state)
         }
     }
 }
@@ -2539,9 +2554,10 @@ fn rehome_import_binding(
     ty: Type,
     foreign: bool,
     is_value: bool,
+    symbol: Option<String>,
     state: &mut MonoState<'_>,
 ) -> Option<usize> {
-    let key = (origin_path.to_string(), name.to_string());
+    let key = (origin_path.to_string(), symbol.clone().unwrap_or_else(|| name.to_string()));
     if let Some(&s) = state.rehome_binding_cache.get(&key) {
         return Some(s);
     }
@@ -2591,7 +2607,7 @@ fn rehome_import_binding(
     } else {
         state.rehomed_imports.push(TypedStmt::Import {
             path: origin_path.to_string(),
-            bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol: None, is_value }],
+            bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol, is_value }],
             span,
         });
     }

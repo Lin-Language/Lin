@@ -2,3 +2,36 @@
 
 #[allow(unused_imports)]
 use super::*;
+
+#[test]
+fn test_generic_specialised_across_modules_calls_overloaded_sibling() {
+    let proj = TempProject::new("generic_overload_sibling", &[
+        (
+            "lib.lin",
+            "import { length } from \"std/array\"\n\
+             export val tag = (x: Int32): Int32 => x + 1\n\
+             export val tag = (x: String): Int32 => 7\n\
+             export val tag = <T>(xs: T[]): Int32 => xs.length\n\
+             val hid = (x: Int32): Int32 => x * 2\n\
+             val hid = (x: String): String => x\n\
+             export val viaTag = <T>(xs: T[], v: String): Int32 => tag(v) + tag(3) + tag(xs) + hid(4)\n",
+        ),
+        (
+            "mid.lin",
+            "import { tag } from \"./lib\"\n\
+             export val viaImp = <T>(xs: T[]): Int32 => tag(xs) + tag(\"z\") + tag(10)\n",
+        ),
+    ]);
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ viaTag }} from "{}"
+import {{ viaImp }} from "{}"
+print(toString(viaTag([1, 2], "a")))
+print(toString(viaImp(["a", "b", "c"])))
+"#,
+        proj.path("lib"),
+        proj.path("mid")
+    );
+    assert_eq!(run(&main), vec!["21", "21"]);
+}
