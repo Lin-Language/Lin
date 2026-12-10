@@ -10095,8 +10095,7 @@ val run = (path: String): String =>
 print(run("{CSV}"))
 "#;
     let require = std::env::var_os("LIN_REQUIRE_ASAN_RUNTIME").is_some();
-    let asan_rt = workspace_root().join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a");
-    assert!(!require || asan_rt.exists(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
+    assert!(!require || leak_runtime::fresh_asan_runtime().is_some(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
     let csv = workspace_root().join(format!("target/lin_csv_intern_leak_{}.csv", TEST_COUNTER.fetch_add(1, Ordering::SeqCst)));
     let result = run_asan_case(&src.replace("{CSV}", csv.to_str().unwrap()), true, true);
     let _ = fs::remove_file(&csv);
@@ -10132,8 +10131,7 @@ val records = (): Int32 =>
 print("${records()}")
 "#;
     let require = std::env::var_os("LIN_REQUIRE_ASAN_RUNTIME").is_some();
-    let asan_rt = workspace_root().join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a");
-    assert!(!require || asan_rt.exists(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
+    assert!(!require || leak_runtime::fresh_asan_runtime().is_some(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
     for asan in [false, true] {
         if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, vec!["1"]);
@@ -47271,7 +47269,7 @@ fn run_asan_case_full(source: &str, lib: Option<&str>, asan: bool, leaks: bool, 
 /// [`run_asan_case_full`] with extra compiler environment (e.g. `LIN_LOWERER_RC=1`).
 fn run_asan_case_full_env(source: &str, lib: Option<&str>, asan: bool, leaks: bool, exact: bool, env: &[(&str, &str)]) -> Option<Vec<String>> {
     let ws = workspace_root();
-    if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+    if asan && !leak_runtime::fresh_asan_runtime().is_some() {
         eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
         return None;
     }
@@ -49287,7 +49285,7 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
     let want2: Vec<String> = ["2", "true"].iter().map(|s| s.to_string()).collect();
     for (src, want) in [(src, want), (src2, want2)] {
         for asan in [false, true] {
-            if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+            if asan && !leak_runtime::fresh_asan_runtime().is_some() {
                 eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
                 continue;
             }
@@ -49563,7 +49561,7 @@ chain({ "name": "n", "addr": null })
     for asan in [false, true] {
         // Exact ownership verifier and (under ASan) the leak detector: the union-receiver read is a fresh +1 raw nullable struct.
         let ws = workspace_root();
-        if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+        if asan && !leak_runtime::fresh_asan_runtime().is_some() {
             continue;
         }
         let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -56207,11 +56205,10 @@ print(toString(hits))
 "#);
     let total = |src: &str, tag: &str| -> Option<u64> {
         let ws = workspace_root();
-        let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
-        if !rt.exists() {
+        let Some(rt) = leak_runtime::fresh_default_runtime() else {
             eprintln!("skipped: leak-count runtime not built");
             return None;
-        }
+        };
         let src_path = ws.join(format!("target/lin_leak_{tag}.lin"));
         let bin = ws.join(format!("target/lin_leak_{tag}"));
         fs::write(&src_path, src).unwrap();
