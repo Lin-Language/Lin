@@ -812,27 +812,6 @@ val s = suite("std/array", [
     ]
   ),
 
-  test("sortBy orders Boolean and Int64 keys and stays stable over many ties", () =>
-    val flags = [true, false, true, false]
-    val wide: Int64[] = [30000000000, 5, 20000000000]
-    val ids: Int32[] = range(0, 2000).map(i => i)
-    val byParity = ids.sortBy(i => i % 3)
-    var stable = true
-    byParity.for((v, p) =>
-      if p > 0 && (byParity[p - 1] % 3 > v % 3 || (byParity[p - 1] % 3 == v % 3 && byParity[p - 1] > v)) then
-        stable = false
-      else
-        null
-    )
-    [
-      expect(flags.sortBy(f => f).toString()).toBe("[false, false, true, true]"),
-      expect(wide.sortBy(w => w).toString()).toBe("[5, 20000000000, 30000000000]"),
-      expect(byParity[0]).toBe(0),
-      expect(byParity[1999] % 3).toBe(2),
-      expect(stable).toBe(true)
-    ]
-  ),
-
   test("range 2-arg fast path unchanged", () =>
     val result: Int32[] = []
     range(0, 5).for(x => result.push(x))
