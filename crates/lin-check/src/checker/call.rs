@@ -2028,6 +2028,21 @@ impl Checker {
             }
         }
 
+        // An argument whose type is a quantified generic parameter (`T` inside `<T>(...)`) stands
+        // for every type the body is later specialised at, so it cannot select a concrete
+        // parameter (`String`) over a generic one: that member would be bound for specialisations
+        // where `T` is not a `String`. Prefer the candidates that accept it generically.
+        for (i, arg) in arg_tys.iter().enumerate() {
+            if !matches!(arg, Some(Type::TypeVar(id)) if *id >= 9000 && *id != u32::MAX) {
+                continue;
+            }
+            let generic_at = |t: &Type| matches!(t, Type::Function { params, .. }
+                if params.get(i).is_some_and(|p| p.contains_type_var() || p.is_any_val()));
+            if applicable.iter().any(|(_, t)| generic_at(t)) {
+                applicable.retain(|(_, t)| generic_at(t));
+            }
+        }
+
         if applicable.is_empty() {
             return Err(self.no_matching_overload_diag(candidates, arg_tys, name, span));
         }
