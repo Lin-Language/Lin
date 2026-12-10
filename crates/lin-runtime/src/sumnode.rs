@@ -244,9 +244,9 @@ unsafe fn set_field_by_rebuild(node: *mut u8, key: *const crate::string::LinStri
     }
     let size = *((node as *const u32).add(1)) as usize;
     // Drop the old payload's references (children included), then take over the rebuilt node's bytes.
-    release_heap_fields(node, |c| {
-        let csize = *((c as *const u32).add(1)) as usize;
-        lin_sumnode_release(c, csize);
+    release_heap_fields(node, |c| match c {
+        DropChild::Sum(c) => lin_sumnode_release_self(c),
+        DropChild::Sealed(c) => crate::sealed::lin_sealed_release_self(c),
     });
     std::ptr::copy_nonoverlapping(rebuilt.add(8), node.add(8), size.max(SUMNODE_HEADER) - 8);
     dealloc(rebuilt, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));

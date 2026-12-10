@@ -371,6 +371,12 @@ impl<'ctx> Codegen<'ctx> {
                 .collect(),
             None => return ptr_ty.const_null(),
         };
+        let disc_key = Self::sum_type_discriminant(sum_ty).expect("sum type has a discriminant");
+        let self_name = Self::sum_recursive_self_name(sum_ty);
+        let variants = match sum_ty {
+            Type::Union(vs) => vs,
+            _ => return ptr_ty.const_null(),
+        };
         // SumDesc layout (keep-packed-through-record-fields extension): the descriptor now ALWAYS
         // begins with an 8-byte MATERIALIZER fn-ptr (`*SumNode -> *LinObject`, the per-type
         // `lin_summat_<key>`), so the runtime can materialize a kept-packed `TAG_SUMNODE` slot that
