@@ -360,3 +360,32 @@ print(name(p))
         assert_eq!(out, expected);
     }
 }
+
+// calc's shape: a recursive AST sum whose variant has a union-of-literals field (a tagged slot), read
+// without narrowing through a `Success<Ast> | Failure` result. The un-narrowed string-key read of a
+// sum node is a fresh owned box, and the exact RC model must say so.
+#[test]
+fn test_sum_unnarrowed_key_read_through_result_sum_is_owned() {
+    let src = r##"import { print } from "std/io"
+type Failure = { "type": "failure", "error": String }
+type Success<T> = { "type": "success", "value": T }
+type Operator = "+" | "-" | "*" | "/"
+type Num = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "binop", "op": Operator, "left": Ast, "right": Ast }
+type Ast = Num | BinOp
+type Parsed = Success<Ast> | Failure
+val mk = (o: Operator, a: Int32, b: Int32): Parsed =>
+  { "type": "success", "value": { "kind": "binop", "op": o, "left": { "kind": "num", "value": a }, "right": { "kind": "num", "value": b } } }
+val ast = mk("+", 1, 2)["value"]
+print(ast["kind"])
+print(ast["op"])
+print(ast["left"]["value"])
+print(ast["right"]["value"])
+"##;
+    let expected = vec!["binop", "+", "1", "2"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
