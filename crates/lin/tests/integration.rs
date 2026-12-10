@@ -40969,6 +40969,25 @@ print(toString(a[0]["rest"]["v"]))
     }
 }
 
+/// `sortBy` hands its key array to `lin_sort_perm` as a boxed union; the exact ownership verifier and
+/// ASan's leak detector must see that box released (the symbol is an audited borrower in `rc_insert`).
+#[test]
+fn test_sort_by_key_array_box_is_released() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { sortBy } from "std/array"
+type P = { "id": Int32, "name": String }
+val ps: P[] = [{ "id": 1, "name": "b" }, { "id": 2, "name": "a" }, { "id": 3, "name": "b" }]
+print(toString(ps.sortBy(p => p["name"]).map(p => p["id"])))
+print(toString([3, 1, 2].sortBy(x => x)))
+print(toString(["pear", "fig"].sortBy(s => s)))
+"##;
+    let src = src.replace("import { sortBy }", "import { map } from \"std/iter\"\nimport { sortBy }");
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["[2, 1, 3]", "[1, 2, 3]", "[\"fig\", \"pear\"]"]);
+    }
+}
+
 /// `hash`, `keys`, `merge`, `omit` and `mapValues` over sum-array elements viewed as `AnyVal` objects (#591).
 #[test]
 fn test_sum_array_elements_through_hash_keys_merge_omit_map_values() {
