@@ -1014,7 +1014,7 @@ impl Checker {
             ));
         }
         let result_type = match &obj_ty {
-            Type::Array(elem) => *elem.clone(),
+            Type::Array(elem) => self.unroll_named_record_elem(*elem.clone()),
             Type::FixedArray(elems) => {
                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
                     elems.get(idx as usize).cloned().unwrap_or(Type::Null)
@@ -1327,6 +1327,20 @@ impl Checker {
         ty
     }
 
+    /// ADR-095 for an array element: a recursive record's array field (`type Tree = { "kids": Tree[] }`)
+    /// keeps the cycle-breaking `Array(Named("Tree"))`, so `xs[i]` read a bare `Named("Tree")` whose
+    /// static type hides the record. Flowing into a `Tree`-typed slot (a `: Tree` return, #569) it was
+    /// carried as the array's `TaggedVal*` box but read as a sealed struct. Unroll the element ONE
+    /// level to the sealed record body at the read, so the read projects the boxed element into a
+    /// fresh struct. The array's own type stays `Named`, so its (boxed) representation is unchanged.
+    pub(crate) fn unroll_named_record_elem(&self, ty: Type) -> Type {
+        let Type::Named(n) = &ty else { return ty };
+        match self.expand_alias_record(n) {
+            Some(body) if matches!(body, Type::Object { sealed: true, .. }) && Type::sealed_fields(&body).is_some() => body,
+            _ => ty,
+        }
+    }
+
     pub(crate) fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
         let mut current = ty.clone();
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1450,7 +1464,7 @@ impl Checker {
             ));
         }
         let result_type = match obj_ty {
-            Type::Array(elem) => *elem.clone(),
+            Type::Array(elem) => self.unroll_named_record_elem(*elem.clone()),
             Type::FixedArray(elems) => {
                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
                     elems.get(idx as usize).cloned().unwrap_or(Type::Null)
