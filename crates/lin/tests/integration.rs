@@ -52494,10 +52494,14 @@ print(t)
 print(last)
 "#);
     assert_eq!(run_rc_exact(&prog(3)), vec!["27", r#"{"value": 2, "children": [{"value": 7, "children": []}]}"#]);
+    // Both counts are over the trip count at which the loop is unrolled: under it the program keeps a fixed ~65k
+    // allocations alive on purpose (a trivial `range(0, 10).for(i => t = t + i)` keeps the same ones), and the
+    // leak-count oracle only cancels what BOTH runs keep (see `leak_count.rs`), so straddling that point compares
+    // two different baselines. A per-iteration leak still shows: it would grow by 300 between these two.
     for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
-            live_allocs_with_leak_runtime_env(&prog(10), &format!("tree613_a_{mode}"), env),
-            live_allocs_with_leak_runtime_env(&prog(300), &format!("tree613_b_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("tree613_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(600), &format!("tree613_b_{mode}"), env),
         ) else {
             return;
         };
