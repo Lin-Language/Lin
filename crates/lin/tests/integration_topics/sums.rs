@@ -292,7 +292,7 @@ val depth = (t: Tree): Int32 =>
 print(depth(build(3)))
 "##
         );
-        emitted_ir(&src, "sumpk").contains("call ptr @lin_sumnode_alloc")
+        emitted_ir(&src, "sumpk").contains("@__sumdesc_")
     };
     assert!(packed("Int32[] | Null"), "a recursive sum with a tagged field must be packed");
     for field in ["AnyVal[] | Null", "{ \"x\": AnyVal } | Int32 | Null", "((AnyVal) => Int32) | Null"] {
