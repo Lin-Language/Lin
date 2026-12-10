@@ -386,11 +386,7 @@ pub(crate) unsafe fn drain_pending(pending: &mut DropStack) {
             crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let rc = p as *mut u32;
-        if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-            continue;
-        }
-        *rc -= 1;
-        if *rc != 0 {
+        if !crate::string::rc_release_raw(rc) {
             continue;
         }
         let size = *((p as *const u32).add(1)) as usize;
@@ -575,11 +571,7 @@ unsafe fn release_rec(cur: *mut u8, size: usize, depth: u32) {
     }
     let rc = cur as *mut u32;
     // Zero-rc and IMMORTAL_RC (stack/immortal sentinel) nodes are inert to RC.
-    if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    *rc -= 1;
-    if *rc == 0 {
+    if crate::string::rc_release_raw(rc) {
         release_heap_fields(cur, |c| match c {
             DropChild::Sum(c) => lin_sumnode_release_depth(c, depth + 1),
             DropChild::Sealed(c) => crate::sealed::lin_sealed_release_depth(c, depth + 1),

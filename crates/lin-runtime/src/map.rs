@@ -1739,14 +1739,9 @@ pub unsafe extern "C" fn lin_map_release(map: *mut LinMap) {
     if map.is_null() {
         return;
     }
-    if (*map).refcount >= IMMORTAL_RC {
-        return;
+    if crate::string::rc_release_raw(map as *mut u32) {
+        lin_map_drop(map);
     }
-    (*map).refcount -= 1;
-    if (*map).refcount != 0 {
-        return;
-    }
-    lin_map_drop(map);
 }
 
 /// The refcount-hit-zero half of `lin_map_release`, out of line so the common "still shared"
@@ -1790,8 +1785,8 @@ unsafe fn lin_map_drop(map: *mut LinMap) {
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_retain(map: *mut LinMap) {
-    if !map.is_null() && (*map).refcount < IMMORTAL_RC {
-        (*map).refcount += 1;
+    if !map.is_null() {
+        crate::string::rc_retain_raw(map as *mut u32);
     }
 }
 
@@ -2128,18 +2123,14 @@ pub unsafe extern "C" fn lin_map_get_or_insert_array(obj: *const u8, key: *const
         let existing = lin_map_get(lin_map, key_str);
         if !existing.is_null() && (*existing).tag == TAG_ARRAY {
             let arr = (*existing).payload as *mut crate::array::LinArray;
-            if !arr.is_null() && (*arr).refcount < crate::string::IMMORTAL_RC {
-                (*arr).refcount += 1;
-            }
+            if !arr.is_null() { crate::string::rc_retain_raw(arr as *mut u32); }
             return alloc_tagged(TAG_ARRAY, arr as u64);
         }
         let arr = crate::array::lin_array_alloc(4);
         let val = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: arr as u64 };
         lin_map_set(lin_map, key_str as *mut LinString, &val);
         crate::array::lin_array_release(arr);
-        if (*arr).refcount < crate::string::IMMORTAL_RC {
-            (*arr).refcount += 1;
-        }
+        crate::string::rc_retain_raw(arr as *mut u32);
         return alloc_tagged(TAG_ARRAY, arr as u64);
     }
     alloc_tagged(TAG_ARRAY, crate::array::lin_array_alloc(4) as u64)

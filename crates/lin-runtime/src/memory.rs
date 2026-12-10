@@ -154,14 +154,8 @@ pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {
         return;
     }
     let rc_ptr = ptr as *mut u32;
-    if *rc_ptr >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    // Zero refcount ⇒ double-release (ownership bug); the decrement below would wrap u32.
-    // Debug/ASan-only guard, no release-build cost.
-    debug_assert!(*rc_ptr > 0, "lin_closure_release: refcount underflow (double free)");
-    *rc_ptr -= 1;
-    if *rc_ptr == 0 {
+    debug_assert!(*rc_ptr > 0 || *rc_ptr >= crate::string::IMMORTAL_RC, "lin_closure_release: refcount underflow (double free)");
+    if crate::string::rc_release_raw(rc_ptr) {
         // Read env_ptr (offset 16), env_size (offset 24), capture descriptor (offset 40).
         let env_ptr = *(ptr.add(16) as *const *mut u8);
         let env_size = *(ptr.add(24) as *const u64);
@@ -243,10 +237,7 @@ pub extern "C" fn lin_rc_retain(ptr: *mut u32) {
             // u32::MAX. Arrays/objects/closures (the other users of this offset-0 refcount) can
             // never reach 2^31 live owners, so the guard never affects them. Mirror of the
             // sentinel guard in lin_string_release.
-            if *ptr >= crate::string::IMMORTAL_RC {
-                return;
-            }
-            *ptr += 1;
+            crate::string::rc_retain_raw(ptr);
         }
     }
     if RC_COUNT_ENABLED.load(Ordering::Relaxed) {
@@ -266,11 +257,7 @@ pub extern "C" fn lin_rc_release(ptr: *mut u32, size: usize, align: usize) {
         // are released here got decremented out of the immortal range and eventually freed while
         // still referenced → use-after-free (silent heap corruption: e.g. freezing RAPTOR's
         // tripsByRoute Trip graph zeroed the scan). Mirror the retain/sealed-release guard.
-        if *ptr >= crate::string::IMMORTAL_RC {
-            return;
-        }
-        *ptr -= 1;
-        if *ptr == 0 {
+        if crate::string::rc_release_raw(ptr) {
             let layout = std::alloc::Layout::from_size_align_unchecked(size, align);
             std::alloc::dealloc(ptr as *mut u8, layout);
         }

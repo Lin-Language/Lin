@@ -10,10 +10,65 @@ use super::types::{FieldSlot, PtrSlot};
 // IMMORTAL_RC sentinel — mirrors `lin_runtime::string::IMMORTAL_RC = 0x8000_0000`.
 // Kept in lockstep: any change to the runtime constant requires a matching change here.
 pub(crate) const IMMORTAL_RC: u32 = 0x8000_0000;
+// SHARED_FLAG — mirrors `lin_runtime::string::SHARED_FLAG`: a refcount at or above it belongs to a value
+// reachable from every thread (atomic count) or to an immortal one; both leave the inline fast path.
+pub(crate) const SHARED_FLAG: u32 = 0x4000_0000;
+
+/// What the out-of-line path of an inline refcount sequence does for a count at or above `SHARED_FLAG`.
+#[derive(Clone, Copy)]
+pub(crate) enum SharedSlow<'ctx> {
+    Retain,
+    SealedRelease(Option<inkwell::values::IntValue<'ctx>>),
+    SumNodeRelease(Option<inkwell::values::IntValue<'ctx>>),
+}
 
 use lin_common::tags::MAX_DROP_DEPTH;
 
 impl<'ctx> Codegen<'ctx> {
+    /// Branch on `rc >= SHARED_FLAG`: such a count is atomic or immortal, so the runtime function does
+    /// the retain or release (it is inert for an immortal count) and control continues at `cont`;
+    /// every other count continues at `live` (the plain inline path). The builder is left in the
+    /// shared block's successor-less position; callers position at `live` next.
+    fn route_shared(
+        &mut self,
+        rc: inkwell::values::IntValue<'ctx>,
+        ptr: PointerValue<'ctx>,
+        cont: inkwell::basic_block::BasicBlock<'ctx>,
+        live: inkwell::basic_block::BasicBlock<'ctx>,
+        slow: SharedSlow<'ctx>,
+    ) {
+        let i32_ty = self.context.i32_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let shared_bb = self.context.append_basic_block(llvm_fn, "rc_shared");
+        let flag = i32_ty.const_int(SHARED_FLAG as u64, false);
+        let is_shared = self.builder.int_compare(IntPredicate::UGE, rc, flag, "rc_is_shared");
+        self.builder.conditional_branch(is_shared, shared_bb, live);
+        self.builder.position_at_end(shared_bb);
+        let slow_bb = self.context.append_basic_block(llvm_fn, "rc_shared_slow");
+        let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
+        let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "rc_is_imm");
+        self.builder.conditional_branch(is_imm, cont, slow_bb);
+        self.builder.position_at_end(slow_bb);
+        match slow {
+            SharedSlow::Retain => {
+                let f = self.get_or_declare_fn(
+                    "lin_rc_retain",
+                    self.context.void_type().fn_type(&[self.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
+                );
+                self.builder.call(f, &[ptr.into()], "");
+            }
+            SharedSlow::SealedRelease(d) => {
+                let d = d.unwrap_or_else(|| i32_ty.const_zero());
+                self.builder.call(self.rt.sealed_release_depth, &[ptr.into(), d.into()], "");
+            }
+            SharedSlow::SumNodeRelease(d) => {
+                let d = d.unwrap_or_else(|| i32_ty.const_zero());
+                self.builder.call(self.rt.sumnode_release_depth, &[ptr.into(), d.into()], "");
+            }
+        }
+        self.builder.unconditional_branch(cont);
+    }
+
     // ── Inline RC retain ───────────────────────────────────────────────────────────────────────────
     //
     // Emits the retain body inline (single-instruction inc + IMMORTAL guard) so that LLVM's
@@ -52,10 +107,8 @@ impl<'ctx> Codegen<'ctx> {
         // Load rc @ offset 0, check IMMORTAL_RC.
         self.builder.position_at_end(check_bb);
         let rc = self.builder.load(i32_ty, ptr, "rcret_rc").into_int_value();
-        let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
-        let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "rcret_isimm");
         let inc_bb = self.context.append_basic_block(llvm_fn, "rcret_inc");
-        self.builder.conditional_branch(is_imm, cont_bb, inc_bb);
+        self.route_shared(rc, ptr, cont_bb, inc_bb, SharedSlow::Retain);
 
         // Increment rc.
         self.builder.position_at_end(inc_bb);
@@ -108,10 +161,8 @@ impl<'ctx> Codegen<'ctx> {
 
         // IMMORTAL_RC guard.
         self.builder.position_at_end(chkimm_bb);
-        let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
-        let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "srel_isimm");
         let dec_bb = self.context.append_basic_block(llvm_fn, "srel_dec");
-        self.builder.conditional_branch(is_imm, cont_bb, dec_bb);
+        self.route_shared(rc, ptr, cont_bb, dec_bb, SharedSlow::SealedRelease(None));
 
         // Decrement rc.
         self.builder.position_at_end(dec_bb);
@@ -203,10 +254,10 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(nonnull_bb);
         let rc = self.builder.load(i32_ty, c, "dropC_rc").into_int_value();
         let is_zero = self.builder.int_compare(IntPredicate::EQ, rc, i32_ty.const_zero(), "dropC_rc0");
-        let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
-        let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "dropC_imm");
-        let skip = self.builder.or(is_zero, is_imm, "dropC_skip");
-        self.builder.conditional_branch(skip, next_bb, live_bb);
+        let chk_bb = self.context.append_basic_block(f, "dropC_chk");
+        self.builder.conditional_branch(is_zero, next_bb, chk_bb);
+        self.builder.position_at_end(chk_bb);
+        self.route_shared(rc, c, next_bb, live_bb, SharedSlow::SealedRelease(Some(depth)));
 
         self.builder.position_at_end(live_bb);
         let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "dropC_newrc");
@@ -274,10 +325,10 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(rc_bb);
         let rc = self.builder.load(i32_ty, ptr, "snrel_rc").into_int_value();
         let is_zero = self.builder.int_compare(IntPredicate::EQ, rc, zero32, "snrel_iszero");
-        let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
-        let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "snrel_isimm");
-        let skip = self.builder.or(is_zero, is_imm, "snrel_skip");
-        self.builder.conditional_branch(skip, cont_bb, live_bb);
+        let chk_bb = self.context.append_basic_block(llvm_fn, "snrel_chk");
+        self.builder.conditional_branch(is_zero, cont_bb, chk_bb);
+        self.builder.position_at_end(chk_bb);
+        self.route_shared(rc, ptr, cont_bb, live_bb, SharedSlow::SumNodeRelease(depth));
 
         self.builder.position_at_end(live_bb);
         let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "snrel_new");
@@ -432,10 +483,10 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.position_at_end(nn_bb);
                         let rc = self.builder.load(i32_ty, v, "dropS_rc").into_int_value();
                         let is_zero = self.builder.int_compare(IntPredicate::EQ, rc, i32_ty.const_zero(), "dropS_rc0");
-                        let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
-                        let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "dropS_imm");
-                        let skip = self.builder.or(is_zero, is_imm, "dropS_skip");
-                        self.builder.conditional_branch(skip, next_bb, live_bb);
+                        let chk_bb = self.context.append_basic_block(f, "dropS_chk");
+                        self.builder.conditional_branch(is_zero, next_bb, chk_bb);
+                        self.builder.position_at_end(chk_bb);
+                        self.route_shared(rc, v, next_bb, live_bb, SharedSlow::SumNodeRelease(Some(child_depth)));
 
                         self.builder.position_at_end(live_bb);
                         let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "dropS_newrc");
@@ -607,10 +658,11 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.position_at_end(nonnull_bb);
                     let rc = self.builder.load(i32_ty, c, "drop_rc").into_int_value();
                     let is_zero = self.builder.int_compare(IntPredicate::EQ, rc, i32_ty.const_zero(), "drop_rc0");
-                    let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
-                    let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "drop_imm");
-                    let skip = self.builder.or(is_zero, is_imm, "drop_skip");
-                    self.builder.conditional_branch(skip, next_bb, live_bb);
+                    let chk_bb = self.context.append_basic_block(f, "drop_chk");
+                    self.builder.conditional_branch(is_zero, next_bb, chk_bb);
+                    self.builder.position_at_end(chk_bb);
+                    let shared_depth = self.builder.int_add(depth, i32_ty.const_int(1, false), "drop_shd");
+                    self.route_shared(rc, c, next_bb, live_bb, SharedSlow::SealedRelease(Some(shared_depth)));
 
                     self.builder.position_at_end(live_bb);
                     let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "drop_newrc");

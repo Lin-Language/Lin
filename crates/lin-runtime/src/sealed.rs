@@ -296,11 +296,7 @@ unsafe fn drop_rec(ptr: *mut u8, size: usize, depth: u32) {
                 crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let rc = c as *mut u32;
-            if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-                return;
-            }
-            *rc -= 1;
-            if *rc == 0 {
+            if crate::string::rc_release_raw(rc) {
                 let csize = *((c as *const u32).add(1)) as usize;
                 if depth < crate::sumnode::MAX_DROP_DEPTH {
                     drop_rec(c, csize, depth + 1);
@@ -349,11 +345,7 @@ pub unsafe extern "C" fn lin_sealed_release(ptr: *mut u8, size: usize) {
     // so any Retain/Release the codegen owning model emits on it (RC suppression should remove these
     // in the hot path, but this is defense-in-depth) is a safe no-op. The escape analysis (lin-ir
     // `escape.rs`) is what guarantees such a value never outlives its frame.
-    if *rc >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    *rc -= 1;
-    if *rc == 0 {
+    if crate::string::rc_release_raw(rc) {
         drop_rec(ptr, size, 0);
     }
 }
@@ -430,11 +422,7 @@ pub unsafe extern "C" fn lin_sealed_release_depth(ptr: *mut u8, depth: u32) {
         crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let rc = ptr as *mut u32;
-    if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    *rc -= 1;
-    if *rc == 0 {
+    if crate::string::rc_release_raw(rc) {
         let size = *((ptr as *const u32).add(1)) as usize;
         if depth <= crate::sumnode::MAX_DROP_DEPTH {
             drop_rec(ptr, size, depth);

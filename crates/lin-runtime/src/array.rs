@@ -229,7 +229,7 @@ pub unsafe extern "C" fn lin_array_adopt_contents(src: *mut LinArray, fresh: *mu
     core::mem::swap(&mut (*src).elem_desc, &mut (*fresh).elem_desc);
     core::mem::swap(&mut (*src).elem_named_desc, &mut (*fresh).elem_named_desc);
     lin_array_release(fresh);
-    (*src).refcount += 1;
+    crate::string::rc_retain_raw(src as *mut u32);
     src
 }
 
@@ -243,14 +243,8 @@ pub unsafe extern "C" fn lin_array_release(arr: *mut LinArray) {
     // decremented — they are deep-frozen, shared read-only across threads, and program-lifetime
     // (Frozen<T>, ADR-030). The read-only guard makes retain/release no-ops, so concurrent reads
     // of a frozen graph from N threads never write the refcount → race-free with non-atomic RC.
-    if (*arr).refcount >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    // Zero refcount ⇒ double-release (ownership bug); the decrement below would wrap u32.
-    // Debug/ASan-only guard, no release-build cost.
     debug_assert!((*arr).refcount > 0, "lin_array_release: refcount underflow (double free)");
-    (*arr).refcount -= 1;
-    if (*arr).refcount == 0 {
+    if crate::string::rc_release_raw(arr as *mut u32) {
         lin_array_drop(arr);
     }
 }
@@ -763,9 +757,7 @@ pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut 
             // Already a tagged array (e.g. the result of a filter/map/slice on a sealed array that
             // returned a 0xFF array). Retain and return it as-is — the caller expects a +1 owned
             // tagged LinArray* and the slots are already valid TaggedVal elements.
-            if (*arr).refcount < crate::string::IMMORTAL_RC {
-                (*(arr as *mut LinArray)).refcount += 1;
-            }
+            crate::string::rc_retain_raw(arr as *mut u32);
             arr as *mut LinArray
         }
         _ => {
@@ -3291,9 +3283,7 @@ pub unsafe extern "C-unwind" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: 
         return arr;
     }
     if (*arr).elem_tag == elem_tag || matches!((*arr).elem_tag, 0xFE | 0xFD) {
-        if (*arr).refcount < crate::string::IMMORTAL_RC {
-            (*arr).refcount += 1;
-        }
+        crate::string::rc_retain_raw(arr as *mut u32);
         return arr;
     }
     let len = (*arr).len;

@@ -45,6 +45,39 @@ pub struct LinString {
 /// address space), so a normal string can never be mistaken for immortal.
 pub const IMMORTAL_RC: u32 = 0x8000_0000;
 
+/// Flag bit of a refcount word whose value is reachable from a module global and so from every
+/// thread: the low 30 bits are the count and every change to it is atomic (`rc_retain_raw`,
+/// `rc_release_raw`). Below `SHARED_FLAG` a count is thread-private and plain; at or above
+/// `IMMORTAL_RC` it is frozen and never changed.
+pub const SHARED_FLAG: u32 = 0x4000_0000;
+
+/// Retain through the refcount word at `rc`: plain below `SHARED_FLAG`, atomic for a shared value,
+/// untouched for an immortal one.
+#[inline]
+pub unsafe fn rc_retain_raw(rc: *mut u32) {
+    let v = *rc;
+    if v < SHARED_FLAG {
+        *rc = v + 1;
+    } else if v < IMMORTAL_RC {
+        std::sync::atomic::AtomicU32::from_ptr(rc).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Release through the refcount word at `rc`; true when this was the last reference and the caller
+/// must free. Zero and immortal words are inert.
+#[inline]
+pub unsafe fn rc_release_raw(rc: *mut u32) -> bool {
+    let v = *rc;
+    if v == 0 || v >= IMMORTAL_RC {
+        false
+    } else if v < SHARED_FLAG {
+        *rc = v - 1;
+        v == 1
+    } else {
+        std::sync::atomic::AtomicU32::from_ptr(rc).fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == SHARED_FLAG + 1
+    }
+}
+
 /// A fast, non-cryptographic hasher for INTERNAL runtime caches keyed by unique pointers / small
 /// ints (the literal-intern cache, descriptor memos). The standard library's default hasher is
 /// SipHash — cryptographic-grade, there to defend a `HashMap` against adversarial key collisions —
@@ -214,10 +247,7 @@ pub unsafe fn lin_string_inc_ref(s: *mut LinString) {
     if s.is_null() {
         return;
     }
-    if (*s).refcount >= IMMORTAL_RC {
-        return;
-    }
-    (*s).refcount += 1;
+    rc_retain_raw(s as *mut u32);
 }
 
 /// Return a cached, immortal `LinString` for the bytes at `data` with length `len`. First call for
@@ -466,15 +496,8 @@ pub unsafe extern "C" fn lin_string_release(s: *mut LinString) {
     // decremented — they are shared, allocated once, and outlive every container that borrows
     // them. Return before the underflow assert and the decrement. Single predictable branch on
     // the hot release path (the sentinel comparison); ordinary strings fall through unchanged.
-    if (*s).refcount >= IMMORTAL_RC {
-        return;
-    }
-    // A zero refcount here means a double-release (ownership bug in codegen/lowering): the
-    // next decrement would wrap u32 and leak instead of freeing. Catch it in debug/ASan
-    // builds; release builds keep the original (silent) behaviour to avoid a runtime cost.
     debug_assert!((*s).refcount > 0, "lin_string_release: refcount underflow (double free)");
-    (*s).refcount -= 1;
-    if (*s).refcount == 0 {
+    if rc_release_raw(s as *mut u32) {
         lin_string_free(s);
     }
 }
