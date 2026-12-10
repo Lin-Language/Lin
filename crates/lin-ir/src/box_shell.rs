@@ -286,7 +286,7 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
     // does not own (a parameter and its aliases) is `CloneBox`ed first, as is every non-owned incoming of a phi. So a
     // parameter, or a phi of one, comes back as a NEW box; the caller's shell can only come back through a call or
     // intrinsic that forwards its argument (`via_call`: such a result and its `Copy` / `Bind` / shell-to-shell `Coerce`
-    // aliases).
+    // aliases, phis over it and same-pointer clones of it).
     let mut via_call: HashSet<Temp> = HashSet::new();
     loop {
         let before = via_call.len();
@@ -299,6 +299,13 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
                     via_call.insert(*dst);
                 }
                 Instruction::Coerce { dst, src, from_ty, to_ty } if via_call.contains(src) && can_be_shell(from_ty) && can_be_shell(to_ty) => {
+                    via_call.insert(*dst);
+                }
+                // a phi of a forwarded result (`if c then ext(p) else fresh()`), and a clone that forwards the same pointer
+                Instruction::Phi { dst, incomings, .. } if incomings.iter().any(|(t, _)| via_call.contains(t)) => {
+                    via_call.insert(*dst);
+                }
+                Instruction::CloneBox { dst, src, .. } if via_call.contains(src) && !is_tagged_box(f, *src) => {
                     via_call.insert(*dst);
                 }
                 _ => {}

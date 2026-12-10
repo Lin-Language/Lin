@@ -2501,9 +2501,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
-                if let Some(_) = sum_box {
+                if sum_box.is_some() {
                     builder.sum_scrut_box.remove(&raw);
-                } else {
                 }
                 return r;
             }
@@ -2812,7 +2811,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             //     adds a `lin_tagged_retain` on the array branch so both branches are retain-
             //     style) store via `lin_object_set`, which RETAINS the inner ⇒ no consume.
             // A concrete heap value is consumed by every store regardless of this flag.
-            let _ = matches!(obj_ty, Type::Array(_) | Type::FixedArray(_));
             // UNBOXED SUM TYPE (#194): a `Shape[]` / `(Shape | Null)[]` is a BOXED array (the element
             // slot is the dynamic Json wildcard, see the MakeArray lowering), but a sum-typed VALUE is
             // a raw `*SumNode` (or nullable one) — not a `TaggedVal*`. Storing it raw made the array
@@ -2849,8 +2847,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // per-field retains). A `transfer_into_container` Retain here would add a reference the
             // array never holds → a per-set leak of the source struct (ASan-confirmed once the
             // materialization crash was fixed). Skip the transfer for this case too.
-            let _ = is_sealed_scalar_repr(&val_ty) && !is_sealed_scalar_array(&obj_ty);
-            let _ = index_set_source_stays_owned(&obj_ty, &val_ty);
             // Unlike the read path (which is positive-only since ADR-XXX), writes preserve
             // negative-index wrap semantics: `arr[-1] = x` stores to the last element.
             // Only set nonneg when the key is a provably-nonneg range IV — never unconditionally.
