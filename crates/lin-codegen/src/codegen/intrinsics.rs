@@ -422,6 +422,19 @@ impl<'ctx> Codegen<'ctx> {
                         } else if elem_is_raw_nr {
                             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                             self.box_nullable_record(elem.into_pointer_value(), llvm_fn)
+                        } else if elem_is_fresh_box
+                            && elem.is_pointer_value()
+                            && Self::sealed_fields(&elem_ty).is_some()
+                            && !matches!(elem_repr, Some(lin_ir::repr::Repr::Boxed(_)))
+                            && (matches!(&arr_ty, Type::TypeVar(_))
+                                || matches!(&arr_ty, Type::Array(e) if matches!(**e, Type::TypeVar(_))))
+                        {
+                            // A sealed record pushed into a Json/AnyVal array (`groupBy`'s
+                            // `push(group, item)`, `group` an AnyVal from `lin_map_get_or_insert_array`):
+                            // wrap it O(1) as TAG_RECORD, the same box the sealed→AnyVal Coerce uses
+                            // (Stage 6a), instead of materialising an O(fields) LinMap per push.
+                            self.builder.call(self.rt.box_record, &[elem.into()], "boxrec")
+                                .try_as_basic_value().unwrap_basic()
                         } else if elem_is_fresh_box {
                             self.box_value(elem, &elem_ty)
                         } else { elem };
