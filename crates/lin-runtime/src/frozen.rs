@@ -381,9 +381,15 @@ unsafe fn freeze_payload(tag: u8, payload: u64) {
         // exists to prevent). Recurse into its heap fields via the type's descriptor.
         TAG_RECORD => freeze_sealed(payload as *mut u8),
         TAG_SUMNODE => crate::sumnode::lin_sumnode_freeze(payload as *mut u8),
-        // A closure held inside a frozen graph stays as it is (`frozen()` is unchanged); a module
-        // global being made immortal seals it, since several threads may call it concurrently.
-        TAG_FUNCTION if KEEP_LAYOUT.with(|k| k.get()) && payload != 0 => immortalize_closure(payload as *mut u8),
+        // A closure in a graph shared across threads must be sealed too: a thread reading it would
+        // otherwise retain/release a mortal count (a non-atomic race, or an underflow that frees it
+        // under the other readers). Its captures are sealed in place without repacking arrays, as
+        // for a module global, since the closure's env may be shared with live mutable owners.
+        TAG_FUNCTION if payload != 0 => {
+            let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+            immortalize_closure(payload as *mut u8);
+            KEEP_LAYOUT.with(|k| k.set(prev));
+        }
         _ => {} // scalars; opaque atomic handles (Shared/BigInt/Decimal) are already immortal-safe
     }
 }
