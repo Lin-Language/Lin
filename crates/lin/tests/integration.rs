@@ -40978,6 +40978,9 @@ print(toString(a[0]["rest"]["v"]))
 }
 
 /// `hash`, `keys`, `merge`, `omit` and `mapValues` over sum-array elements viewed as `AnyVal` objects (#591).
+/// The element is narrowed to the map type with `match ... is Obj` before the typed map ops: an `AnyVal` read
+/// does not flow into a typed map implicitly (ADR-143/ADR-055). The narrowed value is the same sum-node
+/// payload, so every op below runs over exactly the runtime shape #591 covers.
 #[test]
 fn test_sum_array_elements_through_hash_keys_merge_omit_map_values() {
     let src = r##"import { print } from "std/io"
@@ -40989,6 +40992,7 @@ import { hash } from "std/encoding"
 type Circle = { "k": "c", "r": Float64 }
 type Rect = { "k": "r", "w": Float64, "h": Float64 }
 type Shape = Circle | Rect
+type Obj = { String: AnyVal }
 val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
 val a: Shape[] = []
 val b: Shape[] = []
@@ -40999,27 +41003,38 @@ range(0, 4).for(i =>
 print(toString(hash(a) == hash(b)))
 print(toString(hash(a[1]) == hash(b[1])))
 print(toString(hash(a[1]) == hash(b[2])))
+print(toString(hash(a[0]) == hash(a[2])))
+print(hash(a[1]))
 val v: AnyVal = a
-val e0: { String: AnyVal } = v[1]
+val raw = v[1]
+val empty: Obj = {}
+val e0 = match raw
+  is Obj => raw
+  else => empty
+print(toString(hash(a[1]) == hash(e0)))
 print(toString(keys(e0)))
 val m = merge(e0, { "extra": 1 })
 print(toString(m))
 print(toString(omit(e0, ["k"])))
 print(toString(mapValues(e0, x => toString(x))))
 "##;
+    // A circle and a rectangle hash differently, equal values hash equally whatever the storage, and the
+    // key is the value itself (not an address). Run both plain and, when available, under ASan.
+    let expected = vec![
+        r##"true"##,
+        r##"true"##,
+        r##"false"##,
+        r##"false"##,
+        r##"o:{h:F:2,k:s:r,w:F:1}"##,
+        r##"true"##,
+        r##"["k", "w", "h"]"##,
+        r##"{"k": "r", "w": 1.0, "h": 2.0, "extra": 1}"##,
+        r##"{"w": 1.0, "h": 2.0}"##,
+        r##"{"k": "r", "w": "1.0", "h": "2.0"}"##,
+    ];
+    assert_eq!(run(src), expected);
     if let Some(output) = run_rc_insert(src, true) {
-        assert_eq!(
-            output,
-            vec![
-            r##"true"##,
-            r##"true"##,
-            r##"true"##,
-            r##"["k", "w", "h"]"##,
-            r##"{"k": "r", "w": 1.0, "h": 2.0, "extra": 1}"##,
-            r##"{"w": 1.0, "h": 2.0}"##,
-            r##"{"k": "r", "w": "1.0", "h": "2.0"}"##,
-            ]
-        );
+        assert_eq!(output, expected);
     }
 }
 
