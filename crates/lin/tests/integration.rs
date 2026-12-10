@@ -29630,6 +29630,34 @@ print(opN(null))
     assert_eq!(output, vec!["2003", "2003", "1002", "1002", "9", "0"]);
 }
 
+/// #654: narrowing an `Ex` to the sub-union `Op` re-projects the node into `Op`'s layout, whose `Ex`-typed child
+/// slots are projected fresh (+1) and then retained by the new node; the projector's own reference was never
+/// dropped, so every narrowing leaked the children. Checked under the ASan leak detector and by live-allocation
+/// count (the count must not grow with the number of narrowings).
+#[test]
+fn test_recursive_sub_union_narrowing_does_not_leak_children() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, reduce }} from "std/iter"
+{SUB_UNION_163_PRELUDE}val opS = (o: Op): Int32 => match o
+  is Neg => 1000 + ev(o["x"])
+  is Add => 2000 + ev(o["l"])
+val route = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  else => opS(e)
+val t: Ex = {{ "k": "add", "l": {{ "k": "num", "v": 3 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }} }}
+print(range(0, {n}).reduce(0, (acc, i) => acc + route(t)))
+"#);
+    if let Some(output) = run_asan_case(&prog(3), true, true) {
+        assert_eq!(output, vec!["6009"]);
+    }
+    if let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(60), "sub_union_narrow_a"),
+        live_allocs_with_leak_runtime(&prog(120), "sub_union_narrow_b"),
+    ) {
+        assert_eq!(a, b, "live allocations grow with the number of narrowings ({a} -> {b})");
+    }
+}
+
 #[test]
 fn test_recursive_sub_union_narrowed_merge_and_nested_match() {
     // #163: a narrowed sub-union value flowing into a match / if MERGE (`else => e` into an

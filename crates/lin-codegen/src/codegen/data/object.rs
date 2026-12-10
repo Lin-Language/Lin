@@ -2394,6 +2394,9 @@ impl<'ctx> Codegen<'ctx> {
             // Fresh +1 nullable-record projections (ADR-101): `sumnode_construct` retains every
             // heap field it stores, so the projector releases its own reference after the build.
             let mut fresh_records: Vec<BasicValueEnum<'ctx>> = Vec::new();
+            // A child of ANOTHER sum type (an `Ex` slot of a sub-union `Op`) is projected fresh +1 by
+            // `unbox_tagged_val_to_type`, and `sumnode_construct` retains what it stores: drop the projector's own.
+            let mut fresh_sums: Vec<BasicValueEnum<'ctx>> = Vec::new();
             let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type)> = {
                 let mut v = Vec::new();
                 v.push((disc_key.clone(), self.compile_string_lit(disc_val), Type::StrLit(disc_val.clone())));
@@ -2465,7 +2468,11 @@ impl<'ctx> Codegen<'ctx> {
                         fresh_records.push(child);
                         child
                     } else {
-                        self.unbox_tagged_val_to_type(tagged, fty)
+                        let child = self.unbox_tagged_val_to_type(tagged, fty);
+                        if Self::is_sum_type(fty) || Self::nullable_sum_type(fty).is_some() {
+                            fresh_sums.push(child);
+                        }
+                        child
                     };
                     v.push((k.clone(), val, fty.clone()));
                 }
@@ -2479,6 +2486,15 @@ impl<'ctx> Codegen<'ctx> {
                 );
                 for r in fresh_records {
                     self.builder.call(rel, &[r.into()], "");
+                }
+            }
+            if !fresh_sums.is_empty() {
+                let rel = self.get_or_declare_fn(
+                    "lin_sumnode_release_self",
+                    self.context.void_type().fn_type(&[ptr_ty.into()], false),
+                );
+                for c in fresh_sums {
+                    self.builder.call(rel, &[c.into()], "");
                 }
             }
             let pred = self.builder.get_insert_block().unwrap();
