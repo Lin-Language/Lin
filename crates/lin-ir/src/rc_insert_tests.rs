@@ -2050,3 +2050,64 @@ fn a_guarded_shell_free_against_a_merge_of_fresh_clones_is_taken() {
     }
     assert_exact_clean(&f);
 }
+
+/// Stage 10i: a stream TERMINAL's boxed outcome is an owned +1 of the caller's even though its stream argument
+/// is itself a boxed union (`lin_stream_reduce` returns a fresh error box, the value its reducer returned, or
+/// the `init` accumulator it CONSUMED -- never the stream or the closure). So the outcome, the stream and the
+/// closure are all the pass's: each is released once after its last use, the consumed accumulator moves, and
+/// nothing is retained.
+#[test]
+fn a_stream_reduce_result_is_owned_and_its_stream_and_closure_are_taken() {
+    let stream = Type::Stream(Box::new(Type::Str));
+    let fun = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
+    let f = run_one(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::CallIntrinsic { dst: Temp(0), intrinsic: Intrinsic::StreamStdin, args: vec![], ret_ty: stream.clone() },
+                Instruction::MakeClosure { dst: Temp(1), func: FuncId(9), captures: vec![], capture_kinds: vec![], ret_ty: Type::Null },
+                Instruction::Call { dst: Temp(2), callee: CallTarget::Direct(FuncId(3)), args: vec![], ret_ty: Type::Str },
+                Instruction::CallIntrinsic { dst: Temp(3), intrinsic: Intrinsic::StreamReduce, args: vec![Temp(0), Temp(2), Temp(1)], ret_ty: any_val() },
+            ],
+            Terminator::Return(None),
+        )],
+        vec![],
+        vec![(Temp(0), stream), (Temp(1), fun), (Temp(2), Type::Str), (Temp(3), any_val())],
+        Type::Null,
+    ));
+    for t in [0, 1, 2, 3] {
+        assert!(f.rc_taken.contains(&Temp(t)), "t{t} not taken:\n{f:#?}");
+    }
+    // the stream, the closure and the outcome are released; the accumulator's token moves into the call
+    assert_eq!((count(&f, true), count(&f, false)), (0, 3), "{f:#?}");
+    assert_exact_clean(&f);
+}
+
+/// Stage 10i: a boxed union handed to a runtime symbol audited to only READ it
+/// (`RUNTIME_BORROWS_UNION_ARGS`, here `lin_decimal_cmp`) is a BORROW, so the class is the pass's and is
+/// released once after its last use; an unaudited symbol leaves it to the lowerer's hand-placed RC.
+#[test]
+fn a_union_argument_of_an_audited_runtime_symbol_is_a_borrow() {
+    let call = |name: &str| {
+        run_one(func(
+            vec![blk(
+                0,
+                vec![
+                    Instruction::Call { dst: Temp(0), callee: CallTarget::Direct(FuncId(3)), args: vec![], ret_ty: any_val() },
+                    Instruction::Call { dst: Temp(1), callee: CallTarget::Named(name.to_string()), args: vec![Temp(0), Temp(0)], ret_ty: Type::Int32 },
+                ],
+                Terminator::Return(None),
+            )],
+            vec![],
+            vec![(Temp(0), any_val()), (Temp(1), Type::Int32)],
+            Type::Null,
+        ))
+    };
+    let audited = call("lin_decimal_cmp");
+    assert!(audited.rc_taken.contains(&Temp(0)), "the operand of an audited symbol is not taken:\n{audited:#?}");
+    assert_eq!((count(&audited, true), count(&audited, false)), (0, 1), "{audited:#?}");
+    assert_exact_clean(&audited);
+    let unaudited = call("lin_not_audited_symbol");
+    assert!(!unaudited.rc_taken.contains(&Temp(0)), "an unaudited symbol's operand must stay with the lowerer:\n{unaudited:#?}");
+    assert_eq!((count(&unaudited, true), count(&unaudited, false)), (0, 0), "{unaudited:#?}");
+}

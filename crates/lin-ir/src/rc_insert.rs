@@ -699,6 +699,32 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
     }
 }
 
+/// Intrinsics whose `Own` result is a reference of the FUNCTION's own even though an argument of theirs is a
+/// boxed union: the result is a fresh allocation, or the box of an argument the intrinsic CONSUMES (an `Own`
+/// parameter, whose token moved into the call), never the box of one it only borrows. Each was read in
+/// `lin-runtime/src/stream.rs`:
+///
+/// * the adapters `StreamSliding`, `StreamPairwise`, `StreamIntersperse`, `StreamZipWith` and `StreamDedup`
+///   return `StreamBox::new_boxed` on every path, having taken their own reference to what they keep
+///   (`own_upstream` retains the upstream box, `lin_tagged_clone` the boxed separator / array, `retain_closure`
+///   the closure);
+/// * the terminals `StreamFind`, `StreamSome`, `StreamEvery` and `StreamWhile` return `make_error_tagged`, a
+///   cached `lin_box_bool` static (immortal: release is a no-op), null, or -- for `find` -- the item
+///   `pull_tagged` handed over as an owned +1. None of those is an argument's box;
+/// * `StreamReduce` returns `make_error_tagged`, the value its reducer closure returned (adopted as an owned
+///   +1), or, for an empty stream, the `init` accumulator it was given. `init` is its one `Own` parameter
+///   (`intrinsic_conventions`), so that reference is the caller's token moved in and handed straight back:
+///   exactly one reference either way.
+///
+/// This is deliberately NOT `box_shell::allocates_fresh_result`, whose question is pointer identity (it decides
+/// the caller's `*IfDistinct` shell-free guards, where being conservative only costs a pointer comparison).
+/// `StreamReduce` can hand an argument's pointer back, so it must stay out of that list while still being an
+/// owned reference here.
+fn result_is_own_reference(i: &Intrinsic) -> bool {
+    use Intrinsic::*;
+    matches!(i, StreamSliding | StreamPairwise | StreamIntersperse | StreamZipWith | StreamDedup | StreamFind | StreamSome | StreamEvery | StreamWhile | StreamReduce)
+}
+
 fn freeze_def(func: &LinFunction, args: &[Temp]) -> Def {
     let Some(&a) = args.first() else { return Def::Unknown("freeze") };
     match crate::box_shell::freeze_result(&ty_of(func, a), &func.repr_of(a)) {
@@ -1333,7 +1359,9 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
                 // reference (the result is an alias box, not an owner)
                 Some(Convention::Own)
                     if !matches!(intrinsic, Intrinsic::BoxStr | Intrinsic::BoxArray | Intrinsic::BoxObject | Intrinsic::BoxFunction)
-                        && (crate::box_shell::allocates_fresh_result(intrinsic) || !args.iter().any(|a| is_union(func, *a))) =>
+                        && (crate::box_shell::allocates_fresh_result(intrinsic)
+                            || !args.iter().any(|a| is_union(func, *a))
+                            || result_is_own_reference(intrinsic)) =>
                 {
                     Def::Owned
                 }
@@ -1554,6 +1582,58 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_fs_write_json",
     "lin_fs_write_json_compact",
     "lin_http_fetch_with",
+    // The CSV stream adapters (`stream.rs`): each takes its upstream with `own_upstream`, which RETAINS its own
+    // reference (`lin_stream_retain_box`) and leaves the caller's box alone, and reads the projection's column
+    // array without freeing it ("we read from the boxed array but do NOT free it (caller owns it)").
+    "lin_stream_csv_rows",
+    "lin_stream_csv_records",
+    "lin_stream_csv_records_projected",
+    // `lin_array_elem_sort_cmp` (tagged.rs) reads the key array's header and two of its elements through
+    // `array_elem_as_tagged` (a copy of the in-place element, no RC change) and compares them with the
+    // read-only `lin_tagged_sort_cmp`: no retain, no release, nothing stored.
+    "lin_array_elem_sort_cmp",
+    // `lin_immortalize` (frozen.rs) seals the value's refcount in place (and a closure's captured env): it takes
+    // no reference, frees nothing and stores nothing. The sealed count makes every later retain / release of the
+    // value a no-op, so the class's own accounting stays balanced whoever placed it.
+    "lin_immortalize",
+    // The `Decimal` / `BigInt` operators (decimal.rs, bignum.rs): every one of them reads its operands through
+    // `borrow`, which checks the tag and copies (`Decimal`) or reborrows (`BigInt`) the payload behind the box,
+    // and returns a new `DecimalBox` / `BigNumBox`, a new string, a scalar or `make_error_tagged`. No retain, no
+    // release, nothing stored (the `lin_tagged_release` calls in those files are all in their `#[test]` modules).
+    "lin_decimal_add",
+    "lin_decimal_sub",
+    "lin_decimal_mul",
+    "lin_decimal_div",
+    "lin_decimal_pow",
+    "lin_decimal_neg",
+    "lin_decimal_abs",
+    "lin_decimal_round",
+    "lin_decimal_set_scale",
+    "lin_decimal_scale",
+    "lin_decimal_cmp",
+    "lin_decimal_to_string",
+    "lin_decimal_to_int64",
+    "lin_decimal_to_float64",
+    "lin_bignum_add",
+    "lin_bignum_sub",
+    "lin_bignum_mul",
+    "lin_bignum_div",
+    "lin_bignum_mod",
+    "lin_bignum_pow",
+    "lin_bignum_modpow",
+    "lin_bignum_neg",
+    "lin_bignum_abs",
+    "lin_bignum_cmp",
+    "lin_bignum_sign",
+    "lin_bignum_to_string",
+    "lin_bignum_to_int64",
+    "lin_bignum_to_float64",
+    // `lin_jq_query` (jq.rs) and `lin_yaml_stringify` / `lin_yaml_stringify_all` (yaml.rs) read their input with
+    // `tagged_to_json`, which walks the value and only releases the temporaries it made itself
+    // (`box_field_value`, `dynamic_to_map`), and build a new value / string or `make_error_tagged`.
+    "lin_jq_query",
+    "lin_yaml_stringify",
+    "lin_yaml_stringify_all",
 ];
 
 fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &Cx) -> Use {

@@ -53338,3 +53338,128 @@ range(0, {n}).for(i =>
     };
     assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): boxed variant field leaks its sum operand");
 }
+
+// Stage 9 (ADR-126): `rc_insert` owns the result of a stream TERMINAL whose boxed `U | Error` outcome is
+// produced while the stream and the reducer closure are still live. `lin_stream_reduce` returns
+// `make_error_tagged`, the value its reducer returned, or -- for an empty stream -- the `init` accumulator it
+// consumed; never the stream's or the closure's box. Until the pass modelled that, the result counted as an
+// unmanaged borrowed read of its arguments, so the stream, the closure AND the outcome were all left to the
+// lowerer's hand-placed RC (12 exact-leaks in `stdlib/csv.test.lin` with `LIN_NO_LOWERER_RC=1`).
+#[test]
+fn test_stream_reduce_outcome_and_its_stream_are_owned_per_iteration() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, count, take, reduce }} from "std/iter"
+
+val joined = (k: Int32): String =>
+  val outcome = count(0).take(k).reduce("", (acc, x) => if acc == "" then "${{x}}" else "${{acc}}-${{x}}")
+  match outcome
+    is Error => "ERR"
+    else => outcome
+var t = 0
+range(0, {n}).for(i =>
+  t = t + (if joined(4) == "0-1-2-3" then 1 else 0)
+)
+print(t)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("sreduce_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("sreduce_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// Stage 9 (ADR-126): the boxed union result of a stream intrinsic that only BORROWS its stream and closure
+// (`find` -> `T | Null | Error`, `some` / `every` -> `Boolean | Error`) is an owned +1 of the caller's: the
+// runtime returns `make_error_tagged`, a cached `lin_box_bool` static, null, or the item it pulled (owned +1).
+#[test]
+fn test_stream_find_and_some_union_results_are_owned_per_iteration() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, count, take, find, some, every }} from "std/iter"
+
+val probe = (k: Int32): String =>
+  val hit = count(0).take(k).find(x => x > 2)
+  val any = count(0).take(k).some(x => x > 1)
+  val all = count(0).take(k).every(x => x >= 0)
+  "${{hit}}/${{any}}/${{all}}"
+var t = 0
+range(0, {n}).for(i =>
+  t = t + (if probe(5) == "3/true/true" then 1 else 0)
+)
+print(t)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("sfind_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("sfind_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// Stage 9 (ADR-126): a boxed union handed to a runtime FFI symbol audited to only READ it
+// (`rc_insert::RUNTIME_BORROWS_UNION_ARGS`): the `Decimal` / `BigInt` operators read their operands through
+// `borrow` and return a new box, and `sortBy`'s key comparison (`lin_array_elem_sort_cmp`) only reads the key
+// array. The operand classes are the pass's, with or without the lowerer's RC.
+#[test]
+fn test_union_arguments_of_audited_runtime_symbols_do_not_leak() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ sortBy }} from "std/array"
+import {{ decimal, add, mul, cmp, toString }} from "std/decimal"
+import {{ parseBigInt, add as badd, mul as bmul, cmp as bcmp, toString as btoString }} from "std/bignum"
+
+val money = (i: Int32): String =>
+  val a = decimal("1.25")
+  val b = decimal("2.50")
+  match a
+    is Error => "ERR"
+    else =>
+      match b
+        is Error => "ERR"
+        else => "${{toString(add(a, b))}}:${{cmp(mul(a, b), a)}}"
+
+val big = (i: Int32): String =>
+  val a = parseBigInt("123456789012345678901234567890")
+  val b = parseBigInt("987654321")
+  match a
+    is Error => "ERR"
+    else =>
+      match b
+        is Error => "ERR"
+        else => "${{bcmp(badd(a, b), a)}}:${{bcmp(bmul(a, b), a)}}"
+
+var t = 0
+range(0, {n}).for(i =>
+  val keyed = sortBy([{{ "k": "c${{i}}" }}, {{ "k": "a" }}, {{ "k": "b" }}], r => r["k"])
+  t = t + (if money(i) == "3.75:1" then 1 else 0) + (if big(i) == "1:1" then 1 else 0) + (if keyed[0]["k"] == "a" then 1 else 0)
+)
+print(t)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("ffiunion_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("ffiunion_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
