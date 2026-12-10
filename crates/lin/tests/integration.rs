@@ -47,17 +47,12 @@ fn stripped_runtime_lib() -> Option<&'static Path> {
             if !canonical.exists() {
                 return None;
             }
-            let stripped = workspace_root().join("target/debug/liblin_runtime.stripped.a");
-
-            // Rebuild the stripped copy if missing or older than the canonical archive (so a
-            // freshly rebuilt runtime is always reflected). Both checks are best-effort.
-            let needs_rebuild = match (fs::metadata(&stripped), fs::metadata(&canonical)) {
-                (Ok(s), Ok(c)) => match (s.modified(), c.modified()) {
-                    (Ok(sm), Ok(cm)) => sm < cm,
-                    _ => true,
-                },
-                _ => true,
-            };
+            // Keyed on the canonical archive's size and mtime, so a copy stripped from an older
+            // archive (e.g. one restored from a build cache with a newer mtime) is never reused.
+            let meta = fs::metadata(&canonical).ok()?;
+            let stamp = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+            let stripped = workspace_root().join(format!("target/debug/liblin_runtime.stripped.{}.{}.a", meta.len(), stamp));
+            let needs_rebuild = !stripped.exists();
 
             if needs_rebuild {
                 // Build into a process-unique temp, then atomically rename into place. This keeps
