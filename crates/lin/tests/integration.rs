@@ -4904,9 +4904,8 @@ print(toString(f(21)))
 
 #[test]
 fn test_imported_generic_forwards_callback_to_sibling_generic() {
-    // Regression: an exported generic that forwards its callback parameter to a sibling
-    // generic whose body builds a closure over that callback failed to build when called
-    // from another module (LLVM verifier error: return type mismatch in the specialisation).
+    // An exported generic that forwards its callback to a sibling generic whose body closes over
+    // that callback builds and runs when called from another module.
     let dir = std::env::temp_dir().join(format!("lin_fwdcb_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("lib.lin"),
@@ -4929,9 +4928,8 @@ print(toString(countMatching(["a", "b", "a"], s => s == "a")))
 
 #[test]
 fn test_imported_generic_self_tail_call_swapping_callbacks() {
-    // Regression: an exported generic that tail-calls ITSELF with its callbacks swapped
-    // failed to build from another module (LLVM verifier error: PHI operand type mismatch),
-    // because the re-homed self-reference stayed a call to the boxed original.
+    // An exported generic that tail-calls itself with its callbacks swapped builds and runs
+    // when called from another module.
     let dir = std::env::temp_dir().join(format!("lin_swapcb_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("lib.lin"),
@@ -4945,6 +4943,26 @@ print(toString(go(x => x + 1, x => x * 2, 3, 1)))
     let output = run(&main);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(output, vec!["5"]);
+}
+
+#[test]
+fn test_imported_polymorphic_recursion_stays_boxed_without_budget_warning() {
+    // An imported generic that recurses at a strictly larger type is not specialised level by
+    // level: it builds without the specialization-budget warning.
+    let dir = std::env::temp_dir().join(format!("lin_polyrec_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"),
+        "export val nest = <T>(x: T, n: Int32): Int32 =>\n  \
+           if n <= 0 then 0 else 1 + nest([x], n - 1)\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ nest }} from "{}/lib"
+print(toString(nest(1, 4)))
+"#, dir.to_str().unwrap());
+    let (stderr, out) = run_with_spec_budget(&main, "50");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!stderr.contains("specialization budget"), "unexpected budget warning:\n{}", stderr);
+    assert_eq!(out, vec!["4"]);
 }
 
 #[test]

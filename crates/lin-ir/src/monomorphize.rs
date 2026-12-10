@@ -1126,6 +1126,7 @@ fn monomorphize_inner(
         budget: specialization_budget(),
         imports,
         replaced,
+        drain_ctx: None,
         rehomed_imports: Vec::new(),
         rehomed_intrinsics: HashMap::new(),
         rehome_binding_cache: HashMap::new(),
@@ -1211,7 +1212,9 @@ fn monomorphize_inner(
         };
         state.current_source = Some(generic_slot);
         state.current_origin = origin.clone();
+        state.drain_ctx = Some((generic_slot, subs.clone()));
         rewrite_expr(&mut func, &mut state);
+        state.drain_ctx = None;
         state.current_source = None;
         state.current_origin = None;
         state.lenient_json = module_lenient;
@@ -1910,6 +1913,25 @@ fn rehome_free_slot(
     }
 }
 
+/// The body of `module`'s top-level generic function `name`, unless the name is overloaded
+/// (ADR-074): a by-name lookup could then select the wrong member (re-homing an overloaded
+/// sibling is not supported at all yet, #668).
+fn generic_sibling_fn(module: &TypedModule, name: &str) -> Option<TypedExpr> {
+    let defs = module
+        .statements
+        .iter()
+        .filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name))
+        .count();
+    if defs != 1 {
+        return None;
+    }
+    let func = find_exported_fn(module, name, None)?;
+    match &func {
+        TypedExpr::Function { params, .. } if params.iter().any(|p| mentions_generic_tv(&p.ty)) => Some(func),
+        _ => None,
+    }
+}
+
 /// Mint (deduped) a fresh importer slot for a re-homed import/foreign binding and append the
 /// matching one-binding `TypedStmt::Import`/`ForeignImport` to `rehomed_imports`.
 fn rehome_import_binding(
@@ -1923,29 +1945,41 @@ fn rehome_import_binding(
     if let Some(&s) = state.rehome_binding_cache.get(&key) {
         return Some(s);
     }
+    // A re-homed reference to a sibling that is itself generic must stay a generic call in the
+    // importer so the fixpoint specialises it at this body's concrete types; left as a plain
+    // Named call it would run the boxed original against unboxed arguments. Trusted stdlib
+    // siblings, replaced exports and overloaded names keep their boxed call.
+    let generic_sibling = if foreign
+        || origin_path.starts_with("std/")
+        || state.replaced.get(origin_path).is_some_and(|s| s.contains(name))
+    {
+        None
+    } else {
+        state.imports.get(origin_path).and_then(|m| generic_sibling_fn(m, name))
+    };
+    if generic_sibling.is_some() {
+        let existing = state
+            .generics
+            .iter()
+            .find(|(_, g)| g.name == name && g.origin.as_deref() == Some(origin_path))
+            .map(|(&slot, _)| slot);
+        if let Some(slot) = existing {
+            state.rehome_binding_cache.insert(key, slot);
+            return Some(slot);
+        }
+    }
     let fresh = state.next_slot;
     state.next_slot += 1;
     state.rehome_binding_cache.insert(key, fresh);
     let span = lin_common::Span::dummy();
-    let replaced = state.replaced.get(origin_path).is_some_and(|s| s.contains(name));
-    if !foreign && !replaced && !origin_path.starts_with("std/") {
-        // A re-homed reference to a sibling that is itself generic must stay a generic call in the
-        // importer so the fixpoint specialises it at this body's concrete types; left as a plain
-        // Named call it would run the boxed original against unboxed arguments. Trusted stdlib
-        // siblings keep their boxed call (they are written against that ABI).
-        if let Some(func) = state.imports.get(origin_path).and_then(|m| find_exported_fn(m, name, None)) {
-            if let TypedExpr::Function { params, .. } = &func {
-                if params.iter().any(|p| mentions_generic_tv(&p.ty)) {
-                    let mut m = 0usize;
-                    max_slot_expr(&func, &mut m);
-                    state.next_slot = state.next_slot.max(m + 1);
-                    state.generics.insert(
-                        fresh,
-                        GenericFn { name: name.to_string(), func, origin: Some(origin_path.to_string()) },
-                    );
-                }
-            }
-        }
+    if let Some(func) = generic_sibling {
+        let mut m = 0usize;
+        max_slot_expr(&func, &mut m);
+        state.next_slot = state.next_slot.max(m + 1);
+        state.generics.insert(
+            fresh,
+            GenericFn { name: name.to_string(), func, origin: Some(origin_path.to_string()) },
+        );
     }
     if foreign {
         state.rehomed_imports.push(TypedStmt::ForeignImport {
@@ -2122,6 +2156,8 @@ struct MonoState<'a> {
     imports: &'a HashMap<String, TypedModule>,
     /// ADR-046 test `replace` targets; a replaced sibling must stay a boxed call to the mock.
     replaced: &'a ReplacedExports,
+    /// The generic slot and bindings of the specialisation whose body is being re-monomorphized.
+    drain_ctx: Option<(usize, HashMap<u32, Type>)>,
     /// `TypedStmt::Import`/`ForeignImport` statements synthesised while re-homing cross-module
     /// bodies (sibling/foreign/val bindings of the origin modules), prepended to the module.
     rehomed_imports: Vec<TypedStmt>,
@@ -2752,6 +2788,11 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         // result. (No specialization budget interaction — the boxed original is shared.)
                         state.boxed_fallback_used.insert(gslot);
                         boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
+                    } else if fully_concrete && instantiates_at_larger_type(state, gslot, &subs) {
+                        // Polymorphic recursion: each level would need a strictly larger type, so
+                        // specialising never reaches a fixpoint. Share the boxed original.
+                        state.boxed_fallback_used.insert(gslot);
+                        boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
                     } else if fully_concrete {
                         // Sound to native-specialize (no sealed arg, or a sealed arg through a
                         // projection-style combinator that reads the packed element correctly).
@@ -2950,6 +2991,26 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
             }
         }
     }
+}
+
+/// True when a call inside the specialisation of `gslot` currently being materialised would
+/// instantiate `gslot` itself with a binding that properly contains the current one.
+fn instantiates_at_larger_type(state: &MonoState<'_>, gslot: usize, subs: &HashMap<u32, Type>) -> bool {
+    let Some((cur_slot, cur)) = &state.drain_ctx else { return false };
+    *cur_slot == gslot
+        && subs.iter().any(|(id, new)| cur.get(id).is_some_and(|old| is_proper_subterm(old, new)))
+}
+
+fn is_proper_subterm(needle: &Type, hay: &Type) -> bool {
+    let children: Vec<&Type> = match hay {
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => vec![t],
+        Type::Opaque(_, ts) | Type::FixedArray(ts) | Type::Union(ts) => ts.iter().collect(),
+        Type::Map { key, value, .. } => vec![key, value],
+        Type::Object { fields, .. } => fields.values().collect(),
+        Type::Function { params, ret, .. } => params.iter().chain(std::iter::once(ret.as_ref())).collect(),
+        _ => return false,
+    };
+    children.into_iter().any(|c| c == needle || is_proper_subterm(needle, c))
 }
 
 /// Seed bindings from the call's EXPECTED result type: only fills type parameters the arguments
