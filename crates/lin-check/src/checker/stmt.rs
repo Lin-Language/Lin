@@ -316,7 +316,10 @@ impl Checker {
                             let pos_ty = if let Type::FixedArray(ref types) = resolved_ty {
                                 types.get(i).cloned().unwrap_or(Type::Never)
                             } else {
-                                elem_ty_inner.clone()
+                                // A bound element is read like `xs[i]`: a bare `Named` sealed-record
+                                // element is unrolled to the record body (#569), the array (and the
+                                // rest slice) keep their type.
+                                self.unroll_named_record_elem(elem_ty_inner.clone())
                             };
                             let slot = match elem {
                                 lin_parse::ast::Pattern::Ident(name, name_span) => {

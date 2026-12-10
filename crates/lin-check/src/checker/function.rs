@@ -401,7 +401,9 @@ impl Checker {
                 let mut typed_elements = Vec::new();
                 let mut nested: Vec<(usize, Pattern, Type)> = Vec::new();
                 for (i, elem) in elements.iter().enumerate() {
-                    let et = elem_ty_at(i);
+                    // Read like `xs[i]`: a bare `Named` sealed-record element is unrolled to the
+                    // record body (#569); the rest slice below keeps the array's element type.
+                    let et = self.unroll_named_record_elem(elem_ty_at(i));
                     let slot = match elem {
                         Pattern::Ident(name, name_span) => {
                             self.check_shadowing(name, *name_span);

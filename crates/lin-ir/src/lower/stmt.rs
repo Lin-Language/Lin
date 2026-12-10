@@ -261,8 +261,10 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             // field's type means the raw nullable struct pointer, so the box was returned and then
             // read as a record (a heap-buffer-overflow). Read it as the `o["k"]` it is, which
             // projects the box into a fresh +1 struct (or null) the binding owns — the same routing
-            // #554 added for a boxed source and #538 for a match pattern.
-            let boxed_record_src = matches!(obj_ty, Type::Object { sealed: false, .. });
+            // #554 added for a boxed source and #538 for a match pattern. Gated on the VALUE's type
+            // (`dobj_ty`), not the annotation (`obj_ty`): `val { next }: { ..unsealed.. } = node`
+            // destructures a sealed `Node` struct, which the borrowed `FieldGet` reads correctly.
+            let boxed_record_src = matches!(dobj_ty, Type::Object { sealed: false, .. });
             for (field_name, binding_slot, field_ty) in fields {
                 if is_map || is_boxed || (boxed_record_src && is_nullable_sealed_record(field_ty)) {
                     let idx = TypedExpr::Index {
