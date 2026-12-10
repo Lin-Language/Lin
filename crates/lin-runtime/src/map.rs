@@ -3,7 +3,7 @@
 //! lookup/insert, in contrast to `LinObject`'s O(n) association-list scan.
 //!
 //! Two key kinds are supported, selected by `LinMap::key_kind`:
-//!   - `KEY_KIND_STRING` (0) — String-keyed: arbitrary string keys. Hash = FNV-1a over bytes.
+//!   - `KEY_KIND_STRING` (0) — String-keyed: arbitrary string keys. Hash = `lin_common::hash::hash_word` over bytes.
 //!   - `KEY_KIND_INT` (1) — Int-keyed: arbitrary i64 integer keys. Hash = folded-multiply mixer.
 //!
 //! ## SwissTable-style control-byte layout (perf spike)
@@ -733,7 +733,7 @@ fn string_hash_word(bytes: &[u8]) -> u64 {
     crate::string::string_hash_word(bytes)
 }
 
-/// FNV-1a hash for String keys. Uses `LinString.hash` cache when available.
+/// Hash word for String keys. Uses `LinString.hash` cache when available.
 #[inline]
 unsafe fn hash_string_key(key: *const LinString) -> u64 {
     if key.is_null() {
