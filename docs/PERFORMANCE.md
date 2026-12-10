@@ -251,7 +251,12 @@ preserve.
   and is why Tier-1 "make the runtime inlinable" bought <2% alone (§5, path-8):
   the *consumer* stays opaque. Devirtualization (this session: `find`/`some`/`every`
   with a named no-capture callback) attacks it directly and measured **2.54×** on
-  the microbench, but the general case is unsolved.
+  the microbench, but the general case is unsolved. Closures over scalar and `String`
+  signatures now also carry a typed entry (`(env, T...) -> R`, closure offset 48,
+  signature id at offset 4): a call whose static function type matches passes raw
+  arguments and skips the argument boxes (a closure array of `(Int64) => Int64`
+  dropped from 2 allocations per call to 0). Anonymous closure bodies still return
+  a boxed result, so a capturing closure keeps one result box per call.
 - **String building had no SSO historically.** Every `LinString` is a heap
   allocation; hot interpolation/concat loops allocate per step. Partially
   addressed this session (immortal small-int `toString` cache, one-pass

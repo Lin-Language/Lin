@@ -4296,8 +4296,8 @@ mod tests {
             let cc = Arc::new(AtomicUsize::new(0));
             let stream = flag_stream(&cc, true);
             // A captured closure with a live env but no capture descriptor cannot be copied.
-            let fake_closure = crate::memory::lin_alloc(48);
-            std::ptr::write_bytes(fake_closure, 0, 48);
+            let fake_closure = crate::memory::lin_alloc(56);
+            std::ptr::write_bytes(fake_closure, 0, 56);
             *(fake_closure.add(16) as *mut *mut u8) = fake_closure; // non-null env, null desc @40
 
             let env_size = 8 + 16usize;
@@ -4314,7 +4314,7 @@ mod tests {
             crate::tagged::lin_tagged_release(stream);
             assert_eq!(cc.load(Ordering::SeqCst), 1);
             crate::memory::lin_cell_free(src_env, env_size);
-            crate::memory::lin_cell_free(fake_closure, 48);
+            crate::memory::lin_cell_free(fake_closure, 56);
             std::alloc::dealloc(desc, layout);
         }
     }

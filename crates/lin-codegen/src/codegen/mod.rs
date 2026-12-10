@@ -2706,6 +2706,55 @@ impl<'ctx> Codegen<'ctx> {
                                             let env_gep = self.builder.struct_gep(cls_ty, cls_ptr_v, 3, "ir_ep");
                                             let env_ptr = self.builder.load(ptr_ty, env_gep, "ir_envp");
 
+                                            // Typed entry: when the callee's static type is concrete over the v1 set,
+                                            // call `(env, T...) -> R` directly if the closure carries the matching
+                                            // signature id; any other closure takes the boxed path below.
+                                            let typed_arm = {
+                                                let arg_tys_now: Vec<Type> = args
+                                                    .iter()
+                                                    .map(|a| func.temp_types.get(a).cloned().unwrap_or(Type::Null))
+                                                    .collect();
+                                                let sig = self.typed_call_sig(&callee_ty, &arg_tys_now, ret_ty).filter(|_| {
+                                                    // Every argument must already have the LLVM type the typed entry takes.
+                                                    let Type::Function { params: cp, ret: cr, .. } = &callee_ty else { return false };
+                                                    let want = self.typed_closure_fn_type(cp, cr).get_param_types();
+                                                    arg_vals.len() == args.len()
+                                                        && want.len() == arg_vals.len() + 1
+                                                        && arg_vals.iter().zip(want.iter().skip(1)).all(|(a, w)| {
+                                                            let w: Option<inkwell::types::BasicTypeEnum> = inkwell::types::BasicTypeEnum::try_from(*w).ok();
+                                                            Self::metadata_value_type(a).is_some() && Self::metadata_value_type(a) == w
+                                                        })
+                                                });
+                                                match sig {
+                                                    Some(k) => {
+                                                        let sig_gep = unsafe { self.builder.gep(
+                                                            self.context.i8_type(), cls_ptr_v, &[i64_ty.const_int(4, false)], "ir_sig_p") };
+                                                        let sig = self.builder.load(self.context.i32_type(), sig_gep, "ir_sig").into_int_value();
+                                                        let is_typed = self.builder.int_compare(
+                                                            inkwell::IntPredicate::EQ, sig, self.context.i32_type().const_int(k as u64, false), "ir_sig_eq");
+                                                        let typed_bb = self.context.append_basic_block(llvm_fn, "cls_typed");
+                                                        let boxed_bb = self.context.append_basic_block(llvm_fn, "cls_boxed");
+                                                        let merge_bb = self.context.append_basic_block(llvm_fn, "cls_merge");
+                                                        self.builder.conditional_branch(is_typed, typed_bb, boxed_bb);
+                                                        self.builder.position_at_end(typed_bb);
+                                                        let tf_gep = unsafe { self.builder.gep(
+                                                            self.context.i8_type(), cls_ptr_v, &[i64_ty.const_int(48, false)], "ir_typed_p") };
+                                                        let tf = self.builder.load(ptr_ty, tf_gep, "ir_typed").into_pointer_value();
+                                                        let Type::Function { params: cparams, ret: cret, .. } = &callee_ty else { unreachable!() };
+                                                        let typed_fn_ty = self.typed_closure_fn_type(cparams, cret);
+                                                        let mut targs: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
+                                                        targs.extend(arg_vals.iter().cloned());
+                                                        let tcall = self.builder.indirect_call(typed_fn_ty, tf, &targs, "ir_typed_call");
+                                                        let tres = tcall.try_as_basic_value().unwrap_basic();
+                                                        let typed_pred = self.builder.get_insert_block().unwrap();
+                                                        self.builder.unconditional_branch(merge_bb);
+                                                        self.builder.position_at_end(boxed_bb);
+                                                        Some((merge_bb, tres, typed_pred))
+                                                    }
+                                                    _ => None,
+                                                }
+                                            };
+
                                             // Uniform boxed closure-call ABI: env_ptr + one boxed
                                             // TaggedVal* (ptr) per argument. EVERY function value
                                             // (capture-less named fn, capturing closure, partial
@@ -2740,7 +2789,7 @@ impl<'ctx> Codegen<'ctx> {
                                                 ptr_ty.fn_type(&fn_param_types, false)
                                             };
                                             let call = self.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind");
-                                            if returns_void {
+                                            let boxed_result: BasicValueEnum = if returns_void {
                                                 self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
                                                 self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
                                                 ptr_ty.const_null().into()
@@ -2754,6 +2803,17 @@ impl<'ctx> Codegen<'ctx> {
                                                     self.free_indirect_ret_shell(boxed, ret_ty);
                                                     r
                                                 }
+                                            };
+                                            match typed_arm {
+                                                Some((merge_bb, tres, typed_pred)) => {
+                                                    let boxed_pred = self.builder.get_insert_block().unwrap();
+                                                    self.builder.unconditional_branch(merge_bb);
+                                                    self.builder.position_at_end(merge_bb);
+                                                    let phi = self.builder.phi(tres.get_type(), "ir_cls_res");
+                                                    phi.add_incoming(&[(&tres, typed_pred), (&boxed_result, boxed_pred)]);
+                                                    phi.as_basic_value()
+                                                }
+                                                None => boxed_result,
                                             }
                                         } else { ptr_ty.const_null().into() }
                                     } else { ptr_ty.const_null().into() }
@@ -3279,7 +3339,7 @@ impl<'ctx> Codegen<'ctx> {
                             };
                             temp_map.insert(*dst, arr);
                         }
-                        Instruction::MakeClosure { dst, func: fid, captures, capture_kinds, ret_ty: _ } => {
+                        Instruction::MakeClosure { dst, func: fid, captures, capture_kinds, ret_ty: closure_ty } => {
                             if let Some(&callee_fn) = ir_fn_to_llvm.get(fid) {
                                 // If this function has default arguments, attach its descriptor
                                 // so an indirect under-arity call fills the omitted defaults.
@@ -3343,6 +3403,16 @@ impl<'ctx> Codegen<'ctx> {
                                         Some(&kinds),
                                     )
                                 };
+                                if let (Some(body), true) = (module.function(*fid), cls.is_pointer_value()) {
+                                    let skip = if captures.is_empty() { 0 } else { 1 };
+                                    let (ptys, declared_ret): (Vec<Type>, Type) = match closure_ty {
+                                        Type::Function { params, ret, .. } => (params.clone(), (**ret).clone()),
+                                        _ => (body.params.iter().skip(skip).map(|(_, t)| t.clone()).collect(), body.ret_ty.clone()),
+                                    };
+                                    if let Some((id, entry)) = self.typed_closure_entry(callee_fn, !captures.is_empty(), &ptys, &declared_ret, &body.params.iter().skip(skip).map(|(_, t)| t.clone()).collect::<Vec<_>>(), &body.ret_ty) {
+                                        self.set_closure_typed_entry(cls.into_pointer_value(), id, entry);
+                                    }
+                                }
                                 temp_map.insert(*dst, cls);
                             }
                         }
