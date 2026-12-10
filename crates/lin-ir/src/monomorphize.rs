@@ -1125,6 +1125,9 @@ fn monomorphize_inner(
         diagnostics: Vec::new(),
         budget: specialization_budget(),
         imports,
+        replaced,
+        drain_key: None,
+        spec_parent: HashMap::new(),
         rehomed_imports: Vec::new(),
         rehomed_intrinsics: HashMap::new(),
         rehome_binding_cache: HashMap::new(),
@@ -1210,7 +1213,9 @@ fn monomorphize_inner(
         };
         state.current_source = Some(generic_slot);
         state.current_origin = origin.clone();
+        state.drain_key = Some(key.clone());
         rewrite_expr(&mut func, &mut state);
+        state.drain_key = None;
         state.current_source = None;
         state.current_origin = None;
         state.lenient_json = module_lenient;
@@ -1909,6 +1914,25 @@ fn rehome_free_slot(
     }
 }
 
+/// The body of `module`'s top-level generic function `name`, unless the name is overloaded
+/// (ADR-074): a by-name lookup could then select the wrong member (re-homing an overloaded
+/// sibling is not supported at all yet, #668).
+fn generic_sibling_fn(module: &TypedModule, name: &str) -> Option<TypedExpr> {
+    let defs = module
+        .statements
+        .iter()
+        .filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name))
+        .count();
+    if defs != 1 {
+        return None;
+    }
+    let func = find_exported_fn(module, name, None)?;
+    match &func {
+        TypedExpr::Function { params, .. } if params.iter().any(|p| mentions_generic_tv(&p.ty)) => Some(func),
+        _ => None,
+    }
+}
+
 /// Mint (deduped) a fresh importer slot for a re-homed import/foreign binding and append the
 /// matching one-binding `TypedStmt::Import`/`ForeignImport` to `rehomed_imports`.
 fn rehome_import_binding(
@@ -1922,10 +1946,43 @@ fn rehome_import_binding(
     if let Some(&s) = state.rehome_binding_cache.get(&key) {
         return Some(s);
     }
+    // A re-homed reference to a sibling that is itself generic must stay a generic call in the
+    // importer so the fixpoint specialises it at this body's concrete types; left as a plain
+    // Named call it would run the boxed original against unboxed arguments. Trusted stdlib
+    // siblings, replaced exports and overloaded names keep their boxed call.
+    let generic_sibling = if foreign
+        || origin_path.starts_with("std/")
+        || state.replaced.get(origin_path).is_some_and(|s| s.contains(name))
+    {
+        None
+    } else {
+        state.imports.get(origin_path).and_then(|m| generic_sibling_fn(m, name))
+    };
+    if generic_sibling.is_some() {
+        let existing = state
+            .generics
+            .iter()
+            .filter(|(_, g)| g.name == name && g.origin.as_deref() == Some(origin_path))
+            .map(|(&slot, _)| slot)
+            .min();
+        if let Some(slot) = existing {
+            state.rehome_binding_cache.insert(key, slot);
+            return Some(slot);
+        }
+    }
     let fresh = state.next_slot;
     state.next_slot += 1;
     state.rehome_binding_cache.insert(key, fresh);
     let span = lin_common::Span::dummy();
+    if let Some(func) = generic_sibling {
+        let mut m = 0usize;
+        max_slot_expr(&func, &mut m);
+        state.next_slot = state.next_slot.max(m + 1);
+        state.generics.insert(
+            fresh,
+            GenericFn { name: name.to_string(), func, origin: Some(origin_path.to_string()) },
+        );
+    }
     if foreign {
         state.rehomed_imports.push(TypedStmt::ForeignImport {
             path: "lin-runtime".to_string(),
@@ -2099,6 +2156,12 @@ struct MonoState<'a> {
     /// Imported TypedModules, keyed by import path — the source of cross-module generic bodies
     /// and the scope used to classify a re-homed body's free references.
     imports: &'a HashMap<String, TypedModule>,
+    /// ADR-046 test `replace` targets; a replaced sibling must stay a boxed call to the mock.
+    replaced: &'a ReplacedExports,
+    /// The specialisation whose body is currently being re-monomorphized.
+    drain_key: Option<SpecKey>,
+    /// The specialisation whose body was being re-monomorphized when each spec was first requested.
+    spec_parent: HashMap<SpecKey, SpecKey>,
     /// `TypedStmt::Import`/`ForeignImport` statements synthesised while re-homing cross-module
     /// bodies (sibling/foreign/val bindings of the origin modules), prepended to the module.
     rehomed_imports: Vec<TypedStmt>,
@@ -2729,6 +2792,11 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         // result. (No specialization budget interaction — the boxed original is shared.)
                         state.boxed_fallback_used.insert(gslot);
                         boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
+                    } else if fully_concrete && instantiates_at_larger_type(state, gslot, &subs) {
+                        // Polymorphic recursion: each level would need a strictly larger type, so
+                        // specialising never reaches a fixpoint. Share the boxed original.
+                        state.boxed_fallback_used.insert(gslot);
+                        boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
                     } else if fully_concrete {
                         // Sound to native-specialize (no sealed arg, or a sealed arg through a
                         // projection-style combinator that reads the packed element correctly).
@@ -2927,6 +2995,43 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
             }
         }
     }
+}
+
+/// True when instantiating `gslot` at `subs` from inside a specialisation whose chain of
+/// requesting specialisations already contains `gslot` at a smaller total type depth. The same
+/// body would then request an ever larger instantiation (polymorphic recursion, direct or
+/// through other generics), so specialising never reaches a fixpoint.
+fn instantiates_at_larger_type(state: &MonoState<'_>, gslot: usize, subs: &HashMap<u32, Type>) -> bool {
+    let new_depth = subs_depth(subs);
+    let mut cur = state.drain_key.as_ref();
+    while let Some(key) = cur {
+        if let Some(info) = state.specs.get(key) {
+            if info.generic_slot == gslot && subs_depth(&info.subs) < new_depth {
+                return true;
+            }
+        }
+        cur = state.spec_parent.get(key);
+    }
+    false
+}
+
+fn subs_depth(subs: &HashMap<u32, Type>) -> usize {
+    subs.values().map(type_depth).sum()
+}
+
+/// Constructor nesting depth. A union is as deep as its deepest member: widening a binding to
+/// `T | Null` is not growth.
+fn type_depth(ty: &Type) -> usize {
+    let children: Vec<&Type> = match ty {
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => vec![t],
+        Type::Opaque(_, ts) | Type::FixedArray(ts) => ts.iter().collect(),
+        Type::Union(ts) => return ts.iter().map(type_depth).max().unwrap_or(0),
+        Type::Map { key, value, .. } => vec![key, value],
+        Type::Object { fields, .. } => fields.values().collect(),
+        Type::Function { params, ret, .. } => params.iter().chain(std::iter::once(ret.as_ref())).collect(),
+        _ => return 0,
+    };
+    1 + children.into_iter().map(type_depth).max().unwrap_or(0)
 }
 
 /// Seed bindings from the call's EXPECTED result type: only fills type parameters the arguments
@@ -3525,6 +3630,9 @@ fn native_spec_slot(
     let callback_keyed = callback_devirt.is_some();
     if callback_keyed {
         state.total_callback_specs += 1;
+    }
+    if let Some(parent) = &state.drain_key {
+        state.spec_parent.insert(key.clone(), parent.clone());
     }
     state.specs.insert(
         key.clone(),

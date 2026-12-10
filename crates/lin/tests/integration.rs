@@ -4903,6 +4903,124 @@ print(toString(f(21)))
 }
 
 #[test]
+fn test_imported_generic_forwards_callback_to_sibling_generic() {
+    // An exported generic that forwards its callback to a sibling generic whose body closes over
+    // that callback builds and runs when called from another module.
+    let dir = std::env::temp_dir().join(format!("lin_fwdcb_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"),
+        "import { reduce } from \"std/iter\"\n\
+         val countIf = <T>(xs: T[], f: (T) => Boolean): Int32 =>\n  \
+           xs.reduce(0, (acc, x) => if f(x) then acc + 1 else acc)\n\
+         export val countMatching = <T>(xs: T[], f: (T) => Boolean): Int32 => countIf(xs, f)\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ countMatching }} from "{}/lib"
+val big = (x: Int32): Boolean => x > 1
+print(toString(countMatching([1, 2, 3], x => x > 1)))
+print(toString(countMatching([1, 2, 3], big)))
+print(toString(countMatching(["a", "b", "a"], s => s == "a")))
+"#, dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["2", "2", "2"]);
+}
+
+#[test]
+fn test_imported_generic_self_tail_call_swapping_callbacks() {
+    // An exported generic that tail-calls itself with its callbacks swapped builds and runs
+    // when called from another module.
+    let dir = std::env::temp_dir().join(format!("lin_swapcb_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"),
+        "export val go = <T>(f: (T) => T, g: (T) => T, n: Int32, acc: T): T =>\n  \
+           if n <= 0 then acc else go(g, f, n - 1, f(acc))\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ go }} from "{}/lib"
+print(toString(go(x => x + 1, x => x * 2, 3, 1)))
+"#, dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["5"]);
+}
+
+#[test]
+fn test_imported_polymorphic_recursion_stays_boxed_without_budget_warning() {
+    // An imported generic that recurses at a strictly larger type is not specialised level by
+    // level: it builds without the specialization-budget warning.
+    let dir = std::env::temp_dir().join(format!("lin_polyrec_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"),
+        "export val nest = <T>(x: T, n: Int32): Int32 =>\n  \
+           if n <= 0 then 0 else 1 + nest([x], n - 1)\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ nest }} from "{}/lib"
+print(toString(nest(1, 4)))
+"#, dir.to_str().unwrap());
+    let (stderr, out) = run_with_spec_budget(&main, "50");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!stderr.contains("specialization budget"), "unexpected budget warning:\n{}", stderr);
+    assert_eq!(out, vec!["4"]);
+}
+
+#[test]
+fn test_imported_mutual_polymorphic_recursion_stays_boxed_without_budget_warning() {
+    // Two imported generics that call each other at a larger type each round are not specialised
+    // level by level: the build has no specialization-budget warning.
+    let dir = std::env::temp_dir().join(format!("lin_mutrec_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"),
+        "val other = <T>(x: T, n: Int32): Int32 =>\n  \
+           if n <= 0 then 0 else 1 + nest([x], n - 1)\n\
+         export val nest = <T>(x: T, n: Int32): Int32 => other(x, n)\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ nest }} from "{}/lib"
+print(toString(nest(1, 4)))
+"#, dir.to_str().unwrap());
+    let (stderr, out) = run_with_spec_budget(&main, "50");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!stderr.contains("specialization budget"), "unexpected budget warning:\n{}", stderr);
+    assert_eq!(out, vec!["4"]);
+}
+
+#[test]
+fn test_generic_recursing_at_nullable_binding_still_specialises_natively() {
+    // Widening a binding to `T | Null` on a recursive call is not growth: the Int32
+    // instantiation stays a native specialisation.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_nullrec_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_nullrec_{}", id));
+    let ll_path = bin_path.with_extension("ll");
+    fs::write(&src_path, r#"import { print } from "std/io"
+import { toString } from "std/string"
+val depth = <T>(x: T, n: Int32): Int32 =>
+  if n <= 0 then 0 else 1 + depth(if n > 2 then x else null, n - 1)
+print(toString(depth(1, 4)))
+"#).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(&ll_path).expect("LLVM IR not emitted");
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(&ll_path);
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "4");
+    assert!(ll.contains("define internal i32 @\"depth$Int32\"(i32"),
+        "expected a native Int32 specialization, IR:\n{}", ll);
+}
+
+#[test]
 fn test_imported_type_used_in_annotation() {
     // An exported `type` decl can be imported and used in type position in a dependent
     // module — covering a plain object type, an aliased import (`as`), and a generic type.
