@@ -1686,6 +1686,7 @@ fn monomorphize_inner(
     let mut materialized: Vec<TypedStmt> = Vec::new();
     // Coverage attribution for cross-module specializations: spec slot → origin module path.
     let mut spec_origins: HashMap<usize, String> = HashMap::new();
+    let mut templated: HashSet<usize> = HashSet::new();
     // Steps 3 and 3a run to a JOINT fixpoint: an anon-layout specialisation's body can call a generic
     // at the caller's packed layout (`(o: { "b": Int32 }) => gen(o)`), which queues a native
     // specialisation after step 3 has drained (#507). (Not re-indented, to keep the diff small.)
@@ -1855,6 +1856,12 @@ fn monomorphize_inner(
         });
     }
     if state.worklist.is_empty() && state.anon_worklist.is_empty() {
+        // The kept originals are only known once the specialisation fixpoint has drained; specialise
+        // concrete calls in each newly kept one (import compilation does this up front) and drain
+        // again, since that can queue further specialisations or keep further originals.
+        if !keep_all_originals && specialise_kept_originals(&mut stmts, &mut state, &mut templated) {
+            continue;
+        }
         break;
     }
     }
@@ -3098,6 +3105,30 @@ fn specialise_concrete_calls_in_template(expr: &mut TypedExpr, state: &mut MonoS
         }
     }
     for_each_child_mut(expr, &mut |c| specialise_concrete_calls_in_template(c, state));
+}
+
+/// Specialise concrete calls in every this-module generic original that the fixpoint kept (still
+/// used as a value, or the target of a boxed-fallback call) and not yet processed. Returns whether any
+/// original was processed.
+fn specialise_kept_originals(stmts: &mut [TypedStmt], state: &mut MonoState<'_>, done: &mut HashSet<usize>) -> bool {
+    let kept: Vec<usize> = state
+        .used_generic_slots
+        .union(&state.boxed_fallback_used)
+        .copied()
+        .filter(|s| !done.contains(s) && state.generics.get(s).is_some_and(|g| g.origin.is_none()))
+        .collect();
+    if kept.is_empty() {
+        return false;
+    }
+    for stmt in stmts.iter_mut() {
+        if let TypedStmt::Val { slot, value: value @ TypedExpr::Function { .. }, .. } = stmt {
+            if kept.contains(slot) {
+                specialise_concrete_calls_in_template(value, state);
+            }
+        }
+    }
+    done.extend(kept);
+    true
 }
 
 fn rewrite_stmt(stmt: &mut TypedStmt, state: &mut MonoState<'_>) {
