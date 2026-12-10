@@ -303,6 +303,8 @@ mod strings;
 mod stdlib;
 #[path = "integration_topics/checker.rs"]
 mod checker;
+#[path = "integration_topics/generics.rs"]
+mod generics;
 #[path = "integration_topics/misc.rs"]
 mod misc;
 
@@ -23563,7 +23565,7 @@ print("${p["x"] + q["x"]}")
 
 #[test]
 fn test_sealed_escaping_returned_ir_uses_heap_alloc() {
-    // The returned-record escape case must STILL heap-allocate (lin_sealed_alloc present) — verify
+    // The returned-record escape case must STILL heap-allocate (a named `%sealed_obj` lin_obj_alloc present) — verify
     // the suppression did not over-reach and stack-allocate an escaping value.
     let ir = build_ir(r#"
 import { print } from "std/io"
@@ -23573,7 +23575,7 @@ val p = make(11, 22)
 print("${p["x"]} ${p["y"]}")
 "#);
     assert!(
-        ir.contains("call ptr @lin_obj_alloc("),
+        ir.contains("%sealed_obj = call ptr @lin_obj_alloc("),
         "a RETURNED sealed record must remain heap-allocated:\n{ir}"
     );
 }
@@ -26089,10 +26091,10 @@ main()
         !main_ir.contains("retain_sealed_payload_fields"),
         "expected no retain_sealed_payload_fields in @main (view-only bind should bypass materialization):\n{main_ir}"
     );
-    // And no heap allocation of the element struct (lin_sealed_alloc) either.
+    // And no heap allocation of the element struct (lin_obj_alloc) either.
     assert!(
-        !main_ir.contains("lin_obj_alloc") && !main_ir.contains("lin_sealed_alloc"),
-        "expected no lin_obj_alloc / lin_sealed_alloc in @main (view-only bind should bypass materialization):\n{main_ir}"
+        !main_ir.contains("lin_obj_alloc"),
+        "expected no lin_obj_alloc in @main (view-only bind should bypass materialization):\n{main_ir}"
     );
 }
 
