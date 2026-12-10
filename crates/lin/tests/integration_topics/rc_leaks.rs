@@ -2,3 +2,45 @@
 
 #[allow(unused_imports)]
 use super::*;
+
+/// As `assert_no_per_call_leak`, tolerating the few allocations a worker thread's startup and teardown
+/// add or drop between runs; a per-call leak over the 210 extra calls would dwarf the slack.
+fn assert_no_per_call_leak_with_slack(prog: impl Fn(u32) -> String, tag: &str) {
+    let a = live_allocs_with_leak_runtime(&prog(30), &format!("{tag}_a"));
+    let b = live_allocs_with_leak_runtime(&prog(240), &format!("{tag}_b"));
+    let (Some(a), Some(b)) = (a, b) else {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none_or(|v| v != "1"),
+            "leak-count runtime not built (scripts/build-leakcount-runtime.sh)"
+        );
+        return;
+    };
+    assert!(b <= a + 4, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+#[test]
+fn test_emitter_send_of_unsealed_envelope_does_not_leak_per_call() {
+    // `send` builds an unsealed `{ kind, value }` envelope; `message` boxes it for the runtime and the
+    // 16-byte box shell (borrowing the map) must be freed after the call.
+    assert_no_per_call_leak_with_slack(|n| format!(r#"import {{ emitter, send, drain, stop }} from "std/event"
+import {{ range, for }} from "std/iter"
+
+val sink = emitter((x: Int32, sum: Int32): Int32 => sum + x, 0, 0)
+range(0, {n}).for(i => send(sink, i))
+val total: Int32 | Error = drain(sink, 0)
+stop(sink)
+"#), "emitter_send");
+}
+
+#[test]
+fn test_emitter_request_of_unsealed_envelope_does_not_leak_per_call() {
+    assert_no_per_call_leak_with_slack(|n| format!(r#"import {{ emitter, request, stop }} from "std/event"
+import {{ range, for }} from "std/iter"
+
+val sink = emitter((x: Int32, sum: Int32): Int32 => sum + x, 0, 0)
+range(0, {n}).for(i =>
+  val r: Int32 | Error = request(sink, i)
+)
+stop(sink)
+"#), "emitter_request");
+}
