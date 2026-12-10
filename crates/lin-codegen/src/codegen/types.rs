@@ -891,7 +891,7 @@ impl<'ctx> Codegen<'ctx> {
     /// `Union([Named(n), Null])` where `n` names a registered sum/union alias: an 8-byte nullable
     /// pointer slot inside a sum node (ADR-100 nullable child). Outside a sum node such a slot is NOT a
     /// sealed-record pointer (#224), which is why `field_slot` no longer claims it.
-    fn is_nullable_sum_alias_ref(fty: &Type) -> bool {
+    pub(crate) fn is_nullable_sum_alias_ref(fty: &Type) -> bool {
         let Type::Union(ms) = fty else { return false };
         let mut named = false;
         for m in ms {

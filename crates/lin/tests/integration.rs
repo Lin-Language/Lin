@@ -40030,6 +40030,42 @@ print(toString(out))
     }
 }
 
+/// A recursive-child sum variant (`cons` holding a `rest: L`) is written by name through an `AnyVal`
+/// view of a sum array and read back typed, as with materialised elements (#591).
+#[test]
+fn test_sum_array_recursive_variant_field_write_through_anyval_view() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type L = { "k": "nil" } | { "k": "cons", "v": Int32, "rest": L }
+val build = (n: Int32): L => if n == 0 then { "k": "nil" } else { "k": "cons", "v": n, "rest": build(n - 1) }
+val xs: L[] = []
+push(xs, build(2))
+push(xs, build(0))
+val a: AnyVal = xs
+a[0]["v"] = 42
+print(toString(xs))
+print(toString(a[0]["v"]))
+val sum = (l: L): Int32 =>
+  match l
+    is { "k": "cons", "v": v, "rest": r } => v + sum(r)
+    else => 0
+print(toString(sum(xs[0])))
+print(toString(a[0]["rest"]["v"]))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[{"k": "cons", "v": 42, "rest": {"k": "cons", "v": 1, "rest": {"k": "nil"}}}, {"k": "nil"}]"##,
+            r##"42"##,
+            r##"43"##,
+            r##"1"##,
+            ]
+        );
+    }
+}
+
 /// #217 review: a sum-variant literal whose discriminant is not a string literal falls back to the
 /// generic path; its field expressions must be evaluated exactly once.
 #[test]

@@ -220,6 +220,76 @@ impl<'ctx> Codegen<'ctx> {
         global.as_pointer_value()
     }
 
+    /// The NamedDesc of one sum variant's payload, with each row at the field's offset INSIDE THE NODE
+    /// (`sumnode_field_offset`), read by `lin_sumnode_get_field` / `lin_sumnode_set_field`. A recursive
+    /// or nullable sum child is an 8-byte `*SumNode` slot (`NKIND_SUMNODE`: readable, not writable by
+    /// name). `None` when a field has no named-descriptor kind (the runtime then falls back to the
+    /// materialised path for that variant).
+    fn sumnode_variant_field_table(
+        &mut self,
+        payload: &indexmap::IndexMap<String, Type>,
+        self_name: Option<&str>,
+    ) -> Option<inkwell::values::PointerValue<'ctx>> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i16_ty = self.context.i16_type();
+        let i32_ty = self.context.i32_type();
+        let mut rows: Vec<(String, u64, u32, inkwell::values::PointerValue<'ctx>)> = Vec::new();
+        for (k, fty) in payload.iter() {
+            let is_sum_child = self_name.is_some_and(|n| Self::is_sum_recursive_child(fty, n))
+                || matches!(fty, Type::Named(n) if Type::is_sum_alias_name(n))
+                || Type::nullable_sum(fty).is_some()
+                || Self::is_nullable_sum_alias_ref(fty);
+            let kind = if is_sum_child { Self::NKIND_SUMNODE } else { Self::sealed_named_field_kind(fty)? };
+            let nested = if kind == Self::NKIND_SEALED {
+                let nf = Self::sealed_fields(fty).or_else(|| Self::nullable_sealed_record_type(fty))?.clone();
+                self.sealed_named_descriptor(&nf)
+            } else {
+                ptr_ty.const_null()
+            };
+            rows.push((k.clone(), Self::sumnode_field_offset(payload, k), kind, nested));
+        }
+        let key = format!(
+            "__sumvariantfields_{}",
+            rows.iter().map(|(k, o, n, p)| format!("{}@{}#{}~{:?}", k, o, n, p.get_name())).collect::<Vec<_>>().join("__")
+        );
+        if let Some(g) = self.module.get_global(&key) {
+            return Some(g.as_pointer_value());
+        }
+        let mut members: Vec<inkwell::values::BasicValueEnum<'ctx>> = Vec::new();
+        let mut member_tys: Vec<inkwell::types::BasicTypeEnum<'ctx>> = Vec::new();
+        members.push(i32_ty.const_int(rows.len() as u64, false).into());
+        member_tys.push(i32_ty.into());
+        members.push(i32_ty.const_int(0, false).into());
+        member_tys.push(i32_ty.into());
+        for (k, off, nkind, nested) in &rows {
+            members.push(i32_ty.const_int(*off, false).into());
+            member_tys.push(i32_ty.into());
+            members.push(i32_ty.const_int(*nkind as u64, false).into());
+            member_tys.push(i32_ty.into());
+            members.push((*nested).into());
+            member_tys.push(ptr_ty.into());
+            members.push(i16_ty.const_int(k.len() as u64, false).into());
+            member_tys.push(i16_ty.into());
+            let bytes: Vec<inkwell::values::IntValue<'ctx>> = k.bytes().map(|b| i8_ty.const_int(b as u64, false)).collect();
+            let name_arr = i8_ty.const_array(&bytes);
+            member_tys.push(name_arr.get_type().into());
+            members.push(name_arr.into());
+            let pad_len = (8 - ((18 + k.len()) % 8)) % 8;
+            if pad_len > 0 {
+                let pad_arr = i8_ty.const_array(&(0..pad_len).map(|_| i8_ty.const_int(0, false)).collect::<Vec<_>>());
+                member_tys.push(pad_arr.get_type().into());
+                members.push(pad_arr.into());
+            }
+        }
+        let desc_ty = self.context.struct_type(&member_tys, true);
+        let global = self.module.add_global(desc_ty, None, &key);
+        global.set_initializer(&self.context.const_struct(&members, true));
+        global.set_constant(true);
+        global.set_alignment(8);
+        Some(global.as_pointer_value())
+    }
+
     /// Emit (and cache) the static `SumDesc` global for a sum type and return a pointer to it (NULL
     /// pointer constant when NO variant has a heap/recursive field — a Stage-1 scalar-only sum type,
     /// whose drop is a pure refcount decrement + free). The descriptor is the variant-indexed
@@ -336,12 +406,10 @@ impl<'ctx> Codegen<'ctx> {
             let mut entry = ptr_ty.const_null();
             if let Type::Object { fields, .. } = v {
                 let payload = Self::sumnode_variant_payload_fields(fields, &disc_key);
-                let describable = payload.iter().all(|(k, fty)| {
-                    Self::sealed_named_field_kind(fty).is_some()
-                        && Self::sumnode_field_offset(&payload, k) == Self::sealed_field_layout(&payload, k).0
-                });
-                if describable && !payload.is_empty() {
-                    entry = self.sealed_named_descriptor(&payload);
+                if !payload.is_empty() {
+                    if let Some(t) = self.sumnode_variant_field_table(&payload, self_name.as_deref()) {
+                        entry = t;
+                    }
                 }
             }
             vfields.push(entry);
