@@ -50,7 +50,7 @@ val load = (raw: String): String =>
 
 `is Error` narrows the scrutinee: in the `is Error` arm `decoded["message"]` is a
 typed `String` read; in the `else` arm `decoded` is the narrowed `Config`. The
-built-in `Error` type is structurally `{ "type": String, "message": String }`, so
+built-in `Error` type is structurally `{ "type": "error", "message": String }`, so
 constructing one by hand is just an object literal:
 
 ```lin

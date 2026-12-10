@@ -69,7 +69,7 @@ val path = config["path"] ?? config["fallback"] ?? "none.txt"
 
 ## The built-in `Error` type
 
-Lin has a built-in `Error` type, structurally `{ "type": String, "message": String }`. The standard library uses it for failures rather than a hand-rolled tag, so you discriminate it with `is Error`:
+Lin has a built-in `Error` type, structurally `{ "type": "error", "message": String }`. The standard library uses it for failures rather than a hand-rolled tag, so you discriminate it with `is Error`:
 
 ```lin
 import { readFile } from "std/fs"
@@ -104,7 +104,7 @@ val loadConfig = (path: String): AnyVal =>
 
 ## Standard library errors
 
-The standard library (`std/fs`, `std/http`, etc.) returns `AnyVal | Error` or `T | Error`, where `Error` is the built-in `{ "type": String, "message": String }` type. Match with `is Error` to handle failures:
+The standard library (`std/fs`, `std/http`, etc.) returns `AnyVal | Error` or `T | Error`, where `Error` is the built-in `{ "type": "error", "message": String }` type. Match with `is Error` to handle failures:
 
 ```lin
 import { readFile } from "std/fs"
