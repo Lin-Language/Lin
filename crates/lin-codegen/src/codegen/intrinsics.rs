@@ -1278,14 +1278,13 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::ValueKey => {
                 if let Some(&v) = args.first() {
                     let arg_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                    let tagged = if Self::is_union_type(&arg_ty) && v.is_pointer_value() {
-                        v
-                    } else {
-                        self.box_value(v, &arg_ty)
-                    };
+                    let raw_nr = Self::arg_is_raw_nullable_record(arg_reprs, 0);
+                    let tagged = self.box_arg_for_runtime(v, &arg_ty, raw_nr);
                     let vk_fn = self.get_or_declare_fn("lin_value_key",
                         ptr_ty.fn_type(&[ptr_ty.into()], false));
-                    self.builder.call(vk_fn, &[tagged.into()], "ir_vkey").try_as_basic_value().unwrap_basic()
+                    let r = self.builder.call(vk_fn, &[tagged.into()], "ir_vkey").try_as_basic_value().unwrap_basic();
+                    self.release_materialised_sum_box(v, tagged, &arg_ty, raw_nr, arg_reprs.get(0));
+                    r
                 } else { ptr_ty.const_null().into() }
             }
             // lin_to_json(val) => String. The arg is declared Json, so it may already be a boxed
@@ -1307,7 +1306,9 @@ impl<'ctx> Codegen<'ctx> {
                     };
                     let tj_fn = self.get_or_declare_fn("lin_to_json",
                         ptr_ty.fn_type(&[ptr_ty.into()], false));
-                    self.builder.call(tj_fn, &[tagged.into()], "ir_tojson").try_as_basic_value().unwrap_basic()
+                    let r = self.builder.call(tj_fn, &[tagged.into()], "ir_tojson").try_as_basic_value().unwrap_basic();
+                    self.release_materialised_sum_box(v, tagged, &arg_ty, Self::arg_is_raw_nullable_record(arg_reprs, 0), arg_reprs.get(0));
+                    r
                 } else { ptr_ty.const_null().into() }
             }
             // lin_array_allocate(n) => T[]. When the result element type is a CONCRETE scalar

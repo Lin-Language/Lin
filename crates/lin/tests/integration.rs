@@ -10535,6 +10535,42 @@ print(toString(ie.length()))
 }
 
 #[test]
+fn test_value_key_and_to_json_arg_box_does_not_leak_per_call() {
+    // `hash` (`lin_value_key`) and `toJson` borrow their boxed argument; the box made for the call
+    // (shell for a string/array, materialised map for a sealed record) must be released after it.
+    assert_no_per_call_leak(|n| format!(r#"import {{ hash }} from "std/encoding"
+import {{ range, for }} from "std/iter"
+
+range(0, {n}).for(i =>
+  hash("abc")
+  hash([1, 2, 3])
+  hash({{ "x": i, "name": "a" }})
+)
+"#), "value_key_box");
+}
+
+#[test]
+fn test_value_key_boxed_args_are_asan_leak_clean() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { hash } from "std/encoding"
+
+val run = (): Int32 =>
+  val a = hash("abc")
+  val b = hash([1, 2, 3])
+  val c = hash({ "x": 1, "y": 2 })
+  val rec = { "x": 5, "name": "keep" }
+  val d = hash(rec)
+  print(toString(rec["name"]))
+  1
+print(toString(run()))
+"#;
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, vec!["keep", "1"]);
+    }
+}
+
+#[test]
 fn test_repeat_with_sum_value_does_not_leak_per_call() {
     // The runtime clones its own reference to the value, so the box materialised for the call must be
     // released (same for intersperse / zipWith / cycle).
