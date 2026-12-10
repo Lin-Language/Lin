@@ -2,15 +2,20 @@
 # Fails if `rc_insert` leaves ANY ownership class to the lowerer's hand-placed RC ("untaken") over the
 # test corpus.
 #
-# Since ADR-126's flip the lowerer's RC is stripped after `rc_insert` runs, so an untaken class is a
-# leak or a double free waiting to happen rather than a missed optimisation. This is the gate that
-# stops one creeping back in: a new conversion, intrinsic or instruction whose ownership `rc_insert`
-# does not model shows up here as a non-zero count, named by its reason.
+# Since ADR-126's flip the lowerer's RC is stripped after `rc_insert` runs, except on the classes the
+# pass leaves untaken, which keep the lowerer's RC as a fallback (#708) and are reported by a
+# `warning: [rc-untaken]` line. That fallback is the pre-flip behaviour, not a model of the value's
+# ownership, and it goes when the lowerer's RC emission is deleted. This is the gate that stops an
+# untaken class creeping back in: a new conversion, intrinsic or instruction whose ownership
+# `rc_insert` does not model shows up here as a non-zero count, named by its reason.
 #
 # Usage: scripts/rc-untaken-check.sh [path/to/lin]        (default target/debug/lin)
 #   RC_UNTAKEN_PATHS=...   `lin test` paths to measure (default: the corpus CI runs with LIN_VERIFY_RC)
 #   RC_UNTAKEN_BUDGET=n    allow up to n untaken classes (for bisecting locally; CI leaves it at 0)
-# Find the offenders with `LIN_RC_INSERT_WHY=1 lin test <path>` (`[rc-why]` / `[rc-bad]` lines).
+# Find the offenders with `LIN_RC_UNTAKEN_WARN=1 lin test <path>` (one `[rc-untaken]` line per class,
+# with its function, type and reason) or `LIN_RC_INSERT_WHY=bad` (`[rc-bad]` lines for every untaken
+# class; `=1` lists only the array ones, `=all` adds the `[rc-why]` use lines).
+# A corpus file that fails to COMPILE fails this gate: its classes would silently drop out of the count.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 LIN=${1:-target/debug/lin}
@@ -26,7 +31,10 @@ log, budget = sys.argv[1], int(sys.argv[2])
 classes = taken = 0
 reasons = collections.Counter()
 pat = re.compile(r"\[rc-insert\] classes (\d+) taken (\d+) .*untaken: (\{.*\})")
+compile_failures = []
 for line in open(log, errors="replace"):
+    if line.startswith("FAIL (compile)"):
+        compile_failures.append(line.strip())
     m = pat.search(line)
     if not m:
         continue
@@ -40,8 +48,11 @@ untaken = classes - taken
 print(f"rc_insert: {classes} classes, {taken} taken, {untaken} untaken (allowed {budget})")
 for k, v in reasons.most_common():
     print(f"  {v:6d} {k}")
+if compile_failures:
+    print("\n".join(compile_failures))
+    sys.exit(f"rc-untaken-check: {len(compile_failures)} corpus file(s) failed to compile, so their classes are not counted")
 if untaken > budget:
     sys.exit(f"rc-untaken-check: {untaken} untaken ownership classes (allowed {budget}). Some instruction's ownership is "
-             "not modelled by rc_insert, so the value is left unmanaged now that the lowerer's RC is stripped. "
-             "Find it with LIN_RC_INSERT_WHY=1 and model it, or give the lowerer its RC back for that class.")
+             "not modelled by rc_insert, so the value falls back to the lowerer's hand-placed RC, which is going away. "
+             "Find it with LIN_RC_UNTAKEN_WARN=1 (or LIN_RC_INSERT_WHY=bad) and model it in rc_insert.")
 EOF
