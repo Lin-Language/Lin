@@ -680,7 +680,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Byte width of a field SLOT in a sealed record. A scalar occupies its natural width (1/2/4/8);
     /// a HEAP field occupies an 8-byte pointer slot. Used by both layout and size.
-    fn sealed_slot_size(fty: &Type) -> u64 {
+    pub(crate) fn sealed_slot_size(fty: &Type) -> u64 {
         match Self::field_slot(fty) {
             // A tagged field is a 16-byte inline `TaggedVal` slot (8-aligned: see `sealed_slot_align`).
             FieldSlot::Tagged => 16,
@@ -910,7 +910,7 @@ impl<'ctx> Codegen<'ctx> {
     /// RECURSIVE child (`Type::Named`, Stage 2) occupies an 8-byte `*SumNode` pointer slot. A HEAP
     /// field (String/Array/nested-sealed, Stage 3) occupies an 8-byte owned pointer slot (same as the
     /// recursive child — both are RC heap pointers). Scalars use their natural width.
-    fn sumnode_slot_size(fty: &Type) -> u64 {
+    pub(crate) fn sumnode_slot_size(fty: &Type) -> u64 {
         if matches!(fty, Type::Named(_)) || Type::nullable_sum(fty).is_some() || Self::is_nullable_sum_alias_ref(fty) {
             // recursive child: owned *SumNode pointer slot. A NULLABLE child (ADR-100) is the same
             // slot — `Named(self) | Null` (KIND_SEALED below would agree) or, in a narrowed

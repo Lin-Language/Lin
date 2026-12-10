@@ -3,6 +3,12 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// True when `ir` allocates a sum node: the raw `lin_obj_alloc` call whose
+/// result is named `%sumnode*` (sealed records share the allocator but name theirs `%sealed_obj*`).
+pub(crate) fn has_sumnode_alloc(ir: &str) -> bool {
+    ir.lines().any(|l| l.trim_start().starts_with("%sumnode") && l.contains("ptr @lin_obj_alloc("))
+}
+
 // Sum variants carrying tagged-slot fields (`T | Null`, unions, function types) are packed
 // `SumNode`s: build, match, field read, equality, print, `toJson`/`fromJson` (including rejection of
 // a wrongly typed field), records/arrays/maps holding them, worker transfer, freeze, async, and a
