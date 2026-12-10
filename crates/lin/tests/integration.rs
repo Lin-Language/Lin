@@ -4809,9 +4809,48 @@ fn test_concurrent_lin_test_runs_in_one_directory_all_succeed() {
         );
     }
     let leftovers = fs::read_dir(dir.0.join(".lin-cache/test-bins"))
-        .map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".bin")).count())
+        .map(|d| d.flatten().count())
         .unwrap_or(0);
-    assert_eq!(leftovers, 0, "test binaries were left behind");
+    assert_eq!(leftovers, 0, "test run directories were left behind");
+}
+
+#[test]
+fn test_lin_test_sweeps_only_finished_run_directories() {
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = Dir(std::env::temp_dir().join(format!("lin_sweep_test_{}_{}", std::process::id(), id)));
+    let bins = dir.0.join(".lin-cache/test-bins");
+    let stale = bins.join("111-stale");
+    let live = bins.join("222-live");
+    fs::create_dir_all(&stale).unwrap();
+    fs::create_dir_all(&live).unwrap();
+    fs::write(stale.join("lock"), "").unwrap();
+    fs::write(stale.join("case.bin"), "").unwrap();
+    fs::write(bins.join("old.bin"), "").unwrap();
+    let live_lock = fs::File::create(live.join("lock")).unwrap();
+    live_lock.lock().unwrap();
+    fs::write(live.join("case.bin"), "").unwrap();
+    fs::write(
+        dir.0.join("case.test.lin"),
+        "import { expect, toBe, test, suite, run } from \"std/test\"\n\
+         val s = suite(\"case\", [\n  test(\"adds\", () => [expect(1 + 1).toBe(2)])\n])\nrun(s)\n",
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .args(["test", dir.0.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .expect("failed to run lin test");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!stale.exists(), "the unlocked run directory should have been swept");
+    assert!(!bins.join("old.bin").exists(), "a pid-less binary should have been swept");
+    assert!(live.join("case.bin").exists(), "a run directory whose lock is held must be left alone");
+    drop(live_lock);
 }
 
 #[test]

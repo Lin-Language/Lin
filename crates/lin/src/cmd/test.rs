@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -131,8 +131,8 @@ enum Outcome {
 }
 
 pub fn run(args: &TestArgs) {
-    use std::process;
     use rayon::prelude::*;
+    use std::process;
 
     let test_files = collect_test_files(&args.paths, args.filter.as_deref());
     if test_files.is_empty() {
@@ -140,7 +140,9 @@ pub fn run(args: &TestArgs) {
         // "nothing matched" from "the runner died before it could say anything" — the meta
         // record is the difference between an empty run and a broken one.
         if args.reporter == Reporter::Json {
-            emit_record(&JsonRecord::Meta { schema: NDJSON_SCHEMA });
+            emit_record(&JsonRecord::Meta {
+                schema: NDJSON_SCHEMA,
+            });
         }
         eprintln!("No *.test.lin files found.");
         process::exit(0);
@@ -148,7 +150,9 @@ pub fn run(args: &TestArgs) {
 
     // Configure rayon thread pool.
     let parallelism = args.parallel.unwrap_or_else(|| {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
     });
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(parallelism)
@@ -164,7 +168,9 @@ pub fn run(args: &TestArgs) {
     // Emit the schema-version record as the very FIRST NDJSON line, so a consumer can verify
     // it understands the stream before parsing any per-test/per-file records.
     if json {
-        emit_record(&JsonRecord::Meta { schema: NDJSON_SCHEMA });
+        emit_record(&JsonRecord::Meta {
+            schema: NDJSON_SCHEMA,
+        });
     }
 
     // Compile phase (parallel). Each file compiles in its own LLVM context (`Context::create()`
@@ -177,14 +183,11 @@ pub fn run(args: &TestArgs) {
     // compile diagnostics still happens inside `compile_test` (to stderr); interleaving across
     // threads is acceptable (each diagnostic block is emitted by a single `eprintln!` sequence and
     // failures are also surfaced per-file in the run phase below).
-    let bin_dirs: std::collections::BTreeSet<PathBuf> = test_files.iter().map(|f| test_bins_dir(f)).collect();
-    for dir in &bin_dirs {
-        remove_stale_test_bins(dir);
-    }
+    let run_dirs = RunBinDirs::create(&test_files);
     let compiled: Vec<Result<PathBuf, String>> = pool.install(|| {
         test_files
             .par_iter()
-            .map(|src| compile_test(src, coverage, json))
+            .map(|src| compile_test(src, run_dirs.dir_for(src), coverage, json))
             .collect()
     });
 
@@ -230,7 +233,13 @@ pub fn run(args: &TestArgs) {
                     let _ = std::fs::remove_file(bin);
                 }
 
-                let result = TestResult { path: src.clone(), outcome, elapsed, stdout, stderr };
+                let result = TestResult {
+                    path: src.clone(),
+                    outcome,
+                    elapsed,
+                    stdout,
+                    stderr,
+                };
                 if json {
                     emit_json_for_result(&result, &stdout_lock);
                 } else {
@@ -243,7 +252,10 @@ pub fn run(args: &TestArgs) {
 
     results.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let passed = results.iter().filter(|r| matches!(r.outcome, Outcome::Pass)).count();
+    let passed = results
+        .iter()
+        .filter(|r| matches!(r.outcome, Outcome::Pass))
+        .count();
     let failed = results.len() - passed;
 
     // Human mode prints a trailing summary to stderr; json mode keeps stdout to pure NDJSON.
@@ -260,42 +272,87 @@ pub fn run(args: &TestArgs) {
         run_coverage_report(&test_files, &compiled, args);
     }
 
+    drop(run_dirs);
+
     if failed > 0 {
         process::exit(1);
     }
 }
 
-/// The directory holding the compiled test binaries for a test file.
-fn test_bins_dir(src: &std::path::Path) -> PathBuf {
+/// The directory under which every `lin test` run keeps its own subdirectory of compiled test binaries.
+fn test_bins_dir(src: &Path) -> PathBuf {
     src.parent()
-        .unwrap_or(std::path::Path::new("."))
+        .unwrap_or(Path::new("."))
         .join(".lin-cache")
         .join("test-bins")
 }
 
-/// Remove `{stem}.{pid}.bin` leftovers of runs that were killed before they could clean up (a
-/// binary whose process id no longer exists). Only done where `/proc` can say whether a process is
-/// alive; elsewhere the leftovers stay.
-fn remove_stale_test_bins(dir: &std::path::Path) {
-    if !std::path::Path::new("/proc/self").exists() {
-        return;
+const RUN_LOCK_FILE: &str = "lock";
+
+/// The per-run binary directories of one `lin test` invocation: one `<pid>-<nonce>` subdirectory
+/// per `.lin-cache/test-bins` the test files live under, holding a lock file this run keeps locked
+/// for its whole lifetime. Concurrent runs therefore never share a path, and a sweep can tell a
+/// finished or killed run (lock free) from a live one (lock held) without looking at pids or ages.
+struct RunBinDirs {
+    dirs: std::collections::BTreeMap<PathBuf, (PathBuf, std::fs::File)>,
+}
+
+impl RunBinDirs {
+    fn create(test_files: &[PathBuf]) -> Self {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut dirs = std::collections::BTreeMap::new();
+        for bins in test_files.iter().map(|f| test_bins_dir(f)) {
+            if dirs.contains_key(&bins) {
+                continue;
+            }
+            let run_dir = bins.join(format!("{}-{:x}", std::process::id(), nonce));
+            let _ = std::fs::create_dir_all(&run_dir);
+            let lock = std::fs::File::create(run_dir.join(RUN_LOCK_FILE))
+                .expect("failed to create the test run lock file");
+            lock.lock().expect("failed to lock the test run directory");
+            sweep_finished_runs(&bins);
+            dirs.insert(bins, (run_dir, lock));
+        }
+        RunBinDirs { dirs }
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+
+    fn dir_for(&self, src: &Path) -> &Path {
+        &self.dirs[&test_bins_dir(src)].0
+    }
+}
+
+impl Drop for RunBinDirs {
+    fn drop(&mut self) {
+        for (run_dir, _lock) in self.dirs.values() {
+            let _ = std::fs::remove_dir_all(run_dir);
+        }
+    }
+}
+
+/// Remove what finished or killed runs left under `bins`: run subdirectories whose lock can be
+/// taken (their owner is gone), and the pid-less `<stem>.bin` files an older `lin test` wrote
+/// straight into this directory. A directory whose lock is held belongs to a live run and is left
+/// alone, in any pid namespace.
+fn sweep_finished_runs(bins: &Path) {
+    let Ok(entries) = std::fs::read_dir(bins) else {
+        return;
+    };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_suffix(".bin") else { continue };
-        let Some((_, pid)) = rest.rsplit_once('.') else { continue };
-        let Ok(pid) = pid.parse::<u32>() else { continue };
-        // The age guard keeps a live run from another pid namespace (a container sharing the
-        // checkout) safe: its binary is deleted by its own run long before this.
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(3600));
-        if old && pid != std::process::id() && !std::path::Path::new(&format!("/proc/{pid}")).exists() {
-            let _ = std::fs::remove_file(entry.path());
+        let path = entry.path();
+        if path.is_file() {
+            if path.extension().is_some_and(|e| e == "bin") {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        let Ok(lock) = std::fs::File::open(path.join(RUN_LOCK_FILE)) else {
+            continue;
+        };
+        if lock.try_lock().is_ok() {
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
 }
@@ -304,17 +361,17 @@ fn remove_stale_test_bins(dir: &std::path::Path) {
 /// mode the rich Ariadne diagnostics are still rendered to stderr here (preserving the previous
 /// behaviour); in json mode rendering is suppressed and the message is instead folded into a
 /// `compile_error` NDJSON file record by the caller.
-fn compile_test(src: &PathBuf, coverage: bool, json: bool) -> Result<PathBuf, String> {
-    use lin_compile::{compile, CompileOptions, CompileError};
+fn compile_test(
+    src: &PathBuf,
+    bin_dir: &Path,
+    coverage: bool,
+    json: bool,
+) -> Result<PathBuf, String> {
+    use lin_compile::{compile, CompileError, CompileOptions};
     use std::fs;
 
-    let cache_dir = test_bins_dir(src);
-    let _ = fs::create_dir_all(&cache_dir);
-
-    // The process id in the name keeps concurrent `lin test` runs in one checkout from overwriting
-    // each other's binaries.
     let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-    let bin = cache_dir.join(format!("{}.{}.bin", stem, std::process::id()));
+    let bin = bin_dir.join(format!("{}.bin", stem));
 
     let opts = CompileOptions {
         source_path: src.clone(),
@@ -505,9 +562,7 @@ fn run_binary(
     join_with_grace(out_thread, READER_GRACE);
     join_with_grace(err_thread, READER_GRACE);
 
-    let take = |b: &Arc<Mutex<String>>| {
-        b.lock().map(|g| g.clone()).unwrap_or_default()
-    };
+    let take = |b: &Arc<Mutex<String>>| b.lock().map(|g| g.clone()).unwrap_or_default();
     let stdout = take(&out_buf);
     let stderr = take(&err_buf);
 
@@ -517,7 +572,8 @@ fn run_binary(
             // that never calls `run`/`report`, or one whose suites are empty). A
             // `--filter-test` selection legitimately matches nothing in most files.
             if filter_test.is_empty() && reported_test_count(&stdout) == 0 {
-                let stderr = format!(
+                let stderr =
+                    format!(
                     "{}no tests ran: the file exited successfully without reporting a single test",
                     if stderr.is_empty() { String::new() } else { format!("{}\n", stderr) }
                 );
@@ -560,7 +616,9 @@ fn hung_test_name(stdout: &str) -> Option<String> {
         if val.get("event").and_then(|v| v.as_str()) != Some("start") {
             return None;
         }
-        val.get("name").and_then(|v| v.as_str()).map(|s| s.to_string())
+        val.get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
     })
 }
 
@@ -585,7 +643,9 @@ fn emit_json_for_result(result: &TestResult, lock: &Arc<Mutex<()>>) {
             continue;
         };
         // Parse the runner's record, then rebuild a canonical one with the file attached.
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(rest) else { continue };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(rest) else {
+            continue;
+        };
         // Only per-test results become `test` records. Other runner records (currently just the
         // `start` trace marker, which exists so a timeout can name the hung test) are consumed
         // here and never forwarded. An ABSENT `event` is treated as `test` for compatibility
@@ -594,12 +654,26 @@ fn emit_json_for_result(result: &TestResult, lock: &Arc<Mutex<()>>) {
         if event != "test" {
             continue;
         }
-        let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let message = val.get("message").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let name = val
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let status = val
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let message = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         // Per-test timing comes from std/test's `ms` field (monotonic elapsed millis around the
         // test body). Clamp negatives to 0; absent/non-numeric → no durationMs.
-        let duration_ms = val.get("ms").and_then(|v| v.as_i64()).map(|m| m.max(0) as u64);
+        let duration_ms = val
+            .get("ms")
+            .and_then(|v| v.as_i64())
+            .map(|m| m.max(0) as u64);
         // Structured expected/actual (present only for equality-style single-assertion failures)
         // flow through untouched as arbitrary JSON.
         let expected = val.get("expected").cloned();
@@ -633,8 +707,9 @@ fn emit_json_for_result(result: &TestResult, lock: &Arc<Mutex<()>>) {
                 Some(name) => {
                     format!("test binary exceeded the timeout during test {:?}", name)
                 }
-                None => "test binary exceeded the timeout before the first test started"
-                    .to_string(),
+                None => {
+                    "test binary exceeded the timeout before the first test started".to_string()
+                }
             }),
         ),
         Outcome::CompileError => ("compile_error", non_empty(&result.stderr)),
@@ -677,8 +752,7 @@ fn print_result(result: &TestResult, verbose: bool, lock: &Arc<Mutex<()>>) {
             None => eprintln!("  timed out before the first test started (module top level?)"),
         }
     }
-    let show_output =
-        verbose || !matches!(result.outcome, Outcome::Pass | Outcome::CompileError);
+    let show_output = verbose || !matches!(result.outcome, Outcome::Pass | Outcome::CompileError);
     if show_output {
         // `##LINTEST## ` lines are machine records for the json reporter (and the trace markers
         // above) — never something a human asked to see.
@@ -713,7 +787,11 @@ fn llvm_tool(tool: &str) -> String {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    if found { versioned } else { tool.to_string() }
+    if found {
+        versioned
+    } else {
+        tool.to_string()
+    }
 }
 
 fn run_coverage_report(
@@ -750,13 +828,23 @@ fn run_coverage_report(
 
     // Merge .profraw → .profdata.
     let mut merge_cmd = Command::new(&profdata_tool);
-    merge_cmd.arg("merge").arg("-sparse").arg("-o").arg(&profdata_path);
+    merge_cmd
+        .arg("merge")
+        .arg("-sparse")
+        .arg("-o")
+        .arg(&profdata_path);
     for (src, _) in &pairs {
         merge_cmd.arg(src.with_extension("profraw"));
     }
     match merge_cmd.status() {
-        Err(e) => { eprintln!("{} failed: {}", profdata_tool, e); return; }
-        Ok(s) if !s.success() => { eprintln!("{} exited non-zero", profdata_tool); return; }
+        Err(e) => {
+            eprintln!("{} failed: {}", profdata_tool, e);
+            return;
+        }
+        Ok(s) if !s.success() => {
+            eprintln!("{} exited non-zero", profdata_tool);
+            return;
+        }
         Ok(_) => {}
     }
 
@@ -779,7 +867,10 @@ fn run_coverage_report(
             }
         }
         CoverageFormat::LlvmCov => {
-            let lcov_path = args.output.clone().unwrap_or_else(|| root.join("lcov.info"));
+            let lcov_path = args
+                .output
+                .clone()
+                .unwrap_or_else(|| root.join("lcov.info"));
             let mut lcov_data = String::new();
             for (_, bin) in &pairs {
                 let out = Command::new(&cov_tool)
