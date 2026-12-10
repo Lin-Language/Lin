@@ -31881,6 +31881,25 @@ print(mk(9, "nine")[9] ?? "none")
 }
 
 #[test]
+fn test_map_eq_swiss_int_vs_dense() {
+    let output = run(r#"import { print } from "std/io"
+val k: Int64 = 3
+val a: { Int64: String } = { [k]: "x", 5: "y" }
+val u: UInt32 = 3
+val b: { UInt32: String } = { [u]: "x", 5: "y" }
+print(a == b)
+print(b == a)
+val c: { Int64: String } = { [k]: "x", 5: "z" }
+print(c == b)
+print(b == c)
+val n: { Int64: String } = { [k]: "x", -1: "y" }
+print(n == b)
+print(b == n)
+"#);
+    assert_eq!(output, vec!["true", "true", "false", "false", "false", "false"]);
+}
+
+#[test]
 fn test_computed_key_rejects_float_key() {
     let err = run_expect_err(r#"val f = 1.5
 val m = { [f]: 1 }

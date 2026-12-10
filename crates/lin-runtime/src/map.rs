@@ -1769,22 +1769,20 @@ pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -
     // Dense and SwissTable maps with same key_kind=DENSE are treated equally by content.
     // Mixed key-kinds (DENSE vs INT) should still compare equal if content matches.
     if (*a).len != (*b).len { return 0; }
+    if (*a).len > 0 && map_is_int_keyed(a) != map_is_int_keyed(b) { return 0; }
     // Dense path: iterate via order list, check each key in b.
     if (*a).key_kind == KEY_KIND_DENSE || (*b).key_kind == KEY_KIND_DENSE {
         // Walk a's entries, look up in b.
         let len = (*a).len as usize;
         if len == 0 { return 1; }
         if (*a).order.is_null() { return 1; }
-        let a_vk = (*a).value_kind;
         for i in 0..len {
             let key = *(*a).order.add(i);
-            // Get value from a.
-            let ap = dense_get(a, key);
+            let ap = lin_map_get_int(a, key as i64);
             if ap.is_null() { return 0; }
             let av = *ap;
             // Get value from b (supports both key_kind).
             let bval = lin_map_get_int(b, key as i64);
-            let _ = a_vk;
             if bval.is_null() { return 0; }
             let av_ptr = &av as *const TaggedVal as *const u8;
             if crate::tagged::lin_tagged_eq(av_ptr, bval as *const u8) == 0 {
@@ -2364,6 +2362,47 @@ mod tests {
             lin_map_release(a);
             lin_map_release(b);
             lin_map_release(c);
+        }
+    }
+
+    #[test]
+    fn map_eq_swiss_int_vs_dense() {
+        unsafe {
+            let swiss = lin_map_alloc(0, KEY_KIND_INT);
+            let dense = lin_map_alloc(0, KEY_KIND_DENSE);
+            for (k, v) in [(3i64, 10), (5, 20), (70, 30)] {
+                lin_map_set_int(swiss, k, &int_val(v));
+                lin_map_set_int(dense, k, &int_val(v));
+            }
+            assert_eq!((*swiss).key_kind, KEY_KIND_INT);
+            assert_eq!((*dense).key_kind, KEY_KIND_DENSE);
+            assert_eq!(lin_map_eq(swiss, dense), 1);
+            assert_eq!(lin_map_eq(dense, swiss), 1);
+            lin_map_set_int(dense, 5, &int_val(99));
+            assert_eq!(lin_map_eq(swiss, dense), 0);
+            assert_eq!(lin_map_eq(dense, swiss), 0);
+            lin_map_release(swiss);
+            lin_map_release(dense);
+
+            let neg = lin_map_alloc(0, KEY_KIND_INT);
+            let dense2 = lin_map_alloc(0, KEY_KIND_DENSE);
+            lin_map_set_int(neg, -1, &int_val(1));
+            lin_map_set_int(dense2, 1, &int_val(1));
+            assert_eq!(lin_map_eq(neg, dense2), 0);
+            assert_eq!(lin_map_eq(dense2, neg), 0);
+            lin_map_release(neg);
+            lin_map_release(dense2);
+
+            let sm = lin_map_alloc(0, KEY_KIND_STRING);
+            let d3 = lin_map_alloc(0, KEY_KIND_DENSE);
+            let k = str_key("x");
+            lin_map_set(sm, k, &int_val(1));
+            lin_string_release(k);
+            lin_map_set_int(d3, 1, &int_val(1));
+            assert_eq!(lin_map_eq(sm, d3), 0);
+            assert_eq!(lin_map_eq(d3, sm), 0);
+            lin_map_release(sm);
+            lin_map_release(d3);
         }
     }
 
