@@ -1672,6 +1672,7 @@ fn monomorphize_inner(
         anon_worklist: Vec::new(),
         anon_per_fn_count: HashMap::new(),
         in_anon_spec: false,
+        node_only: false,
     };
 
     // 2. Walk the whole module, rewriting calls to generic functions and queuing specializations.
@@ -2830,6 +2831,9 @@ struct MonoState<'a> {
     anon_per_fn_count: HashMap<usize, usize>,
     /// Set while the call rewriter runs over an anon-layout specialisation's body.
     in_anon_spec: bool,
+    /// Set by `specialise_concrete_calls_in_template`: the next `rewrite_expr` handles only the node
+    /// itself, its children having been rewritten already.
+    node_only: bool,
 }
 
 struct SpecInfo {
@@ -3087,61 +3091,32 @@ fn max_slot_expr(expr: &TypedExpr, m: &mut usize) {
 // ---------------------------------------------------------------------------
 
 /// Inside a kept generic original, specialise the calls to generic functions whose result type and
-/// whole argument subtrees (nested calls and lambda bodies included) are free of the original's type
-/// parameters (`ident(5)` in `<T>(xs: T[]) => ident(5)`): the boxed callee would hand back a boxed
-/// value where the call is typed as a scalar. Calls that depend on a type parameter stay as they are.
-/// The specialisations share keys with real instantiations of the same generic.
-/// Like [`expr_mentions_generic_tv`], but a call to a named function is judged on its own result type
-/// and arguments: the callee's declared type (generic for a call to a generic function, even once it
-/// is specialised) says nothing about whether this call depends on the enclosing original's type
-/// parameters.
-fn depends_on_type_params(expr: &TypedExpr, state: &MonoState<'_>) -> bool {
-    if let TypedExpr::Call { func, args, result_type, .. } = expr {
-        if let TypedExpr::LocalGet { .. } = func.as_ref() {
-            return mentions_generic_tv(result_type) || args.iter().any(|a| depends_on_type_params(a, state));
-        }
-    }
-    if mentions_generic_tv(&expr.ty()) {
-        return true;
-    }
-    if let TypedExpr::Function { params, ret_type, .. } = expr {
-        if params.iter().any(|p| mentions_generic_tv(&p.ty)) || mentions_generic_tv(ret_type) {
-            return true;
-        }
-    }
-    if let TypedExpr::Block { stmts, .. } = expr {
-        let declared = stmts.iter().any(|st| match st {
-            TypedStmt::Val { ty, .. } | TypedStmt::Var { ty, .. } => mentions_generic_tv(ty),
-            _ => false,
-        });
-        if declared {
-            return true;
-        }
-    }
-    let mut found = false;
-    for_each_child(expr, &mut |c| {
-        if !found {
-            found = depends_on_type_params(c, state);
-        }
-    });
-    found
-}
-
+/// argument types are free of the original's type parameters (`ident(5)` in `<T>(xs: T[]) => ident(5)`,
+/// `ident(xs.map(x => 1).length())`): the boxed callee would hand back a boxed value where the call is
+/// typed as a scalar. Calls whose types depend on a type parameter stay as they are. Children are
+/// specialised first and the call itself is then rewritten alone (`node_only`), so nothing is rewritten
+/// twice. The specialisations share keys with real instantiations of the same generic.
 fn specialise_concrete_calls_in_template(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
-    // Children first: a specialised inner call no longer names a generic callee, so the enclosing call
-    // of a fused chain (`range(..).map(..).reduce(..)`) can then be judged on its arguments alone.
     for_each_child_mut(expr, &mut |c| specialise_concrete_calls_in_template(c, state));
     if let TypedExpr::Call { func, args, result_type, .. } = expr {
         if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
             let generic = state.generics.contains_key(slot) || state.aliases.contains_key(slot);
             if generic
                 && !mentions_generic_tv(result_type)
-                && !args.iter().any(|a| depends_on_type_params(a, state))
+                && !args.iter().any(|a| mentions_generic_tv(&a.ty()) || is_generic_function_expr(a))
             {
+                state.node_only = true;
                 rewrite_expr(expr, state);
+                state.node_only = false;
             }
         }
     }
+}
+
+/// A function literal whose parameter or return types mention a type parameter.
+fn is_generic_function_expr(expr: &TypedExpr) -> bool {
+    matches!(expr, TypedExpr::Function { params, ret_type, .. }
+        if params.iter().any(|p| mentions_generic_tv(&p.ty)) || mentions_generic_tv(ret_type))
 }
 
 /// Specialise concrete calls in every this-module generic original that the fixpoint kept (still
@@ -3312,7 +3287,9 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     // rewritten before we handle this node. Doing it first also means that after we (possibly) wrap
     // a generic call in a `Coerce` for the boxed fallback, we do NOT re-descend into the wrapped
     // call — which would otherwise re-trigger the rewrite and loop forever.
-    for_each_child_mut(expr, &mut |c| rewrite_expr(c, state));
+    if !std::mem::take(&mut state.node_only) {
+        for_each_child_mut(expr, &mut |c| rewrite_expr(c, state));
+    }
 
     // A call `subst_expr_anon` kept at its declared type inside an anon-layout specialisation, and
     // wrapped in a `Coerce` to the substituted type, that has now been re-specialised: the call

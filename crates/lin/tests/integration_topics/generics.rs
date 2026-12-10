@@ -96,3 +96,22 @@ print(toString(g([1.5])))
     let (_, out) = run_with_spec_budget(src, "1");
     assert_eq!(out, vec!["12", "12", "13", "14", "13"]);
 }
+
+#[test]
+fn test_boxed_original_calls_depending_on_type_params_and_boxed_fallback_children() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { length } from "std/array"
+val ident = <T>(x: T): T => x
+val dep = <T>(xs: T[]): Int32 => ident(xs.map(x => 1).length())
+val inner = <T>(xs: T[]): Int32 => ident(ident(5)) + ident(ident(7))
+print(toString(dep([1])))
+print(toString(dep(["a", "b"])))
+print(toString(inner([1])))
+print(toString(inner(["a"])))
+print(toString(inner([true])))
+"#;
+    let (_, out) = run_with_spec_budget(src, "1");
+    assert_eq!(out, vec!["1", "2", "12", "12", "12"]);
+}
