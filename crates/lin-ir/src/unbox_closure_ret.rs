@@ -108,8 +108,12 @@ fn retype(f: &mut LinFunction) {
         f.temp_types.insert(*t, scalar.clone());
         if let Some((src, _)) = defs.get(t) {
             if !f.repr.is_empty() {
-                let r = f.repr[src.0 as usize].clone();
-                f.repr[t.0 as usize] = r;
+                let r = f.repr_of(*src);
+                let idx = t.0 as usize;
+                if f.repr.len() <= idx {
+                    f.repr.resize(idx + 1, crate::repr::Repr::boxed_opaque());
+                }
+                f.repr[idx] = r;
             }
         }
     }
