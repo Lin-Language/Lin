@@ -754,6 +754,56 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Write a concrete scalar / string / array / map straight into a tagged slot: constant tag, payload
+    /// stored directly, new heap payload retained inline BEFORE the old payload is released (so a
+    /// self-assignment cannot free the value in between). The old payload is released out of line only
+    /// when its tag is above the scalar range. `val` stays BORROWED.
+    fn emit_tagged_slot_store_inline(
+        &mut self,
+        slot: inkwell::values::PointerValue<'ctx>,
+        val: BasicValueEnum<'ctx>,
+        val_ty: &Type,
+    ) {
+        let i64_ty = self.context.i64_type();
+        let i8_ty = self.context.i8_type();
+        let old_tag = self.builder.load(i8_ty, slot, "ts_old_tag").into_int_value();
+        let payload_ptr = unsafe { self.builder.gep(i8_ty, slot, &[i64_ty.const_int(8, false)], "ts_payload_p") };
+        let old_payload = self.builder.load(i64_ty, payload_ptr, "ts_old_pl").into_int_value();
+
+        let new_payload = self.tagged_payload_i64(&val, val_ty);
+        if val.is_pointer_value() {
+            self.emit_rc_retain_inline(val.into_pointer_value());
+        }
+        let tag = Self::type_tag(val_ty);
+        self.builder.store(slot, i64_ty.const_int(tag as u64, false));
+        self.builder.store(payload_ptr, new_payload);
+
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let rel_bb = self.context.append_basic_block(llvm_fn, "ts_rel_old");
+        let cont_bb = self.context.append_basic_block(llvm_fn, "ts_cont");
+        let tag_is = |this: &mut Self, t: u8| {
+            this.builder.int_compare(inkwell::IntPredicate::EQ, old_tag, i8_ty.const_int(t as u64, false), "ts_old_is")
+        };
+        let is_str = tag_is(self, lin_common::tags::TAG_STR);
+        let is_arr = tag_is(self, lin_common::tags::TAG_ARRAY);
+        let is_fn = tag_is(self, lin_common::tags::TAG_FUNCTION);
+        let is_handle = self.builder.int_compare(
+            inkwell::IntPredicate::UGE,
+            old_tag,
+            i8_ty.const_int(lin_common::tags::TAG_PROMISE as u64, false),
+            "ts_old_ge_promise",
+        );
+        let h1 = self.builder.or(is_str, is_arr, "ts_h1");
+        let h2 = self.builder.or(is_fn, is_handle, "ts_h2");
+        let is_heap = self.builder.or(h1, h2, "ts_old_heap");
+        self.builder.conditional_branch(is_heap, rel_bb, cont_bb);
+        self.builder.position_at_end(rel_bb);
+        let tag64 = self.builder.int_z_extend(old_tag, i64_ty, "ts_old_tag64");
+        self.builder.call(self.rt.tagged_payload_release, &[tag64.into(), old_payload.into()], "");
+        self.builder.unconditional_branch(cont_bb);
+        self.builder.position_at_end(cont_bb);
+    }
+
     /// Store `val` (statically `val_ty`) into the inline 16-byte tagged slot at `slot` (stage 7 / D2).
     /// Mirrors the field store of the boxed (`LinMap`) literal path: a boxed union value is passed as
     /// is, a concrete value is wrapped in a scratch `TaggedVal`, a keep-packed `*SumNode` is boxed by
@@ -809,6 +859,13 @@ impl<'ctx> Codegen<'ctx> {
         // An already-boxed (union / AnyVal) value is stored as is.
         if Self::is_union_type(val_ty) && val.is_pointer_value() {
             self.builder.call(set_fn, &[slot.into(), val.into()], "");
+            return;
+        }
+        let inline_heap = val.is_pointer_value()
+            && (matches!(val_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::Map { .. }));
+        let inline_scalar = !val.is_pointer_value() && Self::type_tag(val_ty) != lin_common::tags::TAG_NULL;
+        if inline_heap || inline_scalar {
+            self.emit_tagged_slot_store_inline(slot, val, val_ty);
             return;
         }
         // A scalar: wrap it in a scratch `TaggedVal` (copied into the slot; nothing to free).
@@ -958,6 +1015,20 @@ impl<'ctx> Codegen<'ctx> {
         obj: BasicValueEnum<'ctx>,
         fields: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
+        self.sealed_materialize_to_map_opt(obj, fields, None)
+    }
+
+    /// As `sealed_materialize_to_map`; with `keep_sum_into` a sum-typed field whose target variant slot
+    /// is the sum's own recursive child is stored as a retained `TAG_SUMNODE` slot (O(1)) instead of
+    /// being materialized to a nested map (O(depth)). Only valid when the map is consumed by that
+    /// sum's projector, which reads such a slot zero-copy; any other field (a record, `AnyVal`, a
+    /// generic, a plain union) is materialized so no dynamic consumer sees a raw node.
+    pub(crate) fn sealed_materialize_to_map_opt(
+        &mut self,
+        obj: BasicValueEnum<'ctx>,
+        fields: &indexmap::IndexMap<String, Type>,
+        keep_sum_into: Option<&Type>,
+    ) -> BasicValueEnum<'ctx> {
         let i32_ty = self.context.i32_type();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let new_map = self.builder.call(self.rt.map_alloc,
@@ -981,6 +1052,13 @@ impl<'ctx> Codegen<'ctx> {
             }
             let is_heap = Self::field_slot(&fld_ty).is_heap();
             let v = self.sealed_field_get(obj, k, fields, &fld_ty);
+            if keep_sum_into.is_some_and(|t| Self::sum_slot_is_recursive_child(t, k)) && Self::is_sum_type(&fld_ty) && v.is_pointer_value() {
+                let boxed = self.compile_ir_box_keep_sumnode(v);
+                let key_str = self.compile_string_lit(k).into_pointer_value();
+                self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
+                self.builder.call(free_box_shell, &[boxed.into()], "");
+                continue;
+            }
             // box_value(heap) wraps the BORROWED pointer (no retain); box_value(scalar) wraps the
             // scalar (cached/heap box). For a nested sealed field, box_value materializes it to its
             // own boxed LinMap (a fresh +1), which map_set then retains — handled below.
@@ -1043,6 +1121,26 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         new_map.into()
+    }
+
+    /// True when every variant of `sum_ty` that declares `key` declares it as the sum's own
+    /// non-nullable recursive child, and at least one does.
+    fn sum_slot_is_recursive_child(sum_ty: &Type, key: &str) -> bool {
+        let (Some(self_name), Type::Union(variants)) = (Self::sum_recursive_self_name(sum_ty), sum_ty) else {
+            return false;
+        };
+        let mut seen = false;
+        for v in variants {
+            if let Type::Object { fields, .. } = v {
+                if let Some(fty) = fields.get(key) {
+                    if !matches!(fty, Type::Named(n) if *n == self_name) {
+                        return false;
+                    }
+                    seen = true;
+                }
+            }
+        }
+        seen
     }
 
     /// Project a source value (`src`, statically `src_ty`) into a FRESH sealed scalar record of

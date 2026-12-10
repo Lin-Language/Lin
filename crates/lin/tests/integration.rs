@@ -47,17 +47,12 @@ fn stripped_runtime_lib() -> Option<&'static Path> {
             if !canonical.exists() {
                 return None;
             }
-            let stripped = workspace_root().join("target/debug/liblin_runtime.stripped.a");
-
-            // Rebuild the stripped copy if missing or older than the canonical archive (so a
-            // freshly rebuilt runtime is always reflected). Both checks are best-effort.
-            let needs_rebuild = match (fs::metadata(&stripped), fs::metadata(&canonical)) {
-                (Ok(s), Ok(c)) => match (s.modified(), c.modified()) {
-                    (Ok(sm), Ok(cm)) => sm < cm,
-                    _ => true,
-                },
-                _ => true,
-            };
+            // Keyed on the canonical archive's size and mtime, so a copy stripped from an older
+            // archive (e.g. one restored from a build cache with a newer mtime) is never reused.
+            let meta = fs::metadata(&canonical).ok()?;
+            let stamp = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+            let stripped = workspace_root().join(format!("target/debug/liblin_runtime.stripped.{}.{}.a", meta.len(), stamp));
+            let needs_rebuild = !stripped.exists();
 
             if needs_rebuild {
                 // Build into a process-unique temp, then atomically rename into place. This keeps
@@ -10488,6 +10483,11 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
 
 /// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_LOWERER_RC=1`).
 fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
+    leak_counts_with_leak_runtime_env(source, tag, env).map(|(live, _)| live)
+}
+
+/// `(live_allocs, total_allocs)` of `source` run against the leak-count runtime, or `None` when it is not built.
+fn leak_counts_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<(u64, u64)> {
     let ws = workspace_root();
     let rt = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
         Some(p) => PathBuf::from(p),
@@ -10518,13 +10518,16 @@ fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let out = Command::new(&bin).output().unwrap();
     let _ = fs::remove_file(&bin);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
-    let n = err
+    let line = err
         .lines()
         .find_map(|l| l.strip_prefix("LEAK_COUNT: live_allocs="))
-        .and_then(|r| r.split_whitespace().next())
-        .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| panic!("no LEAK_COUNT line: {err}"));
-    Some(n)
+    let live = line.split_whitespace().next().and_then(|n| n.parse().ok());
+    let total = line.split("total_allocs=").nth(1).and_then(|n| n.trim().parse().ok());
+    match (live, total) {
+        (Some(l), Some(t)) => Some((l, t)),
+        _ => panic!("malformed LEAK_COUNT line: {err}"),
+    }
 }
 
 // #510: `make_response_object` stored a fresh empty `headers` map in the response with `lin_map_set`
@@ -42356,6 +42359,36 @@ print(plain("error", null))
 }
 
 #[test]
+fn test_inline_tagged_slot_stores_balance_and_overwrite() {
+    // Inline tagged-slot stores (#600): heap over scalar, scalar over heap, heap over heap,
+    // self-assignment and an immortal literal, repeated under a memory cap.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { toString } from "std/string"
+type Row = { "id": Int64, "name": String | Null, "w": Float64 | Null, "xs": Int32[] | Null }
+val ss: String[] = ["alpha", "be"]
+val row: Row = { "id": 1, "name": null, "w": null, "xs": null }
+var t = 0
+range(0, 600000).for(i =>
+  row["w"] = i * 0.5
+  row["name"] = ss[i % 2]
+  row["name"] = row["name"]
+  if row["name"] is String then row["name"] = row["name"]
+  if i % 3 == 0 then row["name"] = "lit"
+  if i % 5 == 0 then row["w"] = null
+  if i % 7 == 0 then row["name"] = null
+  row["xs"] = [i, i + 1]
+  t = t + (row["name"] ?? "").length + (row["xs"] ?? [0]).length
+)
+print(t)
+print(row["w"] ?? -1.0)
+print(row["name"])
+"#);
+    assert_eq!(output, vec!["2914282", "299999.5", "be"]);
+}
+
+#[test]
 fn test_reverse_sort_of_record_array_does_not_leak() {
     // Issue #240: `reverse`/`sort` on `{..}[]` leaked the per-element box shell of the generic
     // `arr.for(item => ..)` body (an un-substituted `T` lambda param bound to a borrowed object).
@@ -54837,3 +54870,269 @@ print(a["k"])
 "#);
     assert_eq!(output, vec!["cons"]);
 }
+
+/// #692: a record literal assigned to a sum-typed `var` (or returned from an un-annotated `reduce`
+/// callback) was materialized to nested maps and re-projected every step, O(depth) per step. A
+/// 50000-deep chain built both ways must finish promptly, sum correctly and not leak.
+fn sum_chain_program(n: u32, tail: &str) -> String {
+    let head = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, reduce, while } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+val sumList = (l: L): Int64 =>
+  var cur: L = l
+  var total: Int64 = 0
+  while(() =>
+    match cur
+      is Cons =>
+        total = total + cur["v"]
+        cur = cur["rest"]
+        true
+      is Nil => false
+  )
+  total
+val viaVar = (n: Int32): Int64 =>
+  var acc: L = { "k": "nil" }
+  range(0, n).for(i => acc = { "k": "cons", "v": i, "rest": acc })
+  sumList(acc)
+val viaReduce = (n: Int32): Int64 =>
+  val nil: L = { "k": "nil" }
+  sumList(range(0, n).reduce(nil, (a: L, i: Int32) => { "k": "cons", "v": i, "rest": a }))
+"##;
+    format!("{head}{}\n", tail.replace('N', &n.to_string()))
+}
+
+#[test]
+fn test_sum_chain_through_var_and_reduce_is_linear() {
+    let src = sum_chain_program(50000, "print(toString(viaVar(N)))\nprint(toString(viaReduce(N)))");
+    assert_eq!(run(&src), vec!["1249975000", "1249975000"]);
+}
+
+#[test]
+fn test_sum_chain_through_var_and_reduce_does_not_leak() {
+    let tail = "print(toString(viaVar(N) + viaReduce(N)))";
+    let small = leak_counts_with_leak_runtime_env(&sum_chain_program(500, tail), "sumchain_a", &[]);
+    let big = leak_counts_with_leak_runtime_env(&sum_chain_program(3000, tail), "sumchain_b", &[]);
+    let (Some((live_a, total_a)), Some((live_b, total_b))) = (small, big) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh); set LIN_REQUIRE_LEAKCOUNT_RUNTIME=1 to make this fatal");
+        return;
+    };
+    assert_eq!(live_a, live_b, "live allocations grew with chain length: {live_a} -> {live_b}");
+    // 6x the chain length: a linear build allocates about 6x as much, a per-step re-projection far more.
+    assert!(total_b < total_a * 12, "allocations grew superlinearly with chain length: {total_a} -> {total_b}");
+}
+
+/// #692 review: the chain's sum child is kept packed only into the sum's own recursive slot. A sum-typed
+/// value stored into a `AnyVal`-typed field of another sum's variant is materialized, so it
+/// prints, compares and narrows like any object.
+#[test]
+fn test_sealed_variant_into_sum_non_recursive_sum_field_is_materialized() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+type B = { "t": "x" }
+type AA = { "t": "w", "inner": AnyVal }
+type WW = AA | B
+val run = (): Null =>
+  val l: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+  var x: WW = { "t": "x" }
+  x = { "t": "w", "inner": l }
+  print(toString(x))
+  match x
+    is AA =>
+      print(toString(x["inner"]))
+      print(toString(x["inner"] == x["inner"]))
+    else => print("no")
+  null
+run()
+"##);
+    assert_eq!(
+        out,
+        vec![
+            r##"{"t": "w", "inner": {"k": "cons", "v": 1, "rest": {"k": "nil"}}}"##,
+            r##"{"k": "cons", "v": 1, "rest": {"k": "nil"}}"##,
+            "true",
+        ]
+    );
+}
+
+/// #692 review: a sum child assigned into a new node through a `var` is shared by reference, exactly like
+/// the same literal bound with `val` and like a nested record field (records are reference types).
+#[test]
+fn test_sum_child_through_var_is_shared_like_val_and_records() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+type H = { "l": L }
+type R = { "v": Int64 }
+type Box = { "r": R }
+val run = (): Null =>
+  val l: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+  val h: H = { "l": l }
+  var viaVar: L = { "k": "nil" }
+  viaVar = { "k": "cons", "v": 2, "rest": l }
+  val viaVal: L = { "k": "cons", "v": 2, "rest": l }
+  val any: AnyVal = h
+  any["l"]["v"] = 99
+  print(toString(h["l"]["v"]))
+  print(toString(viaVar["rest"]["v"]))
+  print(toString(viaVal["rest"]["v"]))
+  val r: R = { "v": 1 }
+  val bx: Box = { "r": r }
+  r["v"] = 99
+  print(toString(bx["r"]["v"]))
+  null
+run()
+"##);
+    assert_eq!(out, vec!["99", "99", "99", "99"]);
+}
+
+const PAPP_FIXTURE_PROG: &str = r#"import { print } from "std/io"
+import { expect, toBe, withFixture } from "std/test"
+type Conn = { "conn": Int32 }
+val setup = (): Conn => { "conn": 7 }
+val teardown = (c: Conn): Null => null
+val withConn = withFixture(setup, teardown,)
+"#;
+
+// The wrapper of a partial application boxes the callee's owned return for the uniform closure ABI and
+// must drop the callee's reference when boxing copies (a sum node is materialized into a fresh map).
+#[test]
+fn test_partial_application_sum_return_does_not_leak_under_asan() {
+    let src = format!(
+        r#"{PAPP_FIXTURE_PROG}val r = withConn("a", db => [expect(db["conn"]).toBe(7)])
+print(r["type"])
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["pass"]);
+    }
+}
+
+#[test]
+fn test_partial_application_sum_return_does_not_leak_per_call() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{PAPP_FIXTURE_PROG}
+range(0, {n}).for(i =>
+  val r = withConn("a", db => [expect(db["conn"]).toBe(7)])
+  val t = r["type"]
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "papp_sum_a"),
+        live_allocs_with_leak_runtime(&prog(500), "papp_sum_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): partial-application wrapper leaks its sum result");
+}
+
+const PAPP_SUM_DECLS: &str = r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+type Leaf = { "n": Int32 }
+val g: Ex = { "k": "neg", "x": { "k": "num", "v": 1 } }
+val keep = (tag: Int32, e: Ex): Ex => e
+val global = (tag: Int32, n: Int32): Ex => g
+val find = (tag: Int32, n: Int32): Ex | Null => if n == 0 then null else { "k": "num", "v": n }
+val leaf = (tag: Int32, n: Int32): Leaf | Null => if n == 0 then null else { "n": n }
+val kept = keep(1,)
+val fromGlobal = global(1,)
+val finder = find(1,)
+val leafer = leaf(1,)
+val tagOf = (e: Ex | Null): String => match e
+  is Null => "null"
+  is Num => "num"
+  is Neg => "neg"
+"#;
+
+// A partially applied function that returns one of its sum-typed parameters or a global sum constant
+// returns a reference it owns, so the wrapper's release must not over-decrement it.
+#[test]
+fn test_partial_application_sum_returning_param_and_global_under_asan() {
+    let src = format!(
+        r#"{PAPP_SUM_DECLS}print(tagOf(kept(g)))
+print(tagOf(kept(g)))
+print(tagOf(fromGlobal(0)))
+print(tagOf(fromGlobal(0)))
+print(tagOf(kept({{ "k": "num", "v": 2 }})))
+print(tagOf(g))
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["neg", "neg", "neg", "neg", "num", "neg"]);
+    }
+}
+
+// `S | Null` and `Record | Null` returns through a partial application, for null and non-null results.
+#[test]
+fn test_partial_application_nullable_returns_do_not_leak_under_asan() {
+    let src = format!(
+        r#"{PAPP_SUM_DECLS}print(tagOf(finder(0)))
+print(tagOf(finder(5)))
+val l0 = leafer(0)
+val l5 = leafer(5)
+print(match l0
+  is Null => "null"
+  else => "leaf")
+print(match l5
+  is Null => "null"
+  else => "leaf ${{l5["n"]}}")
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["null", "num", "null", "leaf 5"]);
+    }
+}
+
+#[test]
+fn test_partial_application_nullable_returns_do_not_leak_per_call() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{PAPP_SUM_DECLS}
+range(0, {n}).for(i =>
+  val a = tagOf(finder(i % 2))
+  val b = leafer(i % 2)
+  val c = tagOf(kept(g))
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "papp_null_a"),
+        live_allocs_with_leak_runtime(&prog(500), "papp_null_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): partial-application wrapper leaks a nullable return");
+}
+
+// A scalar-nullable union (`Int32 | Null`) is returned as a flat `{ i1, i64 }` struct; the partial-application
+// wrapper unpacks it into a boxed scalar or null like the named-function wrapper does.
+#[test]
+fn test_partial_application_scalar_nullable_return() {
+    let out = run(r#"import { print } from "std/io"
+val f = (a: Int32, b: Int32): Int32 | Null => if b == 0 then null else a + b
+val g = f(1,)
+print(g(2))
+print(g(0))
+val h = (a: Float64, b: Float64): Float64 | Null => if b < 0.0 then null else a * b
+val k = h(1.5,)
+print(k(2.0))
+print(k(-1.0))
+"#);
+    assert_eq!(out, vec!["3", "null", "3.0", "null"]);
+}
+
