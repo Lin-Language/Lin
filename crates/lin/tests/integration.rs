@@ -11,6 +11,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
+#[path = "common/leak_runtime.rs"]
+mod leak_runtime;
+
 static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn workspace_root() -> PathBuf {
@@ -10670,7 +10673,7 @@ fn leak_counts_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let ws = workspace_root();
     let rt = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
         Some(p) => PathBuf::from(p),
-        None => ws.join("target/leakcount-runtime/debug/liblin_runtime.a"),
+        None => leak_runtime::fresh_default_runtime().unwrap_or_else(|| ws.join("target/leakcount-runtime/debug/liblin_runtime.a")),
     };
     if !rt.exists() {
         assert!(
@@ -41439,7 +41442,7 @@ range(0, 20).for(r =>
 print(toString(total))
 "##;
     let ws = workspace_root();
-    let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
+    let rt = leak_runtime::fresh_default_runtime().unwrap_or_else(|| ws.join("target/leakcount-runtime/debug/liblin_runtime.a"));
     if !rt.exists() {
         eprintln!("skipped: leak-count runtime not built");
         return;
