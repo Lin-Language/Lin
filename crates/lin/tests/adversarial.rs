@@ -29,12 +29,12 @@ fn stripped_runtime_lib() -> Option<&'static Path> {
             if !canonical.exists() {
                 return None;
             }
-            let stripped = workspace_root().join("target/debug/liblin_runtime.stripped.a");
-            let fresh = match (fs::metadata(&stripped), fs::metadata(&canonical)) {
-                (Ok(s), Ok(c)) => matches!((s.modified(), c.modified()), (Ok(sm), Ok(cm)) if sm >= cm),
-                _ => false,
-            };
-            if fresh {
+            // Keyed on the canonical archive's size and mtime, so a copy stripped from an older
+            // archive (e.g. one restored from a build cache with a newer mtime) is never reused.
+            let meta = fs::metadata(&canonical).ok()?;
+            let stamp = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+            let stripped = workspace_root().join(format!("target/debug/liblin_runtime.stripped.{}.{}.a", meta.len(), stamp));
+            if stripped.exists() {
                 return Some(stripped);
             }
             let tmp = workspace_root().join(format!("target/debug/.liblin_runtime.stripped.adv{}.a", std::process::id()));

@@ -47,7 +47,15 @@ def benchmarks():
 def is_user_function(name):
     # Functions from the embedded stdlib are monomorphised into the module with a `std_` prefix.
     n = name.strip('"')
-    return not (n.startswith("std_") or n.startswith("__cls_wrap") or n.startswith("lin_") or n.startswith("llvm."))
+    # `__cls_wrap*` / `__cls_typed*` are synthesised per closure-creation site and named after the
+    # numbered body function, so their names shift whenever unrelated stdlib code changes.
+    return not (
+        n.startswith("std_")
+        or n.startswith("__cls_wrap")
+        or n.startswith("__cls_typed")
+        or n.startswith("lin_")
+        or n.startswith("llvm.")
+    )
 
 
 # Declaration identity (stage 3) puts a module tag (`Tree@f65b9df113bf`) and type-content hashes

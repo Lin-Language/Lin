@@ -182,6 +182,8 @@ pub struct Codegen<'ctx> {
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
+    /// Generated equality functions by canonical layout key (`data/eq.rs`).
+    eq_fns: std::cell::RefCell<HashMap<String, FunctionValue<'ctx>>>,
     /// VA.1 CPR return-flattening: the set of IR functions that return a simple scalar nullable
     /// union (`T | Null` where T is a scalar) via a flat `{ i1 is_null, i64 value }` LLVM struct
     /// instead of a heap-allocated `TaggedVal*`. Direct call sites unpack the struct in registers;
@@ -244,6 +246,7 @@ impl<'ctx> Codegen<'ctx> {
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
+            eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
@@ -1761,6 +1764,26 @@ impl<'ctx> Codegen<'ctx> {
                                 // leaked it, one tree per `==`).
                                 let l_sn = lrepr.sumnode_sum_ty().is_some() && lv.is_pointer_value();
                                 let r_sn = rrepr.sumnode_sum_ty().is_some() && rv.is_pointer_value();
+                                // Both operands the SAME sum type: compare the nodes in place with the
+                                // generated per-type equality function (no materialised maps).
+                                {
+                                    let l_sum = l_ns.clone().or_else(|| lrepr.sumnode_sum_ty().cloned());
+                                    let r_sum = r_ns.clone().or_else(|| rrepr.sumnode_sum_ty().cloned());
+                                    if let (Some(ls), Some(rs)) = (l_sum, r_sum) {
+                                        if ls.layout_eq(&rs) && lv.is_pointer_value() && rv.is_pointer_value() && Self::sum_eq_supported(&ls) {
+                                            let eq = if l_ns.is_some() || r_ns.is_some() {
+                                                self.emit_nullable_sum_eq_call(&ls, lv, rv)
+                                            } else {
+                                                self.emit_sum_eq_call(&ls, lv, rv)
+                                            };
+                                            let res = if matches!(op, lin_parse::ast::BinOp::NotEq) {
+                                                self.builder.not(eq, "sum_ne")
+                                            } else { eq };
+                                            temp_map.insert(*dst, res.into());
+                                            continue;
+                                        }
+                                    }
+                                }
                                 if (l_ns.is_some() && lv.is_pointer_value()) || (r_ns.is_some() && rv.is_pointer_value()) || l_sn || r_sn {
                                     let lhs_null_ty = matches!(func.temp_types.get(lhs), Some(Type::Null));
                                     let rhs_null_ty = matches!(&rty, Type::Null);
@@ -2685,6 +2708,55 @@ impl<'ctx> Codegen<'ctx> {
                                             let env_gep = self.builder.struct_gep(cls_ty, cls_ptr_v, 3, "ir_ep");
                                             let env_ptr = self.builder.load(ptr_ty, env_gep, "ir_envp");
 
+                                            // Typed entry: when the callee's static type is concrete over the v1 set,
+                                            // call `(env, T...) -> R` directly if the closure carries the matching
+                                            // signature id; any other closure takes the boxed path below.
+                                            let typed_arm = {
+                                                let arg_tys_now: Vec<Type> = args
+                                                    .iter()
+                                                    .map(|a| func.temp_types.get(a).cloned().unwrap_or(Type::Null))
+                                                    .collect();
+                                                let sig = self.typed_call_sig(&callee_ty, &arg_tys_now, ret_ty).filter(|_| {
+                                                    // Every argument must already have the LLVM type the typed entry takes.
+                                                    let Type::Function { params: cp, ret: cr, .. } = &callee_ty else { return false };
+                                                    let want = self.typed_closure_fn_type(cp, cr).get_param_types();
+                                                    arg_vals.len() == args.len()
+                                                        && want.len() == arg_vals.len() + 1
+                                                        && arg_vals.iter().zip(want.iter().skip(1)).all(|(a, w)| {
+                                                            let w: Option<inkwell::types::BasicTypeEnum> = inkwell::types::BasicTypeEnum::try_from(*w).ok();
+                                                            Self::metadata_value_type(a).is_some() && Self::metadata_value_type(a) == w
+                                                        })
+                                                });
+                                                match sig {
+                                                    Some(k) => {
+                                                        let sig_gep = unsafe { self.builder.gep(
+                                                            self.context.i8_type(), cls_ptr_v, &[i64_ty.const_int(4, false)], "ir_sig_p") };
+                                                        let sig = self.builder.load(self.context.i32_type(), sig_gep, "ir_sig").into_int_value();
+                                                        let is_typed = self.builder.int_compare(
+                                                            inkwell::IntPredicate::EQ, sig, self.context.i32_type().const_int(k as u64, false), "ir_sig_eq");
+                                                        let typed_bb = self.context.append_basic_block(llvm_fn, "cls_typed");
+                                                        let boxed_bb = self.context.append_basic_block(llvm_fn, "cls_boxed");
+                                                        let merge_bb = self.context.append_basic_block(llvm_fn, "cls_merge");
+                                                        self.builder.conditional_branch(is_typed, typed_bb, boxed_bb);
+                                                        self.builder.position_at_end(typed_bb);
+                                                        let tf_gep = unsafe { self.builder.gep(
+                                                            self.context.i8_type(), cls_ptr_v, &[i64_ty.const_int(48, false)], "ir_typed_p") };
+                                                        let tf = self.builder.load(ptr_ty, tf_gep, "ir_typed").into_pointer_value();
+                                                        let Type::Function { params: cparams, ret: cret, .. } = &callee_ty else { unreachable!() };
+                                                        let typed_fn_ty = self.typed_closure_fn_type(cparams, cret);
+                                                        let mut targs: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
+                                                        targs.extend(arg_vals.iter().cloned());
+                                                        let tcall = self.builder.indirect_call(typed_fn_ty, tf, &targs, "ir_typed_call");
+                                                        let tres = tcall.try_as_basic_value().unwrap_basic();
+                                                        let typed_pred = self.builder.get_insert_block().unwrap();
+                                                        self.builder.unconditional_branch(merge_bb);
+                                                        self.builder.position_at_end(boxed_bb);
+                                                        Some((merge_bb, tres, typed_pred))
+                                                    }
+                                                    _ => None,
+                                                }
+                                            };
+
                                             // Uniform boxed closure-call ABI: env_ptr + one boxed
                                             // TaggedVal* (ptr) per argument. EVERY function value
                                             // (capture-less named fn, capturing closure, partial
@@ -2719,7 +2791,7 @@ impl<'ctx> Codegen<'ctx> {
                                                 ptr_ty.fn_type(&fn_param_types, false)
                                             };
                                             let call = self.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind");
-                                            if returns_void {
+                                            let boxed_result: BasicValueEnum = if returns_void {
                                                 self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
                                                 self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
                                                 ptr_ty.const_null().into()
@@ -2733,6 +2805,17 @@ impl<'ctx> Codegen<'ctx> {
                                                     self.free_indirect_ret_shell(boxed, ret_ty);
                                                     r
                                                 }
+                                            };
+                                            match typed_arm {
+                                                Some((merge_bb, tres, typed_pred)) => {
+                                                    let boxed_pred = self.builder.get_insert_block().unwrap();
+                                                    self.builder.unconditional_branch(merge_bb);
+                                                    self.builder.position_at_end(merge_bb);
+                                                    let phi = self.builder.phi(tres.get_type(), "ir_cls_res");
+                                                    phi.add_incoming(&[(&tres, typed_pred), (&boxed_result, boxed_pred)]);
+                                                    phi.as_basic_value()
+                                                }
+                                                None => boxed_result,
                                             }
                                         } else { ptr_ty.const_null().into() }
                                     } else { ptr_ty.const_null().into() }
@@ -2767,7 +2850,10 @@ impl<'ctx> Codegen<'ctx> {
                             // re-deriving from the static type.
                             let arg_reprs: Vec<lin_ir::repr::Repr> =
                                 args.iter().map(|a| func.repr_of(*a)).collect();
-                            let result = self.compile_ir_intrinsic(intrinsic, &arg_vals, &arg_tys, &arg_reprs, ret_ty);
+                            // Whether the ownership pass took each operand's class: it then owns the operand's
+                            // reference accounting, so an intrinsic that consumes an operand must really drop it.
+                            let arg_taken: Vec<bool> = args.iter().map(|a| func.rc_taken.contains(a)).collect();
+                            let result = self.compile_ir_intrinsic(intrinsic, &arg_vals, &arg_tys, &arg_reprs, &arg_taken, ret_ty);
                             temp_map.insert(*dst, result);
                         }
                         Instruction::MakeObject { dst, fields, spreads, computed_fields, order, ty, stack } => {
@@ -3258,7 +3344,7 @@ impl<'ctx> Codegen<'ctx> {
                             };
                             temp_map.insert(*dst, arr);
                         }
-                        Instruction::MakeClosure { dst, func: fid, captures, capture_kinds, ret_ty: _ } => {
+                        Instruction::MakeClosure { dst, func: fid, captures, capture_kinds, ret_ty: closure_ty } => {
                             if let Some(&callee_fn) = ir_fn_to_llvm.get(fid) {
                                 // If this function has default arguments, attach its descriptor
                                 // so an indirect under-arity call fills the omitted defaults.
@@ -3322,6 +3408,16 @@ impl<'ctx> Codegen<'ctx> {
                                         Some(&kinds),
                                     )
                                 };
+                                if let (Some(body), true) = (module.function(*fid), cls.is_pointer_value()) {
+                                    let skip = if captures.is_empty() { 0 } else { 1 };
+                                    let (ptys, declared_ret): (Vec<Type>, Type) = match closure_ty {
+                                        Type::Function { params, ret, .. } => (params.clone(), (**ret).clone()),
+                                        _ => (body.params.iter().skip(skip).map(|(_, t)| t.clone()).collect(), body.ret_ty.clone()),
+                                    };
+                                    if let Some((id, entry)) = self.typed_closure_entry(callee_fn, !captures.is_empty(), &ptys, &declared_ret, &body.params.iter().skip(skip).map(|(_, t)| t.clone()).collect::<Vec<_>>(), &body.ret_ty) {
+                                        self.set_closure_typed_entry(cls.into_pointer_value(), id, entry);
+                                    }
+                                }
                                 temp_map.insert(*dst, cls);
                             }
                         }

@@ -1227,6 +1227,14 @@ pub unsafe extern "C" fn lin_tagged_slot_set(slot: *mut u8, src: *const u8) {
     release_tagged_payload_pub(&old);
 }
 
+/// Release the heap payload a tagged slot held before an inline store overwrote it: the slot's old
+/// `tag` and `payload`, read before the write. Scalar tags are a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_payload_release(tag: u64, payload: u64) {
+    use crate::tagged::{release_tagged_payload_pub, TaggedVal};
+    release_tagged_payload_pub(&TaggedVal { tag: tag as u8, _pad: [0; 7], payload });
+}
+
 /// True when two NAMED descriptors describe the SAME layout: same field count and, per row, the same
 /// struct-relative offset, kind and name, with nested descriptors the same in turn. Pointer equality
 /// is the fast path (a compiler-emitted descriptor is one global per layout); the content walk covers
